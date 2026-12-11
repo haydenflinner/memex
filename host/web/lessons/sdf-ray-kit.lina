@@ -1,0 +1,705 @@
+use "sdf-kit";
+
+// The sdf-kit's `trace` walks down one column of a relief. This kit
+// traces a ray in any direction, so a solid has a picture from any side:
+//
+// 1. `steepest`: why a step of `sdf` is safe.
+// 2. `camera`: a view that orbits the origin.
+// 3. `march` and `shadow`: sphere tracing, to the eye and to the light.
+// 4. `paint`: the colour of the surface under a point.
+// 5. `surface` and `pixel`: the normal, Lambert's law, the shadow.
+// 6. `picture`: every pixel by the tree walk. This is the oracle.
+// 7. `program` and `fast_picture`: the same picture from compiled code.
+//
+// Parts 3 to 6 are the lesson, written the plain way: each one calls
+// `sdf(s, ..)`, a tree walk, at every step. The interpreter reads the
+// field about 100,000 times a second, and one picture needs millions of
+// reads. Part 7 prints the same arithmetic for one shape as straight-line
+// Nina, and `jit::raster` compiles that text and runs it. The two paths
+// must give the same pixel ints, and the `check` lines compare them.
+
+// ---------------------------------------------------------------------
+// 1. Safe steps
+//
+// Sphere tracing steps along a ray by the value of the field. The step
+// is safe when the field never passes the true distance to its own
+// surface. A field whose slope is nowhere above 1 has that property:
+// from a point where it reads `d`, it cannot fall to 0 in less than `d`.
+//
+// Each node keeps the slope at or below 1 when its children do:
+//
+// - `Ball`, `Brick`: true distances, slope 1.
+// - `Egg`: scaled by its smallest half-size, slope at most 1. It
+//   under-reads along the long axes, so a thin egg costs more steps.
+// - `Cone`: the larger of two straight slopes, each of slope 1.
+// - `Move`, `Turn`, `Mirror`: the point moves rigidly; the slope stays.
+// - `Round`, `Tint`: a constant off the value, or nothing.
+// - `Union`, `Inter`, `Cut`: `min`, `max` and a sign pick one child.
+// - `Blend`: its gradient is `h` of one child's and `1 - h` of the
+//   other's, a mix of two slopes at or below 1. (The terms from the
+//   change of `h` cancel.) The blended surface is its own zero set, so
+//   steps toward it are safe. The value is below the hard union's by up
+//   to `k / 4`, which only shortens a step.
+//
+// What is not safe: a field scaled up, or two fields added. Nothing in
+// `Shape` does either.
+
+/// The steepest slope of `s` on an `n` by `n` by `n` lattice over
+/// [-1, 1]³: the longest gradient `grad` finds. At or below 1 means a
+/// step of `sdf` is safe at every point read.
+fn steepest(s: Shape, n: int) -> float {
+    let worst = 0.0
+    let step = 2.0 / n
+    for k in 0 .. n {
+        for j in 0 .. n {
+            for i in 0 .. n {
+                let g = grad(s, -1.0 + step * (i.to_float() + 0.5), -1.0 + step * (j.to_float() + 0.5), -1.0 + step * (k.to_float() + 0.5))
+                worst = worst.max((g.dx * g.dx + g.dy * g.dy + g.dz * g.dz).sqrt())
+            }
+        }
+    }
+    worst
+}
+
+// ---------------------------------------------------------------------
+// 2. The camera
+
+/// A view of the origin: turned `yaw` degrees around the y axis (0 is
+/// from the front, +z; 90 is from the right, +x), raised `pitch`
+/// degrees, from `dist` away. `zoom` is the focal length: at 1 the
+/// picture is as wide as the eye is far, and higher is narrower.
+struct View { yaw: float, pitch: float, dist: float, zoom: float }
+
+fn view(yaw: float, pitch: float) -> View { View { yaw, pitch, dist = 4.0, zoom = 3.6 } }
+
+/// A view as the tracer wants it: the eye `o`, and three directions,
+/// `r` to the right, `u` up and `f` forward (`f` is `zoom` long).
+struct Cam {
+    ox: float, oy: float, oz: float,
+    rx: float, ry: float, rz: float,
+    ux: float, uy: float, uz: float,
+    fx: float, fy: float, fz: float,
+}
+
+fn camera(v: View) -> Cam {
+    let a = v.yaw * 0.017453292519943295
+    let b = v.pitch * 0.017453292519943295
+    // the eye's direction from the origin
+    let ex = a.sin() * b.cos()
+    let ey = b.sin()
+    let ez = a.cos() * b.cos()
+    Cam {
+        ox = ex * v.dist, oy = ey * v.dist, oz = ez * v.dist,
+        rx = a.cos(), ry = 0.0, rz = -a.sin(),
+        ux = -a.sin() * b.sin(), uy = b.cos(), uz = -a.cos() * b.sin(),
+        fx = -ex * v.zoom, fy = -ey * v.zoom, fz = -ez * v.zoom,
+    }
+}
+
+/// The camera as the twelve floats `pixel` takes after `u` and `v`.
+fn cam_args(c: Cam) -> [float] { [c.ox, c.oy, c.oz, c.rx, c.ry, c.rz, c.ux, c.uy, c.uz, c.fx, c.fy, c.fz] }
+
+// ---------------------------------------------------------------------
+// 3. Marching
+
+/// A ray gives up after this many steps,
+const MAX_STEPS = 80;
+/// or this far from its start.
+const FAR = 9.0;
+/// A point this close to the surface is on it.
+const NEAR = 0.001;
+
+/// Sphere tracing. From `o`, along the unit direction `d`: read the
+/// distance, step that far, and read again. Returns how far along the
+/// ray the surface is, or -1 for a miss.
+fn march(s: Shape, ox: float, oy: float, oz: float, dx: float, dy: float, dz: float) -> float {
+    let t = 0.0
+    let hit = -1.0
+    let steps = 0
+    while steps < MAX_STEPS && t < FAR {
+        let d = sdf(s, ox + dx * t, oy + dy * t, oz + dz * t)
+        if d < NEAR {
+            hit = t
+            break
+        }
+        t += d
+        steps += 1
+    }
+    hit
+}
+
+/// The direction to the light, a unit vector: up, to the right, and
+/// toward the front.
+const LX = 0.48;
+const LY = 0.8;
+const LZ = 0.36;
+/// A shadow ray gives up after this many steps,
+const SHADOW_STEPS = 40;
+/// or this far from the surface.
+const SHADOW_FAR = 4.0;
+/// How sharp a shadow's edge is: higher is sharper.
+const SHARP = 12.0;
+
+/// How much of the light reaches `(x, y, z)`: 1 in the open, 0 in
+/// shadow. A second march, from the point toward the light. A ray that
+/// passes close to the solid at distance `t` is partly shaded, by
+/// `SHARP * d / t`: the ratio is the angle by which it clears the edge.
+fn shadow(s: Shape, x: float, y: float, z: float) -> float {
+    let t = 0.02
+    let lit = 1.0
+    let steps = 0
+    while steps < SHADOW_STEPS && t < SHADOW_FAR {
+        let d = sdf(s, x + LX * t, y + LY * t, z + LZ * t)
+        if d < NEAR {
+            lit = 0.0
+            break
+        }
+        lit = lit.min(SHARP * d / t)
+        t += d
+        steps += 1
+    }
+    lit
+}
+
+// ---------------------------------------------------------------------
+// 4. Paint
+
+/// The colour of a shape with no `Tint`: clay.
+const CLAY = 0xc9c2b8;
+
+/// The distance `d` and the colour under a point, each channel a float
+/// from 0 to 255.
+struct Paint { d: float, r: float, g: float, b: float }
+
+fn paint_of(d: float, c: int) -> Paint {
+    Paint { d, r = ((c >> 16) & 255).to_float(), g = ((c >> 8) & 255).to_float(), b = (c & 255).to_float() }
+}
+
+/// The distance to `s` at `(x, y, z)` and the colour of the part of `s`
+/// nearest that point. A `Tint` colours all of its shape. Where two
+/// parts join, the nearer one gives the colour, and a `Blend` mixes the
+/// two colours across its fillet as it mixes the two distances.
+fn paint(s: Shape, x: float, y: float, z: float) -> Paint {
+    match s {
+        Shape::Tint { s, c } => paint_of(sdf(s, x, y, z), c),
+        Shape::Move { dx, dy, dz, s } => paint(s, x - dx, y - dy, z - dz),
+        Shape::Turn { ax, co, si, s } => {
+            if ax == 0 { paint(s, x, co * y + si * z, co * z - si * y) }
+            else if ax == 1 { paint(s, co * x - si * z, y, co * z + si * x) }
+            else { paint(s, co * x + si * y, co * y - si * x, z) }
+        }
+        Shape::Mirror { s } => paint(s, x, y, z.abs()),
+        Shape::Round { s, r } => {
+            let p = paint(s, x, y, z)
+            Paint { d = p.d - r, r = p.r, g = p.g, b = p.b }
+        }
+        Shape::Union { a, b } => {
+            let pa = paint(a, x, y, z)
+            let pb = paint(b, x, y, z)
+            if pa.d <= pb.d { pa } else { pb }
+        }
+        Shape::Inter { a, b } => {
+            let pa = paint(a, x, y, z)
+            let pb = paint(b, x, y, z)
+            if pa.d >= pb.d { pa } else { pb }
+        }
+        // a cut face shows the colour of the shape that cut it
+        Shape::Cut { a, b } => {
+            let pa = paint(a, x, y, z)
+            let pb = paint(b, x, y, z)
+            if pa.d >= -pb.d { pa } else { Paint { d = -pb.d, r = pb.r, g = pb.g, b = pb.b } }
+        }
+        Shape::Blend { a, b, k } => {
+            let pa = paint(a, x, y, z)
+            let pb = paint(b, x, y, z)
+            let h = (0.5 + 0.5 * (pb.d - pa.d) / k).clamp(0.0, 1.0)
+            Paint {
+                d = pb.d + (pa.d - pb.d) * h - k * h * (1.0 - h),
+                r = pb.r + (pa.r - pb.r) * h,
+                g = pb.g + (pa.g - pb.g) * h,
+                b = pb.b + (pa.b - pb.b) * h,
+            }
+        }
+        _ => paint_of(sdf(s, x, y, z), CLAY),
+    }
+}
+
+// ---------------------------------------------------------------------
+// 5. Light
+
+/// The light a surface gets with no lamp on it: from the sky, more on a
+/// face that looks up.
+const SKY = 0.4;
+/// A shadow ray starts this far off the surface, along the normal, so
+/// that it does not hit the surface it starts from.
+const LIFT = 0.006;
+
+/// One channel, lit, as a whole number from 0 to 255. It stays a float:
+/// `floor` and `clamp` are each one instruction in compiled code, and a
+/// change to an int is a call out of it.
+fn lit_byte(c: float, light: float) -> float { (c * light + 0.5).floor().clamp(0.0, 255.0) }
+
+/// The colour of the point `(x, y, z)` on the surface of `s`, as the
+/// float that holds its `0xRRGGBB`.
+///
+/// The normal is the gradient of the field (`grad`, dual numbers), made
+/// a unit vector. Lambert's law: a matte face is as bright as the cosine
+/// of the angle between its normal and the light, `n · L`. A face turned
+/// away gets none, and a lit face gets what `shadow` lets through.
+fn surface(s: Shape, x: float, y: float, z: float) -> float {
+    let g = grad(s, x, y, z)
+    let len = (g.dx * g.dx + g.dy * g.dy + g.dz * g.dz).sqrt()
+    // a point where the field has no slope (a crease) faces the light
+    let nx = if len > 0.0 { g.dx / len } else { LX }
+    let ny = if len > 0.0 { g.dy / len } else { LY }
+    let nz = if len > 0.0 { g.dz / len } else { LZ }
+    let lambert = (nx * LX + ny * LY + nz * LZ).max(0.0)
+    let lamp = if lambert > 0.0 { lambert * shadow(s, x + nx * LIFT, y + ny * LIFT, z + nz * LIFT) } else { 0.0 }
+    let light = SKY * (0.7 + 0.3 * ny) + (1.0 - SKY) * lamp
+    let p = paint(s, x, y, z)
+    lit_byte(p.r, light) * 65536.0 + lit_byte(p.g, light) * 256.0 + lit_byte(p.b, light)
+}
+
+/// The pixel at `(u, v)` of the picture, each from -1 to 1 and `v` up:
+/// the ray from the eye through that point, marched to the surface and
+/// lit. A ray that misses gives the clear pixel, -1. The colour is a
+/// float that holds the pixel's int.
+fn pixel(s: Shape, c: Cam, u: float, v: float) -> float {
+    let rx = c.fx + c.rx * u + c.ux * v
+    let ry = c.fy + c.ry * u + c.uy * v
+    let rz = c.fz + c.rz * u + c.uz * v
+    let len = (rx * rx + ry * ry + rz * rz).sqrt()
+    let dx = rx / len
+    let dy = ry / len
+    let dz = rz / len
+    let t = march(s, c.ox, c.oy, c.oz, dx, dy, dz)
+    if t < 0.0 { -1.0 } else { surface(s, c.ox + dx * t, c.oy + dy * t, c.oz + dz * t) }
+}
+
+// ---------------------------------------------------------------------
+// 6. The picture, by the tree walk
+
+/// `s` seen through `v`, `n` pixels a side, row 0 at the bottom: the
+/// list an `Img::Raster` takes. Every read is a tree walk, so this is
+/// slow (about a second for 48 pixels a side). It is the answer the
+/// compiled path is checked against.
+fn picture(s: Shape, v: View, n: int) -> [int] {
+    let c = camera(v)
+    let out = []
+    for j in 0 .. n {
+        let y = -1.0 + (2.0 * j + 1.0) / n
+        for i in 0 .. n {
+            out.push(pixel(s, c, -1.0 + (2.0 * i + 1.0) / n, y).to_int())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// 7. The picture, compiled
+//
+// `sdf`, `grad` and `paint` each walk the tree at every point. The
+// shape is known before any point is, so the walk can run once, ahead of
+// time, and print the arithmetic it would have done. `flat`, `gflat`
+// and `pflat` are those three walks staged: the same `match`, the same
+// arithmetic in the same order, each arm printing a `let` line where
+// the walk computes a value. `march`, `shadow`, `surface` and `pixel`
+// have no tree in them and are printed as they stand, with `shape(..)`
+// where they call `sdf(s, ..)`.
+//
+// The cost of this design is that each of the three walks is written
+// twice, and so are the four fns of the tracer. Equal pixels are the
+// guard: both paths do the same float operations in the same order, so
+// their pictures are equal int for int, not only close.
+
+// `Code`, `bind`, `lit` and `flat` are in `sdf-kit`, beside `sdf`:
+// `sdf-heat-fast-kit` stages a random walk with the same `flat`.
+
+/// A `D4` staged: the names of a value and of its three derivatives.
+struct N4 { v: str, dx: str, dy: str, dz: str }
+
+/// The `D4` ops of `sdf-kit`, staged. Each prints the lines its
+/// namesake computes: `sadd` is `dadd`, `smul` is `dmul`, and so on.
+fn sk(v: float) -> N4 { N4 { v = lit(v), dx = "0.0", dy = "0.0", dz = "0.0" } }
+fn sadd(c: Code, a: N4, b: N4) -> N4 {
+    N4 { v = bind(c, f"{a.v} + {b.v}"), dx = bind(c, f"{a.dx} + {b.dx}"), dy = bind(c, f"{a.dy} + {b.dy}"), dz = bind(c, f"{a.dz} + {b.dz}") }
+}
+fn ssub(c: Code, a: N4, b: N4) -> N4 {
+    N4 { v = bind(c, f"{a.v} - {b.v}"), dx = bind(c, f"{a.dx} - {b.dx}"), dy = bind(c, f"{a.dy} - {b.dy}"), dz = bind(c, f"{a.dz} - {b.dz}") }
+}
+fn sscale(c: Code, a: N4, k: float) -> N4 {
+    let kk = lit(k)
+    N4 { v = bind(c, f"{a.v} * {kk}"), dx = bind(c, f"{a.dx} * {kk}"), dy = bind(c, f"{a.dy} * {kk}"), dz = bind(c, f"{a.dz} * {kk}") }
+}
+fn smul(c: Code, a: N4, b: N4) -> N4 {
+    N4 {
+        v = bind(c, f"{a.v} * {b.v}"),
+        dx = bind(c, f"{a.dx} * {b.v} + {a.v} * {b.dx}"),
+        dy = bind(c, f"{a.dy} * {b.v} + {a.v} * {b.dy}"),
+        dz = bind(c, f"{a.dz} * {b.v} + {a.v} * {b.dz}"),
+    }
+}
+fn sneg(c: Code, a: N4) -> N4 { sscale(c, a, -1.0) }
+/// `a` where the printed test holds, and `b` where it does not. The
+/// choice is a call to the printed `pick`, not an `if` in place: an
+/// `if` inside a fn of two thousand lines makes wasmgen carry every
+/// live value across it, and the module grows with the square of the
+/// shape.
+fn spick(c: Code, test: str, a: N4, b: N4) -> N4 {
+    let t = bind(c, test)
+    N4 {
+        v = bind(c, f"pick({t}, {a.v}, {b.v})"),
+        dx = bind(c, f"pick({t}, {a.dx}, {b.dx})"),
+        dy = bind(c, f"pick({t}, {a.dy}, {b.dy})"),
+        dz = bind(c, f"pick({t}, {a.dz}, {b.dz})"),
+    }
+}
+fn sabs(c: Code, a: N4) -> N4 {
+    let n = sneg(c, a)
+    spick(c, f"{a.v} < 0.0", n, a)
+}
+fn smin(c: Code, a: N4, b: N4) -> N4 { spick(c, f"{a.v} <= {b.v}", a, b) }
+fn smax(c: Code, a: N4, b: N4) -> N4 { spick(c, f"{a.v} >= {b.v}", a, b) }
+fn ssqrt(c: Code, a: N4) -> N4 {
+    let r = bind(c, f"{a.v}.max(0.0).sqrt()")
+    let flat_here = bind(c, f"{r} == 0.0")
+    N4 {
+        v = bind(c, f"pick({flat_here}, 0.0, {r})"),
+        dx = bind(c, f"pick({flat_here}, 0.0, {a.dx} * 0.5 / {r})"),
+        dy = bind(c, f"pick({flat_here}, 0.0, {a.dy} * 0.5 / {r})"),
+        dz = bind(c, f"pick({flat_here}, 0.0, {a.dz} * 0.5 / {r})"),
+    }
+}
+
+/// `gsdf(s, x, y, z)` staged: appends the arithmetic of the distance
+/// and its gradient, and returns their names.
+fn gflat(c: Code, s: Shape, x: N4, y: N4, z: N4) -> N4 {
+    match s {
+        Shape::Ball { r } => ssub(c, ssqrt(c, sadd(c, sadd(c, smul(c, x, x), smul(c, y, y)), smul(c, z, z))), sk(r)),
+        Shape::Brick { hx, hy, hz } => {
+            let qx = ssub(c, sabs(c, x), sk(hx))
+            let qy = ssub(c, sabs(c, y), sk(hy))
+            let qz = ssub(c, sabs(c, z), sk(hz))
+            let ox = smax(c, qx, sk(0.0))
+            let oy = smax(c, qy, sk(0.0))
+            let oz = smax(c, qz, sk(0.0))
+            let outside = ssqrt(c, sadd(c, sadd(c, smul(c, ox, ox), smul(c, oy, oy)), smul(c, oz, oz)))
+            sadd(c, outside, smin(c, smax(c, qx, smax(c, qy, qz)), sk(0.0)))
+        }
+        Shape::Egg { rx, ry, rz } => {
+            let ux = sscale(c, x, 1.0 / rx)
+            let uy = sscale(c, y, 1.0 / ry)
+            let uz = sscale(c, z, 1.0 / rz)
+            let len = ssqrt(c, sadd(c, sadd(c, smul(c, ux, ux), smul(c, uy, uy)), smul(c, uz, uz)))
+            sscale(c, ssub(c, len, sk(1.0)), rx.min(ry.min(rz)))
+        }
+        Shape::Cone { r, h } => {
+            let q = ssqrt(c, sadd(c, smul(c, y, y), smul(c, z, z)))
+            let side = sscale(c, ssub(c, sadd(c, sscale(c, q, h), sscale(c, x, r)), sk(r * h)), 1.0 / (h * h + r * r).sqrt())
+            smax(c, side, sneg(c, x))
+        }
+        Shape::Move { dx, dy, dz, s } => gflat(c, s, ssub(c, x, sk(dx)), ssub(c, y, sk(dy)), ssub(c, z, sk(dz))),
+        Shape::Turn { ax, co, si, s } => {
+            if ax == 0 { gflat(c, s, x, sadd(c, sscale(c, y, co), sscale(c, z, si)), ssub(c, sscale(c, z, co), sscale(c, y, si))) }
+            else if ax == 1 { gflat(c, s, ssub(c, sscale(c, x, co), sscale(c, z, si)), y, sadd(c, sscale(c, z, co), sscale(c, x, si))) }
+            else { gflat(c, s, sadd(c, sscale(c, x, co), sscale(c, y, si)), ssub(c, sscale(c, y, co), sscale(c, x, si)), z) }
+        }
+        Shape::Mirror { s } => gflat(c, s, x, y, sabs(c, z)),
+        Shape::Round { s, r } => ssub(c, gflat(c, s, x, y, z), sk(r)),
+        Shape::Tint { s, .. } => gflat(c, s, x, y, z),
+        Shape::Union { a, b } => smin(c, gflat(c, a, x, y, z), gflat(c, b, x, y, z)),
+        Shape::Inter { a, b } => smax(c, gflat(c, a, x, y, z), gflat(c, b, x, y, z)),
+        Shape::Cut { a, b } => smax(c, gflat(c, a, x, y, z), sneg(c, gflat(c, b, x, y, z))),
+        Shape::Blend { a, b, k } => {
+            let da = gflat(c, a, x, y, z)
+            let db = gflat(c, b, x, y, z)
+            let raw = sadd(c, sk(0.5), sscale(c, ssub(c, db, da), 0.5 / k))
+            let h = spick(c, f"{raw.v} < 0.0", sk(0.0), spick(c, f"{raw.v} > 1.0", sk(1.0), raw))
+            ssub(c, sadd(c, db, smul(c, ssub(c, da, db), h)), sscale(c, smul(c, h, ssub(c, sk(1.0), h)), k))
+        }
+    }
+}
+
+/// A `Paint` staged: the names of a distance and of three channels.
+struct NP { d: str, r: str, g: str, b: str }
+
+fn np_of(d: str, col: int) -> NP {
+    NP { d, r = lit(((col >> 16) & 255).to_float()), g = lit(((col >> 8) & 255).to_float()), b = lit((col & 255).to_float()) }
+}
+/// `a` where the printed test holds, and `b` where it does not.
+fn ppick(c: Code, test: str, a: NP, b: NP) -> NP {
+    let t = bind(c, test)
+    NP {
+        d = bind(c, f"pick({t}, {a.d}, {b.d})"),
+        r = bind(c, f"pick({t}, {a.r}, {b.r})"),
+        g = bind(c, f"pick({t}, {a.g}, {b.g})"),
+        b = bind(c, f"pick({t}, {a.b}, {b.b})"),
+    }
+}
+
+/// `paint(s, x, y, z)` staged.
+fn pflat(c: Code, s: Shape, x: str, y: str, z: str) -> NP {
+    match s {
+        Shape::Tint { s, c: col } => np_of(flat(c, s, x, y, z), col),
+        Shape::Move { dx, dy, dz, s } => {
+            let mx = bind(c, f"{x} - {lit(dx)}")
+            let my = bind(c, f"{y} - {lit(dy)}")
+            let mz = bind(c, f"{z} - {lit(dz)}")
+            pflat(c, s, mx, my, mz)
+        }
+        Shape::Turn { ax, co, si, s } => {
+            let k = lit(co)
+            let n = lit(si)
+            if ax == 0 { pflat(c, s, x, bind(c, f"{k} * {y} + {n} * {z}"), bind(c, f"{k} * {z} - {n} * {y}")) }
+            else if ax == 1 { pflat(c, s, bind(c, f"{k} * {x} - {n} * {z}"), y, bind(c, f"{k} * {z} + {n} * {x}")) }
+            else { pflat(c, s, bind(c, f"{k} * {x} + {n} * {y}"), bind(c, f"{k} * {y} - {n} * {x}"), z) }
+        }
+        Shape::Mirror { s } => pflat(c, s, x, y, bind(c, f"{z}.abs()")),
+        Shape::Round { s, r } => {
+            let p = pflat(c, s, x, y, z)
+            NP { d = bind(c, f"{p.d} - {lit(r)}"), r = p.r, g = p.g, b = p.b }
+        }
+        Shape::Union { a, b } => {
+            let pa = pflat(c, a, x, y, z)
+            let pb = pflat(c, b, x, y, z)
+            ppick(c, f"{pa.d} <= {pb.d}", pa, pb)
+        }
+        Shape::Inter { a, b } => {
+            let pa = pflat(c, a, x, y, z)
+            let pb = pflat(c, b, x, y, z)
+            ppick(c, f"{pa.d} >= {pb.d}", pa, pb)
+        }
+        Shape::Cut { a, b } => {
+            let pa = pflat(c, a, x, y, z)
+            let pb = pflat(c, b, x, y, z)
+            let cutter = NP { d = bind(c, f"-{pb.d}"), r = pb.r, g = pb.g, b = pb.b }
+            ppick(c, f"{pa.d} >= -{pb.d}", pa, cutter)
+        }
+        Shape::Blend { a, b, k } => {
+            let pa = pflat(c, a, x, y, z)
+            let pb = pflat(c, b, x, y, z)
+            let h = bind(c, f"(0.5 + 0.5 * ({pb.d} - {pa.d}) / {lit(k)}).clamp(0.0, 1.0)")
+            NP {
+                d = bind(c, f"{pb.d} + ({pa.d} - {pb.d}) * {h} - {lit(k)} * {h} * (1.0 - {h})"),
+                r = bind(c, f"{pb.r} + ({pa.r} - {pb.r}) * {h}"),
+                g = bind(c, f"{pb.g} + ({pa.g} - {pb.g}) * {h}"),
+                b = bind(c, f"{pb.b} + ({pa.b} - {pb.b}) * {h}"),
+            }
+        }
+        _ => np_of(flat(c, s, x, y, z), CLAY),
+    }
+}
+
+/// `fn shape(x, y, z) -> float`, the distance to `s` with no tree in it.
+fn shape_src(s: Shape) -> str {
+    let c = Code { lines = [] }
+    let d = flat(c, s, "x", "y", "z")
+    "fn shape(x: float, y: float, z: float) -> float {\n" + c.lines.join("\n") + f"\n    {d}\n}}\n"
+}
+
+/// `march` and `shadow` as they stand in part 3, on `shape`.
+fn march_src() -> str {
+    [
+        "fn march(ox: float, oy: float, oz: float, dx: float, dy: float, dz: float) -> float {",
+        "    let t = 0.0",
+        "    let hit = -1.0",
+        "    let steps = 0",
+        f"    while steps < {MAX_STEPS} && t < {lit(FAR)} {{",
+        "        let d = shape(ox + dx * t, oy + dy * t, oz + dz * t)",
+        f"        if d < {lit(NEAR)} {{",
+        "            hit = t",
+        "            break",
+        "        }",
+        "        t += d",
+        "        steps += 1",
+        "    }",
+        "    hit",
+        "}",
+        "fn shadow(x: float, y: float, z: float) -> float {",
+        "    let t = 0.02",
+        "    let lit = 1.0",
+        "    let steps = 0",
+        f"    while steps < {SHADOW_STEPS} && t < {lit(SHADOW_FAR)} {{",
+        f"        let d = shape(x + {lit(LX)} * t, y + {lit(LY)} * t, z + {lit(LZ)} * t)",
+        f"        if d < {lit(NEAR)} {{",
+        "            lit = 0.0",
+        "            break",
+        "        }",
+        f"        lit = lit.min({lit(SHARP)} * d / t)",
+        "        t += d",
+        "        steps += 1",
+        "    }",
+        "    lit",
+        "}",
+    ].join("\n") + "\n"
+}
+
+/// `surface` as it stands in part 5: `grad` and `paint` are the staged
+/// lines for `s`, and the rest is printed as written.
+fn surface_src(s: Shape) -> str {
+    let c = Code { lines = [] }
+    let g = gflat(
+        c, s,
+        N4 { v = "x", dx = "1.0", dy = "0.0", dz = "0.0" },
+        N4 { v = "y", dx = "0.0", dy = "1.0", dz = "0.0" },
+        N4 { v = "z", dx = "0.0", dy = "0.0", dz = "1.0" },
+    )
+    let p = pflat(c, s, "x", "y", "z")
+    [
+        "fn pick(t: bool, a: float, b: float) -> float { if t { a } else { b } }",
+        "fn lit_byte(c: float, light: float) -> float { (c * light + 0.5).floor().clamp(0.0, 255.0) }",
+        "fn surface(x: float, y: float, z: float) -> float {",
+        c.lines.join("\n"),
+        f"    let len = ({g.dx} * {g.dx} + {g.dy} * {g.dy} + {g.dz} * {g.dz}).sqrt()",
+        f"    let nx = if len > 0.0 {{ {g.dx} / len }} else {{ {lit(LX)} }}",
+        f"    let ny = if len > 0.0 {{ {g.dy} / len }} else {{ {lit(LY)} }}",
+        f"    let nz = if len > 0.0 {{ {g.dz} / len }} else {{ {lit(LZ)} }}",
+        f"    let lambert = (nx * {lit(LX)} + ny * {lit(LY)} + nz * {lit(LZ)}).max(0.0)",
+        f"    let lamp = if lambert > 0.0 {{ lambert * shadow(x + nx * {lit(LIFT)}, y + ny * {lit(LIFT)}, z + nz * {lit(LIFT)}) }} else {{ 0.0 }}",
+        f"    let light = {lit(SKY)} * (0.7 + 0.3 * ny) + (1.0 - {lit(SKY)}) * lamp",
+        f"    lit_byte({p.r}, light) * 65536.0 + lit_byte({p.g}, light) * 256.0 + lit_byte({p.b}, light)",
+        "}",
+    ].join("\n") + "\n"
+}
+
+/// `pixel` as it stands in part 5. The camera is twelve floats, in the
+/// order of `cam_args`.
+fn pixel_src() -> str {
+    [
+        "fn pixel(u: float, v: float, ox: float, oy: float, oz: float, ax: float, ay: float, az: float, bx: float, by: float, bz: float, fx: float, fy: float, fz: float) -> float {",
+        "    let rx = fx + ax * u + bx * v",
+        "    let ry = fy + ay * u + by * v",
+        "    let rz = fz + az * u + bz * v",
+        "    let len = (rx * rx + ry * ry + rz * rz).sqrt()",
+        "    let dx = rx / len",
+        "    let dy = ry / len",
+        "    let dz = rz / len",
+        "    let t = march(ox, oy, oz, dx, dy, dz)",
+        "    if t < 0.0 { -1.0 } else { surface(ox + dx * t, oy + dy * t, oz + dz * t) }",
+        "}",
+    ].join("\n") + "\n"
+}
+
+/// The pixel loop as Nina, compiled into the same module as `pixel`.
+/// `__jit_raster` is the whole grid. `__jit_raster_pass` reads one
+/// progressive pass and returns only the cells that pass reads; the host
+/// knows the same order and merges them. The camera arguments are the
+/// twelve floats `pixel` takes after `u` and `v`.
+fn raster_loop_src() -> str {
+    let cam = "ox: float, oy: float, oz: float, ax: float, ay: float, az: float, bx: float, by: float, bz: float, fx: float, fy: float, fz: float"
+    let call = "ox, oy, oz, ax, ay, az, bx, by, bz, fx, fy, fz"
+    [
+        "fn __jit_raster(cols: float, rows: float, " + cam + ") -> [float] {",
+        "    let out: [float] = []",
+        "    let ci = cols.to_int()",
+        "    let ri = rows.to_int()",
+        "    let j = 0",
+        "    while j < ri {",
+        "        let v = -1.0 + (2.0 * j.to_float() + 1.0) / rows",
+        "        let i = 0",
+        "        while i < ci {",
+        "            let u = -1.0 + (2.0 * i.to_float() + 1.0) / cols",
+        "            out.push(pixel(u, v, " + call + "))",
+        "            i += 1",
+        "        }",
+        "        j += 1",
+        "    }",
+        "    out",
+        "}",
+        "fn __jit_raster_pass(cols: float, rows: float, step: float, before: float, " + cam + ") -> [float] {",
+        "    let out: [float] = []",
+        "    let ci = cols.to_int()",
+        "    let ri = rows.to_int()",
+        "    let st = step.to_int()",
+        "    let be = before.to_int()",
+        "    let j = 0",
+        "    while j < ri {",
+        "        let v = -1.0 + (2.0 * j.to_float() + 1.0) / rows",
+        "        let row_read = be != 0 && (j mod be) == 0",
+        "        let i = 0",
+        "        while i < ci {",
+        "            if !(row_read && (i mod be) == 0) {",
+        "                let u = -1.0 + (2.0 * i.to_float() + 1.0) / cols",
+        "                out.push(pixel(u, v, " + call + "))",
+        "            }",
+        "            i += st",
+        "        }",
+        "        j += st",
+        "    }",
+        "    out",
+        "}",
+    ].join("\n") + "\n"
+}
+
+/// The whole program for `s`: Nina source with `shape`, `march`,
+/// `shadow`, `surface`, `pixel` and the compiled pixel loop, and no
+/// `Shape` in it.
+fn program(s: Shape) -> str { shape_src(s) + march_src() + surface_src(s) + pixel_src() + raster_loop_src() }
+
+/// `picture(s, v, n)` from compiled code: `jit::raster` compiles
+/// `program(s)` (once for each text) and calls its `pixel` for every
+/// cell. The result equals `picture`'s, int for int.
+fn fast_picture(s: Shape, v: View, n: int) -> [int] {
+    jit::raster(program(s), n, n, cam_args(camera(v)))!
+}
+
+// ---------------------------------------------------------------------
+// 8. Drawing
+
+/// A picture that draws itself: `s` seen through `v`, traced at `n`
+/// pixels a side by compiled code, in a square of `size` px. The value
+/// holds the shape and the view, not the pixels: `draw` makes the
+/// pixels when the page asks for the picture, and a page that shows the
+/// value shows a small tree, not forty thousand ints.
+struct Shot { s: Shape, v: View, n: int, size: px }
+
+impl Draw for Shot {
+    fn draw(self) -> [Img] { [raster(0.0px, 0.0px, self.size, self.size, self.n, fast_picture(self.s, self.v, self.n), true)] }
+}
+
+fn shot(s: Shape, v: View, n: int, size: px) -> Shot { Shot { s, v, n, size } }
+
+/// Pictures of one shape in a grid, `cols` to a row, with `gap` px
+/// between them. The first view is at the upper left.
+struct Reel { s: Shape, views: [View], cols: int, n: int, size: px, gap: px }
+
+impl Draw for Reel {
+    fn draw(self) -> [Img] {
+        let out = []
+        let pitch = self.size + self.gap
+        // one program for every view: it compiles once
+        let src = program(self.s)
+        for k in 0 .. self.views.len() {
+            let x = pitch * (k mod self.cols).to_float()
+            let y = pitch * (k ~/ self.cols).to_float()
+            out.push(raster(x, y, self.size, self.size, self.n, jit::raster(src, self.n, self.n, cam_args(camera(self.views[k])))!, true))
+        }
+        out
+    }
+}
+
+/// `s` on a turntable: `k` views a full turn apart in equal steps, the
+/// first from `yaw`, each raised `pitch` degrees, traced at `n` pixels a
+/// side and drawn `size` px wide, `cols` to a row.
+fn turntable(s: Shape, yaw: float, pitch: float, k: int, cols: int, n: int, size: px) -> Reel {
+    Reel { s, views = [view(yaw + 360.0 * i / k, pitch) for i in 0 .. k], cols, n, size, gap = 6.0px }
+}
+
+/// A small solid with every kind of node in it, for the checks.
+fn sampler() -> Shape {
+    let body = tinted(blend(egg(0.5, 0.3, 0.3), moved(ball(0.25), 0.4, 0.25, 0.0), 0.12), 0xd42a3c)
+    let nose = tinted(moved(cone(0.1, 0.25), 0.6, 0.25, 0.0), 0xf07a2a)
+    let ears = mirrored(moved(turned(rounded(brick(0.1, 0.02, 0.05), 0.02), 2, 30.0), 0.0, 0.3, 0.2))
+    let base = cut(moved(brick(0.6, 0.05, 0.6), 0.0, -0.4, 0.0), moved(ball(0.2), 0.5, -0.35, 0.5))
+    union(union(blend(body, nose, 0.03), ears), inter(base, ball(0.75)))
+}
+
+check steepest(sampler(), 5) <= 1.000001
+check march(ball(0.5), 0.0, 0.0, 3.0, 0.0, 0.0, -1.0) > 2.49
+check march(ball(0.5), 0.0, 2.0, 3.0, 0.0, 0.0, -1.0) == -1.0
+check shadow(union(ball(0.3), moved(ball(0.3), 0.48, 0.8, 0.36)), 0.0, 0.0, 0.0) == 0.0
+check paint(tinted(ball(1.0), 0x102030), 0.0, 0.0, 0.0).g == 32.0
+check pixel(ball(0.5), camera(view(0.0, 0.0)), 0.9, 0.9) == -1.0
+check surface(tinted(ball(0.5), 0xffffff), 0.0, 0.5, 0.0) == 224.0 * 65793.0
+check jit::call(shape_src(sampler()), "shape", [0.2, 0.1, 0.3])! == sdf(sampler(), 0.2, 0.1, 0.3)
+check fast_picture(sampler(), view(30.0, 20.0), 6) == picture(sampler(), view(30.0, 20.0), 6)

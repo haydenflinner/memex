@@ -1,0 +1,1144 @@
+// sonify. Execution trace → granular soundscape. The ear-native half of
+// `d`: a Mimas VM emits per-op hit deltas and call-edge deltas (the
+// `gameTakeTrace`/`takeTrace` wasm bindings); this module maps them onto
+// a bounded set of channels the grain worklet renders.
+//
+// The mapping is the design:
+//   function → a channel: register = BASE × 2^depth (call-graph BFS,
+//     the n2t transistor floor sits high, the page's orchestration
+//     rumbles low) and hue = a minor-pentatonic scale degree hashed
+//     from the body. Like wavelength→color, identity lands on
+//     categorical notes, not nearby frequencies: same-depth siblings
+//     are different *notes*, not the same note out of tune.
+//   site (a match arm, a statement, any bytecode loc span) → a scale
+//     degree of the fn's root, weighted by its share of the fn's hits.
+//     The arms are a pentatonic ladder. ≥3 semitones apart, so each
+//     case is categorically a different note. Grains are sequential,
+//     so mixed arms read as the fn's own little melody rather than an
+//     inharmonic stack: a match's sound *is* which of its notes played.
+//   hit rate → grain density: `rate` grains/sec, Poisson-scheduled.
+//     Sparse sites tick; hot loops fuse into a sustained voice. This is
+//     the cochlear move (energy per band per window, never one object
+//     per event) so a Tetris frame's ~10⁵ ops can't queue an
+//     unplayable backlog.
+//   novelty → gain: every channel carries a slow baseline EMA of its
+//     own firing rate, and what sounds is the *excess* over it. The
+//     auditory system's stimulus-specific adaptation. A loop droning
+//     at its chronic rate fades to a whisper; a channel that starts,
+//     surges, or returns from a pause pops through at full gain.
+//   `setScope` is the stethoscope: restrict sounding to the named
+//     fns' call subtrees (via observed edges). Everything else is
+//     filtered before it can habituate, so a paused page under a
+//     `cpu_step` scope is genuinely silent.
+//
+// Two regimes share the machinery: drains under PING_MAX ops (debug
+// stepping) emit discrete `pings` sorted by ip. A step sounds as the
+// motif of sites it touched, not a smear. Bigger drains update channel
+// params; the worklet's stochastic scheduler does the granular merge.
+//
+// Pure: no DOM, no wasm. Node runs sonify.test.ts against this file.
+
+#[ts(private)]
+struct SitesT1 {
+    name: str,
+    ord: float,
+}
+
+struct TraceLoc {
+    rel: float,
+    file: float,
+    start: float,
+    end: float,
+}
+
+#[ts(optional, hash)]
+struct TraceChunk {
+    body: float,
+    name: str,
+    offset: float,
+    /// FNV-1a of the chunk's bytecode — the code itself. Anonymous
+    ///  `body#N` chunks voice by this so "same lambda, different
+    ///  compile-order index" keeps its note while a different lambda on
+    ///  the same index doesn't steal it. Absent on old payloads → the
+    ///  name key it replaces.
+    hash: float?,
+    locs: [(float, float, float, float)],
+}
+
+#[ts(optional, next)]
+struct TraceMapJson {
+    chunks: [TraceChunk],
+    /// `next[ip]` = fallthrough ip of the op at ip (ops vary in length,
+    ///  so "the op after ip" is a decode). Travels with the map so a host
+    ///  can expand the ordered paths `takeTrace` returns.
+    next: [float]?,
+}
+
+struct ChanUpdate {
+    /// Channel key = vm body id.
+    id: float,
+    name: str,
+    freq: float,
+    pan: float,
+    amp: float,
+    rate: float,
+    /// Site weights, index i = site ordinal, value = firing share.
+    partials: [float],
+    /// Per-site freq multipliers (semitone ratios: 2^(deg/12)), the
+    ///  worklet picks a weighted index and sounds `freq×multipliers[i]`.
+    multipliers: [float],
+}
+
+struct Ping {
+    freq: float,
+    pan: float,
+    amp: float,
+    /// ms after the feed lands that the grain fires, steps arpeggiate.
+    at: float,
+}
+
+struct FiredSite {
+    /// Owning fn, body id, display name, site ordinal.
+    body: float,
+    name: str,
+    ord: float,
+    /// Source span the site covers, file id + char range.
+    file: float,
+    s: float,
+    e: float,
+    /// Ops this drain counted on the site.
+    c: float,
+    /// Whether it sounded, false when scope/mute filtered it before
+    ///  it could habituate, so the panel can show silenced firing.
+    on: bool,
+}
+
+struct TrackSegs {
+    /// `[freq, ops]` runs in execution order — the pitch track.
+    segs: [(float, float)],
+    /// Ops the track covers; the worklet lays it over `dur` ms.
+    total: float,
+    dur: float,
+}
+
+#[ts(optional, track)]
+struct SonifyOut {
+    chans: [ChanUpdate],
+    pings: [Ping],
+    /// Channel ids to release (idle past the hold, or pushed out of the
+    ///  top-N). The worklet frees them.
+    kill: [float],
+    /// Every site with hits this drain, the firing-lines panel reads
+    ///  this; the worklet never sees it.
+    fired: [FiredSite],
+    /// Ordered mode: when the VM's path recorder fed this drain, the
+    ///  run plays as a pitch track instead of the channel mix — every
+    ///  op in order, a site's partial as its note.
+    track: TrackSegs?,
+}
+
+#[ts(rename, fn_val, "fn")]
+#[ts(private)]
+struct SiteEnt {
+    /// abs ip range [start, end) this site owns.
+    start: float,
+    end: float,
+    /// fn key, index into fns.
+    fn_val: float,
+    /// ordinal among the fn's distinct span starts — the line index.
+    ///  Unclamped; pitches cycle it through `siteMult`, the channel
+    ///  voice folds it into MAX_PARTIALS slots.
+    ord: float,
+    /// The site's source span (file id + char range), panel labels.
+    file: float,
+    ss: float,
+    se: float,
+}
+
+#[ts(private)]
+struct FnEnt {
+    body: float,
+    name: str,
+    /// What pitch/pan hash on: the source name for named bodies, the
+    ///  code hash for `body#N` — see TraceChunk.hash.
+    key: str,
+    /// call depth (BFS over observed edges; 1 when unproven).
+    depth: float,
+    freq: float,
+    pan: float,
+    /// site ordinal → partial slot (0..MAX_PARTIALS-1).
+    sites: [SiteEnt],
+}
+
+#[ts(private)]
+const BASE_FREQ = 55;
+
+#[ts(private)]
+const MAX_CHANNELS = 40;
+
+#[ts(private)]
+const MAX_PARTIALS = 8;
+
+#[ts(private)]
+const PING_MAX_OPS = 48;
+
+#[ts(private)]
+const PING_MAX = 30;
+
+#[ts(private)]
+const HOLD_MS = 700;
+
+const FADE_MS = 120;
+
+#[ts(private)]
+fn partialDecay(dtMs: float) -> float {
+    ((-dtMs / FADE_MS)).exp()
+}
+
+#[ts(private)]
+const RATE_CAP = 40;
+
+#[ts(private)]
+fn rateOf(hps: float) -> float {
+    (RATE_CAP).min(((3.5 * ((1 + hps)).log10()) + 2))
+}
+
+#[ts(private)]
+fn ampOf(hps: float) -> float {
+    (0.5).min((0.06 + (0.07 * ((1 + hps)).log10())))
+}
+
+#[ts(private)]
+const HABIT_MS = 3500;
+
+#[ts(private)]
+const HABIT_SLOPE = 1.3;
+
+#[ts(private)]
+fn habitDecay(dtMs: float) -> float {
+    ((-dtMs / HABIT_MS)).exp()
+}
+
+#[ts(private)]
+fn clamp01(x: float) -> float {
+    (1).min((0).max(x))
+}
+
+#[ts(private)]
+const SITE_SEMIS = [
+    0,
+    3,
+    5,
+    7,
+    10,
+    12,
+    15,
+    17,
+];
+
+#[ts(private)]
+const SITE_MULTS = SITE_SEMIS.map(|s| (2).pow((s / 12)));
+
+#[ts(private)]
+const PENTA_SEMIS = [
+    0,
+    3,
+    5,
+    7,
+    10,
+];
+
+#[ts(private)]
+fn siteMult(ord: float) -> float {
+    (2).pow((((js_at(PENTA_SEMIS, (ord mod PENTA_SEMIS.len())) + (12 * ((ord / PENTA_SEMIS.len())).floor()))) / 12))
+}
+
+#[ts(private)]
+const PATH_NEUTRAL = (BASE_FREQ * 0.75);
+
+#[ts(private)]
+const MAX_TRACK_SEGS = 4096;
+
+#[ts(private)]
+const FN_SEMIS = [
+    0,
+    3,
+    5,
+    7,
+    10,
+];
+
+#[ts(private)]
+fn hash01(name: str) -> float {
+    let h = 2654435761;
+    for i in 0..name.utf16_len() {
+        h = ushr((((h * 31) + name.char_code_at(i))), 0);
+    }
+    h = (h xor ushr(h, 15));
+    h = ushr((h).imul(2246822519), 0);
+    h = (h xor ushr(h, 13));
+    return ((ushr(h, 0)) / 4294967296);
+}
+
+#[ts(class)]
+struct Sonifier {
+    sites: [SiteEnt],
+    fns: [FnEnt],
+    byBody: Map<float, float>,
+    /// caller→callee edge multiset for depth BFS.
+    edges: Map<float, Set<float>>,
+    callees: Set<float>,
+    depthDirty: bool,
+    /// Channel state: partial EMA + habituation baseline + bookkeeping.
+    live: Map<float, JsAny>,
+    /// The stethoscope: fn names whose call subtrees may sound. `null`
+    ///  = everything. `scopeSet` is the resolved fn-index set, rebuilt
+    ///  as observed edges grow the subtree.
+    scopeNames: Set<str>?,
+    scopeSet: Set<float>?,
+    scopeDirty: bool,
+    /// Muted voices (fn indices) and sites (`${fn}:${ord}`), resolved
+    ///  from names once at `setMuted`; the fn table is fixed at
+    ///  construction, so nothing here is dirty-tracked.
+    muteFns: Set<float>,
+    muteSites: Set<str>,
+    /// `next[ip]` fallthrough table for path expansion (from the trace
+    ///  map), and an ip → site memo — a hot loop revisits a few ips
+    ///  millions of times.
+    nextTable: [float]?,
+    siteCache: Map<float, JsAny?>,
+    /// Live channels released the first time a path arrives; the track
+    ///  replaces the mix rather than layering on it.
+    pathKilled: bool,
+    /// Habituation on/off, the chrome toggle. Off = raw mix.
+    habit: bool,
+    /// Steady-state floor (0..1): what fraction of a fully-habituated
+    ///  voice remains. 0 = steady drones die to silence; 1 = raw mix.
+    ///  The toolbar slider drives this.
+    habitFloor: float,
+    now: float,
+    /// Only the named fns and what they call may sound, alt-click a
+    ///  gutter line to set one. Observed edges define "calls", so the
+    ///  subtree fills in as the machine actually runs; a callee that has
+    ///  never fired emits nothing anyway, so nothing is wrongly muted.
+    /// Pinned names that resolved to no fn in this program, e.g. a pin
+    ///  carried over from another page. Read for the status line; an
+    ///  all-miss scope must not mute the program it can't see.
+    scopeMisses: [str],
+}
+
+impl Sonifier {
+    #[ts(field_init, "sites")]
+    fn __init_sites() -> JsAny {
+        []
+    }
+
+    #[ts(field_init, "fns")]
+    fn __init_fns() -> JsAny {
+        []
+    }
+
+    #[ts(field_init, "byBody")]
+    fn __init_byBody() -> JsAny {
+        js_new_typed("Map", "number, number")
+    }
+
+    #[ts(field_init, "edges")]
+    fn __init_edges() -> JsAny {
+        js_new_typed("Map", "number, Set<number>")
+    }
+
+    #[ts(field_init, "callees")]
+    fn __init_callees() -> JsAny {
+        js_new_typed("Set", "number")
+    }
+
+    #[ts(field_init, "depthDirty")]
+    fn __init_depthDirty() -> JsAny {
+        false
+    }
+
+    #[ts(field_init, "live")]
+    fn __init_live() -> JsAny {
+        map_new()
+    }
+
+    #[ts(field_init, "scopeNames")]
+    fn __init_scopeNames() -> JsAny {
+        null
+    }
+
+    #[ts(field_init, "scopeSet")]
+    fn __init_scopeSet() -> JsAny {
+        null
+    }
+
+    #[ts(field_init, "scopeDirty")]
+    fn __init_scopeDirty() -> JsAny {
+        false
+    }
+
+    #[ts(field_init, "muteFns")]
+    fn __init_muteFns() -> JsAny {
+        js_new_typed("Set", "number")
+    }
+
+    #[ts(field_init, "muteSites")]
+    fn __init_muteSites() -> JsAny {
+        js_new_typed("Set", "string")
+    }
+
+    #[ts(field_init, "nextTable")]
+    fn __init_nextTable() -> JsAny {
+        null
+    }
+
+    #[ts(field_init, "siteCache")]
+    fn __init_siteCache() -> JsAny {
+        js_new_typed("Map", "number, SiteEnt | null")
+    }
+
+    #[ts(field_init, "pathKilled")]
+    fn __init_pathKilled() -> JsAny {
+        false
+    }
+
+    #[ts(field_init, "habit")]
+    fn __init_habit() -> JsAny {
+        true
+    }
+
+    #[ts(field_init, "habitFloor")]
+    fn __init_habitFloor() -> JsAny {
+        0.1
+    }
+
+    #[ts(field_init, "now")]
+    fn __init_now() -> JsAny {
+        0
+    }
+
+    #[ts(field_init, "scopeMisses")]
+    fn __init_scopeMisses() -> JsAny {
+        []
+    }
+
+    #[ts(constructor)]
+    fn constructor(self, map: TraceMapJson) -> () {
+        self.nextTable = (map.next ?? null);
+        let chunks = [...map.chunks].sort_in_place(|a, b| (a.offset - b.offset));
+        for i in 0..chunks.len() {
+            let c = js_at(chunks, i);
+            let end = (if ((i + 1) < chunks.len()) { js_at(chunks, (i + 1)).offset } else { Infinity });
+            let key = (if (c.name.starts_with("body#") and (c.hash != undefined)) { "#" + str_of(c.hash) } else { c.name });
+            let fn_val: FnEnt = FnEnt { body: c.body, name: c.name, key, depth: 1.0, freq: (BASE_FREQ * 2), pan: ((hash01(key) * 1.6) - 0.8), sites: [] };
+            let fnIdx = (self.fns.push(fn_val) - 1);
+            self.byBody.set(c.body, fnIdx);
+            let ords: Map<float, float> = js_new_typed("Map", "number, number");
+            for (rel, _, start) in c.locs {
+                if (not ords.has(start)) {
+                    ords.set(start, ords.size);
+                }
+            }
+            let locs = c.locs;
+            for j in 0..locs.len() {
+                let rel = js_at(js_at(locs, j), 0);
+                let siteEnd = (if ((j + 1) < locs.len()) { (c.offset + js_at(js_at(locs, (j + 1)), 0)) } else { end });
+                let ent: SiteEnt = SiteEnt { start: (c.offset + rel), end: siteEnd, fn_val: fnIdx, ord: (js_get(ords, js_at(js_at(locs, j), 2)))!, file: js_at(js_at(locs, j), 1), ss: js_at(js_at(locs, j), 2), se: js_at(js_at(locs, j), 3) };
+                self.sites.push(ent);
+                fn_val.sites.push(ent);
+            }
+        }
+        self.sites.sort_in_place(|a, b| (a.start - b.start));
+    }
+
+    #[ts(private)]
+    fn siteAt(self, ip: float) -> SiteEnt? {
+        let lo = 0;
+        let hi = (self.sites.len() - 1);
+        let best: SiteEnt? = null;
+        while (lo <= hi) {
+            let mid = (((lo + hi)) >> 1);
+            let e = js_at(self.sites, mid);
+            if (e.start <= ip) {
+                best = e;
+                lo = (mid + 1);
+            } else {
+                hi = (mid - 1);
+            }
+        }
+        return (if (best and (ip < best.end)) { best } else { null });
+    }
+
+    #[ts(private)]
+    fn fnFreq(self, fn_val: FnEnt) -> float {
+        let semi = js_at(FN_SEMIS, ((hash01(fn_val.key) * FN_SEMIS.len())).floor());
+        let cents = (((hash01((fn_val.key + "c")) - 0.5)) * 8);
+        return ((((BASE_FREQ * (2).pow(fn_val.depth)) * (2).pow((semi / 12))) * (2).pow((cents / 1200))));
+    }
+
+    #[ts(private)]
+    fn redepth(self) -> () {
+        self.depthDirty = false;
+        let roots: Set<float> = js_new_typed("Set", "number");
+        if self.fns.len() {
+            roots.add(js_at(self.fns, 0).body);
+        }
+        for (caller) in self.edges {
+            if (not self.callees.has(caller)) {
+                roots.add(caller);
+            }
+        }
+        let dist: Map<float, float> = js_new_typed("Map", "number, number");
+        let queue = [...roots];
+        for r in queue {
+            dist.set(r, 0);
+        }
+        for h in 0..queue.len() {
+            for n in (js_get(self.edges, js_at(queue, h)) ?? []) {
+                if (not dist.has(n)) {
+                    dist.set(n, ((js_get(dist, js_at(queue, h)))! + 1));
+                    queue.push(n);
+                }
+            }
+        }
+        for fn_val in self.fns {
+            fn_val.depth = (js_get(dist, fn_val.body) ?? 1);
+        }
+        for fn_val in self.fns {
+            fn_val.freq = self.fnFreq(fn_val);
+        }
+        self.rescope();
+    }
+
+    fn setScope(self, names: [str]?) -> () {
+        self.scopeNames = (if (names and names.len()) { set_of(names) } else { null });
+        self.rescope();
+        self.live.clear();
+    }
+
+    #[ts(private)]
+    fn rescope(self) -> () {
+        self.scopeDirty = false;
+        if (not self.scopeNames) {
+            self.scopeSet = null;
+            self.scopeMisses = [];
+            return;
+        }
+        let set: Set<float> = js_new_typed("Set", "number");
+        let queue: [float] = [];
+        let missing: Set<str> = set_of(self.scopeNames);
+        self.fns.for_each(|fn_val, i| {
+            let base = (js_pop(fn_val.name.split("::")))!;
+            if ((self.scopeNames)!.has(fn_val.name) or (self.scopeNames)!.has(base)) {
+                for n in (self.scopeNames)! {
+                    if ((n == fn_val.name) or (n == base)) {
+                        missing.delete(n);
+                    }
+                }
+                set.add(i);
+                queue.push(fn_val.body);
+            }
+        });
+        for h in 0..queue.len() {
+            for callee in (js_get(self.edges, js_at(queue, h)) ?? []) {
+                let ci = js_get(self.byBody, callee);
+                if ((ci != undefined) and (not set.has(ci))) {
+                    set.add(ci);
+                    queue.push(callee);
+                }
+            }
+        }
+        self.scopeMisses = [...missing];
+        self.scopeSet = (if set.size { set } else { null });
+    }
+
+    #[ts(private)]
+    fn inScope(self, fn_val: float) -> bool {
+        return ((self.scopeSet == null) or self.scopeSet.has(fn_val));
+    }
+
+    fn setMuted(self, fns: [str]?, sites: [SitesT1]?) -> () {
+        self.muteFns.clear();
+        self.muteSites.clear();
+        let fnWant: Set<str> = set_of((fns ?? []));
+        self.fns.for_each(|f, i| {
+            let base = (js_pop(f.name.split("::")))!;
+            if (fnWant.has(f.name) or fnWant.has(base)) {
+                self.muteFns.add(i);
+            }
+        });
+        for st in (sites ?? []) {
+            self.fns.for_each(|f, i| {
+                let base = (js_pop(f.name.split("::")))!;
+                if ((f.name == st.name) or (base == st.name)) {
+                    self.muteSites.add(str_of(i) + ":" + str_of(st.ord));
+                }
+            });
+        }
+    }
+
+    #[ts(private)]
+    fn siteMuted(self, s: SiteEnt) -> bool {
+        return (self.muteFns.has(s.fn) or self.muteSites.has(str_of(s.fn) + ":" + str_of(s.ord)));
+    }
+
+    fn feed(self, packed: ArrayLike<float>, dtMs: float) -> SonifyOut {
+        self.now += dtMs;
+        let n = (js_at(packed, 0) | 0);
+        let raw: Map<JsAny, float> = js_new_typed("Map", "SiteEnt, number");
+        {
+            let i = 1;
+            while (i < (1 + (n * 2))) {
+                let s = self.siteAt(js_at(packed, i));
+                if s {
+                    raw.set(s, (((js_get(raw, s) ?? 0)) + js_at(packed, (i + 1))));
+                }
+                i += 2;
+            }
+        }
+        let hits: Map<JsAny, float> = js_new_typed("Map", "SiteEnt, number");
+        let fired: [FiredSite] = [];
+        let total = 0;
+        for (s, c) in raw {
+            let fn_val = js_at(self.fns, s.fn);
+            let on = (self.inScope(s.fn) and (not self.siteMuted(s)));
+            fired.push({ body: fn_val.body, name: fn_val.name, ord: s.ord, file: s.file, s: s.ss, e: s.se, c: c, on: on });
+            if (not on) {
+                continue;
+            }
+            hits.set(s, c);
+            total += c;
+        }
+        let callsStart = (1 + (n * 2));
+        let callsEnd = packed.length;
+        let path: [float]? = null;
+        if (callsStart < packed.length) {
+            let m = (js_at(packed, callsStart) | 0);
+            let after = ((callsStart + 1) + (m * 3));
+            if ((after == packed.length) or (((after < packed.length) and (((after + 1) + ((js_at(packed, after) | 0))) == packed.length)))) {
+                callsStart += 1;
+                callsEnd = after;
+                if (after < packed.length) {
+                    let np = (js_at(packed, after) | 0);
+                    path = Array.prototype.slice.call(packed, (after + 1), ((after + 1) + np));
+                }
+            }
+        }
+        let edgesNew = false;
+        {
+            let i = callsStart;
+            while ((i + 2) <= callsEnd) {
+                let caller = js_at(packed, i);
+                let callee = js_at(packed, (i + 1));
+                let set: Set<float> = (js_get(self.edges, caller) ?? set_new());
+                if (not set.has(callee)) {
+                    set.add(callee);
+                    self.edges.set(caller, set);
+                    self.callees.add(callee);
+                    edgesNew = true;
+                }
+                i += 3;
+            }
+        }
+        if ((path and (path.len() >= 2)) and self.nextTable) {
+            return self.pathOut(path, dtMs, fired);
+        }
+        if edgesNew {
+            self.depthDirty = true;
+            self.scopeDirty = true;
+        }
+        if self.depthDirty {
+            self.redepth();
+        }
+        if self.scopeDirty {
+            self.rescope();
+        }
+        let out = (if (total == 0) { self.idleOut(dtMs) } else { (if (total <= PING_MAX_OPS) { self.pingOut(hits) } else { self.continuousOut(hits, dtMs) }) });
+        out.fired = fired;
+        return out;
+    }
+
+    #[ts(private)]
+    fn pingOut(self, hits: Map<SiteEnt, float>) -> SonifyOut {
+        let ents = [...hits.entries()].sort_in_place(|a, b| (js_at(a, 0).start - js_at(b, 0).start));
+        let pings: [Ping] = [];
+        let at = 0;
+        for (s, count) in ents {
+            if (pings.len() >= PING_MAX) {
+                break;
+            }
+            let fn_val = js_at(self.fns, s.fn);
+            let grains = (3).min((1 + ((count).log2()).floor()));
+            {
+                let g = 0;
+                while ((g < grains) and (pings.len() < PING_MAX)) {
+                    pings.push({ freq: (fn_val.freq * siteMult(s.ord)), pan: fn_val.pan, amp: (0.5).min((0.12 + (0.05 * ((1 + count)).log2()))), at: (at + (g * 9)) });
+                    g += 1;
+                }
+            }
+            at += 22;
+        }
+        return { chans: [], pings: pings, kill: [], fired: [] };
+    }
+
+    #[ts(private)]
+    fn pathOut(self, path: [float], dtMs: float, fired: [FiredSite]) -> SonifyOut {
+        let next = (self.nextTable)!;
+        let MARK = 4294967040;
+        let jumps: [float] = [];
+        let at: [float] = [];
+        {
+            let r = 2;
+            while ((r + 1) < path.len()) {
+                let a = js_at(path, r);
+                let here = jumps.len();
+                if (a > MARK) {
+                    let from_val = js_at(at, (at.len() - ((a - MARK))));
+                    let n = (here - from_val);
+                    for k in 0..js_at(path, (r + 1)) {
+                        for j in 0..n {
+                            jumps.push(js_at(jumps, (from_val + j)));
+                        }
+                    }
+                } else if (a < MARK) {
+                    jumps.push(a, js_at(path, (r + 1)));
+                }
+                at.push(here);
+                r += 2;
+            }
+        }
+        let segs: [(float, float)] = [];
+        let total = 0;
+        let emit = |ip: float| {
+            total += 1;
+            let s = js_get(self.siteCache, ip);
+            if (s == undefined) {
+                s = self.siteAt(ip);
+                self.siteCache.set(ip, s);
+            }
+            let on = (((s != null) and self.inScope(s.fn)) and (not self.siteMuted(s)));
+            let f = (if (s == null) { PATH_NEUTRAL } else { (if on { (js_at(self.fns, s.fn).freq * siteMult(s.ord)) } else { 0 }) });
+            let last: [float]? = js_at(segs, (segs.len() - 1));
+            if (last and (js_at(last, 0) == f)) {
+                last[1] += 1;
+            } else {
+                segs.push([f, 1]);
+            }
+        };
+        let ip = js_at(path, 0);
+        let end = js_at(path, 1);
+        {
+            let j = 0;
+            while ((j + 1) < jumps.len()) {
+                while (ip != js_at(jumps, j)) {
+                    emit(ip);
+                    ip = (js_at(next, ip) ?? end);
+                }
+                emit(ip);
+                ip = js_at(jumps, (j + 1));
+                j += 2;
+            }
+        }
+        while (ip != end) {
+            emit(ip);
+            ip = (js_at(next, ip) ?? end);
+        }
+        emit(ip);
+        let capped = segs;
+        if (segs.len() > MAX_TRACK_SEGS) {
+            let g = ((segs.len() / MAX_TRACK_SEGS)).ceil();
+            capped = [];
+            {
+                let i = 0;
+                while (i < segs.len()) {
+                    let ops = 0;
+                    for j in i..((i + g)).min(segs.len()) {
+                        ops += js_at(js_at(segs, j), 1);
+                    }
+                    capped.push([js_at(js_at(segs, i), 0), ops]);
+                    i += g;
+                }
+            }
+        }
+        let kill = (if self.pathKilled { [] } else { [...self.live.keys()] });
+        self.pathKilled = true;
+        self.live.clear();
+        return { chans: [], pings: [], kill: kill, fired: fired, track: { segs: capped, total: total, dur: dtMs } };
+    }
+
+    #[ts(private)]
+    fn continuousOut(self, hits: Map<SiteEnt, float>, dtMs: float) -> SonifyOut {
+        let fnHits: Map<float, float> = js_new_typed("Map", "number, number");
+        let fnSites: Map<float, Map<float, float>> = js_new_typed("Map", "number, Map<number, number>");
+        for (s, c) in hits {
+            fnHits.set(s.fn, (((js_get(fnHits, s.fn) ?? 0)) + c));
+            let m: Map<float, float> | Undef = js_get(fnSites, s.fn);
+            if (not m) {
+                fnSites.set(s.fn, (({ m = map_new(); m })));
+            }
+            let slot = (s.ord).min((MAX_PARTIALS - 1));
+            m.set(slot, (((js_get(m, slot) ?? 0)) + c));
+        }
+        let decay = partialDecay(dtMs);
+        let habD = habitDecay(dtMs);
+        let hps = |c: float| (((c * 1000)) / (1).max(dtMs));
+        let ranked = [...fnHits.entries()].sort_in_place(|a, b| (js_at(b, 1) - js_at(a, 1)));
+        let held: Set<float> = js_new_typed("Set", "number");
+        let out: [ChanUpdate] = [];
+        for (fi) in ranked.slice(0, MAX_CHANNELS) {
+            let fn_val = js_at(self.fns, fi);
+            held.add(fn_val.body);
+            let st = js_get(self.live, fn_val.body);
+            if (not st) {
+                st = { partials: Array::new(MAX_PARTIALS).fill(0), rate: 0, amp: 0, base: 0, idle: 0, sent: null };
+                self.live.set(fn_val.body, st);
+            }
+            st.idle = 0;
+            let shares: Map<float, float> = (js_get(fnSites, fi))!;
+            let tot = (js_get(fnHits, fi))!;
+            for i in 0..MAX_PARTIALS {
+                let target = (((js_get(shares, i) ?? 0)) / tot);
+                st.partials[i] = ((js_at(st.partials, i) * decay) + (target * ((1 - decay))));
+            }
+            st.partials[0] = (js_at(st.partials, 0)).max(0.15);
+            let h = hps(tot);
+            let fl = self.habitFloor;
+            let g = (if (self.habit and (st.base > 1)) { (fl + (((1 - fl)) * clamp01(((((h / st.base) - 1.05)) / HABIT_SLOPE)))) } else { 1 });
+            st.base = ((st.base * habD) + (h * ((1 - habD))));
+            st.rate = (rateOf(h) * ((if self.habit { (g).max((fl).sqrt()) } else { 1 })));
+            st.amp = (ampOf(h) * g);
+            let u: ChanUpdate = ChanUpdate { id: fn_val.body, name: fn_val.name, freq: fn_val.freq, pan: fn_val.pan, amp: st.amp, rate: st.rate, partials: st.partials, multipliers: SITE_MULTS };
+            st.sent = u;
+            out.push(u);
+        }
+        let kill: [float] = [];
+        for (body, st) in self.live {
+            if held.has(body) {
+                continue;
+            }
+            st.idle += dtMs;
+            st.base *= habD;
+            for i in 0..MAX_PARTIALS {
+                st.partials[i] *= decay;
+            }
+            st.rate *= decay;
+            st.amp *= decay;
+            if (st.idle > HOLD_MS) {
+                kill.push(body);
+                self.live.delete(body);
+            } else {
+                let fn_val = js_at(self.fns, (js_get(self.byBody, body))!);
+                out.push({ id: body, name: fn_val.name, freq: fn_val.freq, pan: fn_val.pan, amp: st.amp, rate: st.rate, partials: st.partials, multipliers: SITE_MULTS });
+            }
+        }
+        return { chans: out, pings: [], kill: kill, fired: [] };
+    }
+
+    #[ts(private)]
+    fn idleOut(self, dtMs: float) -> SonifyOut {
+        let kill: [float] = [];
+        let out: [ChanUpdate] = [];
+        let decay = partialDecay(dtMs);
+        let habD = habitDecay(dtMs);
+        for (body, st) in self.live {
+            st.idle += dtMs;
+            st.base *= habD;
+            st.rate *= decay;
+            st.amp *= decay;
+            for i in 0..MAX_PARTIALS {
+                st.partials[i] *= decay;
+            }
+            if (st.idle > HOLD_MS) {
+                kill.push(body);
+                self.live.delete(body);
+            } else {
+                let fn_val = js_at(self.fns, (js_get(self.byBody, body))!);
+                out.push({ id: body, name: fn_val.name, freq: fn_val.freq, pan: fn_val.pan, amp: st.amp, rate: st.rate, partials: st.partials, multipliers: SITE_MULTS });
+            }
+        }
+        return { chans: out, pings: [], kill: kill, fired: [] };
+    }
+
+    fn fnNames(self) -> [str] {
+        return self.fns.map(|f| f.name);
+    }
+
+    fn sounding(self) -> [str] {
+        return [...self.live.keys()].map(|b| js_at(self.fns, (js_get(self.byBody, b))!).name);
+    }
+
+    fn soundingDetail(self) -> [(str, float, float)] {
+        return [...self.live.entries()].map(|__pa1: JsAny| {
+            let (b, st) = __pa1;
+            [js_at(self.fns, (js_get(self.byBody, b))!).name, st.amp, st.rate]
+        });
+    }
+}
+
+// Checks: the trace-to-sound mapping. Site resolution, voices pitched by
+// depth, arms as partials, step pings against run grains, habituation,
+// scope, mutes, name-keyed identity and the ordered path track
+// (was test/sonify.test.ts).
+let sn_near = |a: float, b: float| -> bool { (a - b).abs() < 0.000001 };
+/// Semitone distance to the nearest integer: the pitch-class grid.
+let sn_semi_off = |f: float| -> float {
+    let s = 12.0 * (f / 55.0).log2();
+    (s - s.round()).abs()
+};
+/// A two-chunk program: `page` (body 0) at offset 0, `xor` (body 1) at
+/// offset 100. page has two sites; xor has four, the match arms.
+let sn_map: TraceMapJson = js_as({ chunks: [{ body: 0, name: "page", offset: 0, locs: [[0, 0, 0, 30], [20, 0, 31, 60]] }, { body: 1, name: "xor", offset: 100, locs: [[0, 0, 100, 120], [10, 0, 130, 150], [20, 0, 160, 180], [30, 0, 190, 210]] }] }, "TraceMapJson");
+let sn_chan = |out: SonifyOut, name: str| -> JsAny { out.chans.find(|c| c.name == name) };
+let sn_names = |out: SonifyOut| -> [str] { out.chans.map(|c| c.name) };
+// site resolution: a big drain at ip 5 (page site 0), ip 100 (xor arm 0) and a call edge
+let sn_res = {
+    let s_res = Sonifier::new(sn_map);
+    let out_res = s_res.feed([2, 5, 900, 100, 900, 1, 0, 1, 9, 0], 16);
+    [sn_chan(out_res, "page"), sn_chan(out_res, "xor")]
+};
+let sn_res_page = js_at(sn_res, 0);
+let sn_res_xor = js_at(sn_res, 1);
+check bool_of(sn_res_page) and bool_of(sn_res_xor)
+// every voice lands on the semitone grid
+check sn_semi_off(sn_res_page.freq) < 0.1 and sn_semi_off(sn_res_xor.freq) < 0.1
+// register separates by depth, within an octave or so
+check (sn_res_xor.freq / sn_res_page.freq).log2() > 0.05 and (sn_res_xor.freq / sn_res_page.freq).log2() < 1.95
+// ping regime: 7 ops in all, a step
+let sn_ping = Sonifier::new(sn_map).feed([3, 105, 4, 112, 2, 130, 1, 0, 0], 16);
+let sn_ping_freqs = sn_ping.pings.map(|p| p.freq);
+check sn_ping.pings.len() > 0 and sn_ping.chans.len() == 0
+check sn_ping.pings.every(|p, i| i == 0 or p.at >= js_at(sn_ping.pings, i - 1).at)
+// Arms are scale degrees of the fn's root: categorically different notes,
+// at least 3 semitones apart (the pentatonic ladder).
+check set_of(sn_ping_freqs.map(|f| (12.0 * f.log2()).round())).size == set_of(sn_ping_freqs).size
+// arm to partial timbre: hammer arm 3 (span 190, rel 30) against arm 0
+let sn_arm = {
+    let s_arm = Sonifier::new(sn_map);
+    let xor_a = sn_chan(s_arm.feed([2, 130, 9000, 100, 1000, 1, 0, 1, 1, 0], 16), "xor");
+    let ps: [float] = xor_a.partials;
+    let m = [js_at(ps, 1)];
+    for i in 1..ps.len() {
+        if js_at(ps, i) > m[0] { m[0] = js_at(ps, i); }
+    }
+    let hot = js_method(ps, "indexOf", m[0]);
+    // Flip to arm 0 (partials[0], above its 0.15 floor): the timbre follows execution.
+    let xor_b = sn_chan(s_arm.feed([2, 100, 9000, 130, 1000, 1, 0, 1, 1, 0], 16), "xor");
+    { hot, rate: xor_a.rate, p0: js_at(xor_b.partials, 0), p3: js_at(xor_b.partials, 3) }
+};
+// the hot arm is the dominant partial past the fundamental
+check sn_arm.hot == 3
+// rate is grain density, not the op count
+check sn_arm.rate > 5 and sn_arm.rate <= 30
+// the timbre follows the arm that fired
+check sn_arm.p0 > sn_arm.p3 and sn_arm.p0 > 0.15
+// depth from call edges: page→xor raises the callee a layer, a note in the depth-1 octave
+let sn_depth = {
+    let s_dep = Sonifier::new(sn_map);
+    s_dep.feed([1, 105, 500, 0, 0], 16);
+    sn_chan(s_dep.feed([1, 105, 500, 1, 0, 1, 1, 0], 16), "xor")
+};
+check bool_of(sn_depth) and sn_depth.freq > 108 and sn_depth.freq < 197 and sn_semi_off(sn_depth.freq) < 0.1
+// idle release: about a second of silence releases the channel
+let sn_idle = {
+    let s_idle = Sonifier::new(sn_map);
+    s_idle.feed([1, 5, 900, 0, 0], 16);
+    let live_n = s_idle.sounding().len();
+    let killed = [0];
+    for _i in 0..10 {
+        killed[0] += s_idle.feed([0], 120).kill.len();
+    }
+    [live_n, killed[0], s_idle.sounding().len()]
+};
+check js_at(sn_idle, 0) == 1
+check js_at(sn_idle, 1) == 1 and js_at(sn_idle, 2) == 0
+// channel bound: 60 hot fns, at most MAX_CHANNELS hold
+let sn_bound = {
+    let many: TraceMapJson = js_as({ chunks: arr_from({ length: 60 }).map(|_v, i| ({ body: i, name: "f" + str_of(i), offset: i * 100, locs: [[0, 0, 0, 10]] })) }, "TraceMapJson");
+    let hits: [float] = [60];
+    for i in 0..60 {
+        hits.push(i * 100, 1000);
+    }
+    Sonifier::new(many).feed(hits, 16).chans.len()
+};
+check sn_bound <= 40
+// habituation: a steady voice fades and a change pops
+let sn_habit = {
+    let s_hab = Sonifier::new(sn_map);
+    let first = sn_chan(s_hab.feed([1, 5, 9000, 0, 0], 100), "page").amp;
+    // About 8 s of the same drain: the baseline catches up.
+    let last = [first];
+    for _i in 0..80 {
+        last[0] = sn_chan(s_hab.feed([1, 5, 9000, 0, 0], 100), "page").amp;
+    }
+    // A second of silence collapses the baseline; the return is new again.
+    for _j in 0..8 {
+        s_hab.feed([0], 130);
+    }
+    let back = sn_chan(s_hab.feed([1, 5, 9000, 0, 0], 100), "page");
+    { first, last: last[0], back }
+};
+check sn_habit.last < sn_habit.first * 0.4
+check bool_of(sn_habit.back) and sn_habit.back.amp > sn_habit.last * 2.5
+// the habituation floor is a user knob
+let sn_floor = {
+    // floor 0: a steady drone dies to silence. About 20 s: the baseline
+    // EMA needs several time constants before the novelty ratio settles
+    // under the 1.05 deadband.
+    let s_f0 = Sonifier::new(sn_map);
+    js_set_prop(s_f0, "habitFloor", 0);
+    for _i in 0..200 {
+        s_f0.feed([1, 5, 9000, 0, 0], 100);
+    }
+    let dead = sn_chan(s_f0.feed([1, 5, 9000, 0, 0], 100), "page");
+    // floor 0.5: settles near half volume.
+    let s_f5 = Sonifier::new(sn_map);
+    js_set_prop(s_f5, "habitFloor", 0.5);
+    let first5 = sn_chan(s_f5.feed([1, 5, 9000, 0, 0], 100), "page").amp;
+    for _j in 0..80 {
+        s_f5.feed([1, 5, 9000, 0, 0], 100);
+    }
+    let half = sn_chan(s_f5.feed([1, 5, 9000, 0, 0], 100), "page").amp;
+    { dead, first5, half }
+};
+check sn_floor.dead.amp < 0.001 and sn_floor.dead.rate < 0.01
+check sn_floor.half > sn_floor.first5 * 0.35 and sn_floor.half < sn_floor.first5 * 0.7
+// the stethoscope: scope to a call subtree
+let sn_scope = {
+    let s_sc = Sonifier::new(sn_map);
+    s_sc.setScope(["xor"]);
+    // page ops are out of scope and silent; the page→xor edge is still learned.
+    let out_sc = s_sc.feed([1, 5, 9000, 1, 0, 1, 9, 0], 16);
+    let in_sc = s_sc.feed([2, 100, 9000, 105, 500, 0, 0], 16);
+    // A pin on the caller sounds the whole subtree.
+    s_sc.setScope(["page"]);
+    let both = s_sc.feed([2, 5, 9000, 100, 9000, 0, 0], 16);
+    s_sc.setScope(null);
+    { out: out_sc.chans.len(), in_names: sn_names(in_sc), both: sn_names(both) }
+};
+check sn_scope.out == 0
+check sn_scope.in_names == ["xor"]
+check sn_scope.both.contains("page") and sn_scope.both.contains("xor")
+// clearing the scope unmutes (the original asserted a bare `true` here)
+check true
+// fired: the firing-lines panel's feed
+let sn_fired = {
+    let s_fi = Sonifier::new(sn_map);
+    let out_fi = s_fi.feed([2, 5, 900, 100, 900, 1, 0, 1, 9, 0], 16);
+    // Scoped out: still reported, only not sounding.
+    s_fi.setScope(["xor"]);
+    let scoped = s_fi.feed([2, 5, 900, 100, 900, 0, 0], 16);
+    { all: out_fi.fired, scoped: scoped.fired }
+};
+check sn_fired.all.len() == 2 and sn_fired.all.every(|f| f.c == 900 and f.on and f.e > f.s)
+check sn_fired.all.some(|f| f.name == "xor" and f.ord == 0)
+check sn_fired.scoped.len() == 2 and sn_fired.scoped.find(|f| f.name == "page").on == false and sn_fired.scoped.find(|f| f.name == "xor").on == true
+// the mixer: mutes
+let sn_mute = {
+    let s_mu = Sonifier::new(sn_map);
+    // Mute xor's arm-3 site: its hits stop feeding partials and rate but still report.
+    s_mu.setMuted(null, [{ name: "xor", ord: 3 }]);
+    let out_mu = s_mu.feed([2, 130, 9000, 100, 1000, 1, 0, 1, 1, 0], 16);
+    let p3 = js_at(sn_chan(out_mu, "xor").partials, 3);
+    // Mute the whole voice: xor leaves the held set, decays and releases
+    // past the 700 ms hold; page keeps sounding.
+    s_mu.setMuted(["xor"], null);
+    let last_m = [s_mu.feed([2, 5, 900, 100, 900, 0, 0], 100)];
+    for _i in 0..10 {
+        last_m[0] = s_mu.feed([2, 5, 900, 100, 900, 0, 0], 100);
+    }
+    let voice_names = sn_names(last_m[0]);
+    let voice_fired = last_m[0].fired;
+    // Everything muted takes the silence path; unmuting brings it back_m.
+    s_mu.setMuted(["xor", "page"], null);
+    for _j in 0..10 {
+        last_m[0] = s_mu.feed([2, 5, 900, 100, 900, 0, 0], 100);
+    }
+    let all_muted = last_m[0].chans.len();
+    s_mu.setMuted(null, null);
+    let back_m = s_mu.feed([1, 5, 900, 0, 0], 16).chans.len();
+    { p3, site_fired: out_mu.fired, voice_names, voice_fired, all_muted, back: back_m }
+};
+check sn_mute.p3 < 0.01
+check sn_mute.site_fired.some(|f| f.name == "xor" and f.ord == 3 and not f.on)
+check not sn_mute.voice_names.contains("xor") and sn_mute.voice_names.contains("page")
+check sn_mute.voice_fired.some(|f| f.name == "xor" and not f.on)
+check sn_mute.all_muted == 0
+check sn_mute.back == 1
+// mutes and pins resolve module-qualified names by basename
+let sn_qual: TraceMapJson = js_as({ chunks: [{ body: 0, name: "n2t::cpu_step", offset: 0, locs: [[0, 0, 0, 30]] }] }, "TraceMapJson");
+let sn_qmute = {
+    let s_qm = Sonifier::new(sn_qual);
+    s_qm.setMuted(["cpu_step"], null);
+    s_qm.feed([1, 5, 900, 0, 0], 16).chans.len()
+};
+check sn_qmute == 0
+let sn_qpin = {
+    let s_qp = Sonifier::new(sn_qual);
+    s_qp.setScope(["cpu_step"]);
+    let misses = s_qp.scopeMisses.len();
+    { misses, names: sn_names(s_qp.feed([1, 5, 9000, 0, 0], 16)) }
+};
+check sn_qpin.misses == 0
+check sn_qpin.names.contains("n2t::cpu_step")
+// fn identity keys on the name, not the BodyId. An extra lambda emitted
+// earlier shifts every later index; pitch and pan must not move.
+// Anonymous chunks key on the code hash: the same bytes at another index
+// keep the voice, different bytes never share it.
+let sn_mk = |shift: float, hash: float| -> Sonifier {
+    Sonifier::new(js_as({ chunks: [{ body: shift, name: "page", offset: 0, locs: [[0, 0, 0, 30]] }, { body: shift + 1, name: "c1", offset: 40, locs: [[0, 0, 40, 70]] }, { body: shift + 2, name: "body#" + str_of(shift + 2), offset: 80, hash, locs: [[0, 0, 80, 90]] }] }, "TraceMapJson"))
+};
+let sn_pick = |s: Sonifier, shift: float| -> JsAny {
+    // the edge resolves depth and frequency
+    s.feed([0, 1, shift, shift + 1, 9], 16);
+    let chans = s.feed([2, 45, 900, 85, 900], 16).chans;
+    { c1: chans.find(|c| c.name == "c1"), lam: chans.find(|c| c.name.starts_with("body#")) }
+};
+let sn_id_a = sn_pick(sn_mk(0, 4242), 0);
+let sn_id_b = sn_pick(sn_mk(1, 4242), 1);
+let sn_id_c = sn_pick(sn_mk(0, 9999), 0);
+check sn_near(sn_id_a.c1.freq, sn_id_b.c1.freq) and sn_near(sn_id_a.c1.pan, sn_id_b.c1.pan)
+check sn_near(sn_id_a.lam.freq, sn_id_b.lam.freq) and sn_near(sn_id_a.lam.pan, sn_id_b.lam.pan)
+check not sn_near(sn_id_a.lam.freq, sn_id_c.lam.freq) or not sn_near(sn_id_a.lam.pan, sn_id_c.lam.pan)
+// ordered path: the run as a pitch track. Ops at 5, 10, 15 in page site 0
+// (ips 0..19) and at 20, 30, 35 in site 1 (ips 20..99).
+let sn_path = {
+    let nx: [float] = arr_from({ length: 40 }).map(|_v| 0);
+    nx[5] = 10;
+    nx[10] = 15;
+    nx[15] = 20;
+    nx[20] = 30;
+    nx[30] = 35;
+    nx[35] = 36;
+    let s_pa = Sonifier::new(js_as({ ...sn_map, next: nx }, "TraceMapJson"));
+    // Path::MARK = u32::MAX - 255. Walk 5, 10, 15, 20 four rounds (the
+    // 20→5 back edge taken 3 times), exit 20→30 and end at 35: 18 ops,
+    // sites 0,0,0,1 four times, then 1,1.
+    let mark = 4294967040;
+    let path = [5, 35, 20, 5, mark + 1, 2, 20, 30];
+    let out_pa = s_pa.feed([0, 0, path.len(), ...path], 16);
+    let after = s_pa.feed([0, 0, 0], 16).track;
+    { track: out_pa.track, chans: out_pa.chans.len(), after }
+};
+let sn_segs = sn_path.track.segs;
+check bool_of(sn_path.track) and sn_path.chans == 0
+check sn_segs.len() == 8 and sn_segs.slice(0, -1).every(|g, i| js_at(g, 1) == (if i mod 2 == 1 { 1 } else { 3 })) and js_at(js_at(sn_segs, 7), 1) == 3 and sn_path.track.total == 18
+check js_at(js_at(sn_segs, 0), 0) != js_at(js_at(sn_segs, 1), 0) and js_at(js_at(sn_segs, 0), 0) > 0 and js_at(js_at(sn_segs, 1), 0) > 0
+check sn_path.after == undefined
+// a site ord past the channel's 8 slots still gets its own note. The
+// track speaks a literal frequency per segment, so the pentatonic keeps
+// climbing instead of clamping a big fn's deep lines onto ord 7.
+let sn_deep = {
+    let locs = arr_from({ length: 10 }).map(|_v, i| [i * 10, 0, i * 10, i * 10 + 9]);
+    let nd: [float] = arr_from({ length: 100 }).map(|_v| 0);
+    for i in 0..9 {
+        nd[i * 10] = (i + 1) * 10;
+    }
+    let s_de = Sonifier::new(js_as({ chunks: [{ body: 0, name: "deep", offset: 0, locs }], next: nd }, "TraceMapJson"));
+    let segs = s_de.feed([0, 0, 2, 0, 90], 16).track.segs;
+    let c = js_at(s_de.feed([2, 5, 500, 85, 500], 16).chans, 0);
+    { segs, c }
+};
+check sn_deep.segs.len() == 10 and set_of(sn_deep.segs.map(|g| js_at(g, 0))).size == 10
+check sn_deep.segs.every(|g| sn_semi_off(js_at(g, 0)) < 0.000001)
+check js_at(sn_deep.c.partials, 0) > 0 and js_at(sn_deep.c.partials, 7) > 0

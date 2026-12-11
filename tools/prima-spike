@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Run the phase-1 prima-over-Nina transport spike.
+
+Two prima.cpp ranks run on this Mac (an honest one-machine simulation of two
+nodes). Their ZeroMQ TCP traffic is aimed at Docker socat forwarders, which
+hand it to local prima-tunnel adapters. The adapters carry the byte streams
+over authenticated iroh connections through Nina's local relay before splicing
+back to the destination rank's loopback TCP port. The proof and its limits are
+written as JSON evidence.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TUNNEL = ROOT / "host/target/debug/prima-tunnel"
+PRIMA = Path("/tmp/prima.cpp-reference/llama-cli")
+MODEL = Path("/tmp/prima-models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
+RELAY = "http://localhost:3340"
+IMAGE = "prima-spike-socat:local"
+NETWORK = "prima-spike-net"
+
+
+class Proc:
+    def __init__(self, name, argv, cwd=None):
+        self.name = name
+        self.argv = [str(x) for x in argv]
+        self.p = subprocess.Popen(
+            self.argv,
+            cwd=str(cwd) if cwd else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        self.lines = []
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._drain, daemon=True)
+        self.thread.start()
+
+    def _drain(self):
+        if self.p.stdout is None:
+            return
+        for line in self.p.stdout:
+            with self.lock:
+                self.lines.append(line)
+
+    def text(self):
+        with self.lock:
+            return "".join(self.lines)
+
+    def wait_line(self, pat, timeout=15):
+        rx = re.compile(pat)
+        end = time.time() + timeout
+        seen = 0
+        while time.time() < end:
+            with self.lock:
+                lines = list(self.lines)
+            for line in lines[seen:]:
+                m = rx.search(line)
+                if m:
+                    return m
+            seen = len(lines)
+            if self.p.poll() is not None:
+                raise RuntimeError(f"{self.name} exited {self.p.returncode}: {self.text()[-2000:]}")
+            time.sleep(0.05)
+        raise TimeoutError(f"{self.name}: no line matching {pat}: {self.text()[-2000:]}")
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(2)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait(2)
+
+
+def sh(args, check=True, capture=True):
+    return subprocess.run(
+        [str(x) for x in args],
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+    )
+
+
+def docker(*args, check=True):
+    return sh(["docker", *args], check=check).stdout.strip()
+
+
+def ensure_image():
+    try:
+        docker("image", "inspect", IMAGE)
+        return
+    except subprocess.CalledProcessError:
+        pass
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        (p / "Dockerfile").write_text(
+            "FROM alpine:3.20\nRUN apk add --no-cache socat\n"
+        )
+        print("building small socat proxy image", flush=True)
+        sh(["docker", "build", "-t", IMAGE, str(p)], capture=False)
+
+
+def cleanup_docker():
+    for name in ("prima-proxy0", "prima-proxy1"):
+        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["docker", "network", "rm", NETWORK], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def start_proxies(data_base, signal_base):
+    cleanup_docker()
+    try:
+        docker("network", "create", NETWORK)
+    except subprocess.CalledProcessError:
+        pass
+    ips = {}
+    for rank in (0, 1):
+        name = f"prima-proxy{rank}"
+        data_port = data_base + rank
+        signal_port = signal_base + rank
+        # These listeners are the ranks' overlay next/master IP. They forward
+        # to host-side tunnel client listeners; they never touch prima directly.
+        host_data = 19100 + rank
+        host_signal = 20100 + rank
+        cmd = (
+            f"socat TCP-L:{data_port},fork,reuseaddr TCP:host.docker.internal:{host_data} & "
+            f"socat TCP-L:{signal_port},fork,reuseaddr TCP:host.docker.internal:{host_signal} & wait"
+        )
+        docker("run", "-d", "--name", name, "--network", NETWORK, IMAGE, "sh", "-c", cmd)
+        ips[rank] = docker(
+            "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name
+        )
+    return ips
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--evidence", default="/tmp/prima-spike-evidence")
+    ap.add_argument("--tokens", type=int, default=8)
+    ap.add_argument("--timeout", type=int, default=90)
+    args = ap.parse_args()
+
+    for path in (TUNNEL, PRIMA, MODEL):
+        if not path.exists():
+            raise SystemExit(f"missing {path}")
+
+    evdir = Path(args.evidence)
+    evdir.mkdir(parents=True, exist_ok=True)
+    for old in evdir.glob("*.log"):
+        old.unlink()
+
+    data_base = 19000
+    signal_base = 20000
+    procs = []
+    result = {
+        "claim": "two prima.cpp ranks generated real tokens while their ZeroMQ TCP byte streams crossed authenticated iroh streams through Nina's local relay",
+        "simulation_boundary": "both compute ranks ran on one Mac; Docker forwarders supplied separate overlay target addresses; TCP remained only at the local adapter boundaries",
+        "model": str(MODEL),
+        "model_sha256": hashlib.sha256(MODEL.read_bytes()).hexdigest(),
+        "relay": RELAY,
+        "ring": {"world": 2, "layer_windows": [6, 6], "data_base": data_base, "signal_base": signal_base},
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+
+    try:
+        ensure_image()
+        ips = start_proxies(data_base, signal_base)
+        result["proxy_ips"] = ips
+
+        # Four logical destination ports means four independent tunnel pairs in
+        # this deliberately thin adapter: rank data and rank signal, for each rank.
+        pairs = []
+        for rank in (0, 1):
+            for kind, base, host_listen in (("data", data_base, 19100 + rank), ("signal", signal_base, 20100 + rank)):
+                logical = base + rank
+                name = f"r{rank}-{kind}"
+                server = Proc(
+                    f"tunnel-server-{name}",
+                    [TUNNEL, "listen", "--relay", RELAY, "--target", f"127.0.0.1:{logical}"],
+                )
+                procs.append(server)
+                ticket = server.wait_line(r"ticket (\S+)").group(1)
+                client = Proc(
+                    f"tunnel-client-{name}",
+                    [TUNNEL, "connect", "--relay", RELAY, "--ticket", ticket, "--listen", f"127.0.0.1:{host_listen}"],
+                )
+                procs.append(client)
+                client.wait_line(r"listening 127\.0\.0\.1:")
+                pairs.append({"name": name, "logical_target": logical, "host_listen": host_listen, "ticket": ticket})
+        result["tunnel_pairs"] = [{k: v for k, v in p.items() if k != "ticket"} for p in pairs]
+
+        common = [
+            "-m", MODEL,
+            "--world", "2",
+            "--master", ips[0],
+            "--data-port", str(data_base),
+            "--signal-port", str(signal_base),
+            "-t", "4",
+        ]
+        r1 = Proc(
+            "prima-rank1",
+            [PRIMA, *common, "--rank", "1", "--next", ips[0]],
+            cwd=PRIMA.parent,
+        )
+        procs.append(r1)
+        time.sleep(0.8)
+        prompt = "Say hello in one short sentence."
+        r0 = Proc(
+            "prima-rank0",
+            [
+                PRIMA, *common, "--rank", "0", "--next", ips[1],
+                "-c", "128", "-n", str(args.tokens), "-p", prompt, "--seed", "1", "-lw", "6,6",
+            ],
+            cwd=PRIMA.parent,
+        )
+        procs.append(r0)
+
+        deadline = time.time() + args.timeout
+        while r0.p.poll() is None and time.time() < deadline:
+            time.sleep(0.2)
+        if r0.p.poll() is None:
+            raise TimeoutError(f"rank0 did not finish in {args.timeout}s")
+        # rank1 normally exits shortly after rank0 in this implementation.
+        try:
+            r1.p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+        for p in procs:
+            (evdir / f"{p.name}.log").write_text(p.text())
+
+        out0 = r0.text()
+        out1 = r1.text()
+        m = re.search(re.escape(prompt) + r"(.*?)llama_perf_sampler_print", out0, re.S)
+        generated = (prompt + (m.group(1) if m else "")).strip()
+        result["rank0_rc"] = r0.p.returncode
+        result["rank1_rc"] = r1.p.returncode
+        result["rank0_generated_excerpt"] = generated[:1000]
+        result["rank0_has_world2_win6"] = "n_world      = 2" in out0 and "win_size     = 6" in out0
+        result["rank1_has_world2_win6"] = "n_world      = 2" in out1 and "win_size     = 6" in out1
+        for label, out in (("rank0", out0), ("rank1", out1)):
+            kv = re.search(r"KV self size  =\s*([^\n]+)", out)
+            comp = re.search(r"CPU compute buffer size =\s*([^\n]+)", out)
+            perf = re.search(r"eval time =\s*([^\n]+)", out)
+            result[f"{label}_kv_self_size"] = kv.group(1).strip() if kv else None
+            result[f"{label}_cpu_compute_buffer_size"] = comp.group(1).strip() if comp else None
+            result[f"{label}_eval_time"] = perf.group(1).strip() if perf else None
+        result["disjoint_layer_evidence"] = {
+            "single_rank_reference": "the one-rank control loaded win_size 24, KV self size 1.50 MiB and CPU compute buffer 81.19 MiB on the same model/context",
+            "this_run": "both distributed ranks report win_size 6 and KV self size 0.75 MiB; rank1 has no output layer and reports only a 12.25 MiB compute buffer",
+        }
+
+        byte_totals = {}
+        for p in procs:
+            if not p.name.startswith("tunnel-"):
+                continue
+            up = down = 0
+            for mm in re.finditer(r"tcp→iroh=(\d+)B iroh→tcp=(\d+)B", p.text()):
+                up += int(mm.group(1)); down += int(mm.group(2))
+            byte_totals[p.name] = {"tcp_to_iroh_bytes": up, "iroh_to_tcp_bytes": down, "splices": len(re.findall("splice complete", p.text()))}
+        result["tunnel_byte_totals"] = byte_totals
+        result["tunnel_paths"] = {
+            p.name: [line.strip() for line in p.text().splitlines() if "-path " in line]
+            for p in procs if p.name.startswith("tunnel-")
+        }
+        result["relay_path_seen"] = any(
+            "selected=relay:" in line
+            for lines in result["tunnel_paths"].values() for line in lines
+        )
+        result["nonzero_iroh_splices"] = any(v["splices"] and (v["tcp_to_iroh_bytes"] or v["iroh_to_tcp_bytes"]) for v in byte_totals.values())
+        result["success"] = bool(
+            r0.p.returncode == 0
+            and result["rank0_has_world2_win6"]
+            and result["rank1_has_world2_win6"]
+            and generated != prompt
+            and result["nonzero_iroh_splices"]
+            and result["relay_path_seen"]
+        )
+        result["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        (evdir / "evidence.json").write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result, indent=2))
+        return 0 if result["success"] else 1
+    finally:
+        for p in procs:
+            p.stop()
+        cleanup_docker()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

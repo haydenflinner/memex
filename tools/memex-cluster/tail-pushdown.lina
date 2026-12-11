@@ -1,0 +1,916 @@
+// tools/memex-cluster/tail-pushdown.lina: `select last row from DATASET` over
+// a 2 GiB JSON file in milliseconds, with at most 64 KiB read for a normal
+// row and no scan of the file. Pure Lina: std::fs byte ranges for local
+// files, HTTP Range (206) for URLs, and a DICE-style verifying trace keyed
+// on stat(source).
+//
+// r[impl data.pushdown.tail]
+// r[verify data.pushdown.tail]
+//
+//     tools/lina run tools/memex-cluster/tail-pushdown.lina -- query "select last row from PATH" [--explain] [--json] [--cache DIR]
+//     tools/lina run tools/memex-cluster/tail-pushdown.lina -- gen PATH --bytes N [--format ndjson|array]
+//     tools/lina run tools/memex-cluster/tail-pushdown.lina -- bench PATH [--json]
+//     tools/lina run tools/memex-cluster/tail-pushdown.lina -- scan PATH
+//     tools/lina run tools/memex-cluster/tail-pushdown.lina -- --self-test
+//
+// The source has a 256-byte format sniff (`[` means a top-level JSON array,
+// anything else means NDJSON) inside the same 64 KiB first-read budget, so
+// the tail window is 65280 bytes: sniff + window <= 65536 for a normal row.
+
+use "../lib/dice_cluster";
+use std::bytes;
+use std::bytes::Bytes;
+use std::crypto;
+use std::fs;
+use std::http;
+use std::net;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+
+const TAIL_BUDGET = 65536;
+const SNIFF_LEN = 256;
+const TAIL_CHUNK = 65280;   // TAIL_BUDGET - SNIFF_LEN
+
+// ── RangeSource: one interface, two backends ────────────────────────────
+// Dep comes from tools/lib/dice_cluster.lina (BSLaC verifying-trace dep).
+
+struct RangeSource {
+    kind: str,              // "file" | "http"
+    id: str,                // path or url
+    size: int,
+    stat_hash: str,
+    deps: [Dep],
+    bytes_read: int,
+    range_requests: int,
+    head_requests: int,
+}
+
+/// mtime through `stat(1)`; std::fs has no mtime call. Returns "na" on any
+/// failure so the stat dep still has size in it.
+fn file_mtime(path: str) -> str {
+    let flag = if sys::os() == "macos" { "-f" } else { "-c" };
+    let fmt = if sys::os() == "macos" { "%m" } else { "%Y" };
+    (process::run("stat", [flag, fmt, path]) absolve |_| "").trim()
+}
+
+fn open_file_source(path: str) -> RangeSource! {
+    if !fs::is_file(path) { raise f"not a file: {path}"; }
+    let size = fs::size(path)?;
+    if size == 0 { raise f"empty file: {path}"; }
+    let stat_hash = crypto::sha256(f"file:{path}:{size}:{file_mtime(path)}");
+    RangeSource {
+        kind = "file", id = path, size, stat_hash,
+        deps = [Dep { key = f"stat({path})", hash = stat_hash }],
+        bytes_read = 0, range_requests = 0, head_requests = 0,
+    }
+}
+
+fn open_http_source(url: str) -> RangeSource! {
+    let head = http::request_bytes("HEAD", url, null)?;
+    if head.status != 200 { raise f"HEAD {url} failed with HTTP {head.status}"; }
+    if (head.headers["accept-ranges"] ?? "") != "bytes" {
+        raise f"server at {url} does not advertise Accept-Ranges: bytes";
+    }
+    let total = (head.headers["content-length"] ?? "0").to_int() ?? 0;
+    if total <= 0 { raise f"invalid Content-Length for {url}: {total}"; }
+    let stat_hash = crypto::sha256(f"http:{url}:{head.headers["etag"] ?? ""}:{head.headers["last-modified"] ?? ""}:{total}");
+    RangeSource {
+        kind = "http", id = url, size = total, stat_hash,
+        deps = [Dep { key = f"stat({url})", hash = stat_hash }],
+        bytes_read = 0, range_requests = 0, head_requests = 1,
+    }
+}
+
+fn open_source(id: str) -> RangeSource! {
+    if id.starts_with("http://") || id.starts_with("https://") {
+        return open_http_source(id);
+    }
+    open_file_source(id)
+}
+
+/// A byte-range read through the source's backend, counted and recorded
+/// as a DICE dependency `range(source, off, len) = blake3(bytes)`.
+fn read_range(src: RangeSource, off: int, len: int) -> Bytes! {
+    if len <= 0 { return bytes::zeros(0); }
+    if off < 0 || off + len > src.size {
+        raise f"read_range out of bounds: off={off} len={len} size={src.size}";
+    }
+    let body = if src.kind == "file" {
+        fs::read_range(src.id, off, len)?
+    } else {
+        let r = http::get_bytes(src.id, [f"Range: bytes={off}-{off + len - 1}"])?;
+        // A 200 here means the server ignored Range and sent the whole
+        // object; refuse it rather than pay the transfer.
+        if r.status != 206 || r.body.len() != len {
+            raise f"expected 206 with {len} bytes for bytes={off}-{off + len - 1}, got {r.status} ({r.body.len()} bytes): refusing whole-body answer";
+        }
+        r.body
+    };
+    src.range_requests += 1;
+    src.bytes_read += body.len();
+    src.deps.push(Dep { key = f"range({src.id},{off},{len})", hash = crypto::blake3_bytes(body) });
+    body
+}
+
+// ── byte-level seeker helpers (the same rules the lesson page pins) ─────
+
+fn is_ws(b: int) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+/// Last index <= i in buf holding a non-whitespace byte, or -1.
+fn prev_nonws(buf: Bytes, i: int) -> int! {
+    let j = i;
+    while j >= 0 {
+        if !is_ws(buf.get(j)?) { return j; }
+        j -= 1;
+    }
+    -1
+}
+
+/// true when buf[lo..hi) decodes as UTF-8 and parses as exactly one JSON
+/// value. `absolve` cannot change a raisable's type, so a failed parse
+/// arrives as a raised bool caught to false by the caller.
+fn try_json(buf: Bytes, lo: int, hi: int) -> bool! {
+    let t = buf.slice(lo, hi).to_utf8()?;
+    parse::from_json(t)?;
+    true
+}
+
+/// Index of the start of the last top-level array element that ends at
+/// byte q (inclusive), or -1 when no candidate in buf[0..=q] qualifies.
+///
+/// Scanning backward from an arbitrary point you cannot tell a `,` or `[`
+/// inside a string from real structure, so this trusts no candidate: every
+/// non-ws byte whose previous non-ws byte is `,` or `[` is a candidate
+/// element start, and a candidate wins only when a forward parse of
+/// candidate..q+1 yields exactly one JSON value. The first candidate that
+/// parses, walking down from q, is the true element start: anything
+/// shorter is a suffix inside a string or a bracket pair and either fails
+/// the parse or fails the boundary check.
+fn array_elem_start(buf: Bytes, q: int) -> int! {
+    let p = prev_nonws(buf, q)?;
+    while p > 0 {
+        let pb = prev_nonws(buf, p - 1)?;
+        if pb < 0 { return -1; }
+        let b = buf.get(pb)?;
+        if (b == 44 || b == 91) && (try_json(buf, p, q + 1) absolve |_| false) { return p; }
+        p = pb;
+    }
+    -1
+}
+
+// ── the backward seeker ─────────────────────────────────────────────────
+
+struct Hit { off: int, len: int, text: str, value: Value }
+
+fn make_hit(lo: int, s: int, e: int, buf: Bytes) -> Hit! {
+    let text = buf.slice(s, e).to_utf8()?;
+    Hit {
+        off = lo + s, len = e - s, text,
+        value = parse::from_json(text) absolve |_| Value::Null,
+    }
+}
+
+/// Last n rows of an NDJSON source. The window doubles until every asked
+/// row fits or the file start is reached.
+fn tail_seek_ndjson(src: RangeSource, n: int, chunk: int) -> [Hit]! {
+    let win = if chunk < src.size { chunk } else { src.size };
+    loop {
+        let lo = if src.size - win > 0 { src.size - win } else { 0 };
+        let buf = read_range(src, lo, src.size - lo)?;
+        let q = prev_nonws(buf, buf.len() - 1)?;
+        if q < 0 {
+            if lo > 0 { win = win * 2; continue; }
+            raise "no rows: the source is only whitespace";
+        }
+        let hits: [Hit] = [];
+        let row_end = q + 1;         // exclusive, in buf
+        let grew = false;
+        for _k in n {
+            // row start = byte after the last '\n' before row_end
+            let j = row_end - 1;
+            while j >= 0 && buf.get(j)? != 10 { j -= 1; }
+            let s = if j >= 0 { j + 1 } else if lo > 0 { grew = true; break; } else { 0 };
+            hits.push(make_hit(lo, s, row_end, buf)?);
+            if hits.len() == n { break; }
+            if s == 0 { break; }     // the file holds fewer than n rows
+            let q2 = prev_nonws(buf, j - 1)?;
+            if q2 < 0 {
+                if lo > 0 { grew = true; break; }
+                break;               // earlier bytes are all whitespace
+            }
+            row_end = q2 + 1;
+        }
+        if grew {
+            if lo == 0 { raise "row longer than the file"; }
+            win = win * 2; continue;
+        }
+        // hits were collected newest first; put them back in file order
+        let out: [Hit] = [];
+        let i = hits.len();
+        while i > 0 { i -= 1; out.push(hits[i]); }
+        return out;
+    }
+}
+
+/// Last n rows of a top-level JSON array. Same doubling window; each
+/// candidate element boundary is proved by a forward parse.
+fn tail_seek_array(src: RangeSource, n: int, chunk: int) -> [Hit]! {
+    let win = if chunk < src.size { chunk } else { src.size };
+    loop {
+        let lo = if src.size - win > 0 { src.size - win } else { 0 };
+        let buf = read_range(src, lo, src.size - lo)?;
+        let close = prev_nonws(buf, buf.len() - 1)?;
+        if close < 0 {
+            if lo > 0 { win = win * 2; continue; }
+            raise "no rows: the source is only whitespace";
+        }
+        if buf.get(close)? != 93 {
+            raise "array-form source does not end with ']'";
+        }
+        let hits: [Hit] = [];
+        let limit = close - 1;       // elements live below the closing ']'
+        let incomplete = false;
+        for _k in n {
+            let q = prev_nonws(buf, limit)?;
+            if q <= 0 || buf.get(q)? == 91 {
+                // no element can end on the opening '[' itself
+                if hits.len() == 0 { raise "empty array: no rows"; }
+                break;               // fewer than n elements exist
+            }
+            let p = array_elem_start(buf, q)?;
+            if p < 0 {
+                incomplete = true; break;   // boundary is below the window
+            }
+            hits.push(make_hit(lo, p, q + 1, buf)?);
+            if hits.len() == n { break; }
+            limit = prev_nonws(buf, p - 1)? - 1;   // cross the ',' or '['
+            if limit < -1 { break; }
+        }
+        if incomplete {
+            if lo == 0 { raise "malformed array: no element boundary found"; }
+            win = win * 2; continue;
+        }
+        let out: [Hit] = [];
+        let i = hits.len();
+        while i > 0 { i -= 1; out.push(hits[i]); }
+        return out;
+    }
+}
+
+/// Format from the first non-whitespace byte: `[` is a top-level array,
+/// anything else is NDJSON.
+fn sniff_format(src: RangeSource) -> str! {
+    let head = read_range(src, 0, if src.size < SNIFF_LEN { src.size } else { SNIFF_LEN })?;
+    let i = 0;
+    while i < head.len() && is_ws(head.get(i)?) { i += 1; }
+    if i < head.len() && head.get(i)? == 91 { return "array"; }
+    "ndjson"
+}
+
+/// `Last(n)` pushed into the tail of a random-access source.
+fn tail_seek(src: RangeSource, n: int) -> [Hit]! {
+    let format = sniff_format(src)?;
+    if format == "array" { return tail_seek_array(src, n, TAIL_CHUNK); }
+    tail_seek_ndjson(src, n, TAIL_CHUNK)
+}
+
+// ── query front end and planner ─────────────────────────────────────────
+
+struct Query { n: int, source: str }
+
+fn parse_query(text: str) -> Query! {
+    let m = regex::captures(
+        "^(?i)select\\s+last\\s+(?:(\\d+)\\s+)?rows?\\s+from\\s+(.+)$",
+        text.trim(),
+    ) absolve |_| [];
+    if m.len() < 3 {
+        raise f"unsupported query: {text}. Supported: select last row from <path-or-url>; select last <n> rows from <path-or-url>";
+    }
+    let n = if m.len() > 1 && m[1] != "" { (m[1].to_int() ?? -1) } else { 1 };
+    if n < 1 { raise f"unsupported query: {text}. Row count must be a positive integer"; }
+    let src = m[2].trim();
+    if src.len() >= 2 && ((src.starts_with("\"") && src.ends_with("\"")) || (src.starts_with("'") && src.ends_with("'"))) {
+        src = src.slice(1, src.len() - 1);
+    }
+    if src == "" { raise f"unsupported query: {text}. No source path or URL after FROM"; }
+    Query { n, source = src }
+}
+
+fn explain(q: Query, size: int) -> str {
+    let l = f"  logical:  Scan({q.source}) -> Last({q.n})";
+    let lc = f"            cost = scan whole file = {size} bytes";
+    let r = f"  rewrite:  Last({q.n}) over Scan(random-access source) => TailSeek";
+    let p = f"  physical: TailSeek({q.source}, budget = {TAIL_BUDGET} B)";
+    let pc = f"            cost = one chunk = {TAIL_BUDGET} bytes (256 sniff + {TAIL_CHUNK} window); doubles only while a row is longer than the window";
+    f"{l}\n{lc}\n{r}\n{p}\n{pc}"
+}
+
+// ── DICE trace (Build Systems a la Carte 4.3) ───────────────────────────
+// Trace comes from tools/lib/dice_cluster.lina: (key, groups: [[Dep]],
+// result, v_computed, v_verified). A trace here records the stat dep first
+// — it gates the answer — then one group per range read, in read order. A
+// repeated query whose stat hash is unchanged answers from the trace with
+// 0 data bytes read. The range deps stay recorded for audit; re-verifying
+// them would cost the reads the trace exists to skip. v_computed /
+// v_verified stay 0: versions belong to the cluster's input map, and a
+// file trace re-checks the stat hash instead.
+
+fn trace_path(dir: str, key: str) -> str {
+    f"{dir}/tail-{crypto::sha256(key)}.json"
+}
+
+fn trace_load(dir: str, key: str) -> Trace? {
+    let p = trace_path(dir, key);
+    let raw = fs::read(p) absolve |_| "";
+    if raw == "" { return null; }
+    let v = parse::from_json(raw) absolve |_| Value::Null;
+    if v.get("key").str_or("") != key { return null; }
+    let groups: [[Dep]] = [];
+    for g in v.get("groups").as_array() ?? [] {
+        let deps: [Dep] = [];
+        for d in g.as_array() ?? [] {
+            deps.push(Dep { key = d.get("key").str_or(""), hash = d.get("hash").str_or("") });
+        }
+        groups.push(deps);
+    }
+    Trace {
+        key, groups,
+        result = v.get("result").str_or(""),
+        v_computed = v.get("v_computed").int_or(0),
+        v_verified = v.get("v_verified").int_or(0),
+    }
+}
+
+fn trace_valid(t: Trace, stat_hash: str) -> bool {
+    for g in t.groups {
+        for d in g {
+            if d.key.starts_with("stat(") { return d.hash == stat_hash; }
+        }
+    }
+    false
+}
+
+fn trace_store(dir: str, t: Trace) -> ()! {
+    let groups: [Value] = [];
+    for g in t.groups {
+        let deps: [Value] = [];
+        for d in g {
+            deps.push(Value::Object({"key": Value::String(d.key), "hash": Value::String(d.hash)}));
+        }
+        groups.push(Value::Array(deps));
+    }
+    let v = Value::Object({
+        "key": Value::String(t.key),
+        "groups": Value::Array(groups),
+        "result": Value::String(t.result),
+        "v_computed": Value::Number(t.v_computed.to_float()),
+        "v_verified": Value::Number(t.v_verified.to_float()),
+    });
+    fs::write(trace_path(dir, t.key), parse::to_json(v)?)?;
+}
+
+// ── query execution ─────────────────────────────────────────────────────
+
+struct Answer {
+    rows: [Hit],
+    bytes_read: int,
+    range_requests: int,
+    file_bytes: int,
+    cache_hit: bool,
+    wall_ms: int,
+}
+
+#[scans]
+fn run_query(q: Query, cache_dir: str?) -> Answer! {
+    let t0 = time::now_ms();
+    let src = open_source(q.source)?;
+    let key = f"tail({q.source},{q.n})";
+    if cache_dir != null {
+        let t = trace_load(cache_dir, key);
+        if t != null && trace_valid(t, src.stat_hash) {
+            let tr = t;
+            let res = parse::from_json(tr.result) absolve |_| Value::Null;
+            let row_text = res.get("row").str_or("");
+            let hit = Hit {
+                off = res.get("offset").int_or(0),
+                len = res.get("row_bytes").int_or(0),
+                text = row_text,
+                value = parse::from_json(row_text) absolve |_| Value::Null,
+            };
+            return Answer {
+                rows = [hit], bytes_read = 0, range_requests = 0,
+                file_bytes = src.size, cache_hit = true,
+                wall_ms = time::now_ms() - t0,
+            };
+        }
+    }
+    let hits = tail_seek(src, q.n)?;
+    if cache_dir != null && hits.len() > 0 {
+        let last = hits[hits.len() - 1];
+        let res: {Value} = dict::new();
+        res["row"] = Value::String(last.text);
+        res["offset"] = Value::Number(last.off.to_float());
+        res["row_bytes"] = Value::Number(last.len.to_float());
+        // stat goes in its own group: it is checked before any range dep
+        let groups: [[Dep]] = [];
+        let rest: [Dep] = [];
+        for d in src.deps {
+            if d.key.starts_with("stat(") { groups.push([d]); }
+            else { rest.push(d); }
+        }
+        for d in rest { groups.push([d]); }
+        let res_json = parse::to_json(Value::Object(res)) absolve |_| "{}";
+        trace_store(cache_dir, Trace { key, groups, result = res_json, v_computed = 0, v_verified = 0 }) absolve |e| {
+            sys::eprint(f"trace store failed: {e}");
+        };
+    }
+    Answer {
+        rows = hits,
+        bytes_read = src.bytes_read,
+        range_requests = src.range_requests,
+        file_bytes = src.size,
+        cache_hit = false,
+        wall_ms = time::now_ms() - t0,
+    }
+}
+
+fn answer_json(_q: Query, a: Answer) -> str {
+    let rows: [Value] = [];
+    for h in a.rows {
+        rows.push(Value::Object({
+            "row": Value::String(h.text),
+            "offset": Value::Number(h.off.to_float()),
+            "row_bytes": Value::Number(h.len.to_float()),
+        }));
+    }
+    let v = Value::Object({
+        "rows": Value::Array(rows),
+        "row": if a.rows.len() > 0 { Value::String(a.rows[a.rows.len() - 1].text) } else { Value::Null },
+        "offset": if a.rows.len() > 0 { Value::Number(a.rows[a.rows.len() - 1].off.to_float()) } else { Value::Null },
+        "row_bytes": if a.rows.len() > 0 { Value::Number(a.rows[a.rows.len() - 1].len.to_float()) } else { Value::Null },
+        "file_bytes": Value::Number(a.file_bytes.to_float()),
+        "bytes_read": Value::Number(a.bytes_read.to_float()),
+        "range_requests": Value::Number(a.range_requests.to_float()),
+        "wall_ms": Value::Number(a.wall_ms.to_float()),
+        "cache_hit": Value::Bool(a.cache_hit),
+        "format": Value::String("json"),
+    });
+    parse::to_json(v) absolve |_| "{}"
+}
+
+// ── dataset generator ───────────────────────────────────────────────────
+
+fn gen_row(tag: str, i: int, last: bool) -> str {
+    let kind = ["metric", "event", "span", "log"][i mod 4];
+    let msg = "m".repeat(24 + (i mod 5) * 41);
+    let id = if last { "evt-LAST-00000001" } else { f"evt-{tag}-{i}" };
+    f"{{\"id\":\"{id}\",\"ts\":\"2026-12-11T{(10 + i mod 12)}:{(i mod 60)}:{(i mod 60)}.{(i mod 1000)}Z\",\"kind\":\"{kind}\",\"user\":\"u{(i mod 97)}\",\"value\":{i * 137 + i mod 7}.5,\"ok\":{(i mod 3) != 0},\"msg\":\"{msg}\",\"attrs\":{{\"region\":\"us-east\",\"az\":{(i mod 3) + 1},\"retry\":{(i mod 2) != 0}}},\"tags\":[\"nina\",\"cluster\",\"r{(i mod 9)}\"]}}"
+}
+
+fn gen_dataset(path: str, want: int, format: str) -> ()! {
+    // one block of a few MiB, appended with a per-block tag until the file
+    // reaches the target, then a final block with unique ids and a unique
+    // last row
+    let parts: [str] = [];
+    for i in 12000 { parts.push(gen_row("{{B}}", i, false)); }
+    let block_text = parts.join(if format == "array" { ",\n" } else { "\n" });
+    let nl = if format == "array" { ",\n" } else { "\n" };
+    if format == "array" {
+        fs::write(path, "[\n")?;
+    } else {
+        fs::write(path, "")?;
+    }
+    let size = 0;
+    let b = 0;
+    let first = format == "ndjson";
+    while size < want {
+        let body = block_text.replace("{{B}}", f"{b}");
+        let sep = if first || b == 0 { "" } else { nl };
+        let chunk = f"{sep}{body}{if format == "array" { "" } else { nl }}";
+        let data = bytes::from_utf8(chunk);
+        fs::append_bytes(path, data)?;
+        size += data.len();
+        b += 1;
+    }
+    // final block: unique ids so the last row is unique
+    let fin: [str] = [];
+    for i in 400 { fin.push(gen_row("final", 900000 + i, false)); }
+    fin.push(gen_row("final", 999999, true));
+    let tail_sep = if format == "array" { ",\n" } else { "" };
+    let tail_end = if format == "array" { "\n]\n" } else { "\n" };
+    fs::append_bytes(path, bytes::from_utf8(f"{tail_sep}{fin.join(nl)}{tail_end}"))?;
+    let real = fs::size(path)?;
+    print(f"gen {path}: {real} bytes ({b} blocks + final, format {format})");
+}
+
+// ── streaming baseline: count newlines over the whole file ──────────────
+
+fn scan_file(path: str) -> ()! {
+    let size = fs::size(path)?;
+    let nl = bytes::from_utf8("\n");
+    let t0 = time::now_ms();
+    let off = 0;
+    let count = 0;
+    let chunk = 4 * 1024 * 1024;
+    while off < size {
+        let want = if size - off < chunk { size - off } else { chunk };
+        let buf = fs::read_range(path, off, want)?;
+        let p = buf.find(nl);
+        while p >= 0 {
+            count += 1;
+            p = buf.find(nl, p + 1);
+        }
+        off += buf.len();
+    }
+    let ms = time::now_ms() - t0;
+    let mb = size.to_float() / 1048576.0;
+    print(f"scan {path}: {count} newlines, {size} bytes, {ms} ms ({(mb / (ms.to_float() / 1000.0)).to_int()} MiB/s)");
+}
+
+// ── self-test ───────────────────────────────────────────────────────────
+
+struct Checks { passed: int, failed: [str] }
+
+fn expect(t: Checks, what: str, ok: bool, detail: str) {
+    if ok { t.passed += 1; } else { t.failed.push(f"{what}: {detail}"); }
+}
+
+fn write_tmp(dir: str, name: str, text: str) -> str! {
+    let p = f"{dir}/{name}";
+    fs::write(p, text)?;
+    p
+}
+
+fn last_row_of(path: str) -> Hit! {
+    let src = open_source(path)?;
+    let hits = tail_seek(src, 1)?;
+    if hits.len() == 0 { raise "no row"; }
+    hits[hits.len() - 1]
+}
+
+fn last_rows_of(path: str, n: int) -> [Hit]! {
+    let src = open_source(path)?;
+    tail_seek(src, n)
+}
+
+/// "" on success, the error text otherwise.
+fn last_row_err(path: str) -> str {
+    let r = last_row_of(path) absolve |e| Hit { off = -1, len = 0, text = f"{e}", value = Value::Null };
+    if r.off < 0 { return r.text; }
+    ""
+}
+
+fn open_err(id: str) -> str {
+    let r = open_source(id) absolve |e| RangeSource {
+        kind = "err", id = "", size = -1, stat_hash = f"{e}",
+        deps = [], bytes_read = 0, range_requests = 0, head_requests = 0,
+    };
+    if r.size < 0 { return r.stat_hash; }
+    ""
+}
+
+fn query_err(text: str) -> str {
+    let q = parse_query(text) absolve |e| Query { n = -1, source = f"{e}" };
+    if q.n < 0 { return q.source; }
+    ""
+}
+
+#[scans]
+fn test_ndjson_edges(t: Checks, dir: str) -> ()! {
+    let w = "ndjson edge cases";
+    // plain, trailing newline
+    let p1 = write_tmp(dir, "a.ndjson", "{\"a\":1}\n{\"b\":2}\n")?;
+    expect(t, w, (last_row_of(p1)?).text == "{\"b\":2}", "trailing newline");
+    // no trailing newline
+    let p2 = write_tmp(dir, "b.ndjson", "{\"a\":1}\n{\"b\":2}")?;
+    expect(t, w, (last_row_of(p2)?).text == "{\"b\":2}", "no trailing newline");
+    // CRLF
+    let p3 = write_tmp(dir, "c.ndjson", "{\"a\":1}\r\n{\"b\":2}\r\n")?;
+    expect(t, w, (last_row_of(p3)?).text == "{\"b\":2}", "crlf");
+    // trailing whitespace
+    let p4 = write_tmp(dir, "d.ndjson", "{\"a\":1}\n{\"b\":2}   \n\t ")?;
+    expect(t, w, (last_row_of(p4)?).text == "{\"b\":2}", "trailing whitespace");
+    // one row, no newline at all
+    let p5 = write_tmp(dir, "e.ndjson", "{\"only\":true}")?;
+    expect(t, w, (last_row_of(p5)?).text == "{\"only\":true}", "single row");
+    // a row longer than the window forces growth (small chunk via src reuse)
+    let long_row = f"{{\"pad\":\"{"p".repeat(700)}\",\"id\":9}}";
+    let p6 = write_tmp(dir, "f.ndjson", f"{{\"a\":1}}\n{long_row}\n")?;
+    let src6 = open_source(p6)?;
+    let h6 = tail_seek_ndjson(src6, 1, 128)?;
+    expect(t, w, h6.len() == 1 && h6[0].text == long_row, "row longer than chunk");
+    expect(t, w, src6.range_requests > 1, f"window grew: {src6.range_requests} reads");
+    // file smaller than one chunk
+    let p7 = write_tmp(dir, "g.ndjson", "{\"s\":1}\n")?;
+    expect(t, w, (last_row_of(p7)?).text == "{\"s\":1}", "smaller than chunk");
+    // empty file -> clear error, no crash
+    let p8 = write_tmp(dir, "h.ndjson", "")?;
+    let e8 = last_row_err(p8);
+    expect(t, w, e8.contains("empty"), f"empty file error: {e8}");
+    // whitespace only -> clear error
+    let p9 = write_tmp(dir, "i.ndjson", "   \n\t  \n")?;
+    let e9 = last_row_err(p9);
+    expect(t, w, e9.contains("whitespace"), f"whitespace file error: {e9}");
+    // multi-byte UTF-8 cut by a chunk edge: seek must work on bytes
+    let urow = f"{{\"name\":\"héllo-wörld-{"é".repeat(60)}\",\"k\":1}}";
+    let p10 = write_tmp(dir, "j.ndjson", f"{urow}\n{{\"z\":2}}\n")?;
+    let src10 = open_source(p10)?;
+    let h10 = tail_seek_ndjson(src10, 1, 64)?;
+    expect(t, w, h10[0].text == "{\"z\":2}", "utf-8 row after cut");
+    let h10b = tail_seek_ndjson(open_source(p10)?, 2, 64)?;
+    expect(t, w, h10b[0].text == urow, f"utf-8 row itself");
+    // last n rows, file order, fewer than n available
+    let p11 = write_tmp(dir, "k.ndjson", "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n")?;
+    let h11 = last_rows_of(p11, 2)?;
+    expect(t, w, h11.len() == 2 && h11[0].text == "{\"b\":2}" && h11[1].text == "{\"c\":3}", "last 2 rows");
+    let h11b = last_rows_of(p11, 9)?;
+    expect(t, w, h11b.len() == 3 && h11b[0].text == "{\"a\":1}", "fewer than n rows");
+    // an NDJSON row that is itself a JSON array
+    let p12 = write_tmp(dir, "l.ndjson", "{\"a\":1}\n[1,2,3]\n")?;
+    expect(t, w, (last_row_of(p12)?).text == "[1,2,3]", "ndjson row can be an array");
+}
+
+#[scans]
+fn test_array_edges(t: Checks, dir: str) -> ()! {
+    let w = "array edge cases";
+    // one line
+    let p1 = write_tmp(dir, "a.json", "[{\"a\":1},{\"b\":2}]")?;
+    expect(t, w, (last_row_of(p1)?).text == "{\"b\":2}", "one-line array");
+    // pretty printed
+    let p2 = write_tmp(dir, "b.json", "[\n  {\n    \"a\": 1\n  },\n  {\n    \"b\": 2\n  }\n]\n")?;
+    expect(t, w, (last_row_of(p2)?).text == "{\n    \"b\": 2\n  }", f"pretty array: {(last_row_of(p2)?).text}");
+    // strings holding brackets, commas, quotes and escaped quotes
+    let tricky = "{\"s\":\"a, ]}\\\"}x[\",\"n\":5}";
+    let p3 = write_tmp(dir, "c.json", f"[{{\"a\":1}}, {tricky} ]")?;
+    expect(t, w, (last_row_of(p3)?).text == tricky, f"string-tricky row: {(last_row_of(p3)?).text}");
+    // a long row forces window growth
+    let long_obj = f"{{\"pad\":\"{"p".repeat(700)}\",\"id\":9}}";
+    let p4 = write_tmp(dir, "d.json", f"[{{\"a\":1}}, {long_obj}]")?;
+    let src4 = open_source(p4)?;
+    let h4 = tail_seek_array(src4, 1, 128)?;
+    expect(t, w, h4.len() == 1 && h4[0].text == long_obj, "array row longer than chunk");
+    // nested last element
+    let p5 = write_tmp(dir, "e.json", "[[1,2],[3,4]]")?;
+    expect(t, w, (last_row_of(p5)?).text == "[3,4]", "nested array row");
+    // scalar last elements still resolve to the whole element, not a suffix
+    let p6 = write_tmp(dir, "f.json", "[12, 3456]")?;
+    expect(t, w, (last_row_of(p6)?).text == "3456", "scalar suffix safety");
+    // empty array -> clear error
+    let p7 = write_tmp(dir, "g.json", "[\n  \n]")?;
+    let e7 = last_row_err(p7);
+    expect(t, w, e7.contains("empty"), f"empty array error: {e7}");
+    // last n elements
+    let p8 = write_tmp(dir, "h.json", "[{\"a\":1}, {\"b\":2}, {\"c\":3}]")?;
+    let h8 = last_rows_of(p8, 2)?;
+    expect(t, w, h8.len() == 2 && h8[0].text == "{\"b\":2}" && h8[1].text == "{\"c\":3}", "array last 2");
+    // a pretty array whose last element spans more than one window
+    let p9 = write_tmp(dir, "i.json", f"[\n{{\n\"a\":1\n}},\n{{\n\"pad\":\"{"p".repeat(300)}\"\n}}\n]")?;
+    let src9 = open_source(p9)?;
+    let h9 = tail_seek_array(src9, 1, 96)?;
+    expect(t, w, h9[0].text.contains("\"pad\""), "array window regrowth");
+    // a file that starts with '[' but the tail has no ']' is malformed
+    let p10 = write_tmp(dir, "j.json", "[{\"a\":1}, {\"b\":2}")?;
+    let e10 = last_row_err(p10);
+    expect(t, w, e10 != "", "unterminated array raises");
+}
+
+#[scans]
+fn test_http_backend(t: Checks, dir: str) -> ()! {
+    let w = "http backend";
+    let body = "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n";
+    let _p = write_tmp(dir, "remote.ndjson", body)?;
+    let _arr = write_tmp(dir, "remote.json", "[{\"a\":1}, {\"s\":\"x, ]}\"}, {\"c\":3}]\n")?;
+    let srv = http::serve_dir(dir)?;
+    let src = open_source(f"{srv.url}/remote.ndjson")?;
+    let hits = tail_seek(src, 1)?;
+    let src2 = open_source(f"{srv.url}/remote.json")?;
+    let hits2 = tail_seek(src2, 1)?;
+    let served = http::served(srv);
+    http::stop(srv) absolve |_| {};
+    let ranges = 0;
+    let full_gets = 0;
+    let bytes_sent = 0;
+    for q in served {
+        if q.status == 206 { ranges += 1; }
+        if q.method == "GET" && q.status == 200 { full_gets += 1; }
+        bytes_sent += q.bytes;
+    }
+    expect(t, w, hits[0].text == "{\"c\":3}", "http last row");
+    expect(t, w, hits2[0].text == "{\"c\":3}", "http array last row");
+    expect(t, w, full_gets == 0, f"server sent {full_gets} whole-file GETs");
+    expect(t, w, ranges >= 2, f"range requests on wire: {ranges}");
+    expect(t, w, bytes_sent <= src.bytes_read + src2.bytes_read + 4096, f"wire bytes {bytes_sent}");
+    // a server that answers 200 to a Range request must be refused
+    let port = net::free_port()?;
+    let spawn_err = "";
+    // the runner: $LINA when a cluster node set it, else this worktree's
+    let lina = sys::env("LINA") ?? "tools/lina";
+    let child = process::spawn(
+        lina,
+        ["run", sys::file(), "--", "mock200", f"{port}", "4"],
+        SpawnOpts::new().detached(true),
+    ) absolve |err| {
+        spawn_err = f"{err}";
+        Child { id = -1 }
+    };
+    if child.id < 0 {
+        expect(t, w, false, f"could not spawn mock200 helper: {spawn_err}");
+        return;
+    }
+    let up = false;
+    for _i in 50 {
+        if net::tcp_reachable("127.0.0.1", port, 200) { up = true; break; }
+        time::sleep_ms(100);
+    }
+    // the mock advertises Accept-Ranges on HEAD but answers 200 to every
+    // GET, so the failure must come from the range-read refusal
+    let e = last_row_err(f"http://127.0.0.1:{port}/x");
+    expect(t, w, up, "mock200 came up");
+    expect(t, w, e.contains("refusing whole-body"), f"200 whole-body refused: {e}");
+    child_kill_ignore(child);
+}
+
+fn child_kill_ignore(c: Child) {
+    c.kill(null) absolve |_| {};
+}
+
+#[scans]
+fn test_trace(t: Checks, dir: str) -> ()! {
+    let w = "dice trace";
+    let p = write_tmp(dir, "tr.ndjson", "{\"a\":1}\n{\"b\":2}\n")?;
+    let cache = f"{dir}/cache";
+    fs::make_dir(cache)?;
+    let a1 = run_query(Query { n = 1, source = p }, cache)?;
+    let a2 = run_query(Query { n = 1, source = p }, cache)?;
+    expect(t, w, !a1.cache_hit && a2.cache_hit, "second query hits the trace");
+    expect(t, w, a2.bytes_read == 0 && a2.range_requests == 0, f"hit read {a2.bytes_read} bytes");
+    expect(t, w, a2.rows[0].text == "{\"b\":2}", "hit returns the row");
+    // append invalidates: stat hash changes, the seek runs again
+    fs::append_bytes(p, bytes::from_utf8("{\"d\":4}\n"))?;
+    let a3 = run_query(Query { n = 1, source = p }, cache)?;
+    expect(t, w, !a3.cache_hit && a3.rows[0].text == "{\"d\":4}", "append invalidates");
+}
+
+fn test_query_parse(t: Checks) {
+    let w = "query front end";
+    let q1 = parse_query("select last row from data.json") absolve |_| Query { n = -1, source = "" };
+    expect(t, w, q1.n == 1 && q1.source == "data.json", "select last row");
+    let q2 = parse_query("SELECT LAST 3 ROWS FROM \"/tmp/x y.ndjson\"") absolve |_| Query { n = -1, source = "" };
+    expect(t, w, q2.n == 3 && q2.source == "/tmp/x y.ndjson", f"case + quotes: {q2.n} {q2.source}");
+    let q3 = parse_query("select last row from 'a b.json'") absolve |_| Query { n = -1, source = "" };
+    expect(t, w, q3.source == "a b.json", "single quotes");
+    let bad = query_err("delete from x");
+    expect(t, w, bad.contains("Supported"), f"error names supported grammar: {bad}");
+    let bad2 = query_err("select last 0 rows from x");
+    expect(t, w, bad2.contains("positive"), f"n must be positive: {bad2}");
+}
+
+fn run_self_test() -> ()! {
+    let dir = fs::mkdtemp("tail-pushdown-test-")?;
+    let t = Checks { passed = 0, failed = [] };
+    let cases = [
+        "ndjson edges", "array edges", "http backend", "dice trace", "query front end",
+    ];
+    let i = 0;
+    for name in cases {
+        let run = if i == 0 { test_ndjson_edges(t, dir) }
+            else if i == 1 { test_array_edges(t, dir) }
+            else if i == 2 { test_http_backend(t, dir) }
+            else if i == 3 { test_trace(t, dir) }
+            else { { test_query_parse(t); } };
+        run absolve |e| { t.failed.push(f"{name}: raised {e}"); };
+        i += 1;
+    }
+    fs::remove_dir(dir) absolve |_| {};
+    for f in t.failed { print(f"FAIL {f}"); }
+    print(f"tail-pushdown: {t.passed} checks passed, {t.failed.len()} failed, {cases.len()} cases");
+    if t.failed.len() > 0 { sys::exit(1); }
+}
+
+/// A bad object store: HEAD advertises Accept-Ranges with the right
+/// Content-Length, but every GET gets a 200 whole body, Range or not.
+/// The self-test spawns it to prove the reader refuses whole-body answers.
+fn mock200(port: str, count: str) -> ()! {
+    let l = http::listen(port.to_int() ?? 0)?;
+    let body = "{\"a\":1}\n{\"b\":2}\n";
+    let n = count.to_int() ?? 1;
+    for _i in n {
+        match http::accept(l, 10000) {
+            null => { break; },
+            r => {
+                let req = r!;
+                let extra = [
+                    "Accept-Ranges: bytes",
+                    f"Content-Length: {body.len()}",
+                ];
+                http::reply(req, 200, body, "application/x-ndjson", extra) absolve |_| {};
+            },
+        }
+    }
+    http::unlisten(l) absolve |_| {};
+}
+
+// ── CLI ─────────────────────────────────────────────────────────────────
+
+fn usage() -> str {
+    "usage: tail-pushdown.lina -- query \"select last row from PATH\" [--explain] [--json] [--cache DIR]\n       tail-pushdown.lina -- gen PATH --bytes N [--format ndjson|array]\n       tail-pushdown.lina -- bench PATH [--json]\n       tail-pushdown.lina -- scan PATH\n       tail-pushdown.lina -- --self-test"
+}
+
+fn arg_value(args: [str], name: str) -> str? {
+    let i = 0;
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1]; }
+        i += 1;
+    }
+    null
+}
+
+fn main() -> ()! {
+    let args = sys::args();
+    if args.len() == 0 {
+        sys::eprint(usage());
+        sys::exit(2);
+    }
+    let cmd = args[0];
+    if cmd == "--self-test" { run_self_test()?; return; }
+    if cmd == "mock200" {
+        if args.len() < 3 { raise "mock200 PORT COUNT"; }
+        mock200(args[1], args[2])?;
+        return;
+    }
+    if cmd == "gen" {
+        if args.len() < 2 { raise "gen PATH --bytes N [--format ndjson|array]"; }
+        let path = args[1];
+        let want = (arg_value(args, "--bytes") ?? "2147483648").to_int() ?? 0;
+        let format = arg_value(args, "--format") ?? "ndjson";
+        if want < 1 { raise "--bytes must be positive"; }
+        if format != "ndjson" && format != "array" { raise "--format must be ndjson or array"; }
+        gen_dataset(path, want, format)?;
+        return;
+    }
+    if cmd == "scan" {
+        if args.len() < 2 { raise "scan PATH"; }
+        scan_file(args[1])?;
+        return;
+    }
+    if cmd == "query" {
+        if args.len() < 2 { raise "query \"select last row from PATH\""; }
+        let q = parse_query(args[1])?;
+        let explain_flag = "--explain" in args;
+        let cache_dir = arg_value(args, "--cache");
+        if explain_flag {
+            let src = open_source(q.source)?;
+            print(f"plan for: {args[1]}");
+            print(explain(q, src.size));
+        }
+        let a = run_query(q, cache_dir)?;
+        if "--json" in args {
+            print(answer_json(q, a));
+        } else {
+            for h in a.rows { print(h.text); }
+            sys::eprint(f"tail-pushdown: {a.rows.len()} row(s), {a.bytes_read} bytes read in {a.range_requests} range requests, {a.wall_ms} ms, cache_hit={a.cache_hit}");
+        }
+        return;
+    }
+    if cmd == "bench" {
+        if args.len() < 2 { raise "bench PATH"; }
+        let path = args[1];
+        let q = parse_query(f"select last row from {path}")?;
+        let runs: [int] = [];
+        let last_a = run_query(q, null)?;
+        runs.push(last_a.wall_ms);
+        for _i in 4 {
+            let a = run_query(q, null)?;
+            runs.push(a.wall_ms);
+        }
+        let sorted = runs.sorted();
+        let mn = sorted[0];
+        let med = sorted[sorted.len() div 2];
+        let row = last_a.rows[last_a.rows.len() - 1];
+        let v = Value::Object({
+            "runs_ms": Value::Array(runs.map(|x| Value::Number(x.to_float()))),
+            "min_ms": Value::Number(mn.to_float()),
+            "median_ms": Value::Number(med.to_float()),
+            "bytes_read": Value::Number(last_a.bytes_read.to_float()),
+            "range_requests": Value::Number(last_a.range_requests.to_float()),
+            "file_bytes": Value::Number(last_a.file_bytes.to_float()),
+            "row_sha256": Value::String(crypto::sha256(row.text)),
+        });
+        print(parse::to_json(v)?);
+        return;
+    }
+    sys::eprint(f"unknown command: {cmd}");
+    sys::eprint(usage());
+    sys::exit(2);
+}
+
+main() absolve |e| {
+    sys::eprint(f"tail-pushdown: {e}");
+    sys::exit(1);
+};

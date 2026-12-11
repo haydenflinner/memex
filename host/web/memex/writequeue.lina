@@ -1,0 +1,286 @@
+/// The page store's write queue. Vite-free so node tests drive it
+/// (`test/writequeue.test.ts`); `page.ts` wires it to IndexedDB.
+///
+/// Rules:
+///  - Writes batch per `windowMs` window: one transaction per batch.
+///  - Batches run one at a time. A batch starts only after the one
+///    before it settles, so two batches never race for a key.
+///  - Writes to one key coalesce: a batch carries only the newest bytes
+///    for each key, and every caller waiting on that key settles with
+///    the batch.
+///  - Each write gets a sequence number. `stale(op)` is true once a
+///    later write to the same key has started. A runner that retries an
+///    attempt (a timeout ladder) drops stale ops first, so an old retry
+///    never lands after newer bytes from the synchronous tab-close path.
+
+#[ts(private)]
+#[ts(raw_type, "typeof setTimeout")]
+type WriteQueueTimerT1 = JsAny;
+
+#[ts(optional, bytes)]
+struct WriteOp {
+    key: str,
+    /// absent = delete
+    bytes: Bytes?,
+    seq: float,
+}
+
+#[ts(private)]
+struct Waiter {
+    res: () -> (),
+    rej: (Json) -> (),
+}
+
+#[ts(private)]
+struct Pending {
+    op: WriteOp,
+    waiters: [Waiter],
+}
+
+type BatchRunner = ([WriteOp]) -> Promise<()>;
+
+#[ts(class)]
+struct WriteQueue {
+    pending: Map<str, JsAny>,
+    timer: ReturnType<WriteQueueTimerT1>?,
+    chain: Promise<()>,
+    seq: float,
+    /// The newest sequence number that has started, per key.
+    started: Map<str, float>,
+    run: BatchRunner,
+    windowMs: float,
+}
+
+impl WriteQueue {
+    #[ts(field_init, "pending")]
+    fn __init_pending() -> JsAny {
+        js_new_typed("Map", "string, Pending")
+    }
+
+    #[ts(field_init, "timer")]
+    fn __init_timer() -> JsAny {
+        null
+    }
+
+    #[ts(field_init, "chain")]
+    fn __init_chain() -> JsAny {
+        Promise.resolve()
+    }
+
+    #[ts(field_init, "seq")]
+    fn __init_seq() -> JsAny {
+        0
+    }
+
+    #[ts(field_init, "started")]
+    fn __init_started() -> JsAny {
+        js_new_typed("Map", "string, number")
+    }
+
+    #[ts(constructor)]
+    fn constructor(self, run: BatchRunner, windowMs: float = 25.0) -> () {
+        self.run = run;
+        self.windowMs = windowMs;
+    }
+
+    fn queue(self, key: str, bytes?: Bytes) -> Promise<()> {
+        return js_new_typed("Promise", "void", |res, rej| {
+            let op: WriteOp = WriteOp { key, bytes, seq: ({ self.seq += 1; self.seq }) };
+            let hit = js_get(self.pending, key);
+            if hit {
+                hit.op = op;
+                hit.waiters.push({ res: res, rej: rej });
+            } else {
+                self.pending.set(key, { op: op, waiters: [{ res: res, rej: rej }] });
+            }
+            if self.timer == null {
+                self.timer = setTimeout(|| {
+                self.timer = null;
+                let _ = self.cut();
+            }, self.windowMs);
+            }
+        });
+    }
+
+    #[ts(get)]
+    fn size(self) -> float {
+        return self.pending.size;
+    }
+
+    fn stale(self, op: WriteOp) -> bool {
+        return (((js_get(self.started, op.key) ?? 0)) > op.seq);
+    }
+
+    async fn drain(self) -> () {
+        if self.pending.size {
+            let _ = self.cut();
+        }
+        let last: Promise<()> = js_as(undefined, "any");
+        loop {
+            last = self.chain;
+            (await last);
+            if (not (last != self.chain)) { break; }
+        }
+    }
+
+    fn flushNow(self, runNow: BatchRunner) -> bool {
+        if (not self.pending.size) {
+            return false;
+        }
+        if (self.timer != null) {
+            clearTimeout(self.timer);
+            self.timer = null;
+        }
+        let batch = self.take();
+        let _ = runNow(batch.map(|p| p.op)).then(|| batch.for_each(|p| p.waiters.for_each(|w| w.res())), |e: JsAny| batch.for_each(|p| p.waiters.for_each(|w| w.rej(e))));
+        return true;
+    }
+
+    #[ts(private)]
+    fn take(self) -> [Pending] {
+        let batch = [...self.pending.values()];
+        self.pending.clear();
+        for p in batch {
+            self.started.set(p.op.key, p.op.seq);
+        }
+        return batch;
+    }
+
+    #[ts(private)]
+    fn cut(self) -> Promise<()> {
+        if (self.timer != null) {
+            clearTimeout(self.timer);
+            self.timer = null;
+        }
+        self.chain = self.chain.then(async || {
+            let batch = self.take();
+            if (not batch.len()) {
+                return;
+            }
+            ({
+                (await self.run(batch.map(|p| p.op)));
+                batch.for_each(|p| p.waiters.for_each(|w| w.res()));
+            }) absolve |e| {
+                batch.for_each(|p| p.waiters.for_each(|w| w.rej(e)));
+            }
+        });
+        return self.chain;
+    }
+}
+
+// Checks: batches run one at a time, same-key writes coalesce to the
+// newest bytes, a retried attempt drops ops a newer write overtook, and
+// the tab-close path hands the pending batch over synchronously (was
+// test/writequeue.test.ts). The fixtures run in order, one await at a time.
+let wq_sleep = |ms: float| Promise::new(|r: JsAny| setTimeout(r, ms));
+let wq_b = |n: float| -> Bytes { bytes_new([n]) };
+// batches never overlap; same-key writes coalesce
+let wq1_store: Map<str, float> = js_new_typed("Map", "string, number");
+// [in flight, most in flight]
+let wq1_n = [0, 0];
+let wq1_batches: [[str]] = [];
+let wq1 = WriteQueue::new(async |ops: [WriteOp]| {
+    wq1_n[0] += 1;
+    wq1_n[1] = wq1_n[1].max(wq1_n[0]);
+    wq1_batches.push(ops.map(|o| o.key + "=" + (if o.bytes { str_of(js_at(o.bytes, 0)) } else { "del" })));
+    // the first batch is slow: a racing second batch would land first
+    await wq_sleep(if wq1_batches.len() == 1 { 40 } else { 1 });
+    for o in ops {
+        if o.bytes {
+            wq1_store.set(o.key, js_at(o.bytes, 0));
+        } else {
+            wq1_store.delete(o.key);
+        }
+    }
+    wq1_n[0] -= 1;
+}, 5);
+let wq1_p1 = wq1.queue("a", wq_b(1));
+// same window: coalesces
+let wq1_p2 = wq1.queue("a", wq_b(2));
+// the first batch is running after this
+let wq1_t = await wq_sleep(15);
+let wq1_p3 = wq1.queue("a", wq_b(3));
+let wq1_p4 = wq1.queue("x", wq_b(9));
+let wq1_r1 = await wq1_p1;
+let wq1_r2 = await wq1_p2;
+let wq1_r3 = await wq1_p3;
+let wq1_r4 = await wq1_p4;
+// drain waits for queued and in-flight batches
+let wq2_landed: [str] = [];
+// the timer would not fire within the test
+let wq2 = WriteQueue::new(async |ops: [WriteOp]| {
+    await wq_sleep(10);
+    for o in ops {
+        wq2_landed.push(o.key);
+    }
+}, 1000);
+let wq2_q1 = wq2.queue("k1", wq_b(1));
+let wq2_q2 = wq2.queue("k2", undefined);
+let wq2_d = await wq2.drain();
+// failures reject every waiter of the batch, and the chain survives
+let wq3_n = [0];
+let wq3 = WriteQueue::new(async |_ops: [WriteOp]| {
+    let first = wq3_n[0] == 0;
+    wq3_n[0] += 1;
+    if first {
+        raise error_new("quota");
+    }
+}, 1);
+let wq3_r1 = await wq3.queue("a", wq_b(1)).then(|| "ok", |e: JsAny| str_of(e));
+let wq3_r2 = await wq3.queue("a", wq_b(2)).then(|| "ok", |e: JsAny| str_of(e));
+// a retry drops ops that a newer write overtook. Attempt 1 of the slow
+// batch "times out" (the runner retries it). Meanwhile the tab-close path
+// writes newer bytes for the key. The retry must not land the old bytes
+// after them.
+let wq4_store: Map<str, float> = js_new_typed("Map", "string, number");
+let wq4_q: [JsAny] = [null];
+let wq4_release: [JsAny] = [null];
+let wq4_gate = Promise::new(|r: JsAny| { wq4_release[0] = r; });
+let wq4 = WriteQueue::new(async |ops: [WriteOp]| {
+    // attempt 1 hangs …
+    await wq4_gate;
+    // … and the retry filters stale ops, as page.ts's runner does
+    for o in ops.filter(|o| not wq4_q[0].stale(o)) {
+        wq4_store.set(o.key, js_at(o.bytes, 0));
+    }
+}, 1);
+let wq4_old = {
+    wq4_q[0] = wq4;
+    wq4.queue("page", wq_b(1))
+};
+// the slow batch has started after this
+let wq4_t = await wq_sleep(10);
+let wq4_new = wq4.queue("page", wq_b(2));
+let wq4_handed = wq4.flushNow(async |ops: [WriteOp]| {
+    for o in ops {
+        wq4_store.set(o.key, js_at(o.bytes, 0));
+    }
+});
+let wq4_r = {
+    wq4_release[0]();
+    wq4_old
+};
+let wq4_r2 = await wq4_r;
+let wq4_d = await wq4.drain();
+// flushNow runs synchronously
+let wq5_ran = [false];
+let wq5 = WriteQueue::new(async |_ops: [WriteOp]| {}, 1000);
+let wq5_q = wq5.queue("a", wq_b(1));
+let wq5_handed = wq5.flushNow(async |ops: [WriteOp]| { wq5_ran[0] = ops.len() == 1; });
+// batches ran one at a time, and the first carried only the newest bytes
+check wq1_n[1] == 1
+check js_at(wq1_batches, 0).join(",") == "a=2"
+// the newest bytes win the key; other keys land too
+check wq1_store.get("a") == 3
+check wq1_store.get("x") == 9
+// drain cut and landed the pending batch
+check wq2_landed.join(",") == "k1,k2"
+// a failed batch rejects its waiters; the next batch still runs
+check wq3_r1.contains("quota")
+check wq3_r2 == "ok"
+// flushNow took the pending batch, and the old retry did not overwrite newer bytes
+check wq4_handed
+check wq4_store.get("page") == 2
+// flushNow invoked its runner before returning; nothing is left pending
+check wq5_ran[0]
+check wq5.size == 0 and not wq5.flushNow(async |_ops: [WriteOp]| {})

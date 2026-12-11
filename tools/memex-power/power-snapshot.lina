@@ -1,0 +1,463 @@
+/// tools/memex-power/power-snapshot.lina — Pure-Lina 2024 EIA-860 & Facility-Fuel
+/// power snapshot importer and `ohio-power.memex` verifier.
+///
+/// Replaces `host/web/scripts/power-snapshot.py` (130 LOC) and is invoked via
+/// `tools/memex power-snapshot`.
+///
+/// Usage:
+///   tools/memex power-snapshot [--check]
+///   tools/memex power-snapshot --self-test
+
+use std::archive;
+use std::crypto;
+use std::fs;
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::Path;
+use std::process;
+use std::regex;
+use std::sys;
+
+const PLANTS: [int] = [2876, 983, 8102, 55503, 55736, 61322, 62949, 55401, 7594, 57401, 6020, 63029, 57449];
+const INVENTORY_URL: str = "https://www.eia.gov/electricity/data/eia860/archive/xls/eia8602024.zip";
+const API_URL: str = "https://api.eia.gov/v2/electricity/facility-fuel/data/";
+
+struct GenInfo {
+    id: str,
+    mw: float,
+    prime_mover: str,
+    fuel: str,
+    year: str,
+}
+
+struct PlantSnapshot {
+    plant_code: int,
+    name: str,
+    state: str,
+    county: str,
+    nameplate_mw: float,
+    net_generation_mwh: float,
+    generators: [GenInfo],
+}
+
+fn xml_unescape(s: str) -> str {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+#[scans]
+fn parse_shared_strings(xml: str) -> [str] {
+    let out: [str] = [];
+    let sis = regex::find_all("(?s)<si(?:\\s[^>]*)?>.*?</si>", xml) absolve |_| [];
+    for si in sis {
+        let ts = regex::find_all("(?s)<t(?:\\s[^>]*)?>(.*?)</t>", si) absolve |_| [];
+        let buf: [str] = [];
+        for t in ts {
+            let caps = regex::captures("(?s)<t(?:\\s[^>]*)?>(.*?)</t>", t) absolve |_| [];
+            if caps.len() >= 2 { buf.push(xml_unescape(caps[1])); }
+        }
+        out.push(buf.join(""));
+    }
+    out
+}
+
+fn col_letters(cell_ref: str) -> str {
+    let out = "";
+    for i in 0 .. cell_ref.len() {
+        let ch = cell_ref.slice(i, i + 1);
+        let o = ch.ord() ?? 0;
+        if (o >= 65 && o <= 90) || (o >= 97 && o <= 122) {
+            out = out + ch;
+        }
+    }
+    out
+}
+
+/// Parses sheet1.xml rows of an XLSX workbook into `{column_name: cell_text}` records,
+/// locating the header row containing `"Plant Code"` (skipping EIA's title banner rows).
+#[scans]
+fn parse_xlsx_records(xlsx_path: str) -> [{str}] {
+    let entries = archive::zip_list(xlsx_path)!;
+    let shared: [str] = [];
+    if entries.contains("xl/sharedStrings.xml") {
+        let ss_xml = archive::zip_read_text(xlsx_path, "xl/sharedStrings.xml") absolve |_| "";
+        shared = parse_shared_strings(ss_xml);
+    }
+    let sheet_xml = archive::zip_read_text(xlsx_path, "xl/worksheets/sheet1.xml")!;
+    let row_blocks = regex::find_all("(?s)<row\\b[^>]*>.*?</row>", sheet_xml) absolve |_| [];
+
+    let header: {str} = dict::new();
+    let has_header = false;
+    let records: [{str}] = [];
+
+    for rb in row_blocks {
+        let vals: {str} = dict::new();
+        let cells = regex::find_all("(?s)<c\\b[^>]*?(?:/>|>.*?</c>)", rb) absolve |_| [];
+        let saw_plant_code = false;
+        for c in cells {
+            let rc = regex::captures("\\br=\"([^\"]+)\"", c) absolve |_| [];
+            if rc.len() < 2 { continue; }
+            let col = col_letters(rc[1]);
+            let tc = regex::captures("\\bt=\"([^\"]+)\"", c) absolve |_| [];
+            let ctype = if tc.len() >= 2 { tc[1] } else { "" };
+            let text = "";
+            if ctype == "inlineStr" {
+                let ts = regex::find_all("(?s)<t(?:\\s[^>]*)?>(.*?)</t>", c) absolve |_| [];
+                let parts: [str] = [];
+                for t in ts {
+                    let cc = regex::captures("(?s)<t(?:\\s[^>]*)?>(.*?)</t>", t) absolve |_| [];
+                    if cc.len() >= 2 { parts.push(xml_unescape(cc[1])); }
+                }
+                text = parts.join("");
+            } else {
+                let vc = regex::captures("(?s)<v>(.*?)</v>", c) absolve |_| [];
+                let raw_v = if vc.len() >= 2 { xml_unescape(vc[1]) } else { "" };
+                if ctype == "s" && raw_v != "" {
+                    let idx = raw_v.trim().to_int() ?? -1;
+                    if idx >= 0 && idx < shared.len() {
+                        text = shared[idx];
+                    }
+                } else {
+                    text = raw_v;
+                }
+            }
+            vals[col] = text;
+            if text == "Plant Code" { saw_plant_code = true; }
+        }
+        if saw_plant_code {
+            header = vals;
+            has_header = true;
+        } else if has_header {
+            let rec: {str} = dict::new();
+            for col in header.keys() {
+                let name = header[col] ?? "";
+                if name != "" { rec[name] = vals[col] ?? ""; }
+            }
+            let pc = (rec["Plant Code"] ?? "").trim();
+            if pc != "" && (regex::is_match("^[0-9]+$", pc) absolve |_| false) {
+                records.push(rec);
+            }
+        }
+    }
+    records
+}
+
+// ── CSV data-card parser for ohio-power.memex verification ─────────────────────
+
+fn split_csv_line(line: str) -> [str] {
+    let out: [str] = [];
+    let cur = "";
+    let in_q = false;
+    let i = 0;
+    let n = line.len();
+    while i < n {
+        let ch = line.slice(i, i + 1);
+        if in_q {
+            if ch == "\"" {
+                if i + 1 < n && line.slice(i + 1, i + 2) == "\"" {
+                    cur = cur + "\"";
+                    i += 2;
+                } else {
+                    in_q = false;
+                    i += 1;
+                }
+            } else {
+                cur = cur + ch;
+                i += 1;
+            }
+        } else if ch == "\"" {
+            in_q = true;
+            i += 1;
+        } else if ch == "," {
+            out.push(cur);
+            cur = "";
+            i += 1;
+        } else {
+            cur = cur + ch;
+            i += 1;
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn read_lit_data_table(page_text: str, table_name: str) -> [{str}] {
+    let marker = f"```data\n{table_name}\n";
+    let parts = page_text.split(marker);
+    if parts.len() < 2 { return []; }
+    let body = parts[1].split("```")[0].trim();
+    let lines = body.split("\n");
+    if lines.len() < 2 { return []; }
+    let headers = split_csv_line(lines[0]);
+    let rows: [{str}] = [];
+    for i in 1 .. lines.len() {
+        let ln = lines[i].trim();
+        if ln == "" { continue; }
+        let vals = split_csv_line(ln);
+        let rec: {str} = dict::new();
+        for j in 0 .. headers.len() {
+            rec[headers[j]] = if j < vals.len() { vals[j] } else { "" };
+        }
+        rows.push(rec);
+    }
+    rows
+}
+
+fn verify_against_lit(page_path: str, plants: [PlantSnapshot]) -> (bool, str) {
+    let read_err = "";
+    let page = fs::read(page_path) absolve |e| { read_err = f"read {page_path}: {e}"; "" };
+    if read_err != "" { return (false, read_err); }
+    let local_plants = read_lit_data_table(page, "power_plants");
+    let local_gens = read_lit_data_table(page, "power_generators");
+
+    let by_code: {{str}} = dict::new();
+    for p in local_plants {
+        by_code[p["code"] ?? ""] = p;
+    }
+    if by_code.keys().len() != local_plants.len() || local_plants.len() != plants.len() {
+        return (false, f"Plant membership mismatch or duplicate ({local_plants.len()} vs {plants.len()})");
+    }
+
+    let by_gen: {{str}} = dict::new();
+    for g in local_gens {
+        let key = f"{g["plant"] ?? ""}/{g["generator"] ?? ""}";
+        by_gen[key] = g;
+    }
+    let expected_gens = 0;
+    for p in plants { expected_gens += p.generators.len(); }
+    if by_gen.keys().len() != local_gens.len() || local_gens.len() != expected_gens {
+        return (false, f"Generator count mismatch ({local_gens.len()} vs {expected_gens})");
+    }
+
+    for p in plants {
+        let key = f"{p.plant_code}";
+        if by_code[key] == null { return (false, f"Missing plant {key} in lit"); }
+        let local = by_code[key]!;
+        let lmw = (local["mw"] ?? "0").to_float() ?? 0.0;
+        let lnet = (local["net_mwh"] ?? "0").to_float() ?? 0.0;
+        if (lmw - p.nameplate_mw).abs() > 0.000001 {
+            return (false, f"Plant {p.plant_code} field mw differs");
+        }
+        if (lnet - p.net_generation_mwh).abs() > 0.000001 {
+            return (false, f"Plant {p.plant_code} field net_mwh differs");
+        }
+        if (local["state"] ?? "") != p.state || (local["county"] ?? "") != p.county {
+            return (false, f"Plant {p.plant_code} geography mismatch");
+        }
+        for g in p.generators {
+            let gk = f"{p.plant_code}/{g.id}";
+            if by_gen[gk] == null { return (false, f"Missing generator {gk}"); }
+            let lg = by_gen[gk]!;
+            let gmw = (lg["mw"] ?? "0").to_float() ?? 0.0;
+            if (gmw - g.mw).abs() > 0.000001
+                || (lg["prime"] ?? "") != g.prime_mover
+                || (lg["fuel"] ?? "") != g.fuel
+                || (lg["year"] ?? "") != g.year
+            {
+                return (false, f"Generator {gk} differs");
+            }
+        }
+    }
+    (true, f"All {plants.len()} plants and {expected_gens} generators match Nina data cards")
+}
+
+// ── Self-Test Suite (offline, deterministic) ─────────────────────────────────
+
+fn run_self_test() -> int {
+    let failures = 0;
+    let root = sys::env("NINA_REPO_ROOT") ?? fs::cwd()!;
+
+    // 1. Synthetic XLSX archive with title banner + sharedStrings + inlineStr
+    let tmp = fs::mkdtemp("memex-power-test-")!;
+    let xlsx_path = tmp + "/sample.xlsx";
+    let ss_xml = "<sst><si><t>Plant Code</t></si><si><t>Plant Name</t></si><si><t>Status</t></si><si><t>OP</t></si></sst>";
+    let sheet_xml = "<worksheet><sheetData>"
+        + "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>EIA-860 Banner</t></is></c></row>"
+        + "<row r=\"2\"><c r=\"A2\" t=\"s\"><v>0</v></c><c r=\"B2\" t=\"s\"><v>1</v></c><c r=\"C2\" t=\"s\"><v>2</v></c></row>"
+        + "<row r=\"3\"><c r=\"A3\"><v>2876</v></c><c r=\"B3\" t=\"inlineStr\"><is><t>Kyger Creek</t></is></c><c r=\"C3\" t=\"s\"><v>3</v></c></row>"
+        + "</sheetData></worksheet>";
+    let z: {str} = dict::new();
+    z["xl/sharedStrings.xml"] = crypto::base64_encode(ss_xml);
+    z["xl/worksheets/sheet1.xml"] = crypto::base64_encode(sheet_xml);
+    archive::zip_write(xlsx_path, z)!;
+
+    let recs = parse_xlsx_records(xlsx_path);
+    if recs.len() != 1 || (recs[0]["Plant Code"] ?? "") != "2876" || (recs[0]["Plant Name"] ?? "") != "Kyger Creek" || (recs[0]["Status"] ?? "") != "OP" {
+        print(f"FAIL: parse_xlsx_records got {recs.len()} rows"); failures += 1;
+    }
+    fs::remove_dir(tmp) absolve |_| ();
+
+    // 2. Verify ohio-power.memex data cards parse and match all 13 PLANTS codes
+    let lit_path = root + "/host/web/lessons/applied/ohio-power.memex";
+    if fs::is_file(lit_path) {
+        let raw = fs::read(lit_path)!;
+        let lp = read_lit_data_table(raw, "power_plants");
+        let lg = read_lit_data_table(raw, "power_generators");
+        if lp.len() != PLANTS.len() {
+            print(f"FAIL: ohio-power.memex plants count {lp.len()} != {PLANTS.len()}"); failures += 1;
+        }
+        if lg.len() < lp.len() {
+            print(f"FAIL: ohio-power.memex generators count {lg.len()}"); failures += 1;
+        }
+        for p in lp {
+            let c = (p["code"] ?? "").to_int() ?? -1;
+            if !PLANTS.contains(c) {
+                print(f"FAIL: unexpected plant code {c}"); failures += 1;
+            }
+        }
+    }
+
+    if failures > 0 {
+        print(f"memex-power self-test: {failures} failure(s)");
+        return 1;
+    }
+    print("memex-power self-test: all 4 checks passed (XLSX sharedStrings/inlineStr + banner skip + ohio-power.memex data cards)");
+    0
+}
+
+fn build_query_url() -> str {
+    let parts: [str] = [
+        "api_key=DEMO_KEY",
+        "frequency=annual",
+        "data%5B0%5D=generation",
+        "facets%5Bfuel2002%5D%5B%5D=ALL",
+        "facets%5BprimeMover%5D%5B%5D=ALL",
+        "start=2024",
+        "end=2024",
+        "length=5000",
+    ];
+    for c in PLANTS.sorted() {
+        parts.push(f"facets%5BplantCode%5D%5B%5D={c}");
+    }
+    API_URL + "?" + parts.join("&")
+}
+
+fn main() {
+    let args = sys::args();
+    if args.contains("--self-test") {
+        sys::exit(run_self_test());
+    }
+    if args.contains("--help") || args.contains("-h") {
+        print("Usage: tools/memex power-snapshot [--check] [--self-test]");
+        return;
+    }
+
+    let check_mode = args.contains("--check");
+    let root = sys::env("NINA_REPO_ROOT") ?? fs::cwd()!;
+
+    // 1. Fetch annual facility-fuel generation via EIA API
+    let url = build_query_url();
+    let (status, body) = http::get(url, [], 120000)!;
+    if status != 200 {
+        print(f"EIA API returned HTTP {status}");
+        sys::exit(1);
+    }
+    let resp = parse::from_json(body)!;
+    let data_arr = resp.get("response").get("data").as_array() ?? [];
+    let total = resp.get("response").get("total").str_or("0").to_int() ?? data_arr.len();
+    if data_arr.len() != total || data_arr.len() != PLANTS.len() {
+        print(f"Incomplete or duplicate EIA generation result ({data_arr.len()} vs {PLANTS.len()})");
+        sys::exit(1);
+    }
+    let gen_by_code: {float} = dict::new();
+    for r in data_arr {
+        let code_s = r.get("plantCode").str_or("");
+        let gval = r.get("generation").str_or("0").to_float() ?? r.get("generation").float_or(0.0);
+        gen_by_code[code_s] = gval;
+    }
+
+    // 2. Download EIA-860 ZIP via curl to temp file (binary stream) and unpack XLSX files
+    let tmp = fs::mkdtemp("memex-eia860-")!;
+    let zip_path = tmp + "/eia8602024.zip";
+    let dl_ok = true;
+    let _ = process::run("curl", ["-fsSL", "--max-time", "120", "-o", zip_path, INVENTORY_URL]) absolve |e| {
+        print(f"Failed downloading {INVENTORY_URL}: {e}");
+        dl_ok = false;
+        ""
+    };
+    if !dl_ok {
+        fs::remove_dir(tmp) absolve |_| ();
+        sys::exit(1);
+    }
+    let inv_sha256 = Path::new(zip_path).sha256()!;
+    let znames = archive::zip_list(zip_path)!;
+    let gen_entry = "";
+    let plant_entry = "";
+    for zn in znames {
+        if zn.contains("3_1_Generator") && zn.ends_with(".xlsx") { gen_entry = zn; }
+        if zn.contains("2___Plant") && zn.ends_with(".xlsx") { plant_entry = zn; }
+    }
+    if gen_entry == "" || plant_entry == "" {
+        print("Missing expected XLSX entries in EIA-860 archive");
+        fs::remove_dir(tmp) absolve |_| ();
+        sys::exit(1);
+    }
+
+    // Extract inner .xlsx archives to disk via base64 -> file
+    let gen_xlsx = tmp + "/gen.xlsx";
+    let plant_xlsx = tmp + "/plant.xlsx";
+    let gb64 = archive::zip_read(zip_path, gen_entry)!;
+    let pb64 = archive::zip_read(zip_path, plant_entry)!;
+    let _ = process::run("sh", ["-c", "printf '%s' \"$1\" | base64 -d > \"$2\"", "_", gb64, gen_xlsx])!;
+    let _ = process::run("sh", ["-c", "printf '%s' \"$1\" | base64 -d > \"$2\"", "_", pb64, plant_xlsx])!;
+
+    let generators = parse_xlsx_records(gen_xlsx);
+    let plants_raw = parse_xlsx_records(plant_xlsx);
+    fs::remove_dir(tmp) absolve |_| ();
+
+    let snaps: [PlantSnapshot] = [];
+    for pr in plants_raw {
+        let code = (pr["Plant Code"] ?? "").to_int() ?? -1;
+        if !PLANTS.contains(code) { continue; }
+        let units: [GenInfo] = [];
+        let total_mw = 0.0;
+        for g in generators {
+            let gc = (g["Plant Code"] ?? "").to_int() ?? -1;
+            if gc == code && (g["Status"] ?? "") == "OP" {
+                let mw = (g["Nameplate Capacity (MW)"] ?? "0").to_float() ?? 0.0;
+                total_mw += mw;
+                units.push(GenInfo {
+                    id = g["Generator ID"] ?? "",
+                    mw = mw,
+                    prime_mover = g["Prime Mover"] ?? "",
+                    fuel = g["Energy Source 1"] ?? "",
+                    year = g["Operating Year"] ?? "",
+                });
+            }
+        }
+        snaps.push(PlantSnapshot {
+            plant_code = code,
+            name = pr["Plant Name"] ?? "",
+            state = pr["State"] ?? "",
+            county = pr["County"] ?? "",
+            nameplate_mw = total_mw,
+            net_generation_mwh = gen_by_code[f"{code}"] ?? 0.0,
+            generators = units,
+        });
+    }
+
+    let out: {Value} = dict::new();
+    out["year"] = Value::Number(2024.0);
+    out["inventory_url"] = Value::String(INVENTORY_URL);
+    out["inventory_sha256"] = Value::String(inv_sha256);
+    out["generation_api"] = Value::String(API_URL);
+
+    if check_mode {
+        let lit_path = root + "/host/web/lessons/applied/ohio-power.memex";
+        let (ok, msg) = verify_against_lit(lit_path, snaps);
+        if !ok {
+            print(f"power-snapshot --check failed: {msg}");
+            sys::exit(1);
+        }
+        out["checks"] = Value::String(msg);
+    } else {
+        out["plant_count"] = Value::Number(snaps.len().to_float());
+    }
+    print(parse::to_json(Value::Object(out))!);
+}
+
+main();

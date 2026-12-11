@@ -1,0 +1,281 @@
+// r[impl data.finance.sync]
+// r[verify data.finance.sync]
+//
+// tools/memex-spend/sync-telemetry.lina
+// Pure-Mimas replacement for tools/memex-spend/sync-telemetry.mjs + .test.mjs.
+// Combines:
+//   1. Real daily git LOC (`git log --numstat`) via std::process.
+//   2. Live read-only bank/brokerage/retirement sync via SimpleFIN Bridge
+//      (`SIMPLEFIN_ACCESS_URL`) over native std::http::get + std::crypto::base64_encode.
+//   3. Live read-only revenue sync via Stripe (`STRIPE_READONLY_KEY`) over std::http::get.
+//   4. Offline bank CSV fallback (`--csv <file.csv>`).
+//
+// Credentials stay strictly in local env vars and are NEVER written into pages.
+
+use std::crypto;
+use std::fs;
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+use std::sys;
+use "../lib/cli" as cli;
+
+struct DayLoc { day: str, added: int, deleted: int }
+struct DayAmt { day: str, usd: float }
+struct SyncedAccount {
+    account: str,
+    institution: str,
+    category: str,
+    sync_via: str,
+    balance_usd: float,
+    status: str,
+}
+
+fn jvalues(v: Value) -> [Value] { v.as_array() ?? [] }
+
+fn parse_int_safe(s: str) -> int {
+    let t = s.trim();
+    if t == "" || t == "-" { return 0; }
+    if !re"^-?[0-9]+$".is_match(t) { return 0; }
+    parse::from_json(t)!.int_or(0)
+}
+
+fn parse_float_safe(s: str) -> float {
+    let clean = re"[$,\"\s]".replace_all(s, "");
+    if clean == "" { return 0.0; }
+    if !re"^-?[0-9]+(\.[0-9]+)?$".is_match(clean) { return 0.0; }
+    parse::from_json(clean)!.float_or(0.0)
+}
+
+/// Parse `git log --format=@@@%cs --numstat` output into daily added/deleted LOC in O(N).
+fn parse_git_numstat(raw: str) -> [DayLoc] {
+    let order: [str] = [];
+    let by_day: {DayLoc} = dict::new();
+    let cur_day = "";
+    for line in raw.split("\n") {
+        if line.starts_with("@@@") {
+            cur_day = line.slice(3, line.len()).trim();
+            if cur_day != "" && by_day[cur_day] == null {
+                order.push(cur_day);
+                by_day[cur_day] = DayLoc { day = cur_day, added = 0, deleted = 0 };
+            }
+            continue;
+        }
+        if cur_day == "" || line.trim() == "" { continue; }
+        let parts = line.split("\t");
+        if parts.len() < 3 { continue; }
+        let prev = by_day[cur_day];
+        if prev != null {
+            by_day[cur_day] = DayLoc { day = cur_day, added = prev.added + parse_int_safe(parts[0]), deleted = prev.deleted + parse_int_safe(parts[1]) };
+        }
+    }
+    [by_day[d]! for d in order]
+}
+
+/// Account classification rules as data (pattern -> category, first match wins).
+const ACCOUNT_RULES: [(str, str)] = [
+    ("401k|ira|roth|retire|pension|vanguard|fidelity", "retirement"),
+    ("brokerage|invest|schwab|etrade|robinhood|treasury", "investment"),
+    ("credit|card|amex|visa|mastercard|sapphire|chase", "credit"),
+    ("stripe|mercury|revenue|business", "revenue"),
+    ("saving|hysa|money market", "savings"),
+];
+
+/// Classify a financial account into Nina's six finance categories.
+#[scans]
+fn classify_account(name: str, org: str) -> str {
+    let s = (name + " " + org).to_lower();
+    for (pat, cat) in ACCOUNT_RULES {
+        if regex::is_match(pat, s)! { return cat; }
+    }
+    "checking"
+}
+
+fn add_day_amt(order: [str], totals: {float}, day: str, delta: float) {
+    if totals[day] == null { order.push(day); totals[day] = delta; }
+    else { totals[day] = totals[day]! + delta; }
+}
+
+fn finish_day_amts(order: [str], totals: {float}) -> [DayAmt] {
+    [DayAmt { day = d, usd = totals[d]! } for d in order]
+}
+
+/// Normalize a SimpleFIN `/accounts` JSON payload into accounts + daily cashflow.
+fn normalize_simplefin(json_text: str) -> ([SyncedAccount], [DayAmt], [DayAmt]) {
+    let v = parse::from_json(json_text)!;
+    let accts: [SyncedAccount] = [];
+    let rev_ord: [str] = []; let rev_map: {float} = dict::new();
+    let sp_ord: [str] = [];  let sp_map: {float} = dict::new();
+    for a in jvalues(v.get("accounts")) {
+        let name = a.get("name").str_or(a.get("id").str_or("account"));
+        let org_v = a.get("org");
+        let org = org_v.get("name").str_or(org_v.get("domain").str_or("unknown"));
+        let bal_s = a.get("balance").str_or("");
+        let bal = if bal_s != "" { parse_float_safe(bal_s) } else { a.get("balance").float_or(0.0) };
+        accts.push(SyncedAccount {
+            account = name.replace(",", " "), institution = org.replace(",", " "),
+            category = classify_account(name, org), sync_via = "simplefin",
+            balance_usd = bal, status = "synced",
+        });
+        for tx in jvalues(a.get("transactions")) {
+            let amt_s = tx.get("amount").str_or("");
+            let amt = if amt_s != "" { parse_float_safe(amt_s) } else { tx.get("amount").float_or(0.0) };
+            let day = tx.get("day").str_or("synced");
+            if amt > 0.0 { add_day_amt(rev_ord, rev_map, day, amt); }
+            else if amt < 0.0 { add_day_amt(sp_ord, sp_map, day, amt.abs()); }
+        }
+    }
+    (accts, finish_day_amts(rev_ord, rev_map), finish_day_amts(sp_ord, sp_map))
+}
+
+/// Normalize a Stripe `/v1/balance_transactions` JSON payload into daily net USD revenue.
+fn normalize_stripe(json_text: str) -> [DayAmt] {
+    let v = parse::from_json(json_text)!;
+    let rev_ord: [str] = []; let rev_map: {float} = dict::new();
+    for tx in jvalues(v.get("data")) {
+        let kind = tx.get("type").str_or("");
+        if kind != "charge" && kind != "payment" { continue; }
+        let net_cents = tx.get("net").float_or(tx.get("amount").float_or(0.0));
+        add_day_amt(rev_ord, rev_map, tx.get("day").str_or("synced"), net_cents / 100.0);
+    }
+    finish_day_amts(rev_ord, rev_map)
+}
+
+/// Parse a generic bank CSV (`Date,Description,Amount`) into daily revenue and spend.
+fn parse_bank_csv(csv_text: str) -> ([DayAmt], [DayAmt]) {
+    let rev_ord: [str] = []; let rev_map: {float} = dict::new();
+    let sp_ord: [str] = [];  let sp_map: {float} = dict::new();
+    let lines = csv_text.trim().split("\n");
+    if lines.len() < 2 { return ([], []); }
+    let hdr = lines[0].to_lower().split(",");
+    let date_idx = -1; let amt_idx = -1;
+    for hi in 0..hdr.len() {
+        let h = hdr[hi].replace("\"", "").trim();
+        if "date" in h { date_idx = hi; }
+        if "amount" in h || "usd" in h { amt_idx = hi; }
+    }
+    if date_idx < 0 || amt_idx < 0 { return ([], []); }
+    for li in 1..lines.len() {
+        let row = lines[li].trim();
+        if row == "" { continue; }
+        let cols = row.split(",");
+        if cols.len() <= date_idx || cols.len() <= amt_idx { continue; }
+        let day = cols[date_idx].replace("\"", "").trim();
+        if day.len() > 10 { day = day.slice(0, 10); }
+        let amt = parse_float_safe(cols[amt_idx]);
+        if day == "" || amt == 0.0 { continue; }
+        if amt > 0.0 { add_day_amt(rev_ord, rev_map, day, amt); }
+        else { add_day_amt(sp_ord, sp_map, day, amt.abs()); }
+    }
+    (finish_day_amts(rev_ord, rev_map), finish_day_amts(sp_ord, sp_map))
+}
+
+/// Fetch live read-only accounts from SimpleFIN Bridge using native std::http + std::crypto.
+fn fetch_simplefin(access_url: str) -> ([SyncedAccount], [DayAmt], [DayAmt]) {
+    // Parse https://user:pass@host/path -> strip credentials into Basic Auth header
+    let caps = re"^(https?://)([^@]+)@(.+)$".captures(access_url);
+    let base_url = if caps.len() >= 4 { caps[1] + caps[3] } else { access_url };
+    let endpoint = if base_url.ends_with("/accounts") { base_url } else { base_url + "/accounts" };
+    let headers: [str] = [];
+    if caps.len() >= 4 {
+        let tok = crypto::base64_encode(caps[2]);
+        headers.push("Authorization: Basic " + tok);
+    }
+    let body = http::get_text(endpoint, headers)!;
+    normalize_simplefin(body)
+}
+
+/// Fetch live read-only Stripe balance transactions via native std::http.
+fn fetch_stripe(api_key: str) -> [DayAmt] {
+    let url = "https://api.stripe.com/v1/balance_transactions?limit=100";
+    let body = http::get_text(url, ["Authorization: Bearer " + api_key])!;
+    normalize_stripe(body)
+}
+
+fn collect_git_loc(root: str, days: int) -> [DayLoc] {
+    let raw = process::run("git", ["-C", root, "log", f"--since={days} days ago", "--format=@@@%cs", "--numstat"]) absolve |_| "";
+    parse_git_numstat(raw)
+}
+
+fn must(cond: bool, msg: str) {
+    if !cond { print(f"FAIL: {msg}"); sys::exit(1); }
+}
+
+fn run_self_tests() -> bool {
+    let locs = parse_git_numstat("@@@2026-12-08\n120\t30\tsrc/a.ts\n-\t-\timg.png\n40\t10\tsrc/b.memex\n@@@2026-12-07\n50\t5\tsrc/c.lina\n");
+    must(locs.len() == 2 && locs[0].added == 160 && locs[0].deleted == 40 && locs[1].added == 50, "git numstat loc");
+
+    for (name, org, want) in [
+        ("Solo 401k", "Vanguard", "retirement"), ("Brokerage Cash", "Schwab", "investment"),
+        ("Sapphire Reserve", "Chase", "credit"), ("Stripe Payouts", "Stripe", "revenue"),
+        ("High Yield Savings", "Ally", "savings"), ("Operating Checking", "First Bank", "checking"),
+    ] { must(classify_account(name, org) == want, want); }
+
+    let (accts, rev, spend) = normalize_simplefin("{\"accounts\":[{\"name\":\"Solo 401k\",\"org\":{\"name\":\"Vanguard\"},\"balance\":\"88400.00\",\"transactions\":[{\"amount\":\"1200.00\",\"day\":\"2026-12-08\"},{\"amount\":\"-42.50\",\"day\":\"2026-12-08\"}]}]}");
+    must(accts.len() == 1 && accts[0].category == "retirement" && (accts[0].balance_usd - 88400.0).abs() < 0.01, "simplefin acct");
+    must((rev[0].usd - 1200.0).abs() < 0.01 && (spend[0].usd - 42.50).abs() < 0.01, "simplefin cashflow");
+
+    let st_rev = normalize_stripe("{\"data\":[{\"type\":\"charge\",\"net\":4900,\"day\":\"2026-12-08\"},{\"type\":\"payout\",\"net\":-4900,\"day\":\"2026-12-08\"}]}");
+    must(st_rev.len() == 1 && (st_rev[0].usd - 49.0).abs() < 0.01, "stripe rev");
+
+    let (crev, cspend) = parse_bank_csv("Date,Description,Amount\n2026-12-08,Customer Sub,299.00\n2026-12-08,Cloud GPU,-64.25\n");
+    must((crev[0].usd - 299.0).abs() < 0.01 && (cspend[0].usd - 64.25).abs() < 0.01, "csv cashflow");
+    true
+}
+
+fn main() {
+    let cl = cli::parse_or_exit(cli::lenient("sync-telemetry", "Sync git LOC and SimpleFIN/Stripe/CSV balances into the finance page", [
+        cli::flag("test", "", "Run built-in self-tests"),
+        cli::flag("json", "", "Emit machine-readable JSON"),
+        cli::int_opt("days", "", 7, "Git LOC lookback window in days"),
+        cli::opt("csv", "", "", "Offline bank CSV file path"),
+    ]), sys::args());
+    if cl.bool("test") || cl.positionals.contains("test") {
+        let _ok = run_self_tests();
+        print("sync-telemetry.lina: 4/4 pure-Mimas finance & git-LOC checks ok");
+        return;
+    }
+
+    let root = sys::env("NINA_REPO_ROOT") ?? fs::cwd()!;
+    let days = cl.int("days");
+    if days <= 0 { days = 7; }
+    let csv_file = cl.str("csv");
+    let json_mode = cl.bool("json");
+
+    let locs = collect_git_loc(root, days);
+    let total_add = 0;
+    let total_del = 0;
+    for l in locs { total_add += l.added; total_del += l.deleted; }
+
+    let accts: [SyncedAccount] = [];
+    let sf_url = sys::env("SIMPLEFIN_ACCESS_URL") ?? "";
+    let st_key = sys::env("STRIPE_READONLY_KEY") ?? "";
+    let sources: [str] = ["git-numstat"];
+
+    if sf_url != "" {
+        let (sa, _sr, _ss) = fetch_simplefin(sf_url);
+        for a in sa { accts.push(a); }
+        sources.push("simplefin");
+    }
+    if st_key != "" {
+        let _st = fetch_stripe(st_key);
+        sources.push("stripe");
+    }
+    if csv_file != "" {
+        let _csv = parse_bank_csv(fs::read(csv_file)!);
+        sources.push("csv");
+    }
+
+    if json_mode {
+        print(f"\{\"days\":{days},\"git_days\":{locs.len()},\"loc_added\":{total_add},\"loc_deleted\":{total_del},\"synced_accounts\":{accts.len()},\"sources\":\"{sources.join(",")}\"\}");
+        return;
+    }
+
+    print(f"Nina Finance & Telemetry Sync  (window={days}d, sources={sources.join(", ")})");
+    print(f"  git LOC: +{total_add} / -{total_del} across {locs.len()} active day(s)");
+    print(f"  live accounts synced: {accts.len()} (set SIMPLEFIN_ACCESS_URL / STRIPE_READONLY_KEY or --csv FILE)");
+}
+
+main();

@@ -1,0 +1,859 @@
+```
+keycards-kit. The keycard engine: mint, shrink, verify and explain
+scoped agent keys.
+
+A keycard is a bearer key you hand to an agent or a person. It names
+four things: what it opens (scope), what it may do there (powers), how
+long it lasts (expiry) and which Lina effects it may spend (effects and
+an inference budget). An optional pure Lina guard can narrow it further.
+
+Scopes, widest first:
+  all                        everything on the account
+  shelf:<p>[,<p>...]         shelves; a pattern ending in `*` is a prefix
+  page:<shelf>/<page>        one page
+  sqlite:<db>:<t1>[,<t2>]    one mounted SQLite file, listed tables (`*` = all)
+
+Powers: read, append (a write-only drop box), edit (implies read).
+`delegate` allows the holder to shrink the key and pass it on.
+
+Wire form, an HMAC-SHA-256 chain in the macaroon shape:
+
+  vcap_1.<b64url block 0>[.<b64url block i>...].<tag hex>
+
+tag0 = hmac(root secret, "vcap/1/root." + seg0) and
+tagi = hmac(tag(i-1), "vcap/1/block." + segi). The tag is the bearer
+proof. A holder appends a block offline with the tag they hold. They
+cannot drop or reorder a block: the tag no longer matches. Each block
+is a full grant, and `kc_verify` refuses a chain where a block is wider
+than the block before it, or follows a block without `delegate`.
+
+The same algebra is in `host/web/nina/keycards.lina` (the app) and in
+`host/seal/src/keycard.rs` (the Rust verifier). Shared test vectors keep
+the three in step.
+
+Pure Lina (`std::crypto` only): the same file runs in `tools/memex key`
+and inside pages through `use "keycards-kit";`.
+```
+
+use std::crypto;
+
+const KC_PREFIX = "vcap_1";
+const KC_HOUR_MS = 3600000;
+
+/// One grant: a block of a keycard chain.
+struct Grant {
+    id: str,
+    parent: str,
+    label: str,
+    scope: str,
+    powers: str,
+    delegate: bool,
+    ttl: str,
+    exp: int,
+    fx: str,
+    budget: int,
+    guard: str,
+    iat: int,
+}
+
+/// A parsed keycard: every block in chain order, the segments, the tag.
+struct Keycard {
+    chain: [Grant],
+    segs: [str],
+    tag: str,
+}
+
+// ---------------------------------------------------------------- text helpers
+
+#[scans]
+fn kc_split_list(s: str) -> [str] {
+    let out: [str] = [];
+    for p in s.split(",") {
+        let t = p.trim();
+        if t != "" {
+            out.push(t);
+        }
+    }
+    out
+}
+
+#[scans]
+fn kc_has(list: [str], x: str) -> bool {
+    list.any(|y| y == x)
+}
+
+fn kc_hex_digit(n: int) -> str {
+    "0123456789abcdef"[n..n + 1]
+}
+
+/// Hex of the UTF-8 bytes, so free text never collides with the `;`/`=` framing.
+fn kc_hex(s: str) -> str {
+    crypto::hex_encode(s)
+}
+
+fn kc_unhex(s: str) -> str! {
+    if s == "" {
+        return "";
+    }
+    crypto::hex_decode(s)
+}
+
+fn kc_b64url(s: str) -> str {
+    crypto::base64_encode(s).replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+fn kc_unb64url(s: str) -> str! {
+    let t = s.replace("-", "+").replace("_", "/");
+    let pad = (4 - (t.len() mod 4)) mod 4;
+    let i = 0;
+    while i < pad {
+        t = t + "=";
+        i += 1;
+    }
+    crypto::base64_decode(t)
+}
+
+fn kc_money(cents: int) -> str {
+    let c = cents mod 100;
+    let cs = if c < 10 { f"0{c}" } else { f"{c}" };
+    f"${cents ~/ 100}.{cs}"
+}
+
+/// `2.00`, `$0.50`, `10` -> cents.
+fn kc_parse_money(raw: str) -> int! {
+    let s = raw.trim().replace("$", "");
+    let parts = s.split(".");
+    let whole = parts[0].to_int() ?? -1;
+    if whole < 0 {
+        raise f"bad amount '{raw}'";
+    }
+    let frac = 0;
+    if parts.len() > 1 {
+        let f = parts[1];
+        if f.len() == 1 {
+            f = f + "0";
+        }
+        frac = f[0..2].to_int() ?? -1;
+        if frac < 0 {
+            raise f"bad amount '{raw}'";
+        }
+    }
+    whole * 100 + frac
+}
+
+fn kc_json_str(s: str) -> str {
+    let out = "\"";
+    for ch in s.chars() {
+        if ch == "\"" {
+            out = out + "\\\"";
+        } else if ch == "\\" {
+            out = out + "\\\\";
+        } else if ch == "\n" {
+            out = out + "\\n";
+        } else if ch == "\t" {
+            out = out + "\\t";
+        } else {
+            out = out + ch;
+        }
+    }
+    out + "\""
+}
+
+fn kc_json_list(xs: [str]) -> str {
+    let parts: [str] = [];
+    for x in xs {
+        parts.push(kc_json_str(x));
+    }
+    "[" + parts.join(",") + "]"
+}
+
+// ---------------------------------------------------------------- expiry
+
+const KC_TTLS = ["2h", "24h", "7d", "1mo", "never"];
+
+fn kc_ttl_ms(ttl: str) -> int! {
+    if ttl == "2h" { return 2 * KC_HOUR_MS; }
+    if ttl == "24h" { return 24 * KC_HOUR_MS; }
+    if ttl == "7d" { return 7 * 24 * KC_HOUR_MS; }
+    if ttl == "1mo" { return 30 * 24 * KC_HOUR_MS; }
+    if ttl == "never" { return 0; }
+    raise f"expiry must be one of 2h, 24h, 7d, 1mo, never (got '{ttl}')"
+}
+
+/// Rank of an expiry label, shortest first; `never` is widest.
+fn kc_ttl_rank(ttl: str) -> int {
+    let i = 0;
+    while i < KC_TTLS.len() {
+        if KC_TTLS[i] == ttl {
+            return i;
+        }
+        i += 1;
+    }
+    KC_TTLS.len()
+}
+
+fn kc_ttl_words(ttl: str) -> str {
+    if ttl == "2h" { return "2 hours"; }
+    if ttl == "24h" { return "24 hours"; }
+    if ttl == "7d" { return "7 days"; }
+    if ttl == "1mo" { return "1 month"; }
+    ttl
+}
+
+/// Absolute expiry for `ttl` from `now`, never later than `cap` (0 = no cap).
+fn kc_exp_for(ttl: str, now: int, cap: int) -> int! {
+    let d = kc_ttl_ms(ttl)?;
+    let e = if d == 0 { 0 } else { now + d };
+    if cap == 0 {
+        return e;
+    }
+    if e == 0 || e > cap {
+        return cap;
+    }
+    e
+}
+
+// ---------------------------------------------------------------- scope
+
+fn kc_scope_kind(scope: str) -> str {
+    if scope == "all" {
+        return "all";
+    }
+    let parts = scope.split(":");
+    parts[0]
+}
+
+fn kc_scope_body(scope: str) -> str {
+    let k = kc_scope_kind(scope);
+    if k == "all" {
+        return "";
+    }
+    scope[k.len() + 1..]
+}
+
+fn kc_name_ok(s: str) -> bool {
+    if s == "" || s.len() > 200 {
+        return false;
+    }
+    !(s.contains(";") || s.contains("=") || s.contains(",") || s.contains(" ") || s.contains("\t") || s.contains("\n"))
+}
+
+/// Check a scope string, raising a plain reason when it is malformed.
+fn kc_scope_check(scope: str) -> ()! {
+    let k = kc_scope_kind(scope);
+    if k == "all" {
+        return;
+    }
+    let body = kc_scope_body(scope);
+    if k == "shelf" {
+        let pats = kc_split_list(body);
+        if pats.len() == 0 {
+            raise "shelf scope needs at least one shelf name or pattern";
+        }
+        for p in pats {
+            if !kc_name_ok(p) || (p.contains("*") && !p.ends_with("*")) || p.contains(":") {
+                raise f"bad shelf pattern '{p}': use a name, or a prefix ending in *";
+            }
+        }
+        return;
+    }
+    if k == "page" {
+        if !kc_name_ok(body) || body.contains("*") || body.contains(":") {
+            raise f"bad page '{body}'";
+        }
+        return;
+    }
+    if k == "sqlite" {
+        let parts = body.split(":");
+        if parts.len() != 2 || !kc_name_ok(parts[0]) {
+            raise f"sqlite scope is sqlite:<db>:<table>[,<table>...] (got '{scope}')";
+        }
+        let ts = kc_split_list(parts[1]);
+        if ts.len() == 0 {
+            raise "sqlite scope needs at least one table (or *)";
+        }
+        for t in ts {
+            if !kc_name_ok(t) || (t.contains("*") && t != "*") {
+                raise f"bad table name '{t}'";
+            }
+        }
+        return;
+    }
+    raise f"scope must be all, shelf:..., page:... or sqlite:db:tables (got '{scope}')"
+    return;
+}
+
+/// Does shelf pattern `p` cover the path `x` (a shelf or a shelf/page path)?
+fn kc_pat_covers_path(p: str, x: str) -> bool {
+    if p.ends_with("*") {
+        return x.starts_with(p[0..p.len() - 1]);
+    }
+    x == p || x.starts_with(p + "/")
+}
+
+/// Does shelf pattern `p` cover every shelf pattern `q` covers?
+fn kc_pat_covers_pat(p: str, q: str) -> bool {
+    if q.ends_with("*") {
+        if !p.ends_with("*") {
+            return false;
+        }
+        return q[0..q.len() - 1].starts_with(p[0..p.len() - 1]);
+    }
+    kc_pat_covers_path(p, q)
+}
+
+/// Why `child` opens more than `parent`, or "" when it does not.
+#[scans]
+fn kc_scope_widens(parent: str, child: str) -> str {
+    let pk = kc_scope_kind(parent);
+    let ck = kc_scope_kind(child);
+    if pk == "all" {
+        return "";
+    }
+    if ck == "all" {
+        return f"scope widens: {parent} does not cover everything";
+    }
+    let pb = kc_scope_body(parent);
+    let cb = kc_scope_body(child);
+    if pk == "shelf" {
+        let ps = kc_split_list(pb);
+        if ck == "shelf" {
+            for q in kc_split_list(cb) {
+                if !ps.any(|p| kc_pat_covers_pat(p, q)) {
+                    return f"scope widens: {parent} does not cover shelf {q}";
+                }
+            }
+            return "";
+        }
+        if ck == "page" {
+            if ps.any(|p| kc_pat_covers_path(p, cb)) {
+                return "";
+            }
+            return f"scope widens: {parent} does not cover page {cb}";
+        }
+        return f"scope widens: {parent} does not cover {child}";
+    }
+    if pk == "page" {
+        if ck == "page" && cb == pb {
+            return "";
+        }
+        return f"scope widens: {parent} does not cover {child}";
+    }
+    if pk == "sqlite" {
+        if ck != "sqlite" {
+            return f"scope widens: {parent} does not cover {child}";
+        }
+        let pparts = pb.split(":");
+        let cparts = cb.split(":");
+        if pparts[0] != cparts[0] {
+            return f"scope widens: database {cparts[0]} is not {pparts[0]}";
+        }
+        let pt = kc_split_list(pparts[1]);
+        if kc_has(pt, "*") {
+            return "";
+        }
+        for t in kc_split_list(cparts[1]) {
+            if !kc_has(pt, t) {
+                return f"scope widens: table {t} is not in {pparts[1]}";
+            }
+        }
+        return "";
+    }
+    f"scope widens: unknown scope {parent}"
+}
+
+// ---------------------------------------------------------------- powers and effects
+
+/// Canonical power list: known names only, `edit` brings `read`, fixed order.
+fn kc_norm_powers(raw: str) -> str! {
+    let ps = kc_split_list(raw);
+    for p in ps {
+        if p != "read" && p != "append" && p != "edit" {
+            raise f"power must be read, append or edit (got '{p}')";
+        }
+    }
+    let out: [str] = [];
+    if kc_has(ps, "read") || kc_has(ps, "edit") {
+        out.push("read");
+    }
+    if kc_has(ps, "append") {
+        out.push("append");
+    }
+    if kc_has(ps, "edit") {
+        out.push("edit");
+    }
+    out.join(",")
+}
+
+/// Canonical effects: "" is pure; otherwise `net`, `inference` in that order.
+fn kc_norm_fx(raw: str) -> str! {
+    let out: [str] = [];
+    let ps = kc_split_list(raw);
+    for p in ps {
+        if p != "pure" && p != "net" && p != "inference" {
+            raise f"effect must be pure, net or inference (got '{p}')";
+        }
+    }
+    if kc_has(ps, "net") {
+        out.push("net");
+    }
+    if kc_has(ps, "inference") {
+        out.push("inference");
+    }
+    out.join(",")
+}
+
+// ---------------------------------------------------------------- grants
+
+/// Validate and canonicalize a grant.
+#[scans]
+fn kc_grant_check(g: Grant) -> Grant! {
+    kc_scope_check(g.scope)?;
+    let powers = kc_norm_powers(g.powers)?;
+    if powers == "" {
+        raise "a key needs at least one power (read, append or edit)";
+    }
+    if kc_scope_kind(g.scope) == "sqlite" && powers != "read" {
+        raise "mounted SQLite is read-only: a sqlite key carries read only";
+    }
+    let fx = kc_norm_fx(g.fx)?;
+    kc_ttl_ms(g.ttl)?;
+    let budget = if kc_has(kc_split_list(fx), "inference") { g.budget } else { 0 };
+    if kc_has(kc_split_list(fx), "inference") && budget <= 0 {
+        raise "+inference needs a spend cap above $0.00";
+    }
+    if g.guard != "" && !g.guard.contains("fn guard(") {
+        raise "a guard defines fn guard(req: Req) -> bool";
+    }
+    Grant {
+        id = g.id, parent = g.parent, label = g.label, scope = g.scope, powers,
+        delegate = g.delegate, ttl = g.ttl, exp = g.exp, fx, budget,
+        guard = g.guard, iat = g.iat,
+    }
+}
+
+/// Every way `child` is wider than `parent`. Empty means the child fits.
+#[scans]
+fn kc_widens(parent: Grant, child: Grant) -> [str] {
+    let out: [str] = [];
+    if !parent.delegate {
+        out.push("re-sharing is off on the parent key: it cannot be shrunk and passed on");
+    }
+    let s = kc_scope_widens(parent.scope, child.scope);
+    if s != "" {
+        out.push(s);
+    }
+    let pp = kc_split_list(parent.powers);
+    for p in kc_split_list(child.powers) {
+        if !kc_has(pp, p) {
+            out.push(f"power widens: {p} is not granted by the parent ({parent.powers})");
+        }
+    }
+    if (parent.exp != 0 && (child.exp == 0 || child.exp > parent.exp)) || kc_ttl_rank(child.ttl) > kc_ttl_rank(parent.ttl) {
+        out.push(f"expiry widens: {child.ttl} outlives the parent ({parent.ttl})");
+    }
+    let pf = kc_split_list(parent.fx);
+    for f in kc_split_list(child.fx) {
+        if !kc_has(pf, f) {
+            out.push(f"effects widen: +{f} is not granted by the parent");
+        }
+    }
+    if kc_has(pf, "inference") && kc_has(kc_split_list(child.fx), "inference") && child.budget > parent.budget {
+        out.push(f"inference cap widens: {kc_money(child.budget)} is more than {kc_money(parent.budget)}");
+    }
+    // A child without the parent's guard is not a widening: the parent
+    // block stays in the chain and `kc_allows` checks every block.
+    out
+}
+
+fn kc_bool(b: bool) -> str {
+    if b { "1" } else { "0" }
+}
+
+/// The signed block text. Field order is fixed; free text is hex.
+fn kc_payload(g: Grant) -> str {
+    let par = if g.parent == "" { "-" } else { g.parent };
+    f"v=1;id={g.id};parent={par};label={kc_hex(g.label)};scope={g.scope};powers={g.powers};delegate={kc_bool(g.delegate)};ttl={g.ttl};exp={g.exp};fx={g.fx};budget={g.budget};guard={kc_hex(g.guard)};iat={g.iat}"
+}
+
+fn kc_field(fields: {str}, k: str) -> str! {
+    if !fields.contains_key(k) {
+        raise f"keycard block has no {k}";
+    }
+    fields.get(k) ?? ""
+}
+
+#[scans]
+fn kc_parse_payload(p: str) -> Grant! {
+    let fields: {str} = dict::new();
+    for kv in p.split(";") {
+        let parts = kv.split("=");
+        if parts.len() != 2 {
+            raise "keycard block is not k=v;k=v";
+        }
+        fields[parts[0]] = parts[1];
+    }
+    if kc_field(fields, "v")? != "1" {
+        raise "unknown keycard version";
+    }
+    let par = kc_field(fields, "parent")?;
+    Grant {
+        id = kc_field(fields, "id")?,
+        parent = if par == "-" { "" } else { par },
+        label = kc_unhex(kc_field(fields, "label")?)?,
+        scope = kc_field(fields, "scope")?,
+        powers = kc_field(fields, "powers")?,
+        delegate = kc_field(fields, "delegate")? == "1",
+        ttl = kc_field(fields, "ttl")?,
+        exp = (kc_field(fields, "exp")?).to_int() ?? -1,
+        fx = kc_field(fields, "fx")?,
+        budget = (kc_field(fields, "budget")?).to_int() ?? -1,
+        guard = kc_unhex(kc_field(fields, "guard")?)?,
+        iat = (kc_field(fields, "iat")?).to_int() ?? -1,
+    }
+}
+
+// ---------------------------------------------------------------- tokens
+
+fn kc_root_tag(secret: str, seg: str) -> str {
+    crypto::hmac_sha256(secret, "vcap/1/root." + seg)
+}
+
+fn kc_block_tag(prev: str, seg: str) -> str {
+    crypto::hmac_sha256(prev, "vcap/1/block." + seg)
+}
+
+/// A key id from a secret and a nonce: `k_` and 12 hex digits.
+fn kc_new_id(secret: str, nonce: str) -> str {
+    "k_" + crypto::hmac_sha256(secret, "vcap/1/id." + nonce)[0..12]
+}
+
+fn kc_token(segs: [str], tag: str) -> str {
+    KC_PREFIX + "." + segs.join(".") + "." + tag
+}
+
+/// Mint a root keycard. `nonce` must be fresh per key (the CLI reads
+/// /dev/urandom; pages pass their own).
+fn kc_mint(secret: str, ask: Grant, now: int, nonce: str) -> str! {
+    let exp = kc_exp_for(ask.ttl, now, 0)?;
+    let g = kc_grant_check(Grant {
+        id = kc_new_id(secret, f"{now}.{nonce}"), parent = "", label = ask.label,
+        scope = ask.scope, powers = ask.powers, delegate = ask.delegate, ttl = ask.ttl,
+        exp, fx = ask.fx, budget = ask.budget, guard = ask.guard, iat = now,
+    })?;
+    let seg = kc_b64url(kc_payload(g));
+    kc_token([seg], kc_root_tag(secret, seg))
+}
+
+fn kc_parse(token: str) -> Keycard! {
+    let parts = token.trim().split(".");
+    if parts.len() < 3 || parts[0] != KC_PREFIX {
+        raise "not a keycard: it starts with vcap_1.";
+    }
+    let segs: [str] = [];
+    let chain: [Grant] = [];
+    let i = 1;
+    while i < parts.len() - 1 {
+        segs.push(parts[i]);
+        let text = kc_unb64url(parts[i]) absolve |_| "";
+        if text == "" {
+            raise "keycard block is not base64url";
+        }
+        chain.push(kc_parse_payload(text)?);
+        i += 1;
+    }
+    Keycard { chain, segs, tag = parts[parts.len() - 1] }
+}
+
+/// The grant a keycard carries now: its last block.
+fn kc_effective(k: Keycard) -> Grant {
+    k.chain[k.chain.len() - 1]
+}
+
+/// Shrink a keycard offline: the holder needs only the token. Raises with
+/// every widening reason when `ask` is not inside the current grant.
+fn kc_shrink(token: str, ask: Grant, now: int) -> str! {
+    let k = kc_parse(token)?;
+    let parent = kc_effective(k);
+    // A same-or-shorter expiry label is capped at the parent's deadline;
+    // a longer label (or `never` under a finite parent) is a widening.
+    let longer = kc_ttl_rank(ask.ttl) > kc_ttl_rank(parent.ttl);
+    let exp = if longer { kc_exp_for(ask.ttl, now, 0)? } else { kc_exp_for(ask.ttl, now, parent.exp)? };
+    let child = kc_grant_check(Grant {
+        id = kc_new_id(k.tag, f"{now}.{k.segs.len()}"), parent = parent.id,
+        label = ask.label, scope = ask.scope, powers = ask.powers,
+        delegate = ask.delegate, ttl = ask.ttl, exp, fx = ask.fx,
+        budget = ask.budget, guard = ask.guard, iat = now,
+    })?;
+    let why = kc_widens(parent, child);
+    if why.len() > 0 {
+        raise f"refused, the child would be wider: {why.join("; ")}";
+    }
+    let seg = kc_b64url(kc_payload(child));
+    let segs: [str] = [];
+    for s in k.segs {
+        segs.push(s);
+    }
+    segs.push(seg);
+    kc_token(segs, kc_block_tag(k.tag, seg))
+}
+
+/// Verify a keycard against the issuer's root secret, the revoked ids,
+/// and the clock. Returns the effective grant or raises the reason.
+fn kc_verify(token: str, secret: str, revoked: [str], now: int) -> Grant! {
+    let k = kc_parse(token)?;
+    let tag = kc_root_tag(secret, k.segs[0]);
+    let i = 1;
+    while i < k.segs.len() {
+        tag = kc_block_tag(tag, k.segs[i]);
+        i += 1;
+    }
+    if !crypto::constant_time_eq(tag, k.tag) {
+        raise "bad signature: this keycard was not minted by this account, or was altered";
+    }
+    let j = 0;
+    while j < k.chain.len() {
+        let g = k.chain[j];
+        kc_grant_check(g)?;
+        if kc_has(revoked, g.id) {
+            raise f"revoked: key {g.id}";
+        }
+        if j > 0 {
+            if g.parent != k.chain[j - 1].id {
+                raise f"block {j} does not name its parent {k.chain[j - 1].id}";
+            }
+            let why = kc_widens(k.chain[j - 1], g);
+            if why.len() > 0 {
+                raise f"block {j} widens its parent: {why.join("; ")}";
+            }
+        }
+        if g.exp != 0 && now >= g.exp {
+            raise f"expired: key {g.id}";
+        }
+        j += 1;
+    }
+    kc_effective(k)
+}
+
+// ---------------------------------------------------------------- requests
+
+/// May `g` do `action` (read, append, edit) at `target`? Targets:
+/// a `shelf/page` path, or `sqlite:<db>:<table>`.
+#[scans]
+fn kc_allows_one(g: Grant, action: str, target: str) -> bool {
+    if !kc_has(kc_split_list(g.powers), action) {
+        return false;
+    }
+    let k = kc_scope_kind(g.scope);
+    let body = kc_scope_body(g.scope);
+    if target.starts_with("sqlite:") {
+        if k == "all" {
+            return action == "read";
+        }
+        if k != "sqlite" {
+            return false;
+        }
+        let want = target[7..].split(":");
+        let have = body.split(":");
+        if want.len() != 2 || want[0] != have[0] {
+            return false;
+        }
+        let ts = kc_split_list(have[1]);
+        return kc_has(ts, "*") || kc_has(ts, want[1]);
+    }
+    if k == "all" {
+        return true;
+    }
+    if k == "shelf" {
+        return kc_split_list(body).any(|p| kc_pat_covers_path(p, target));
+    }
+    if k == "page" {
+        return target == body;
+    }
+    false
+}
+
+/// Every block in the chain must allow the request.
+fn kc_allows(k: Keycard, action: str, target: str) -> bool {
+    k.chain.all(|g| kc_allows_one(g, action, target))
+}
+
+// ---------------------------------------------------------------- explaining
+
+fn kc_scope_words(scope: str) -> str {
+    let k = kc_scope_kind(scope);
+    let body = kc_scope_body(scope);
+    if k == "all" {
+        return "everything on your account (every shelf, page and mounted database)";
+    }
+    if k == "shelf" {
+        let ps = kc_split_list(body);
+        if ps.len() == 1 && !ps[0].ends_with("*") {
+            return f"shelf {ps[0]}";
+        }
+        return f"shelves {ps.join(", ")}";
+    }
+    if k == "page" {
+        return f"page {body}";
+    }
+    if k == "sqlite" {
+        let parts = body.split(":");
+        let ts = if parts[1] == "*" { "all tables" } else { "tables " + kc_split_list(parts[1]).join(", ") };
+        return f"SQLite {parts[0]} ({ts})";
+    }
+    scope
+}
+
+fn kc_power_words(powers: str) -> str {
+    let ps = kc_split_list(powers);
+    let out: [str] = [];
+    if kc_has(ps, "read") {
+        out.push("read");
+    }
+    if kc_has(ps, "append") {
+        out.push(if kc_has(ps, "read") { "append" } else { "append drop-ins (without seeing others' entries)" });
+    }
+    if kc_has(ps, "edit") {
+        out.push("edit");
+    }
+    if out.len() == 0 {
+        return "do nothing";
+    }
+    out.join(" & ")
+}
+
+fn kc_fx_words(fx: str, budget: int) -> str {
+    let fs = kc_split_list(fx);
+    let out: [str] = [];
+    if kc_has(fs, "net") {
+        out.push("outbound network");
+    }
+    if kc_has(fs, "inference") {
+        out.push(f"LLM inference up to {kc_money(budget)}");
+    }
+    if out.len() == 0 {
+        return "pure checks only (zero spend, zero network)";
+    }
+    out.join(" + ")
+}
+
+/// The plain-English receipt. The app shows the same sentence.
+fn kc_receipt(g: Grant) -> str {
+    let valid = if g.ttl == "never" { "until revoked" } else { f"for {kc_ttl_words(g.ttl)}" };
+    let del = if g.delegate { "May shrink it and pass on a narrower key." } else { "Cannot re-share." };
+    let guard = if g.guard != "" { " Every request must also pass a custom Lina guard (needs {})." } else { "" };
+    f"Holder can {kc_power_words(g.powers)} in {kc_scope_words(g.scope)}, with {kc_fx_words(g.fx, g.budget)}, valid {valid}. {del}{guard}"
+}
+
+/// Short atoms for the keycard face, in a fixed order.
+fn kc_atoms(g: Grant) -> [str] {
+    let out: [str] = [];
+    let k = kc_scope_kind(g.scope);
+    let body = kc_scope_body(g.scope);
+    if k == "all" {
+        out.push("All");
+    } else if k == "shelf" {
+        out.push(f"Shelf({body})");
+    } else if k == "page" {
+        out.push(f"Page({body})");
+    } else {
+        let parts = body.split(":");
+        out.push(f"Sqlite({parts[0]}, [{parts[1]}])");
+    }
+    for p in kc_split_list(g.powers) {
+        if p == "read" { out.push("Read"); }
+        if p == "append" { out.push("Append"); }
+        if p == "edit" { out.push("Edit"); }
+    }
+    if g.delegate {
+        out.push("Delegate");
+    }
+    if g.ttl != "never" {
+        out.push(f"Expires({g.ttl})");
+    }
+    let fs = kc_split_list(g.fx);
+    if fs.len() == 0 {
+        out.push("Fx({})");
+    }
+    if kc_has(fs, "net") {
+        out.push("+Net");
+    }
+    if kc_has(fs, "inference") {
+        out.push(f"+Inference({kc_money(g.budget)})");
+    }
+    if g.guard != "" {
+        out.push("Guard(lina:needs{})");
+    }
+    out
+}
+
+fn kc_grant_json(g: Grant) -> str {
+    let fields = [
+        "\"id\":" + kc_json_str(g.id),
+        "\"parent\":" + kc_json_str(g.parent),
+        "\"label\":" + kc_json_str(g.label),
+        "\"scope\":" + kc_json_str(g.scope),
+        "\"powers\":" + kc_json_list(kc_split_list(g.powers)),
+        "\"delegate\":" + f"{g.delegate}",
+        "\"ttl\":" + kc_json_str(g.ttl),
+        "\"exp\":" + f"{g.exp}",
+        "\"effects\":" + kc_json_list(kc_split_list(g.fx)),
+        "\"budget_cents\":" + f"{g.budget}",
+        "\"guard\":" + kc_json_str(g.guard),
+        "\"iat\":" + f"{g.iat}",
+        "\"receipt\":" + kc_json_str(kc_receipt(g)),
+        "\"atoms\":" + kc_json_list(kc_atoms(g)),
+    ];
+    "{" + fields.join(",") + "}"
+}
+
+// ---------------------------------------------------------------- presets
+
+/// An ask with defaults: one shelf, read, 24h, pure.
+fn kc_ask(label: str, scope: str, powers: str, ttl: str) -> Grant {
+    Grant {
+        id = "", parent = "", label, scope, powers, delegate = false, ttl,
+        exp = 0, fx = "", budget = 0, guard = "", iat = 0,
+    }
+}
+
+fn kc_with_fx(g: Grant, fx: str, budget: int) -> Grant {
+    Grant {
+        id = g.id, parent = g.parent, label = g.label, scope = g.scope, powers = g.powers,
+        delegate = g.delegate, ttl = g.ttl, exp = g.exp, fx, budget, guard = g.guard, iat = g.iat,
+    }
+}
+
+fn kc_with_delegate(g: Grant, delegate: bool) -> Grant {
+    Grant {
+        id = g.id, parent = g.parent, label = g.label, scope = g.scope, powers = g.powers,
+        delegate, ttl = g.ttl, exp = g.exp, fx = g.fx, budget = g.budget, guard = g.guard, iat = g.iat,
+    }
+}
+
+fn kc_with_guard(g: Grant, guard: str) -> Grant {
+    Grant {
+        id = g.id, parent = g.parent, label = g.label, scope = g.scope, powers = g.powers,
+        delegate = g.delegate, ttl = g.ttl, exp = g.exp, fx = g.fx, budget = g.budget, guard, iat = g.iat,
+    }
+}
+
+/// The presets the bench offers, by name.
+fn kc_preset(name: str) -> Grant! {
+    if name == "full" {
+        return kc_with_delegate(kc_ask("Trusted agent — full access", "all", "read,append,edit", "1mo"), true);
+    }
+    if name == "sandbox" {
+        return kc_ask("Agent sandbox", "shelf:agent-sandbox", "read,edit", "24h");
+    }
+    if name == "friends" {
+        return kc_ask("Friends shelf", "shelf:weekend-trips", "read", "1mo");
+    }
+    if name == "dropbox" {
+        return kc_ask("Homework / voicemail dropbox", "shelf:cs101-submissions", "append", "1mo");
+    }
+    if name == "sqlite" {
+        return kc_ask("Mounted SQLite (2 tables)", "sqlite:analytics.db:orders,customers", "read", "7d");
+    }
+    raise f"unknown preset '{name}': full, sandbox, friends, dropbox or sqlite"
+}

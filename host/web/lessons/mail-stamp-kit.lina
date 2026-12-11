@@ -1,0 +1,582 @@
+```
+mail-stamp-kit. Rate-limited & linear (single-use) licenses, durable
+Cloudflare Mail send intents, and switchboard inbound routing — sans IO.
+
+Two license shapes cover both scarce rights and gentle throttling:
+- `Linear`: once claimed by any claimant, no one else has one.
+- `RateLimit { max_uses, window_sec }`: at most `max_uses` claims in any
+  closed window `[now_sec - window_sec, now_sec]`, enabling patterns like
+  "retry every 5 minutes for free".
+
+State is value-like: `issue_license`, `claim_license`, `prepare_send`,
+and `route_inbound` build new lists/structs and never mutate inputs.
+```
+
+// ——— licenses & ledger ———
+
+/// How a license meters claims.
+enum LicenseKind {
+    /// Single-use: once claimed, no one else can claim it.
+    Linear,
+    /// Rolling window: at most `max_uses` claims in `[now_sec - window_sec, now_sec]`.
+    RateLimit { max_uses: int, window_sec: int },
+}
+
+/// A transferable or scoped capability stamp on a page ledger.
+/// `expires_sec < 0` means no expiration deadline.
+struct License {
+    id: str,
+    issuer: str,
+    action: str,
+    kind: LicenseKind,
+    scope: str,
+    expires_sec: int,
+}
+
+/// An immutable record of one successful license claim.
+struct ClaimReceipt {
+    license_id: str,
+    claimant: str,
+    at_sec: int,
+    key: str,
+}
+
+/// Pure ledger holding issued licenses and their claim receipts.
+struct LicenseLedger {
+    licenses: [License],
+    receipts: [ClaimReceipt],
+}
+
+/// Construct an empty license ledger.
+fn empty_ledger() -> LicenseLedger {
+    LicenseLedger { licenses = [], receipts = [] }
+}
+
+/// Clone a license list into a fresh list with `lic` appended.
+fn _push_license(xs: [License], lic: License) -> [License] {
+    let out: [License] = [];
+    for x in xs { out.push(x); }
+    out.push(lic);
+    out
+}
+
+/// Clone a receipt list into a fresh list with `rec` appended.
+fn _push_receipt(xs: [ClaimReceipt], rec: ClaimReceipt) -> [ClaimReceipt] {
+    let out: [ClaimReceipt] = [];
+    for x in xs { out.push(x); }
+    out.push(rec);
+    out
+}
+
+/// Look up a license by id, or null if absent.
+#[scans]
+fn find_license(ledger: LicenseLedger, license_id: str) -> License? {
+    for lic in ledger.licenses {
+        if lic.id == license_id { return lic; }
+    }
+    null
+}
+
+/// Count all historical claims recorded for `license_id`.
+#[scans]
+fn count_claims_total(ledger: LicenseLedger, license_id: str) -> int {
+    let n = 0;
+    for r in ledger.receipts {
+        if r.license_id == license_id { n += 1; }
+    }
+    n
+}
+
+/// Count claims for `license_id` inside the closed window `[now_sec - window_sec, now_sec]`.
+#[scans]
+fn count_claims_in_window(ledger: LicenseLedger, license_id: str, now_sec: int, window_sec: int) -> int {
+    let lo = now_sec - window_sec;
+    let n = 0;
+    for r in ledger.receipts {
+        if r.license_id == license_id && r.at_sec >= lo && r.at_sec <= now_sec {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Check whether `child` scope is equal to or strictly narrower than `parent` scope.
+fn scope_within(child: str, parent: str) -> bool {
+    if child.trim() == "" || parent.trim() == "" { return false; }
+    if parent == "*" { return true; }
+    if child == parent { return true; }
+    if parent.ends_with("*") {
+        let prefix = parent[0..parent.len() - 1];
+        return child.starts_with(prefix);
+    }
+    child.starts_with(parent + ":") || child.starts_with(parent + "/") || child.starts_with(parent + ".")
+}
+
+/// Issue a new license onto the ledger, rejecting empty/duplicate ids or invalid rate limits.
+fn issue_license(ledger: LicenseLedger, lic: License) -> LicenseLedger! {
+    if lic.id.trim() == "" {
+        raise t"mail-stamp: license id must not be empty";
+    }
+    if lic.scope.trim() == "" {
+        raise t"mail-stamp: license '{lic.id}' scope must not be empty";
+    }
+    if find_license(ledger, lic.id) != null {
+        raise t"mail-stamp: duplicate license id '{lic.id}'";
+    }
+    match lic.kind {
+        LicenseKind::Linear => {},
+        LicenseKind::RateLimit { max_uses, window_sec } => {
+            if max_uses <= 0 || window_sec <= 0 {
+                raise t"mail-stamp: rate limit on '{lic.id}' requires positive max_uses ({max_uses}) and window_sec ({window_sec})";
+            }
+        },
+    }
+    LicenseLedger {
+        licenses = _push_license(ledger.licenses, lic),
+        receipts = ledger.receipts,
+    }
+}
+
+/// Derive a narrower license from `parent`.
+/// Attenuation can narrow scope, tighten expiry, and tighten RateLimit or collapse to Linear.
+/// Any attempt to widen scope, extend expiry, or relax the kind raises a Template error.
+fn attenuate_license(
+    parent: License,
+    new_id: str,
+    new_scope: str,
+    new_expires_sec: int,
+    new_kind: LicenseKind,
+) -> License! {
+    if new_id.trim() == "" {
+        raise t"mail-stamp: attenuated license id must not be empty";
+    }
+    if !scope_within(new_scope, parent.scope) {
+        raise t"mail-stamp: scope '{new_scope}' widens parent scope '{parent.scope}'";
+    }
+    if parent.expires_sec >= 0 {
+        if new_expires_sec < 0 || new_expires_sec > parent.expires_sec {
+            raise t"mail-stamp: expiry {new_expires_sec} widens parent expiry {parent.expires_sec}";
+        }
+    }
+    let kind_ok = match parent.kind {
+        LicenseKind::Linear => match new_kind {
+            LicenseKind::Linear => true,
+            LicenseKind::RateLimit { .. } => false,
+        },
+        LicenseKind::RateLimit { max_uses = p_max, window_sec = p_win } => match new_kind {
+            LicenseKind::Linear => true,
+            LicenseKind::RateLimit { max_uses = c_max, window_sec = c_win } =>
+                c_max > 0 && c_win > 0 && c_max <= p_max && c_win >= p_win,
+        },
+    };
+    if !kind_ok {
+        raise t"mail-stamp: attenuated kind widens parent license '{parent.id}'";
+    }
+    License {
+        id = new_id,
+        issuer = parent.issuer,
+        action = parent.action,
+        kind = new_kind,
+        scope = new_scope,
+        expires_sec = new_expires_sec,
+    }
+}
+
+/// Claim a license at `now_sec` under idempotency `key`.
+/// Raises on unknown id, empty claimant/key, expired deadline, already-claimed Linear stamp,
+/// or RateLimit exceeded within `[now_sec - window_sec, now_sec]`.
+fn claim_license(
+    ledger: LicenseLedger,
+    license_id: str,
+    claimant: str,
+    now_sec: int,
+    key: str,
+) -> (LicenseLedger, ClaimReceipt)! {
+    if claimant.trim() == "" {
+        raise t"mail-stamp: claimant must not be empty";
+    }
+    if key.trim() == "" {
+        raise t"mail-stamp: claim key must not be empty";
+    }
+    let found = find_license(ledger, license_id);
+    if found == null {
+        raise t"mail-stamp: unknown license '{license_id}'";
+    }
+    let lic = found;
+    if lic.expires_sec >= 0 && now_sec >= lic.expires_sec {
+        raise t"mail-stamp: license '{license_id}' expired at {lic.expires_sec} (now={now_sec})";
+    }
+    match lic.kind {
+        LicenseKind::Linear => {
+            if count_claims_total(ledger, license_id) > 0 {
+                raise t"mail-stamp: linear license '{license_id}' already claimed";
+            }
+        },
+        LicenseKind::RateLimit { max_uses, window_sec } => {
+            let used = count_claims_in_window(ledger, license_id, now_sec, window_sec);
+            if used >= max_uses {
+                raise t"mail-stamp: rate limit exceeded for '{license_id}' ({used}/{max_uses} in last {window_sec}s)";
+            }
+        },
+    }
+    let rec = ClaimReceipt { license_id, claimant, at_sec = now_sec, key };
+    let next = LicenseLedger {
+        licenses = ledger.licenses,
+        receipts = _push_receipt(ledger.receipts, rec),
+    };
+    (next, rec)
+}
+
+// ——— Cloudflare Mail send intent & inbound routing ———
+
+/// An unsent outbound mail draft prepared on a page.
+struct MailDraft {
+    to: str,
+    subject: str,
+    body: str,
+}
+
+/// A durable, keyed outbound mail intent ready for the Cloudflare Worker.
+struct SendIntent {
+    key: str,
+    from_page: str,
+    stamp_id: str,
+    to: str,
+    subject: str,
+    body: str,
+    at_sec: int,
+}
+
+/// Deterministic idempotency key derived from `(from_page, stamp_id, to, subject)`.
+fn send_intent_key(from_page: str, stamp_id: str, to: str, subject: str) -> str {
+    let payload = f"mail-send|{from_page.len()}:{from_page}|{stamp_id.len()}:{stamp_id}|{to.len()}:{to}|{subject.len()}:{subject}";
+    f"send:{host::hash(payload)}"
+}
+
+/// Check whether a license scope permits sending from `from_page` to `to`.
+fn _send_scope_allows(scope: str, from_page: str, to: str) -> bool {
+    if scope == "*" || scope == "mail:send" || scope == "mail:*" { return true; }
+    if scope.starts_with("to:") {
+        let want = scope[3..];
+        if want.starts_with("@") { return to.ends_with(want); }
+        return to == want;
+    }
+    if scope.starts_with("page:") {
+        return from_page == scope[5..];
+    }
+    scope == to || scope == from_page
+}
+
+/// Atomically claim a mail-send license and produce a keyed durable `SendIntent`.
+fn prepare_send(
+    ledger: LicenseLedger,
+    stamp_id: str,
+    claimant: str,
+    from_page: str,
+    draft: MailDraft,
+    now_sec: int,
+) -> (LicenseLedger, SendIntent)! {
+    if from_page.trim() == "" {
+        raise t"mail-stamp: from_page must not be empty";
+    }
+    if draft.to.trim() == "" {
+        raise t"mail-stamp: draft recipient must not be empty";
+    }
+    let found = find_license(ledger, stamp_id);
+    if found == null {
+        raise t"mail-stamp: unknown license '{stamp_id}'";
+    }
+    let lic = found;
+    if lic.action != "mail:send" && lic.action != "send" && lic.action != "*" {
+        raise t"mail-stamp: license '{stamp_id}' action '{lic.action}' cannot send mail";
+    }
+    if !_send_scope_allows(lic.scope, from_page, draft.to) {
+        raise t"mail-stamp: license '{stamp_id}' scope '{lic.scope}' does not cover page '{from_page}' -> '{draft.to}'";
+    }
+    let key = send_intent_key(from_page, stamp_id, draft.to, draft.subject);
+    let (next_ledger, _rec) = claim_license(ledger, stamp_id, claimant, now_sec, key)?;
+    let intent = SendIntent {
+        key,
+        from_page,
+        stamp_id,
+        to = draft.to,
+        subject = draft.subject,
+        body = draft.body,
+        at_sec = now_sec,
+    };
+    (next_ledger, intent)
+}
+
+/// Switchboard routing decision for an inbound email event.
+enum MailDecision {
+    Deliver { reason: str },
+    Budgeted { cost: int },
+    Drop { reason: str },
+}
+
+/// Route an inbound email through switchboard rules:
+/// 1. Drop replayed keys (`switchboard.once`).
+/// 2. Deliver immediately for circle members (no stamp consumed).
+/// 3. Deliver immediately for holders of a valid linear or rate-limited stamp (consuming it).
+/// 4. Budget unknown cold senders (or senders whose stamp is spent/expired/on cooldown).
+fn route_inbound(
+    ledger: LicenseLedger,
+    circle: [str],
+    seen_keys: [str],
+    key: str,
+    sender: str,
+    stamp_id: str?,
+    now_sec: int,
+) -> (LicenseLedger, MailDecision) {
+    if seen_keys.contains(key) {
+        return (ledger, MailDecision::Drop { reason = f"replay key '{key}'" });
+    }
+    if circle.contains(sender) {
+        return (ledger, MailDecision::Deliver { reason = f"circle member '{sender}'" });
+    }
+    if stamp_id != null {
+        let sid = stamp_id;
+        let claimed = false;
+        let next_ledger = ledger;
+        let (nl, _rec) = claim_license(ledger, sid, sender, now_sec, key) absolve |_| {
+            (ledger, ClaimReceipt { license_id = "", claimant = "", at_sec = 0, key = "" })
+        };
+        if _rec.license_id == sid {
+            claimed = true;
+            next_ledger = nl;
+        }
+        if claimed {
+            return (next_ledger, MailDecision::Deliver { reason = f"valid stamp '{sid}'" });
+        }
+    }
+    (ledger, MailDecision::Budgeted { cost = 1 })
+}
+
+// ——— inline check suite ———
+
+fn _test_capture_err(ledger: LicenseLedger, lid: str, claimant: str, now_sec: int, key: str) -> str {
+    let err = "";
+    let _ = claim_license(ledger, lid, claimant, now_sec, key) absolve |e| {
+        err = f"{e}";
+        (ledger, ClaimReceipt { license_id = "", claimant = "", at_sec = 0, key = "" })
+    };
+    err
+}
+
+// 1. Linear single-use exclusivity ("once you take it, no one else has one")
+let _l0 = empty_ledger()
+let _lin = License {
+    id = "stamp-linear-1",
+    issuer = "@alice",
+    action = "mail:inbound",
+    kind = LicenseKind::Linear,
+    scope = "mail:inbox",
+    expires_sec = 5000,
+}
+let _l1 = issue_license(_l0, _lin)!
+let (_l2, _r1) = claim_license(_l1, "stamp-linear-1", "bob@example.com", 1000, "k1")!
+check _r1.license_id == "stamp-linear-1"
+check _r1.claimant == "bob@example.com"
+check _r1.at_sec == 1000
+check _l1.receipts.len() == 0
+check _l2.receipts.len() == 1
+let _err_double = _test_capture_err(_l2, "stamp-linear-1", "carol@example.com", 1005, "k2")
+check _err_double.contains("already claimed")
+
+// 2. Unknown id & expired deadline errors
+let _err_unknown = _test_capture_err(_l1, "stamp-missing", "bob@example.com", 1000, "k-miss")
+check _err_unknown.contains("unknown license")
+let _err_expired = _test_capture_err(_l1, "stamp-linear-1", "bob@example.com", 5000, "k-exp")
+check _err_expired.contains("expired")
+
+// 3. Rate-limited license: "retry every 5 minutes for free" (window [now - 300, now])
+let _rl = License {
+    id = "stamp-retry-5m",
+    issuer = "@alice",
+    action = "mail:inbound",
+    kind = LicenseKind::RateLimit { max_uses = 1, window_sec = 300 },
+    scope = "mail:inbox",
+    expires_sec = -1,
+}
+let _l3 = issue_license(_l2, _rl)!
+let (_l4, _r_rl1) = claim_license(_l3, "stamp-retry-5m", "dan@example.com", 1000, "k-rl-1")!
+check _r_rl1.at_sec == 1000
+// Inside closed window [1000, 1300]: blocked at +60s and at exact boundary +300s
+let _err_rl_early = _test_capture_err(_l4, "stamp-retry-5m", "dan@example.com", 1060, "k-rl-2")
+check _err_rl_early.contains("rate limit exceeded")
+let _err_rl_edge = _test_capture_err(_l4, "stamp-retry-5m", "dan@example.com", 1300, "k-rl-3")
+check _err_rl_edge.contains("rate limit exceeded")
+// At +301s, window [1001, 1301] has 0 prior receipts -> refills and succeeds!
+let (_l5, _r_rl2) = claim_license(_l4, "stamp-retry-5m", "dan@example.com", 1301, "k-rl-4")!
+check _r_rl2.at_sec == 1301
+check count_claims_in_window(_l5, "stamp-retry-5m", 1301, 300) == 1
+
+// Multi-use burst rate limit (2 uses per 300s)
+let _rl2 = License {
+    id = "stamp-burst-2",
+    issuer = "@alice",
+    action = "mail:send",
+    kind = LicenseKind::RateLimit { max_uses = 2, window_sec = 300 },
+    scope = "to:@partner.org",
+    expires_sec = 10000,
+}
+let _l6 = issue_license(_l5, _rl2)!
+let (_l7, _) = claim_license(_l6, "stamp-burst-2", "@alice", 2000, "b1")!
+let (_l8, _) = claim_license(_l7, "stamp-burst-2", "@alice", 2050, "b2")!
+let _err_burst = _test_capture_err(_l8, "stamp-burst-2", "@alice", 2100, "b3")
+check _err_burst.contains("rate limit exceeded")
+// Once 2000 ages out at 2301 (window [2001, 2301] only has 2050), 1 slot reopens
+let (_l9, _) = claim_license(_l8, "stamp-burst-2", "@alice", 2301, "b4")!
+check count_claims_in_window(_l9, "stamp-burst-2", 2301, 300) == 2
+
+// 4. Attenuation: narrow scope, tighter expiry, stricter rate or collapse to Linear
+let _parent = License {
+    id = "parent-mail",
+    issuer = "@alice",
+    action = "mail:send",
+    kind = LicenseKind::RateLimit { max_uses = 10, window_sec = 60 },
+    scope = "mail:send",
+    expires_sec = 9000,
+}
+let _att_rate = attenuate_license(
+    _parent,
+    "child-rate",
+    "mail:send:alerts",
+    6000,
+    LicenseKind::RateLimit { max_uses = 2, window_sec = 300 },
+)!
+check _att_rate.scope == "mail:send:alerts"
+check _att_rate.expires_sec == 6000
+let _att_lin = attenuate_license(_parent, "child-lin", "mail:send", 4000, LicenseKind::Linear)!
+check match _att_lin.kind { LicenseKind::Linear => true, _ => false }
+
+// Attenuation rejects widening scope, extending expiry, or widening Linear -> RateLimit
+let _widen_scope_err = "";
+let _ = attenuate_license(_parent, "bad-1", "*", 6000, LicenseKind::Linear) absolve |e| {
+    _widen_scope_err = f"{e}";
+    _parent
+};
+check _widen_scope_err.contains("widens parent scope")
+
+let _widen_exp_err = "";
+let _ = attenuate_license(_parent, "bad-2", "mail:send", 9500, LicenseKind::Linear) absolve |e| {
+    _widen_exp_err = f"{e}";
+    _parent
+};
+check _widen_exp_err.contains("widens parent expiry")
+
+let _widen_kind_err = "";
+let _ = attenuate_license(
+    _att_lin,
+    "bad-3",
+    "mail:send",
+    3000,
+    LicenseKind::RateLimit { max_uses = 1, window_sec = 60 },
+) absolve |e| {
+    _widen_kind_err = f"{e}";
+    _att_lin
+};
+check _widen_kind_err.contains("widens parent license")
+
+let _widen_rate_err = "";
+let _ = attenuate_license(
+    _parent,
+    "bad-4",
+    "mail:send",
+    6000,
+    LicenseKind::RateLimit { max_uses = 12, window_sec = 60 },
+) absolve |e| {
+    _widen_rate_err = f"{e}";
+    _parent
+};
+check _widen_rate_err.contains("widens parent license")
+
+// 5. prepare_send: atomic claim + deterministic idempotency key + scope check
+let _send_lic = License {
+    id = "send-linear-1",
+    issuer = "@alice",
+    action = "mail:send",
+    kind = LicenseKind::Linear,
+    scope = "to:@partner.org",
+    expires_sec = 8000,
+}
+let _sl0 = issue_license(empty_ledger(), _send_lic)!
+let _draft = MailDraft {
+    to = "ops@partner.org",
+    subject = "Build green",
+    body = "All checks passed on big-vps.",
+}
+let (_sl1, _intent) = prepare_send(_sl0, "send-linear-1", "@alice", "lessons/device-pool", _draft, 3000)!
+check _intent.key == send_intent_key("lessons/device-pool", "send-linear-1", "ops@partner.org", "Build green")
+check _intent.key.starts_with("send:")
+check _intent.from_page == "lessons/device-pool"
+check _intent.stamp_id == "send-linear-1"
+check _sl1.receipts.len() == 1
+
+// Second send with same linear stamp fails atomically
+let _send_again_err = "";
+let _ = prepare_send(_sl1, "send-linear-1", "@alice", "lessons/device-pool", _draft, 3005) absolve |e| {
+    _send_again_err = f"{e}";
+    (_sl1, _intent)
+};
+check _send_again_err.contains("already claimed")
+
+// Wrong recipient domain rejected by license scope without consuming stamp
+let _bad_draft = MailDraft { to = "other@elsewhere.net", subject = "Hi", body = "Nope" }
+let _scope_send_err = "";
+let _ = prepare_send(_sl0, "send-linear-1", "@alice", "lessons/device-pool", _bad_draft, 3000) absolve |e| {
+    _scope_send_err = f"{e}";
+    (_sl0, _intent)
+};
+check _scope_send_err.contains("does not cover")
+
+// 6. route_inbound: replay drop, circle deliver, linear/rate-limit stamp deliver, cold sender budgeted
+let _circle = ["friend@nina.local", "teammate@nina.local"]
+let _seen = ["evt-already-seen"]
+let _in_led0 = issue_license(
+    issue_license(empty_ledger(), License {
+        id = "in-lin",
+        issuer = "@alice",
+        action = "mail:inbound",
+        kind = LicenseKind::Linear,
+        scope = "mail:inbox",
+        expires_sec = 9000,
+    })!,
+    License {
+        id = "in-5m",
+        issuer = "@alice",
+        action = "mail:inbound",
+        kind = LicenseKind::RateLimit { max_uses = 1, window_sec = 300 },
+        scope = "mail:inbox",
+        expires_sec = -1,
+    },
+)!
+
+// Replay drop (`switchboard.once`)
+let (_rl_drop, _dec_drop) = route_inbound(_in_led0, _circle, _seen, "evt-already-seen", "friend@nina.local", null, 1000)
+check match _dec_drop { MailDecision::Drop { reason } => reason.contains("replay"), _ => false }
+
+// Circle member delivers immediately without consuming any stamp
+let (_rl_cir, _dec_cir) = route_inbound(_in_led0, _circle, _seen, "evt-1", "friend@nina.local", null, 1000)
+check match _dec_cir { MailDecision::Deliver { reason } => reason.contains("circle"), _ => false }
+check _rl_cir.receipts.len() == 0
+
+// Unknown cold sender without stamp is budgeted
+let (_rl_cold, _dec_cold) = route_inbound(_in_led0, _circle, _seen, "evt-2", "stranger@cold.example", null, 1000)
+check match _dec_cold { MailDecision::Budgeted { cost } => cost == 1, _ => false }
+
+// Cold sender with valid linear stamp delivers and consumes the stamp; second caller is budgeted
+let (_rl_st1, _dec_st1) = route_inbound(_in_led0, _circle, _seen, "evt-3", "vip@external.example", "in-lin", 1000)
+check match _dec_st1 { MailDecision::Deliver { reason } => reason.contains("in-lin"), _ => false }
+check _rl_st1.receipts.len() == 1
+let (_rl_st2, _dec_st2) = route_inbound(_rl_st1, _circle, _seen, "evt-4", "copycat@external.example", "in-lin", 1005)
+check match _dec_st2 { MailDecision::Budgeted { cost } => cost == 1, _ => false }
+check _rl_st2.receipts.len() == 1
+
+// Cold sender with 5-minute rate-limit stamp: free at t=1000, budgeted at t=1120, free again at t=1301
+let (_rl_r1, _dec_r1) = route_inbound(_rl_st2, _circle, _seen, "evt-5", "retry@external.example", "in-5m", 1000)
+check match _dec_r1 { MailDecision::Deliver { reason } => reason.contains("in-5m"), _ => false }
+let (_rl_r2, _dec_r2) = route_inbound(_rl_r1, _circle, _seen, "evt-6", "retry@external.example", "in-5m", 1120)
+check match _dec_r2 { MailDecision::Budgeted { cost } => cost == 1, _ => false }
+let (_rl_r3, _dec_r3) = route_inbound(_rl_r2, _circle, _seen, "evt-7", "retry@external.example", "in-5m", 1301)
+check match _dec_r3 { MailDecision::Deliver { reason } => reason.contains("in-5m"), _ => false }

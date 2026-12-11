@@ -1,0 +1,487 @@
+#!/usr/bin/env bash
+# Run dsa builds, tests, e2e suites, spec builds, showcases and KVM
+# Android jobs on big-vps instead of the local laptop.
+#
+#   tools/big-vps-run status                     # box health, build-lock, sccache, /dev/kvm
+#   tools/big-vps-run sync                       # push HEAD and ensure lane is set up
+#   tools/big-vps-run node-test [file...]        # host/web node tests (default: all)
+#   tools/big-vps-run test --affected [flags...] # tools/memex test --affected on the lane (HEAD vs --base)
+#   tools/big-vps-run tsc                        # host/web tsc + svelte-check
+#   tools/big-vps-run e2e <suite>...             # host/web/e2e/<suite>.js under Chromium + build-lock
+#   tools/big-vps-run cargo <args...>            # cargo test/check/build under sccache + build-lock
+#   tools/big-vps-run wasm [script]              # host/web npm run <wasm*> under sccache + build-lock
+#   tools/big-vps-run spec [trace]               # build spec PDF (or tracey coverage)
+#   tools/big-vps-run showcase [args...]         # tools/showcase-nightly --here on big-vps
+#   tools/big-vps-run android-setup              # install persistent Android SDK + x86_64 KVM AVD on /persist
+#   tools/big-vps-run android <args...>          # host/android gradle/journal/emulator run (/dev/kvm)
+#   tools/big-vps-run exec [--lock] -- <cmd...>  # arbitrary command in nix develop
+#   tools/big-vps-run log <name>                 # print saved log for a suite or job
+#   tools/big-vps-run pull-shots <local-dir>     # rsync screenshots back from the lane
+#
+# Global flags before the subcommand:
+#   --at <rev>         push this git rev instead of HEAD
+#   --lane <name>      override lane directory name (default: checkout dir basename)
+#   --host <ssh-host>  override ssh host (default: $DSA_VPS_HOST or big-vps)
+#   --no-sync          skip pushing/checking out before running
+#
+# Design:
+# - Each local worktree maps to /persist/lanes/<lane>, cloned from /persist/dsa.
+# - Heavy jobs serialize through Linux tools/build-lock (flock via tools/lockf)
+#   and share /persist/sccache via RUSTC_WRAPPER=sccache.
+# - Native x86_64-linux builds set CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+#   to use bfd instead of Nix lld (deps/iroh/.cargo/config.toml sets -fuse-ld=lld,
+#   which SIGSEGVs at startup on NixOS) without affecting wasm32 builds.
+set -euo pipefail
+
+HOST=${DSA_VPS_HOST:-big-vps}
+TOP=$(git rev-parse --show-toplevel)
+LANE=${DSA_VPS_LANE:-$(basename "$TOP")}
+REV=HEAD
+DO_SYNC=1
+
+usage() {
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-2}"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --at) REV=$2; shift 2 ;;
+        --lane) LANE=$2; shift 2 ;;
+        --host) HOST=$2; shift 2 ;;
+        --no-sync) DO_SYNC=0; shift ;;
+        -h|--help) usage 0 ;;
+        *) break ;;
+    esac
+done
+
+[ $# -gt 0 ] || usage 2
+CMD=$1; shift
+
+case "$LANE" in
+    *[!A-Za-z0-9._-]*|"")
+        echo "big-vps-run: invalid lane name '$LANE'" >&2
+        exit 2
+        ;;
+esac
+
+DIR=/persist/lanes/$LANE
+OUT=$DIR-out
+CHROME=/persist/lanes/chromium-root.sh
+ENVSH=$DIR-env.sh
+ENVKEY=$DIR-env.sha
+
+r() { ssh -o BatchMode=yes "$HOST" "$@"; }
+
+# Escape args for safe passing across ssh -> remote bash.
+qargs() {
+    local out="" a
+    for a in "$@"; do
+        out+=" $(printf '%q' "$a")"
+    done
+    printf '%s' "${out# }"
+}
+
+# Build/cache the devShell env once per (flake.nix, flake.lock) hash using
+# a tiny 2-file staging dir (path:...) so Nix never copies the multi-GB
+# checkout onto the spinning /nix disk just to evaluate devShell.
+ensure_env() {
+    r "set -e
+cd $DIR
+key=\$(sha256sum flake.nix flake.lock | sha256sum | cut -d' ' -f1)
+if [ ! -s $ENVSH ] || [ \"\$(cat $ENVKEY 2>/dev/null || true)\" != \"\$key\" ]; then
+    echo 'big-vps-run: caching nix devShell env for flake...' >&2
+    tmp=/tmp/bigvps-flake-\$key
+    rm -rf \"\$tmp\" && mkdir -p \"\$tmp\"
+    cp flake.nix flake.lock \"\$tmp/\"
+    nix print-dev-env \"path:\$tmp\" > $ENVSH.tmp
+    rm -rf \"\$tmp\"
+    mv $ENVSH.tmp $ENVSH
+    printf '%s\n' \"\$key\" > $ENVKEY
+fi"
+}
+
+run_in_env() {
+    local workdir=$1
+    local body=$2
+    r "set -e
+cd $workdir
+set +u
+source $ENVSH >/dev/null
+set -u
+export PATH=\"$DIR/tools:\$PATH\"
+export DSA_SCCACHE_DIR=\"\${DSA_SCCACHE_DIR:-/persist/sccache}\"
+export SCCACHE_DIR=\"\$DSA_SCCACHE_DIR\"
+export RUSTC_WRAPPER=sccache
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=\"\${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:--C link-arg=-fuse-ld=bfd}\"
+export LITERATE_E2E_CHROME=\"$CHROME\"
+$body"
+}
+
+# Send commit $1 to the lane as ref $2. A plain push fails when the lane is a
+# shallow clone: git assumes the lane has history past its shallow boundary and
+# sends a thin pack whose deltas need objects the lane never fetched
+# ("pack has N unresolved deltas"). The fallback builds the pack against what
+# the lane really holds, its ref tips with --shallow at its boundary commits.
+send_commit() {
+    local sha=$1 ref=$2 haves shallow h s
+    if git push -q -f "ssh://$HOST$DIR" "$sha:$ref" 2>/dev/null; then
+        return 0
+    fi
+    echo "big-vps-run: push to the shallow lane failed; sending a pack built against its shallow history" >&2
+    haves=$(r "cd $DIR && git for-each-ref --format='%(objectname)' | sort -u")
+    shallow=$(r "cat $DIR/.git/shallow 2>/dev/null || true")
+    {
+        echo "$sha"
+        for h in $haves; do
+            git cat-file -e "$h" 2>/dev/null && echo "^$h"
+        done
+        for s in $shallow; do
+            echo "--shallow $s"
+        done
+    } | git pack-objects --revs --stdout -q \
+        | r "cd $DIR && git index-pack --stdin --fix-thin >/dev/null && git update-ref $ref $sha"
+}
+
+ensure_lane() {
+    if [ "$DO_SYNC" -eq 1 ]; then
+        local sha
+        sha=$(git rev-parse "$REV")
+        r "set -e
+mkdir -p /persist/lanes $OUT
+if [ ! -d $DIR/.git ]; then
+    git clone -q --no-checkout /persist/dsa $DIR
+fi
+git -C $DIR config receive.denyCurrentBranch ignore"
+        send_commit "$sha" refs/heads/lane-tip
+        r "set -e
+cd $DIR
+git checkout -q -f --detach $sha
+git log --oneline -1
+if [ ! -d host/web/node_modules ] || [ ! -d host/wasm/pkg ]; then
+    echo 'big-vps-run: first-time lane setup (submodules, node_modules, wasm pkgs)...'
+    GIT_TERMINAL_PROMPT=0 DSA_CANONICAL=/persist/dsa nix develop $DIR --command ./setup-worktree.sh > $DIR-setup.log 2>&1 || { tail -30 $DIR-setup.log; exit 1; }
+else
+    # Refresh any submodule whose pinned SHA moved since the last sync (skipping update=none deps/prima.cpp).
+    drifted=\$(git submodule status | awk '/^[+-]/ && \$2 != \"deps/prima.cpp\" { print \$2 }')
+    if [ -n \"\$drifted\" ]; then
+        echo \"big-vps-run: updating drifted submodules: \$drifted\"
+        GIT_TERMINAL_PROMPT=0 git submodule update --init --depth 1 \$drifted
+    fi
+fi
+mkdir -p host/target/debug deps/iroh/target/debug
+[ -x host/target/debug/literate-keeper ] || [ ! -x /persist/dsa/host/target/debug/literate-keeper ] || cp --reflink=auto /persist/dsa/host/target/debug/literate-keeper host/target/debug/
+[ -x deps/iroh/target/debug/iroh-relay ] || [ ! -x /persist/dsa/deps/iroh/target/debug/iroh-relay ] || cp --reflink=auto /persist/dsa/deps/iroh/target/debug/iroh-relay deps/iroh/target/debug/
+# Prefer a shared release pkg-lite over any debug copy cloned from /persist/dsa.
+if [ -f /persist/lanes/pkg-lite-release/PROFILE ] && grep -qx release /persist/lanes/pkg-lite-release/PROFILE; then
+    if ! grep -qx release host/wasm/pkg-lite/PROFILE 2>/dev/null; then
+        rm -rf host/wasm/pkg-lite
+        cp -a --reflink=auto /persist/lanes/pkg-lite-release host/wasm/pkg-lite
+        echo 'big-vps-run: installed shared release pkg-lite'
+    fi
+fi"
+    fi
+    ensure_env
+}
+
+ensure_chrome() {
+    if ! r "[ -x $CHROME ]"; then
+        echo "big-vps-run: creating $CHROME wrapper from nixpkgs#chromium..."
+        local bin
+        bin=$(r "nix shell nixpkgs#chromium --command sh -c 'readlink -f \$(which chromium)'")
+        r "cat > $CHROME && chmod +x $CHROME" <<WRAP
+#!/usr/bin/env bash
+# Chromium for headless e2e on big-vps (root + software Vulkan WebGPU).
+exec $bin --no-sandbox --disable-dev-shm-usage --enable-unsafe-webgpu --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=swiftshader "\$@"
+WRAP
+    fi
+}
+
+case "$CMD" in
+    status)
+        r "set -e
+echo '=== host ==='
+uname -a
+uptime
+echo '=== disk ==='
+df -h / /persist
+echo '=== memory ==='
+free -h
+echo '=== kvm ==='
+ls -l /dev/kvm 2>&1 || echo 'no /dev/kvm'
+echo '=== build-lock ==='
+/persist/dsa/tools/build-lock --status 2>&1 || true
+echo '=== sccache ==='
+nix develop /persist/dsa --command sh -c 'SCCACHE_DIR=/persist/sccache sccache --show-stats' 2>&1 | grep -v '^nina nix shell\|^scope:' | head -15 || true
+echo '=== lanes ==='
+ls -ld /persist/lanes/*/ 2>/dev/null || echo '(none)'"
+        ;;
+
+    sync)
+        ensure_lane
+        ;;
+
+    log)
+        [ $# -eq 1 ] || { echo "big-vps-run log: pass one log name" >&2; exit 2; }
+        name=${1%.js}
+        name=${name%.log}
+        r "cat $OUT/$name.log"
+        ;;
+
+    pull-shots)
+        [ $# -eq 1 ] || { echo "big-vps-run pull-shots: pass a local directory" >&2; exit 2; }
+        mkdir -p "$1"
+        rsync -az "$HOST:$OUT/shots/" "$1/"
+        echo "pulled screenshots to $1"
+        ;;
+
+    node-test)
+        ensure_lane
+        if [ $# -eq 0 ]; then
+            run_in_env "$DIR/host/web" '
+fail=0
+for f in test/*.test.ts; do
+    if ! node "$f" >/tmp/nt.out 2>&1; then
+        echo "FAIL $f"
+        tail -10 /tmp/nt.out
+        fail=1
+    fi
+done
+[ $fail -eq 0 ] && echo "node-test: all ok"
+exit $fail'
+        else
+            files=""
+            for t in "$@"; do
+                t=${t#test/}
+                case "$t" in *.ts|*.js|*.mjs) ;; *) t="$t.test.ts" ;; esac
+                files+=" $(printf '%q' "test/$t")"
+            done
+            run_in_env "$DIR/host/web" "
+for f in $files; do
+    echo \"=== \$f ===\"
+    node \"\$f\"
+done"
+        fi
+        ;;
+
+    test)
+        # Resolve the merge base here, where --base names a local ref, push that
+        # commit with HEAD, and select against it on the lane. The lane tests
+        # $REV: uncommitted local changes are not sent.
+        base=origin/master
+        rest=()
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --base) base=$2; shift 2 ;;
+                --base=*) base=${1#--base=}; shift ;;
+                *) rest+=("$1"); shift ;;
+            esac
+        done
+        case " ${rest[*]:-} " in
+            *" --affected "*) ;;
+            *) echo "big-vps-run test: pass --affected (plain suites: node-test, cargo, e2e)" >&2; exit 2 ;;
+        esac
+        mb=$(git merge-base "$base" "$REV")
+        if [ -n "$(git status --porcelain)" ]; then
+            echo "big-vps-run test: local changes are not sent; the lane tests $(git rev-parse --short "$REV")" >&2
+        fi
+        ensure_lane
+        send_commit "$mb" refs/heads/lane-base
+        qa=$(qargs "${rest[@]}")
+        run_in_env "$DIR" "exec ./tools/memex test --base $mb $qa"
+        ;;
+
+    tsc)
+        ensure_lane
+        run_in_env "$DIR/host/web" 'npx tsc --noEmit && npx svelte-check --threshold error'
+        ;;
+
+    e2e)
+        [ $# -gt 0 ] || { echo "big-vps-run e2e: name at least one suite under host/web/e2e/" >&2; exit 2; }
+        ensure_lane
+        ensure_chrome
+        bad=0
+        for s in "$@"; do
+            s=${s%.js}
+            s=${s#e2e/}
+            case "$s" in *[!A-Za-z0-9._-]*) echo "big-vps-run e2e: invalid suite '$s'" >&2; exit 2 ;; esac
+            code=0
+            run_in_env "$DIR/host/web" "
+mkdir -p $OUT/shots
+export LIT_WASM_REBUILD=0
+export LIT_SHOTS=\"$OUT/shots\"
+export SHOTS=\"$OUT/shots\"
+$DIR/tools/build-lock node e2e/$s.js > $OUT/$s.log 2>&1" || code=$?
+            tally=$(r "grep -E '[0-9]+/[0-9]+ ok|[0-9]+/[0-9]+ passed|all ok' $OUT/$s.log | tail -1" || true)
+            echo "$s exit=$code $tally"
+            r "grep -E '^[[:space:]]*(FAIL|❌)' $OUT/$s.log | cut -c1-240 | head -10" || true
+            [ "$code" -eq 0 ] || bad=1
+        done
+        if [ "$bad" -ne 0 ]; then
+            echo "big-vps-run: logs: tools/big-vps-run log <suite>  |  shots: tools/big-vps-run pull-shots <dir>"
+        fi
+        exit "$bad"
+        ;;
+
+    cargo)
+        [ $# -gt 0 ] || { echo "big-vps-run cargo: pass cargo subcommand and args" >&2; exit 2; }
+        ensure_lane
+        qa=$(qargs "$@")
+        run_in_env "$DIR" "exec $DIR/tools/build-lock cargo $qa"
+        ;;
+
+    wasm)
+        script=${1:-wasm:lite}
+        ensure_lane
+        run_in_env "$DIR/host/web" "exec $DIR/tools/build-lock npm run $(printf '%q' "$script")"
+        if [ "$script" = "wasm:lite" ]; then
+            r "if grep -qx release $DIR/host/wasm/pkg-lite/PROFILE 2>/dev/null; then
+                rm -rf /persist/lanes/pkg-lite-release.tmp
+                cp -a --reflink=auto $DIR/host/wasm/pkg-lite /persist/lanes/pkg-lite-release.tmp
+                rm -rf /persist/lanes/pkg-lite-release
+                mv /persist/lanes/pkg-lite-release.tmp /persist/lanes/pkg-lite-release
+                echo 'big-vps-run: published shared release pkg-lite to /persist/lanes/pkg-lite-release'
+            fi"
+        fi
+        ;;
+
+    spec)
+        ensure_lane
+        sub=${1:-}
+        if [ "$sub" = "trace" ]; then
+            run_in_env "$DIR/spec" 'exec ./build.sh trace'
+        else
+            run_in_env "$DIR/spec" 'exec ./build.sh'
+        fi
+        ;;
+
+    showcase)
+        ensure_lane
+        ensure_chrome
+        qa=$(qargs "$@")
+        run_in_env "$DIR" "mkdir -p $OUT; ./tools/showcase-nightly --here $qa 2>&1 | tee $OUT/showcase.log"
+        ;;
+
+    android-setup)
+        r "set -e
+[ -w /dev/kvm ] || { echo 'big-vps-run android-setup: /dev/kvm is not writable'; exit 1; }
+SDK=/persist/android-sdk
+AVD=/persist/android-avd
+mkdir -p \"\$SDK/cmdline-tools\" \"\$AVD\"
+JAVA_HOME=\$(nix eval --raw nixpkgs#jdk17.home 2>/dev/null || nix build --no-link --print-out-paths nixpkgs#jdk17)
+export JAVA_HOME
+export ANDROID_HOME=\$SDK ANDROID_SDK_ROOT=\$SDK ANDROID_AVD_HOME=\$AVD
+export PATH=\"\$JAVA_HOME/bin:\$SDK/cmdline-tools/latest/bin:\$SDK/platform-tools:\$SDK/emulator:\$PATH\"
+if [ ! -x \"\$SDK/cmdline-tools/latest/bin/sdkmanager\" ]; then
+    echo 'big-vps-run: downloading Android cmdline-tools into /persist/android-sdk...'
+    tmp=/tmp/android-cmdline-tools.zip
+    curl -fsSL -o \"\$tmp\" https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+    rm -rf \"\$SDK/cmdline-tools/latest\" \"\$SDK/cmdline-tools/cmdline-tools\"
+    nix shell nixpkgs#unzip --command unzip -q \"\$tmp\" -d \"\$SDK/cmdline-tools\"
+    mv \"\$SDK/cmdline-tools/cmdline-tools\" \"\$SDK/cmdline-tools/latest\"
+    rm -f \"\$tmp\"
+fi
+yes | sdkmanager --sdk_root=\"\$SDK\" --licenses >/dev/null || true
+sdkmanager --sdk_root=\"\$SDK\" 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
+if ! avdmanager list avd -c | grep -qx 'nina-api35'; then
+    echo no | avdmanager create avd -n nina-api35 -k 'system-images;android-35;google_apis;x86_64' --device pixel_6
+fi
+if [ ! -x \"\$SDK/android-fhs\" ]; then
+    echo 'big-vps-run: building NixOS FHS wrapper for adb/emulator...'
+    FHS_OUT=\$(nix build --impure --no-link --print-out-paths --expr '
+      let pkgs = import (builtins.getFlake \"nixpkgs\") {}; in
+      pkgs.buildFHSEnv {
+        name = \"android-emu-fhs\";
+        targetPkgs = p: with p; [
+          android-tools jdk17 zlib ncurses stdenv.cc.cc.lib libGL libpulseaudio
+          alsa-lib nss nspr dbus expat fontconfig libxkbcommon libuuid libbsd
+          mesa vulkan-loader libpng libdrm libxkbfile
+          xorg.libX11 xorg.libXext xorg.libXrender xorg.libXi xorg.libXfixes
+          xorg.libXcursor xorg.libXcomposite xorg.libXdamage xorg.libXtst
+          xorg.libXrandr xorg.libxcb xorg.libXau xorg.libXdmcp
+        ];
+      }')
+    ln -sfn \"\$FHS_OUT/bin/android-emu-fhs\" \"\$SDK/android-fhs\"
+fi
+cat > \"\$SDK/emu-smoke.sh\" <<'SMOKE'
+#!/usr/bin/env bash
+set -euo pipefail
+export ANDROID_HOME=/persist/android-sdk
+export ANDROID_SDK_ROOT=/persist/android-sdk
+export ANDROID_AVD_HOME=/persist/android-avd
+adb version
+\"\$ANDROID_HOME/emulator/emulator\" -version | head -3
+\"\$ANDROID_HOME/emulator/emulator\" -avd nina-api35 -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim -no-snapshot-save > /tmp/nina-emu.log 2>&1 &
+EMU_PID=\$!
+trap 'kill \$EMU_PID 2>/dev/null || true; wait \$EMU_PID 2>/dev/null || true' EXIT
+adb wait-for-device
+for i in \$(seq 1 120); do
+  boot=\$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\\r' || true)
+  if [ \"\$boot\" = \"1\" ]; then
+    echo \"KVM ANDROID EMULATOR BOOTED in \${i}s!\"
+    echo \"Android version: \$(adb shell getprop ro.build.version.release | tr -d '\\r')\"
+    echo \"CPU ABI: \$(adb shell getprop ro.product.cpu.abi | tr -d '\\r')\"
+    adb shell dumpsys webviewupdate | head -12
+    exit 0
+  fi
+  if ! kill -0 \"\$EMU_PID\" 2>/dev/null; then
+    echo \"Emulator exited early:\"
+    tail -30 /tmp/nina-emu.log
+    exit 1
+  fi
+  sleep 1
+done
+echo \"TIMEOUT waiting for boot_completed\"
+tail -30 /tmp/nina-emu.log
+exit 1
+SMOKE
+chmod +x \"\$SDK/emu-smoke.sh\"
+echo \"android-setup ok: SDK=\$SDK AVD=nina-api35 FHS=\$SDK/android-fhs JAVA_HOME=\$JAVA_HOME\""
+        ;;
+
+    android)
+        ensure_lane
+        qa=$(qargs "$@")
+        r "[ -w /dev/kvm ] || { echo 'big-vps-run android: /dev/kvm is not writable'; exit 1; }"
+        android_env='export ANDROID_HOME=/persist/android-sdk
+export ANDROID_SDK_ROOT=/persist/android-sdk
+export ANDROID_AVD_HOME=/persist/android-avd
+export JAVA_HOME=$(nix build --no-link --print-out-paths nixpkgs#jdk17 2>/dev/null || true)
+export GRADLE_JAVA_HOME="$JAVA_HOME"
+export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"'
+        if [ -z "$qa" ]; then
+            run_in_env "$DIR/host/android" "$android_env
+ls -la /dev/kvm
+echo \"JAVA_HOME=\$JAVA_HOME\"
+[ -d \"\$ANDROID_HOME/platform-tools\" ] && echo \"SDK ready at \$ANDROID_HOME\" || echo \"SDK not installed yet — run: tools/big-vps-run android-setup\"
+[ -x \"\$ANDROID_HOME/android-fhs\" ] && echo \"FHS ready at \$ANDROID_HOME/android-fhs (smoke: tools/big-vps-run android /persist/android-sdk/emu-smoke.sh)\" || echo \"FHS not built yet — run: tools/big-vps-run android-setup\"
+echo \"android dir ready; pass a gradle, test-journal.sh, or emulator command\""
+        else
+            run_in_env "$DIR/host/android" "$android_env
+if [ -x \"\$ANDROID_HOME/android-fhs\" ]; then
+    exec $DIR/tools/build-lock \"\$ANDROID_HOME/android-fhs\" -c $(printf '%q' "$qa")
+else
+    exec $DIR/tools/build-lock $qa
+fi"
+        fi
+        ;;
+
+    exec)
+        use_lock=0
+        if [ "${1:-}" = "--lock" ]; then use_lock=1; shift; fi
+        [ "${1:-}" = "--" ] && shift
+        [ $# -gt 0 ] || { echo "big-vps-run exec: pass a command" >&2; exit 2; }
+        ensure_lane
+        qa=$(qargs "$@")
+        if [ "$use_lock" -eq 1 ]; then
+            run_in_env "$DIR" "exec $DIR/tools/build-lock $qa"
+        else
+            run_in_env "$DIR" "exec $qa"
+        fi
+        ;;
+
+    *)
+        echo "big-vps-run: unknown subcommand '$CMD'" >&2
+        usage 2
+        ;;
+esac

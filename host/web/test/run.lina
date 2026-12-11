@@ -1,0 +1,421 @@
+/// host/web/test/run.lina: the host/web unit-test runner, in Lina.
+/// It replaces `test/run.mjs`. `tools/memex test` calls it.
+///
+///   tools/memex test                  # every suite, 8 at a time
+///   tools/memex test -j 2 caps        # -j N, or only files whose name contains "caps"
+///   tools/memex test --allow-flaky    # a pass-on-retry warns instead of failing
+///   tools/memex test --content-only   # content checks without project WASM or Typst
+///   tools/memex test --list           # print the suites and exit
+///
+/// A suite is one of:
+/// - `test/*.test.lina`: a Lina program. `lina run` runs it in the Lina VM, no node.
+/// - `test/*.gen.test.ts`: the node test that tsgen ejects from the `check` lines of
+///   a `host/web/{nina,rules}/*.lina` module. It is untracked; `tools/memex tsgen`
+///   writes it. The Lina VM proves the same checks against the source.
+/// - `test/*.test.ts`: a hand-written node test that has not moved to Lina yet.
+///
+/// Every suite in this dir is picked up automatically, so a file cannot land and
+/// silently never run. SKIP is for files that cannot run at all.
+///
+/// The runner fans out: each suite is its own process and CPU-bound. A failure gets
+/// one retry, alone. A pass then is FLAKY: printed with the first run's output, and
+/// the run exits non-zero unless --allow-flaky. A test that fails one run in N
+/// reports a real race.
+
+use std::fs;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+struct Suite {
+    file: str,
+    label: str,
+    shard: int,
+    shards: int,
+}
+
+struct Outcome {
+    suite: Suite,
+    code: int,
+    out: [str],
+    ms: int,
+    ok: bool,
+    failed: [str],
+}
+
+struct Running {
+    child: Child,
+    suite: Suite,
+    out: [str],
+    started: int,
+}
+
+/// Files that cannot run at all. Listed so the exclusion is visible, not silent.
+/// fold.test.ts uses a TS parameter property (`constructor(private x)`), which
+/// node's strip-only TS refuses.
+fn skipped(f: str) -> bool {
+    f == "fold.test.ts"
+}
+
+/// Whole-book suites dominate the wall clock as single processes. They read
+/// TEST_SHARD/TEST_SHARDS (see test/shard.ts) and cover file[i] where
+/// i % TEST_SHARDS == TEST_SHARD. Run standalone (no env) they cover everything.
+fn shards_of(f: str) -> int {
+    if f == "chapters.test.ts" { return 8; }
+    if f == "bundlecompile.test.ts" { return 4; }
+    1
+}
+
+/// Suites that run under --content-only, and the arguments they get there.
+/// `null` means the suite is not a content check.
+fn content_args(f: str) -> [str]? {
+    if f == "books.test.ts" || f == "lessonkit.test.ts" {
+        return ["--content-only"];
+    }
+    let plain = ["bundlelinks.test.ts", "featurebook.test.ts", "nu2lit.test.lina", "omt.gen.test.ts", "fnlinks.gen.test.ts", "sitename.gen.test.ts", "e2einput.test.lina"];
+    for p in plain {
+        if f == p { return []; }
+    }
+    null
+}
+
+/// Longest jobs dispatch first: alphabetically the heavy shards would sit at the
+/// tail of the queue and add their whole runtime to the wall clock. Rough seconds
+/// from a typical run. Stale numbers cost a few seconds, not correctness.
+fn weight_of(f: str) -> int {
+    if f == "bundlecompile.test.ts" { return 40; }
+    if f == "chapters.test.ts" { return 25; }
+    if f == "deps.test.ts" { return 21; }
+    if f == "env.gen.test.ts" { return 18; }
+    if f == "agent.test.ts" || f == "pair.test.ts" { return 11; }
+    1
+}
+
+fn is_suite_file(f: str) -> bool {
+    f.ends_with(".test.ts") || f.ends_with(".test.lina")
+}
+
+fn is_word_char(c: str) -> bool {
+    let w = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+    c.len() > 0 && w.contains(c)
+}
+
+/// Older files report failure only by exit code, but a few print FAIL (now ❌)
+/// lines and exit 0: catch either. Same rule as `/^\s*(?:(?:FAIL|ABORTED)\b|❌)/`.
+fn is_fail_line(line: str) -> bool {
+    let t = line.sed("^\\s+", "");
+    if t.starts_with("❌") { return true; }
+    for head in ["FAIL", "ABORTED"] {
+        if t.starts_with(head) {
+            let rest = t.slice_from(head.len());
+            if rest.len() == 0 { return true; }
+            if !is_word_char(rest.slice(0, 1)) { return true; }
+        }
+    }
+    false
+}
+
+fn pad_end(s: str, n: int) -> str {
+    let out = s;
+    while out.chars().len() < n { out = out + " "; }
+    out
+}
+
+fn pad_start(s: str, n: int) -> str {
+    let out = s;
+    while out.chars().len() < n { out = " " + out; }
+    out
+}
+
+/// Milliseconds as seconds with one decimal: 12345 -> "12.3".
+fn secs(ms: int) -> str {
+    let tenths = (ms + 50) ~/ 100;
+    f"{tenths ~/ 10}.{tenths mod 10}"
+}
+
+/// Insertion sort, stable. `before(a, b)` says a goes first.
+fn sort_suites(xs: [Suite]) -> [Suite] {
+    let out: [Suite] = [];
+    for x in xs {
+        let i = out.len();
+        out.push(x);
+        while i > 0 && suite_before(out[i], out[i - 1]) {
+            let t = out[i - 1];
+            out[i - 1] = out[i];
+            out[i] = t;
+            i -= 1;
+        }
+    }
+    out
+}
+
+fn suite_before(a: Suite, b: Suite) -> bool {
+    let wa = weight_of(a.file);
+    let wb = weight_of(b.file);
+    if wa != wb { return wa > wb; }
+    a.label < b.label
+}
+
+fn sort_strs(xs: [str]) -> [str] {
+    let out: [str] = [];
+    for x in xs {
+        let i = out.len();
+        out.push(x);
+        while i > 0 && out[i] < out[i - 1] {
+            let t = out[i - 1];
+            out[i - 1] = out[i];
+            out[i] = t;
+            i -= 1;
+        }
+    }
+    out
+}
+
+fn ncpu() -> int {
+    let s = process::run("getconf", ["_NPROCESSORS_ONLN"]) absolve |_| "8";
+    let n = s.trim().to_int() ?? 8;
+    if n < 1 { 1 } else { n }
+}
+
+/// The program and arguments that run one suite.
+fn command(here: str, lina: str, s: Suite, content_only: bool) -> (str, [str]) {
+    let path = here + "/" + s.file;
+    let extra: [str] = if content_only { content_args(s.file) ?? [] } else { [] };
+    if s.file.ends_with(".test.lina") {
+        let args = ["run", path, "--"];
+        for a in extra { args.push(a); }
+        return (lina, args);
+    }
+    let args = [path];
+    for a in extra { args.push(a); }
+    ("node", args)
+}
+
+#[scans]
+fn start(here: str, lina: str, s: Suite, content_only: bool) -> Running {
+    let (cmd, args) = command(here, lina, s, content_only);
+    let env: {str} = {:};
+    if s.shards > 1 {
+        env["TEST_SHARD"] = f"{s.shard}";
+        env["TEST_SHARDS"] = f"{s.shards}";
+    }
+    let opts = SpawnOpts::new().cwd(here + "/..").env(env).stdin("ignore").stdout("pipe").stderr("pipe");
+    let err = "";
+    let child = process::spawn(cmd, args, opts) absolve |e| {
+        err = f"{e}";
+        Child { id = -1 }
+    };
+    let out: [str] = [];
+    if err != "" { out.push(f"spawn failed: {err}"); }
+    Running { child, suite = s, out, started = time::now_ms() }
+}
+
+fn finish(r: Running, code: int) -> Outcome {
+    let failed: [str] = [];
+    for l in r.out {
+        if is_fail_line(l) { failed.push(l); }
+    }
+    Outcome {
+        suite = r.suite,
+        code,
+        out = r.out,
+        ms = time::now_ms() - r.started,
+        ok = code == 0 && failed.len() == 0,
+        failed,
+    }
+}
+
+/// Runs `suites` with at most `jobs` at a time. `on_done` gets each outcome as it lands.
+#[scans]
+fn run_all(here: str, lina: str, suites: [Suite], jobs: int, content_only: bool, retry: bool) -> [Outcome] {
+    let limit_ms = 5 * 60 * 1000;
+    let queue = suites;
+    let next = 0;
+    let running: [Running] = [];
+    let done: [Outcome] = [];
+    while next < queue.len() || running.len() > 0 {
+        while running.len() < jobs && next < queue.len() {
+            let r = start(here, lina, queue[next], content_only);
+            next += 1;
+            if r.child.id < 0 {
+                let o = finish(r, 127);
+                report(o, retry);
+                done.push(o);
+            } else {
+                running.push(r);
+            }
+        }
+        if running.len() == 0 { continue; }
+        let now = time::now_ms();
+        for r in running {
+            if now - r.started > limit_ms {
+                r.child.kill("SIGKILL") absolve |_| {};
+                r.out.push(f"killed after {limit_ms ~/ 1000}s");
+            }
+        }
+        let children: [Child] = [];
+        for r in running { children.push(r.child); }
+        let exited: [(int, int)] = [];
+        for ev in process::poll_events(children, 200) {
+            match ev {
+                ProcEvent::Stdout { id, line } => {
+                    for r in running { if r.child.id == id { r.out.push(line); } }
+                }
+                ProcEvent::Stderr { id, line } => {
+                    for r in running { if r.child.id == id { r.out.push(line); } }
+                }
+                ProcEvent::Exited { id, code, signal: _ } => {
+                    exited.push((id, code ?? 137));
+                }
+                ProcEvent::Signal { name: _ } => {}
+            }
+        }
+        if exited.len() == 0 { continue; }
+        let still: [Running] = [];
+        for r in running {
+            let code: int? = null;
+            for (id, c) in exited { if id == r.child.id { code = c; } }
+            match code {
+                null => still.push(r),
+                c? => {
+                    let o = finish(r, c);
+                    report(o, retry);
+                    done.push(o);
+                }
+            }
+        }
+        running = still;
+    }
+    done
+}
+
+fn report(o: Outcome, retry: bool) {
+    let mark = if o.ok { if retry { "~" } else { "✓" } } else { "✗" };
+    let tail = if retry { "  (retried alone)" } else { "" };
+    print(f"{mark} {pad_end(o.suite.label, 26)} {pad_start(secs(o.ms), 6)}s{tail}");
+}
+
+fn failure_text(o: Outcome) -> str {
+    if o.failed.len() > 0 { return o.failed.join("\n"); }
+    let lines = o.out;
+    let from = if lines.len() > 25 { lines.len() - 25 } else { 0 };
+    let tail: [str] = [];
+    for i in from .. lines.len() { tail.push(lines[i]); }
+    tail.join("\n")
+}
+
+fn repo_root() -> str {
+    match sys::env("NINA_REPO_ROOT") {
+        null => {}
+        r? => { if fs::exists(r + "/host/web/test") { return r; } }
+    }
+    let top = process::run("git", ["rev-parse", "--show-toplevel"]) absolve |_| "";
+    if top.trim() != "" { return top.trim(); }
+    fs::cwd()! + "/../.."
+}
+
+fn main() {
+    let argv = sys::args();
+    let jobs = ncpu();
+    if jobs > 8 { jobs = 8; }
+    let allow_flaky = false;
+    let content_only = false;
+    let list_only = false;
+    let filters: [str] = [];
+    let i = 0;
+    while i < argv.len() {
+        let a = argv[i];
+        if a == "-j" && i + 1 < argv.len() {
+            jobs = argv[i + 1].to_int() ?? jobs;
+            i += 2;
+            continue;
+        }
+        if a == "--allow-flaky" { allow_flaky = true; }
+        else if a == "--content-only" { content_only = true; }
+        else if a == "--list" { list_only = true; }
+        else if a == "--" {}
+        else { filters.push(a); }
+        i += 1;
+    }
+    if jobs < 1 { jobs = 1; }
+
+    let root = repo_root();
+    let here = root + "/host/web/test";
+    let lina = root + "/tools/lina";
+
+    // Suites sit in test/ and, for modules under nina/app/ and the like, in
+    // a subdir that mirrors the module path (test/app/events.gen.test.ts).
+    let names: [str] = [];
+    for f in fs::walk(here)! {
+        let rel = if f.starts_with(here + "/") { f.slice_from(here.len() + 1) } else { f };
+        if rel.contains("node_modules/") || rel.starts_with("fixtures/") { continue; }
+        let base = rel.split("/")[rel.split("/").len() - 1];
+        if !is_suite_file(base) || skipped(base) { continue; }
+        if content_only && content_args(base) == null { continue; }
+        if filters.len() > 0 {
+            let hit = false;
+            for p in filters { if rel.contains(p) { hit = true; } }
+            if !hit { continue; }
+        }
+        names.push(rel);
+    }
+    names = sort_strs(names);
+
+    let suites: [Suite] = [];
+    for f in names {
+        let n = shards_of(f);
+        for k in 0 .. n {
+            let label = if n > 1 { f"{f}#{k + 1}/{n}" } else { f };
+            suites.push(Suite { file = f, label, shard = k, shards = n });
+        }
+    }
+    suites = sort_suites(suites);
+    if suites.len() == 0 {
+        print("no test files match " + filters.join(" "));
+        sys::exit(2);
+    }
+    if list_only {
+        for s in suites { print(s.label); }
+        return;
+    }
+
+    let lina_n = 0;
+    let gen_n = 0;
+    for f in names {
+        if f.ends_with(".test.lina") { lina_n += 1; }
+        else if f.ends_with(".gen.test.ts") { gen_n += 1; }
+    }
+    let t0 = time::now_ms();
+    print(f"{names.len()} test files ({suites.len()} jobs; {lina_n} .test.lina, {gen_n} .gen.test.ts, {names.len() - lina_n - gen_n} .test.ts), {jobs} at a time\n");
+
+    let results = run_all(here, lina, suites, jobs, content_only, false);
+
+    // A file that fails gets one more try, alone. Passing then is FLAKY,
+    // reported with the first run's failure, and fatal unless --allow-flaky.
+    let bad: [Outcome] = [];
+    let flaky: [Outcome] = [];
+    let passed = 0;
+    let serial_ms = 0;
+    for r in results {
+        serial_ms += r.ms;
+        if r.ok { passed += 1; continue; }
+        let again = run_all(here, lina, [r.suite], 1, content_only, true);
+        if again[0].ok { flaky.push(r); } else { bad.push(again[0]); }
+    }
+    for r in bad { print(f"\n── FAILED {r.suite.label} (exit {r.code}) ──\n{failure_text(r)}"); }
+    for r in flaky { print(f"\n── FLAKY {r.suite.label} — failed first (exit {r.code}), passed alone ──\n{failure_text(r)}"); }
+    let wall = time::now_ms() - t0;
+    print(f"\n{passed}/{results.len()} files passed, {bad.len()} failed, {flaky.len()} flaky in {secs(wall)}s ({secs(serial_ms)}s of test time)");
+    if flaky.len() > 0 {
+        let labels: [str] = [];
+        for r in flaky { labels.push(r.suite.label); }
+        let note = if allow_flaky { " (allowed by --allow-flaky)" } else { " — failing the run; pass --allow-flaky to tolerate" };
+        print(f"FLAKY: {labels.join(", ")}{note}");
+    }
+    if bad.len() > 0 || (flaky.len() > 0 && !allow_flaky) { sys::exit(1); }
+}
+
+main();

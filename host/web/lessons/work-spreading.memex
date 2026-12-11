@@ -1,0 +1,449 @@
+#align(center)[
+  #text(size: 20pt, weight: "bold")[Spreading work across your devices]
+  #v(3pt)
+  #text(size: 11pt)[how work spreading works today, and how to use it from Memex]
+  #v(2pt)
+  #text(size: 10pt, fill: luma(80))[audited against origin/master c02676227 · 2026-12-11 · companion: `docs/work-spreading.memex`]
+]
+#v(2pt)
+#rect(width: 100%, height: 1.2pt, fill: rgb("#9f0f80"))
+
+*What this page answers.* Where does slow work go when you ask for it?
+Which parts of that are built, and which are only planned? Every rule
+on this page is a copy of shipped code, with the file and the function
+named. The `check` lines run the copy against the cases the shipped
+code tests itself with. If you change the shipped rule, change the copy
+here too. The checks then tell you whether the cases still agree.
+
+*The short answer.* No single component moves any piece of page work
+between your devices. There are four separate mechanisms.
+Each one works at its own level:
+
++ *Inside one tab*, a job registry queues slow work (a canvas bake, for
+  example) and runs at most two jobs at once. Web workers take eval and
+  simulation off the UI thread. Nothing here leaves the device.
++ *On one machine*, a code card with `fn job()` runs natively through
+  the job companion `tools/nina-job`. Its output files come back to the
+  page as file cards that anyone with the page can download.
++ *Across your machines*, `tools/memex verify --auto` routes each stale
+  build target to a worker row by capability and load, and shares
+  pass verdicts between machines by content hash.
++ *Across GPUs*, `host/shokado-cluster` splits one data set across a Mac
+  and a Windows GPU in proportion to measured speed. This is a
+  benchmark binary, not a service a page can call.
+
+```data
+spreading_status
+mechanism,scope,status,code,evidence
+job registry,one tab,works,host/web/nina/jobs.lina JobStore,"used by bake.lina; __lit.jobs() lists jobs"
+web workers,one tab,works,host/web/nina/workerrpc.lina WorkerRpc,"eval, sim and sweep workers; one worker for each kind"
+residency caches,one tab,works,host/web/nina/residency.lina Cache,"memory budgets for caches; __lit.residency() reports them; it moves no work"
+native job companion,one machine,works,tools/nina-job/nina-job.mjs; host/web/nina/app/nativejob.lina,"spec companion.job; the grh-lean job"
+companion on another machine,two machines,untested,ssh -L to the other machine's loopback port,"the app accepts only a 127.0.0.1 or localhost address; a tunnel makes the remote port local"
+build circle routing,your machines,works,tools/memex.lina select_worker_for,"spec cluster.route; tools/memex --dry-run verify ... --auto"
+worker probe,your machines,works,tools/memex.lina probe_worker,"spec cluster.worker; tools/memex workers"
+verdict sharing,your machines,works,tools/memex.lina sync_cache_with_worker,"spec cluster.cache; tools/memex cache-sync"
+GPU shard split,two GPUs,benchmark,host/shokado-cluster/coordinator dispatch_parallel,"one binary; not called from pages"
+phone runs a job,phone,not built,,"a phone has no companion; it can download the outputs only"
+device pages,any device,not built,spec cluster.device-page,"no r[impl] marker; devices are rows in a data card, not pages"
+```
+
+```lina
+fn count_status(s: str) -> int { pull(filter(data("spreading_status")!, col("status") == s)!, "mechanism")!.len() }
+let total = pull(data("spreading_status")!, "mechanism")!.len()
+check total == 11
+check count_status("works") + count_status("untested") + count_status("benchmark") + count_status("not built") == total
+check count_status("not built") == 2
+```
+
+```prose
+= 1. Inside one tab: the job registry
+
+`JobStore` in `host/web/nina/jobs.lina` gives slow work an identity. A
+job goes `queued → running → done | error | cancelled`. While it runs it
+reports free-form progress. When it ends it keeps its output bytes as
+named artifacts.
+
+The rules, read from the code:
+
+- `submit` puts the job at the end of a FIFO queue, then calls `pump`.
+- `pump` counts the running jobs and starts queued jobs, oldest first,
+  until `concurrency` jobs run. The default is 2.
+- When a job ends, its record joins the `finished` list and `pump` runs
+  again. The store keeps the newest 24 finished records (`retain`).
+  It evicts the oldest first and calls `onEvict` so the caller can
+  free blob URLs or textures.
+- `cancel` removes a queued job from the queue. For a running job it
+  aborts the job's `AbortSignal`. The job's own code must watch that
+  signal.
+- `discard` forgets a finished job at once. It refuses a queued or
+  running job.
+
+The card below replays `pump` on a list of job lengths and gives each
+job's start and end time. It is the same greedy rule: a free slot takes
+the oldest queued job.
+```
+
+```lina
+// A copy of JobStore.pump's order: FIFO, at most `slots` running.
+// Returns each job's start time, for jobs that take `lens[i]` seconds.
+fn fifo_starts(lens: [int], slots: int) -> [int] {
+    let free_at: [int] = [];
+    for _s in slots {
+        free_at.push(0);
+    }
+    let starts: [int] = [];
+    for i in lens.len() {
+        // The oldest queued job takes the slot that frees first.
+        let k = 0;
+        for s in slots {
+            if free_at[s] < free_at[k] {
+                k = s;
+            }
+        }
+        starts.push(free_at[k]);
+        free_at[k] = free_at[k] + lens[i];
+    }
+    return starts;
+}
+
+// Two slots (the default): job 3 waits for job 2, job 4 waits for job 1.
+check fifo_starts([5, 2, 4, 1], 2) == [0, 0, 2, 5]
+// One slot: a plain queue.
+check fifo_starts([5, 2, 4], 1) == [0, 5, 7]
+// Enough slots: everything starts at once.
+check fifo_starts([3, 3, 3], 4) == [0, 0, 0]
+
+// Retention keeps the newest `retain` finished records.
+fn kept(finished: int, retain: int) -> int { if finished > retain { retain } else { finished } }
+check kept(30, 24) == 24
+check kept(5, 24) == 5
+```
+
+```prose
+*Residency is about memory, not devices.* The name suggests "which
+device holds this work". In the code it means something else.
+`host/web/nina/residency.lina` gives each named cache an LRU list, a
+budget (bytes or entries) and a `dispose` hook. An entry larger than the
+whole budget is still admitted. The older entries are evicted first.
+`__lit.residency()` prints each cache's entries and cost. No work moves
+between devices here.
+
+= 2. On one machine: the native job companion
+
+A page cannot start a process. A code card can still hold a Nina program
+that defines `fn job()`. The page compiles that card like any other, so
+its errors show while you write it, but the page never calls `job`.
+
+The companion `tools/nina-job/nina-job.mjs` runs on the machine that
+will do the work. It listens on `127.0.0.1:7348` only. It adds the call
+`job()!;` to the program and runs it with the native interpreter in a
+folder of its own. It keeps the log and serves each file in `out/` by
+byte range. The app reads each output a part at a time and puts it on
+the page as a streamed file card (`host/web/nina/app/nativejob.lina`).
+
+Three checks come before a run (spec `companion.job`):
+
++ The request carries the token that the companion printed when it
+  started.
++ The request's `Origin` is one the owner allowed: the dev server and
+  `nina.family` by default. `--origin URL` adds one.
++ The sha256 of the program text is trusted. You trust it with
+  `nina-job trust FILE`, or by pressing run a second time within ten
+  seconds. A changed card is a new program, so it needs a new press.
+
+Nothing sandboxes the program. It runs as the person who started the
+companion. A companion runs one job at a time.
+
+== Step by step: run a card on this machine
+
++ In a terminal on the machine that will do the work, from the repo:
+  `node tools/nina-job/nina-job.mjs serve`. It prints
+  `connect the app: http://127.0.0.1:7348/#<token>`.
++ In Memex, open the command menu and run *native job: connect*. Paste
+  the address it printed. The app refuses any host other than
+  `127.0.0.1` or `localhost`.
++ Write a code card with a `fn job()` that leaves its files in `out/`.
+  Use `tools/nina-job/jobs/grh-lean.lina` as a model. Do not call
+  `job()` in the card.
++ With that card open, run *native job: run this card on this machine*.
+  The first time, the status line names the program's hash and asks you
+  to run it again within ten seconds.
++ A log card grows under the job. When the job ends, each file in
+  `out/` becomes a file card. Anyone who can open the page can press
+  download on it. Their browser runs nothing.
+
+Without a browser: `node tools/nina-job/nina-job.mjs run FILE.lina`.
+
+== Step by step: run a card on your other computer (untested)
+
+The app accepts only a loopback address. An SSH tunnel makes the other
+machine's companion look local. *Nobody has run this path end to end
+yet.* It is listed in `todo.memex` under `todo_work_spreading`.
+
++ On the other computer (call it `desk`):
+  `node tools/nina-job/nina-job.mjs serve`. Copy the token it prints.
++ On the laptop that has Memex open:
+  `ssh -N -L 7348:127.0.0.1:7348 desk`.
++ In Memex, run *native job: connect* with
+  `http://127.0.0.1:7348/#<token from desk>`.
++ Run the card as in the steps above. The job runs on `desk`. The
+  outputs travel through the tunnel to your tab, and from the tab to the
+  page.
+
+This works only with the dev app. The deployed app's content security
+policy allows loopback calls to port 7347 only (`host/web/scripts/csp.ts`),
+so it cannot reach 7348 yet.
+
+= 3. Across your machines: the build circle
+
+This is the part that does move work between devices. It runs in the repo's task
+runner, `tools/memex` (source `tools/memex.lina`), not inside a page.
+Its inputs are two data cards on `tools/memex-cli.memex`:
+
+- `build_targets`: each target names its inputs, its upstream targets,
+  its command and a `needs` list such as `rust;heavy` or `node`.
+- `build_workers`: each machine names its transport, ssh host, arch,
+  capability list, verdict cache folder, `max_load` and `priority`.
+
+What `tools/memex verify` does, in order:
+
++ It sorts the requested targets in dependency order.
++ With `--auto`, `--remote` or `--sync`, it probes every worker
+  (`probe_worker`). For `local` it reads the load average and free
+  memory here. For any other row it runs one `ssh` command that reads
+  `/proc/loadavg` and `MemAvailable`. A failed ssh marks the worker
+  offline. Then it pulls and pushes verdicts with each remote worker.
++ It computes each target's action digest: a hash of the command, the
+  run folder, the sorted input manifest and the digests of upstream
+  targets. A target whose digest already has a pass verdict is skipped.
++ For each stale target it picks a worker with `select_worker_for`
+  (the card below), then runs it. A remote target runs through
+  `tools/big-vps-run --host <host>`.
++ It runs the targets one at a time and stops at the first failure.
++ After a run, it writes the pass verdict to the local cache and syncs
+  verdicts with each remote worker again.
+```
+
+```data
+circle
+name,transport,host,arch,caps,cache_dir,max_load,priority
+local,local,localhost,arm64-darwin,node;mimas;tsgen;page;rust;wasm;spec;interactive,$HOME/.cache/nina-build,8.0,10
+big-vps,big-vps-run,big-vps,x86_64-linux,rust;wasm;spec;chrome;node;heavy,/persist/nina-build-cache,14.0,20
+```
+
+```lina
+// A copy of tools/memex.lina worker_satisfies and select_worker_for.
+// The `circle` card above is a copy of build_workers in
+// tools/memex-cli.memex.
+struct Worker {
+    name: str,
+    transport: str,
+    online: bool,
+    load: float,
+    caps: str,
+    max_load: float,
+    priority: int,
+}
+
+fn parts(s: str) -> [str] { s.split(";").filter(|p| p != "") }
+
+fn satisfies(caps: str, needs: str) -> bool {
+    let have = parts(caps);
+    return parts(needs).all(|n| have.contains(n));
+}
+
+// Returns the worker's name, or "" when --remote finds no worker.
+fn route(needs: str, ws: [Worker], force_remote: bool, use_auto: bool) -> str {
+    if !force_remote && !use_auto {
+        return "local";
+    }
+    if use_auto && !parts(needs).contains("heavy") {
+        return "local";
+    }
+    let best = "";
+    let best_prio = -1;
+    for w in ws {
+        if w.transport == "local" || !w.online {
+            continue;
+        }
+        if !satisfies(w.caps, needs) {
+            continue;
+        }
+        if use_auto && w.load >= w.max_load {
+            continue;
+        }
+        if w.priority > best_prio {
+            best_prio = w.priority;
+            best = w.name;
+        }
+    }
+    if best != "" {
+        return best;
+    }
+    if force_remote {
+        return "";
+    }
+    return "local";
+}
+
+let rows = data("circle")!
+let names = pull(rows, "name")!
+check names == ["local", "big-vps"]
+check pull(rows, "caps")!.map(|c| parts(c).contains("heavy")) == [false, true]
+
+let here = Worker { name = "local", transport = "local", online = true, load = 1.0, caps = "node;mimas;rust;wasm;spec", max_load = 8.0, priority = 10 }
+let vps = Worker { name = "big-vps", transport = "big-vps-run", online = true, load = 3.0, caps = "rust;wasm;spec;node;heavy", max_load = 14.0, priority = 20 }
+let vps_off = Worker { name = "big-vps", transport = "big-vps-run", online = false, load = 999.0, caps = "rust;wasm;spec;node;heavy", max_load = 14.0, priority = 20 }
+let vps_busy = Worker { name = "big-vps", transport = "big-vps-run", online = true, load = 15.0, caps = "rust;wasm;spec;node;heavy", max_load = 14.0, priority = 20 }
+
+// The four cases tools/memex self-check runs on the shipped function.
+check route("rust;heavy", [here, vps], false, true) == "big-vps"
+check route("node", [here, vps], false, true) == "local"
+check route("node", [here, vps], true, false) == "big-vps"
+check route("rust;heavy", [here, vps_off], false, true) == "local"
+
+// More cases, read from the same code.
+// A busy worker is skipped under --auto: the target falls back here.
+check route("rust;heavy", [here, vps_busy], false, true) == "local"
+// --remote ignores load...
+check route("rust;heavy", [here, vps_busy], true, false) == "big-vps"
+// ...and fails the whole run when no remote worker has the capability.
+check route("tsgen", [here, vps], true, false) == ""
+// The local worker's own load is never compared: here is always the fallback.
+let here_busy = Worker { name = "local", transport = "local", online = true, load = 27.0, caps = "node", max_load = 8.0, priority = 10 }
+check route("rust;heavy", [here_busy, vps_off], false, true) == "local"
+// Of two capable workers, the higher priority wins.
+let desk = Worker { name = "desk", transport = "big-vps-run", online = true, load = 0.5, caps = "rust;wasm;heavy", max_load = 6.0, priority = 15 }
+check route("rust;heavy", [here, desk, vps], false, true) == "big-vps"
+check route("rust;heavy", [here, desk, vps_off], false, true) == "desk"
+```
+
+```prose
+*What the probe does not do.* It reads load and memory each time
+`verify` starts. No worker publishes a heartbeat, and nothing leases a
+worker to one run. Load is read once, before the first target. Two
+machines running `verify` at the same time can both pick the same
+worker.
+
+*Verdicts move. Artifacts do not.* `sync_cache_with_worker` copies the
+verdict JSON files both ways with `rsync --ignore-existing`, so a green
+run on one machine counts on the other at the same digest. It also
+backs up `origin-ledger.jsonl`. A target that declares output files
+(`tsgen-bin` declares `host/target/debug/tsgen`) leaves those files on
+the remote machine. They are built for its arch and are not copied
+back.
+
+== Step by step: spread builds to a machine you own
+
++ Make the machine reachable as an ssh host with key login
+  (`ssh desk` must work with no prompt, because the probe uses
+  `BatchMode=yes`).
++ Today every non-local row runs through `tools/big-vps-run`, which
+  expects a Linux machine with nix and a clone of the repo at
+  `/persist/dsa`. Set that up on the machine, or use `big-vps`.
++ Add a row to `build_workers` in `tools/memex-cli.memex`: name,
+  transport `big-vps-run`, ssh host, arch, the capability list (`rust`,
+  `wasm`, `spec`, `chrome`, `node`, and `heavy` if it should take heavy
+  targets), a verdict cache folder, `max_load` and `priority`.
++ Run `tools/memex page check tools/memex-cli.memex` to check the row.
++ Run `tools/memex workers`. Each row prints `ONLINE` or `OFFLINE`
+  with its load and free memory.
++ Preview the plan: `tools/memex --dry-run verify <targets> --auto`.
+  Each line names the worker in brackets and the exact command.
++ Run it: `tools/memex verify <targets> --auto`. Heavy targets go to
+  the best online remote worker under its load limit. Everything else
+  runs here.
++ `tools/memex cache-sync --host desk` shares verdicts without running
+  anything.
+
+A real dry run on 2026-12-11, with this Mac at load 27 and big-vps at
+load 5:
+```
+
+```data
+dry_run_2026_12_11
+target,needs,worker,command
+lina-parse,rust;heavy,big-vps,tools/big-vps-run --host big-vps cargo test --manifest-path lina/Cargo.toml -p lina-parse --lib
+tsgen-bin,rust;heavy,big-vps,tools/big-vps-run --host big-vps exec --lock -- sh -c tools/memex bg build-tsgen
+tsgen-eject,tsgen,local,tools/tsgen sync
+inspectkit-test,node,local,node test/inspectkit.test.ts
+```
+
+```lina
+// The recorded plan agrees with the copied rule, row by row.
+let plan = data("dry_run_2026_12_11")!
+let ws_now = [here_busy, vps]
+let needs_col = pull(plan, "needs")!
+let worker_col = pull(plan, "worker")!
+check needs_col.len() == 4
+check needs_col.map(|n| route(n, ws_now, false, true)) == worker_col
+```
+
+```prose
+= 4. Across GPUs: the shokado benchmark
+
+`host/shokado-cluster` runs one compiled kernel on several GPU workers
+over plain HTTP. The coordinator sends each worker a row range
+(`/load`), then the same kernel to all of them at once (`/run`). It
+adds the small histograms that come back and checks them against a CPU
+result. The split is static per run. One run measures each worker's
+rows per millisecond, and the next run gives the Mac a share in
+proportion, held between 15% and 85% and rounded down to a multiple of
+256 rows. A worker that fails stops the whole run. Nothing here is
+reachable from a page.
+```
+
+```lina
+// A copy of the coordinator's auto-balance step (main.rs, the
+// "smart" 35M case): share by measured rate, clamp, round to 256.
+fn mac_rows(total: int, mac_rate: float, win_rate: float) -> int {
+    let share = mac_rate / (mac_rate + win_rate);
+    if share < 0.15 { share = 0.15; }
+    if share > 0.85 { share = 0.85; }
+    let rows = (total * 1.0 * share).to_int();
+    return (rows ~/ 256) * 256;
+}
+check mac_rows(35000000, 1.0, 3.0) == 8749824
+check mac_rows(35000000, 1.0, 1.0) == 17499904
+// A much slower worker still gets 15%.
+check mac_rows(1000000, 1.0, 99.0) == 149760
+```
+
+```prose
+= 5. What a phone can do
+
+A phone opens the same pages through sync. It can watch a job's log
+grow, because the log is a card, and it can download each output file
+card. It cannot start a job: there is no companion on a phone, and the
+app takes a job address only on the device's own loopback. It is not a
+build worker either. No phone row exists in `build_workers`, and the
+probe needs `ssh` with `/proc`.
+
+= 6. Limits today
+
+Each limit below is also a row in `host/web/lessons/todo.memex`
+(`todo_work_spreading`), so it is not lost.
+
+- A page has no call that sends its own work to another device. The
+  job companion and the build circle are both started by a person.
+- The build circle runs one target at a time and stops at the first
+  failure. It does not send two targets to two workers at once.
+- Remote runs return verdicts only. Declared output files stay on the
+  remote machine.
+- The probe reads load once per `verify`. There is no heartbeat, no
+  lease and no claim, so two runners can pick the same worker.
+- Background work does not yield to interactive work on the same
+  machine. Spec `cluster.route` asks for this, and nothing implements
+  it. `tools/build-lock` orders jobs on one machine; it does not pause
+  them.
+- Every remote worker runs through `tools/big-vps-run`, so it must be a
+  Linux machine with nix and `/persist/dsa`.
+- The job companion takes one job at a time and answers only on
+  loopback. The run needs the owner's tab open, and a reload loses the
+  link to a running job. The deployed app cannot reach port 7348.
+- Device pages (`cluster.device-page`), copy-on-write task forks
+  (`cluster.cow-fork`) and signed, admitted job objects
+  (`docs/proposals/prima-port.memex` M3) are spec or proposal text with
+  no implementation.
+```

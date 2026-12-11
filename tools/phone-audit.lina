@@ -1,0 +1,424 @@
+/// tools/phone-audit.lina — open Nina pages as a phone would and report what
+/// gets in a phone reader's way. The accessibility watchdog (@thumb) runs it;
+/// anyone may.
+///
+///   tools/build-lock tools/lina run tools/phone-audit.lina -- \
+///       [--base http://localhost:5173] [--out DIR] [--wait 25] [--as WHO]
+///       [--frozen BUNDLE] [--profile DIR] [--tap x,y]… [--drag x,y,x2,y2]…
+///       [--tapp NAME]… [--dragp A,B]… [--pokes] [--eval name=expr]…
+///       [--focus CARD-ID-PREFIX] [--prefocus CARD-ID-PREFIX]
+///       [--lens LENS] [--theme light|dark] page [page …]
+///
+/// `--tap` and `--drag` are repeatable and run per page, after the load wait
+/// and before the probe: real touch input through CDP
+/// `Input.dispatchTouchEvent` under the same iPhone emulation, so an audit
+/// can check a toy works, not only that it fits. Coords are CSS px of the
+/// 390x844 viewport. `--tapp NAME` and `--dragp A,B` name `.vizpoke` regions
+/// and resolve each region's centre at gesture time.
+///
+/// `--prefocus` scrolls a card into view before the gestures, `--focus`
+/// after them (a card id prefix, else the first card whose text holds the
+/// value). `--eval name=expr` records `evals[name]` after the gestures.
+/// `--pokes` dumps the `.vizpoke` hit regions and saves the face's canvas.
+///
+/// `--lens` and `--theme` write the app's localStorage keys once on the base
+/// origin before the first page load (`literate:lens`, `literate:theme`).
+///
+/// `--as` picks who the phone is. `stranger` (the default) is a fresh guest.
+/// `member` recovers the devnet member person (`--who`, default `thumb`).
+/// `owner` recovers each page's owner (the part before the `/`). A handle
+/// (`--as @fable` or `--as fable`) recovers that devnet body, and a bare
+/// `#t=`/`keycard.`/`link.` ticket is redeemed as given. Devnet recovery
+/// reads the body's keycard from `bots/society/<who>/thin-state.json` and its
+/// host from `bots/society/<who>/body.args` (`--host` overrides the host).
+///
+/// `--frozen web-XXXXXXXX` audits the frozen bundle the browser bodies ride
+/// (the `lit_frozen` cookie, set once with `?frozen=`). `--profile DIR`
+/// reuses a provisioned Chrome profile (tools/phone-profile.lina).
+///
+/// For each page it emulates an iPhone (390x844 CSS px, touch, mobile UA)
+/// and prints one JSON line. The fields come from `PHONE_PROBE` in
+/// host/web/e2e/phone_probe.js (read from that file, so the audit and the
+/// corpus sweep measure the same way): flow, overflow, proseBodyPx,
+/// smallText, targets, tight, keyOnly, faces, mounted, navrefusal, armed;
+/// plus sheetFaces (the face count after flipping to the sheet),
+/// silentWelcome (landed on `welcome` though the link named another page,
+/// with no refusal and no armed link to say why) and shot (the screenshot).
+///
+/// The browser is `CHROME` when set, else Chrome for Testing (see
+/// tools/lib/cdp.lina). Numbers are evidence for a person or an agent to
+/// judge. A page built for keyboard-heavy authoring may fail them by design.
+// r[impl app.phone.audit]
+
+use "../host/web/e2e/drive";
+use "lib/json";
+use "lib/keycard";
+use std::Path;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::regex;
+use std::sys;
+
+const IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+
+/// A gesture flag: `tap`/`drag` with points, or `tapp`/`dragp` with region names.
+struct Gesture { kind: str, pt: [float], names: [str], miss: bool }
+
+/// The PHONE_PROBE template literal of host/web/e2e/phone_probe.js, as the
+/// JavaScript it evaluates to.
+fn phone_probe(repo: str) -> str! {
+    let src = fs::read(repo + "/host/web/e2e/phone_probe.js")?;
+    let head = "export const PHONE_PROBE = `";
+    let parts = src.split_once(head);
+    let rest = match parts { null => { raise t"phone_probe.js has no PHONE_PROBE"; }, p => p!.1 };
+    let body = match rest.split_once("`;") { null => { raise t"phone_probe.js: PHONE_PROBE does not end"; }, p => p!.0 };
+    if body.contains("${") { raise t"PHONE_PROBE interpolates; the audit reads it as plain text"; }
+    body.replace("\\\\", "\\")
+}
+
+fn main() -> ()! {
+    let repo = (Path::here().parent() ?? Path::here()).to_string();
+    let args = sys::args();
+    let opt = |k: str, dflt: str| -> str {
+        for (i, a) in args.enumerate() {
+            if a == k && i + 1 < args.len() {
+                let v = args[i + 1];
+                args.remove(i + 1);
+                args.remove(i);
+                return v;
+            }
+        }
+        dflt
+    };
+    let base = opt("--base", "http://localhost:5173");
+    let out = opt("--out", (sys::env("TMPDIR") ?? "/tmp").sed("/$", "") + "/phone-audit");
+    let wait_s = opt("--wait", "25").to_int() ?? 25;
+    let as_who = opt("--as", "stranger");
+    let who_opt = opt("--who", "thumb");
+    let host_opt = opt("--host", "");
+    let frozen = opt("--frozen", "");
+    let profile_dir = opt("--profile", "");
+    let focus = opt("--focus", "");
+    let prefocus = opt("--prefocus", "");
+    let lens = opt("--lens", "");
+    let theme = opt("--theme", "");
+    let pokes = args.contains("--pokes");
+    if pokes { args = args.filter(|a| a != "--pokes"); }
+
+    let gestures: [Gesture] = [];
+    let evals: [[str]] = [];
+    let pages: [str] = [];
+    let i = 0;
+    while i < args.len() {
+        let a = args[i];
+        let v = if i + 1 < args.len() { args[i + 1] } else { "" };
+        if a == "--eval" {
+            let kv = v.split_once("=");
+            match kv {
+                null => { raise t"usage: --eval name=expr — a JS expression evaluated after the gestures"; },
+                p => {
+                    if p!.0 == "" { raise t"usage: --eval name=expr — a JS expression evaluated after the gestures"; }
+                    evals.push([p!.0, p!.1]);
+                },
+            }
+            i += 2;
+        } else if a == "--tapp" || a == "--dragp" {
+            let names = v.split(",");
+            let want = if a == "--tapp" { 1 } else { 2 };
+            if names.len() != want || names.any(|n| n.trim() == "") {
+                raise t"usage: {a} {if want == 1 { "NAME" } else { "A,B" }} — .vizpoke region titles";
+            }
+            gestures.push(Gesture { kind: a.slice_from(2).slice(0, a.len() - 3), pt: [], names, miss: false });
+            i += 2;
+        } else if a == "--tap" || a == "--drag" {
+            let want = if a == "--tap" { 2 } else { 4 };
+            let pt = v.split(",").map(|n| n.trim().to_float() ?? -1e9);
+            if pt.len() != want || pt.any(|n| n == -1e9) {
+                raise t"usage: {a} {if want == 2 { "x,y" } else { "x,y,x2,y2" }} — CSS px of the 390x844 viewport";
+            }
+            gestures.push(Gesture { kind: a.slice_from(2), pt, names: [], miss: false });
+            i += 2;
+        } else {
+            pages.push(a);
+            i += 1;
+        }
+    }
+    if pages.len() == 0 {
+        sys::eprint("usage: tools/lina run tools/phone-audit.lina -- [--base URL] [--out DIR] [--wait S] [--as stranger|member|owner|@who|ticket] [--who H] [--frozen web-*] [--profile DIR] [--tap x,y]… [--drag x,y,x2,y2]… [--focus CARD-ID-PREFIX] page [page …]");
+        sys::exit(2);
+    }
+    fs::make_dir(out) absolve |_| {};
+    let probe = phone_probe(repo)?;
+
+    // `--as` resolution: a devnet handle becomes its keycard ticket
+    // (tools/lib/keycard.lina).
+    let who_ticket = |who: str| -> Plan { body_ticket(repo, who, host_opt) };
+    let as_plan = |page: str| -> Plan {
+        if as_who == "stranger" { return plan_none(); }
+        if as_who == "member" { return who_ticket(who_opt); }
+        if as_who == "owner" {
+            let owner = page.split("/")[0].sed("^@", "");
+            if owner == page { return Plan { ticket: "", person: "", who: "", error: f"{page}: no owner prefix — use --as member or --as @who" }; }
+            return who_ticket(owner);
+        }
+        if regex::is_match("(?i)^@?[a-z0-9-]+$", as_who) absolve |_| false { return who_ticket(as_who); }
+        let t = if as_who.contains("#t=") { as_who.split("#t=")[1] } else { as_who };
+        Plan { ticket: t.split("&")[0], person: "", who: "ticket", error: "" }
+    };
+
+    let opts = DriveOpts::bare();
+    opts.profile = if profile_dir != "" { profile_dir } else { "" };
+    opts.chrome = sys::env("CHROME") ?? "";
+    let d = Drive::launch(opts)?;
+    let err = "";
+    let as_person = "";
+    let audit = || -> ()! {
+        // `--as`: redeem the resolved ticket (`#t=` runs openTicket on boot),
+        // then wait until the app reports the wanted person, or a link for a
+        // bearer ticket. ~30 s cap; a miss audits as stranger and the
+        // record's `as` field says so.
+        let redeem = |plan: Plan| -> bool! {
+            if plan.ticket == "" || (plan.person != "" && plan.person == as_person) { return true; }
+            d.open(f"{base}/#t={plan.ticket}")?;
+            for _ in 0..60 {
+                d.sleep(500);
+                let n = d.eval_js("(() => { const n = window.__lit?.network?.() ?? {}; return { person: n.person ?? '', connected: !!n.connected }; })()") absolve |_| Value::Null;
+                let ok = if plan.person != "" { n.get("person").str_or("") == plan.person } else { n.get("connected").bool_or(false) };
+                if ok {
+                    if plan.person != "" { as_person = plan.person; }
+                    return true;
+                }
+            }
+            false
+        };
+        d.metrics(390, 844, 2.0, true)?;
+        d.touch_on()?;
+        let ua = cdp_obj();
+        ua["userAgent"] = vstr(IPHONE_UA);
+        d.send("Emulation.setUserAgentOverride", ua)?;
+
+        // Bundle pin: `--frozen` sets lit_frozen for the whole profile; no
+        // flag clears it, so a reused profile never rides a stale bundle.
+        d.open(f"{base}/?frozen={if frozen != "" { frozen } else { "off" }}")?;
+        for _ in 0..40 {
+            d.sleep(500);
+            let p = d.eval_js("(() => window.__lit?.network?.().person ?? null)()") absolve |_| Value::Null;
+            match p.as_str() {
+                null => {},
+                s => { as_person = s!; break; },
+            }
+            if d.truthy("!!window.__lit") absolve |_| false { break; }
+        }
+
+        // `--lens`/`--theme`: persist the app's own localStorage choices on
+        // this origin, so every later page load boots into them.
+        if lens != "" || theme != "" {
+            let set_lens = if lens != "" { f"localStorage.setItem('literate:lens', {js_str(lens)});" } else { "" };
+            let set_theme = if theme != "" { f"localStorage.setItem('literate:theme', {js_str(theme)});" } else { "" };
+            d.eval_js(f"(() => {{ {set_lens} {set_theme} return true; }})()")?;
+        }
+
+        for page in pages {
+            // A full load per page: an in-app hash change does not always
+            // start the next page's live code.
+            let plan = as_plan(page);
+            if plan.error != "" {
+                let o = cdp_obj();
+                o["page"] = vstr(page);
+                o["as"] = vstr(as_who);
+                o["error"] = vstr(plan.error);
+                print(json_line(Value::Object(o), ["page", "as", "error"]));
+                continue;
+            }
+            let became = redeem(plan)?;
+            d.open("about:blank")?;
+            d.sleep(300);
+            d.open(f"{base}/#/{page}")?;
+            d.sleep(wait_s * 1000);
+            // focus scroll: a card id prefix (data-card-id), else the first
+            // card whose text holds the value.
+            let focus_expr = |want: str| -> str {
+                f"(() => {{ const want = {js_str(want)}; const el = document.querySelector('.card[data-card-id^=\"' + want + '\"]') ?? [...document.querySelectorAll('.card')].find((e) => e.innerText.includes(want)); el?.scrollIntoView({{ block: 'center' }}); return !!el; }})()"
+            };
+            let prefocused = Value::Null;
+            if prefocus != "" {
+                prefocused = d.eval_js(focus_expr(prefocus)) absolve |_| Value::Null;
+                d.sleep(1500);
+            }
+            // r[verify app.phone.flow.face] the gestures ride real CDP touch
+            // input: a tap is down/up in place; a drag is down, eight moves to
+            // the end point, up. The probe and the screenshot then see the
+            // state the gesture left.
+            for g in gestures {
+                g.miss = false;
+                if g.names.len() > 0 {
+                    let names_js = json_line(Value::Array(g.names.map(|n| vstr(n))), []);
+                    let pts_v = d.eval_js(f"{names_js}.map((n) => {{ const e = document.querySelector('.vizpoke[title=\"' + n + '\"]'); if (!e) return null; const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})")?;
+                    let pts = pts_v.as_array() ?? [];
+                    if pts.any(|p| p.as_array() == null) {
+                        g.miss = true;
+                        continue;
+                    }
+                    let flat: [float] = [];
+                    for p in pts { for c in p.as_array() ?? [] { flat.push(c.float_or(0.0)); } }
+                    g.pt = flat;
+                }
+                let x = g.pt[0];
+                let y = g.pt[1];
+                cdp_touch(d.cdp, "touchStart", x, y)?;
+                if g.kind == "drag" || g.kind == "dragp" {
+                    let x2 = g.pt[2];
+                    let y2 = g.pt[3];
+                    for k in 1..=8 {
+                        let f = k.to_float() / 8.0;
+                        cdp_touch(d.cdp, "touchMove", x + (x2 - x) * f, y + (y2 - y) * f)?;
+                        d.sleep(30);
+                    }
+                }
+                cdp_touch(d.cdp, "touchEnd", 0.0, 0.0)?;
+                d.sleep(400);
+            }
+            // `--focus`: bring one card into the viewport. The wait after
+            // lets a lazy face mount.
+            let focused = Value::Null;
+            if focus != "" {
+                focused = d.eval_js(focus_expr(focus)) absolve |_| Value::Null;
+                d.sleep(1500);
+            }
+            let eval_out = cdp_obj();
+            for e in evals {
+                let p = cdp_obj();
+                p["expression"] = vstr(f"JSON.stringify(({e[1]}) ?? null)");
+                p["returnByValue"] = vbool(true);
+                let r = d.send("Runtime.evaluate", p) absolve |_| Value::Null;
+                let val = r.get("result").get("value");
+                eval_out[e[0]] = if val.as_str() != null { val } else { r.get("exceptionDetails").get("text") };
+            }
+            let pr = cdp_obj();
+            pr["expression"] = vstr(probe);
+            pr["returnByValue"] = vbool(true);
+            let r = d.send("Runtime.evaluate", pr)?;
+            let shot_path = out + "/" + page.sed("(?i)[^a-z0-9-]+", "_") + ".png";
+            d.screenshot(shot_path)?;
+            let v = r.get("result").get("value").str_or("");
+            // --pokes: dump before the sheet flip; the column view's regions
+            // are the ones a gesture can hit.
+            let poke_list = Value::Null;
+            if pokes {
+                poke_list = d.eval_js("(() => {
+                    // each region's centre plus whether the canvas under it
+                    // carries ink there: a region off its drawing is a
+                    // misplaced hit area, not a working control.
+                    const inkAt = (e, r, cx, cy) => {
+                        const body = e.closest('.vizbody');
+                        const cnv = body?.querySelector('canvas');
+                        if (!cnv) return null;
+                        const cr = cnv.getBoundingClientRect();
+                        const g = cnv.getContext('2d');
+                        if (!g) return null;
+                        const sx = cnv.width / cr.width, sy = cnv.height / cr.height;
+                        const ix = Math.round((cx - cr.left) * sx), iy = Math.round((cy - cr.top) * sy);
+                        const px = g.getImageData(ix, iy, 1, 1).data;
+                        if (px[3] <= 40) {
+                            // off ink: the dark-ink centroid inside the region's
+                            // own box, as a CSS px offset from the box's centre.
+                            const bx = Math.max(0, Math.round((r.x - cr.left) * sx)), by = Math.max(0, Math.round((r.y - cr.top) * sy));
+                            const w2 = Math.min(Math.round(r.width * sx), cnv.width - bx), h2 = Math.min(Math.round(r.height * sy), cnv.height - by);
+                            if (w2 <= 0 || h2 <= 0) return false;
+                            const img = g.getImageData(bx, by, w2, h2).data;
+                            let wx = 0, wy = 0, n = 0;
+                            for (let i = 0; i < img.length / 4; i++) {
+                                if (img[i * 4 + 3] > 40 && img[i * 4] + img[i * 4 + 1] + img[i * 4 + 2] < 300) { wx += i % w2; wy += Math.floor(i / w2); n++; }
+                            }
+                            if (!n) return false;
+                            return [Math.round((wx / n - w2 / 2) / sx), Math.round((wy / n - h2 / 2) / sy)];
+                        }
+                        return true;
+                    };
+                    return [...document.querySelectorAll('.vizpoke')].map((e) => {
+                        const r = e.getBoundingClientRect();
+                        const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+                        return [e.title, Math.round(cx), Math.round(cy), Math.round(r.width), Math.round(r.height), inkAt(e, r, cx, cy)];
+                    }).filter((p) => p[4] > 0);
+                })()") absolve |_| Value::Array([]);
+                // the face's canvas as its own PNG: pokes vs drawn content can
+                // only be judged against the actual pixels.
+                let data_url = d.eval_str("document.querySelector('.vizbody canvas')?.toDataURL('image/png') ?? ''") absolve |_| "";
+                if data_url.starts_with("data:image/png") {
+                    fs::write_base64(shot_path.sed("\\.png$", ".viz.png"), data_url.split(",")[1])?;
+                }
+            }
+            // Faces the sheet shows: flip the ▭/☰ toggle and count the pins
+            // that mount on the plane. A page that never flowed has no toggle.
+            let rec = cdp_obj();
+            rec["page"] = vstr(page);
+            let as_label = if as_who == "stranger" { "stranger" } else {
+                f"{as_who}:{if plan.who != "" { plan.who } else { "?" }}{if became { "" } else { "!(redeem timed out)" }}"
+            };
+            rec["as"] = vstr(as_label);
+            rec["bundle"] = vstr(if frozen != "" { frozen } else { "dev" });
+            if v != "" {
+                let probed = parse::from_json(v)?;
+                match probed.as_dict() {
+                    null => {},
+                    fields => {
+                        let f = fields!;
+                        for k in f.keys() { rec[k] = f[k]!; }
+                    },
+                }
+                let sheet_faces = Value::Null;
+                if probed.get("flow").bool_or(false) {
+                    d.eval_js("document.querySelector('.flowtoggle')?.click()") absolve |_| Value::Null;
+                    d.sleep(1800);
+                    sheet_faces = d.eval_js("(() => { let c = 0; for (const e of document.querySelectorAll('.cardpin, .vizpin')) { const r = e.getBoundingClientRect(); if (r.width > 0 && r.height > 0) c++; } return c; })()") absolve |_| Value::Null;
+                }
+                rec["sheetFaces"] = sheet_faces;
+            } else {
+                rec["error"] = vstr(r.get("exceptionDetails").get("text").str_or("probe failed"));
+            }
+            rec["shot"] = vstr(shot_path);
+            if gestures.len() > 0 {
+                rec["gestures"] = vstr(gestures.map(|g| {
+                    if g.miss { g.kind + " " + g.names.join(",") + " (miss)" }
+                    else { g.kind + (if g.names.len() > 0 { "p" } else { "" }) + " " + g.pt.map(|n| if n == n.round() { f"{n.to_int()}" } else { f"{n}" }).join(",") }
+                }).join(" · "));
+            }
+            if evals.len() > 0 { rec["evals"] = Value::Object(eval_out); }
+            if focus != "" { rec["focused"] = focused; }
+            if prefocus != "" { rec["prefocused"] = prefocused; }
+            if pokes { rec["pokes"] = poke_list; }
+            if lens != "" { rec["lens"] = vstr(lens); }
+            if theme != "" { rec["theme"] = vstr(theme); }
+            // r[impl nav.refusal] A link that named something else but landed
+            // on the front door: the named refusal should be up to say so.
+            // `welcome` mounted and no refusal is the silent welcome the
+            // audit is for. An armed link is not a verdict (nav.wait).
+            let mounted = rec["mounted"] ?? Value::Null;
+            let m = mounted.str_or("");
+            if m != "" {
+                let pparts = page.split("/");
+                let leaf = pparts[pparts.len() - 1].sed("^@", "").to_lower();
+                let mparts = m.split("/");
+                let mleaf = mparts[mparts.len() - 1].sed("^@", "").to_lower();
+                rec["landed"] = mounted;
+                if mleaf == "welcome" && leaf != "welcome" {
+                    let refused = (rec["navrefusal"] ?? Value::Null).bool_or(false);
+                    let armed = (rec["armed"] ?? Value::Null).bool_or(false);
+                    rec["silentWelcome"] = vbool(!refused && !armed);
+                }
+            }
+            print(json_line(Value::Object(rec), ["page", "as", "bundle", "error", "flow", "overflow"]));
+        }
+        return;
+    };
+    audit() absolve |e| { err = f"{e}"; };
+    d.close();
+    if err != "" { raise t"{err}"; }
+    return;
+}
+
+main() absolve |e| {
+    sys::eprint(f"phone-audit: {e}");
+    sys::exit(1);
+};

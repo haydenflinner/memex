@@ -1,0 +1,1315 @@
+/// tools/memex-job/memex-job.lina — run a Nina program natively on this
+/// machine for a page, and hand its output files back to the page
+/// (docs/native-jobs.memex). The pure-Lina companion; it used to be a
+/// node script.
+///
+///     tools/lina run tools/memex-job/memex-job.lina -- serve [--port 7348] [--dir DIR] [--lina BIN] [--origin URL]... [--any-local-origin]
+///     tools/lina run tools/memex-job/memex-job.lina -- run FILE.lina [--dir DIR] [--lina BIN]
+///     tools/lina run tools/memex-job/memex-job.lina -- trust FILE.lina|sha256:<hex>
+///     tools/lina run tools/memex-job/memex-job.lina -- trusted
+///     tools/lina run tools/memex-job/memex-job.lina -- --self-test
+///
+/// A page holds a job: a Nina program with a `fn job()` that runs
+/// commands (`std::process`) and leaves files in `out/`. The browser
+/// cannot run it: a page program has no process table. The owner of this
+/// machine starts this companion, connects the app to it, and presses
+/// run. The companion runs the program with the native `lina`, keeps the
+/// log, and serves each output file by byte range. The app reads the
+/// outputs a part at a time and puts them on the page as streamed file
+/// cards, so anyone with the page can download them.
+///
+/// Trust. The companion runs native code, so three checks stand before a
+/// run. The request must carry this companion's token (printed at start;
+/// only the owner's browser has it). Its `Origin` must be one the owner
+/// allowed. And the program's sha256 must be trusted: the owner trusted it
+/// on the command line, or the request says `approve` (the owner confirmed
+/// that exact text in the app). Every run is written to the log with its
+/// hash. Nothing here sandboxes the program: it runs as this user.
+///
+/// Every job writes `job.json` in its run directory, so a later companion
+/// process over the same home can list and read jobs it did not start. A
+/// `POST /jobs/<id>/cancel` (alias `/stop`) stops a job cooperatively:
+/// SIGTERM to its process group. A job the page stamps with a
+/// `version: {page_id, loro_vv, program_sha256}` triple carries it in
+/// `job.json`, in the first log line, and on the `X-Memex-Job-Version`
+/// header of output reads; it also deduplicates: a second POST for the
+/// same program at the same version while the run is in flight attaches
+/// to it instead of refusing.
+// r[impl companion.job]
+
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::http;
+use std::http::HttpListener;
+use std::http::HttpRequest;
+use std::http::HttpResponse;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+
+/// The call the companion adds after the program: the page holds only the
+/// definition, so opening the page never runs the job.
+const ENTRY = "\njob()!;\n";
+/// The log tail a job view carries.
+const LOG_TAIL = 64 * 1024;
+/// A job program posted to /jobs is at most 1 MB.
+const BODY_CAP = 1048576;
+
+// ── JSON helpers ────────────────────────────────────────────────────────────
+
+fn jint(x: int) -> Value { Value::Number(x.to_float()) }
+fn jstr(s: str) -> Value { Value::String(s) }
+fn jopt_i(x: int?) -> Value {
+    match x {
+        null => Value::Null,
+        v => Value::Number(v!.to_float()),
+    }
+}
+fn json(v: Value) -> str { parse::to_json(v) absolve |_| "null" }
+fn err_obj(msg: str) -> Value { Value::Object({ error: jstr(msg) }) }
+
+/// `pattern` found in `text` (false when the pattern itself is bad).
+fn re_has(pattern: str, text: str) -> bool {
+    regex::is_match(pattern, text) absolve |_| false
+}
+
+// ── paths and environment ───────────────────────────────────────────────────
+
+fn dir_of(path: str) -> str {
+    let parts = path.split("/");
+    parts.slice(0, parts.len() - 1).join("/")
+}
+
+fn base_of(path: str) -> str {
+    let parts = path.split("/");
+    parts[parts.len() - 1]
+}
+
+/// `$MEMEX_JOB_HOME`, else `$NINA_JOB_HOME`, else `~/.memex/jobs`.
+fn job_home() -> str {
+    match sys::env("MEMEX_JOB_HOME") {
+        null => {},
+        h => { return h!; },
+    }
+    match sys::env("NINA_JOB_HOME") {
+        null => {},
+        h => { return h!; },
+    }
+    (sys::env("HOME") ?? ".") + "/.memex/jobs"
+}
+
+/// `dir` as an absolute path (relative names resolve against the cwd).
+fn abs_dir(dir: str) -> str {
+    if dir.starts_with("/") { return dir; }
+    (fs::cwd() absolve |_| ".") + "/" + dir
+}
+
+/// `n` bytes of OS randomness as lowercase hex.
+fn rand_hex(n: int) -> str {
+    let b = fs::read_range("/dev/urandom", 0, n) absolve |_| {
+        // No urandom: hash the clock and the pid. A token minted this way is
+        // weaker; a machine without /dev/urandom has worse problems anyway.
+        bytes::from_utf8(crypto::sha256(f"{time::now_ms()}:{sys::pid()}:{n}"))
+    };
+    b.to_hex().slice(0, n * 2)
+}
+
+/// `YYYYMMDDHHMMSS-<6 hex>`: sortable, collision-safe job ids.
+fn job_id() -> str {
+    let stamp = regex::replace_all("[^0-9]", time::utc_iso(), "") absolve |_| f"{time::now_ms()}";
+    f"{stamp.slice(0, stamp.len().min(14))}-{rand_hex(3)}"
+}
+
+/// The checkout this companion belongs to: $MEMEX_REPO_ROOT/$NINA_REPO_ROOT
+/// when it names a repo, `git rev-parse --show-toplevel`, else the repo this
+/// script sits in.
+fn find_repo_root() -> str {
+    for name in ["MEMEX_REPO_ROOT", "NINA_REPO_ROOT"] {
+        match sys::env(name) {
+            null => {},
+            r => {
+                if fs::is_file(r! + "/tools/lina") || fs::is_file(r! + "/tools/nina") { return r!; }
+            },
+        }
+    }
+    let top = (process::run("git", ["rev-parse", "--show-toplevel"], null, null) absolve |_| "").trim();
+    if top != "" && (fs::is_file(top + "/tools/lina") || fs::is_file(top + "/tools/nina")) { return top; }
+    dir_of(dir_of(dir_of(sys::file())))
+}
+
+/// The `lina` (or `mimas`) binary jobs run under: `--lina`, an env override,
+/// this worktree's dev build, then PATH.
+fn find_runner(asked: str?) -> str! {
+    match asked {
+        null => {},
+        a => { return a!; },
+    }
+    for name in ["MEMEX_JOB_LINA", "NINA_JOB_LINA", "NINA_JOB_MIMAS", "LINA"] {
+        match sys::env(name) {
+            null => {},
+            a => { return a!; },
+        }
+    }
+    let root = find_repo_root();
+    for cand in [
+        root + "/host/target/debug/lina",
+        root + "/lina/target/debug/lina",
+        root + "/host/target/debug/mimas",
+        root + "/mimas/target/debug/mimas",
+    ] {
+        if fs::is_file(cand) { return cand; }
+    }
+    for which in ["lina", "mimas"] {
+        let on_path = (process::run("sh", ["-c", f"command -v {which}"], null, null) absolve |_| "").trim();
+        if on_path != "" { return on_path; }
+    }
+    raise "no `lina` binary: build lina/crates/lina-cli, or pass --lina BIN";
+}
+
+// ── trust ───────────────────────────────────────────────────────────────────
+
+/// The sha256 hexes this machine trusts (HOME/trusted.json).
+fn trusted_hashes(home: str) -> {bool} {
+    let out: {bool} = dict::new();
+    let text = fs::read(home + "/trusted.json") absolve |_| "[]";
+    let list = parse::from_json(text) absolve |_| Value::Null;
+    for h in list.as_array() ?? [] {
+        match h.as_str() {
+            null => {},
+            s => { out[s!] = true; },
+        }
+    }
+    out
+}
+
+fn trust_hash(home: str, hash: str) -> ()! {
+    let set = trusted_hashes(home);
+    set[hash] = true;
+    let keys = set.keys().sorted();
+    fs::make_dir(home)?;
+    fs::write(home + "/trusted.json", json(Value::Array(keys.map(|k| jstr(k)))))?;
+    return;
+}
+
+// ── pure helpers ────────────────────────────────────────────────────────────
+
+/// A file name an output may have: one path segment, no leading dot.
+fn safe_name(n: str) -> bool {
+    n.len() >= 1 && n.len() <= 200 && !n.starts_with(".") && !n.contains("/") && !n.contains("\\") && !n.contains("\0")
+}
+
+check safe_name("letters.txt")
+check !safe_name("")
+check !safe_name(".hidden")
+check !safe_name("..")
+check !safe_name("../job.lina")
+check !safe_name("a/b")
+check !safe_name("a\\b")
+
+/// The Content-Type for an output name, by extension.
+fn mime_of(name: str) -> str {
+    let tail = regex::find("\\.[a-z0-9]+$", name.to_lower()) absolve |_| "";
+    match tail {
+        ".zst" => "application/zstd",
+        ".gz" => "application/gzip",
+        ".tar" => "application/x-tar",
+        ".zip" => "application/zip",
+        ".txt" => "text/plain",
+        ".json" => "application/json",
+        ".pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+check mime_of("letters.txt") == "text/plain"
+check mime_of("build.tar.zst") == "application/zstd"
+check mime_of("GRH.PDF") == "application/pdf"
+check mime_of("build.bin") == "application/octet-stream"
+
+/// A `Range: bytes=a-b` request against a file of `size`: `"none"` to serve
+/// the whole file, `"ok"` to serve a..b inclusive, `"bad"` to refuse (416).
+struct ByteRange { kind: str, a: int, b: int }
+
+fn range_of(header: str, size: int) -> ByteRange {
+    let none = ByteRange { kind: "none", a: 0, b: 0 };
+    if !header.starts_with("bytes=") { return none; }
+    let spec = header.slice_from(6).trim();
+    if spec.contains(",") { return none; }
+    match spec.split_once("-") {
+        null => none,
+        parts => {
+            let (a_str, b_str) = (parts!.0.trim(), parts!.1.trim());
+            if a_str == "" { return none; }
+            let a = a_str.to_int() ?? -1;
+            if a < 0 { return none; }
+            let b = if b_str == "" { size - 1 } else { (b_str.to_int() ?? size).min(size - 1) };
+            if a > b || a >= size { return ByteRange { kind: "bad", a, b }; }
+            ByteRange { kind: "ok", a, b }
+        },
+    }
+}
+
+check range_of("", 26).kind == "none"
+check range_of("bytes=3-6", 26).a == 3 && range_of("bytes=3-6", 26).b == 6
+check range_of("bytes=3-", 26).b == 25
+check range_of("bytes=99-100", 26).kind == "bad"
+check range_of("bytes=6-3", 26).kind == "bad"
+check range_of("bytes=0-99", 26).b == 25
+check range_of("bytes=-5", 26).kind == "none"
+
+/// The `X-Memex-Job-Version` value for a job's version triple.
+fn version_stamp(page_id: str, loro_vv: str, program_sha256: str) -> str {
+    f"{page_id}@{loro_vv}#{program_sha256}"
+}
+
+check version_stamp("page1", "vv2", "abc") == "page1@vv2#abc"
+check version_stamp("", "", "abc") == "@#abc"
+
+/// `job()` present in the posted program?
+fn has_job_def(src: str) -> bool {
+    re_has("\\bfn\\s+job\\s*\\(", src)
+}
+
+check has_job_def("fn job() -> int! { 0 }")
+check has_job_def("fn job () { }")
+check !has_job_def("print(\"fn job\")")
+check !has_job_def("fn jobless() { }")
+
+// ── the job record ──────────────────────────────────────────────────────────
+
+/// One job the companion knows: a live child of this process (`child` set) or
+/// a run directory left by this or an earlier companion (`child` null).
+struct Job {
+    id: str,
+    name: str,
+    hash: str,
+    dir: str,
+    log: str,
+    state: str,
+    code: int?,
+    pid: int,
+    started_at: int,
+    ended_at: int?,
+    page_id: str,
+    loro_vv: str,
+    program_sha256: str,
+    child: Child?,
+    cancel_requested: bool,
+    outputs_cache: Value?,
+}
+
+/// The job.json written in the run directory: what another companion needs to
+/// reattach.
+fn job_file(j: Job) -> Value {
+    Value::Object({
+        id: jstr(j.id),
+        name: jstr(j.name),
+        hash: jstr(j.hash),
+        state: jstr(j.state),
+        code: jopt_i(j.code),
+        pid: jint(j.pid),
+        startedAt: jint(j.started_at),
+        endedAt: jopt_i(j.ended_at),
+        version: Value::Object({
+            page_id: jstr(j.page_id),
+            loro_vv: jstr(j.loro_vv),
+            program_sha256: jstr(j.program_sha256),
+        }),
+    })
+}
+
+fn save_job(j: Job) {
+    fs::write(j.dir + "/job.json", json(job_file(j)) + "\n") absolve |_| {};
+}
+
+/// A job read back from a run directory, or null when its job.json is absent
+/// or unreadable.
+fn load_job(dir: str) -> Job? {
+    let text = fs::read(dir + "/job.json") absolve |_| "";
+    if text == "" { return null; }
+    let d = parse::from_json(text) absolve |_| Value::Null;
+    if d == Value::Null { return null; }
+    let v = d.get("version");
+    let id = d.get("id").str_or(base_of(dir));
+    Job {
+        id,
+        name: d.get("name").str_or("job"),
+        hash: d.get("hash").str_or(""),
+        dir,
+        log: dir + "/log.txt",
+        state: d.get("state").str_or("lost"),
+        code: match d.get("code").as_float() {
+            null => null,
+            f => f!.to_int(),
+        },
+        pid: d.get("pid").int_or(0),
+        started_at: d.get("startedAt").int_or(0),
+        ended_at: match d.get("endedAt").as_float() {
+            null => null,
+            f => f!.to_int(),
+        },
+        page_id: v.get("page_id").str_or(""),
+        loro_vv: v.get("loro_vv").str_or(""),
+        program_sha256: if v.get("program_sha256").str_or("") != "" { v.get("program_sha256").str_or("") } else { d.get("hash").str_or("") },
+        child: null,
+        cancel_requested: false,
+        outputs_cache: null,
+    }
+}
+
+/// What a reader sees as this job's state: a disk job that says `running` but
+/// whose process group is gone is `lost`.
+fn effective_state(j: Job) -> str {
+    if j.state != "running" { return j.state; }
+    match j.child {
+        null => {
+            if process::pid_alive(j.pid) { return "running"; }
+            j.state = "lost";
+            save_job(j);
+            "lost"
+        },
+        _c => "running",
+    }
+}
+
+/// The end of the log (at most LOG_TAIL bytes) and the whole log size.
+fn tail_of(path: str) -> (str, int) {
+    let size = fs::size(path) absolve |_| 0;
+    if size == 0 { return ("", 0); }
+    let start = if size > LOG_TAIL { size - LOG_TAIL } else { 0 };
+    let b = fs::read_range(path, start, size - start) absolve |_| bytes::zeros(0);
+    (bytes::to_utf8_lossy(b), size)
+}
+
+/// Insertion sort, biggest size first (jobs have a handful of outputs).
+fn sort_desc(names: [str], sizes: {int}) -> [str] {
+    let out = names.sorted();
+    let i = 1;
+    while i < out.len() {
+        let k = i;
+        while k > 0 && (sizes[out[k]] ?? 0) > (sizes[out[k - 1]] ?? 0) {
+            let t = out[k - 1];
+            out[k - 1] = out[k];
+            out[k] = t;
+            k -= 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The files a job left in `out/`, biggest first, hidden names left out,
+/// each content-addressed by its BLAKE3. Cached once the run has ended.
+fn outputs_of(j: Job) -> Value {
+    match j.outputs_cache {
+        null => {},
+        cached => { return cached!; },
+    }
+    let out_dir = j.dir + "/out";
+    let outs: [Value] = [];
+    if fs::is_dir(out_dir) {
+        let sizes: {int} = dict::new();
+        let names: [str] = [];
+        for path in fs::list_dir(out_dir) absolve |_| [] {
+            let name = base_of(path);
+            if !safe_name(name) || !fs::is_file(path) { continue; }
+            names.push(name);
+            sizes[name] = fs::size(path) absolve |_| 0;
+        }
+        for name in sort_desc(names, sizes) {
+            outs.push(Value::Object({
+                name: jstr(name),
+                size: jint(sizes[name] ?? 0),
+                mime: jstr(mime_of(name)),
+                blake3: jstr(crypto::blake3_file(out_dir + "/" + name) absolve |_| ""),
+            }));
+        }
+    }
+    let v = Value::Array(outs);
+    if j.state != "running" { j.outputs_cache = v; }
+    v
+}
+
+/// The JSON view of one job: what `GET /jobs/<id>` answers.
+fn view(j: Job) -> Value {
+    let state = effective_state(j);
+    let (log_text, log_bytes) = tail_of(j.log);
+    Value::Object({
+        id: jstr(j.id),
+        name: jstr(j.name),
+        hash: jstr(j.hash),
+        state: jstr(state),
+        code: jopt_i(j.code),
+        startedAt: jint(j.started_at),
+        endedAt: jopt_i(j.ended_at),
+        log: jstr(log_text),
+        logBytes: jint(log_bytes),
+        outputs: if state == "running" { Value::Array([]) } else { outputs_of(j) },
+        version: Value::Object({
+            page_id: jstr(j.page_id),
+            loro_vv: jstr(j.loro_vv),
+            program_sha256: jstr(j.program_sha256),
+        }),
+    })
+}
+
+/// Re-reads job.json for a job this process does not own: a foreign job that
+/// ended lands in our view without waiting for a restart.
+fn refresh_from_disk(j: Job) {
+    match j.child {
+        null => {},
+        _c => { return; },
+    }
+    let d = parse::from_json(fs::read(j.dir + "/job.json") absolve |_| "") absolve |_| Value::Null;
+    if d == Value::Null { return; }
+    let st = d.get("state").str_or("");
+    if st != "" { j.state = st; }
+    match d.get("code").as_float() {
+        null => {},
+        f => { j.code = f!.to_int(); },
+    }
+    match d.get("endedAt").as_float() {
+        null => {},
+        f => { j.ended_at = f!.to_int(); },
+    }
+    return;
+}
+
+// ── the server ──────────────────────────────────────────────────────────────
+
+struct Server {
+    home: str,
+    dir: str,
+    runner: str,
+    token: str,
+    origins: {bool},
+    any_local: bool,
+    jobs: {Job},
+    running_id: str,
+    stop: bool,
+}
+
+/// Every run directory's job.json becomes a known job: ids a later companion
+/// still answers for.
+fn scan_runs(s: Server) {
+    for path in fs::list_dir(s.dir) absolve |_| [] {
+        if !fs::is_dir(path) { continue; }
+        match load_job(path) {
+            null => {},
+            j => {
+                let jj = j!;
+                if jj.state == "running" && !process::pid_alive(jj.pid) {
+                    jj.state = "lost";
+                    save_job(jj);
+                }
+                s.jobs[jj.id] = jj;
+            },
+        }
+    }
+    return;
+}
+
+fn log_line(j: Job, line: str) {
+    fs::append_bytes(j.log, bytes::from_utf8(line + "\n")) absolve |_| {};
+}
+
+/// A job's end: state, log line, job.json. When another listener already
+/// wrote `cancelled` to job.json, the cancel stands.
+fn finish_job(j: Job, code: int?, signal: str?) {
+    if j.state != "running" { return; }
+    let code_v = code ?? -1;
+    j.code = code_v;
+    j.ended_at = time::now_ms();
+    if !j.cancel_requested {
+        let d = parse::from_json(fs::read(j.dir + "/job.json") absolve |_| "{}") absolve |_| Value::Null;
+        if d.get("state").str_or("") == "cancelled" { j.cancel_requested = true; }
+    }
+    let secs = (((j.ended_at ?? j.started_at) - j.started_at).to_float() / 100.0).round() / 10.0;
+    if j.cancel_requested {
+        j.state = "cancelled";
+        log_line(j, f"memex-job: cancelled after {secs} s");
+    } else if code_v == 0 {
+        j.state = "done";
+        log_line(j, f"memex-job: done after {secs} s");
+    } else {
+        let why = match signal {
+            null => f"exit {code_v}",
+            s => f"signal {s!}",
+        };
+        j.state = "failed";
+        log_line(j, f"memex-job: failed ({why}) after {secs} s");
+    }
+    save_job(j);
+    return;
+}
+
+/// Moves the running job's output lines to its log and its exit to the state,
+/// and notices trapped SIGTERM/SIGINT so the server can shut down.
+fn drain_events(s: Server) {
+    let kids: [Child] = [];
+    if s.running_id != "" {
+        match s.jobs[s.running_id] {
+            null => { s.running_id = ""; },
+            j => {
+                match j!.child {
+                    null => { s.running_id = ""; },
+                    c => { kids.push(c!); },
+                }
+            },
+        }
+    }
+    for ev in process::poll_events(kids, 0) {
+        match ev {
+            ProcEvent::Stdout { id: _, line } => { log_line(s.jobs[s.running_id]!, line); },
+            ProcEvent::Stderr { id: _, line } => { log_line(s.jobs[s.running_id]!, line); },
+            ProcEvent::Exited { id: _, code, signal } => {
+                match s.jobs[s.running_id] {
+                    null => {},
+                    j => {
+                        finish_job(j!, code, signal);
+                        print(f"[memex-job] {j!.id} {j!.state} (exit {j!.code ?? -1})");
+                    },
+                }
+                s.running_id = "";
+            },
+            ProcEvent::Signal { name } => {
+                if name == "SIGTERM" || name == "SIGINT" { s.stop = true; }
+            },
+        }
+    }
+    return;
+}
+
+/// Starts the program. Its working directory is the job's own; `out/` in it
+/// is where outputs go. The log holds both output streams in order.
+fn start_job(s: Server, src: str, name: str, page_id: str, loro_vv: str, program_sha256: str) -> Job! {
+    let id = job_id();
+    let dir = s.dir + "/" + id;
+    fs::make_dir(dir + "/out")?;
+    fs::write(dir + "/job.lina", src + ENTRY)?;
+    let hash = crypto::sha256(src);
+    let j = Job {
+        id,
+        name: if name == "" { "job" } else { name },
+        hash,
+        dir,
+        log: dir + "/log.txt",
+        state: "running",
+        code: null,
+        pid: 0,
+        started_at: time::now_ms(),
+        ended_at: null,
+        page_id,
+        loro_vv,
+        program_sha256: if program_sha256 != "" { program_sha256 } else { hash },
+        child: null,
+        cancel_requested: false,
+        outputs_cache: null,
+    };
+    fs::write(j.log, f"memex-job {id}: {j.name} (sha256 {hash}) {version_stamp(j.page_id, j.loro_vv, j.program_sha256)}\n")?;
+    let env: {str} = dict::new();
+    env["MEMEX_JOB"] = id;
+    env["MEMEX_JOB_OUT"] = dir + "/out";
+    env["MEMEX_REPO_ROOT"] = find_repo_root();
+    env["NINA_JOB"] = id;
+    env["NINA_JOB_OUT"] = dir + "/out";
+    env["NINA_REPO_ROOT"] = env["MEMEX_REPO_ROOT"] ?? "";
+    // detached: the child leads its own process group, so cancel can signal
+    // the program and its grandchildren at once.
+    let child = process::spawn(s.runner, ["run", "job.lina"], SpawnOpts::new().cwd(dir).env(env).detached(true).stdout("pipe").stderr("pipe"))?;
+    j.pid = child.pid();
+    j.child = child;
+    save_job(j);
+    s.jobs[id] = j;
+    s.running_id = id;
+    j
+}
+
+fn origin_ok(s: Server, origin: str) -> bool {
+    if origin == "" { return true; }
+    if s.origins[origin] ?? false { return true; }
+    s.any_local && re_has("^http://(localhost|127\\.0\\.0\\.1):\\d+$", origin)
+}
+
+/// The CORS grant for an allowed, present Origin: none otherwise.
+fn cors_headers(s: Server, origin: str) -> [str] {
+    if origin == "" || !origin_ok(s, origin) { return []; }
+    [
+        f"Access-Control-Allow-Origin: {origin}",
+        "Vary: Origin",
+        "Access-Control-Allow-Headers: authorization, content-type, range",
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS",
+        "Access-Control-Expose-Headers: content-range, content-length, accept-ranges, x-memex-job-version",
+        // Chrome asks before a public page reaches a loopback
+        // address (Private Network Access).
+        "Access-Control-Allow-Private-Network: true",
+        "Access-Control-Max-Age: 600",
+    ]
+}
+
+fn send_json(q: HttpRequest, status: int, body: Value, cors: [str]) -> ()! {
+    http::reply(q, status, json(body), null, cors)?;
+    return;
+}
+
+fn send_text(q: HttpRequest, status: int, text: str, cors: [str]) -> ()! {
+    http::reply(q, status, text, "text/plain; charset=utf-8", cors)?;
+    return;
+}
+
+/// The version triple a POST /jobs body carries (`present` when the request
+/// sent a `version` object at all).
+struct PostedVersion { page_id: str, loro_vv: str, program_sha256: str, present: bool }
+
+fn posted_version(body: Value) -> PostedVersion {
+    let v = body.get("version");
+    PostedVersion {
+        present: v.as_dict() != null,
+        page_id: v.get("page_id").str_or(""),
+        loro_vv: v.get("loro_vv").str_or(""),
+        program_sha256: v.get("program_sha256").str_or(""),
+    }
+}
+
+/// POST /jobs: trust, dedup, one at a time, then start.
+fn post_job(s: Server, q: HttpRequest, origin: str, cors: [str]) -> ()! {
+    if q.body.len() > BODY_CAP {
+        send_json(q, 413, err_obj("a job program is at most 1 MB"), cors)?;
+        return;
+    }
+    let body_err = "";
+    let body = parse::from_json(q.body) absolve |e| { body_err = f"{e}"; Value::Null };
+    if body_err != "" {
+        send_json(q, 400, err_obj(f"the body is not JSON: {body_err}"), cors)?;
+        return;
+    }
+    let src = body.get("src").str_or("");
+    if src == "" || !has_job_def(src) {
+        send_json(q, 400, err_obj("a job is a Nina program with `fn job()`"), cors)?;
+        return;
+    }
+    let hash = crypto::sha256(src);
+    let ver = posted_version(body);
+    if ver.program_sha256 != "" && ver.program_sha256 != hash {
+        send_json(q, 400, err_obj("version.program_sha256 is not sha256(src)"), cors)?;
+        return;
+    }
+    if !(trusted_hashes(s.home)[hash] ?? false) {
+        if body.get("approve").str_or("") != hash {
+            send_json(q, 403, Value::Object({ error: jstr("this program is not trusted on this machine yet"), needTrust: jstr(hash) }), cors)?;
+            return;
+        }
+        trust_hash(s.home, hash)?;
+        print(f"[memex-job] trusted {hash} (approved in the app)");
+    }
+    // In-flight dedup: the same program at the same version attaches to the
+    // run already in flight instead of refusing. A post without a version
+    // keeps the plain one-job-at-a-time refusal.
+    if s.running_id != "" {
+        match s.jobs[s.running_id] {
+            null => {},
+            r => {
+                if r!.state == "running" {
+                    let same = r!.hash == hash && ver.present && r!.page_id == ver.page_id && r!.loro_vv == ver.loro_vv && r!.program_sha256 == (if ver.program_sha256 != "" { ver.program_sha256 } else { hash });
+                    if same {
+                        let v = view(r!);
+                        let d = v.as_dict() ?? dict::new();
+                        d["attached"] = Value::Bool(true);
+                        send_json(q, 200, Value::Object(d), cors)?;
+                        return;
+                    }
+                    send_json(q, 409, err_obj("a job is already running on this machine"), cors)?;
+                    return;
+                }
+            },
+        }
+        s.running_id = "";
+    }
+    let name = body.get("name").str_or("");
+    if name.len() > 120 { name = name.slice(0, 120); }
+    let j = start_job(s, src, name, ver.page_id, ver.loro_vv, ver.program_sha256)?;
+    print(f"[memex-job] {j.id} started: {j.name} sha256 {hash} from {if origin != "" { origin } else { "no origin" }}");
+    send_json(q, 200, view(j), cors)?;
+    return;
+}
+
+/// `GET /jobs`: every known job, newest first. The order is by start time
+/// in ms, then by id: an id carries only the second, so two jobs of one
+/// second would sort by their random part.
+#[scans]
+fn list_jobs(s: Server, q: HttpRequest, cors: [str]) -> ()! {
+    let keyed: [str] = [];
+    for id in s.jobs.keys() {
+        match s.jobs[id] {
+            null => {},
+            j => { keyed.push(f"{1000000000000000 + j!.started_at}|{id}"); },
+        }
+    }
+    let ids = keyed.sorted().map(|k| k.split("|")[1]);
+    let views: [Value] = [];
+    let i = ids.len();
+    while i > 0 {
+        i -= 1;
+        match s.jobs[ids[i]] {
+            null => {},
+            j => {
+                refresh_from_disk(j!);
+                views.push(view(j!));
+            },
+        }
+    }
+    send_json(q, 200, Value::Object({ jobs: Value::Array(views) }), cors)?;
+    return;
+}
+
+/// `POST /jobs/<id>/cancel` (alias `/stop`): SIGTERM to the job's process
+/// group. Cooperative: the job's exit handler marks it `cancelled`.
+fn cancel_job(q: HttpRequest, j: Job, cors: [str]) -> ()! {
+    if q.method != "POST" {
+        send_json(q, 405, err_obj("POST to cancel"), cors)?;
+        return;
+    }
+    if j.state == "running" {
+        j.cancel_requested = true;
+        // detached: pid leads the group; -pid signals it all.
+        let sent = process::kill_pid(0 - j.pid, "SIGTERM") absolve |_| false;
+        if !sent {
+            match j.child {
+                null => {},
+                c => { c!.kill("SIGTERM") absolve |_| {}; },
+            }
+        }
+        match j.child {
+            null => {
+                // A foreign process owns this job. If the pid is gone the job
+                // is already lost; if it lives, write the cancel so the
+                // owner's finish_job keeps `cancelled`.
+                let d = job_file(j).as_dict() ?? dict::new();
+                d["state"] = jstr(if process::pid_alive(j.pid) { "cancelled" } else { "lost" });
+                d["endedAt"] = jint(time::now_ms());
+                fs::write(j.dir + "/job.json", json(Value::Object(d)) + "\n") absolve |_| {};
+                refresh_from_disk(j);
+            },
+            _c => {},
+        }
+    }
+    send_json(q, 200, view(j), cors)?;
+    return;
+}
+
+/// `GET /jobs/<id>/out/<name>`: the whole file, or a `Range` span answered
+/// from fs::read_range — never the whole file for a range.
+fn output_read(q: HttpRequest, j: Job, name: str, cors: [str]) -> ()! {
+    let path = j.dir + "/out/" + name;
+    if !safe_name(name) || !fs::is_file(path) {
+        send_json(q, 404, err_obj("no such output"), cors)?;
+        return;
+    }
+    if effective_state(j) == "running" {
+        send_json(q, 409, err_obj("the job is still running"), cors)?;
+        return;
+    }
+    let size = fs::size(path) absolve |_| 0;
+    let vhead = f"X-Memex-Job-Version: {version_stamp(j.page_id, j.loro_vv, j.program_sha256)}";
+    let r = range_of(q.headers["range"] ?? "", size);
+    if r.kind == "bad" {
+        send_text(q, 416, "", cors + [vhead, f"Content-Range: bytes */{size}"])?;
+        return;
+    }
+    if r.kind == "ok" {
+        let span = fs::read_range(path, r.a, r.b - r.a + 1) absolve |_| bytes::zeros(0);
+        http::reply(q, 206, span, mime_of(name), cors + [vhead, "Accept-Ranges: bytes", f"Content-Range: bytes {r.a}-{r.b}/{size}"])?;
+        return;
+    }
+    let whole = if size == 0 { bytes::zeros(0) } else { fs::read_range(path, 0, size) absolve |_| bytes::zeros(0) };
+    http::reply(q, 200, whole, mime_of(name), cors + [vhead, "Accept-Ranges: bytes"])?;
+    return;
+}
+
+#[scans]
+fn answer(s: Server, q: HttpRequest) -> ()! {
+    let origin = q.headers["origin"] ?? "";
+    let cors = cors_headers(s, origin);
+    if !origin_ok(s, origin) {
+        send_json(q, 403, err_obj(f"origin {origin} is not allowed: start memex-job with --origin {origin}"), cors)?;
+        return;
+    }
+    if q.method == "OPTIONS" {
+        send_text(q, 204, "", cors)?;
+        return;
+    }
+    if q.path == "/health" {
+        send_json(q, 200, Value::Object({ ok: Value::Bool(true), companion: jstr("memex-job"), v: jint(1) }), cors)?;
+        return;
+    }
+    // Everything past health needs the token.
+    if !crypto::constant_time_eq(q.headers["authorization"] ?? "", "Bearer " + s.token) {
+        send_json(q, 401, err_obj("this companion needs its token: connect the app with the address it printed"), cors)?;
+        return;
+    }
+    if q.path == "/jobs" {
+        if q.method == "POST" {
+            post_job(s, q, origin, cors)?;
+        } else if q.method == "GET" {
+            list_jobs(s, q, cors)?;
+        } else {
+            send_json(q, 405, err_obj("GET or POST"), cors)?;
+        }
+        return;
+    }
+    let parts = q.path.split("/");
+    if parts.len() < 3 || parts[1] != "jobs" || !re_has("^[\\w-]+$", parts[2]) {
+        send_json(q, 404, err_obj("no such job"), cors)?;
+        return;
+    }
+    match s.jobs[parts[2]] {
+        null => {
+            send_json(q, 404, err_obj("no such job"), cors)?;
+            return;
+        },
+        found => {
+            let j = found!;
+            refresh_from_disk(j);
+            let rest = if parts.len() > 3 { parts.slice(3, parts.len()).join("/") } else { "" };
+            if rest == "" {
+                send_json(q, 200, view(j), cors)?;
+                return;
+            }
+            if rest == "cancel" || rest == "stop" {
+                cancel_job(q, j, cors)?;
+                return;
+            }
+            if rest.starts_with("out/") {
+                output_read(q, j, rest.slice_from(4), cors)?;
+                return;
+            }
+            send_json(q, 404, err_obj("no such job"), cors)?;
+            return;
+        },
+    }
+}
+
+fn serve_loop(s: Server, l: HttpListener, until_ms: int) {
+    while !s.stop && (until_ms == 0 || time::now_ms() < until_ms) {
+        match http::accept(l, 200) {
+            null => {},
+            q => {
+                answer(s, q!) absolve |e| {
+                    http::reply(q!, 500, json(err_obj(f"{e}")), null, cors_headers(s, q!.headers["origin"] ?? "")) absolve |e2| {
+                        sys::eprint(f"[memex-job] {q!.method} {q!.path}: {e} / {e2}");
+                    };
+                };
+            },
+        }
+        drain_events(s);
+    }
+    return;
+}
+
+// ── commands ────────────────────────────────────────────────────────────────
+
+fn opt(args: [str], name: str) -> str? {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1]; }
+    }
+    null
+}
+
+fn opts(args: [str], name: str) -> [str] {
+    let out: [str] = [];
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() { out.push(args[i + 1]); }
+    }
+    out
+}
+
+fn make_server(args: [str], for_serve: bool) -> Server! {
+    let home = job_home();
+    let origins: {bool} = dict::new();
+    for o in ["http://localhost:5173", "http://127.0.0.1:5173", "https://nina.family"] + opts(args, "--origin") {
+        origins[o] = true;
+    }
+    Server {
+        home,
+        dir: abs_dir(opt(args, "--dir") ?? home + "/runs"),
+        runner: find_runner(opt(args, "--lina"))!,
+        token: sys::env("MEMEX_JOB_TOKEN") ?? sys::env("NINA_JOB_TOKEN") ?? rand_hex(24),
+        origins,
+        any_local: for_serve && args.contains("--any-local-origin"),
+        jobs: dict::new(),
+        running_id: "",
+        stop: false,
+    }
+}
+
+fn cmd_serve(args: [str]) -> ()! {
+    let port = (opt(args, "--port") ?? "7348").to_int() ?? 7348;
+    let s = make_server(args, true)!;
+    fs::make_dir(s.dir)?;
+    scan_runs(s);
+    sys::trap_signals(["SIGTERM", "SIGINT"])?;
+    let l = http::listen(port)?;
+    print(f"[memex-job] serving {l.url} with {s.runner}");
+    print(f"[memex-job] runs in {s.dir}");
+    print(f"[memex-job] connect the app (command \"native job: connect\"): {l.url}/#{s.token}");
+    serve_loop(s, l, 0);
+    // SIGTERM (the E-STOP pkill, a supervisor): stop the job's group too.
+    if s.running_id != "" {
+        match s.jobs[s.running_id] {
+            null => {},
+            j => {
+                let jj = j!;
+                jj.cancel_requested = true;
+                let _sent = process::kill_pid(0 - jj.pid, "SIGTERM") absolve |_| false;
+                let t0 = time::now_ms();
+                while jj.state == "running" && time::now_ms() - t0 < 3000 {
+                    drain_events(s);
+                    time::sleep_ms(50);
+                }
+            },
+        }
+    }
+    http::unlisten(l) absolve |_| {};
+    return;
+}
+
+fn cmd_run(args: [str]) -> ()! {
+    let file = args.find(|a| !a.starts_with("-")) ?? "";
+    if file == "" { raise "usage: memex-job run FILE.lina"; }
+    let src = fs::read(file)?;
+    if !has_job_def(src) { raise "a job is a Nina program with `fn job()`"; }
+    let s = make_server(args, false)!;
+    fs::make_dir(s.dir)?;
+    // The person at the keyboard chose this file: running it is the trust.
+    let j = start_job(s, src, base_of(file), "", "", "")!;
+    print(f"[memex-job] {j.id} started: {j.name}");
+    while j.state == "running" {
+        for ev in process::poll_events([j.child!], 250) {
+            match ev {
+                ProcEvent::Stdout { id: _, line } => { log_line(j, line); print(line); },
+                ProcEvent::Stderr { id: _, line } => { log_line(j, line); sys::eprint(line); },
+                ProcEvent::Exited { id: _, code, signal } => { finish_job(j, code, signal); },
+                _ => {},
+            }
+        }
+    }
+    for o in outputs_of(j).as_array() ?? [] {
+        print(f"[memex-job] output {j.dir}/out/{o.get("name").str_or("?")} ({o.get("size").int_or(0)} bytes)");
+    }
+    if (j.code ?? -1) == 0 { return; }
+    raise f"memex-job: {j.state} (exit {j.code ?? -1})";
+}
+
+fn cmd_trust(args: [str]) -> ()! {
+    let what = args.find(|a| !a.starts_with("-")) ?? "";
+    if what == "" { raise "usage: memex-job trust FILE.lina|sha256:<hex>"; }
+    let hash = if re_has("^sha256:[0-9a-f]{64}$", what) { what.slice_from(7) } else { crypto::sha256(fs::read(what)?) };
+    trust_hash(job_home(), hash)?;
+    print(f"trusted {hash}");
+    return;
+}
+
+fn cmd_trusted() {
+    for h in trusted_hashes(job_home()).keys().sorted() {
+        print(h);
+    }
+    return;
+}
+
+const USAGE = "memex-job: run a Nina program natively on this machine for a page
+
+  memex-job serve [--port 7348] [--dir DIR] [--lina BIN] [--origin URL]... [--any-local-origin]
+  memex-job run FILE.lina [--dir DIR] [--lina BIN]     # no browser
+  memex-job trust FILE.lina|sha256:<hex>              # allow a program
+  memex-job trusted                                   # list them
+  memex-job --self-test
+";
+
+// ── self-test ───────────────────────────────────────────────────────────────
+// r[verify companion.job]
+
+fn tcheck(failed: [str], name: str, ok: bool, detail: str) {
+    if ok {
+        print(f"ok {name}");
+    } else {
+        print(f"FAIL {name}{if detail != "" { " — " + detail.slice(0, 300) } else { "" }}");
+        failed.push(name);
+    }
+    return;
+}
+
+/// One HTTP exchange with the server under test.
+fn tcall(base: str, path: str, method: str, token: str, origin: str, range: str, body: Value) -> HttpResponse! {
+    let headers: [str] = [];
+    if token != "" { headers.push(f"Authorization: Bearer {token}"); }
+    if origin != "" { headers.push(f"Origin: {origin}"); }
+    if range != "" { headers.push(f"Range: {range}"); }
+    let data = match body {
+        Value::Null => null,
+        v => {
+            headers.push("Content-Type: application/json");
+            bytes::from_utf8(json(v))
+        },
+    };
+    http::request_bytes(method, base + path, data, headers, 15000)
+}
+
+/// The response headers of an `OPTIONS` call, from curl: `request_bytes`
+/// only speaks the six REST methods.
+fn toptions(base: str, path: str, origin: str) -> str {
+    process::run("curl", ["-s", "-X", "OPTIONS", "-o", "/dev/null", "-D", "-", "-H", f"Origin: {origin}", base + path], null, null) absolve |_| ""
+}
+
+/// `GET /jobs/<id>` until its state is not `until_not` or `ms` runs out; the
+/// last view is returned (Value::Null if none ever answered).
+fn wait_state(base: str, token: str, origin: str, id: str, until_not: str, ms: int) -> Value {
+    let j = Value::Null;
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < ms {
+        let r = tcall(base, f"/jobs/{id}", "GET", token, origin, "", Value::Null) absolve |_| {
+            HttpResponse { status: 0, headers: dict::new(), body: bytes::zeros(0) }
+        };
+        if r.status == 200 {
+            let v = parse::from_json(bytes::to_utf8_lossy(r.body)) absolve |_| Value::Null;
+            if v != Value::Null {
+                j = v;
+                if v.get("state").str_or("") != until_not { break; }
+            }
+        }
+        time::sleep_ms(100);
+    }
+    j
+}
+
+/// Spawns `lina run <script> -- serve --port 0` over `home` and waits up to
+/// 30 s for its "serving" line. Returns the child, its base URL and its log.
+fn spawn_server(script: str, runner: str, home: str, token: str) -> (Child, str, [str])! {
+    let env: {str} = dict::new();
+    env["MEMEX_JOB_HOME"] = home;
+    env["MEMEX_JOB_TOKEN"] = token;
+    let child = process::spawn(runner, ["run", script, "--", "serve", "--port", "0"], SpawnOpts::new().env(env).stdout("pipe").stderr("pipe"))?;
+    let log: [str] = [];
+    let base = "";
+    let t0 = time::now_ms();
+    while base == "" && time::now_ms() - t0 < 30000 {
+        for ev in process::poll_events([child], 200) {
+            match ev {
+                ProcEvent::Stdout { id: _, line } => {
+                    log.push(line);
+                    let caps = regex::captures("serving (http://127\\.0\\.0\\.1:\\d+)", line) absolve |_| [];
+                    if caps.len() > 1 { base = caps[1]; }
+                },
+                ProcEvent::Stderr { id: _, line } => { log.push(line); },
+                _ => {},
+            }
+        }
+    }
+    if base == "" {
+        child.kill("SIGKILL") absolve |_| {};
+        let tail = log.slice(0, log.len().min(20)).join(" | ");
+        raise f"the companion never served: {tail}";
+    }
+    (child, base, log)
+}
+
+const TEST_HELPER = "use std::process;
+use std::fs;
+fn sh(cmd: str, args: [str]) -> int! {
+    let code = process::run_attached(cmd, args)?;
+    if code != 0 { raise f\"{cmd} exited with {code}\"; }
+    return 0;
+}
+";
+
+const TEST_GOOD = TEST_HELPER + "fn job() -> int! {
+    print(\"hello from the job\");
+    sh(\"sh\", [\"-c\", \"sleep 1; printf 'abcdefghijklmnopqrstuvwxyz' > out/letters.txt; echo secret > out/.hidden\"])?;
+    return 0;
+}
+";
+
+const TEST_BAD = TEST_HELPER + "fn job() -> int! {
+    sh(\"sh\", [\"-c\", \"echo about to fail; exit 3\"])?;
+    return 0;
+}
+";
+
+const TEST_SLEEP = TEST_HELPER + "fn job() -> int! {
+    sh(\"sh\", [\"-c\", \"sleep 30\"])?;
+    return 0;
+}
+";
+
+const TEST_LETTERS2 = TEST_HELPER + "fn job() -> int! {
+    sh(\"sh\", [\"-c\", \"printf 'ABCDEF' > out/letters2.txt\"])?;
+    return 0;
+}
+";
+
+fn self_test_body(home: str, base: str, token: str, origin: str, script: str, runner: str, failed: [str]) -> ()! {
+    let good_sha = crypto::sha256(TEST_GOOD);
+    let sleep_sha = crypto::sha256(TEST_SLEEP);
+    let l2_sha = crypto::sha256(TEST_LETTERS2);
+    let ver = Value::Object({ page_id: jstr("page-1"), loro_vv: jstr("vv-7"), program_sha256: jstr(sleep_sha) });
+    let ver2 = Value::Object({ page_id: jstr("page-1"), loro_vv: jstr("vv-7"), program_sha256: jstr(l2_sha) });
+
+    let h = tcall(base, "/health", "GET", "", origin, "", Value::Null)?;
+    tcheck(failed, "health needs no token", h.status == 200 && bytes::to_utf8_lossy(h.body).contains("\"ok\":true"), "");
+    tcheck(failed, "a job without the token is refused", tcall(base, "/jobs", "POST", "", origin, "", Value::Object({ src: jstr(TEST_GOOD) }))!.status == 401, "");
+    tcheck(failed, "a wrong token is refused", tcall(base, "/jobs", "POST", "nope", origin, "", Value::Object({ src: jstr(TEST_GOOD) }))!.status == 401, "");
+    let evil = tcall(base, "/jobs", "POST", token, "https://evil.example", "", Value::Object({ src: jstr(TEST_GOOD) }))?;
+    tcheck(failed, "another site is refused, with no CORS grant", evil.status == 403 && (evil.headers["access-control-allow-origin"] ?? "") == "", f"{evil.status}");
+    let pre = toptions(base, "/jobs", origin);
+    tcheck(failed, "the preflight grants the app origin and a loopback call", pre.contains("204") && pre.to_lower().contains(f"access-control-allow-origin: {origin}") && pre.to_lower().contains("access-control-allow-private-network: true"), pre.replace("\r", ""));
+    tcheck(failed, "a program with no `fn job` is refused", tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr("print(\"hi\");") }))!.status == 400, "");
+    let misv = tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_GOOD), version: Value::Object({ page_id: jstr("p"), loro_vv: jstr("v"), program_sha256: jstr("deadbeef") }) }))?;
+    tcheck(failed, "a mismatched program_sha256 is refused", misv.status == 400, f"{misv.status}");
+    let first = tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_GOOD), name: jstr("letters") }))?;
+    let need = parse::from_json(bytes::to_utf8_lossy(first.body)) absolve |_| Value::Null;
+    tcheck(failed, "an untrusted program does not run and names its hash", first.status == 403 && need.get("needTrust").str_or("") == good_sha, json(need));
+    tcheck(failed, "approving another hash does not run it", tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_GOOD), approve: jstr(crypto::sha256(TEST_BAD)) }))!.status == 403, "");
+
+    let started = tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_GOOD), name: jstr("letters"), approve: jstr(good_sha) }))?;
+    let job = parse::from_json(bytes::to_utf8_lossy(started.body)) absolve |_| Value::Null;
+    tcheck(failed, "the approved program starts", started.status == 200 && job.get("state").str_or("") == "running" && job.get("hash").str_or("") == good_sha, json(job).slice(0, 200));
+    let jid = job.get("id").str_or("");
+    tcheck(failed, "one job at a time without a version", tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_GOOD), approve: jstr(good_sha) }))!.status == 409, "");
+    let early = tcall(base, f"/jobs/{jid}/out/letters.txt", "GET", token, origin, "", Value::Null)?;
+    tcheck(failed, "an output is not served while the job runs", early.status == 404 || early.status == 409, f"{early.status}");
+    let done = wait_state(base, token, origin, jid, "running", 20000);
+    tcheck(failed, "the job finishes", done.get("state").str_or("") == "done" && done.get("code").int_or(-1) == 0, json(done).slice(0, 300));
+    let log_text = done.get("log").str_or("");
+    tcheck(failed, "the log holds what the program and its commands printed", log_text.contains("hello from the job") && log_text.contains("memex-job: done"), log_text);
+    let outs = done.get("outputs").as_array() ?? [];
+    let want_b3 = crypto::blake3_file(home + "/runs/" + jid + "/out/letters.txt") absolve |_| "";
+    tcheck(failed, "the outputs are the files in out/, hidden ones left out, content-addressed", outs.len() == 1 && outs[0].get("name").str_or("") == "letters.txt" && outs[0].get("size").int_or(0) == 26 && outs[0].get("blake3").str_or("") == want_b3 && want_b3 != "", json(done.get("outputs")));
+    let whole = tcall(base, f"/jobs/{jid}/out/letters.txt", "GET", token, origin, "", Value::Null)?;
+    tcheck(failed, "an output reads whole", whole.status == 200 && bytes::to_utf8_lossy(whole.body) == "abcdefghijklmnopqrstuvwxyz" && (whole.headers["accept-ranges"] ?? "") == "bytes", f"{whole.status}");
+    tcheck(failed, "an unversioned output still carries the version header", (whole.headers["x-memex-job-version"] ?? "") == "@#" + good_sha, whole.headers["x-memex-job-version"] ?? "none");
+    let part = tcall(base, f"/jobs/{jid}/out/letters.txt", "GET", token, origin, "bytes=3-6", Value::Null)?;
+    tcheck(failed, "an output reads by range", part.status == 206 && bytes::to_utf8_lossy(part.body) == "defg" && (part.headers["content-range"] ?? "") == "bytes 3-6/26", f"{part.status}");
+    tcheck(failed, "a range past the end is refused", tcall(base, f"/jobs/{jid}/out/letters.txt", "GET", token, origin, "bytes=99-100", Value::Null)!.status == 416, "");
+    tcheck(failed, "a hidden file is not an output", tcall(base, f"/jobs/{jid}/out/.hidden", "GET", token, origin, "", Value::Null)!.status == 404, "");
+    tcheck(failed, "a path that climbs out is refused", tcall(base, f"/jobs/{jid}/out/%2E%2E%2Fjob.lina", "GET", token, origin, "", Value::Null)!.status == 404, "");
+    let again = tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_GOOD) }))?;
+    let again_id = (parse::from_json(bytes::to_utf8_lossy(again.body)) absolve |_| Value::Null).get("id").str_or("");
+    tcheck(failed, "a trusted program runs again without approval", again.status == 200, f"{again.status}");
+    let again_done = wait_state(base, token, origin, again_id, "running", 20000);
+    tcheck(failed, "the second run finishes too", again_done.get("state").str_or("") == "done", json(again_done).slice(0, 200));
+    let badr = tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_BAD), approve: jstr(crypto::sha256(TEST_BAD)) }))?;
+    let bad_id = (parse::from_json(bytes::to_utf8_lossy(badr.body)) absolve |_| Value::Null).get("id").str_or("");
+    let f = wait_state(base, token, origin, bad_id, "running", 20000);
+    tcheck(failed, "a command that fails stops the job and the job says so", badr.status == 200 && f.get("state").str_or("") == "failed" && f.get("code").int_or(0) != 0 && f.get("log").str_or("").contains("about to fail") && f.get("log").str_or("").contains("memex-job: failed"), json(f).slice(0, 400));
+
+    // Cancel, reattach, the version triple, dedup, blake3 (the port's point).
+    let sv = tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_SLEEP), name: jstr("sleeper"), approve: jstr(sleep_sha), version: ver }))?;
+    let sjob = parse::from_json(bytes::to_utf8_lossy(sv.body)) absolve |_| Value::Null;
+    let sid = sjob.get("id").str_or("");
+    let svv = sjob.get("version");
+    tcheck(failed, "a versioned job starts and echoes the triple", sv.status == 200 && sjob.get("state").str_or("") == "running" && svv.get("page_id").str_or("") == "page-1" && svv.get("loro_vv").str_or("") == "vv-7" && svv.get("program_sha256").str_or("") == sleep_sha, json(sjob).slice(0, 300));
+    let attached = tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_SLEEP), name: jstr("sleeper"), version: ver }))?;
+    let ajob = parse::from_json(bytes::to_utf8_lossy(attached.body)) absolve |_| Value::Null;
+    tcheck(failed, "the same program at the same version attaches", attached.status == 200 && ajob.get("id").str_or("") == sid && ajob.get("attached").bool_or(false), json(ajob).slice(0, 200));
+    tcheck(failed, "the same program at another version conflicts", tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_SLEEP), version: Value::Object({ page_id: jstr("page-2"), loro_vv: jstr("vv-7"), program_sha256: jstr(sleep_sha) }) }))!.status == 409, "");
+    tcheck(failed, "a different program still conflicts", tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_BAD), approve: jstr(crypto::sha256(TEST_BAD)) }))!.status == 409, "");
+    let cancel = tcall(base, f"/jobs/{sid}/cancel", "POST", token, origin, "", Value::Null)?;
+    tcheck(failed, "cancel is answered", cancel.status == 200, f"{cancel.status}");
+    let cjob = wait_state(base, token, origin, sid, "running", 5000);
+    tcheck(failed, "the cancelled job reads cancelled within 5 s", cjob.get("state").str_or("") == "cancelled", json(cjob).slice(0, 300));
+    tcheck(failed, "the log says memex-job: cancelled", cjob.get("log").str_or("").contains("memex-job: cancelled"), cjob.get("log").str_or(""));
+    tcheck(failed, "the version triple is in the first log line", cjob.get("log").str_or("").contains(f"page-1@vv-7#{sleep_sha}"), cjob.get("log").str_or("").slice(0, 200));
+    let cj = parse::from_json(fs::read(home + "/runs/" + sid + "/job.json") absolve |_| "{}") absolve |_| Value::Null;
+    tcheck(failed, "job.json holds the cancel", cj.get("state").str_or("") == "cancelled" && cj.get("version").get("page_id").str_or("") == "page-1", json(cj).slice(0, 200));
+    tcheck(failed, "the job's process group is gone", !process::pid_alive(cj.get("pid").int_or(0)), f"pid {cj.get("pid").int_or(0)}");
+
+    let v2 = tcall(base, "/jobs", "POST", token, origin, "", Value::Object({ src: jstr(TEST_LETTERS2), approve: jstr(l2_sha), version: ver2 }))?;
+    let v2job = parse::from_json(bytes::to_utf8_lossy(v2.body)) absolve |_| Value::Null;
+    let v2id = v2job.get("id").str_or("");
+    let v2done = wait_state(base, token, origin, v2id, "running", 20000);
+    tcheck(failed, "the second versioned job finishes", v2done.get("state").str_or("") == "done", json(v2done).slice(0, 200));
+    let out2 = tcall(base, f"/jobs/{v2id}/out/letters2.txt", "GET", token, origin, "", Value::Null)?;
+    tcheck(failed, "the output carries X-Memex-Job-Version", out2.status == 200 && (out2.headers["x-memex-job-version"] ?? "") == f"page-1@vv-7#{l2_sha}", out2.headers["x-memex-job-version"] ?? "none");
+    let out2p = tcall(base, f"/jobs/{v2id}/out/letters2.txt", "GET", token, origin, "bytes=0-2", Value::Null)?;
+    tcheck(failed, "the ranged output carries X-Memex-Job-Version", out2p.status == 206 && (out2p.headers["x-memex-job-version"] ?? "") == f"page-1@vv-7#{l2_sha}", f"{out2p.status}");
+
+    let list = tcall(base, "/jobs", "GET", token, origin, "", Value::Null)?;
+    let listed = (parse::from_json(bytes::to_utf8_lossy(list.body)) absolve |_| Value::Null).get("jobs").as_array() ?? [];
+    let list_ids = listed.map(|x| x.get("id").str_or(""));
+    tcheck(failed, "GET /jobs lists the known jobs newest first", listed.len() >= 3 && list_ids.contains(sid) && list_ids.len() > 0 && list_ids[0] == v2id, json(Value::Array(list_ids.map(|s| jstr(s)))));
+
+    // A second companion over the same home reattaches to the runs. Plant a
+    // job.json that claims to be running under a dead pid first.
+    let lost_dir = home + "/runs/20000101000000-ff0000";
+    fs::make_dir(lost_dir + "/out")?;
+    fs::write(lost_dir + "/job.json", json(Value::Object({
+        id: jstr("20000101000000-ff0000"), name: jstr("ghost"), hash: jstr("00"),
+        state: jstr("running"), code: Value::Null, pid: jint(999999999),
+        startedAt: jint(1), endedAt: Value::Null,
+        version: Value::Object({ page_id: jstr(""), loro_vv: jstr(""), program_sha256: jstr("00") }),
+    })) + "\n")?;
+    let (proc2, base2, log2) = spawn_server(script, runner, home, token)!;
+    tcheck(failed, "the second companion starts", base2 != "", log2.join(" | "));
+    let re = tcall(base2, f"/jobs/{sid}", "GET", token, origin, "", Value::Null)?;
+    let rej = parse::from_json(bytes::to_utf8_lossy(re.body)) absolve |_| Value::Null;
+    tcheck(failed, "the second companion answers for the first one's job", re.status == 200 && rej.get("id").str_or("") == sid && rej.get("state").str_or("") == "cancelled", json(rej).slice(0, 300));
+    let lst = tcall(base2, "/jobs/20000101000000-ff0000", "GET", token, origin, "", Value::Null)?;
+    let lstj = parse::from_json(bytes::to_utf8_lossy(lst.body)) absolve |_| Value::Null;
+    tcheck(failed, "a running job whose process is gone reads lost", lstj.get("state").str_or("") == "lost", json(lstj).slice(0, 200));
+    let rel = tcall(base2, "/jobs", "GET", token, origin, "", Value::Null)?;
+    let rel_ids = ((parse::from_json(bytes::to_utf8_lossy(rel.body)) absolve |_| Value::Null).get("jobs").as_array() ?? []).map(|x| x.get("id").str_or(""));
+    tcheck(failed, "the second companion lists the earlier runs", rel_ids.contains(sid) && rel_ids.contains("20000101000000-ff0000"), json(Value::Array(rel_ids.map(|s| jstr(s)))));
+    proc2.kill("SIGTERM") absolve |_| {};
+    return;
+}
+
+fn self_test() -> ()! {
+    let home = fs::mkdtemp("memex-job-test-")?;
+    let failed: [str] = [];
+    let runner = find_runner(null) absolve |_| "lina";
+    let (proc1, base, log) = spawn_server(sys::file(), runner, home, "test-token")?;
+    tcheck(failed, "the companion starts", base != "", log.join(" | "));
+    self_test_body(home, base, "test-token", "http://localhost:5173", sys::file(), runner, failed) absolve |e| {
+        tcheck(failed, "self-test body raised", false, f"{e}");
+    };
+    proc1.kill("SIGTERM") absolve |_| {};
+    fs::remove_dir(home) absolve |_| {};
+    if failed.len() > 0 { raise t"{failed.len()} check(s) failed: {failed.join(", ")}"; }
+    print("memex-job self-test: ok");
+    return;
+}
+
+fn main() {
+    let args = sys::args();
+    if args.contains("--self-test") {
+        self_test() absolve |e| {
+            sys::eprint(f"memex-job self-test failed: {e}");
+            sys::exit(1);
+        };
+        return;
+    }
+    let cmd = if args.len() > 0 { args[0] } else { "help" };
+    let rest = args.slice(1, args.len());
+    match cmd {
+        "serve" => {
+            cmd_serve(rest) absolve |e| { sys::eprint(f"memex-job: {e}"); sys::exit(1); };
+        },
+        "run" => {
+            cmd_run(rest) absolve |e| { sys::eprint(f"memex-job: {e}"); sys::exit(1); };
+        },
+        "trust" => {
+            cmd_trust(rest) absolve |e| { sys::eprint(f"memex-job: {e}"); sys::exit(1); };
+        },
+        "trusted" => { cmd_trusted(); },
+        _ => { print(USAGE); },
+    }
+    return;
+}
+
+main();

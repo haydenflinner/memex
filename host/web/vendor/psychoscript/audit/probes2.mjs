@@ -1,0 +1,22 @@
+const [, , dist, only] = process.argv;
+const { Runtime, Host } = await import(dist);
+const run = async (name, code, limits = { timeoutMs: 1000, maxOutputBytes: 4096 }) => {
+  if (only && only !== name) return;
+  const t0 = performance.now();
+  const r = await Runtime.make({ limits, globals: () => ({ take: Host.fn(([v]) => typeof v) }) }).execute(code);
+  const out = r.ok ? JSON.stringify(r.value) : `${r.error.kind}: ${r.error.message.split('\n')[0]}`;
+  console.log(`[${name}] ${Math.round(performance.now() - t0)}ms ok=${r.ok} ${out.slice(0, 400)}`);
+};
+await run('require-valueOf', `const m = require('valueOf'); return [typeof m, String(m).slice(0, 80), (() => { try { return Object.keys(m); } catch (e) { return 'keys throw ' + e.message.slice(0, 60); } })(), (() => { try { return m.url; } catch (e) { return 'read throw ' + e.message.slice(0, 60); } })()];`);
+await run('require-constructor', `const m = require('constructor'); return [typeof m, ('' + m).slice(0, 120), (() => { try { return m('x'); } catch (e) { return 'call throw ' + e.message.slice(0, 60); } })(), (() => { try { return take(m); } catch (e) { return 'take throw ' + e.message.slice(0, 60); } })()];`);
+await run('require-proto', `const out = {}; for (const k of ['__proto__','toString','hasOwnProperty','__defineGetter__','__lookupGetter__','isPrototypeOf','propertyIsEnumerable','toLocaleString']) { try { const m = require(k); out[k] = typeof m + ':' + String(m).slice(0, 40); } catch (e) { out[k] = 'throw ' + e.message.slice(0, 50); } } return out;`);
+await run('index-write-len', `const a = []; try { a[4294967294] = 1; } catch (e) { return 'write throw ' + e.message; } return a.length;`);
+await run('index-write-join', `const a = []; a[4294967294] = 1; return a.join('').length;`);
+await run('index-write-fill', `const a = []; a[4294967294] = 1; a.fill(0); return 1;`);
+await run('flat-exp', `let a = [1, 2]; for (let i = 0; i < 26; i++) a = [a, a]; try { return a.flat(Infinity).length; } catch (e) { return 'throw ' + e.message; }`);
+await run('replace-amp', `const s = 'x'.repeat(1 << 20); try { return s.replace(/x/g, '$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&$&').length; } catch (e) { return 'throw ' + e.message; }`, { timeoutMs: 3000 });
+await run('console-exp', `let a = [1]; for (let i = 0; i < 22; i++) a = [a, a]; console.log(a); return 1;`, { timeoutMs: 3000, maxOutputBytes: 1000 });
+await run('graph-walk', `const big = Array.from({ length: 2e5 }, (_, i) => ({ i })); const o = {}; for (let k = 0; k < 2000; k++) o.x = big; return 1;`, { timeoutMs: 300 });
+await run('spread-big', `const big = Array.from({ length: 9e6 }, () => 0); const t = Date.now(); const c = [...big]; return Date.now() - t;`, { timeoutMs: 300 });
+await run('str-match-redos', `try { return 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab'.match('(a+)+$'); } catch (e) { return 'throw ' + e.message; }`, { timeoutMs: 300 });
+await run('regexp-ctor', `return typeof RegExp + ':' + typeof /x/;`);

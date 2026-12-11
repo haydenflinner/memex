@@ -1,0 +1,631 @@
+/// tools/memex-anki/anki-import.lina — Pure-Lina Anki .apkg importer and Memex .memex exporter.
+/// Replaces `tools/nina-anki/anki-import.ts` and is invoked via `tools/memex anki`.
+///
+/// Supports all four Anki export formats using native stdlib (`std::archive`, `std::Sqlite`,
+/// `std::proto`, `std::parse`, `std::regex`):
+///   1. Anki <= 2.0          (collection.anki2, JSON decks in `col`)
+///   2. Anki 2.1 - 2.1.44    (collection.anki21, JSON decks in `col`)
+///   3. Anki 2.1.45 - 2.1.49 (collection.anki21, separate `decks` table)
+///   4. Anki 2.1.50+ / 23+   (collection.anki21b zstd-compressed SQLite + zstd protobuf media)
+///
+/// Usage:
+///   tools/memex anki <file.apkg> [--deck NAME] [--out FILE.memex] [--limit N] [--json]
+///   tools/memex anki --self-test
+
+use std::archive;
+use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::Path;
+use std::proto;
+use std::regex;
+use std::Sqlite;
+use std::sys;
+
+const FIB_INTERVALS: [int] = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233];
+const DEFAULT_LOCI: [str] = ["porch", "coffee", "bridge", "library", "park", "bookshop", "fountain", "overlook"];
+const B64_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+struct AnkiCard {
+    id: str,
+    front: str,
+    back: str,
+    raw_front: str,
+    raw_back: str,
+    tags: [str],
+    due: int,
+    interval: int,
+    ease: float,
+    fib_stage: int,
+    image_name: str,
+}
+
+struct AnkiDeck {
+    id: str,
+    name: str,
+    cards: [AnkiCard],
+    media_count: int,
+}
+
+fn fib_interval(stage: int) -> int {
+    let idx = if stage < 0 { 0 } else if stage >= FIB_INTERVALS.len() { FIB_INTERVALS.len() - 1 } else { stage };
+    FIB_INTERVALS[idx]
+}
+
+fn anki_interval_to_fib_stage(ivl_days: int) -> int {
+    if ivl_days <= 1 { return 0; }
+    let best = 0;
+    for s in 0 .. FIB_INTERVALS.len() {
+        if FIB_INTERVALS[s] <= ivl_days {
+            best = s;
+        }
+    }
+    best
+}
+
+fn strip_html(raw: str) -> str {
+    let s = raw;
+    s = regex::replace_all("(?is)<style[^>]*>.*?</style>", s, " ") absolve |_| s;
+    s = regex::replace_all("(?is)<script[^>]*>.*?</script>", s, " ") absolve |_| s;
+    s = regex::replace_all("(?i)<br\\s*/?>", s, " ") absolve |_| s;
+    s = regex::replace_all("(?i)</(?:div|p|li|tr|h[1-6])>", s, " ") absolve |_| s;
+    s = regex::replace_all("<[^>]+>", s, "") absolve |_| s;
+    s = s.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'");
+    s = regex::replace_all("\\s+", s, " ") absolve |_| s;
+    s.trim()
+}
+
+fn extract_first_img_src(html: str) -> str {
+    let caps1 = regex::captures("(?i)<img[^>]+src\\s*=\\s*\"([^\"]+)\"", html) absolve |_| [];
+    if caps1.len() >= 2 { return caps1[1].trim(); }
+    let caps2 = regex::captures("(?i)<img[^>]+src\\s*=\\s*'([^']+)'", html) absolve |_| [];
+    if caps2.len() >= 2 { return caps2[1].trim(); }
+    ""
+}
+
+// ── Base64 byte helpers for zstd magic detection & SQLite WAL header patch ───
+
+fn b64_val(ch: str) -> int {
+    let o = ch.ord() ?? -1;
+    if o >= 65 && o <= 90 { return o - 65; }
+    if o >= 97 && o <= 122 { return o - 97 + 26; }
+    if o >= 48 && o <= 57 { return o - 48 + 52; }
+    if o == 43 { return 62; }
+    if o == 47 { return 63; }
+    0
+}
+
+fn b64_char(v: int) -> str {
+    B64_CHARS.slice(v, v + 1)
+}
+
+fn b64_decode_group(b64: str, group_idx: int) -> (int, int, int) {
+    let ci = group_idx * 4;
+    let v0 = b64_val(b64.slice(ci, ci + 1));
+    let v1 = b64_val(b64.slice(ci + 1, ci + 2));
+    let v2 = b64_val(b64.slice(ci + 2, ci + 3));
+    let v3 = b64_val(b64.slice(ci + 3, ci + 4));
+    let b0 = (v0 * 4) + (v1 div 16);
+    let b1 = ((v1 % 16) * 16) + (v2 div 4);
+    let b2 = ((v2 % 4) * 64) + v3;
+    (b0, b1, b2)
+}
+
+fn b64_encode_group(b0: int, b1: int, b2: int) -> str {
+    let c0 = b0 div 4;
+    let c1 = ((b0 % 4) * 16) + (b1 div 16);
+    let c2 = ((b1 % 16) * 4) + (b2 div 64);
+    let c3 = b2 % 64;
+    b64_char(c0) + b64_char(c1) + b64_char(c2) + b64_char(c3)
+}
+
+/// Returns true if the base64-encoded buffer starts with Zstandard magic (28 b5 2f fd).
+fn is_zstd_b64(b64: str) -> bool {
+    if b64.len() < 8 { return false; }
+    let (b0, b1, b2) = b64_decode_group(b64, 0);
+    let (b3, _, _) = b64_decode_group(b64, 1);
+    b0 == 40 && b1 == 181 && b2 == 47 && b3 == 253
+}
+
+/// Patches SQLite WAL-mode header bytes 18 and 19 (2 -> 1) so in-memory deserialize succeeds.
+fn patch_sqlite_wal_b64(b64: str) -> str {
+    if b64.len() < 28 { return b64; }
+    let (b18, b19, b20) = b64_decode_group(b64, 6);
+    if b18 != 2 && b19 != 2 { return b64; }
+    let n18 = if b18 == 2 { 1 } else { b18 };
+    let n19 = if b19 == 2 { 1 } else { b19 };
+    b64.slice(0, 24) + b64_encode_group(n18, n19, b20) + b64.slice(28, b64.len())
+}
+
+// ── Media manifest parsing (JSON or protobuf MediaEntries) ───────────────────
+
+fn decode_media_names_proto(b64: str) -> [str] {
+    let names: [str] = [];
+    let fields = proto::decode_wire(b64) absolve |_| [];
+    for f in fields {
+        if f.field != 1 || f.wire_type != 2 { continue; }
+        let sub_b64 = f.bytes_b64 ?? "";
+        if sub_b64 == "" { continue; }
+        let sub_fields = proto::decode_wire(sub_b64) absolve |_| [];
+        for sf in sub_fields {
+            if sf.field == 1 && sf.wire_type == 2 {
+                let nm = sf.text ?? "";
+                if nm != "" {
+                    names.push(nm);
+                    break;
+                }
+            }
+        }
+    }
+    names
+}
+
+fn count_media_entries(apkg_path: str, entries: [str]) -> int {
+    if !entries.contains("media") { return 0; }
+    let raw_b64 = archive::zip_read(apkg_path, "media") absolve |_| "";
+    if raw_b64 == "" { return 0; }
+    let payload_b64 = if is_zstd_b64(raw_b64) {
+        archive::zstd_decompress(raw_b64) absolve |_| raw_b64
+    } else {
+        raw_b64
+    };
+    let text = (crypto::base64_decode(payload_b64) absolve |_| "").trim();
+    if text.starts_with("\u{feff}") {
+        text = text.slice(1, text.len()).trim();
+    }
+    let count = 0;
+    if text.starts_with("{") {
+        let parsed = parse::from_json(text) absolve |_| Value::Null;
+        match parsed.as_dict() {
+            null => {},
+            d => {
+                for num in d!.keys() {
+                    if entries.contains(num) { count += 1; }
+                }
+            },
+        }
+        return count;
+    }
+    let names = decode_media_names_proto(payload_b64);
+    for i in 0 .. names.len() {
+        if entries.contains(f"{i}") { count += 1; }
+    }
+    count
+}
+
+// ── Core .apkg parser ────────────────────────────────────────────────────────
+
+fn parse_apkg_file(apkg_path: str) -> [AnkiDeck] {
+    let entries = archive::zip_list(apkg_path)!;
+    let media_count = count_media_entries(apkg_path, entries);
+    let candidates = ["collection.anki21b", "collection.anki21", "collection.anki2"];
+
+    let best_b64 = "";
+    let best_count = -1;
+
+    for cand in candidates {
+        if !entries.contains(cand) { continue; }
+        let raw_b64 = archive::zip_read(apkg_path, cand) absolve |_| "";
+        if raw_b64 == "" { continue; }
+        let dec_b64 = if cand == "collection.anki21b" || is_zstd_b64(raw_b64) {
+            archive::zstd_decompress(raw_b64) absolve |_| ""
+        } else {
+            raw_b64
+        };
+        if dec_b64 == "" { continue; }
+        let patched = patch_sqlite_wal_b64(dec_b64);
+        let probe_err = "";
+        let db = Sqlite::from_bytes(patched) absolve |e| {
+            probe_err = f"{e}";
+            Sqlite::memory()!
+        };
+        if probe_err != "" {
+            db.close();
+            continue;
+        }
+        let cnt_rows = db.query("SELECT COUNT(*) AS n FROM notes") absolve |_| [];
+        let cnt = if cnt_rows.len() > 0 { cnt_rows[0]["n"]!.int_or(-1) } else { -1 };
+        db.close();
+        if cnt > best_count {
+            best_count = cnt;
+            best_b64 = patched;
+        }
+    }
+
+    if best_b64 == "" {
+        print(f"No readable collection database found in {apkg_path}");
+        sys::exit(1);
+    }
+
+    let db = Sqlite::from_bytes(best_b64)!;
+    let tbls = db.tables()!;
+    let has_decks_tbl = false;
+    for t in tbls {
+        if t.name == "decks" { has_decks_tbl = true; }
+    }
+
+    let deck_map: {str} = dict::new();
+    if has_decks_tbl {
+        let drows = db.query("SELECT id, name FROM decks") absolve |_| [];
+        for r in drows {
+            let did = r["id"]!.to_string();
+            let dname = r["name"]!.str_or(did).replace("\u{1f}", " :: ");
+            deck_map[did] = dname;
+        }
+    }
+    if deck_map.keys().len() == 0 {
+        let col_rows = db.query("SELECT decks FROM col LIMIT 1") absolve |_| [];
+        if col_rows.len() > 0 {
+            let raw_decks = col_rows[0]["decks"]!.str_or("");
+            let parsed = parse::from_json(raw_decks) absolve |_| Value::Null;
+            match parsed.as_dict() {
+                null => {},
+                d => {
+                    for id in d!.keys() {
+                        let entry = d![id]!;
+                        let nm = entry.get("name").str_or(entry.str_or(id));
+                        deck_map[id] = nm;
+                    }
+                },
+            }
+        }
+    }
+
+    let note_front: {str} = dict::new();
+    let note_back: {str} = dict::new();
+    let note_tags: {[str]} = dict::new();
+    let nrows = db.query("SELECT id, flds, tags FROM notes")!;
+    for r in nrows {
+        let nid = r["id"]!.to_string();
+        let flds = r["flds"]!.str_or("");
+        let parts = flds.split("\u{1f}");
+        note_front[nid] = if parts.len() > 0 { parts[0] } else { "" };
+        note_back[nid] = if parts.len() > 1 { parts[1] } else { "" };
+        let t_raw = r["tags"]!.str_or("").trim();
+        let tags: [str] = [];
+        if t_raw != "" {
+            for tok in regex::split("\\s+", t_raw) absolve |_| [] {
+                if tok != "" { tags.push(tok); }
+            }
+        }
+        note_tags[nid] = tags;
+    }
+
+    let deck_cards: {[AnkiCard]} = dict::new();
+    let crows = db.query("SELECT id, nid, did, odid, due, ivl, factor FROM cards")!;
+    for r in crows {
+        let nid = r["nid"]!.to_string();
+        if note_front[nid] == null { continue; }
+        let odid = r["odid"]!.int_or(0);
+        let did_str = if odid > 0 { f"{odid}" } else { r["did"]!.to_string() };
+        let raw_f = note_front[nid] ?? "";
+        let raw_b = note_back[nid] ?? "";
+        let ivl_raw = r["ivl"]!.int_or(0);
+        let ivl = if ivl_raw > 0 { ivl_raw } else { 0 };
+        let factor = r["factor"]!.int_or(2500);
+        let img1 = extract_first_img_src(raw_f);
+        let img = if img1 != "" { img1 } else { extract_first_img_src(raw_b) };
+        let card = AnkiCard {
+            id = r["id"]!.to_string(),
+            front = strip_html(raw_f),
+            back = strip_html(raw_b),
+            raw_front = raw_f,
+            raw_back = raw_b,
+            tags = note_tags[nid] ?? [],
+            due = r["due"]!.int_or(0),
+            interval = ivl,
+            ease = factor.to_float() / 1000.0,
+            fib_stage = anki_interval_to_fib_stage(ivl),
+            image_name = img,
+        };
+        let list = deck_cards[did_str] ?? [];
+        list.push(card);
+        deck_cards[did_str] = list;
+    }
+    db.close();
+
+    let decks: [AnkiDeck] = [];
+    for did in deck_map.keys() {
+        let nm = deck_map[did] ?? did;
+        let cards = deck_cards[did] ?? [];
+        if did == "1" && nm == "Default" && cards.len() == 0 { continue; }
+        decks.push(AnkiDeck { id = did, name = nm, cards = cards, media_count = media_count });
+    }
+    for did in deck_cards.keys() {
+        if deck_map[did] == null {
+            decks.push(AnkiDeck { id = did, name = f"Deck {did}", cards = deck_cards[did] ?? [], media_count = media_count });
+        }
+    }
+
+    // Sort decks descending by card count
+    let sorted: [AnkiDeck] = [];
+    let used: {bool} = dict::new();
+    for _ in 0 .. decks.len() {
+        let best_i = -1;
+        let best_len = -1;
+        for i in 0 .. decks.len() {
+            if used[f"{i}"] ?? false { continue; }
+            if decks[i].cards.len() > best_len {
+                best_len = decks[i].cards.len();
+                best_i = i;
+            }
+        }
+        if best_i >= 0 {
+            used[f"{best_i}"] = true;
+            sorted.push(decks[best_i]);
+        }
+    }
+    sorted
+}
+
+// ── Memex .memex exporter ────────────────────────────────────────────────────
+
+fn csv_cell(val: str) -> str {
+    let clean = (regex::replace_all("\\r?\\n", val, " ") absolve |_| val).trim();
+    if clean.contains(",") || clean.contains("\"") {
+        "\"" + clean.replace("\"", "\"\"") + "\""
+    } else {
+        clean
+    }
+}
+
+fn truncate_str(s: str, max_len: int) -> str {
+    if s.len() <= max_len { s } else { s.slice(0, max_len) }
+}
+
+fn export_deck_to_memex(deck: AnkiDeck, limit: int, daily_sec: int, table_name: str) -> str {
+    let lim = if limit < 1 { 1 } else { limit };
+    let dsec = if daily_sec < 5 { 5 } else { daily_sec };
+    let take_n = if deck.cards.len() < lim { deck.cards.len() } else { lim };
+    let safe_title = (regex::replace_all("[\\[\\]#]", deck.name, "") absolve |_| deck.name).trim();
+    if safe_title == "" { safe_title = "Imported Anki Deck"; }
+    let safe_quoted = safe_title.replace("\"", "'");
+
+    let rows: [str] = ["id,title,prompt,answer,insight,diagram,stage,due_day,base_sec,locus_id"];
+    for i in 0 .. take_n {
+        let c = deck.cards[i];
+        let short_title = truncate_str(if c.front != "" { c.front } else { f"Card {i + 1}" }, 32);
+        let prompt = truncate_str(if c.front != "" { c.front } else { "(image card)" }, 140);
+        let answer = truncate_str(if c.back != "" { c.back } else { "(see original note)" }, 140);
+        let insight = if c.tags.len() > 0 {
+            let t3: [str] = [];
+            let tlim = if c.tags.len() < 3 { c.tags.len() } else { 3 };
+            for ti in 0 .. tlim { t3.push(c.tags[ti]); }
+            f"Tags: {t3.join(", ")} (Anki ivl {c.interval}d)"
+        } else {
+            f"Imported from Anki with {c.interval}d credit"
+        };
+        let due_day = 1 + (i div 2);
+        let locus = DEFAULT_LOCI[i % DEFAULT_LOCI.len()];
+        rows.push([
+            csv_cell(f"anki-{i + 1}"),
+            csv_cell(short_title),
+            csv_cell(prompt),
+            csv_cell(answer),
+            csv_cell(insight),
+            "table",
+            f"{c.fib_stage}",
+            f"{due_day}",
+            "6",
+            locus,
+        ].join(","));
+    }
+
+    let out = "#align(center)[\n"
+        + f"  #text(size: 20pt, weight: \"bold\")[{safe_title}]\n"
+        + "  #v(2pt)\n"
+        + "  #text(size: 13pt)[imported from Anki onto Nina's ten-second Fibonacci cadence]\n"
+        + "]\n#v(2pt)\n#rect(width: 100%, height: 1.2pt, fill: luma(60))\n\n"
+        + f"This deck was imported from Anki into Nina. Existing card intervals carry over as Fibonacci stage credit, and overdue debt starts clean at {dsec} seconds a day.\n\n"
+        + f"```data\n{table_name}\n{rows.join("\n")}\n```\n\n"
+        + "```lina\nuse \"spaced-kit\";\n\n"
+        + "struct ImportedRow {\n    id: str,\n    title: str,\n    prompt: str,\n    answer: str,\n    insight: str,\n    diagram: str,\n    stage: int,\n    due_day: int,\n    base_sec: int,\n    locus_id: str,\n}\n\n"
+        + f"let imp_rows: [ImportedRow] = data(\"{table_name}\")!.rows()!\n"
+        + "let imp_loci = default_palace_loci()\n"
+        + "let imp_cards: [ReviewCard] = []\n"
+        + "for r in imp_rows {\n"
+        + "    imp_cards.push(make_card(\n"
+        + "        r.id, \"anki\", r.title, r.prompt, r.answer, r.insight,\n"
+        + "        r.diagram, r.stage, r.due_day, r.base_sec, r.locus_id,\n"
+        + "    ));\n}\n\n"
+        + "let imp_count = imp_cards.len()\n"
+        + f"let imp_day1 = select_daily_queue(imp_cards, 1, {dsec})\n"
+        + "let imp_day1_sec = queue_seconds(imp_cards, imp_day1)\n\n"
+        + f"check imp_count == {take_n}\n"
+        + "check imp_day1.len() >= 1\n"
+        + f"check imp_day1_sec <= {dsec}\n\n"
+        + f"let live_imported = make_review_deck(\"{safe_quoted}\", imp_cards, imp_loci, {dsec})\n"
+        + "fn live_imported_deck() -> [Img] { live_imported.draw() }\n```\n\n"
+        + "Loaded *#m.imp_count* imported cards. Day 1 queues *#m.imp_day1.len()* card(s) taking *#m.imp_day1_sec* seconds.\n";
+    out
+}
+
+// ── Self-test suite ──────────────────────────────────────────────────────────
+
+fn run_self_test() -> int {
+    let failures = 0;
+
+    if fib_interval(0) != 1 || fib_interval(6) != 21 || fib_interval(11) != 233 {
+        print("FAIL: fib_interval"); failures += 1;
+    }
+    if anki_interval_to_fib_stage(1) != 0 || anki_interval_to_fib_stage(14) != 5 || anki_interval_to_fib_stage(35) != 7 || anki_interval_to_fib_stage(100) != 9 {
+        print("FAIL: anki_interval_to_fib_stage"); failures += 1;
+    }
+    if strip_html("<div>What is <b>#m.x</b>?<br><img src=\"fig1.png\"></div>") != "What is #m.x?" {
+        print("FAIL: strip_html"); failures += 1;
+    }
+    if extract_first_img_src("<img src=\"fig1.png\" alt=\"ok\">") != "fig1.png" {
+        print("FAIL: extract_first_img_src"); failures += 1;
+    }
+
+    // Synthetic legacy .anki2 round-trip using native Sqlite + archive::zip_write
+    let tmp = fs::mkdtemp("memex-anki-test-")!;
+    let legacy_path = tmp + "/legacy.apkg";
+    let db1 = Sqlite::memory()!;
+    db1.exec_batch("CREATE TABLE col (id integer primary key, decks text, models text); CREATE TABLE notes (id integer primary key, mid integer, flds text, tags text); CREATE TABLE cards (id integer primary key, nid integer, did integer, odid integer, due integer, ivl integer, factor integer);")!;
+    db1.exec("INSERT INTO col (id, decks, models) VALUES (1, '{\"1\":{\"id\":1,\"name\":\"Default\"},\"42\":{\"id\":42,\"name\":\"Marriage Epiphanies\"}}', '{}')")!;
+    db1.exec("INSERT INTO notes (id, mid, flds, tags) VALUES (101, 1, 'What resets an argument?\u{1f}Pause 20s <img src=\"calm.png\">', 'marriage habit')")!;
+    db1.exec("INSERT INTO notes (id, mid, flds, tags) VALUES (102, 1, 'Sunday walk\u{1f}No phones', 'ritual')")!;
+    db1.exec("INSERT INTO cards (id, nid, did, odid, due, ivl, factor) VALUES (1001, 101, 42, 0, 5, 22, 2500)")!;
+    db1.exec("INSERT INTO cards (id, nid, did, odid, due, ivl, factor) VALUES (1002, 102, 42, 0, 10, 60, 2600)")!;
+    let sql1_b64 = db1.to_bytes()!;
+    db1.close();
+
+    let z1: {str} = dict::new();
+    z1["collection.anki2"] = sql1_b64;
+    z1["media"] = crypto::base64_encode("{\"0\":\"calm.png\"}");
+    z1["0"] = crypto::base64_encode("PNGDATA");
+    archive::zip_write(legacy_path, z1)!;
+
+    let d1 = parse_apkg_file(legacy_path);
+    if d1.len() != 1 || d1[0].name != "Marriage Epiphanies" || d1[0].cards.len() != 2 || d1[0].media_count != 1 {
+        print("FAIL: legacy .apkg parse"); failures += 1;
+    } else if d1[0].cards[0].fib_stage != 6 || d1[0].cards[1].fib_stage != 8 || d1[0].cards[0].image_name != "calm.png" {
+        print("FAIL: legacy .apkg card fields"); failures += 1;
+    }
+
+    // Synthetic modern .anki21b (zstd SQLite + WAL patch + zstd protobuf MediaEntries)
+    let modern_path = tmp + "/modern.apkg";
+    let db2 = Sqlite::memory()!;
+    db2.exec_batch("CREATE TABLE decks (id integer primary key, name text); CREATE TABLE notes (id integer primary key, mid integer, flds text, tags text); CREATE TABLE cards (id integer primary key, nid integer, did integer, odid integer, due integer, ivl integer, factor integer);")!;
+    db2.exec("INSERT INTO decks (id, name) VALUES (1, 'Default')")!;
+    db2.exec("INSERT INTO decks (id, name) VALUES (99, 'Physics\u{1f}Optics')")!;
+    db2.exec("INSERT INTO notes (id, mid, flds, tags) VALUES (201, 1, 'Snell law\u{1f}n1 sin(t1) = n2 sin(t2) <img src=\"prism.jpg\">', 'optics')")!;
+    db2.exec("INSERT INTO cards (id, nid, did, odid, due, ivl, factor) VALUES (2001, 201, 99, 0, 1, 35, 2500)")!;
+    let sql2_b64 = db2.to_bytes()!;
+    db2.close();
+    // Inject WAL flags (bytes 18-19 = 2, 2) to verify patch_sqlite_wal_b64
+    let (_, _, b20) = b64_decode_group(sql2_b64, 6);
+    let wal_b64 = sql2_b64.slice(0, 24) + b64_encode_group(2, 2, b20) + sql2_b64.slice(28, sql2_b64.len());
+
+    // Protobuf MediaEntries: field 1 len=11 { field 1 len=9 "prism.jpg" }
+    // hex: 0a 0b 0a 09 70 72 69 73 6d 2e 6a 70 67 -> base64: CgsKCXByaXNtLmpwZw==
+    let proto_b64 = "CgsKCXByaXNtLmpwZw==";
+    let z2: {str} = dict::new();
+    z2["collection.anki21b"] = archive::zstd_compress(wal_b64)!;
+    z2["media"] = archive::zstd_compress(proto_b64)!;
+    z2["0"] = archive::zstd_compress(crypto::base64_encode("JPGDATA"))!;
+    archive::zip_write(modern_path, z2)!;
+
+    let d2 = parse_apkg_file(modern_path);
+    if d2.len() != 1 || d2[0].name != "Physics :: Optics" || d2[0].cards.len() != 1 || d2[0].media_count != 1 {
+        print(f"FAIL: modern anki21b parse: len={d2.len()}"); failures += 1;
+    } else if d2[0].cards[0].fib_stage != 7 || d2[0].cards[0].image_name != "prism.jpg" {
+        print("FAIL: modern anki21b card fields"); failures += 1;
+    }
+
+    let lit = export_deck_to_memex(d1[0], 40, 10, "imported_cards");
+    if !lit.contains("Marriage Epiphanies") || !lit.contains("check imp_count == 2") || !lit.contains("live_imported_deck") {
+        print("FAIL: export_deck_to_nina_lit output"); failures += 1;
+    }
+
+    fs::remove_dir(tmp) absolve |_| ();
+
+    if failures > 0 {
+        print(f"memex-anki self-test: {failures} failure(s)");
+        return 1;
+    }
+    print("memex-anki self-test: all 9 checks passed (legacy anki2 + modern zstd/WAL/proto anki21b + .memex export)");
+    0
+}
+
+fn parse_pos_int(raw: str, fallback: int) -> int {
+    let t = raw.trim();
+    if t == "" || !(regex::is_match("^[0-9]+$", t) absolve |_| false) { return fallback; }
+    let v = parse::from_json(t) absolve |_| Value::Null;
+    let n = v.int_or(fallback);
+    if n > 0 { n } else { fallback }
+}
+
+fn main() {
+    let args = sys::args();
+    if args.contains("--self-test") {
+        sys::exit(run_self_test());
+    }
+    if args.len() == 0 || args.contains("--help") || args.contains("-h") {
+        print("Usage: tools/memex anki <file.apkg> [--deck NAME] [--out FILE.memex] [--limit N] [--json] [--self-test]");
+        return;
+    }
+
+    let apkg_path = args[0];
+    let deck_filter = "";
+    let out_path = "";
+    let limit = 40;
+    let as_json = false;
+    let i = 1;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--deck" && i + 1 < args.len() {
+            deck_filter = args[i + 1];
+            i += 2;
+        } else if a == "--out" && i + 1 < args.len() {
+            out_path = args[i + 1];
+            i += 2;
+        } else if a == "--limit" && i + 1 < args.len() {
+            limit = parse_pos_int(args[i + 1], 40);
+            i += 2;
+        } else if a == "--json" {
+            as_json = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    let decks = parse_apkg_file(apkg_path);
+    if decks.len() == 0 {
+        print(f"No decks found in {apkg_path}");
+        sys::exit(1);
+    }
+
+    let target = decks[0];
+    if deck_filter != "" {
+        let needle = deck_filter.to_lower();
+        for d in decks {
+            if d.name.to_lower().contains(needle) {
+                target = d;
+                break;
+            }
+        }
+    }
+
+    if as_json {
+        let total_cards = 0;
+        let decks_arr: [Value] = [];
+        for d in decks {
+            total_cards += d.cards.len();
+            let o: {Value} = dict::new();
+            o["id"] = Value::String(d.id);
+            o["name"] = Value::String(d.name);
+            o["cardCount"] = Value::Number(d.cards.len().to_float());
+            o["mediaCount"] = Value::Number(d.media_count.to_float());
+            o["sampleFront"] = Value::String(if d.cards.len() > 0 { d.cards[0].front } else { "" });
+            decks_arr.push(Value::Object(o));
+        }
+        let root_obj: {Value} = dict::new();
+        root_obj["file"] = Value::String(apkg_path);
+        root_obj["deckCount"] = Value::Number(decks.len().to_float());
+        root_obj["totalCards"] = Value::Number(total_cards.to_float());
+        root_obj["decks"] = Value::Array(decks_arr);
+        print(parse::to_json(Value::Object(root_obj))!);
+        return;
+    }
+
+    let lit = export_deck_to_memex(target, limit, 10, "imported_cards");
+    if out_path != "" {
+        fs::write(out_path, lit)!;
+        let written = if limit < target.cards.len() { limit } else { target.cards.len() };
+        print(f"Wrote {written} cards from \"{target.name}\" -> {out_path}");
+    } else {
+        print(lit);
+    }
+}
+
+main();

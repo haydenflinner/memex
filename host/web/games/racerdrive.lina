@@ -1,0 +1,348 @@
+use world;
+use "racer-viz-data";
+use std::math::{PI, TAU};
+
+```
+racerdrive. A trained corridor specialist drives the room car
+itself. `racer viz --mimas` exports each corridor's masked track
+(NET_CELLS/NET_DIST) and its flat PPO actor weights (NET_W); the
+page rebuilds the crate's 19-float observation every 100ms,
+body-frame velocities from telemetry deltas, a downhill-field
+angle, eleven raster lidar rays, the previous action, surface
+grip, runs the 19→H→H→2 tanh actor, and feeds [steer, pedal]
+to world::drive. This is closed-loop control, not pose replay.
+
+  Each lap commits one specialist: the net active at the branch
+  sees the other corridors walled off, so its line *is* the route
+  choice. A finish cell ends the lap and advances to the next net
+  — lap k tries corridor k mod n, the racer's "a few laps, a
+  different route each" regime. If the car ends up in another
+  corridor anyway, the zone under it hands the wheel to that
+  corridor's specialist mid-lap.
+
+  Conventions: the room's prop yaw is the R_y angle α (nose =
+  (cosα, −sinα)); the crate's heading h = atan2(nz, nx) = −α.
+  Obs are built in crate space with h = −yaw; the yaw-rate channel
+  reads α̇ directly; steer + is the same world rotation in both
+  (flip STEER_S if a room ever mirrors it). Cells are 1m; room ←
+  track: r = (t − c) · sc, so track ← room: t = r / sc + c.
+```
+
+/// The signed shortest turn from heading `have` to heading `want`, in
+/// radians, `-π..π`. (game-kit has the same helper, but game-kit needs
+/// `use game`, and this is a `use world` program.)
+fn ang_diff(want: float, have: float) -> float {
+    let d = (want - have) rem TAU;
+    if d > PI { d - TAU } else if d < -PI { d + TAU } else { d }
+}
+check (ang_diff(0.1, 6.2) - (0.1 - 6.2 + TAU)).abs() < 1.0e-9
+
+const DRIVE_HZ = 0.1s;
+/// corridor scale matters: the room car is ~1.8×0.9m, so keep the
+/// mapped cells as wide as the open plain allows
+const ROOM_HALF = 34.0;
+/// the room's enclosure (page wall z≈0, side walls x≈±8 out to
+/// z≈24, back wall z≈16) sits mid-plain. Park the track well
+/// south of it so no wall collider slices the course
+const OX = 0.0;
+const OZ = 52.0;
+const OBS = 19;
+const RAYS = 11;
+const RAY_MAX = 12.0;
+const STEER_S = 1.0;
+/// a stalled car gets this long to roll again. The drop-in at spawn
+/// and a braked hairpin both dip under 0.2 m/s for a beat
+const STUCK_S = 6.0;
+/// and an off-field car this long to rejoin the masked corridor
+const OFF_S = 2.5;
+/// sim-to-sim gap: the room car is heavier and brakes weaker than the
+/// crate model the nets trained on. Govern top speed so it arrives
+/// at corners slow enough to hold the learned line
+const V_CAP = 6.0;
+const THR_CAP = 0.7;
+
+
+/// grid cell at integer coords. Out of bounds reads wall (Track::at)
+fn cellat(cells: [int], w: int, x: int, y: int) -> int {
+    if x < 0 || y < 0 || x >= w || y * w + x >= cells.len() { return 0; }
+    cells[y * w + x]
+}
+
+/// bilinear dist-to-finish at track (x, y), env.rs field_at: a
+/// neighbour more than 2 cells' field-jump away (walls, the start-
+/// line seam) doesn't vote.
+fn field_at(dist: [float], w: int, x: float, y: float) -> float {
+    let cx = x.floor().to_int();
+    let cy = y.floor().to_int();
+    if cx < 0 || cy < 0 || cx >= w || cy * w + cx >= dist.len() { return 99999.0; }
+    let own = dist[cy * w + cx];
+    let fx = x - 0.5;
+    let fy = y - 0.5;
+    let x0 = fx.floor();
+    let y0 = fy.floor();
+    let ax = fx - x0;
+    let ay = fy - y0;
+    let sum = 0.0;
+    let wsum = 0.0;
+    for ci in 0..4 {
+        let nx = x0.to_int() + ci mod 2;
+        let ny = y0.to_int() + (ci / 2).to_int();
+        let wx = if ci mod 2 == 0 { 1.0 - ax } else { ax };
+        let wy = if ci < 2 { 1.0 - ay } else { ay };
+        if nx >= 0 && ny >= 0 && nx < w && ny * w + nx < dist.len() {
+            let v = dist[ny * w + nx];
+            if v < 90000.0 && (v - own).abs() <= 2.0 { sum += wx * wy * v; wsum += wx * wy; }
+        }
+    }
+    if wsum > 0.000001 { sum / wsum } else { own }
+}
+
+/// march the raster until a wall, env.rs ray: 10cm steps, cap 12m
+fn ray(cells: [int], w: int, x: float, y: float, ang: float) -> float {
+    let dx = ang.cos();
+    let dy = ang.sin();
+    let r = 0.0;
+    while r < RAY_MAX {
+        r += 0.1;
+        if cellat(cells, w, (x + dx * r).floor().to_int(), (y + dy * r).floor().to_int()) == 0 { break; }
+    }
+    r.min(RAY_MAX)
+}
+
+/// the flat actor, pi0.w[H,OBS] row-major · pi0.b · pi1.w[H,H] ·
+/// pi1.b · mu.w[2,H] · mu.b; tanh trunk, linear mean head
+fn net_forward(wts: [float], o: [float]) -> [float] {
+    let hd = NET_HIDDEN;
+    let b1 = hd * OBS;
+    let w2 = b1 + hd;
+    let b2 = w2 + hd * hd;
+    let wm = b2 + hd;
+    let bm = wm + 2 * hd;
+    let h1: [float] = [];
+    for i in 0..hd {
+        let s = wts[b1 + i];
+        for j in 0..OBS { s += wts[i * OBS + j] * o[j]; }
+        h1.push((s).tanh());
+    }
+    let h2: [float] = [];
+    for i in 0..hd {
+        let s = wts[b2 + i];
+        for j in 0..hd { s += wts[w2 + i * hd + j] * h1[j]; }
+        h2.push((s).tanh());
+    }
+    let out: [float] = [];
+    for i in 0..2 {
+        let s = wts[bm + i];
+        for j in 0..hd { s += wts[wm + i * hd + j] * h2[j]; }
+        out.push(s);
+    }
+    out
+}
+
+let booted = false;
+let have_nets = NET_LABELS.len() > 0;
+let ti = 0;
+let w = 1;
+let sc = 1.0;
+let cx = 0.0;
+let cz = 0.0;
+let car = "";
+let ni = 0;                    // active specialist
+let lap = 0;
+let lap_ticks = 0;
+let acc = 0s;
+// telemetry history → body-frame velocity / yaw rate
+let px = 0.0;
+let pz = 0.0;
+let pyaw = 0.0;
+let svx = 0.0;
+let svz = 0.0;
+let syr = 0.0;
+let prev_steer = 0.0;
+let prev_pedal = 0.0;
+let still = 0.0;
+let offsec = 0.0;
+let crashes = 0;
+
+while !world::quitting() {
+    let inp = world::input();
+    if !booted {
+        booted = true;
+        if !have_nets {
+            world::banner("no corridor nets — run 'racer viz --track routes --mimas …'", true);
+        } else {
+            // program restarts leak props, sweep whatever a previous
+            // version left on the course before we spawn ours
+            for p in inp.props {
+                world::despawn(p.id);
+            }
+            ti = NET_TI[0];
+            w = W[ti];
+            // fit the track's passable bbox inside the room
+            let lo_x = float::INF; let hi_x = float::NEG_INF;
+            let lo_y = float::INF; let hi_y = float::NEG_INF;
+            for k in 0..CELLS[ti].len() {
+                if CELLS[ti][k] != 0 {
+                    let gx = k mod w;
+                    let gy = (k / w.to_float()).floor().to_int();
+                    if gx.to_float() < lo_x { lo_x = gx.to_float(); }
+                    if gx.to_float() > hi_x { hi_x = gx.to_float(); }
+                    if gy.to_float() < lo_y { lo_y = gy.to_float(); }
+                    if gy.to_float() > hi_y { hi_y = gy.to_float(); }
+                }
+            }
+            cx = (lo_x + hi_x) * 0.5;
+            cz = (lo_y + hi_y) * 0.5;
+            sc = (2.0 * ROOM_HALF / (hi_x - lo_x).max(hi_y - lo_y).max(1.0)).min(1.0);
+            // sparse crumbs on wall cells, sensor ghosts, so they
+            // draw the corridors without ever touching the car
+            for k in 0..CELLS[ti].len() {
+                if CELLS[ti][k] == 0 {
+                    let gx = k mod w;
+                    let gy = (k / w.to_float()).floor().to_int();
+                    if (gx + 2 * gy) mod 5 == 0 {
+                        world::sensor(f"m{gx}-{gy}", OX + (gx.to_float() + 0.5 - cx) * sc, 0.15, OZ + (gy.to_float() + 0.5 - cz) * sc, sc * 0.9, 0.3, sc * 0.9);
+                    }
+                }
+            }
+            car = world::spawn("car", OX + (STARTS[ti][0] - cx) * sc, 0.7, OZ + (STARTS[ti][1] - cz) * sc);
+            world::tint(car, "f472b6");
+            // seed the telemetry history at the spawn pose
+            px = OX + (STARTS[ti][0] - cx) * sc;
+            pz = OZ + (STARTS[ti][1] - cz) * sc;
+            pyaw = -STARTS[ti][2];
+            world::tp(OX, 45.0, OZ);
+            world::look(0.0, -1.5);
+            world::banner(f"policy drive — {NET_LABELS[ni]} behind the wheel", true);
+            world::status(f"racerdrive: {TRACKS[ti]} · {NET_LABELS.len()} specialists");
+        }
+    }
+
+    // one control tick per 100ms, telemetry deltas over the window
+    acc += inp.dt;
+    if acc >= DRIVE_HZ && have_nets {
+        let dtc = (acc / 0.1s) * 0.1;
+        acc = 0s;
+        let me_x = float::NEG_INF; let me_z = 0.0; let me_yaw = 0.0; let me_v = 0.0;
+        for p in inp.props {
+            if p.id == car { me_x = p.x; me_z = p.z; me_yaw = p.yaw; me_v = p.speed; }
+        }
+        if me_x > -9000.0 {
+            // room → track coords (cells); crate heading h = −yaw
+            let tx = (me_x - OX) / sc + cx;
+            let ty = (me_z - OZ) / sc + cz;
+            let hd = -me_yaw;
+            svx = svx * 0.5 + ((me_x - px) / sc / dtc) * 0.5;
+            svz = svz * 0.5 + ((me_z - pz) / sc / dtc) * 0.5;
+            syr = syr * 0.5 + (ang_diff(me_yaw, pyaw) / dtc) * 0.5;
+            let fwd = svx * hd.cos() + svz * hd.sin();
+            let lat = -svx * hd.sin() + svz * hd.cos();
+            // this corridor's own masked world feeds its obs
+            let cells = NET_CELLS[ni];
+            let dist = NET_DIST[ni];
+            let hfs = 0.3;
+            let gx = field_at(dist, w, tx + hfs, ty) - field_at(dist, w, tx - hfs, ty);
+            let gy = field_at(dist, w, tx, ty + hfs) - field_at(dist, w, tx, ty - hfs);
+            let rel = if gx.abs() + gy.abs() < 10.0 { (-gy).atan2(-gx).to(1rad) - hd } else { 0.0 };
+            let celli = tx.floor().to_int();
+            let cellj = ty.floor().to_int();
+            let gcell = cellat(cells, w, celli, cellj);
+            let grip = if gcell == 2 { 0.4 } else { if gcell == 3 { 1.6 } else { 1.0 } };
+            let o: [float] = [];
+            o.push(fwd / 10.0);
+            o.push(lat / 5.0);
+            o.push(syr / 3.0);
+            o.push(rel.sin());
+            o.push(rel.cos());
+            for k in 0..RAYS {
+                let a = -PI * 0.5 + PI * k.to_float() / (RAYS - 1).to_float();
+                // the room car is ~1.4× the crate car in cell terms,
+                // inflate every wall read so the net holds the extra
+                // clearance its training margins don't cover
+                o.push((ray(cells, w, tx, ty, hd + a) - 0.35).max(0.0) / RAY_MAX);
+            }
+            o.push(prev_steer);
+            o.push(prev_pedal);
+            o.push(grip);
+            let out = net_forward(NET_W[ni], o);
+            prev_steer = out[0].clamp(-1.0, 1.0);
+            prev_pedal = out[1].clamp(-1.0, 1.0);
+            let thr = if prev_pedal > 0.0 && fwd < V_CAP { (prev_pedal * THR_CAP).min(THR_CAP) } else { 0.0 };
+            let brk = if prev_pedal < 0.0 { -prev_pedal } else { if fwd > V_CAP { 0.4 } else { 0.0 } };
+            world::drive(car, STEER_S * prev_steer, thr, brk);
+            // route handoff, a foreign corridor's zone swaps the net
+            if ZONES[ti].len() > 0 && celli >= 0 && cellj >= 0 && celli < w && cellj * w + celli < ZONES[ti].len() {
+                let z = ZONES[ti][cellj * w + celli];
+                if z != 0 && z != NET_ZONE[ni] {
+                    for k in 0..NET_ZONE.len() {
+                        if NET_ZONE[k] == z {
+                            ni = k;
+                            world::banner(f"route swap → {NET_LABELS[ni]}");
+                        }
+                    }
+                }
+            }
+            // a finish cell crossed at speed ends the lap, parked
+            // on the start line after a reset does not
+            lap_ticks += 1;
+            let rem = field_at(dist, w, tx, ty);
+            if gcell == 7 && lap_ticks > 30 && me_v > 1.5 {
+                lap += 1;
+                lap_ticks = 0;
+                crashes = 0;
+                ni = lap mod NET_LABELS.len();
+                world::banner(f"lap {lap} done — next up: {NET_LABELS[ni]}");
+                world::status(f"racerdrive: lap {lap} · next {NET_LABELS[ni]}");
+            } else if lap_ticks mod 30 == 0 {
+                world::status(f"racerdrive[{NET_LABELS[ni]}] t({tx}, {ty}) cell {gcell} rem {rem} fwd {fwd} lat {lat} yr {syr} → s{prev_steer} p{prev_pedal} ×{crashes}");
+            }
+            // crate parity: a lap ends when a chassis corner touches a
+            // wall cell (rapier.rs off_road, hALF_LEN×HALF_W, here the
+            // room car's real 1.8×0.9m footprint in track cells)
+            let ch = hd.cos();
+            let sh = hd.sin();
+            let hl = 0.9 / sc;
+            let hw = 0.45 / sc;
+            let crashed = cellat(cells, w, (tx + hl * ch - hw * sh).floor().to_int(), (ty + hl * sh + hw * ch).floor().to_int()) == 0 ||
+                cellat(cells, w, (tx + hl * ch + hw * sh).floor().to_int(), (ty + hl * sh - hw * ch).floor().to_int()) == 0 ||
+                cellat(cells, w, (tx - hl * ch - hw * sh).floor().to_int(), (ty - hl * sh + hw * ch).floor().to_int()) == 0 ||
+                cellat(cells, w, (tx - hl * ch + hw * sh).floor().to_int(), (ty - hl * sh - hw * ch).floor().to_int()) == 0;
+            ```
+            off the masked field the obs are meaningless, the net
+            just cruises to the horizon. Give it a beat to rejoin,
+            then reset. Wall cells on the corridor's edge still
+            count as out.
+            ```
+            if rem > 90000.0 { offsec += dtc; } else { offsec = 0.0; }
+            if me_v < 0.2 { still += dtc; } else { still = 0.0; }
+            if crashed {
+                crashes += 1;
+            }
+            let why = if crashed { f"{NET_LABELS[ni]} crashed ×{crashes}" } else {
+                if offsec > OFF_S { "off course" } else { "stuck" }
+            };
+            if crashed || still > STUCK_S || offsec > OFF_S {
+                still = 0.0;
+                offsec = 0.0;
+                lap_ticks = 0;
+                // a specialist that keeps binning it yields the wheel
+                if crashes >= 3 {
+                    crashes = 0;
+                    ni = (ni + 1) mod NET_LABELS.len();
+                    world::status(f"racerdrive: giving up → {NET_LABELS[ni]}");
+                }
+                world::despawn(car);
+                car = world::spawn("car", OX + (STARTS[ti][0] - cx) * sc, 0.7, OZ + (STARTS[ti][1] - cz) * sc);
+                world::tint(car, "f472b6");
+                px = OX + (STARTS[ti][0] - cx) * sc;
+                pz = OZ + (STARTS[ti][1] - cz) * sc;
+                pyaw = -STARTS[ti][2];
+                svx = 0.0; svz = 0.0; syr = 0.0;
+                prev_steer = 0.0; prev_pedal = 0.0;
+                world::banner(f"reset — {why}", false);
+            }
+            px = me_x; pz = me_z; pyaw = me_yaw;
+        }
+    }
+    world::yield_frame();
+}

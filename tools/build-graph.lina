@@ -1,0 +1,4700 @@
+// tools/build-graph.lina — Authoritative pure-Mimas build-graph engine,
+// cargo-metadata closure walker, static TS/JS import walker, ARTIFACT.json
+// coherence manifest verifier, APFS CoW artifact cache, auto-discovery,
+// structural ratchets, and WASM package builder.
+//
+// Spliced directly into `tools/memex` (no Node subprocesses, zero new .mjs/.sh).
+// Also exposed via `tools/memex bg <subcmd>` for thin compatibility shims
+// (`wasm-stamp.mjs`, `doctor.mjs`) and Lina tools that include it (`tools/memex-wasm/wasm-guard.lina`).
+
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+use std::sys;
+use std::time;
+
+struct BuildTarget {
+    name: str,
+    kind: str,
+    purity: str,
+    cwd: str,
+    lock: str,
+    needs: str,
+    inputs: str,
+    outputs: str,
+    deps: str,
+    cmd: str,
+    summary: str,
+}
+
+struct BgTargetEval {
+    digest: str,
+    fresh: bool,
+    reason: str,
+    materialized: bool,
+}
+
+struct BgViteAlias {
+    alias: str,
+    pkg_dir_rel: str,
+    rel_path: str,
+    producer: str,
+}
+
+/// One `cargo metadata` dependency edge, copied out of the JSON once.
+struct BgDep {
+    name: str,
+    kind: str,
+    path: str,
+}
+
+/// One workspace package: its directory and dependency edges.
+struct BgPkg {
+    dir: str,
+    deps: [BgDep],
+}
+
+/// `cargo metadata --no-deps` in struct form. Reading a field of a large
+/// `Value` copies the whole tree, so the crate walk reads this instead.
+struct BgWsMeta {
+    ok: bool,
+    ws_root: str,
+    pkgs: {BgPkg},
+}
+
+struct BgCtx {
+    ws_meta: {Value},
+    ws_compact: {BgWsMeta},
+    ws_patches: {{str}},
+    lock_graph: {{[str]}},
+    crate_own_files: {[str]},
+    crate_closure_crates: {[str]},
+    crate_closure_files: {[str]},
+    ts_specs: {[str]},
+    ts_closure_files: {[str]},
+    ts_closure_wasm: {[str]},
+    file_hash: {str},
+    vite_wasm: {str},
+    vite_local: {str},
+    vite_loaded: {bool},
+    toolchain: {str},
+    walk_cache: {[str]},
+    rs_incs: {[str]},
+    ts_edges: {[str]},
+    ts_edge_wasm: {[str]},
+    patch_reach: {[str]},
+}
+
+fn bg_new_ctx() -> BgCtx {
+    return BgCtx {
+        ws_meta = dict::new(),
+        ws_compact = dict::new(),
+        ws_patches = dict::new(),
+        lock_graph = dict::new(),
+        crate_own_files = dict::new(),
+        crate_closure_crates = dict::new(),
+        crate_closure_files = dict::new(),
+        ts_specs = dict::new(),
+        ts_closure_files = dict::new(),
+        ts_closure_wasm = dict::new(),
+        file_hash = dict::new(),
+        vite_wasm = dict::new(),
+        vite_local = dict::new(),
+        vite_loaded = dict::new(),
+        toolchain = dict::new(),
+        walk_cache = dict::new(),
+        rs_incs = dict::new(),
+        ts_edges = dict::new(),
+        ts_edge_wasm = dict::new(),
+        patch_reach = dict::new(),
+    };
+}
+
+/// `bg_walk_files` memoized per context: one run walks `host/web/src` once,
+/// not once per target that lists it.
+#[scans]
+fn bg_walk_files_c(ctx: BgCtx, dir: str, rs_only: bool, skip_pkg: bool) -> [str] {
+    let key = f"{dir}|{if rs_only { "1" } else { "0" }}|{if skip_pkg { "1" } else { "0" }}";
+    if key in ctx.walk_cache {
+        return ctx.walk_cache[key]!;
+    }
+    let out = bg_walk_files(dir, rs_only, skip_pkg);
+    ctx.walk_cache[key] = out;
+    return out;
+}
+
+/// `include_str!`/`include_bytes!` targets of one `.rs` file, memoized per context.
+#[scans]
+fn bg_rs_includes_c(ctx: BgCtx, rs_file: str) -> [str] {
+    if rs_file in ctx.rs_incs {
+        return ctx.rs_incs[rs_file]!;
+    }
+    let incs: [str] = [];
+    bg_collect_rs_includes(rs_file, incs);
+    ctx.rs_incs[rs_file] = incs;
+    return incs;
+}
+
+// ------------------------------------------------------------------ path & string helpers
+
+#[scans]
+/// Runs `cmd args` and returns its `Output`. A program that cannot start comes back as
+/// exit code -1 with the reason in `stderr`, so a caller checks one field, `code`.
+fn bg_out(cmd: str, args: [str]) -> process::Output {
+    process::output(cmd, args) absolve |why| process::Output { code = -1, stdout = "", stderr = f"{why}" }
+}
+
+fn bg_norm(path: str) -> str {
+    let is_abs = path.starts_with("/");
+    let parts = path.split("/");
+    let out: [str] = [];
+    for p in parts {
+        if p == "" || p == "." {
+            continue;
+        }
+        if p == ".." {
+            if out.len() > 0 && out[out.len() - 1] != ".." {
+                let _ = out.pop();
+            } else if !is_abs {
+                out.push("..");
+            }
+        } else {
+            out.push(p);
+        }
+    }
+    let joined = out.join("/");
+    if is_abs {
+        return f"/{joined}";
+    }
+    if joined == "" {
+        return ".";
+    }
+    return joined;
+}
+
+#[scans]
+fn bg_join(base: str, rel: str) -> str {
+    if rel.starts_with("/") {
+        return bg_norm(rel);
+    }
+    return bg_norm(f"{base}/{rel}");
+}
+
+#[scans]
+fn bg_dirname(path: str) -> str {
+    let norm = bg_norm(path);
+    if norm == "/" {
+        return "/";
+    }
+    match norm.rsplit_once("/") {
+        null => ".",
+        pair => {
+            let (head, _) = pair!;
+            if head == "" && norm.starts_with("/") {
+                "/"
+            } else if head == "" {
+                "."
+            } else {
+                head
+            }
+        },
+    }
+}
+
+#[scans]
+fn bg_basename(path: str) -> str {
+    let norm = bg_norm(path);
+    match norm.rsplit_once("/") {
+        null => norm,
+        pair => pair!.1,
+    }
+}
+
+#[scans]
+fn bg_rel(from_dir: str, to_path: str) -> str {
+    let a = bg_norm(from_dir).split("/");
+    let b = bg_norm(to_path).split("/");
+    let common = 0;
+    while common < a.len() && common < b.len() && a[common] == b[common] {
+        common += 1;
+    }
+    let out: [str] = [];
+    let i = common;
+    while i < a.len() {
+        if a[i] != "" {
+            out.push("..");
+        }
+        i += 1;
+    }
+    let j = common;
+    while j < b.len() {
+        if b[j] != "" {
+            out.push(b[j]);
+        }
+        j += 1;
+    }
+    if out.len() == 0 {
+        return ".";
+    }
+    return out.join("/");
+}
+
+#[scans]
+fn bg_split_nonempty(raw: str, sep: str) -> [str] {
+    let out: [str] = [];
+    if raw.trim() == "" {
+        return out;
+    }
+    for part in raw.split(sep) {
+        let p = part.trim();
+        if p != "" {
+            out.push(p);
+        }
+    }
+    return out;
+}
+
+#[scans]
+fn bg_append_semi(existing: str, to_add: [str]) -> str {
+    let seen: {bool} = dict::new();
+    let out: [str] = [];
+    for item in bg_split_nonempty(existing, ";") {
+        if !(item in seen) {
+            seen[item] = true;
+            out.push(item);
+        }
+    }
+    for item in to_add {
+        let t = item.trim();
+        if t != "" && !(t in seen) {
+            seen[t] = true;
+            out.push(t);
+        }
+    }
+    return out.join(";");
+}
+
+#[scans]
+fn bg_hash_file_cached(ctx: BgCtx, abs_path: str) -> str {
+    let key = bg_norm(abs_path);
+    if key in ctx.file_hash {
+        return ctx.file_hash[key]!;
+    }
+    let h = fs::sha256_manifest([""], [key]) absolve |_| "";
+    ctx.file_hash[key] = h;
+    return h;
+}
+
+/// Fast content-addressed hash over a list of files using per-file cached
+/// SHA-256 digests (`rel + "\0" + sha256(bytes) + "\0"` in sorted `rel` order).
+#[scans]
+fn bg_hash_files_cached(ctx: BgCtx, files: [str], label_base: str) -> str {
+    let uniq: {str} = dict::new();
+    for f in files {
+        let abs = bg_norm(f);
+        if !fs::is_file(abs) {
+            continue;
+        }
+        let rel = bg_rel(label_base, abs);
+        if !(rel in uniq) {
+            uniq[rel] = abs;
+        }
+    }
+    let rels = uniq.keys().sorted();
+    let parts: [str] = [];
+    for rel in rels {
+        let abs = uniq[rel]!;
+        let fh = bg_hash_file_cached(ctx, abs);
+        parts.push(f"{rel}\t{fh}");
+    }
+    return fs::sha256(parts.join("\n"));
+}
+
+/// Exact legacy manifest hash (`rel + "\0" + raw_bytes + "\0"` in sorted `rel`
+/// order) matching `wasm-stamp.mjs` bit-for-bit via native `fs::sha256_manifest`.
+#[scans]
+fn bg_hash_files_raw(files: [str], label_base: str) -> str! {
+    let seen: {bool} = dict::new();
+    let labels: [str] = [];
+    let paths: [str] = [];
+    for f in files {
+        let abs = bg_norm(f);
+        if !fs::is_file(abs) {
+            continue;
+        }
+        let rel = bg_rel(label_base, abs);
+        if rel in seen {
+            continue;
+        }
+        seen[rel] = true;
+        labels.push(rel);
+        paths.push(abs);
+    }
+    return fs::sha256_manifest(labels, paths);
+}
+
+// ------------------------------------------------------------------ Cargo metadata closure walker
+
+#[scans]
+fn bg_find_workspace_root(start_dir: str) -> str {
+    let cur = bg_norm(start_dir);
+    let fallback = "";
+    let steps = 0;
+    while steps < 64 {
+        steps += 1;
+        let toml_path = bg_join(cur, "Cargo.toml");
+        if fs::is_file(toml_path) {
+            if fallback == "" {
+                fallback = cur;
+            }
+            let txt = fs::read(toml_path) absolve |_| "";
+            for line in txt.lines() {
+                if line.trim() == "[workspace]" {
+                    return cur;
+                }
+            }
+        }
+        let parent = bg_dirname(cur);
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    return fallback;
+}
+
+#[scans]
+fn bg_find_nearest_file(start_dir: str, fname: str, stop_at: str) -> str {
+    let cur = bg_norm(start_dir);
+    let stop = if stop_at != "" { bg_norm(stop_at) } else { "" };
+    let steps = 0;
+    while steps < 64 {
+        steps += 1;
+        let cand = bg_join(cur, fname);
+        if fs::is_file(cand) {
+            return cand;
+        }
+        if stop != "" && cur == stop {
+            break;
+        }
+        let parent = bg_dirname(cur);
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    return "";
+}
+
+#[scans]
+fn bg_extract_quoted_path(line: str) -> str {
+    let caps = re"\bpath\s*=\s*\"([^\"]+)\"".captures(line);
+    if caps.len() >= 2 {
+        return caps[1];
+    }
+    return "";
+}
+
+/// Parse `[patch.*]` local `path = "..."` overrides from a workspace `Cargo.toml`.
+#[scans]
+fn bg_parse_patch_paths(ctx: BgCtx, ws_root: str) -> {str} {
+    let key = bg_norm(ws_root);
+    if key in ctx.ws_patches {
+        return ctx.ws_patches[key]!;
+    }
+    let out: {str} = dict::new();
+    let toml_path = bg_join(key, "Cargo.toml");
+    if !fs::is_file(toml_path) {
+        ctx.ws_patches[key] = out;
+        return out;
+    }
+    let txt = fs::read(toml_path) absolve |_| "";
+    let in_patch = false;
+    let table_crate = "";
+    for raw in txt.lines() {
+        let line = raw.split("#")[0].trim();
+        if line == "" {
+            continue;
+        }
+        if line.starts_with("[") && line.ends_with("]") && !line.starts_with("[[") {
+            let sec = line[1..line.len() - 1].trim();
+            in_patch = sec.starts_with("patch.");
+            table_crate = "";
+            if in_patch {
+                let sc = re"^patch\.[^.]+\.([A-Za-z0-9_-]+)$".captures(sec);
+                if sc.len() >= 2 {
+                    table_crate = sc[1];
+                }
+            }
+            continue;
+        }
+        if !in_patch {
+            continue;
+        }
+        if table_crate != "" {
+            let rel = bg_extract_quoted_path(line);
+            if rel != "" {
+                let d = bg_join(key, rel);
+                if fs::is_file(bg_join(d, "Cargo.toml")) {
+                    out[table_crate] = d;
+                }
+            }
+            continue;
+        }
+        if line.contains("path") && line.contains("=") {
+            match line.split_once("=") {
+                null => {},
+                pair => {
+                    let cname = pair!.0.trim();
+                    let rel = bg_extract_quoted_path(pair!.1);
+                    if cname != "" && rel != "" {
+                        let d = bg_join(key, rel);
+                        if fs::is_file(bg_join(d, "Cargo.toml")) {
+                            out[cname] = d;
+                        }
+                    }
+                },
+            }
+        }
+    }
+    ctx.ws_patches[key] = out;
+    return out;
+}
+
+/// Parse `[workspace.dependencies]` local `path = "..."` entries (fallback only).
+#[scans]
+fn bg_parse_ws_dep_paths(ws_root: str) -> {str} {
+    let out: {str} = dict::new();
+    let toml_path = bg_join(ws_root, "Cargo.toml");
+    if !fs::is_file(toml_path) {
+        return out;
+    }
+    let txt = fs::read(toml_path) absolve |_| "";
+    let in_ws = false;
+    for raw in txt.lines() {
+        let line = raw.split("#")[0].trim();
+        if line == "" {
+            continue;
+        }
+        if line.starts_with("[") && line.ends_with("]") && !line.starts_with("[[") {
+            in_ws = line == "[workspace.dependencies]";
+            continue;
+        }
+        if !in_ws || !line.contains("path") {
+            continue;
+        }
+        match line.split_once("=") {
+            null => {},
+            pair => {
+                let cname = pair!.0.trim();
+                let rel = bg_extract_quoted_path(pair!.1);
+                if cname != "" && rel != "" {
+                    let d = bg_join(ws_root, rel);
+                    if fs::is_file(bg_join(d, "Cargo.toml")) {
+                        out[cname] = d;
+                    }
+                }
+            },
+        }
+    }
+    return out;
+}
+
+/// Parse `Cargo.lock` into `pkgName -> [depNames]` (cached per lockfile).
+#[scans]
+fn bg_load_lock_graph(ctx: BgCtx, lock_path: str) -> {[str]} {
+    let key = bg_norm(lock_path);
+    if key in ctx.lock_graph {
+        return ctx.lock_graph[key]!;
+    }
+    let graph: {[str]} = dict::new();
+    if !fs::is_file(key) {
+        ctx.lock_graph[key] = graph;
+        return graph;
+    }
+    let txt = fs::read(key) absolve |_| "";
+    let cur_pkg = "";
+    let in_deps = false;
+    for raw in txt.lines() {
+        let line = raw.trim();
+        if line == "[[package]]" {
+            cur_pkg = "";
+            in_deps = false;
+            continue;
+        }
+        if line.starts_with("name = \"") && cur_pkg == "" {
+            let rest = line[8..];
+            match rest.split_once("\"") {
+                null => {},
+                p => {
+                    cur_pkg = p!.0;
+                    if !(cur_pkg in graph) {
+                        graph[cur_pkg] = [];
+                    }
+                },
+            }
+            continue;
+        }
+        if line == "dependencies = [" {
+            in_deps = true;
+            continue;
+        }
+        if in_deps {
+            if line == "]" {
+                in_deps = false;
+                continue;
+            }
+            if cur_pkg != "" && line.starts_with("\"") {
+                let inner = line[1..];
+                match inner.split_once("\"") {
+                    null => {},
+                    p => {
+                        let dep_name = p!.0.split(" ")[0].trim();
+                        if dep_name != "" {
+                            let arr = graph[cur_pkg]!;
+                            if !arr.contains(dep_name) {
+                                arr.push(dep_name);
+                                graph[cur_pkg] = arr;
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    ctx.lock_graph[key] = graph;
+    return graph;
+}
+
+/// Run `cargo metadata --no-deps --format-version 1` once per workspace manifest.
+#[scans]
+fn bg_load_cargo_metadata(ctx: BgCtx, manifest_path: str) -> Value {
+    let abs = bg_norm(manifest_path);
+    if abs in ctx.ws_meta {
+        return ctx.ws_meta[abs]!;
+    }
+    let raw = process::run(
+        "cargo",
+        ["metadata", "--no-deps", "--format-version", "1", "--manifest-path", abs],
+    ) absolve |_| "";
+    if raw == "" {
+        ctx.ws_meta[abs] = Value::Null;
+        return Value::Null;
+    }
+    let parsed = parse::from_json(raw) absolve |_| Value::Null;
+    if parsed.as_dict() == null {
+        ctx.ws_meta[abs] = Value::Null;
+        return Value::Null;
+    }
+    ctx.ws_meta[abs] = parsed;
+    let ws_root = parsed.get("workspace_root").str_or("");
+    if ws_root != "" {
+        ctx.ws_meta[bg_join(ws_root, "Cargo.toml")] = parsed;
+    }
+    return parsed;
+}
+
+/// `bg_load_cargo_metadata` as a `BgWsMeta`, built once per manifest.
+#[scans]
+fn bg_ws_meta_c(ctx: BgCtx, manifest_path: str) -> BgWsMeta {
+    let abs = bg_norm(manifest_path);
+    if abs in ctx.ws_compact {
+        return ctx.ws_compact[abs]!;
+    }
+    let meta = bg_load_cargo_metadata(ctx, abs);
+    let pkgs: {BgPkg} = dict::new();
+    let ok = false;
+    let ws_root = "";
+    match meta {
+        Value::Object(top) => {
+            ok = true;
+            ws_root = match top.get("workspace_root") {
+                Value::String(w) => w,
+                _ => "",
+            };
+            let arr: [Value] = match top.get("packages") {
+                Value::Array(a) => a,
+                _ => [],
+            };
+            for pv in arr {
+                let mp = pv.get("manifest_path").str_or("");
+                if mp == "" {
+                    continue;
+                }
+                let deps: [BgDep] = [];
+                let darr: [Value] = match pv.get("dependencies") {
+                    Value::Array(a) => a,
+                    _ => [],
+                };
+                for dv in darr {
+                    deps.push(BgDep {
+                        name = dv.get("name").str_or(""),
+                        kind = dv.get("kind").str_or(""),
+                        path = dv.get("path").str_or(""),
+                    });
+                }
+                let dir = bg_dirname(mp);
+                if !(dir in pkgs) {
+                    pkgs[dir] = BgPkg { dir, deps };
+                }
+            }
+        },
+        _ => {},
+    }
+    let out = BgWsMeta { ok, ws_root, pkgs };
+    ctx.ws_compact[abs] = out;
+    return out;
+}
+
+/// Fallback TOML dep extractor used ONLY when `cargo metadata` rejects a
+/// synthetic test manifest (e.g. unit test fixtures lacking `[package]`).
+#[scans]
+fn bg_fallback_extract_deps(crate_dir: str, include_dev: bool) -> [str] {
+    let toml_path = bg_join(crate_dir, "Cargo.toml");
+    let out: [str] = [];
+    if !fs::is_file(toml_path) {
+        return out;
+    }
+    let txt = fs::read(toml_path) absolve |_| "";
+    let section = "";
+    let table_dep = "";
+    let ws_deps: [str] = [];
+    for raw in txt.lines() {
+        let t = raw.split("#")[0].trim();
+        if t == "" {
+            continue;
+        }
+        if t.starts_with("[") && t.ends_with("]") && !t.starts_with("[[") {
+            section = t[1..t.len() - 1].trim();
+            table_dep = "";
+            let is_dev = section.contains("dev-dependencies");
+            if include_dev || !is_dev {
+                let m = re"(?:^|\.)(?:(?:build|dev)-)?dependencies\.([A-Za-z0-9_-]+)$".captures(section);
+                if m.len() >= 2 {
+                    table_dep = m[1];
+                }
+            }
+            continue;
+        }
+        let is_dev = section.contains("dev-dependencies");
+        if table_dep != "" {
+            let rel = bg_extract_quoted_path(t);
+            if rel != "" {
+                out.push(bg_join(crate_dir, rel));
+            }
+            if t.contains("workspace") && t.contains("true") {
+                ws_deps.push(table_dep);
+            }
+            continue;
+        }
+        let is_deps = (section == "dependencies" || section == "build-dependencies" || section == "dev-dependencies" || section.ends_with(".dependencies") || section.ends_with(".build-dependencies") || section.ends_with(".dev-dependencies")) && (include_dev || !is_dev);
+        if !is_deps {
+            continue;
+        }
+        let rel = bg_extract_quoted_path(t);
+        if rel != "" {
+            out.push(bg_join(crate_dir, rel));
+        } else if t.contains("workspace") && t.contains("true") {
+            match t.split_once("=") {
+                null => {},
+                p => {
+                    let cname = p!.0.trim();
+                    if cname != "" {
+                        ws_deps.push(cname);
+                    }
+                },
+            }
+        }
+    }
+    if ws_deps.len() > 0 {
+        let ws = bg_find_workspace_root(crate_dir);
+        if ws != "" {
+            let map = bg_parse_ws_dep_paths(ws);
+            for nm in ws_deps {
+                if nm in map {
+                    out.push(map[nm]!);
+                }
+            }
+        }
+    }
+    let valid: [str] = [];
+    for d in out {
+        if fs::is_file(bg_join(d, "Cargo.toml")) {
+            valid.push(d);
+        }
+    }
+    return valid;
+}
+
+#[scans]
+fn bg_path_has_skip_segment(path: str, base_dir: str, skip_pkg: bool) -> bool {
+    let rel = bg_rel(base_dir, path);
+    for seg in rel.split("/") {
+        if seg == "" || seg == "." {
+            continue;
+        }
+        if seg.starts_with(".") || seg == "target" || seg == "node_modules" {
+            return true;
+        }
+        if skip_pkg && seg.starts_with("pkg") {
+            return true;
+        }
+    }
+    return false;
+}
+
+#[scans]
+fn bg_walk_files(dir: str, rs_only: bool, skip_pkg: bool) -> [str] {
+    let norm = bg_norm(dir);
+    let out: [str] = [];
+    if fs::is_file(norm) {
+        if !rs_only || norm.ends_with(".rs") {
+            out.push(norm);
+        }
+        return out;
+    }
+    if !fs::is_dir(norm) {
+        return out;
+    }
+    let all = fs::walk(norm) absolve |_| [];
+    for p in all {
+        if !fs::is_file(p) {
+            continue;
+        }
+        if bg_path_has_skip_segment(p, norm, skip_pkg) {
+            continue;
+        }
+        if rs_only && !p.ends_with(".rs") {
+            continue;
+        }
+        out.push(bg_norm(p));
+    }
+    return out;
+}
+
+#[scans]
+fn bg_collect_rs_includes(rs_file: str, out: [str]) {
+    let src = fs::read(rs_file) absolve |_| "";
+    if !src.contains("include_str!") && !src.contains("include_bytes!") {
+        return;
+    }
+    let base = bg_dirname(rs_file);
+    let caps = re"include_(?:str|bytes)!\(\s*\"([^\"]+)\"\s*\)".captures_all(src);
+    for c in caps {
+        if c.len() >= 2 {
+            let target = bg_join(base, c[1]);
+            if fs::is_file(target) {
+                out.push(target);
+            }
+        }
+    }
+}
+
+#[scans]
+fn bg_get_crate_own_files(ctx: BgCtx, crate_dir: str, rs_only: bool, include_tests: bool) -> [str] {
+    let ckey = f"{crate_dir}|{if rs_only { "1" } else { "0" }}|{if include_tests { "1" } else { "0" }}";
+    if ckey in ctx.crate_own_files {
+        return ctx.crate_own_files[ckey]!;
+    }
+    let seen: {bool} = dict::new();
+    let out: [str] = [];
+    for fname in ["Cargo.toml", "build.rs"] {
+        let p = bg_join(crate_dir, fname);
+        if fs::is_file(p) && !(p in seen) {
+            seen[p] = true;
+            out.push(p);
+        }
+    }
+    for f in bg_walk_files_c(ctx, bg_join(crate_dir, "src"), rs_only, true) {
+        if !(f in seen) {
+            seen[f] = true;
+            out.push(f);
+        }
+        if f.ends_with(".rs") {
+            for inc in bg_rs_includes_c(ctx, f) {
+                if !(inc in seen) {
+                    seen[inc] = true;
+                    out.push(inc);
+                }
+            }
+        }
+    }
+    if include_tests {
+        for f in bg_walk_files_c(ctx, bg_join(crate_dir, "tests"), false, true) {
+            if !(f in seen) {
+                seen[f] = true;
+                out.push(f);
+            }
+            if f.ends_with(".rs") {
+                for inc in bg_rs_includes_c(ctx, f) {
+                    if !(inc in seen) {
+                        seen[inc] = true;
+                        out.push(inc);
+                    }
+                }
+            }
+        }
+    }
+    ctx.crate_own_files[ckey] = out;
+    return out;
+}
+
+#[scans]
+fn bg_find_pkg_by_dir(meta: Value, dir: str) -> Value {
+    let pkgs: [Value] = match meta.get("packages") {
+        Value::Array(arr) => arr,
+        _ => [],
+    };
+    for p in pkgs {
+        let mp = p.get("manifest_path").str_or("");
+        if mp != "" && bg_dirname(mp) == dir {
+            return p;
+        }
+    }
+    return Value::Null;
+}
+
+/// Patched crate names reachable from `seeds` through the Cargo.lock graph.
+#[scans]
+fn bg_patch_names_reached(seeds: [str], patches: {str}, lock_graph: {[str]}) -> [str] {
+    let reached: [str] = [];
+    let queue: [str] = [];
+    let seen_names: {bool} = dict::new();
+    for sn in seeds {
+        if !(sn in seen_names) {
+            seen_names[sn] = true;
+            queue.push(sn);
+        }
+    }
+    let qi = 0;
+    while qi < queue.len() {
+        let cur_name = queue[qi];
+        qi += 1;
+        if cur_name in patches {
+            reached.push(cur_name);
+        }
+        if cur_name in lock_graph {
+            for nxt in lock_graph[cur_name]! {
+                if !(nxt in seen_names) {
+                    seen_names[nxt] = true;
+                    queue.push(nxt);
+                }
+            }
+        }
+    }
+    return reached;
+}
+
+#[scans]
+fn bg_walk_crate(
+    ctx: BgCtx,
+    dir: str,
+    root: str,
+    allow_dev: bool,
+    inherited_patches: {str},
+    inherited_lock: {[str]},
+    seen_crates: {bool},
+    visited_ws: {bool},
+    visited_locks: {bool},
+) {
+    let key = bg_norm(dir);
+    if key in seen_crates {
+        return;
+    }
+    let manifest = bg_join(key, "Cargo.toml");
+    if !fs::is_file(manifest) {
+        return;
+    }
+    seen_crates[key] = true;
+
+    let ws_root = bg_find_workspace_root(key);
+    let meta = if ws_root != "" {
+        bg_ws_meta_c(ctx, bg_join(ws_root, "Cargo.toml"))
+    } else {
+        BgWsMeta { ok = false, ws_root = "", pkgs = dict::new() }
+    };
+    if !meta.ok {
+        meta = bg_ws_meta_c(ctx, manifest);
+    }
+
+    let meta_ws = if meta.ok { meta.ws_root } else { "" };
+    let eff_ws = if meta_ws != "" { bg_norm(meta_ws) } else { ws_root };
+    let is_real_ws = meta.ok && eff_ws != "";
+    if is_real_ws {
+        visited_ws[eff_ws] = true;
+    }
+
+    let patches: {str} = dict::new();
+    for k in inherited_patches.keys() {
+        patches[k] = inherited_patches[k]!;
+    }
+    if is_real_ws {
+        let own_p = bg_parse_patch_paths(ctx, eff_ws);
+        for k in own_p.keys() {
+            patches[k] = own_p[k]!;
+        }
+    }
+
+    let stop = if eff_ws != "" { eff_ws } else { root };
+    let lock_path = bg_find_nearest_file(key, "Cargo.lock", stop);
+    let lock_graph = inherited_lock;
+    if lock_path != "" && is_real_ws {
+        visited_locks[lock_path] = true;
+        lock_graph = bg_load_lock_graph(ctx, lock_path);
+    }
+
+    let pkg = if meta.ok { meta.pkgs.get(key) } else { null };
+    if pkg != null {
+        let seed_names: [str] = [];
+        for dep in pkg!.deps {
+            if dep.kind == "dev" && !allow_dev {
+                continue;
+            }
+            let dname = dep.name;
+            if dname != "" {
+                seed_names.push(dname);
+            }
+            let dpath = dep.path;
+            if dpath != "" {
+                bg_walk_crate(ctx, dpath, root, false, patches, lock_graph, seen_crates, visited_ws, visited_locks);
+            } else if dname != "" && dname in patches {
+                bg_walk_crate(ctx, patches[dname]!, root, false, patches, lock_graph, seen_crates, visited_ws, visited_locks);
+            }
+        }
+        // Transitive reachability through Cargo.lock for [patch.crates-io] overrides
+        if lock_graph.len() > 0 && patches.len() > 0 {
+            // The lock-graph walk depends only on this crate's seeds, its lock file
+            // and the patch table, so one run computes it once per crate.
+            let pkeys: [str] = patches.keys().sorted();
+            let rkey = f"{key}|{if allow_dev { "1" } else { "0" }}|{lock_path}|{pkeys.join(",")}";
+            if !(rkey in ctx.patch_reach) {
+                ctx.patch_reach[rkey] = bg_patch_names_reached(seed_names, patches, lock_graph);
+            }
+            let reached = ctx.patch_reach[rkey] ?? [];
+            for cur_name in reached {
+                bg_walk_crate(ctx, patches[cur_name]!, root, false, patches, lock_graph, seen_crates, visited_ws, visited_locks);
+            }
+        }
+    } else {
+        for dep_dir in bg_fallback_extract_deps(key, allow_dev) {
+            bg_walk_crate(ctx, dep_dir, root, false, patches, lock_graph, seen_crates, visited_ws, visited_locks);
+        }
+    }
+}
+
+/// Authoritative Rust crate closure resolver -> `(crates, files)` (sorted).
+#[scans]
+fn bg_resolve_crate_closure(
+    ctx: BgCtx,
+    crate_dir: str,
+    root: str,
+    include_dev: bool,
+    rs_only: bool,
+    include_ws_meta: bool,
+) -> ([str], [str]) {
+    let start = bg_norm(crate_dir);
+    let rnorm = bg_norm(root);
+    let ckey = f"{start}|{rnorm}|{if include_dev { "1" } else { "0" }}|{if rs_only { "1" } else { "0" }}|{if include_ws_meta { "1" } else { "0" }}";
+    if ckey in ctx.crate_closure_files {
+        return (ctx.crate_closure_crates[ckey]!, ctx.crate_closure_files[ckey]!);
+    }
+
+    let seen_crates: {bool} = dict::new();
+    let visited_ws: {bool} = dict::new();
+    let visited_locks: {bool} = dict::new();
+    let empty_patches: {str} = dict::new();
+    let empty_lock: {[str]} = dict::new();
+    bg_walk_crate(ctx, start, rnorm, include_dev, empty_patches, empty_lock, seen_crates, visited_ws, visited_locks);
+
+    let crates = seen_crates.keys().sorted();
+    let seen_files: {bool} = dict::new();
+    let files: [str] = [];
+    for c in crates {
+        let own = bg_get_crate_own_files(ctx, c, rs_only, include_dev && c == start);
+        for f in own {
+            if !(f in seen_files) {
+                seen_files[f] = true;
+                files.push(f);
+            }
+        }
+    }
+
+    if include_ws_meta {
+        for ws in visited_ws.keys() {
+            for relf in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml"] {
+                let p = bg_join(ws, relf);
+                if fs::is_file(p) && !(p in seen_files) {
+                    seen_files[p] = true;
+                    files.push(p);
+                }
+            }
+        }
+        for lp in visited_locks.keys() {
+            if fs::is_file(lp) && !(lp in seen_files) {
+                seen_files[lp] = true;
+                files.push(lp);
+            }
+        }
+        if start == rnorm || start.starts_with(f"{rnorm}/") {
+            let rcfg = bg_join(rnorm, ".cargo/config.toml");
+            if fs::is_file(rcfg) && !(rcfg in seen_files) {
+                seen_files[rcfg] = true;
+                files.push(rcfg);
+            }
+        }
+    }
+
+    let sorted_files = files.sorted();
+    ctx.crate_closure_crates[ckey] = crates;
+    ctx.crate_closure_files[ckey] = sorted_files;
+    return (crates, sorted_files);
+}
+
+// ------------------------------------------------------------------ Vite alias parser + TS/JS closure walker
+
+#[scans]
+fn bg_ensure_vite_aliases(ctx: BgCtx, root: str) {
+    let rkey = bg_norm(root);
+    if rkey in ctx.vite_loaded {
+        return;
+    }
+    ctx.vite_loaded[rkey] = true;
+    let vite_path = bg_join(rkey, "host/web/vite.config.ts");
+    if !fs::is_file(vite_path) {
+        return;
+    }
+    let src = fs::read(vite_path) absolve |_| "";
+    let web_dir = bg_join(rkey, "host/web");
+    let block_caps = re"(?s)resolve\s*:\s*\{.*?alias\s*:\s*\{(.*?)\\n\s*\},?\s*\\n\s*\}".captures(src);
+    if block_caps.len() < 2 {
+        return;
+    }
+    let block = block_caps[1];
+    for raw in block.lines() {
+        let clean = raw.split("//")[0].trim();
+        if clean == "" {
+            continue;
+        }
+        let mc = re"^['\"]([^'\"]+)['\"]\s*:\s*(.+?)(?:,\s*)?$".captures(clean);
+        if mc.len() < 3 {
+            continue;
+        }
+        let name = mc[1];
+        let expr = mc[2];
+        let rcalls = re"r\(['\"]([^'\"]+)['\"]\)".captures_all(expr);
+        let pkg_path = "";
+        let first_path = "";
+        for rc in rcalls {
+            if rc.len() >= 2 {
+                if first_path == "" {
+                    first_path = rc[1];
+                }
+                if rc[1].contains("/pkg") && pkg_path == "" {
+                    pkg_path = rc[1];
+                }
+            }
+        }
+        if pkg_path != "" {
+            let abs = bg_join(web_dir, pkg_path);
+            let rel = bg_rel(rkey, abs);
+            ctx.vite_wasm[name] = rel;
+        } else if first_path != "" && !first_path.contains("node_modules/") {
+            ctx.vite_local[name] = bg_join(web_dir, first_path);
+        }
+    }
+}
+
+#[scans]
+fn bg_extract_ts_specifiers(ctx: BgCtx, abs_file: str) -> [str] {
+    let key = bg_norm(abs_file);
+    if key in ctx.ts_specs {
+        return ctx.ts_specs[key]!;
+    }
+    let src = fs::read(key) absolve |_| "";
+    if src == "" {
+        ctx.ts_specs[key] = [];
+        return [];
+    }
+    let no_block = re"(?s)/\*.*?\*/".replace_all(src, " ");
+    let no_line = re"(?m)(^|[^:\\\])//[^\\n]*".replace_all(no_block, "$1");
+    let seen: {bool} = dict::new();
+    let out: [str] = [];
+    let c1 = re"\b(?:import|export)\s+(?:type\s+)?(?:[^;'\"\\n]*?\bfrom\s+)?['\"]([^'\"]+)['\"]".captures_all(no_line);
+    for m in c1 {
+        if m.len() >= 2 && m[1] != "" && !(m[1] in seen) {
+            seen[m[1]] = true;
+            out.push(m[1]);
+        }
+    }
+    // Also catch multi-line `import {\n ...\n } from '...'`
+    let c_ml = re"(?s)\b(?:import|export)\s+\{[^}]*\}\s*from\s*['\"]([^'\"]+)['\"]".captures_all(no_line);
+    for m in c_ml {
+        if m.len() >= 2 && m[1] != "" && !(m[1] in seen) {
+            seen[m[1]] = true;
+            out.push(m[1]);
+        }
+    }
+    let c2 = re"\b(?:import|require)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)".captures_all(no_line);
+    for m in c2 {
+        if m.len() >= 2 && m[1] != "" && !(m[1] in seen) {
+            seen[m[1]] = true;
+            out.push(m[1]);
+        }
+    }
+    ctx.ts_specs[key] = out;
+    return out;
+}
+
+#[scans]
+fn bg_resolve_local_module(from_file: str, raw_spec: str) -> str {
+    let base = bg_dirname(from_file);
+    let clean = raw_spec.split("?")[0].split("#")[0];
+    let try_base = bg_join(base, clean);
+    for ext in ["", ".ts", ".mts", ".js", ".mjs", ".svelte", ".svelte.ts", ".json"] {
+        let cand = f"{try_base}{ext}";
+        if fs::is_file(cand) {
+            return cand;
+        }
+    }
+    if clean.ends_with(".js") {
+        let swapped = f"{try_base[0..try_base.len() - 3]}.ts";
+        if fs::is_file(swapped) {
+            return swapped;
+        }
+    } else if clean.ends_with(".mjs") {
+        let swapped = f"{try_base[0..try_base.len() - 4]}.mts";
+        if fs::is_file(swapped) {
+            return swapped;
+        }
+    }
+    if fs::is_dir(try_base) {
+        for idx in ["index.ts", "index.js", "index.mjs"] {
+            let cand = bg_join(try_base, idx);
+            if fs::is_file(cand) {
+                return cand;
+            }
+        }
+    }
+    return "";
+}
+
+#[scans]
+fn bg_is_js_ts_file(p: str) -> bool {
+    return p.ends_with(".ts") || p.ends_with(".mts") || p.ends_with(".cts") || p.ends_with(".js") || p.ends_with(".mjs") || p.ends_with(".cjs") || p.ends_with(".svelte");
+}
+
+/// One file's resolved static imports -> `(local files, wasm aliases)`, memoized
+/// per context so the closures of 400 web tests share every resolution.
+#[scans]
+fn bg_ts_file_edges(ctx: BgCtx, cur: str, rnorm: str) -> ([str], [str]) {
+    if cur in ctx.ts_edges {
+        return (ctx.ts_edges[cur]!, ctx.ts_edge_wasm[cur]!);
+    }
+    let local: [str] = [];
+    let wasm: [str] = [];
+    for raw_spec in bg_extract_ts_specifiers(ctx, cur) {
+        let spec = raw_spec.split("?")[0].split("#")[0];
+        if spec == "" || spec.starts_with("node:") || spec.starts_with("virtual:") {
+            continue;
+        }
+        let alias_root = spec.split("/")[0];
+        if spec in ctx.vite_wasm {
+            wasm.push(spec);
+            continue;
+        }
+        if alias_root in ctx.vite_wasm {
+            wasm.push(alias_root);
+            continue;
+        }
+        if spec in ctx.vite_local {
+            let target = ctx.vite_local[spec]!;
+            if fs::is_file(target) {
+                local.push(target);
+            }
+            continue;
+        }
+        if spec.starts_with(".") || spec.starts_with("/") {
+            let resolved = bg_resolve_local_module(cur, spec);
+            if resolved != "" {
+                let rel_root = bg_rel(rnorm, resolved);
+                let matched_wasm = false;
+                for aname in ctx.vite_wasm.keys() {
+                    let arel = ctx.vite_wasm[aname]!;
+                    let pkg_prefix = if arel.ends_with(".js") { bg_dirname(arel) } else { arel };
+                    if rel_root.starts_with(f"{pkg_prefix}/") {
+                        wasm.push(aname);
+                        matched_wasm = true;
+                        break;
+                    }
+                }
+                if !matched_wasm {
+                    local.push(resolved);
+                }
+            }
+        }
+    }
+    ctx.ts_edges[cur] = local;
+    ctx.ts_edge_wasm[cur] = wasm;
+    return (local, wasm);
+}
+
+/// Fast static TS/JS import closure walker -> `(files, wasm_aliases)`.
+#[scans]
+fn bg_resolve_ts_closure(ctx: BgCtx, entry_file: str, root: str, include_lock: bool) -> ([str], [str]) {
+    let abs_entry = bg_norm(entry_file);
+    let rnorm = bg_norm(root);
+    let ckey = f"{abs_entry}|{rnorm}|{if include_lock { "1" } else { "0" }}";
+    if ckey in ctx.ts_closure_files {
+        return (ctx.ts_closure_files[ckey]!, ctx.ts_closure_wasm[ckey]!);
+    }
+    bg_ensure_vite_aliases(ctx, rnorm);
+
+    let visited: {bool} = dict::new();
+    let files: {bool} = dict::new();
+    let used_wasm: {bool} = dict::new();
+    let queue: [str] = [abs_entry];
+    let qi = 0;
+
+    while qi < queue.len() {
+        let cur = queue[qi];
+        qi += 1;
+        if cur in visited || !fs::is_file(cur) {
+            continue;
+        }
+        visited[cur] = true;
+        files[cur] = true;
+        if !bg_is_js_ts_file(cur) {
+            continue;
+        }
+        let (local, wasm) = bg_ts_file_edges(ctx, cur, rnorm);
+        for w in wasm {
+            used_wasm[w] = true;
+        }
+        for n in local {
+            if !(n in visited) {
+                queue.push(n);
+            }
+        }
+    }
+
+    if include_lock {
+        let web_prefix = f"{bg_join(rnorm, "host/web")}/";
+        let touches_web = false;
+        for f in files.keys() {
+            if f.starts_with(web_prefix) {
+                touches_web = true;
+                break;
+            }
+        }
+        if touches_web {
+            let lock = bg_join(rnorm, "host/web/package-lock.json");
+            if fs::is_file(lock) {
+                files[lock] = true;
+            }
+        }
+    }
+
+    let sorted_files = files.keys().sorted();
+    let sorted_wasm = used_wasm.keys().sorted();
+    ctx.ts_closure_files[ckey] = sorted_files;
+    ctx.ts_closure_wasm[ckey] = sorted_wasm;
+    return (sorted_files, sorted_wasm);
+}
+
+// ------------------------------------------------------------------ Page closure walker
+
+#[scans]
+fn bg_extract_mimas_uses(src: str) -> [str] {
+    let out: [str] = [];
+    for raw in src.lines() {
+        let line = raw.trim();
+        if !line.starts_with("use ") {
+            continue;
+        }
+        let rest = line[4..].trim();
+        if !rest.starts_with("\"") {
+            continue;
+        }
+        match rest[1..].split_once("\"") {
+            null => {},
+            p => {
+                if p!.0 != "" {
+                    out.push(p!.0);
+                }
+            },
+        }
+    }
+    return out;
+}
+
+#[scans]
+fn bg_resolve_use_page(root: str, from_file: str, name: str) -> str {
+    let base = bg_dirname(from_file);
+    let web = bg_join(root, "host/web");
+    for c in [
+        bg_join(base, f"{name}.lina"),
+        bg_join(base, f"{name}.lina"),
+        bg_join(base, f"{name}.memex"),
+        bg_join(base, f"{name}.memex"),
+        bg_join(web, f"lessons/{name}.lina"),
+        bg_join(web, f"lessons/{name}.lina"),
+        bg_join(web, f"lessons/{name}.memex"),
+        bg_join(web, f"lessons/{name}.memex"),
+        bg_join(web, f"evalworld/{name}.lina"),
+        bg_join(web, f"games/{name}.lina"),
+    ] {
+        if fs::is_file(c) {
+            return c;
+        }
+    }
+    return "";
+}
+
+#[scans]
+fn bg_walk_page(root: str, abs_page: str, seen: {bool}) {
+    let norm = bg_norm(abs_page);
+    if norm in seen || !fs::is_file(norm) {
+        return;
+    }
+    seen[norm] = true;
+    let txt = fs::read(norm) absolve |_| "";
+    for u in bg_extract_mimas_uses(txt) {
+        let dep = bg_resolve_use_page(root, norm, u);
+        if dep != "" {
+            bg_walk_page(root, dep, seen);
+        }
+    }
+}
+
+#[scans]
+fn bg_resolve_page_closure(abs_page: str, root: str) -> [str] {
+    let seen: {bool} = dict::new();
+    bg_walk_page(root, abs_page, seen);
+    let web = bg_join(root, "host/web");
+    for h in ["scripts/pair.ts", "scripts/pagesrc.ts"] {
+        let hp = bg_join(web, h);
+        if fs::is_file(hp) {
+            seen[hp] = true;
+        }
+    }
+    return seen.keys().sorted();
+}
+
+// ------------------------------------------------------------------ Toolchain fingerprinting
+
+#[scans]
+fn bg_exec_version(cmd: str, args: [str]) -> str {
+    let out = process::run(cmd, args) absolve |_| "unknown";
+    return out.trim();
+}
+
+#[scans]
+fn bg_resolve_wasm_bindgen_bin(root: str) -> str {
+    let lock = fs::read(bg_join(root, "Cargo.lock")) absolve |_| "";
+    if lock != "" {
+        let caps = re"\[\[package\]\]\s+name = \"wasm-bindgen\"\s+version = \"([^\"]+)\"".captures(lock);
+        if caps.len() >= 2 {
+            let ver = caps[1];
+            let uname = (process::run("uname", ["-s"]) absolve |_| "").trim();
+            let home = sys::env("HOME") ?? "";
+            let cache_base = if uname == "Darwin" {
+                bg_join(home, "Library/Caches/.wasm-pack")
+            } else {
+                let xdg = sys::env("XDG_CACHE_HOME") ?? bg_join(home, ".cache");
+                bg_join(xdg, ".wasm-pack")
+            };
+            let cand = bg_join(cache_base, f"wasm-bindgen-cargo-install-{ver}/wasm-bindgen");
+            if fs::is_file(cand) {
+                return cand;
+            }
+        }
+    }
+    return "wasm-bindgen";
+}
+
+#[scans]
+fn bg_get_toolchain(ctx: BgCtx, root: str) -> {str} {
+    if ctx.toolchain.len() > 0 {
+        return ctx.toolchain;
+    }
+    let rustc_raw = bg_exec_version("rustc", ["-Vv"]);
+    let rlines = rustc_raw.lines();
+    let rustc = if rlines.len() >= 2 { f"{rlines[0]} | {rlines[1]}" } else { rustc_raw };
+    let bg_bin = bg_resolve_wasm_bindgen_bin(root);
+    let mimas_bin = if fs::is_file(bg_join(root, "host/target/debug/lina")) {
+        bg_join(root, "host/target/debug/lina")
+    } else if fs::is_file(bg_join(root, "lina/target/debug/lina")) {
+        bg_join(root, "lina/target/debug/lina")
+    } else {
+        "lina"
+    };
+    let uname_sm = (process::run("uname", ["-sm"]) absolve |_| "unknown").trim();
+    let host_s = (process::run("hostname", ["-s"]) absolve |_| "local").trim();
+    let wasm_names = if (sys::env("LIT_WASM_NAMES") ?? "") != "" { "1" } else { "0" };
+
+    ctx.toolchain["rustc"] = rustc;
+    ctx.toolchain["wasm_bindgen"] = bg_exec_version(bg_bin, ["--version"]);
+    ctx.toolchain["node"] = bg_exec_version("node", ["-v"]);
+    ctx.toolchain["typst"] = bg_exec_version("typst", ["--version"]);
+    ctx.toolchain["lina"] = bg_exec_version(mimas_bin, ["--version"]);
+    ctx.toolchain["LIT_WASM_NAMES"] = wasm_names;
+    ctx.toolchain["env_machine"] = f"{uname_sm}-{host_s}";
+    return ctx.toolchain;
+}
+
+#[scans]
+fn bg_toolchain_obj(ctx: BgCtx, t: BuildTarget, root: str) -> Value {
+    let tc = bg_get_toolchain(ctx, root);
+    let needs = bg_split_nonempty(t.needs, ";");
+    let inputs = bg_split_nonempty(t.inputs, ";");
+    let outputs = bg_split_nonempty(t.outputs, ";");
+
+    let has_rust = needs.contains("rust") || needs.contains("wasm");
+    let has_wasm = needs.contains("wasm");
+    let has_node = needs.contains("node") || needs.contains("page");
+    let has_spec = needs.contains("spec");
+    let has_mimas = needs.contains("lina");
+    for inp in inputs {
+        if inp.starts_with("crate") {
+            has_rust = true;
+        }
+        if inp.starts_with("ts:") {
+            has_node = true;
+        }
+    }
+    for outp in outputs {
+        if outp.starts_with("wasm-pkg:") {
+            has_wasm = true;
+            has_rust = true;
+        }
+    }
+
+    let d: {Value} = dict::new();
+    if has_rust {
+        d["rustc"] = Value::String(tc["rustc"] ?? "unknown");
+    }
+    if has_wasm {
+        d["wasm_bindgen"] = Value::String(tc["wasm_bindgen"] ?? "unknown");
+        d["LIT_WASM_NAMES"] = Value::String(tc["LIT_WASM_NAMES"] ?? "0");
+    }
+    if has_node {
+        d["node"] = Value::String(tc["node"] ?? "unknown");
+    }
+    if has_spec {
+        d["typst"] = Value::String(tc["typst"] ?? "unknown");
+    }
+    if has_mimas {
+        d["lina"] = Value::String(tc["lina"] ?? "unknown");
+    }
+    if t.purity == "impure-env" {
+        d["env_machine"] = Value::String(tc["env_machine"] ?? "unknown");
+    }
+    return Value::Object(d);
+}
+
+// ------------------------------------------------------------------ Target input resolution
+
+/// Resolve one target's typed input specs to `(files, roots)`, both absolute.
+/// `files` is the exact hashed input manifest (order matters for the digest);
+/// `roots` holds the directories a spec covers (crate dirs, `dir:` paths), so a
+/// deleted file or a submodule pointer under one of them still maps to the target.
+#[scans]
+fn bg_resolve_target_inputs(ctx: BgCtx, t: BuildTarget, rnorm: str) -> ([str], [str])! {
+    let web_dir = bg_join(rnorm, "host/web");
+    let files: [str] = [];
+    let roots: [str] = [];
+    let include_dev_default = t.kind == "test";
+
+    for spec in bg_split_nonempty(t.inputs, ";") {
+        if spec.starts_with("crate-rs:") {
+            let dir = bg_join(rnorm, spec[9..].trim());
+            let (crates, fs_list) = bg_resolve_crate_closure(ctx, dir, rnorm, false, true, true);
+            files.extend(fs_list);
+            roots.extend(crates);
+        } else if spec.starts_with("crate-test:") {
+            let dir = bg_join(rnorm, spec[11..].trim());
+            let (crates, fs_list) = bg_resolve_crate_closure(ctx, dir, rnorm, true, false, true);
+            files.extend(fs_list);
+            roots.extend(crates);
+        } else if spec.starts_with("crate:") {
+            let dir = bg_join(rnorm, spec[6..].trim());
+            let (crates, fs_list) = bg_resolve_crate_closure(ctx, dir, rnorm, include_dev_default, false, true);
+            files.extend(fs_list);
+            roots.extend(crates);
+        } else if spec.starts_with("ts:") {
+            let entry = bg_join(rnorm, spec[3..].trim());
+            let (fs_list, _) = bg_resolve_ts_closure(ctx, entry, rnorm, true);
+            files.extend(fs_list);
+        } else if spec.starts_with("page:") {
+            let rel_p = spec[5..].trim();
+            let p_root = bg_join(rnorm, rel_p);
+            let p = if fs::is_file(p_root) { p_root } else { bg_join(web_dir, rel_p) };
+            files.extend(bg_resolve_page_closure(p, rnorm));
+        } else if spec.starts_with("dir:") {
+            let d = bg_join(rnorm, spec[4..].trim());
+            files.extend(bg_walk_files_c(ctx, d, false, true));
+            roots.push(d);
+        } else if spec.starts_with("file:") {
+            let f = bg_join(rnorm, spec[5..].trim());
+            if fs::is_file(f) {
+                files.push(f);
+            } else {
+                // A missing declared file still names the path: deleting it affects the target.
+                roots.push(f);
+            }
+        } else {
+            raise t"unknown input spec '{spec}' on target '{t.name}'";
+        }
+    }
+    return (files, roots);
+}
+
+// ------------------------------------------------------------------ Target Digest Computation
+
+/// The hash of a build target's recorded outputs, read from its
+/// ARTIFACT.json manifests: "" unless every manifest exists and was written
+/// for `digest` (the target's current action digest). It reads only the
+/// manifests, not the output bytes; `bg_verify_target_artifacts` checks the
+/// bytes before a cached verdict is trusted.
+#[scans]
+fn bg_recorded_output_hash(root: str, t: BuildTarget, digest: str) -> str {
+    let specs = bg_split_nonempty(t.outputs, ";");
+    if specs.len() == 0 {
+        return "";
+    }
+    let parts: [str] = [];
+    for spec in specs {
+        let mpath = bg_manifest_path_for_output(root, spec) absolve |_| "";
+        if mpath == "" || !fs::is_file(mpath) {
+            return "";
+        }
+        let manifest = parse::from_json(fs::read(mpath) absolve |_| "") absolve |_| Value::Null;
+        if manifest.get("action_digest").str_or("") != digest {
+            return "";
+        }
+        let outs = manifest.get("outputs").as_dict();
+        if outs == null {
+            return "";
+        }
+        for k in outs!.keys().sorted() {
+            parts.push(f"{k}\0{outs![k]!.str_or("")}");
+        }
+    }
+    return fs::sha256(parts.join("\n"));
+}
+
+#[scans]
+fn bg_compute_one_digest(
+    ctx: BgCtx,
+    name: str,
+    by_name: {BuildTarget},
+    root: str,
+    memo: {str},
+    visiting: {bool},
+) -> str! {
+    if name in memo {
+        return memo[name]!;
+    }
+    if name in visiting {
+        raise t"cycle in build_targets involving '{name}'";
+    }
+    if !(name in by_name) {
+        raise t"unknown build target '{name}'";
+    }
+    visiting[name] = true;
+    let t = by_name[name]!;
+    let rnorm = bg_norm(root);
+    let (files, _) = bg_resolve_target_inputs(ctx, t, rnorm)?;
+
+    let input_hash = bg_hash_files_cached(ctx, files, rnorm);
+    let dep_parts: [str] = [];
+    for dn in bg_split_nonempty(t.deps, ";") {
+        let dh = bg_compute_one_digest(ctx, dn, by_name, rnorm, memo, visiting)?;
+        // r[impl cluster.early-cutoff]
+        // Early cutoff: a dependency whose recorded outputs belong to its
+        // current digest is named by what it made, not by what it read. A
+        // rebuild that writes the same bytes then leaves every target after
+        // it on the same digest and the same cached verdict.
+        let oh = bg_recorded_output_hash(rnorm, by_name[dn]!, dh);
+        dep_parts.push(if oh != "" { f"{dn}=out:{oh}" } else { f"{dn}={dh}" });
+    }
+    let tc_json = parse::to_json(bg_toolchain_obj(ctx, t, rnorm)) absolve |_| "{}";
+    let purity = if t.purity == "" { "pure" } else { t.purity };
+    let payload = f"nina-build-v2\nname={t.name}\nkind={t.kind}\npurity={purity}\ncwd={t.cwd}\ncmd={t.cmd}\noutputs={t.outputs}\ntoolchain={tc_json}\ninputs={input_hash}\ndeps={dep_parts.join(",")}\n";
+    let digest = fs::sha256(payload);
+    memo[name] = digest;
+    return digest;
+}
+
+#[scans]
+fn bg_compute_digests_for(
+    ctx: BgCtx,
+    all_targets: [BuildTarget],
+    subset: [BuildTarget],
+    root: str,
+) -> {str}! {
+    let by_name: {BuildTarget} = dict::new();
+    for t in all_targets {
+        by_name[t.name] = t;
+    }
+    let memo: {str} = dict::new();
+    for t in subset {
+        let visiting: {bool} = dict::new();
+        let _ = bg_compute_one_digest(ctx, t.name, by_name, root, memo, visiting)?;
+    }
+    return memo;
+}
+
+// ------------------------------------------------------------------ Timing traces
+// r[impl cluster.trace]
+
+/// One timed span of a `verify` or `test --affected` run: a target that was
+/// checked or run (`cat` "target"), or a phase of the run itself (`cat`
+/// "phase": discover, select, digests). Times are wall-clock ms; `cpu_ms` is
+/// the user+system time of the target's processes (-1 when not measured).
+struct BgSpan {
+    name: str,
+    cat: str,
+    start_ms: int,
+    end_ms: int,
+    cpu_ms: int,
+    cached: bool,
+    status: str,
+    deps: [str],
+}
+
+/// The serial dependency chain with the largest summed duration among the
+/// traced targets, Buck2's critical path: no scheduler could finish the run
+/// sooner than this chain, so it is the part worth making faster. Spans
+/// come in execution order, which is a topological order.
+#[scans]
+fn bg_critical_path(spans: [BgSpan]) -> ([str], int) {
+    let best: {int} = dict::new();
+    let prev: {str} = dict::new();
+    let top = "";
+    let top_ms = -1;
+    for s in spans {
+        if s.cat != "target" {
+            continue;
+        }
+        let dur = s.end_ms - s.start_ms;
+        let b = 0;
+        let p = "";
+        for d in s.deps {
+            let bd = best.get(d) ?? -1;
+            if bd > b || (bd >= 0 && p == "" && bd == b) {
+                b = bd;
+                p = d;
+            }
+        }
+        best[s.name] = b + dur;
+        if p != "" {
+            prev[s.name] = p;
+        }
+        if b + dur > top_ms {
+            top_ms = b + dur;
+            top = s.name;
+        }
+    }
+    let chain: [str] = [];
+    let cur = top;
+    while cur != "" {
+        chain.push(cur);
+        cur = prev.get(cur) ?? "";
+    }
+    let out: [str] = [];
+    let i = chain.len() - 1;
+    while i >= 0 {
+        out.push(chain[i]);
+        i -= 1;
+    }
+    return (out, if top_ms < 0 { 0 } else { top_ms });
+}
+
+fn bg_pad(s: str, width: int) -> str {
+    let out = s;
+    while out.len() < width {
+        out = out + " ";
+    }
+    return out;
+}
+
+fn bg_secs(ms: int) -> str {
+    return f"{(ms * 1.0 / 1000.0).format(2)} s";
+}
+
+/// The `--trace` / `--timing` summary: wall vs target vs CPU time, cache hit
+/// rate, the slowest targets, and the critical path.
+#[scans]
+fn bg_trace_summary(spans: [BgSpan], wall_ms: int, top_n: int) -> str {
+    let lines: [str] = [];
+    let targets: [BgSpan] = [];
+    let target_ms = 0;
+    let cpu_ms = 0;
+    let cpu_known = 0;
+    let cached_n = 0;
+    let ran_n = 0;
+    for s in spans {
+        if s.cat == "target" {
+            targets.push(s);
+            target_ms += s.end_ms - s.start_ms;
+            if s.cpu_ms >= 0 {
+                cpu_ms += s.cpu_ms;
+                cpu_known += 1;
+            }
+            if s.cached {
+                cached_n += 1;
+            } else if s.status == "passed" || s.status == "failed" {
+                ran_n += 1;
+            }
+        }
+    }
+    let checked = cached_n + ran_n;
+    let hit = if checked > 0 { (cached_n * 100.0 / checked).format(0) } else { "-" };
+    lines.push(f"timing: wall {bg_secs(wall_ms)}, targets {bg_secs(target_ms)}, cpu {if cpu_known > 0 { bg_secs(cpu_ms) } else { "-" }} ({cpu_known} measured), cache hits {cached_n}/{checked} ({hit}%)");
+    for s in spans {
+        if s.cat == "phase" {
+            lines.push(f"  phase   {bg_pad(s.name, 30)} {bg_secs(s.end_ms - s.start_ms)}");
+        }
+    }
+    let sorted = targets.sorted_by(|a| 0 - (a.end_ms - a.start_ms));
+    let shown = 0;
+    if sorted.len() > 0 {
+        lines.push(f"slowest targets:");
+    }
+    for s in sorted {
+        if shown >= top_n {
+            break;
+        }
+        let cpu = if s.cpu_ms >= 0 { f", cpu {bg_secs(s.cpu_ms)}" } else { "" };
+        lines.push(f"  {bg_pad(bg_secs(s.end_ms - s.start_ms), 9)} {bg_pad(s.name, 30)} {s.status}{cpu}");
+        shown += 1;
+    }
+    let (chain, cp_ms) = bg_critical_path(spans);
+    if chain.len() > 0 {
+        let par = if cp_ms > 0 { (target_ms * 1.0 / cp_ms).format(1) } else { "-" };
+        lines.push(f"critical path: {bg_secs(cp_ms)} over {chain.len()} target(s) (target time / critical path = {par}x):");
+        lines.push(f"  {chain.join(" -> ")}");
+    }
+    return lines.join("\n");
+}
+
+/// A Chrome `trace_event` document (the JSON object format) for the spans,
+/// loadable in chrome://tracing and Perfetto. Thread 1 holds the phases,
+/// thread 2 every target in run order, and thread 3 the critical path again,
+/// so the chain that set the floor reads as one row.
+#[scans]
+fn bg_trace_json(spans: [BgSpan], wall_ms: int, meta: {str}) -> str! {
+    let t0 = -1;
+    for s in spans {
+        if t0 < 0 || s.start_ms < t0 {
+            t0 = s.start_ms;
+        }
+    }
+    let (chain, cp_ms) = bg_critical_path(spans);
+    let on_cp: {bool} = dict::new();
+    for c in chain {
+        on_cp[c] = true;
+    }
+    let evs: [Value] = [];
+    for (tid, label) in [(1, "phases"), (2, "targets"), (3, "critical path")] {
+        let m: {Value} = dict::new();
+        m["name"] = Value::String("thread_name");
+        m["ph"] = Value::String("M");
+        m["pid"] = Value::Number(1.0);
+        m["tid"] = Value::Number(tid * 1.0);
+        let a: {Value} = dict::new();
+        a["name"] = Value::String(label);
+        m["args"] = Value::Object(a);
+        evs.push(Value::Object(m));
+    }
+    for s in spans {
+        let tids = if s.cat == "phase" { [1] } else if s.name in on_cp { [2, 3] } else { [2] };
+        for tid in tids {
+            let e: {Value} = dict::new();
+            e["name"] = Value::String(s.name);
+            e["cat"] = Value::String(if s.cat == "phase" { "phase" } else if s.cached { "cached" } else { s.status });
+            e["ph"] = Value::String("X");
+            e["ts"] = Value::Number((s.start_ms - t0) * 1000.0);
+            e["dur"] = Value::Number((s.end_ms - s.start_ms) * 1000.0);
+            e["pid"] = Value::Number(1.0);
+            e["tid"] = Value::Number(tid * 1.0);
+            let a: {Value} = dict::new();
+            a["status"] = Value::String(s.status);
+            a["cached"] = Value::Bool(s.cached);
+            a["duration_ms"] = Value::Number((s.end_ms - s.start_ms) * 1.0);
+            if s.cpu_ms >= 0 {
+                a["cpu_ms"] = Value::Number(s.cpu_ms * 1.0);
+            }
+            let deps: [Value] = [];
+            for d in s.deps {
+                deps.push(Value::String(d));
+            }
+            a["deps"] = Value::Array(deps);
+            e["args"] = Value::Object(a);
+            evs.push(Value::Object(e));
+        }
+    }
+    let other: {Value} = dict::new();
+    for k in meta.keys() {
+        other[k] = Value::String(meta[k]!);
+    }
+    other["wall_ms"] = Value::String(f"{wall_ms}");
+    other["critical_path_ms"] = Value::String(f"{cp_ms}");
+    other["critical_path"] = Value::String(chain.join(" -> "));
+    let d: {Value} = dict::new();
+    d["traceEvents"] = Value::Array(evs);
+    d["displayTimeUnit"] = Value::String("ms");
+    d["otherData"] = Value::Object(other);
+    return parse::to_json(Value::Object(d));
+}
+
+/// The trace file a run writes when no `--trace PATH` names one.
+fn bg_default_trace_path(root: str) -> str {
+    return bg_join(root, ".memex-cache/traces/last-trace.json");
+}
+
+/// Write the trace JSON to `path` (making its folder). Returns an error
+/// string, empty on success.
+fn bg_write_trace(path: str, spans: [BgSpan], wall_ms: int, meta: {str}) -> str {
+    let body = bg_trace_json(spans, wall_ms, meta) absolve |_bad| "";
+    if body == "" {
+        return "trace JSON did not serialize";
+    }
+    fs::make_dir(bg_dirname(path)) absolve |_exists| {};
+    let werr = "";
+    fs::write(path, body) absolve |err| {
+        werr = f"{err}";
+    };
+    return werr;
+}
+
+/// User+system seconds of a shell's waited-for children, from the second
+/// line of the `times` builtin (`0m1.25s 0m0.40s`), in ms; -1 if unreadable.
+#[scans]
+fn bg_parse_times(raw: str) -> int {
+    let lines = bg_split_nonempty(raw, "\n");
+    if lines.len() < 2 {
+        return -1;
+    }
+    let total = 0.0;
+    for part in bg_split_nonempty(lines[1].trim(), " ") {
+        let caps = re"^(\d+)m([\d.]+)s$".captures(part.trim());
+        if caps.len() < 3 {
+            return -1;
+        }
+        let mins = (parse::from_json(caps[1]) absolve |_| Value::Null).float_or(-1.0);
+        let secs = (parse::from_json(caps[2]) absolve |_| Value::Null).float_or(-1.0);
+        if mins < 0.0 || secs < 0.0 {
+            return -1;
+        }
+        total += mins * 60.0 + secs;
+    }
+    return (total * 1000.0).round().to_int();
+}
+
+check bg_parse_times("0m0.01s 0m0.02s\n1m2.500s 0m0.500s\n") == 63000
+
+// A diamond a -> {b, c} -> d where b is the slow side: the critical path is
+// a -> b -> d (100 + 300 + 50 ms), and c (cached) is off it.
+let _tr_spans = [
+    BgSpan { name = "discover", cat = "phase", start_ms = 0, end_ms = 10, cpu_ms = -1, cached = false, status = "phase", deps = [] },
+    BgSpan { name = "a", cat = "target", start_ms = 10, end_ms = 110, cpu_ms = 80, cached = false, status = "passed", deps = [] },
+    BgSpan { name = "b", cat = "target", start_ms = 110, end_ms = 410, cpu_ms = 250, cached = false, status = "passed", deps = ["a"] },
+    BgSpan { name = "c", cat = "target", start_ms = 410, end_ms = 420, cpu_ms = -1, cached = true, status = "cached", deps = ["a"] },
+    BgSpan { name = "d", cat = "target", start_ms = 420, end_ms = 470, cpu_ms = 40, cached = false, status = "passed", deps = ["b", "c"] },
+];
+check bg_critical_path(_tr_spans).0 == ["a", "b", "d"]
+check bg_critical_path(_tr_spans).1 == 450
+check bg_critical_path([]).0.len() == 0
+check bg_trace_summary(_tr_spans, 470, 2).contains("critical path: 0.45 s over 3 target(s)")
+check bg_trace_summary(_tr_spans, 470, 2).contains("a -> b -> d")
+check bg_trace_summary(_tr_spans, 470, 2).contains("cache hits 1/4 (25%)")
+check bg_trace_summary(_tr_spans, 470, 2).contains("cpu 0.37 s (3 measured)")
+let _tr_doc = parse::from_json(bg_trace_json(_tr_spans, 470, {:}) absolve |_bad| "{}") absolve |_bad| Value::Null;
+let _tr_events = _tr_doc.get("traceEvents").as_array() ?? [];
+// 3 thread names + 5 spans + the 3 critical-path targets again on thread 3
+check _tr_events.len() == 11
+check _tr_doc.get("otherData").get("critical_path").str_or("") == "a -> b -> d"
+check _tr_events[4].get("ph").str_or("") == "X" && _tr_events[4].get("ts").float_or(-1.0) == 10000.0 && _tr_events[4].get("dur").float_or(-1.0) == 100000.0
+check bg_parse_times("garbage") == -1
+
+// ------------------------------------------------------------------ Opt-in extensions
+
+/// Names of the opt-in extension targets (the `opt_in_extensions` table of
+/// `tools/memex-cli.memex`). A default build does not rebuild a stale one
+/// that already has outputs; see `bg_extension_skip`.
+#[scans]
+fn bg_is_extension(name: str, exts: [str]) -> bool {
+    for e in exts {
+        if name == e || name.starts_with(e + "-") {
+            return true;
+        }
+    }
+    return false;
+}
+
+check bg_is_extension("py-wasm", ["py-wasm", "nu-wasm"])
+check bg_is_extension("py-wasm-release", ["py-wasm"])
+check !bg_is_extension("typeset-wasm", ["py-wasm", "nu-wasm"])
+
+/// Whether every declared output of `t` exists (stale or not).
+#[scans]
+fn bg_outputs_present(root: str, t: BuildTarget) -> bool {
+    let specs = bg_split_nonempty(t.outputs, ";");
+    if specs.len() == 0 {
+        return false;
+    }
+    for spec in specs {
+        let (ok, _, _) = bg_collect_output_files(root, spec);
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ ARTIFACT.json + CoW artifact cache
+
+#[scans]
+fn bg_is_gen_output(path: str) -> bool {
+    return path.ends_with(".gen.ts") || path.ends_with(".gen.svelte.ts") || path.ends_with(".gen.svelte") || path.ends_with(".gen.test.ts");
+}
+
+/// Mirror `host/tsgen/src/batch.rs::discover` to compute the exact repo-relative
+/// `.gen.*` outputs expected from `host/web/{rules,nina,components,stores}/**/*.lina`.
+#[scans]
+fn bg_expected_tsgen_outputs(root: str, web_rel: str) -> [str] {
+    let rnorm = bg_norm(root);
+    let wrel = bg_norm(web_rel);
+    let specs: [(str, str, str, str, bool)] = [
+        (f"{wrel}/rules", f"{wrel}/src", f"{wrel}/test", ".gen.ts", true),
+        (f"{wrel}/memex", f"{wrel}/src", f"{wrel}/test", ".gen.ts", true),
+        (f"{wrel}/components", f"{wrel}/src", "", ".gen.svelte", false),
+        (f"{wrel}/stores", f"{wrel}/src/app/state", "", ".gen.svelte.ts", false),
+    ];
+    let seen: {bool} = dict::new();
+    let out: [str] = [];
+    let named_shims: {bool} = dict::new();
+    let default_shims: [str] = [];
+    for sp in specs {
+        let (src_rel, out_rel, test_rel, out_ext, is_rule) = sp;
+        let src_abs = bg_join(rnorm, src_rel);
+        if !fs::is_dir(src_abs) {
+            continue;
+        }
+        let prefix = f"{src_rel}/";
+        for p in bg_walk_files(src_abs, false, true).sorted() {
+            if !p.ends_with(".lina") {
+                continue;
+            }
+            let rel = bg_rel(rnorm, p);
+            if !rel.starts_with(prefix) || rel == f"{wrel}/memex/js-globals.lina" {
+                // js-globals.lina holds the ambient stubs tsgen preloads; it ejects nothing
+                continue;
+            }
+            let sub = rel[prefix.len()..];
+            if !sub.ends_with(".lina") {
+                continue;
+            }
+            let stem = sub.strip_suffix(".lina") ?? (sub.strip_suffix(".mimas") ?? sub);
+            let mod_rel = if is_rule && stem.ends_with(".svelte") {
+                f"{out_rel}/{stem[0..stem.len() - 7]}.gen.svelte.ts"
+            } else {
+                f"{out_rel}/{stem}{out_ext}"
+            };
+            if !(mod_rel in seen) {
+                seen[mod_rel] = true;
+                out.push(mod_rel);
+            }
+            let raw = fs::read(p) absolve |_| "";
+            if out_ext != ".gen.svelte" {
+                let ask = bg_tsgen_shim_ask(raw);
+                if ask != "none" {
+                    let mod_dir = bg_dirname(mod_rel);
+                    if ask != "" {
+                        named_shims[f"{mod_dir}/{ask}"] = true;
+                    } else {
+                        let mod_base = bg_basename(mod_rel);
+                        let plain = if mod_base.ends_with(".gen.svelte.ts") {
+                            f"{mod_base[0..mod_base.len() - 14]}.svelte.ts"
+                        } else {
+                            f"{mod_base[0..mod_base.len() - 7]}.ts"
+                        };
+                        default_shims.push(f"{mod_dir}/{plain}");
+                    }
+                }
+            }
+            if test_rel != "" {
+                let has_check = false;
+                for line in raw.lines() {
+                    if line.trim().starts_with("check ") {
+                        has_check = true;
+                        break;
+                    }
+                }
+                if has_check {
+                    let t_rel = f"{test_rel}/{stem}.gen.test.ts";
+                    if !(t_rel in seen) {
+                        seen[t_rel] = true;
+                        out.push(t_rel);
+                    }
+                }
+            }
+        }
+    }
+    // Tests-only files: `checks/**/x.test.lina` ejects to
+    // `test/**/x.gen.test.ts` (host/tsgen/src/batch.rs, collect_tests_only).
+    let checks_rel = f"{wrel}/checks";
+    let checks_abs = bg_join(rnorm, checks_rel);
+    if fs::is_dir(checks_abs) {
+        for p in bg_walk_files(checks_abs, false, true).sorted() {
+            if !p.ends_with(".test.lina") {
+                continue;
+            }
+            let rel = bg_rel(rnorm, p);
+            if rel.starts_with(f"{checks_rel}/") {
+                let sub = rel[checks_rel.len() + 1..rel.len() - 10];
+                let t_rel = f"{wrel}/test/{sub}.gen.test.ts";
+                if !(t_rel in seen) {
+                    seen[t_rel] = true;
+                    out.push(t_rel);
+                }
+            }
+        }
+    }
+    // Import shims (mirror `host/tsgen/src/batch.rs::plan_shims`): a named
+    // `// tsgen-shim:` path wins over the same path as another module's default.
+    let shim_count = 0;
+    for sh in named_shims.keys() {
+        if !(sh in seen) {
+            seen[sh] = true;
+            out.push(sh);
+            shim_count += 1;
+        }
+    }
+    for sh in default_shims {
+        if !(sh in seen) {
+            seen[sh] = true;
+            out.push(sh);
+            shim_count += 1;
+        }
+    }
+    if shim_count > 0 {
+        out.push(f"{wrel}/src/.gitignore");
+    }
+    return out.sorted();
+}
+
+/// A `.lina` source's `// tsgen-shim:` request: "" (default path), "none",
+/// or a file name next to the module.
+#[scans]
+fn bg_tsgen_shim_ask(raw: str) -> str {
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("// tsgen-shim:") {
+            return t[14..].trim();
+        }
+    }
+    return "";
+}
+
+#[scans]
+fn bg_manifest_path_for_output(root: str, spec: str) -> str! {
+    if spec.starts_with("wasm-pkg:") {
+        let rel_wasm = spec[9..].trim();
+        return bg_join(bg_dirname(bg_join(root, rel_wasm)), "ARTIFACT.json");
+    }
+    if spec.starts_with("tsgen-outputs:") {
+        let rel_web = spec[14..].trim();
+        return bg_join(bg_join(root, rel_web), ".tsgen-outputs.ARTIFACT.json");
+    }
+    if spec.starts_with("dir:") {
+        let rel_dir = spec[4..].trim();
+        return bg_join(bg_join(root, rel_dir), "ARTIFACT.json");
+    }
+    if spec.starts_with("file:") {
+        let rel_file = spec[5..].trim();
+        return f"{bg_join(root, rel_file)}.ARTIFACT.json";
+    }
+    raise t"unsupported output spec: {spec}";
+}
+
+#[scans]
+fn bg_collect_output_files(root: str, spec: str) -> (bool, str, [str]) {
+    if spec.starts_with("wasm-pkg:") {
+        let rel_wasm = spec[9..].trim();
+        let abs_wasm = bg_join(root, rel_wasm);
+        if !fs::is_file(abs_wasm) {
+            return (false, f"{rel_wasm} missing", []);
+        }
+        let pkg_dir = bg_dirname(abs_wasm);
+        let all = bg_walk_files(pkg_dir, false, false);
+        let files: [str] = [];
+        for f in all {
+            if bg_basename(f) != "ARTIFACT.json" {
+                files.push(f);
+            }
+        }
+        return (true, "", files.sorted());
+    }
+    if spec.starts_with("tsgen-outputs:") {
+        let rel_web = spec[14..].trim();
+        let expected = bg_expected_tsgen_outputs(root, rel_web);
+        if expected.len() == 0 {
+            return (false, f"no .lina ejection sources under {rel_web}", []);
+        }
+        let expected_set: {bool} = dict::new();
+        let files: [str] = [];
+        for rel in expected {
+            expected_set[rel] = true;
+            let abs = bg_join(root, rel);
+            if !fs::is_file(abs) {
+                return (false, f"ejected output missing: {rel}", []);
+            }
+            files.push(abs);
+        }
+        for sub in ["src", "test"] {
+            let sub_dir = bg_join(bg_join(root, rel_web), sub);
+            for p in bg_walk_files(sub_dir, false, true) {
+                if bg_is_gen_output(p) {
+                    let rel = bg_rel(root, p);
+                    if !(rel in expected_set) {
+                        return (false, f"orphaned ejected output: {rel}", []);
+                    }
+                }
+            }
+        }
+        return (true, "", files.sorted());
+    }
+    if spec.starts_with("dir:") {
+        let rel_dir = spec[4..].trim();
+        let abs_dir = bg_join(root, rel_dir);
+        if !fs::is_dir(abs_dir) {
+            return (false, f"output dir missing: {rel_dir}", []);
+        }
+        let all = bg_walk_files(abs_dir, false, false);
+        let files: [str] = [];
+        for f in all {
+            if bg_basename(f) != "ARTIFACT.json" {
+                files.push(f);
+            }
+        }
+        return (true, "", files.sorted());
+    }
+    if spec.starts_with("file:") {
+        let rel_file = spec[5..].trim();
+        let abs_file = bg_join(root, rel_file);
+        if !fs::is_file(abs_file) {
+            return (false, f"output file missing: {rel_file}", []);
+        }
+        return (true, "", [abs_file]);
+    }
+    return (false, f"invalid output spec: {spec}", []);
+}
+
+#[scans]
+fn bg_hash_output_file(abs_path: str) -> str {
+    return fs::sha256_manifest([""], [bg_norm(abs_path)]) absolve |_| "";
+}
+
+/// The ARTIFACT.json errors of one package dir: an empty list when the manifest is
+/// absent or every declared output exists with its recorded digest.
+#[scans]
+fn bg_verify_pkg_errors(root: str, pkg_dir: str) -> [Value] {
+    let mpath = bg_join(pkg_dir, "ARTIFACT.json");
+    let errs: [Value] = [];
+    if !fs::is_file(mpath) {
+        return errs;
+    }
+    let manifest = parse::from_json(fs::read(mpath) absolve |_| "") absolve |_| Value::Null;
+    if manifest.as_dict() == null || manifest.get("schema").str_or("") != "nina-artifact-v1" {
+        errs.push(Value::String("ARTIFACT.json is malformed"));
+        return errs;
+    }
+    match manifest.get("outputs").as_dict() {
+        null => { errs.push(Value::String("ARTIFACT.json has no outputs")); },
+        od => {
+            for rel_p in od!.keys() {
+                let expected = od![rel_p]!.str_or("");
+                let abs_p = bg_join(root, rel_p);
+                if !fs::is_file(abs_p) {
+                    errs.push(Value::String(f"ARTIFACT.json output missing: {rel_p}"));
+                } else if bg_hash_output_file(abs_p) != expected {
+                    errs.push(Value::String(f"ARTIFACT.json output digest mismatch: {rel_p}"));
+                }
+            }
+        },
+    }
+    errs
+}
+
+#[scans]
+fn bg_infer_profile_features(root: str, t: BuildTarget) -> (str, str) {
+    let cmd = t.cmd;
+    let profile = "default";
+    if cmd.contains("--release") || cmd.contains(" release") {
+        profile = "release";
+    } else if cmd.contains("fastwasm") || cmd.contains(" fast") {
+        profile = "fastwasm";
+    } else if cmd.contains("devwasm") || cmd.contains("wasm.sh") || cmd.contains("wasm-mls.sh") {
+        profile = "devwasm";
+    } else if cmd.contains("--dev") || cmd.contains(" dev") {
+        profile = "dev";
+    }
+    for spec in bg_split_nonempty(t.outputs, ";") {
+        if spec.starts_with("wasm-pkg:") {
+            let pfile = bg_join(bg_dirname(bg_join(root, spec[9..].trim())), "PROFILE");
+            if fs::is_file(pfile) {
+                let p = (fs::read(pfile) absolve |_| "").trim();
+                if p != "" {
+                    profile = p;
+                }
+            }
+        }
+    }
+    let feats: [str] = [];
+    if cmd.contains("--no-default-features") {
+        feats.push("no-default-features");
+    }
+    let fcaps = re"--features\s+([^\s]+)".captures_all(cmd);
+    for fc in fcaps {
+        if fc.len() >= 2 {
+            feats.push(fc[1]);
+        }
+    }
+    let feat_str = if feats.len() > 0 { feats.join(",") } else { "default" };
+    return (profile, feat_str);
+}
+
+#[scans]
+fn bg_cow_copy_file(src: str, dst: str) -> ()! {
+    fs::make_dir(bg_dirname(dst))?;
+    let rc = process::run_attached(
+        "sh",
+        ["-c", "rm -f \"$2\" && (cp -c \"$1\" \"$2\" 2>/dev/null || cp -p \"$1\" \"$2\")", "_", src, dst],
+    )?;
+    if rc != 0 {
+        raise t"CoW file copy failed: {src} -> {dst}";
+    }
+    return;
+}
+
+/// Fast batch copy from a tree that holds ONLY cached artifact files into `dst_root`
+/// (single `cp -cfR` APFS CoW call — materializes 500+ `.gen.*` files in ~15ms).
+#[scans]
+fn bg_cow_materialize_tree(src_root: str, dst_root: str) -> ()! {
+    fs::make_dir(dst_root)?;
+    let rc = process::run_attached(
+        "sh",
+        ["-c", "cp -cfR \"$1/.\" \"$2/\" 2>/dev/null || cp -pfR \"$1/.\" \"$2/\"", "_", src_root, dst_root],
+    )?;
+    if rc != 0 {
+        raise t"CoW tree materialize failed: {src_root} -> {dst_root}";
+    }
+    return;
+}
+
+/// Fast batch copy of a specific list of `rel_paths` from `src_root` into `dst_root`
+/// (single `tar` pipeline — stages 500+ `.gen.*` files in ~25ms instead of 500 forks).
+#[scans]
+fn bg_stage_files_batch(src_root: str, dst_root: str, rel_paths: [str], list_file: str) -> ()! {
+    fs::make_dir(dst_root)?;
+    fs::write(list_file, f"{rel_paths.join("\n")}\n")?;
+    let rc = process::run_attached(
+        "sh",
+        ["-c", "tar -C \"$1\" -T \"$3\" -cf - | tar -C \"$2\" -xf -", "_", src_root, dst_root, list_file],
+    )?;
+    let _ = process::run("rm", ["-f", list_file]) absolve |_| "";
+    if rc != 0 {
+        raise t"batch artifact stage failed ({rel_paths.len()} files)";
+    }
+    return;
+}
+
+/// Strictly verify on-disk `ARTIFACT.json` coherence manifest AND every output
+/// file's SHA-256 against `digest`. Never short-circuits on `SOURCES` or existence.
+#[scans]
+fn bg_verify_target_artifacts(root: str, t: BuildTarget, digest: str) -> (bool, bool, str) {
+    let specs = bg_split_nonempty(t.outputs, ";");
+    if specs.len() == 0 {
+        return (false, true, "");
+    }
+    for spec in specs {
+        let (cok, creason, _) = bg_collect_output_files(root, spec);
+        if !cok {
+            return (true, false, creason);
+        }
+        let mpath = bg_manifest_path_for_output(root, spec) absolve |err| f"ERROR:{err}";
+        if mpath.starts_with("ERROR:") {
+            return (true, false, mpath);
+        }
+        if !fs::is_file(mpath) {
+            return (true, false, f"ARTIFACT.json missing ({bg_rel(root, mpath)})");
+        }
+        let raw = fs::read(mpath) absolve |_| "";
+        let manifest = parse::from_json(raw) absolve |_| Value::Null;
+        if manifest.as_dict() == null {
+            return (true, false, f"ARTIFACT.json unreadable ({bg_rel(root, mpath)})");
+        }
+        if manifest.get("schema").str_or("") != "nina-artifact-v1" {
+            return (true, false, "ARTIFACT.json schema mismatch");
+        }
+        let mt = manifest.get("target").str_or("");
+        if mt != t.name {
+            return (true, false, f"ARTIFACT.json target mismatch ({mt} != {t.name})");
+        }
+        let md = manifest.get("action_digest").str_or("");
+        if md != digest {
+            let md_s = if md.len() >= 12 { md[0..12] } else { md };
+            let d_s = if digest.len() >= 12 { digest[0..12] } else { digest };
+            return (true, false, f"ARTIFACT.json digest stale ({md_s} != {d_s})");
+        }
+        let outs_dict_opt = manifest.get("outputs").as_dict();
+        match outs_dict_opt {
+            null => {
+                return (true, false, "ARTIFACT.json has no recorded outputs");
+            },
+            outs_dict => {
+                let keys = outs_dict!.keys();
+                if keys.len() == 0 {
+                    return (true, false, "ARTIFACT.json has no recorded outputs");
+                }
+                for rel_path in keys {
+                    let expected_sha = outs_dict![rel_path]!.str_or("");
+                    let abs = bg_join(root, rel_path);
+                    if !fs::is_file(abs) {
+                        return (true, false, f"output missing: {rel_path}");
+                    }
+                    let actual_sha = bg_hash_output_file(abs);
+                    if actual_sha == "" || actual_sha != expected_sha {
+                        return (true, false, f"output digest mismatch: {rel_path}");
+                    }
+                }
+            },
+        }
+    }
+    return (true, true, "ARTIFACT.json verified");
+}
+
+/// Materialize exact outputs from `<cache_dir>/artifacts/<digest>/` via APFS CoW.
+#[scans]
+fn bg_materialize_target_artifacts(root: str, cache_dir: str, t: BuildTarget, digest: str) -> (bool, str) {
+    let specs = bg_split_nonempty(t.outputs, ";");
+    if specs.len() == 0 {
+        return (false, "no outputs");
+    }
+    let slot_dir = bg_join(cache_dir, f"artifacts/{digest}");
+    let bundle_path = bg_join(slot_dir, "BUNDLE_ARTIFACT.json");
+    if !fs::is_file(bundle_path) {
+        return (false, "artifact cache miss");
+    }
+    let bundle = parse::from_json(fs::read(bundle_path) absolve |_| "") absolve |_| Value::Null;
+    if bundle.as_dict() == null {
+        return (false, "corrupt artifact cache manifest");
+    }
+    if bundle.get("schema").str_or("") != "nina-artifact-v1" || bundle.get("action_digest").str_or("") != digest || bundle.get("target").str_or("") != t.name {
+        return (false, "artifact cache key mismatch");
+    }
+    let outs_opt = bundle.get("outputs").as_dict();
+    let outs_dict = match outs_opt {
+        null => {
+            return (false, "empty artifact cache entry");
+        },
+        d => d!,
+    };
+    let keys = outs_dict.keys();
+    if keys.len() == 0 {
+        return (false, "empty artifact cache entry");
+    }
+    // Verify every cached file SHA-256 before touching worktree
+    for rel_path in keys {
+        let expected = outs_dict[rel_path]!.str_or("");
+        let cached_file = bg_join(slot_dir, f"files/{rel_path}");
+        if !fs::is_file(cached_file) {
+            return (false, f"cached file missing: {rel_path}");
+        }
+        if bg_hash_output_file(cached_file) != expected {
+            return (false, f"cached file corrupt: {rel_path}");
+        }
+    }
+    // Copy into worktree via APFS CoW (single-process `cp -cfR` when > 8 files)
+    if keys.len() > 8 {
+        let copy_err = "";
+        bg_cow_materialize_tree(bg_join(slot_dir, "files"), root) absolve |err| {
+            copy_err = f"{err}";
+        };
+        if copy_err != "" {
+            return (false, copy_err);
+        }
+    } else {
+        for rel_path in keys {
+            let cached_file = bg_join(slot_dir, f"files/{rel_path}");
+            let dst_file = bg_join(root, rel_path);
+            let copy_err = "";
+            bg_cow_copy_file(cached_file, dst_file) absolve |err| {
+                copy_err = f"{err}";
+            };
+            if copy_err != "" {
+                return (false, copy_err);
+            }
+        }
+    }
+    // Write local ARTIFACT.json manifests
+    let manifests_val = bundle.get("manifests");
+    for spec in specs {
+        let mpath = bg_manifest_path_for_output(root, spec) absolve |_| "";
+        if mpath == "" {
+            continue;
+        }
+        let per_spec = manifests_val.get(spec);
+        if per_spec.as_dict() != null {
+            fs::make_dir(bg_dirname(mpath)) absolve |_best_effort| {};
+            let body = parse::to_json(per_spec) absolve |_| "";
+            if body != "" {
+                fs::write(mpath, f"{body}\n") absolve |_best_effort| {};
+            }
+        }
+    }
+    let (_, ok, reason) = bg_verify_target_artifacts(root, t, digest);
+    if !ok {
+        return (false, f"post-materialize verify failed: {reason}");
+    }
+    return (true, "materialized from artifact cache (CoW)");
+}
+
+/// After an artifact-producing target exits 0, verify EVERY declared output exists
+/// on disk, write local `<out>/ARTIFACT.json`, and store an immutable CoW slot in
+/// `<cache_dir>/artifacts/<digest>/`.
+#[scans]
+fn bg_record_and_cache_artifacts(ctx: BgCtx, root: str, cache_dir: str, t: BuildTarget, digest: str) -> (bool, str) {
+    let specs = bg_split_nonempty(t.outputs, ";");
+    if specs.len() == 0 {
+        return (true, "");
+    }
+    let tc_val = bg_toolchain_obj(ctx, t, root);
+    let (profile, features) = bg_infer_profile_features(root, t);
+    let git_head = (process::run("git", ["-C", root, "rev-parse", "--short", "HEAD"]) absolve |_| "nogit").trim();
+    if git_head == "" {
+        git_head = "nogit";
+    }
+    let built_at = (process::run("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"]) absolve |_| "unknown").trim();
+
+    let all_outputs: {Value} = dict::new();
+    let manifests_by_spec: {Value} = dict::new();
+
+    for spec in specs {
+        let (cok, creason, files) = bg_collect_output_files(root, spec);
+        if !cok {
+            return (false, f"declared output not produced by '{t.name}': {creason}");
+        }
+        let spec_outputs: {Value} = dict::new();
+        for abs in files {
+            let rel = bg_rel(root, abs);
+            let sha = bg_hash_output_file(abs);
+            spec_outputs[rel] = Value::String(sha);
+            all_outputs[rel] = Value::String(sha);
+        }
+        let md: {Value} = dict::new();
+        md["schema"] = Value::String("nina-artifact-v1");
+        md["target"] = Value::String(t.name);
+        md["action_digest"] = Value::String(digest);
+        md["profile"] = Value::String(profile);
+        md["features"] = Value::String(features);
+        md["toolchain"] = tc_val;
+        md["git_head"] = Value::String(git_head);
+        md["built_at"] = Value::String(built_at);
+        md["outputs"] = Value::Object(spec_outputs);
+        let mval = Value::Object(md);
+        let mpath = bg_manifest_path_for_output(root, spec) absolve |err| f"ERROR:{err}";
+        if mpath.starts_with("ERROR:") {
+            return (false, mpath);
+        }
+        fs::make_dir(bg_dirname(mpath)) absolve |_best_effort| {};
+        let body = parse::to_json(mval) absolve |_| "";
+        if body == "" {
+            return (false, "failed to serialize ARTIFACT.json");
+        }
+        let werr = "";
+        fs::write(mpath, f"{body}\n") absolve |err| {
+            werr = f"{err}";
+        };
+        if werr != "" {
+            return (false, werr);
+        }
+        manifests_by_spec[spec] = mval;
+    }
+
+    // Populate digest-addressed CoW artifact cache atomically
+    let artifacts_root = bg_join(cache_dir, "artifacts");
+    fs::make_dir(artifacts_root) absolve |_best_effort| {};
+    let final_slot = bg_join(artifacts_root, digest);
+    if !fs::is_file(bg_join(final_slot, "BUNDLE_ARTIFACT.json")) {
+        let stage_tag = fs::sha256(f"{root}:{digest}:{built_at}")[0..12];
+        let stage_slot = bg_join(artifacts_root, f".stage-{digest[0..16]}-{stage_tag}");
+        let stage_rm = bg_out("rm", ["-rf", stage_slot]);
+        if stage_rm.code != 0 {
+            return (false, f"cannot clear stale stage slot {stage_slot}: {stage_rm.stderr.trim()}");
+        }
+        let stage_files_dir = bg_join(stage_slot, "files");
+        fs::make_dir(stage_files_dir) absolve |_best_effort| {};
+        let out_rels = all_outputs.keys();
+        if out_rels.len() > 8 {
+            let _ = bg_stage_files_batch(root, stage_files_dir, out_rels, bg_join(stage_slot, ".files.lst")) absolve |_| {};
+        } else {
+            for rel in out_rels {
+                let _ = bg_cow_copy_file(bg_join(root, rel), bg_join(stage_files_dir, rel)) absolve |_| {};
+            }
+        }
+        let bd: {Value} = dict::new();
+        bd["schema"] = Value::String("nina-artifact-v1");
+        bd["target"] = Value::String(t.name);
+        bd["action_digest"] = Value::String(digest);
+        bd["profile"] = Value::String(profile);
+        bd["features"] = Value::String(features);
+        bd["toolchain"] = tc_val;
+        bd["git_head"] = Value::String(git_head);
+        bd["built_at"] = Value::String(built_at);
+        bd["outputs"] = Value::Object(all_outputs);
+        bd["manifests"] = Value::Object(manifests_by_spec);
+        let bbody = parse::to_json(Value::Object(bd)) absolve |_| "";
+        fs::write(bg_join(stage_slot, "BUNDLE_ARTIFACT.json"), f"{bbody}\n") absolve |_best_effort| {};
+        let mv_rc = process::run_attached("sh", ["-c", "mv \"$1\" \"$2\" 2>/dev/null || rm -rf \"$1\"", "_", stage_slot, final_slot]) absolve |_| 1;
+        let _ = mv_rc;
+    }
+    return (true, "");
+}
+
+/// Evaluate overall cache state of a target (verdict cache OR ARTIFACT.json + CoW cache).
+#[scans]
+fn bg_eval_target_cache_state(root: str, cache_dir: str, t: BuildTarget, digest: str, materialize: bool) -> BgTargetEval {
+    if t.purity == "bench" {
+        return BgTargetEval { digest, fresh = false, reason = "bench (never cached)", materialized = false };
+    }
+    let specs = bg_split_nonempty(t.outputs, ";");
+    if specs.len() > 0 {
+        let (_, ok, reason) = bg_verify_target_artifacts(root, t, digest);
+        if ok {
+            return BgTargetEval { digest, fresh = true, reason, materialized = false };
+        }
+        if materialize {
+            let (mok, mreason) = bg_materialize_target_artifacts(root, cache_dir, t, digest);
+            if mok {
+                return BgTargetEval { digest, fresh = true, reason = mreason, materialized = true };
+            }
+        } else {
+            let slot_manifest = bg_join(cache_dir, f"artifacts/{digest}/BUNDLE_ARTIFACT.json");
+            if fs::is_file(slot_manifest) {
+                return BgTargetEval { digest, fresh = false, reason = f"{reason} (available in artifact cache)", materialized = false };
+            }
+        }
+        return BgTargetEval { digest, fresh = false, reason, materialized = false };
+    }
+    let cf = bg_join(cache_dir, f"{t.name}-{digest[0..16]}.json");
+    if !fs::is_file(cf) {
+        return BgTargetEval { digest, fresh = false, reason = "no cached verdict", materialized = false };
+    }
+    let v = parse::from_json(fs::read(cf) absolve |_| "") absolve |_| Value::Null;
+    if v.get("ok").bool_or(false) && v.get("digest").str_or("") == digest {
+        return BgTargetEval { digest, fresh = true, reason = "cached ok", materialized = false };
+    }
+    return BgTargetEval { digest, fresh = false, reason = "stale cache entry", materialized = false };
+}
+
+// ------------------------------------------------------------------ Auto-Discovery & Purity Tiers
+
+#[scans]
+fn bg_count_rust_tests(crate_dir: str) -> int {
+    let count = 0;
+    for sub in ["src", "tests"] {
+        for f in bg_walk_files(bg_join(crate_dir, sub), true, true) {
+            let txt = fs::read(f) absolve |_| "";
+            if !txt.contains("#[") || !txt.contains("test") {
+                continue;
+            }
+            let hits = re"#\[(?:tokio::|wasm_bindgen_)?test\b".find_all(txt);
+            count += hits.len();
+        }
+    }
+    return count;
+}
+
+#[scans]
+fn bg_discover_cargo_workspaces(ctx: BgCtx, root: str) -> [(str, Value)] {
+    let rnorm = bg_norm(root);
+    let cands: [str] = [
+        "Cargo.toml",
+        "lina/Cargo.toml",
+        "host/racer/Cargo.toml",
+        "host/voice/Cargo.toml",
+    ];
+    let tools_dir = bg_join(rnorm, "tools");
+    if fs::is_dir(tools_dir) {
+        let lv1 = (fs::list_dir(tools_dir) absolve |_| []).sorted();
+        for e1 in lv1 {
+            let b1 = bg_basename(e1);
+            if !fs::is_dir(e1) || b1.starts_with(".") || b1 == "target" {
+                continue;
+            }
+            let c1 = f"tools/{b1}/Cargo.toml";
+            if fs::is_file(bg_join(rnorm, c1)) {
+                cands.push(c1);
+            }
+            let lv2 = (fs::list_dir(e1) absolve |_| []).sorted();
+            for e2 in lv2 {
+                let b2 = bg_basename(e2);
+                if !fs::is_dir(e2) || b2.starts_with(".") || b2 == "target" {
+                    continue;
+                }
+                let c2 = f"tools/{b1}/{b2}/Cargo.toml";
+                if fs::is_file(bg_join(rnorm, c2)) {
+                    cands.push(c2);
+                }
+            }
+        }
+    }
+    let found: [(str, Value)] = [];
+    for rel in cands {
+        let abs = bg_join(rnorm, rel);
+        if !fs::is_file(abs) {
+            continue;
+        }
+        let meta = bg_load_cargo_metadata(ctx, abs);
+        if meta.as_dict() != null {
+            found.push((rel, meta));
+        }
+    }
+    return found;
+}
+
+#[scans]
+fn bg_map_vite_wasm_aliases(ctx: BgCtx, root: str, targets: [BuildTarget]) -> [BgViteAlias] {
+    let rnorm = bg_norm(root);
+    bg_ensure_vite_aliases(ctx, rnorm);
+    let out: [BgViteAlias] = [];
+    for alias in ctx.vite_wasm.keys().sorted() {
+        let rel_path = ctx.vite_wasm[alias]!;
+        let pkg_dir_rel = if rel_path.ends_with(".js") { bg_dirname(rel_path) } else { rel_path };
+        let producer = "";
+        for t in targets {
+            for o in bg_split_nonempty(t.outputs, ";") {
+                if o.starts_with("wasm-pkg:") && bg_dirname(o[9..].trim()) == pkg_dir_rel {
+                    producer = t.name;
+                    break;
+                }
+            }
+            if producer != "" {
+                break;
+            }
+        }
+        out.push(BgViteAlias { alias, pkg_dir_rel, rel_path, producer });
+    }
+    return out;
+}
+
+#[scans]
+fn bg_web_test_extra_inputs(fname: str) -> [str] {
+    if fname == "featurebook.test.ts" {
+        return ["dir:docs/features"];
+    }
+    if fname == "chapters.test.ts" || fname == "books.test.ts" {
+        return ["dir:host/web/lessons"];
+    }
+    if fname == "bundlecompile.test.ts" {
+        return ["dir:host/web/lessons", "dir:host/web/games", "dir:host/web/evalworld"];
+    }
+    if fname == "e2einput.test.ts" {
+        return ["dir:host/web/e2e"];
+    }
+    if fname == "nu2lit.test.ts" {
+        return ["file:host/web/scripts/nu2lit.lina"];
+    }
+    return [];
+}
+
+/// Merge explicit targets from `tools/memex-cli.memex` with all
+/// auto-discovered targets from authoritative repo manifests.
+#[scans]
+fn bg_discover_targets(ctx: BgCtx, root: str, explicit: [BuildTarget]) -> [BuildTarget] {
+    let rnorm = bg_norm(root);
+    let merged: [BuildTarget] = [];
+    let by_name: {int} = dict::new();
+
+    for t in explicit {
+        let pur = if t.purity == "" { "pure" } else { t.purity };
+        let copy = BuildTarget {
+            name = t.name,
+            kind = t.kind,
+            purity = pur,
+            cwd = t.cwd,
+            lock = t.lock,
+            needs = t.needs,
+            inputs = t.inputs,
+            outputs = t.outputs,
+            deps = t.deps,
+            cmd = t.cmd,
+            summary = t.summary,
+        };
+        by_name[copy.name] = merged.len();
+        merged.push(copy);
+    }
+
+    // 1. Auto-discover release/fast WASM targets (all invoking pure-Lina `tools/memex pkg-build`)
+    let rel_defs: [(str, str, bool, str, str, str, str)] = [
+        ("wasm-release", "host/wasm", true, "file:host/web/scripts/wasm-release.sh;file:host/web/scripts/wasm-strip.sh", "wasm-pkg:host/wasm/pkg/literate_wasm_bg.wasm", "sh scripts/wasm-release.sh", "Build release literate-wasm package with LTO and wasm-opt"),
+        ("mls-wasm-release", "host/mls-wasm", false, "file:host/web/scripts/wasm-mls.sh;file:host/web/scripts/wasm-strip.sh", "wasm-pkg:host/mls-wasm/pkg/literate_mls_wasm_bg.wasm", "sh scripts/wasm-mls.sh release", "Build release literate-mls-wasm OpenMLS package"),
+        ("net-wasm-release", "host/net", false, "file:tools/build-graph.lina", "wasm-pkg:host/net/pkg/literate_net_bg.wasm", "../../tools/memex pkg-build net release", "Build release literate-net WASM package"),
+        ("typeset-wasm-release", "host/typeset-wasm", false, "file:tools/build-graph.lina", "wasm-pkg:host/typeset-wasm/pkg/literate_typeset_wasm_bg.wasm", "../../tools/memex pkg-build typeset release", "Build release literate-typeset-wasm package"),
+        ("nu-wasm-release", "host/nu", false, "file:tools/build-graph.lina", "wasm-pkg:host/nu/pkg/lit_nu_bg.wasm", "../../tools/memex pkg-build nu release", "Build release lit-nu Nushell WASM package"),
+        ("py-wasm-release", "host/py", false, "file:tools/build-graph.lina", "wasm-pkg:host/py/pkg/lit_py_bg.wasm", "../../tools/memex pkg-build py release", "Build release lit-py Python WASM package"),
+        ("racer-wasm-release", "host/racer", false, "file:tools/build-graph.lina", "wasm-pkg:host/racer/pkg/racer_bg.wasm", "../../tools/memex pkg-build racer release", "Build release racer WASM package"),
+    ];
+    for rd in rel_defs {
+        let (rname, rcrate, rs_only, rextra, rout, rcmd, rsum) = rd;
+        if !(rname in by_name) && fs::is_file(bg_join(rnorm, f"{rcrate}/Cargo.toml")) {
+            let prefix = if rs_only { "crate-rs" } else { "crate" };
+            let bt = BuildTarget {
+                name = rname,
+                kind = "build",
+                purity = "pure",
+                cwd = "web",
+                lock = "yes",
+                needs = "wasm;heavy",
+                inputs = f"{prefix}:{rcrate};{rextra}",
+                outputs = rout,
+                deps = "",
+                cmd = rcmd,
+                summary = rsum,
+            };
+            by_name[bt.name] = merged.len();
+            merged.push(bt);
+        }
+    }
+
+    // 2. Auto-wire ALL Vite WASM aliases into web-tsc, web-svelte, web-bundle
+    let vite_map = bg_map_vite_wasm_aliases(ctx, rnorm, merged);
+    let all_vite_producers: [str] = [];
+    let alias_to_producer: {str} = dict::new();
+    for vm in vite_map {
+        if vm.producer != "" {
+            all_vite_producers.push(vm.producer);
+            alias_to_producer[vm.alias] = vm.producer;
+        }
+    }
+    for wname in ["web-tsc", "web-svelte", "web-bundle"] {
+        if wname in by_name {
+            let idx = by_name[wname]!;
+            let cur = merged[idx];
+            let extra_deps: [str] = [];
+            if "tsgen-eject" in by_name {
+                extra_deps.push("tsgen-eject");
+            }
+            for vp in all_vite_producers {
+                extra_deps.push(vp);
+            }
+            merged[idx] = BuildTarget {
+                name = cur.name,
+                kind = cur.kind,
+                purity = cur.purity,
+                cwd = cur.cwd,
+                lock = cur.lock,
+                needs = cur.needs,
+                inputs = bg_append_semi(cur.inputs, ["file:host/web/package-lock.json"]),
+                outputs = cur.outputs,
+                deps = bg_append_semi(cur.deps, extra_deps),
+                cmd = cur.cmd,
+                summary = cur.summary,
+            };
+        }
+    }
+
+    // 3. Auto-discover every Rust crate across root, mimas, standalone host/*, and active tools/*
+    let wasm_only = ["literate-mls-wasm", "literate-typeset-wasm", "literate-cppwasm"];
+    let workspaces = bg_discover_cargo_workspaces(ctx, rnorm);
+    let seen_crate_dirs: {bool} = dict::new();
+
+    for ws_pair in workspaces {
+        let (manifest_rel, meta) = ws_pair;
+        let mflag = if manifest_rel == "Cargo.toml" { "" } else { f" --manifest-path {manifest_rel}" };
+        let pkgs: [Value] = match meta.get("packages") {
+            Value::Array(arr) => arr,
+            _ => [],
+        };
+        for pkg in pkgs {
+            let mp = pkg.get("manifest_path").str_or("");
+            let pname = pkg.get("name").str_or("");
+            if mp == "" || pname == "" {
+                continue;
+            }
+            let crate_abs = bg_dirname(mp);
+            if crate_abs in seen_crate_dirs {
+                continue;
+            }
+            seen_crate_dirs[crate_abs] = true;
+            let crate_rel = bg_rel(rnorm, crate_abs);
+            let test_count = bg_count_rust_tests(crate_abs);
+            let is_bench = crate_rel.contains("/benchmarks/") || pname.contains("bench");
+
+            if is_bench {
+                let tname = f"{pname}-bench";
+                if !(tname in by_name) {
+                    let bt = BuildTarget {
+                        name = tname,
+                        kind = "test",
+                        purity = "bench",
+                        cwd = "root",
+                        lock = "yes",
+                        needs = "rust;heavy",
+                        inputs = f"crate:{crate_rel}",
+                        outputs = "",
+                        deps = "",
+                        cmd = f"cargo check{mflag} -p {pname} --benches",
+                        summary = f"Benchmark crate {pname} (never cached)",
+                    };
+                    by_name[bt.name] = merged.len();
+                    merged.push(bt);
+                }
+            } else if test_count > 0 {
+                let tname = f"{pname}-test";
+                if !(tname in by_name) {
+                    let bt = BuildTarget {
+                        name = tname,
+                        kind = "test",
+                        purity = "pure",
+                        cwd = "root",
+                        lock = "yes",
+                        needs = "rust;heavy",
+                        inputs = f"crate-test:{crate_rel}",
+                        outputs = "",
+                        deps = "",
+                        cmd = f"cargo test{mflag} -p {pname}",
+                        summary = f"Run all {test_count} Rust tests for {pname} ({crate_rel})",
+                    };
+                    by_name[bt.name] = merged.len();
+                    merged.push(bt);
+                }
+            } else {
+                let tname = f"{pname}-check";
+                if !(tname in by_name) {
+                    let is_wo = wasm_only.contains(pname);
+                    let tflag = if is_wo { " --target wasm32-unknown-unknown" } else { "" };
+                    let bt = BuildTarget {
+                        name = tname,
+                        kind = "check",
+                        purity = "pure",
+                        cwd = "root",
+                        lock = "yes",
+                        needs = if is_wo { "wasm;heavy" } else { "rust;heavy" },
+                        inputs = f"crate:{crate_rel}",
+                        outputs = "",
+                        deps = "",
+                        cmd = f"cargo check{mflag} -p {pname}{tflag}",
+                        summary = f"Type-check Rust crate {pname} ({crate_rel})",
+                    };
+                    by_name[bt.name] = merged.len();
+                    merged.push(bt);
+                }
+            }
+        }
+    }
+
+    // 4. Auto-discover every host/web/test/*.test.ts (plus generated *.gen.test.ts
+    // from .lina sources even on a clean tree before tsgen-eject runs), with
+    // fine-grained static TS closures and `tsgen-eject` always wired as a dep.
+    let web_test_dir = bg_join(rnorm, "host/web/test");
+    if fs::is_dir(web_test_dir) {
+        let has_tsgen_eject = "tsgen-eject" in by_name;
+        let test_names_seen: {bool} = dict::new();
+        let test_fnames: [str] = [];
+        for abs_f in (fs::list_dir(web_test_dir) absolve |_| []).sorted() {
+            let fname = bg_basename(abs_f);
+            if !fname.ends_with(".test.ts") || fname == "fold.test.ts" {
+                continue;
+            }
+            if !(fname in test_names_seen) {
+                test_names_seen[fname] = true;
+                test_fnames.push(fname);
+            }
+        }
+        // Include expected `*.gen.test.ts` from `.lina` sources even before materialization.
+        for gen_rel in bg_expected_tsgen_outputs(rnorm, "host/web") {
+            if gen_rel.starts_with("host/web/test/") && gen_rel.ends_with(".gen.test.ts") {
+                let fname = gen_rel[14..];
+                if !fname.contains("/") && !(fname in test_names_seen) {
+                    test_names_seen[fname] = true;
+                    test_fnames.push(fname);
+                }
+            }
+        }
+        for fname in test_fnames.sorted() {
+            let stem = fname[0..fname.len() - 8];
+            let tname = f"web-test:{stem}";
+            if tname in by_name {
+                continue;
+            }
+            let rel_entry = f"host/web/test/{fname}";
+            let abs_f = bg_join(rnorm, rel_entry);
+            let wdeps: [str] = [];
+            if has_tsgen_eject {
+                wdeps.push("tsgen-eject");
+            }
+            if fs::is_file(abs_f) {
+                let (_, wasm_aliases) = bg_resolve_ts_closure(ctx, abs_f, rnorm, false);
+                for wa in wasm_aliases {
+                    if wa in alias_to_producer {
+                        let prod = alias_to_producer[wa]!;
+                        if !wdeps.contains(prod) {
+                            wdeps.push(prod);
+                        }
+                    }
+                }
+            }
+            let in_list: [str] = [f"ts:{rel_entry}"];
+            for ex in bg_web_test_extra_inputs(fname) {
+                in_list.push(ex);
+            }
+            let bt = BuildTarget {
+                name = tname,
+                kind = "test",
+                purity = "pure",
+                cwd = "web",
+                lock = "no",
+                needs = "node",
+                inputs = in_list.join(";"),
+                outputs = "",
+                deps = wdeps.join(";"),
+                cmd = f"node test/{fname}",
+                summary = f"Unit test {fname} (fine-grained TS closure)",
+            };
+            by_name[bt.name] = merged.len();
+            merged.push(bt);
+        }
+    }
+
+    // 5. Auto-discover tools/**/*.test.* and tools/*-check.sh (depth <= 3)
+    let impure_tools = [
+        "tools/build-lock-fairness.test.sh",
+        "tools/machine-governor.test.sh",
+        "tools/checkpage.test.lina",
+    ];
+    let tools_root = bg_join(rnorm, "tools");
+    if fs::is_dir(tools_root) {
+        let tool_files: [str] = [];
+        for p in (fs::walk(tools_root) absolve |_| []).sorted() {
+            if !fs::is_file(p) {
+                continue;
+            }
+            let rel = bg_rel(rnorm, p);
+            let segs = rel.split("/");
+            if segs.len() > 4 {
+                continue;
+            }
+            if bg_path_has_skip_segment(p, tools_root, false) {
+                continue;
+            }
+            let bn = bg_basename(p);
+            let is_t = re"\.test\.(?:mjs|js|ts|sh|py|lina)$".is_match(bn);
+            let is_c = bn.ends_with("-check.sh");
+            if is_t || is_c {
+                tool_files.push(rel);
+            }
+        }
+        for rel in tool_files {
+            let s1 = rel.strip_prefix("tools/") ?? rel;
+            let s2 = re"\.test\.(?:mjs|js|ts|sh|py|lina)$".replace_all(s1, "");
+            let s3 = s2.strip_suffix(".sh") ?? s2;
+            let slug = re"[^a-zA-Z0-9_-]+".replace_all(s3, "-");
+            let tname = f"tool-test:{slug}";
+            if tname in by_name {
+                continue;
+            }
+            let purity = if impure_tools.contains(rel) { "impure-env" } else { "pure" };
+            let cmd = f"node {rel}";
+            let inputs = f"ts:{rel}";
+            let needs = "node";
+            if rel.ends_with(".sh") {
+                cmd = f"sh {rel}";
+                needs = "sh";
+                let il: [str] = [f"file:{rel}"];
+                let base_t = (rel.strip_suffix(".test.sh") ?? rel).replace("-fairness", "");
+                if base_t != rel && fs::is_file(bg_join(rnorm, base_t)) {
+                    il.push(f"file:{base_t}");
+                }
+                inputs = il.join(";");
+            } else if rel.ends_with(".py") {
+                cmd = f"python3 {rel}";
+                needs = "python";
+                let il: [str] = [f"file:{rel}"];
+                let base_t = rel.strip_suffix(".test.py") ?? rel;
+                if fs::is_file(bg_join(rnorm, base_t)) {
+                    il.push(f"file:{base_t}");
+                }
+                if fs::is_file(bg_join(rnorm, f"{base_t}.py")) {
+                    il.push(f"file:{base_t}.py");
+                }
+                inputs = il.join(";");
+            } else if rel.ends_with(".lina") {
+                cmd = f"$MIMAS check {rel}";
+                needs = "lina";
+                let il: [str] = [f"file:{rel}"];
+                let base_t = rel.strip_suffix(".test.lina") ?? rel;
+                if fs::is_file(bg_join(rnorm, f"{base_t}.lina")) {
+                    il.push(f"file:{base_t}.lina");
+                }
+                inputs = il.join(";");
+            }
+            let bt = BuildTarget {
+                name = tname,
+                kind = if rel.ends_with("-check.sh") { "check" } else { "test" },
+                purity,
+                cwd = "root",
+                lock = "no",
+                needs,
+                inputs,
+                outputs = "",
+                deps = "",
+                cmd,
+                summary = f"Tool test/check {rel}",
+            };
+            by_name[bt.name] = merged.len();
+            merged.push(bt);
+        }
+    }
+
+    // 6. Auto-discover headless-Chrome suites: every host/web/e2e/{flows,durability,collab}_*.js
+    // plus the named page suites, so a lane that lands a new suite needs no new row.
+    let e2e_dir = bg_join(rnorm, "host/web/e2e");
+    if fs::is_dir(e2e_dir) {
+        let has_dev_ready = "dev-ready" in by_name;
+        for abs_f in (fs::list_dir(e2e_dir) absolve |_| []).sorted() {
+            let fname = bg_basename(abs_f);
+            if !bg_e2e_suite_discovered(fname) {
+                continue;
+            }
+            let stem = fname[0..fname.len() - 3];
+            let tname = f"e2e:{stem}";
+            if tname in by_name {
+                continue;
+            }
+            let (extra_in, extra_deps, env_prefix, chaos) = bg_e2e_suite_extras(fname);
+            let in_list: [str] = [f"ts:host/web/e2e/{fname}", "dir:host/web/src"];
+            in_list.extend(extra_in);
+            let dl: [str] = [];
+            if extra_deps.len() > 0 {
+                for d in extra_deps {
+                    if d in by_name {
+                        dl.push(d);
+                    }
+                }
+            } else if has_dev_ready {
+                dl.push("dev-ready");
+            }
+            let bt = BuildTarget {
+                name = tname,
+                kind = "test",
+                purity = "impure-env",
+                cwd = "web",
+                lock = "yes",
+                needs = if chaos { "chrome;heavy;chaos" } else { "chrome;heavy" },
+                inputs = in_list.join(";"),
+                outputs = "",
+                deps = dl.join(";"),
+                cmd = f"{env_prefix}node e2e/{fname}",
+                summary = f"Headless Chrome suite e2e/{fname} (auto-discovered)",
+            };
+            by_name[bt.name] = merged.len();
+            merged.push(bt);
+        }
+    }
+
+    // 7. Pages other lanes are bringing in register as page checks once their file exists.
+    for stem in bg_pending_pages() {
+        let rel = f"lessons/{stem}.memex";
+        if stem in by_name || !fs::is_file(bg_join(rnorm, f"host/web/{rel}")) {
+            continue;
+        }
+        let bt = BuildTarget {
+            name = stem,
+            kind = "page",
+            purity = "pure",
+            cwd = "web",
+            lock = "no",
+            needs = "page",
+            inputs = f"page:{rel}",
+            outputs = "",
+            deps = if "devwasm" in by_name { "devwasm" } else { "" },
+            cmd = f"node scripts/pair.ts {rel} check",
+            summary = f"Check {rel} (auto-registered)",
+        };
+        by_name[bt.name] = merged.len();
+        merged.push(bt);
+    }
+
+    return merged;
+}
+
+/// Lesson pages that register as page targets as soon as their file lands.
+fn bg_pending_pages() -> [str] {
+    return ["dial-route", "brush-studio"];
+}
+
+/// Browser suites the graph registers by file name alone.
+fn bg_e2e_suite_discovered(fname: str) -> bool {
+    if !fname.ends_with(".js") {
+        return false;
+    }
+    if fname.starts_with("flows_") || fname.starts_with("durability_") || fname.starts_with("collab_") {
+        return true;
+    }
+    return ["dial_route_pages_try.js", "brush_pages_try.js", "operator_dial_keeper_try.js"].contains(fname);
+}
+
+/// Per-suite `(extra inputs, deps, command env prefix, chaos tier)`. Empty deps
+/// means the default `dev-ready` gate. Collab and dial suites talk to the keeper
+/// and the web host, so those crates are inputs; durability suites kill and
+/// restart processes and run only with `--all-tiers`.
+fn bg_e2e_suite_extras(fname: str) -> ([str], [str], str, bool) {
+    if fname == "operator_dial_keeper_try.js" {
+        return (["crate-rs:host/keeper"], [], "", false);
+    }
+    if fname == "dial_route_pages_try.js" {
+        return (["crate-rs:host/webhost", "file:host/web/public/dial.json"], [], "", false);
+    }
+    if fname == "brush_pages_try.js" {
+        return (["dir:host/web/memex/paint"], [], "", false);
+    }
+    if fname.starts_with("collab_") {
+        return (["crate-rs:host/keeper", "crate-rs:host/webhost"], [], "", false);
+    }
+    if fname.starts_with("durability_") {
+        return (["crate-rs:host/keeper"], [], "", true);
+    }
+    return ([], [], "", false);
+}
+
+// ------------------------------------------------------------------ Flake Pin Enforcement + 7 Structural Ratchets
+
+#[scans]
+fn bg_check_flake_pins(root: str) -> (bool, int, [str]) {
+    let rnorm = bg_norm(root);
+    let flake_path = bg_join(rnorm, "flake.nix");
+    if !fs::is_file(flake_path) {
+        return (false, 0, ["flake.nix not found"]);
+    }
+    let flake_src = fs::read(flake_path) absolve |_| "";
+    let pairs: [(str, str)] = [
+        ("lina-src", "lina"),
+        ("loro-src", "loro"),
+        ("vortex-src", "vortex"),
+        ("iroh-src", "deps/iroh"),
+        ("kurbo-src", "deps/kurbo"),
+        ("nushell-src", "deps/nushell"),
+        ("iroh-webrtc-src", "deps/iroh-webrtc-transport"),
+    ];
+    let errors: [str] = [];
+    let checked = 0;
+    for pair in pairs {
+        let (input_name, sub_path) = pair;
+        let pat = f"(?s)\\b{input_name}\\s*=\\s*\\{{[^}}]*?url\\s*=\\s*\"([^\"]+)\"";
+        let m = regex::captures(pat, flake_src) absolve |_| [];
+        if m.len() < 2 {
+            errors.push(f"{input_name}: not found in flake.nix");
+            continue;
+        }
+        let url = m[1];
+        let rm = re"(?:\/|rev=)([0-9a-f]{40})\b".captures(url);
+        if rm.len() < 2 {
+            errors.push(f"{input_name}: cannot extract 40-hex rev from url '{url}'");
+            continue;
+        }
+        let flake_rev = rm[1];
+        let ls = bg_out("git", ["-C", rnorm, "ls-tree", "HEAD", sub_path]);
+        let toks = bg_split_nonempty(ls.stdout.trim().replace("\t", " "), " ");
+        if ls.code != 0 || toks.len() < 3 {
+            errors.push(f"{input_name}: git ls-tree HEAD {sub_path} failed (exit {ls.code}) {ls.stderr.trim()}");
+            continue;
+        }
+        let head_rev = toks[2];
+        checked += 1;
+        if flake_rev != head_rev {
+            errors.push(f"{input_name} ({sub_path}): flake.nix has {flake_rev[0..12]} != HEAD {head_rev[0..12]}");
+        }
+    }
+    return (errors.len() == 0, checked, errors);
+}
+
+#[scans]
+fn bg_check_structural_ratchets(ctx: BgCtx, root: str, explicit: [BuildTarget]) -> (bool, [(str, bool, int)], [str]) {
+    let rnorm = bg_norm(root);
+    let all_targets = bg_discover_targets(ctx, rnorm, explicit);
+    let by_name: {BuildTarget} = dict::new();
+    for t in all_targets {
+        by_name[t.name] = t;
+    }
+    let checks: [(str, bool, int)] = [];
+    let errors: [str] = [];
+
+    // Ratchet 1: Every Cargo.toml / lina/Cargo.toml crate with tests is in target graph
+    let missing_crates: [str] = [];
+    let checked_crates = 0;
+    for mrel in ["Cargo.toml", "lina/Cargo.toml"] {
+        let meta = bg_load_cargo_metadata(ctx, bg_join(rnorm, mrel));
+        if meta.as_dict() == null {
+            errors.push(f"cargo-test-crates: failed to load {mrel}");
+            continue;
+        }
+        let pkgs: [Value] = match meta.get("packages") {
+            Value::Array(arr) => arr,
+            _ => [],
+        };
+        for pkg in pkgs {
+            let mp = pkg.get("manifest_path").str_or("");
+            let pname = pkg.get("name").str_or("");
+            if mp == "" || pname == "" {
+                continue;
+            }
+            let cdir = bg_dirname(mp);
+            let tc = bg_count_rust_tests(cdir);
+            if tc <= 0 {
+                continue;
+            }
+            checked_crates += 1;
+            let want_name = f"{pname}-test";
+            let found = want_name in by_name;
+            if !found {
+                for t in all_targets {
+                    if t.kind == "test" && t.cmd.contains(f"-p {pname}") && !t.cmd.contains(" --lib ") {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                missing_crates.push(f"{pname} ({bg_rel(rnorm, cdir)}, {tc} tests)");
+            }
+        }
+    }
+    if missing_crates.len() > 0 {
+        errors.push(f"cargo-test-crates: missing from target graph: {missing_crates.join(", ")}");
+    }
+    checks.push(("cargo-test-crates", missing_crates.len() == 0, checked_crates));
+
+    // Ratchet 2: Every Vite WASM alias has a producer AND feeds web-tsc/web-svelte/web-bundle
+    let vite_map = bg_map_vite_wasm_aliases(ctx, rnorm, all_targets);
+    let vite_errs: [str] = [];
+    for vm in vite_map {
+        if vm.producer == "" {
+            vite_errs.push(f"alias '{vm.alias}' ({vm.pkg_dir_rel}) has no build target producer");
+            continue;
+        }
+        for wname in ["web-tsc", "web-svelte", "web-bundle"] {
+            if wname in by_name {
+                let deps = bg_split_nonempty(by_name[wname]!.deps, ";");
+                if !deps.contains(vm.producer) {
+                    vite_errs.push(f"{wname} missing dep '{vm.producer}' for Vite alias '{vm.alias}'");
+                }
+            } else {
+                vite_errs.push(f"missing web check target '{wname}'");
+            }
+        }
+    }
+    for e in vite_errs {
+        errors.push(f"vite-wasm-aliases: {e}");
+    }
+    checks.push(("vite-wasm-aliases", vite_errs.len() == 0, vite_map.len()));
+
+    // Ratchet 3: flake.nix submodule pins == git ls-tree HEAD
+    let (fp_ok, fp_cnt, fp_errs) = bg_check_flake_pins(rnorm);
+    for e in fp_errs {
+        errors.push(f"flake-pins: {e}");
+    }
+    checks.push(("flake-pins", fp_ok, fp_cnt));
+
+    // Ratchet 4: host/web/package.json anti-bypass front door
+    let exempt = [
+        "dev:bare", "preview:lit", "preview:root", "pair", "nubook",
+        "bb-wake", "assistant-mcp", "mlx", "mlx:lfm", "diff", "mapany",
+        "media", "glasses-relay", "wasm:rapier", "wasm:rapier2d",
+    ];
+    let bypass_pat = "\\b(wasm-pack|wasm-bindgen|cargo\\s+(?:build|test|check)|tsc\\b|svelte-check|vite\\s+build|e2e/|test/run\\.mjs|scripts/wasm[\\w-]*\\.sh|scripts/build_cppwasm\\.sh|scripts/build_shokado_wasm\\.sh|tools/tsgen|scripts/devnet\\.mjs|memex-wasm/wasm-guard\\.lina|scripts/nu2lit\\.mjs\\s+--check)\\b";
+    let pkg_path = bg_join(rnorm, "host/web/package.json");
+    let pkg_errs: [str] = [];
+    let checked_scripts = 0;
+    if fs::is_file(pkg_path) {
+        let pj = parse::from_json(fs::read(pkg_path) absolve |_| "") absolve |_| Value::Null;
+        match pj.get("scripts").as_dict() {
+            null => {},
+            sdict => {
+                for sname in sdict!.keys().sorted() {
+                    if exempt.contains(sname) {
+                        continue;
+                    }
+                    checked_scripts += 1;
+                    let scmd = sdict![sname]!.str_or("");
+                    let hit = regex::is_match(bypass_pat, scmd) absolve |_| false;
+                    if hit && !scmd.contains("tools/memex") && !scmd.contains("tools/nina") {
+                        pkg_errs.push(f"script '{sname}' bypasses tools/memex: {scmd}");
+                    }
+                }
+            },
+        }
+    }
+    for e in pkg_errs {
+        errors.push(f"package-json-frontdoor: {e}");
+    }
+    checks.push(("package-json-frontdoor", pkg_errs.len() == 0, checked_scripts));
+
+    // Ratchet 5: Declared `outputs` structural validity
+    let out_errs: [str] = [];
+    let checked_outputs = 0;
+    let spec_bsh = (fs::read(bg_join(rnorm, "spec/build.sh")) absolve |_| "") + "\n" + (fs::read(bg_join(rnorm, "tools/memex-spec/spec-tool.lina")) absolve |_| "");
+    for t in all_targets {
+        for spec in bg_split_nonempty(t.outputs, ";") {
+            checked_outputs += 1;
+            if spec.starts_with("wasm-pkg:") {
+                let rel_w = spec[9..].trim();
+                let crate_dir = bg_dirname(bg_dirname(bg_join(rnorm, rel_w)));
+                if !fs::is_file(bg_join(crate_dir, "Cargo.toml")) {
+                    out_errs.push(f"{t.name}: wasm-pkg crate Cargo.toml missing for {rel_w}");
+                }
+            } else if spec.starts_with("file:") {
+                let rel_f = spec[5..].trim();
+                let abs_f = bg_join(rnorm, rel_f);
+                if !abs_f.starts_with(f"{rnorm}/") {
+                    out_errs.push(f"{t.name}: output escapes repo root: {rel_f}");
+                }
+                if t.name == "spec-pdf" {
+                    let rel_to_spec = bg_rel(bg_join(rnorm, "spec"), abs_f);
+                    let esc = re"([.*+?^${}()|\[\]\\\])".replace_all(rel_to_spec, "\\$1");
+                    let tok_ok = regex::is_match(f"(?m)(?:^|[\\s\"'=]){esc}(?:$|[\\s\"'])", spec_bsh) absolve |_| false;
+                    if !tok_ok {
+                        out_errs.push(f"{t.name}: declared output '{rel_f}' not produced by spec/build.sh or tools/memex-spec/spec-tool.lina");
+                    }
+                }
+            } else if spec.starts_with("tsgen-outputs:") {
+                let rel_w = spec[14..].trim();
+                let abs_w = bg_join(rnorm, rel_w);
+                if !abs_w.starts_with(f"{rnorm}/") {
+                    out_errs.push(f"{t.name}: tsgen-outputs dir escapes repo root: {rel_w}");
+                } else if !fs::is_dir(abs_w) {
+                    out_errs.push(f"{t.name}: tsgen-outputs dir missing: {rel_w}");
+                }
+            } else if spec.starts_with("dir:") {
+                let rel_d = spec[4..].trim();
+                let abs_d = bg_join(rnorm, rel_d);
+                if !abs_d.starts_with(f"{rnorm}/") {
+                    out_errs.push(f"{t.name}: output dir escapes repo root: {rel_d}");
+                }
+            } else {
+                out_errs.push(f"{t.name}: invalid output spec '{spec}'");
+            }
+        }
+    }
+    for e in out_errs {
+        errors.push(f"declared-outputs: {e}");
+    }
+    checks.push(("declared-outputs", out_errs.len() == 0, checked_outputs));
+
+    // Ratchet 6: ZERO committed ejected `.gen.*` files in git + `tsgen-eject` wired into all web consumers
+    let gen_errs: [str] = [];
+    let gen_ls = bg_out("git", ["-C", rnorm, "ls-files", "*.gen.ts", "*.gen.svelte.ts", "*.gen.svelte", "*.gen.test.ts"]);
+    if gen_ls.code != 0 {
+        gen_errs.push(f"git ls-files failed (exit {gen_ls.code}): {gen_ls.stderr.trim()}; cannot prove no .gen.* file is tracked");
+    }
+    let tracked_gen_raw = gen_ls.stdout.trim();
+    let tracked_gen: [str] = [];
+    if tracked_gen_raw != "" {
+        for line in tracked_gen_raw.lines() {
+            let l = line.trim();
+            if l != "" {
+                tracked_gen.push(l);
+            }
+        }
+    }
+    if tracked_gen.len() > 0 {
+        let sample = tracked_gen[0];
+        gen_errs.push(f"{tracked_gen.len()} ejected .gen.* file(s) are tracked in git (e.g. {sample}); untrack with `git rm --cached` and let `tools/memex verify tsgen-eject` materialize them");
+    }
+    // The two-line `// Generated from Nina` import shims are tsgen build output too
+    // (`tools/tsgen sync` writes them and lists them in a self-ignoring
+    // `host/web/src/.gitignore`): ZERO of them may be tracked.
+    let tracked_shim_raw = (process::run("git", ["-C", rnorm, "grep", "-l", "^// Generated from Nina", "--", "host/web/src"]) absolve |_| "").trim();
+    let tracked_shims: [str] = [];
+    for line in tracked_shim_raw.lines() {
+        let l = line.trim();
+        if l != "" {
+            tracked_shims.push(l);
+        }
+    }
+    if tracked_shims.len() > 0 {
+        gen_errs.push(f"{tracked_shims.len()} `// Generated from Nina` import shim(s) are tracked in git (e.g. {tracked_shims[0]}); untrack with `git rm --cached` and let `tools/tsgen sync` write them");
+    }
+    let tracked_ignore = (process::run("git", ["-C", rnorm, "ls-files", "host/web/src/.gitignore"]) absolve |_| "").trim();
+    if tracked_ignore != "" {
+        gen_errs.push("host/web/src/.gitignore is tsgen output (it lists the import shims) and must not be tracked");
+    }
+    let required_consumers = ["dev-ready", "web-tsc", "web-svelte", "web-bundle", "web-test", "e2e-boot"];
+    if !("tsgen-eject" in by_name) {
+        gen_errs.push("missing 'tsgen-eject' build target");
+    } else {
+        for cname in required_consumers {
+            if !(cname in by_name) {
+                gen_errs.push(f"missing web consumer target '{cname}'");
+                continue;
+            }
+            // BFS transitive deps to verify `tsgen-eject` is always a prerequisite
+            let q: [str] = [cname];
+            let seen_dep: {bool} = dict::new();
+            let reaches = false;
+            let qi = 0;
+            while qi < q.len() {
+                let cur_n = q[qi];
+                qi += 1;
+                if !(cur_n in by_name) {
+                    continue;
+                }
+                for dn in bg_split_nonempty(by_name[cur_n]!.deps, ";") {
+                    if dn == "tsgen-eject" {
+                        reaches = true;
+                        break;
+                    }
+                    if !(dn in seen_dep) {
+                        seen_dep[dn] = true;
+                        q.push(dn);
+                    }
+                }
+                if reaches {
+                    break;
+                }
+            }
+            if !reaches {
+                gen_errs.push(f"target '{cname}' does not depend on 'tsgen-eject'");
+            }
+        }
+    }
+    for e in gen_errs {
+        errors.push(f"no-committed-gen-files: {e}");
+    }
+    checks.push(("no-committed-gen-files", gen_errs.len() == 0, required_consumers.len()));
+
+    // Ratchet 7: no new hand-written JS/TS. Lina is the lingua franca; the
+    // ceiling manifest `tools/js-ts-ceiling.txt` only shrinks.
+    let (js_new, js_gone, js_count) = bg_js_ts_ratchet(rnorm);
+    for f in js_new {
+        errors.push(f"no-new-js-ts: {f} is a new hand-written JS/TS file; write it in Lina (.lina/.memex) instead (tools/lib/cdp.lina for browser E2E, `check` lines for unit tests, host/web/memex/*.lina + tsgen for browser code)");
+    }
+    if js_gone.len() > 0 {
+        print(f"warn ratchet no-new-js-ts: {js_gone.len()} file(s) in tools/js-ts-ceiling.txt are gone or now Nina shims (e.g. {js_gone[0]}); tighten the ceiling with `tools/memex bg ratchets --tighten-js-ts`");
+    }
+    checks.push(("no-new-js-ts", js_new.len() == 0, js_count));
+
+    return (errors.len() == 0, checks, errors);
+}
+
+/// The JS/TS ratchet's file classes. A path counts when it ends in `.js`,
+/// `.mjs`, `.cjs`, `.ts` or `.tsx`, is not a `.d.ts` declaration, and lives
+/// outside `vendor/` and `*stub-pkg/` trees.
+fn bg_js_ts_counts(path: str) -> bool {
+    let exts = [".js", ".mjs", ".cjs", ".ts", ".tsx"];
+    if !exts.any(|e| path.ends_with(e)) { return false; }
+    if path.ends_with(".d.ts") { return false; }
+    if path.starts_with("vendor/") || path.contains("/vendor/") { return false; }
+    if path.contains("stub-pkg/") { return false; }
+    true
+}
+
+/// True for a tsgen re-export shim: exactly two lines, the first a
+/// `// Generated from Nina` comment (`export * from './x.gen.ts'` follows).
+fn bg_is_nina_shim(text: str) -> bool {
+    let lines = text.trim().lines();
+    lines.len() == 2 && lines[0].starts_with("// Generated from Nina")
+}
+
+/// The ratchet core over plain lists, so the self-test can drive it without
+/// git: `current` paths that count (tracked or new), the `ceiling` list, and
+/// a predicate that says whether a path is a Nina shim. Returns the new
+/// hand-written files and the ceiling entries that no longer exist as
+/// hand-written files.
+fn bg_js_ts_diff(current: [str], ceiling: [str], shims: [str]) -> ([str], [str]) {
+    let in_ceiling: {bool} = dict::new();
+    for c in ceiling { in_ceiling[c] = true; }
+    let is_shim: {bool} = dict::new();
+    for s in shims { is_shim[s] = true; }
+    let present: {bool} = dict::new();
+    let fresh: [str] = [];
+    for f in current {
+        if f in is_shim { continue; }
+        present[f] = true;
+        if !(f in in_ceiling) { fresh.push(f); }
+    }
+    let gone: [str] = [];
+    for c in ceiling {
+        if !(c in present) { gone.push(c); }
+    }
+    (fresh, gone)
+}
+
+/// The paths in `tools/js-ts-ceiling.txt` (blank lines and `#` comments skipped).
+fn bg_js_ts_ceiling(root: str) -> [str] {
+    let text = fs::read(bg_join(root, "tools/js-ts-ceiling.txt")) absolve |_| "";
+    let out: [str] = [];
+    for line in text.lines() {
+        let l = line.trim();
+        if l != "" && !l.starts_with("#") { out.push(l); }
+    }
+    out
+}
+
+/// Every counting JS/TS path in the checkout: tracked, plus new files git
+/// does not ignore, so the ratchet fails before a commit, not after it.
+/// Also returns the subset that are Nina shims.
+#[scans]
+fn bg_js_ts_current(root: str) -> ([str], [str]) {
+    let raw = process::run("git", ["-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.js", "*.mjs", "*.cjs", "*.ts", "*.tsx"]) absolve |_| "";
+    let current: [str] = [];
+    let shims: [str] = [];
+    let seen: {bool} = dict::new();
+    for line in raw.lines() {
+        let f = line.trim();
+        if f == "" || f in seen || !bg_js_ts_counts(f) { continue; }
+        seen[f] = true;
+        let abs = bg_join(root, f);
+        if !fs::is_file(abs) { continue; }
+        current.push(f);
+        // A shim is two short lines: only a small file needs reading.
+        let size = std::Path(abs).size() absolve |_| 0;
+        if size < 400 && bg_is_nina_shim(fs::read(abs) absolve |_| "") { shims.push(f); }
+    }
+    (current, shims)
+}
+
+/// Ratchet 7's verdict for the checkout at `root`: (new hand-written files,
+/// ceiling entries now gone, files checked).
+fn bg_js_ts_ratchet(root: str) -> ([str], [str], int) {
+    let (current, shims) = bg_js_ts_current(root);
+    let (fresh, gone) = bg_js_ts_diff(current, bg_js_ts_ceiling(root), shims);
+    (fresh, gone, current.len())
+}
+
+/// Rewrites `tools/js-ts-ceiling.txt` to the ceiling's entries that are
+/// still hand-written files. It only removes lines: a new file never enters
+/// the ceiling this way. Returns how many entries it dropped.
+fn bg_js_ts_tighten(root: str) -> int! {
+    let (current, shims) = bg_js_ts_current(root);
+    let ceiling = bg_js_ts_ceiling(root);
+    let (_, gone) = bg_js_ts_diff(current, ceiling, shims);
+    let drop: {bool} = dict::new();
+    for g in gone { drop[g] = true; }
+    let keep = ceiling.filter(|c| !(c in drop));
+    let body = bg_js_ts_header() + keep.join("\n") + "\n";
+    fs::write(bg_join(root, "tools/js-ts-ceiling.txt"), body)?;
+    gone.len()
+}
+
+fn bg_js_ts_header() -> str {
+    "# Ratchet 7 (no-new-js-ts): the hand-written .js/.mjs/.cjs/.ts/.tsx files allowed in this repo.\n"
+        + "# Lina is the lingua franca: write new scripts, tools, tests and E2E checks in .lina/.memex.\n"
+        + "# This list only shrinks. `tools/memex bg ratchets` fails on a file that is not here;\n"
+        + "# `tools/memex bg ratchets --tighten-js-ts` drops lines for files that are gone.\n"
+        + "# Not counted: .d.ts, vendor/, *stub-pkg/, and 2-line `// Generated from Nina` shims.\n"
+}
+
+// ------------------------------------------------------------------ Pure-Mimas WASM & Lit Builders (subsuming .sh wrappers)
+
+#[scans]
+fn bg_run_sh(cwd: str, script: str) -> int {
+    return process::run_attached("sh", ["-ec", f"cd \"$1\" && {script}", "_", cwd]) absolve |err| {
+        print(f"nina: shell execution failed: {err}");
+        1
+    };
+}
+
+/// Pure-Mimas side WASM package builder (replaces host/web/scripts/wasm-pkg-build.sh).
+fn bg_pkg_build(root: str, pkg: str, mode: str) -> int {
+    let rnorm = bg_norm(root);
+    let web_dir = bg_join(rnorm, "host/web");
+    let host_dir = bg_join(rnorm, "host");
+    let ctx = bg_new_ctx();
+
+    let key = f"{pkg}:{mode}";
+    if key == "wasm:fast" {
+        let (_, files) = bg_resolve_crate_closure(ctx, bg_join(host_dir, "wasm"), rnorm, false, true, true);
+        let d = bg_hash_files_raw(files, web_dir) absolve |_| "";
+        let rc = bg_run_sh(bg_join(host_dir, "wasm"), "wasm-pack build --release --no-opt --target web --out-dir pkg && sh ../web/scripts/wasm-strip.sh pkg/literate_wasm_bg.wasm && gzip -9kf pkg/*.wasm");
+        if rc == 0 {
+            fs::write(bg_join(host_dir, "wasm/pkg/PROFILE"), "release-no-opt\n") absolve |_best_effort| {};
+            fs::write(bg_join(host_dir, "wasm/pkg/SOURCES"), f"{d}\n") absolve |_best_effort| {};
+        }
+        return rc;
+    }
+    if key == "seal:dev" || key == "seal:release" {
+        let (_, files) = bg_resolve_crate_closure(ctx, bg_join(host_dir, "seal-wasm"), rnorm, false, false, true);
+        let d = bg_hash_files_raw(files, web_dir) absolve |_| "";
+        let rc = bg_run_sh(host_dir, "cargo build -p literate-seal-wasm --target wasm32-unknown-unknown --release && wasm-bindgen --target web --remove-name-section --out-dir seal-wasm/pkg target/wasm32-unknown-unknown/release/literate_seal_wasm.wasm && gzip -9kf seal-wasm/pkg/*.wasm");
+        if rc == 0 {
+            fs::write(bg_join(host_dir, "seal-wasm/pkg/PROFILE"), "release\n") absolve |_best_effort| {};
+            fs::write(bg_join(host_dir, "seal-wasm/pkg/SOURCES"), f"{d}\n") absolve |_best_effort| {};
+        }
+        return rc;
+    }
+    if key == "net:dev" || key == "net:release" {
+        let crate_dir = bg_join(host_dir, "net");
+        let (_, files) = bg_resolve_crate_closure(ctx, crate_dir, rnorm, false, false, true);
+        let d = bg_hash_files_raw(files, web_dir) absolve |_| "";
+        let flag = if mode == "release" { "--release" } else { "--dev" };
+        let rc = bg_run_sh(crate_dir, f"wasm-pack build {flag} --target web --out-dir pkg && gzip -9kf pkg/*.wasm");
+        if rc == 0 {
+            fs::write(bg_join(crate_dir, "pkg/PROFILE"), f"{mode}\n") absolve |_best_effort| {};
+            fs::write(bg_join(crate_dir, "pkg/SOURCES"), f"{d}\n") absolve |_best_effort| {};
+        }
+        return rc;
+    }
+    if key == "typeset:dev" || key == "typeset:release" {
+        let crate_dir = bg_join(host_dir, "typeset-wasm");
+        let (_, files) = bg_resolve_crate_closure(ctx, crate_dir, rnorm, false, false, true);
+        let d = bg_hash_files_raw(files, web_dir) absolve |_| "";
+        let cmd = if mode == "release" {
+            "wasm-pack build --release --target web --out-dir pkg && gzip -9kf pkg/*.wasm"
+        } else {
+            "wasm-pack build --release --no-opt --target web --out-dir pkg && sh ../web/scripts/wasm-strip.sh pkg/literate_typeset_wasm_bg.wasm && gzip -9kf pkg/*.wasm"
+        };
+        let rc = bg_run_sh(crate_dir, cmd);
+        if rc == 0 {
+            fs::write(bg_join(crate_dir, "pkg/PROFILE"), if mode == "release" { "release\n" } else { "release-no-opt\n" }) absolve |_best_effort| {};
+            fs::write(bg_join(crate_dir, "pkg/SOURCES"), f"{d}\n") absolve |_best_effort| {};
+        }
+        return rc;
+    }
+    if key == "voice:dev" || key == "voice:release" {
+        let crate_dir = bg_join(host_dir, "voice");
+        let (_, files) = bg_resolve_crate_closure(ctx, crate_dir, rnorm, false, false, true);
+        let d = bg_hash_files_raw(files, web_dir) absolve |_| "";
+        let rc = bg_run_sh(crate_dir, "cargo build --release --target wasm32-unknown-unknown && mkdir -p pkg && (cp \"${CARGO_TARGET_DIR:-../target}/wasm32-unknown-unknown/release/literate_voice.wasm\" pkg/voice.wasm 2>/dev/null || cp target/wasm32-unknown-unknown/release/literate_voice.wasm pkg/voice.wasm) && gzip -9kf pkg/voice.wasm");
+        if rc == 0 {
+            fs::write(bg_join(crate_dir, "pkg/PROFILE"), "release\n") absolve |_best_effort| {};
+            fs::write(bg_join(crate_dir, "pkg/SOURCES"), f"{d}\n") absolve |_best_effort| {};
+        }
+        return rc;
+    }
+    if key == "nu:dev" || key == "nu:release" {
+        let crate_dir = bg_join(host_dir, "nu");
+        let (_, files) = bg_resolve_crate_closure(ctx, crate_dir, rnorm, false, false, true);
+        let d = bg_hash_files_raw(files, web_dir) absolve |_| "";
+        let flag = if mode == "release" { "--release" } else { "--dev" };
+        let rc = bg_run_sh(crate_dir, f"wasm-pack build {flag} --target web --out-dir pkg && gzip -9kf pkg/*.wasm");
+        if rc == 0 {
+            fs::write(bg_join(crate_dir, "pkg/PROFILE"), f"{mode}\n") absolve |_best_effort| {};
+            fs::write(bg_join(crate_dir, "pkg/SOURCES"), f"{d}\n") absolve |_best_effort| {};
+        }
+        return rc;
+    }
+    if key == "py:dev" || key == "py:release" {
+        let crate_dir = bg_join(host_dir, "py");
+        let (_, files) = bg_resolve_crate_closure(ctx, crate_dir, rnorm, false, false, true);
+        let d = bg_hash_files_raw(files, web_dir) absolve |_| "";
+        let flag = if mode == "release" { "--release" } else { "--release --no-opt" };
+        let rc = bg_run_sh(crate_dir, f"wasm-pack build {flag} --target web --out-dir pkg && gzip -9kf pkg/*.wasm");
+        if rc == 0 {
+            fs::write(bg_join(crate_dir, "pkg/PROFILE"), if mode == "release" { "release\n" } else { "release-no-opt\n" }) absolve |_best_effort| {};
+            fs::write(bg_join(crate_dir, "pkg/SOURCES"), f"{d}\n") absolve |_best_effort| {};
+        }
+        return rc;
+    }
+    if key == "racer:dev" || key == "racer:release" {
+        let crate_dir = bg_join(host_dir, "racer");
+        let (_, files) = bg_resolve_crate_closure(ctx, crate_dir, rnorm, false, false, true);
+        let d = bg_hash_files_raw(files, web_dir) absolve |_| "";
+        let cmd = if mode == "release" {
+            "wasm-pack build --release --target web --out-dir pkg . -- --features wasm --no-default-features && gzip -9kf pkg/*.wasm"
+        } else {
+            "wasm-pack build --target web --out-dir pkg . -- --features wasm --no-default-features"
+        };
+        let rc = bg_run_sh(crate_dir, cmd);
+        if rc == 0 {
+            fs::write(bg_join(crate_dir, "pkg/PROFILE"), "release\n") absolve |_best_effort| {};
+            fs::write(bg_join(crate_dir, "pkg/SOURCES"), f"{d}\n") absolve |_best_effort| {};
+        }
+        return rc;
+    }
+    print(f"usage: memex pkg-build <wasm|seal|net|typeset|voice|nu|py|racer> [dev|fast|release] (got '{pkg}:{mode}')");
+    return 2;
+}
+
+/// Pure-Mimas `host/tsgen` compiler builder for `tsgen-bin`.
+/// Respects `CARGO_TARGET_DIR` (if set to a shared target dir) and APFS CoW-copies
+/// the resulting binary into `host/target/debug/tsgen` so `tsgen-bin`'s declared
+/// output `file:host/target/debug/tsgen` is always present and CoW-cacheable.
+fn bg_build_tsgen(root: str) -> int {
+    let rnorm = bg_norm(root);
+    let rc = bg_run_sh(rnorm, "cargo build --manifest-path Cargo.toml -p tsgen");
+    if rc != 0 {
+        return rc;
+    }
+    let canonical = bg_join(rnorm, "host/target/debug/tsgen");
+    let custom_td = (sys::env("CARGO_TARGET_DIR") ?? "").trim();
+    if custom_td != "" {
+        let built = bg_join(custom_td, "debug/tsgen");
+        if bg_norm(built) != bg_norm(canonical) && fs::is_file(built) {
+            let cerr = "";
+            bg_cow_copy_file(built, canonical) absolve |err| {
+                cerr = f"{err}";
+            };
+            if cerr != "" {
+                print(f"nina bg build-tsgen: {cerr}");
+                return 1;
+            }
+        }
+    }
+    if !fs::is_file(canonical) {
+        print(f"nina bg build-tsgen: expected binary missing at {canonical}");
+        return 1;
+    }
+    return 0;
+}
+
+/// Pure-Lina `--mode lit` Vite bundle + wasm-guard check (replaces host/web/scripts/build-lit-vite.sh).
+fn bg_build_lit_vite(root: str) -> int {
+    let web_dir = bg_join(bg_norm(root), "host/web");
+    let lit_out = sys::env("LIT_OUT") ?? "dist-lit";
+    let rc1 = bg_run_sh(web_dir, "./node_modules/.bin/vite build --mode lit");
+    if rc1 != 0 {
+        return rc1;
+    }
+    return process::run_attached(
+        bg_join(bg_norm(root), "tools/lina"),
+        ["run", bg_join(bg_norm(root), "tools/memex-wasm/wasm-guard.lina"), "--", "--dist", lit_out],
+    ) absolve |_| 1;
+}
+
+// ------------------------------------------------------------------ Affected-target selection (`tools/memex test --affected`)
+
+/// One `affected_fallbacks` row: a changed path that no target's input closure
+/// lists is matched against `pattern` and sent to `targets` (`;`-separated names,
+/// `prefix*` wildcards, or `-` for "no test covers this file").
+struct BgFallback {
+    pattern: str,
+    targets: str,
+    why: str,
+}
+
+/// The result of mapping changed files onto the build graph.
+struct BgAffected {
+    changed: [str],
+    selected: [str],
+    reasons: {[str]},
+    unmapped: [str],
+    untested: [str],
+}
+
+/// Files that are the task runner itself. A change to one still restales every
+/// digest that hashes it, but for selection it reaches only the tests and checks
+/// that list it directly: a build target that lists a runner file as its recipe
+/// is not selected, so editing the runner does not re-test the whole web.
+fn bg_runner_files() -> [str] {
+    return [
+        "tools/build-graph.lina",
+        "tools/memex.lina",
+        "tools/memex",
+        "tools/memex-cli.memex",
+        "tools/lib/cli.lina",
+        "host/web/lessons/tyro-kit.lina",
+    ];
+}
+
+/// Selection tier of a target: `fast` (unit, compile, check, page, Astro build),
+/// `e2e` (headless Chrome), or `chaos` (long fault-injection browser suites).
+fn bg_target_tier(t: BuildTarget) -> str {
+    let needs = bg_split_nonempty(t.needs, ";");
+    if needs.contains("chaos") {
+        return "chaos";
+    }
+    if needs.contains("chrome") {
+        return "e2e";
+    }
+    return "fast";
+}
+
+/// A target that `test --affected` runs itself. Build targets only run as the
+/// dependencies of a selected test; benches are never part of a test run.
+fn bg_target_runnable(t: BuildTarget) -> bool {
+    return t.kind != "build" && t.purity != "bench";
+}
+
+/// Aggregate targets that `test --affected` replaces with their per-file
+/// targets: `(aggregate name, per-file name prefix)`.
+fn bg_affected_aggregates() -> [(str, str)] {
+    return [("web-test", "web-test:")];
+}
+
+/// Drop selected targets that another selected target already runs: the same
+/// command in the same directory, a `cargo test` whose words extend a broader
+/// selected `cargo test`, or an aggregate whose per-file targets exist.
+/// Returns `(kept, covered)` where `covered[name]` names what runs it instead.
+#[scans]
+fn bg_affected_dedupe(targets: [BuildTarget], names: [str]) -> ([str], {str}) {
+    let by_name: {BuildTarget} = dict::new();
+    for t in targets {
+        by_name[t.name] = t;
+    }
+    let covered: {str} = dict::new();
+    let agg_prefix: {str} = dict::new();
+    for ap in bg_affected_aggregates() {
+        let (an, pre) = ap;
+        for t in targets {
+            if t.name.starts_with(pre) {
+                agg_prefix[an] = pre;
+                break;
+            }
+        }
+    }
+    let seen_cmd: {str} = dict::new();
+    let first: [str] = [];
+    for n in names {
+        if n in agg_prefix {
+            covered[n] = f"{agg_prefix[n]!}* (file by file)";
+            continue;
+        }
+        if !(n in by_name) {
+            continue;
+        }
+        let t = by_name[n]!;
+        let key = f"{t.cwd}|{t.cmd}";
+        if key in seen_cmd {
+            covered[n] = seen_cmd[key]!;
+            continue;
+        }
+        seen_cmd[key] = n;
+        first.push(n);
+    }
+    let kept: [str] = [];
+    for a in first {
+        let ta = by_name[a]!;
+        let wa = bg_split_nonempty(ta.cmd, " ");
+        let by = "";
+        if ta.cmd.starts_with("cargo test") {
+            for b in first {
+                if b == a {
+                    continue;
+                }
+                let tb = by_name[b]!;
+                if !tb.cmd.starts_with("cargo test") || tb.cwd != ta.cwd {
+                    continue;
+                }
+                let wb = bg_split_nonempty(tb.cmd, " ");
+                if wb.len() >= wa.len() {
+                    continue;
+                }
+                let prefix = true;
+                for i in wb.len() {
+                    if wb[i] != wa[i] {
+                        prefix = false;
+                        break;
+                    }
+                }
+                if prefix {
+                    by = b;
+                    break;
+                }
+            }
+        }
+        if by != "" {
+            covered[a] = by;
+        } else {
+            kept.push(a);
+        }
+    }
+    return (kept, covered);
+}
+
+/// Glob match on repo-relative paths: `*` stays inside one path segment, `**`
+/// crosses segments, `**/` also matches no directory, and a pattern ending in
+/// `/` matches everything under that directory.
+#[scans]
+fn bg_glob_match(pat: str, path: str) -> bool {
+    if pat.ends_with("/") {
+        return path.starts_with(pat);
+    }
+    if !pat.contains("*") {
+        return pat == path;
+    }
+    let p = pat.chars();
+    let s = path.chars();
+    let toks: [str] = [];
+    let i = 0;
+    while i < p.len() {
+        if p[i] == "*" {
+            if i + 1 < p.len() && p[i + 1] == "*" {
+                if i + 2 < p.len() && p[i + 2] == "/" {
+                    toks.push("**/");
+                    i += 3;
+                } else {
+                    toks.push("**");
+                    i += 2;
+                }
+            } else {
+                toks.push("*");
+                i += 1;
+            }
+        } else {
+            toks.push(p[i]);
+            i += 1;
+        }
+    }
+    let n = s.len();
+    let dp: [bool] = [];
+    for j in n + 1 {
+        dp.push(j == 0);
+    }
+    for tok in toks {
+        let nd: [bool] = [];
+        if tok == "**" {
+            let acc = false;
+            for j in n + 1 {
+                if dp[j] {
+                    acc = true;
+                }
+                nd.push(acc);
+            }
+        } else if tok == "**/" {
+            let acc = false;
+            for j in n + 1 {
+                let v = dp[j] || (j > 0 && s[j - 1] == "/" && acc);
+                if dp[j] {
+                    acc = true;
+                }
+                nd.push(v);
+            }
+        } else if tok == "*" {
+            for j in n + 1 {
+                let v = dp[j] || (j > 0 && nd[j - 1] && s[j - 1] != "/");
+                nd.push(v);
+            }
+        } else {
+            for j in n + 1 {
+                nd.push(j > 0 && dp[j - 1] && s[j - 1] == tok);
+            }
+        }
+        dp = nd;
+    }
+    return dp[n];
+}
+
+/// The repo-relative `.gen.*` files tsgen writes for one `.lina` source under
+/// `host/web/{rules,nina,components,stores}` (the per-file form of
+/// `bg_expected_tsgen_outputs`). A deleted source still maps by its path.
+#[scans]
+fn bg_tsgen_outputs_for(rnorm: str, rel: str) -> [str] {
+    if !rel.ends_with(".lina") || rel == "host/web/memex/js-globals.lina" {
+        return [];
+    }
+    let specs: [(str, str, str, str, bool)] = [
+        ("host/web/rules/", "host/web/src", "host/web/test", ".gen.ts", true),
+        ("host/web/memex/", "host/web/src", "host/web/test", ".gen.ts", true),
+        ("host/web/components/", "host/web/src", "", ".gen.svelte", false),
+        ("host/web/stores/", "host/web/src/app/state", "", ".gen.svelte.ts", false),
+    ];
+    let out: [str] = [];
+    for sp in specs {
+        let (prefix, out_rel, test_rel, out_ext, is_rule) = sp;
+        if !rel.starts_with(prefix) {
+            continue;
+        }
+        let stem = rel[prefix.len()..rel.len() - 5];
+        if is_rule && stem.ends_with(".svelte") {
+            out.push(f"{out_rel}/{stem[0..stem.len() - 7]}.gen.svelte.ts");
+        } else {
+            out.push(f"{out_rel}/{stem}{out_ext}");
+        }
+        if test_rel != "" {
+            let gen_test = f"{test_rel}/{stem}.gen.test.ts";
+            let abs = bg_join(rnorm, rel);
+            let has_check = false;
+            for line in (fs::read(abs) absolve |_| "").lines() {
+                if line.trim().starts_with("check ") {
+                    has_check = true;
+                    break;
+                }
+            }
+            // A deleted source drops its generated test too.
+            if has_check || fs::is_file(bg_join(rnorm, gen_test)) {
+                out.push(gen_test);
+            }
+        }
+    }
+    return out;
+}
+
+/// Changed files for `test --affected`: everything that differs between the
+/// merge base of `base` and HEAD and the working tree (committed, staged and
+/// unstaged), plus untracked files git does not ignore. Repo-relative, sorted.
+#[scans]
+fn bg_git_changed_files(rnorm: str, base: str) -> [str]! {
+    let mb = bg_out("git", ["-C", rnorm, "merge-base", base, "HEAD"]);
+    if mb.code != 0 {
+        raise t"cannot find the merge base of '{base}' and HEAD: {mb.stderr.trim()}";
+    }
+    let base_sha = mb.stdout.trim();
+    let seen: {bool} = dict::new();
+    let out: [str] = [];
+    let diff = bg_out("git", ["-C", rnorm, "-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", base_sha]);
+    if diff.code != 0 {
+        raise t"git diff {base_sha} failed: {diff.stderr.trim()}";
+    }
+    let untracked = bg_out("git", ["-C", rnorm, "-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard"]);
+    let lines: [str] = diff.stdout.lines();
+    lines.extend(untracked.stdout.lines());
+    for line in lines {
+        let p = line.trim();
+        if p != "" && !(p in seen) {
+            seen[p] = true;
+            out.push(p);
+        }
+    }
+    return out.sorted();
+}
+
+/// Map changed repo-relative paths onto the build graph. A target is selected
+/// when its resolved input closure holds a changed path (or a path under one of
+/// its input roots), or when one of its `deps` is selected. The tsgen target is
+/// special: it passes on the `.gen.*` files of the changed sources as new changed
+/// paths instead of selecting every target that waits on it. Build targets with
+/// `file:`/`dir:` outputs pass those paths on as well. A changed path that no
+/// closure lists goes through `fallbacks`; one that no rule matches is `unmapped`.
+#[scans]
+fn bg_affected_select(ctx: BgCtx, targets: [BuildTarget], changed_rel: [str], rnorm: str, fallbacks: [BgFallback]) -> BgAffected! {
+    let by_name: {int} = dict::new();
+    for i in targets.len() {
+        by_name[targets[i].name] = i;
+    }
+    let rdeps: {[str]} = dict::new();
+    for t in targets {
+        for d in bg_split_nonempty(t.deps, ";") {
+            let cur = rdeps.get(d) ?? [];
+            cur.push(t.name);
+            rdeps[d] = cur;
+        }
+    }
+    let tfiles: [[str]] = [];
+    let troots: [[str]] = [];
+    let prof = (sys::env("MEMEX_AFFECTED_TRACE") ?? "") != "";
+    let slow: [(int, str)] = [];
+    for t in targets {
+        let pt0 = time::now_ms();
+        let (fl, rl) = bg_resolve_target_inputs(ctx, t, rnorm)?;
+        if prof {
+            slow.push((time::now_ms() - pt0, f"{t.name} {fl.len()} files"));
+        }
+        tfiles.push(fl);
+        troots.push(rl);
+    }
+    if prof {
+        let ranked = slow.sorted_by(|a| 0 - a.0);
+        for i in 25 {
+            if i < ranked.len() {
+                print(f"[trace] resolve {ranked[i].0} ms {ranked[i].1}");
+            }
+        }
+    }
+    let runner: {bool} = dict::new();
+    for r in bg_runner_files() {
+        runner[bg_join(rnorm, r)] = true;
+    }
+
+    let selected: {bool} = dict::new();
+    let reasons: {[str]} = dict::new();
+    let mapped: {bool} = dict::new();
+    let tsgen_srcs: {[str]} = dict::new();
+    let tsgen_all: {bool} = dict::new();
+    let seen_paths: {bool} = dict::new();
+    let frontier: {str} = dict::new();
+    for c in changed_rel {
+        frontier[bg_join(rnorm, c)] = "";
+    }
+    let unmapped: [str] = [];
+    let untested: [str] = [];
+    let round = 0;
+
+    while frontier.len() > 0 && round < 8 {
+        round += 1;
+        let missing: {bool} = dict::new();
+        for k in frontier.keys() {
+            seen_paths[k] = true;
+            // A changed path that is no file (deleted, or a submodule pointer) may
+            // be a directory prefix of listed files. Passed-on outputs never are.
+            if frontier[k]! == "" && !fs::is_file(k) {
+                missing[k] = true;
+            }
+        }
+        let queue: [str] = [];
+
+        // 1. Direct hits: a frontier path inside a target's resolved inputs.
+        for i in targets.len() {
+            let t = targets[i];
+            let is_tsgen = t.outputs.contains("tsgen-outputs:");
+            let hits: [str] = [];
+            // Collect every hit, not only the first: each changed file a target
+            // lists counts as mapped, even when an earlier file selected it.
+            for f in tfiles[i] {
+                if f in frontier {
+                    hits.push(f);
+                }
+            }
+            for k in frontier.keys() {
+                if hits.contains(k) {
+                    continue;
+                }
+                let under = false;
+                for r in troots[i] {
+                    if k == r || k.starts_with(f"{r}/") {
+                        under = true;
+                        break;
+                    }
+                }
+                if !under && (k in missing) {
+                    let kp = f"{k}/";
+                    for f in tfiles[i] {
+                        if f.starts_with(kp) {
+                            under = true;
+                            break;
+                        }
+                    }
+                }
+                if under {
+                    hits.push(k);
+                }
+            }
+            let kept: [str] = [];
+            for h in hits {
+                if frontier[h]! == "" {
+                    mapped[bg_rel(rnorm, h)] = true;
+                }
+                if t.kind == "build" && (h in runner) {
+                    continue;
+                }
+                kept.push(h);
+            }
+            if kept.len() == 0 {
+                continue;
+            }
+            if is_tsgen {
+                let srcs = tsgen_srcs.get(t.name) ?? [];
+                for h in kept {
+                    let rel = bg_rel(rnorm, h);
+                    if rel.ends_with(".lina") && rel.starts_with("host/web/") {
+                        srcs.push(rel);
+                    } else {
+                        tsgen_all[t.name] = true;
+                    }
+                }
+                tsgen_srcs[t.name] = srcs;
+            }
+            if t.name in selected {
+                if is_tsgen {
+                    queue.push(t.name);
+                }
+                continue;
+            }
+            let h0 = kept[0];
+            let via = frontier[h0]!;
+            let more = if kept.len() > 1 { f" (+{kept.len() - 1} more)" } else { "" };
+            let why = if via == "" { f"input {bg_rel(rnorm, h0)}{more}" } else { f"input {bg_rel(rnorm, h0)}{more} <- {via}" };
+            selected[t.name] = true;
+            reasons[t.name] = [why];
+            queue.push(t.name);
+        }
+
+        // 2. Fallback rules, only for changed files that no closure lists.
+        if round == 1 {
+            for c in changed_rel {
+                if c in mapped {
+                    continue;
+                }
+                let matched = false;
+                for fb in fallbacks {
+                    if !bg_glob_match(fb.pattern, c) {
+                        continue;
+                    }
+                    matched = true;
+                    for tok in bg_split_nonempty(fb.targets, ";") {
+                        if tok == "-" {
+                            if !untested.contains(c) {
+                                untested.push(c);
+                            }
+                            continue;
+                        }
+                        let star = tok.ends_with("*");
+                        let by_kind = tok.starts_with("kind:");
+                        let stem = if star { tok[0..tok.len() - 1] } else if by_kind { tok[5..] } else { tok };
+                        for t in targets {
+                            let hit = if star { t.name.starts_with(stem) } else if by_kind { t.kind == stem } else { t.name == tok };
+                            if !hit {
+                                continue;
+                            }
+                            let why = f"fallback {fb.pattern} for {c}: {fb.why}";
+                            if t.name in selected {
+                                continue;
+                            }
+                            selected[t.name] = true;
+                            reasons[t.name] = [why];
+                            queue.push(t.name);
+                        }
+                    }
+                    break;
+                }
+                if !matched {
+                    unmapped.push(c);
+                }
+            }
+        }
+
+        // 3. Reverse-dependency closure, and output paths passed on as new changes.
+        let next: {str} = dict::new();
+        let qi = 0;
+        while qi < queue.len() {
+            let sname = queue[qi];
+            qi += 1;
+            let st = targets[by_name[sname]!];
+            if st.outputs.contains("tsgen-outputs:") {
+                let outs: [(str, str)] = [];
+                if tsgen_all.get(sname) ?? false {
+                    for o in bg_expected_tsgen_outputs(rnorm, "host/web") {
+                        outs.push((o, f"{sname} output (generator changed)"));
+                    }
+                } else {
+                    for src in tsgen_srcs.get(sname) ?? [] {
+                        for o in bg_tsgen_outputs_for(rnorm, src) {
+                            outs.push((o, f"{sname} output of {src}"));
+                        }
+                    }
+                }
+                for op in outs {
+                    let (o, why) = op;
+                    let abs = bg_join(rnorm, o);
+                    if !(abs in seen_paths) && !(abs in next) {
+                        next[abs] = why;
+                    }
+                }
+                // Changed sources reach consumers through their `.gen.*` files alone.
+                // A generator change can rewrite any output, so it walks `deps` too.
+                if !(tsgen_all.get(sname) ?? false) {
+                    continue;
+                }
+            }
+            if st.kind == "build" {
+                for spec in bg_split_nonempty(st.outputs, ";") {
+                    let path = if spec.starts_with("file:") { spec[5..].trim() } else if spec.starts_with("dir:") { spec[4..].trim() } else { "" };
+                    if path == "" {
+                        continue;
+                    }
+                    let abs = bg_join(rnorm, path);
+                    if !(abs in seen_paths) && !(abs in next) {
+                        next[abs] = f"{sname} output";
+                    }
+                }
+            }
+            for r in rdeps.get(sname) ?? [] {
+                let rt = targets[by_name[r]!];
+                if rt.outputs.contains("tsgen-outputs:") {
+                    if !(tsgen_all.get(r) ?? false) {
+                        tsgen_all[r] = true;
+                        if !(r in selected) {
+                            selected[r] = true;
+                            reasons[r] = [f"dep {sname}"];
+                        }
+                        queue.push(r);
+                    }
+                    continue;
+                }
+                if r in selected {
+                    continue;
+                }
+                selected[r] = true;
+                reasons[r] = [f"dep {sname}"];
+                queue.push(r);
+            }
+        }
+        frontier = next;
+    }
+
+    let order: [str] = [];
+    for t in targets {
+        if t.name in selected {
+            order.push(t.name);
+        }
+    }
+    return BgAffected {
+        changed = changed_rel,
+        selected = order,
+        reasons,
+        unmapped,
+        untested,
+    };
+}
+
+// ------------------------------------------------------------------ Pure-Mimas Test Suite (subsuming tools/build-graph.test.mjs)
+
+#[scans]
+fn bg_assert(name: str, cond: bool, detail: str, failures: [str]) {
+    if cond {
+        print(f"ok   {name}");
+    } else {
+        print(f"FAIL {name}: {detail}");
+        failures.push(f"{name}: {detail}");
+    }
+}
+
+/// Run the full 13-test build-graph soundness, auto-discovery, flake-pins, and
+/// structural-ratchet verification suite in pure Lina (`tools/memex bg test`).
+fn bg_run_all_tests(root: str, explicit_targets: [BuildTarget]) -> int {
+    let rnorm = bg_norm(root);
+    let ctx = bg_new_ctx();
+    let failures: [str] = [];
+
+    // 1. Live host/wasm closure: workspace=true loro + [patch.crates-io] + Cargo.lock + .cargo/config.toml
+    let (wc, wf) = bg_resolve_crate_closure(ctx, bg_join(rnorm, "host/wasm"), rnorm, false, true, true);
+    let has_loro = wc.any(|c| c.ends_with("/loro/crates/loro"));
+    let has_rayon = wc.any(|c| c.ends_with("/host/rayon-shim"));
+    let has_cad = wc.any(|c| c.ends_with("/host/vendor/cadcore/cadcore"));
+    let has_typst = wc.any(|c| c.ends_with("/host/vendor/typst-render"));
+    let has_lock = wf.contains(bg_join(rnorm, "Cargo.lock"));
+    let has_toml = wf.contains(bg_join(rnorm, "Cargo.toml"));
+    let has_cfg = wf.contains(bg_join(rnorm, ".cargo/config.toml"));
+    bg_assert(
+        "host/wasm closure includes workspace=true loro and [patch.crates-io] + Cargo.lock + .cargo/config.toml",
+        has_loro && has_rayon && has_cad && has_typst && has_lock && has_toml && has_cfg,
+        f"loro={has_loro} rayon={has_rayon} cad={has_cad} typst={has_typst} lock={has_lock}",
+        failures,
+    );
+
+    // 2. Live host/net closure includes [patch.crates-io] deps/iroh
+    let (nc, _) = bg_resolve_crate_closure(ctx, bg_join(rnorm, "host/net"), rnorm, false, false, true);
+    bg_assert(
+        "host/net closure includes [patch.crates-io] deps/iroh",
+        nc.any(|c| c.ends_with("/deps/iroh/iroh")),
+        "missing deps/iroh/iroh",
+        failures,
+    );
+
+    // 3. kind=test includes [dev-dependencies] and tests/ while non-test excludes them
+    let (ev_dev_c, ev_dev_f) = bg_resolve_crate_closure(ctx, bg_join(rnorm, "host/eval"), rnorm, true, false, true);
+    let (ev_prod_c, ev_prod_f) = bg_resolve_crate_closure(ctx, bg_join(rnorm, "host/eval"), rnorm, false, false, true);
+    let dev_has_ts = ev_dev_c.any(|c| c.ends_with("/host/typeset"));
+    let prod_has_ts = ev_prod_c.any(|c| c.ends_with("/host/typeset"));
+    let dev_tests_n = 0;
+    for f in ev_dev_f {
+        if f.contains("/host/eval/tests/") {
+            dev_tests_n += 1;
+        }
+    }
+    let prod_tests_n = 0;
+    for f in ev_prod_f {
+        if f.contains("/host/eval/tests/") {
+            prod_tests_n += 1;
+        }
+    }
+    bg_assert(
+        "kind=test includes [dev-dependencies] and tests/ while non-test excludes them",
+        dev_has_ts && !prod_has_ts && dev_tests_n >= 20 && prod_tests_n < dev_tests_n,
+        f"dev_ts={dev_has_ts} prod_ts={prod_has_ts} dev_tests={dev_tests_n} prod_tests={prod_tests_n}",
+        failures,
+    );
+
+    // 4. lina crates include lina/Cargo.lock, lina/Cargo.toml, and tests/
+    let (_, ml_f) = bg_resolve_crate_closure(ctx, bg_join(rnorm, "lina/crates/library"), rnorm, true, false, true);
+    bg_assert(
+        "lina crates include lina/Cargo.lock, lina/Cargo.toml, and tests/",
+        ml_f.contains(bg_join(rnorm, "lina/Cargo.lock")) && ml_f.contains(bg_join(rnorm, "lina/Cargo.toml")) && ml_f.any(|f| f.contains("/lina/crates/library/tests/")),
+        "missing lina lock/manifest/tests",
+        failures,
+    );
+
+    // 5. TS static import closure isolates unit tests and detects WASM aliases
+    // gif.test.ts: a hand-written unit test of a pure module (inspectkit's
+    // suite moved into check lines, so its .test.ts is gone).
+    let (insp_f, insp_w) = bg_resolve_ts_closure(ctx, bg_join(rnorm, "host/web/test/gif.test.ts"), rnorm, true);
+    let (live_f, live_w) = bg_resolve_ts_closure(ctx, bg_join(rnorm, "host/web/test/liveenv.test.ts"), rnorm, true);
+    bg_assert(
+        "TS static import closure isolates unit tests and detects WASM aliases",
+        insp_f.any(|f| f.ends_with("/host/web/src/gif.ts")) && insp_f.any(|f| f.ends_with("/host/web/package-lock.json")) && insp_f.len() <= 10 && insp_w.len() == 0 && live_f.any(|f| f.ends_with("/host/web/src/liveenv.ts")) && live_w.contains("literate-wasm"),
+        f"insp_len={insp_f.len()} insp_w={insp_w.len()} live_w={live_w.join(",")}",
+        failures,
+    );
+
+    // 6-10. Synthetic temp workspace invalidation & ARTIFACT.json + CoW cache tests
+    let tmp_base_mk = bg_out("mktemp", ["-d", "/tmp/nina-bg-mimas-XXXXXX"]);
+    let tmp_base = if tmp_base_mk.code == 0 { tmp_base_mk.stdout.trim() } else { "" };
+    bg_assert("mktemp for the synthetic workspace (nina-bg-mimas)", tmp_base != "", f"exit {tmp_base_mk.code}: {tmp_base_mk.stderr.trim()}", failures);
+    if tmp_base != "" {
+        let sroot = bg_join(tmp_base, "repo");
+        let scache = bg_join(tmp_base, "cache");
+        for d in [
+            "crates/app/src", "crates/app/tests", "crates/app/pkg",
+            "crates/dep/src", "crates/devdep/src", "scripts",
+            "host/web/src", "host/web/test",
+        ] {
+            fs::make_dir(bg_join(sroot, d))!;
+        }
+        fs::write(bg_join(sroot, "Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/app\", \"crates/dep\", \"crates/devdep\"]\n\n[workspace.dependencies]\ndep = { path = \"crates/dep\" }\n")!;
+        fs::write(bg_join(sroot, "crates/app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = { workspace = true }\n\n[dev-dependencies]\ndevdep = { path = \"../devdep\" }\n")!;
+        fs::write(bg_join(sroot, "crates/app/src/lib.rs"), "pub fn f() -> u32 { dep::g() }\n")!;
+        fs::write(bg_join(sroot, "crates/app/tests/it.rs"), "#[test] fn t() { assert_eq!(app::f(), 1); }\n")!;
+        fs::write(bg_join(sroot, "crates/dep/Cargo.toml"), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")!;
+        fs::write(bg_join(sroot, "crates/dep/src/lib.rs"), "pub fn g() -> u32 { 1 }\n")!;
+        fs::write(bg_join(sroot, "crates/devdep/Cargo.toml"), "[package]\nname = \"devdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")!;
+        fs::write(bg_join(sroot, "crates/devdep/src/lib.rs"), "pub fn h() -> u32 { 2 }\n")!;
+        fs::write(bg_join(sroot, "scripts/build.sh"), "#!/bin/sh\necho v1\n")!;
+        fs::write(bg_join(sroot, "host/web/package-lock.json"), "{\"name\":\"w\",\"lockfileVersion\":3}\n")!;
+        fs::write(bg_join(sroot, "host/web/src/a.ts"), "export const A = 1;\n")!;
+        fs::write(bg_join(sroot, "host/web/src/b.ts"), "export const B = 2;\n")!;
+        fs::write(bg_join(sroot, "host/web/test/a.test.ts"), "import { A } from \"../src/a.ts\"; console.log(A);\n")!;
+        fs::write(bg_join(sroot, "host/web/test/b.test.ts"), "import { B } from \"../src/b.ts\"; console.log(B);\n")!;
+
+        let t_wasm = BuildTarget { name = "app-wasm", kind = "build", purity = "pure", cwd = "root", lock = "yes", needs = "wasm", inputs = "crate:crates/app;file:scripts/build.sh", outputs = "wasm-pkg:crates/app/pkg/app_bg.wasm", deps = "", cmd = "sh scripts/build.sh", summary = "" };
+        let t_test = BuildTarget { name = "app-test", kind = "test", purity = "pure", cwd = "root", lock = "yes", needs = "rust", inputs = "crate:crates/app", outputs = "", deps = "", cmd = "cargo test -p app", summary = "" };
+        let t_a = BuildTarget { name = "a-test", kind = "test", purity = "pure", cwd = "web", lock = "no", needs = "node", inputs = "ts:host/web/test/a.test.ts", outputs = "", deps = "", cmd = "node test/a.test.ts", summary = "" };
+        let t_b = BuildTarget { name = "b-test", kind = "test", purity = "pure", cwd = "web", lock = "no", needs = "node", inputs = "ts:host/web/test/b.test.ts", outputs = "", deps = "", cmd = "node test/b.test.ts", summary = "" };
+        let t_bench = BuildTarget { name = "bench-target", kind = "test", purity = "bench", cwd = "root", lock = "no", needs = "node", inputs = "file:scripts/build.sh", outputs = "", deps = "", cmd = "echo bench", summary = "" };
+        let stargets = [t_wasm, t_test, t_a, t_b, t_bench];
+
+        let d0 = bg_compute_digests_for(bg_new_ctx(), stargets, stargets, sroot) absolve |_| dict::new();
+
+        // 6. workspace=true dep edit invalidates both build and test
+        fs::write(bg_join(sroot, "crates/dep/src/lib.rs"), "pub fn g() -> u32 { 2 }\n")!;
+        let d1 = bg_compute_digests_for(bg_new_ctx(), stargets, stargets, sroot) absolve |_| dict::new();
+        bg_assert(
+            "editing workspace=true dep invalidates both build and test targets",
+            d1["app-wasm"]! != d0["app-wasm"]! && d1["app-test"]! != d0["app-test"]!,
+            "digest unchanged on workspace=true dep edit",
+            failures,
+        );
+        fs::write(bg_join(sroot, "crates/dep/src/lib.rs"), "pub fn g() -> u32 { 1 }\n")!;
+
+        // 7. tests/ and [dev-dependencies] invalidate test only, not build
+        fs::write(bg_join(sroot, "crates/app/tests/it.rs"), "#[test] fn t() { assert_eq!(app::f(), 99); }\n")!;
+        let d_t = bg_compute_digests_for(bg_new_ctx(), stargets, stargets, sroot) absolve |_| dict::new();
+        fs::write(bg_join(sroot, "crates/app/tests/it.rs"), "#[test] fn t() { assert_eq!(app::f(), 1); }\n")!;
+        fs::write(bg_join(sroot, "crates/devdep/src/lib.rs"), "pub fn h() -> u32 { 99 }\n")!;
+        let d_dv = bg_compute_digests_for(bg_new_ctx(), stargets, stargets, sroot) absolve |_| dict::new();
+        fs::write(bg_join(sroot, "crates/devdep/src/lib.rs"), "pub fn h() -> u32 { 2 }\n")!;
+        bg_assert(
+            "editing tests/ or [dev-dependencies] invalidates test target only, not build target",
+            d_t["app-wasm"]! == d0["app-wasm"]! && d_t["app-test"]! != d0["app-test"]! && d_dv["app-wasm"]! == d0["app-wasm"]! && d_dv["app-test"]! != d0["app-test"]!,
+            "test/dev-dep invalidation mismatch",
+            failures,
+        );
+
+        // 8. 1 TS file edit invalidates ONLY the test that imports it
+        fs::write(bg_join(sroot, "host/web/src/a.ts"), "export const A = 42;\n")!;
+        let d_ts = bg_compute_digests_for(bg_new_ctx(), stargets, stargets, sroot) absolve |_| dict::new();
+        fs::write(bg_join(sroot, "host/web/src/a.ts"), "export const A = 1;\n")!;
+        bg_assert(
+            "editing 1 TS file invalidates ONLY the test that imports it",
+            d_ts["a-test"]! != d0["a-test"]! && d_ts["b-test"]! == d0["b-test"]!,
+            "TS invalidation leaked or missed",
+            failures,
+        );
+
+        // 9. ARTIFACT.json: missing fails even with SOURCES, script edit invalidates, tamper fails, CoW materializes
+        let dig0 = d0["app-wasm"]!;
+        let (bad_rec_ok, _) = bg_record_and_cache_artifacts(bg_new_ctx(), sroot, scache, t_wasm, dig0);
+        let wasm_file = bg_join(sroot, "crates/app/pkg/app_bg.wasm");
+        fs::write(wasm_file, "fake-wasm-bytes-v1") absolve |_best_effort| {};
+        fs::write(bg_join(sroot, "crates/app/pkg/SOURCES"), "matching-sources\n")!;
+        let no_man = bg_eval_target_cache_state(sroot, scache, t_wasm, dig0, false);
+        let (good_rec_ok, _) = bg_record_and_cache_artifacts(bg_new_ctx(), sroot, scache, t_wasm, dig0);
+        let (_, hit_ok, _) = bg_verify_target_artifacts(sroot, t_wasm, dig0);
+
+        fs::write(bg_join(sroot, "scripts/build.sh"), "#!/bin/sh\necho v2\n")!;
+        let d_scr = bg_compute_digests_for(bg_new_ctx(), stargets, stargets, sroot) absolve |_| dict::new();
+        let (_, after_scr_ok, after_scr_reason) = bg_verify_target_artifacts(sroot, t_wasm, d_scr["app-wasm"]!);
+        fs::write(bg_join(sroot, "scripts/build.sh"), "#!/bin/sh\necho v1\n")!;
+
+        fs::write(wasm_file, "tampered-wasm-bytes") absolve |_best_effort| {};
+        let (_, tamp_ok, tamp_reason) = bg_verify_target_artifacts(sroot, t_wasm, dig0);
+
+        let _ = process::run("rm", ["-rf", bg_join(sroot, "crates/app/pkg")]) absolve |_| "";
+        let (mat_ok, mat_reason) = bg_materialize_target_artifacts(sroot, scache, t_wasm, dig0);
+        let (_, post_mat_ok, _) = bg_verify_target_artifacts(sroot, t_wasm, dig0);
+        let restored_bytes = fs::read(wasm_file) absolve |_| "";
+        bg_assert(
+            "ARTIFACT.json: missing manifest fails even with SOURCES; script edit invalidates; tamper fails; CoW cache materializes",
+            !bad_rec_ok && !no_man.fresh && no_man.reason.contains("ARTIFACT.json missing") && good_rec_ok && hit_ok && !after_scr_ok && after_scr_reason.contains("digest stale") && !tamp_ok && tamp_reason.contains("output digest mismatch") && mat_ok && post_mat_ok && restored_bytes == "fake-wasm-bytes-v1",
+            f"bad_rec={bad_rec_ok} no_man={no_man.fresh} good={good_rec_ok} hit={hit_ok} scr={after_scr_ok} tamp={tamp_ok} mat={mat_ok}({mat_reason}) post={post_mat_ok}",
+            failures,
+        );
+
+        // 10. bench purity tier is never cached
+        let bstate = bg_eval_target_cache_state(sroot, scache, t_bench, d0["bench-target"]!, false);
+        bg_assert(
+            "bench purity tier is never cached",
+            !bstate.fresh && bstate.reason.contains("bench"),
+            f"fresh={bstate.fresh} reason={bstate.reason}",
+            failures,
+        );
+
+        let _ = process::run("rm", ["-rf", tmp_base]) absolve |_| "";
+    }
+
+    // 11. Phase 2 auto-discovery coverage & purity tiers
+    let all = bg_discover_targets(ctx, rnorm, explicit_targets);
+    let by_name: {BuildTarget} = dict::new();
+    for t in all {
+        by_name[t.name] = t;
+    }
+    let must_have = [
+        "literate-eval-test", "literate-page-test", "literate-store-test",
+        "literate-typeset-test", "literate-keeper-test", "tsgen-test",
+        "lina-vm-test", "lina-library-test", "lina-hash-test",
+        "lina-compile-test", "lina-jit-test-test", "racer-test",
+        "literate-voice-test", "mutant-test", "wos-test",
+    ];
+    let rust_all_ok = true;
+    for mh in must_have {
+        if !(mh in by_name) || by_name[mh]!.purity != "pure" {
+            rust_all_ok = false;
+        }
+    }
+    let web_tests_n = 0;
+    let tool_tests_n = 0;
+    let purity_ok = true;
+    for t in all {
+        if t.name.starts_with("web-test:") {
+            web_tests_n += 1;
+        }
+        if t.name.starts_with("tool-test:") {
+            tool_tests_n += 1;
+        }
+        if t.purity != "pure" && t.purity != "impure-env" && t.purity != "bench" {
+            purity_ok = false;
+        }
+    }
+    bg_assert(
+        "Phase 2: auto-discovered graph covers all Cargo crates, Vite WASM aliases, web tests, tool tests, and purity tiers",
+        all.len() >= 400 && rust_all_ok && web_tests_n >= 290 && tool_tests_n >= 5 && purity_ok && ("e2e-boot" in by_name) && by_name["e2e-boot"]!.purity == "impure-env" && ("lina-tier-runner-bench" in by_name) && by_name["lina-tier-runner-bench"]!.purity == "bench",
+        f"total={all.len()} rust_ok={rust_all_ok} web_tests={web_tests_n} tool_tests={tool_tests_n}",
+        failures,
+    );
+
+    // 12. Phase 3 flake-pins-check
+    let (fp_ok, fp_cnt, fp_errs) = bg_check_flake_pins(rnorm);
+    bg_assert(
+        "Phase 3: flake-pins-check matches all 7 submodule pins against git ls-tree HEAD",
+        fp_ok && fp_cnt == 7,
+        fp_errs.join("; "),
+        failures,
+    );
+
+    // 13. Phase 4 all 7 structural ratchets + negative spec-pdf output test
+    let (r_ok, r_checks, r_errs) = bg_check_structural_ratchets(ctx, rnorm, explicit_targets);
+    let broken_explicit: [BuildTarget] = [];
+    for t in explicit_targets {
+        if t.name == "spec-pdf" {
+            broken_explicit.push(BuildTarget {
+                name = t.name, kind = t.kind, purity = t.purity, cwd = t.cwd,
+                lock = t.lock, needs = t.needs, inputs = t.inputs,
+                outputs = "file:spec/spec.pdf", deps = t.deps, cmd = t.cmd, summary = t.summary,
+            });
+        } else {
+            broken_explicit.push(t);
+        }
+    }
+    let (bad_r_ok, _, bad_r_errs) = bg_check_structural_ratchets(ctx, rnorm, broken_explicit);
+    bg_assert(
+        "Phase 4: all 7 structural ratchets (incl. no-committed-gen-files, no-new-js-ts) pass on repo and catch broken spec-pdf output",
+        r_ok && r_checks.len() == 7 && !bad_r_ok && bad_r_errs.any(|e| e.contains("spec-pdf") && e.contains("spec/spec.pdf")),
+        f"r_ok={r_ok} len={r_checks.len()} errs={r_errs.join("; ")} bad_ok={bad_r_ok}",
+        failures,
+    );
+
+    // 13b. Ratchet 7 core: a new hand-written file fails, a Nina shim and a
+    // ceiling entry pass, and a deleted ceiling entry is reported as gone.
+    let (js_fresh, js_gone) = bg_js_ts_diff(
+        ["host/web/e2e/old.js", "host/web/e2e/new_probe.js", "host/web/src/x.ts"],
+        ["host/web/e2e/old.js", "host/web/e2e/deleted.js"],
+        ["host/web/src/x.ts"],
+    );
+    bg_assert(
+        "Phase 4: no-new-js-ts catches a new .js, ignores Nina shims, and reports deleted ceiling entries",
+        js_fresh == ["host/web/e2e/new_probe.js"] && js_gone == ["host/web/e2e/deleted.js"]
+            && bg_js_ts_counts("a/b.mjs") && !bg_js_ts_counts("a/b.d.ts") && !bg_js_ts_counts("x/vendor/y.js")
+            && !bg_js_ts_counts("host/web/src/racerstub-pkg/r.js") && !bg_js_ts_counts("a/b.lina")
+            && bg_is_nina_shim("// Generated from Nina (`a.lina` -> `a.gen.ts`).\nexport * from './a.gen.ts';\n")
+            && !bg_is_nina_shim("// Generated from Nina\nexport * from './a.gen.ts';\nconsole.log(1);\n"),
+        f"fresh={js_fresh} gone={js_gone}",
+        failures,
+    );
+
+    // 14. tsgen-outputs: ARTIFACT.json verification, missing/orphan detection, and batch CoW cache materialization
+    let tmp_tsgen_mk = bg_out("mktemp", ["-d", "/tmp/nina-tsgen-art-XXXXXX"]);
+    let tmp_tsgen = if tmp_tsgen_mk.code == 0 { tmp_tsgen_mk.stdout.trim() } else { "" };
+    bg_assert("mktemp for the synthetic workspace (nina-tsgen-art)", tmp_tsgen != "", f"exit {tmp_tsgen_mk.code}: {tmp_tsgen_mk.stderr.trim()}", failures);
+    if tmp_tsgen != "" {
+        let sroot = bg_join(tmp_tsgen, "repo");
+        let scache = bg_join(tmp_tsgen, "cache");
+        for d in ["host/web/rules", "host/web/memex/app", "host/web/components", "host/web/src/app", "host/web/test"] {
+            fs::make_dir(bg_join(sroot, d))!;
+        }
+        fs::write(bg_join(sroot, "host/web/rules/demo.lina"), "fn f() -> int { 1 }\ncheck f() == 1\n")!;
+        fs::write(bg_join(sroot, "host/web/memex/app/helper.svelte.lina"), "struct S { x: int }\n")!;
+        fs::write(bg_join(sroot, "host/web/components/Tag.lina"), "props { label: str }\nhtml { <span>{label}</span> }\n")!;
+        fs::write(bg_join(sroot, "host/web/src/hand.ts"), "export const KEEP = true;\n")!;
+        let t_ej = BuildTarget {
+            name = "tsgen-eject", kind = "build", purity = "pure", cwd = "root", lock = "no",
+            needs = "tsgen", inputs = "dir:host/web/rules;dir:host/web/memex;dir:host/web/components",
+            outputs = "tsgen-outputs:host/web", deps = "", cmd = "tools/tsgen sync", summary = "",
+        };
+        let dmap = bg_compute_digests_for(bg_new_ctx(), [t_ej], [t_ej], sroot) absolve |_| dict::new();
+        let dig = dmap["tsgen-eject"]!;
+        // Clean tree (missing outputs) -> stale
+        let s_clean = bg_eval_target_cache_state(sroot, scache, t_ej, dig, false);
+        // Materialize expected outputs
+        fs::write(bg_join(sroot, "host/web/src/demo.gen.ts"), "export function f() { return 1; }\n")!;
+        fs::write(bg_join(sroot, "host/web/test/demo.gen.test.ts"), "// test\n")!;
+        fs::write(bg_join(sroot, "host/web/src/app/helper.gen.svelte.ts"), "export interface S { x: number }\n")!;
+        fs::write(bg_join(sroot, "host/web/src/Tag.gen.svelte"), "<span>hi</span>\n")!;
+        // Import shims and their self-ignoring list (no shim for the component).
+        fs::write(bg_join(sroot, "host/web/src/demo.ts"), "// Generated from Nina (demo).\nexport * from './demo.gen.ts';\n")!;
+        fs::write(bg_join(sroot, "host/web/src/app/helper.svelte.ts"), "// Generated from Nina (helper).\nexport * from './helper.gen.svelte.ts';\n")!;
+        fs::write(bg_join(sroot, "host/web/src/.gitignore"), "/.gitignore\n/app/helper.svelte.ts\n/demo.ts\n")!;
+        let want_out = ["host/web/src/.gitignore", "host/web/src/Tag.gen.svelte", "host/web/src/app/helper.gen.svelte.ts", "host/web/src/app/helper.svelte.ts", "host/web/src/demo.gen.ts", "host/web/src/demo.ts", "host/web/test/demo.gen.test.ts"];
+        let got_out = bg_expected_tsgen_outputs(sroot, "host/web");
+        let (rec_ok, rec_err) = bg_record_and_cache_artifacts(bg_new_ctx(), sroot, scache, t_ej, dig);
+        let (_, ver_ok, _) = bg_verify_target_artifacts(sroot, t_ej, dig);
+        // Orphan .gen.ts is detected as stale
+        let orphan = bg_join(sroot, "host/web/src/stale_orphan.gen.ts");
+        fs::write(orphan, "// orphan\n") absolve |_best_effort| {};
+        let (_, orph_ok, orph_reason) = bg_verify_target_artifacts(sroot, t_ej, dig);
+        let _ = process::run("rm", ["-f", orphan]) absolve |_| "";
+        // Delete ALL .gen.* files and materialize from CoW artifact cache (leaving hand.ts intact)
+        let _ = process::run("sh", ["-c", "find \"$1/host/web\" -name '*.gen.*' -delete && rm -f \"$1/host/web/.tsgen-outputs.ARTIFACT.json\" \"$1/host/web/src/demo.ts\" \"$1/host/web/src/app/helper.svelte.ts\" \"$1/host/web/src/.gitignore\"", "_", sroot]) absolve |_| "";
+        let s_gone = bg_eval_target_cache_state(sroot, scache, t_ej, dig, false);
+        let (mat_ok, mat_err) = bg_materialize_target_artifacts(sroot, scache, t_ej, dig);
+        let (_, post_ok, _) = bg_verify_target_artifacts(sroot, t_ej, dig);
+        let hand_intact = (fs::read(bg_join(sroot, "host/web/src/hand.ts")) absolve |_| "") == "export const KEEP = true;\n";
+        let shim_back = fs::is_file(bg_join(sroot, "host/web/src/demo.ts")) && fs::is_file(bg_join(sroot, "host/web/src/.gitignore"));
+        let out_ok = got_out == want_out;
+        bg_assert(
+            "tsgen-outputs: clean tree stale, orphan caught, CoW cache restores all deleted .gen.* and import shims without touching hand.ts",
+            !s_clean.fresh && out_ok && rec_ok && ver_ok && !orph_ok && orph_reason.contains("orphaned") && !s_gone.fresh && mat_ok && post_ok && hand_intact && shim_back,
+            f"clean={s_clean.fresh} out={out_ok}({got_out}) rec={rec_ok}({rec_err}) ver={ver_ok} orph={orph_ok}({orph_reason}) gone={s_gone.fresh} mat={mat_ok}({mat_err}) post={post_ok} hand={hand_intact} shims={shim_back}",
+            failures,
+        );
+        let _ = process::run("rm", ["-rf", tmp_tsgen]) absolve |_| "";
+    }
+
+    if failures.len() > 0 {
+        print(f"\nbuild-graph.lina tests: {failures.len()} failed");
+        return 1;
+    }
+    print("\nbuild-graph.lina tests: 14 passed");
+    return 0;
+}
+
+// Inline unit checks (executed during `tools/memex self-test` / `self-check`)
+check bg_norm("/a/b/../c/./d") == "/a/c/d"
+check bg_dirname("/repo/host/wasm/pkg/literate_wasm_bg.wasm") == "/repo/host/wasm/pkg"
+check bg_basename("/repo/host/wasm/pkg/literate_wasm_bg.wasm") == "literate_wasm_bg.wasm"
+check bg_rel("/repo/host/web", "/repo/Cargo.lock") == "../../Cargo.lock"
+check bg_append_semi("a;b", ["b", "c"]) == "a;b;c"

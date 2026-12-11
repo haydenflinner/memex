@@ -1,0 +1,1109 @@
+/// host/web/e2e/drive.lina — the app-level E2E driver in pure Lina.
+///
+/// The Lina twin of `drive.js`: it drives the Nina app in headless Chrome
+/// with real input only (CDP mouse, key and insertText events; never a
+/// synthetic DOM event), over `tools/lib/cdp.lina`. A suite includes it and
+/// runs with `tools/lina run`, with no Node.js in the harness:
+///
+///     use "drive";
+///
+///     let d = Drive::launch(DriveOpts::default())?;
+///     d.boot(e2e_base()?, true, 30000)?;
+///     let n = (d.eval_js("__lit.cards.length")?).int_or(0);
+///     d.close();
+///
+/// Where the app is served: `e2e_base()` reads `LIT_BASE` (a running devnet
+/// or vite, the same variable `serve.js` reads). With `LIT_E2E_DIST=<dir>` it
+/// serves that built bundle itself through `std::http::serve_dir`.
+
+use "../../../tools/lib/cdp";
+use std::http;
+use std::http::HttpServer;
+use std::parse;
+use std::parse::Value;
+use std::sys;
+use std::time;
+use std::ws;
+use std::ws::WsConn;
+
+/// How to start the browser for a suite. `DriveOpts::default()` is full
+/// headless Chrome in the editing chrome, with the landing quiz skipped.
+struct DriveOpts {
+    /// chrome-headless-shell (no WebGPU; the app boots its reduced DOM mode).
+    shell: bool,
+    /// Headless Chrome; false opens a visible window (drive.js HEADED=1).
+    headless: bool,
+    /// Keep the reading view instead of planting the edit-chrome choice.
+    reader: bool,
+    /// Show the landing quiz instead of skipping it.
+    landing: bool,
+    /// Extra Chrome flags.
+    args: [str],
+    /// A Chrome profile dir to keep between runs ("" makes a temp one).
+    profile: str,
+    /// A Chrome binary to use instead of Chrome for Testing ("").
+    chrome: str,
+}
+
+impl DriveOpts {
+    fn default() -> DriveOpts {
+        DriveOpts {
+            shell: false,
+            headless: (sys::env("HEADED") ?? "") != "1",
+            reader: (sys::env("LIT_E2E_READER") ?? "") != "",
+            landing: (sys::env("LIT_E2E_LANDING") ?? "") != "",
+            args: [],
+            profile: "",
+            chrome: "",
+        }
+    }
+
+    /// A plain browser for a page that is not the Nina app (a site build, a
+    /// demo): no app choice is planted in localStorage.
+    fn bare() -> DriveOpts {
+        DriveOpts { shell: false, headless: (sys::env("HEADED") ?? "") != "1", reader: true, landing: true, args: [], profile: "", chrome: "" }
+    }
+}
+
+/// Raises `msg` unless `cond` holds: an assertion that stops a proof.
+fn ensure(cond: bool, msg: str) -> ()! {
+    if !cond { raise t"assertion failed: {msg}"; }
+    return;
+}
+
+/// Raises unless `got` and `want` have the same JSON text.
+fn ensure_json(got: Value, want: Value, msg: str) -> ()! {
+    let g = parse::to_json(got) absolve |_| "?";
+    let w = parse::to_json(want) absolve |_| "?";
+    if g != w { raise t"assertion failed: {msg}\n  got  {cdp_short(g, 300)}\n  want {cdp_short(w, 300)}"; }
+    return;
+}
+
+
+/// The app's base URL: `LIT_BASE`, or a `serve_dir` of `LIT_E2E_DIST`.
+/// Raises with what to set when neither is there.
+fn e2e_base() -> str! {
+    let base = sys::env("LIT_BASE") ?? "";
+    if base != "" {
+        return if base.ends_with("/") { base } else { base + "/" };
+    }
+    let dist = sys::env("LIT_E2E_DIST") ?? "";
+    if dist != "" {
+        let srv = http::serve_dir(dist)?;
+        return srv.url + "/";
+    }
+    raise t"no app server: set LIT_BASE to a running devnet or vite (e.g. http://127.0.0.1:5199/), or LIT_E2E_DIST to a built bundle";
+}
+
+/// Pass/fail bookkeeping for a suite, printed in the `drive.js` suites' format.
+struct Checks {
+    ok: bool,
+    t0: int,
+}
+
+impl Checks {
+    fn new() -> Checks { Checks { ok: true, t0: time::now_ms() } }
+
+    /// Prints `ok NAME` or `FAIL NAME — DETAIL` and records a failure.
+    fn expect(self, name: str, cond: bool, detail: str) {
+        if cond {
+            print(f"  ok {name}");
+        } else {
+            print(f"  FAIL {name} — {detail}");
+            self.ok = false;
+        }
+    }
+
+    /// Seconds since the suite started, one decimal.
+    fn secs(self) -> str {
+        let ms = time::now_ms() - self.t0;
+        f"{ms ~/ 1000}.{(ms mod 1000) ~/ 100}"
+    }
+
+    fn lap(self, msg: str) {
+        print(f"  [{self.secs()}s] {msg}");
+    }
+}
+
+/// One browser tab driving the app.
+struct Drive {
+    cdp: Cdp,
+    /// Pressed mouse buttons, so moves inside a drag report `buttons: 1`.
+    buttons: int,
+    /// The service worker target's socket, opened by `set_offline` (an
+    /// attached worker is not stopped as idle, so its conditions hold).
+    sw: WsConn?,
+    sw_id: int,
+}
+
+impl Drive {
+    /// Starts Chrome and plants the same per-document defaults `drive.js` does.
+    fn launch(opts: DriveOpts) -> Drive! {
+        let co = CdpOpts::default();
+        co.shell = opts.shell;
+        co.headless = opts.headless;
+        co.profile = opts.profile;
+        co.args = opts.args;
+        co.chrome = opts.chrome;
+        let c = cdp_launch(co)?;
+        let d = Drive { cdp: c, buttons: 0, sw: null, sw_id: 0 };
+        let err = "";
+        d.init(opts) absolve |e| { err = f"{e}"; };
+        if err != "" {
+            cdp_close(c);
+            raise t"{err}";
+        }
+        d
+    }
+
+    #[scans]
+    fn init(self, opts: DriveOpts) -> ()! {
+        let c = self.cdp;
+        if opts.shell {
+            // Consent to the reduced DOM mode before the app's own scripts run.
+            cdp_on_new_document(c, "try { localStorage.setItem('literate:gpu-reduced', '1') } catch {}")?;
+        }
+        if !opts.reader {
+            cdp_on_new_document(c, "try { if (localStorage.getItem('literate:edit-chrome') === null) localStorage.setItem('literate:edit-chrome', '1') } catch {}")?;
+        }
+        if !opts.landing {
+            cdp_on_new_document(c, "try { if (localStorage.getItem('nina:landing') === null) localStorage.setItem('nina:landing-skipped', '1') } catch {}")?;
+        }
+        // A headless window is not reliably focused; pin focus on.
+        let p = cdp_obj();
+        p["enabled"] = vbool(true);
+        cdp_send(c, "Emulation.setFocusEmulationEnabled", p) absolve |_| Value::Null;
+        if (sys::env("LIT_LIGHT") ?? "") == "1" {
+            cdp_media_feature(c, "prefers-color-scheme", "light") absolve |_| {};
+        }
+        return;
+    }
+
+    /// Quits Chrome and removes its temp profile. Never raises.
+    #[scans]
+    fn close(self) {
+        if self.sw != null {
+            ws::close(self.sw!) absolve |_| {};
+        }
+        cdp_close(self.cdp);
+    }
+
+    /// Navigates to `url` (it does not wait for the app; see `boot`).
+    #[scans]
+    fn open(self, url: str) -> ()! {
+        cdp_navigate(self.cdp, url)?;
+        return;
+    }
+
+    /// Evaluates a JavaScript expression in the page; a promise is awaited.
+    /// Returns the JSON value (`Value::Null` for `undefined`).
+    #[scans]
+    fn eval_js(self, expr: str) -> Value! {
+        cdp_eval(self.cdp, expr)
+    }
+
+    /// `eval_js` read as a string ("" when it is not one).
+    #[scans]
+    fn eval_str(self, expr: str) -> str! {
+        let v = cdp_eval(self.cdp, expr)?;
+        v.str_or("")
+    }
+
+    /// `eval_js` read as an int (-1 when it is not a number).
+    #[scans]
+    fn eval_int(self, expr: str) -> int! {
+        let v = cdp_eval(self.cdp, expr)?;
+        v.int_or(-1)
+    }
+
+    /// `eval_js` read as a float (NaN-free: -1.0 when it is not a number).
+    #[scans]
+    fn eval_float(self, expr: str) -> float! {
+        let v = cdp_eval(self.cdp, expr)?;
+        v.float_or(-1.0)
+    }
+
+    /// `eval_js` with its own deadline in milliseconds.
+    #[scans]
+    fn eval_js_timeout(self, expr: str, timeout_ms: int) -> Value! {
+        cdp_eval_timeout(self.cdp, expr, timeout_ms)
+    }
+
+    /// The `Value` a JavaScript expression returns, through `JSON.stringify`
+    /// in the page (a `Map`, a class instance or a `Set` keeps its JSON shape).
+    /// The expression is awaited first, so a promise settles to its value.
+    #[scans]
+    fn eval_json(self, expr: str) -> Value! {
+        let v = cdp_eval(self.cdp, "(async () => JSON.stringify(await (" + expr + ")) ?? 'null')()")?;
+        let text = v.str_or("null");
+        parse::from_json(text)
+    }
+
+    /// The JavaScript truthiness of `expr` (`!!(expr)`).
+    #[scans]
+    fn truthy(self, expr: str) -> bool! {
+        let v = cdp_eval(self.cdp, "!!(" + expr + ")")?;
+        v.bool_or(false)
+    }
+
+    /// Polls `expr` every 50 ms until it is truthy and returns its value.
+    /// Raises after `timeout_ms` with `label`, the last value and the last
+    /// eval error. With `fail_on_exception`, an uncaught exception that has
+    /// stood for 2 s aborts the wait (a broken boot fails fast).
+    #[scans]
+    fn poll(self, expr: str, timeout_ms: int, label: str, fail_on_exception: bool) -> Value! {
+        let c = self.cdp;
+        let t0 = time::now_ms();
+        let exc_start = c.exceptions.len();
+        let last = Value::Null;
+        let last_err = "";
+        loop {
+            let elapsed = time::now_ms() - t0;
+            let left = timeout_ms - elapsed;
+            let budget = if left < 1000 { 1000 } else if left > 30000 { 30000 } else { left };
+            let probe = "(async () => { const v = await (" + expr + "); return v ? { ok: true, v } : { ok: false, v }; })()";
+            let r = cdp_eval_timeout(c, probe, budget) absolve |e| {
+                last_err = f"{e}";
+                Value::Null
+            };
+            if r.get("ok").bool_or(false) {
+                return r.get("v");
+            }
+            if r.as_dict() != null {
+                last = r.get("v");
+                last_err = "";
+            }
+            if fail_on_exception && c.exceptions.len() > exc_start {
+                let at = c.exception_at[exc_start];
+                if time::now_ms() - at >= 2000 {
+                    let first = c.exceptions[exc_start].split("\n").slice(0, 8).join("\n");
+                    raise t"waitFor aborted ({label}): uncaught JS exception during boot:\n{first}";
+                }
+            }
+            if time::now_ms() - t0 >= timeout_ms {
+                let lv = cdp_short(parse::to_json(last) absolve |_| "?", 200);
+                let tail = if last_err != "" { f" — last error {cdp_short(last_err.split("\n")[0], 200)}" } else { "" };
+                raise t"waitFor timed out after {timeout_ms}ms: {cdp_short(label, 200)} — last value {lv}{tail}";
+            }
+            cdp_pump(c, 50);
+        }
+    }
+
+    /// `poll` without the exception guard: waits until `expr` is truthy.
+    #[scans]
+    fn wait_for(self, expr: str, timeout_ms: int, label: str) -> Value! {
+        self.poll(expr, timeout_ms, label, false)
+    }
+
+    /// Waits until no element matches the CSS selector `sel`.
+    #[scans]
+    fn wait_for_gone(self, sel: str, timeout_ms: int) -> ()! {
+        self.wait_for("!document.querySelector(" + js_str(sel) + ")", timeout_ms, f"element {sel} gone")?;
+        return;
+    }
+
+    /// Waits until an element matches the CSS selector `sel`.
+    #[scans]
+    fn wait_for_el(self, sel: str, timeout_ms: int) -> ()! {
+        self.wait_for("!!document.querySelector(" + js_str(sel) + ")", timeout_ms, f"element {sel}")?;
+        return;
+    }
+
+    /// Waits until an element matches `sel` and has a non-empty box (js
+    /// `waitForEl(sel, { visible: true })`).
+    fn wait_for_el_vis(self, sel: str, timeout_ms: int) -> ()! {
+        self.wait_for(
+            "(() => { const e = document.querySelector(" + js_str(sel) + "); if (!e) return false; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()",
+            timeout_ms,
+            f"element {sel} visible",
+        )?;
+        return;
+    }
+
+    /// Lets `n` animation frames run in the page (a 50 ms timer stands in for
+    /// a frame a starved headless tab never paints).
+    #[scans]
+    fn frames(self, n: int) -> ()! {
+        let js = "new Promise((res) => { let k = " + f"{n}" + "; const step = () => { if (--k < 0) return res(true);"
+            + " let done = false; const go = () => { if (!done) { done = true; step(); } };"
+            + " requestAnimationFrame(go); setTimeout(go, 50); }; step(); })";
+        cdp_eval(self.cdp, js)?;
+        return;
+    }
+
+    /// The app booted: `window.__lit` exists with its cards (App.svelte sets it
+    /// after the boot's landing). Fails fast on an uncaught boot exception.
+    #[scans]
+    fn wait_for_app(self, timeout_ms: int) -> ()! {
+        self.poll("!!(window.__lit && __lit.cards !== undefined)", timeout_ms, "app booted (__lit.cards)", true)?;
+        return;
+    }
+
+    /// Navigates to `url` and waits for the app. `nomint` adds `?nomint=1`, so
+    /// the dev boot skips the background bundle mint.
+    #[scans]
+    fn boot(self, url: str, nomint: bool, timeout_ms: int) -> ()! {
+        let target = url;
+        if nomint && !url.contains("nomint") {
+            target = url + (if url.contains("?") { "&" } else { "?" }) + "nomint=1";
+        }
+        let paint = sys::env("LIT_PAINT") ?? "";
+        if paint != "" && !target.contains("paint=") {
+            target = target + (if target.contains("?") { "&" } else { "?" }) + "paint=" + paint;
+        }
+        self.open(target)?;
+        self.wait_for_app(timeout_ms)?;
+        return;
+    }
+
+    /// The open page is `name` and every card the app renders has mounted.
+    #[scans]
+    fn wait_for_page(self, name: str, timeout_ms: int) -> ()! {
+        let n = js_str(name);
+        let js = "(() => { const p = window.__lit?.doc?.name?.(); if (!(p === " + n + " || p?.endsWith('/' + " + n + "))) return false;"
+            + " if (!__lit.showCode) return true;"
+            + " return (__lit.cards ?? []).filter((c) => c.kind !== 'eye' && c.kind !== 'paper' && !c.hidden)"
+            + ".every((c) => document.querySelector('.card[data-card-id=\"' + c.id + '\"]')); })()";
+        self.wait_for(js, timeout_ms, f"page {name} open, cards mounted")?;
+        return;
+    }
+
+    /// Opens a page by name through the app's own path and waits for it.
+    #[scans]
+    fn open_page(self, name: str, timeout_ms: int) -> ()! {
+        cdp_eval(self.cdp, "__lit.openPage(" + js_str(name) + ")")?;
+        self.wait_for_page(name, timeout_ms)?;
+        return;
+    }
+
+    /// A real left click at CSS-px `(x, y)`.
+    #[scans]
+    fn click_xy(self, x: float, y: float) -> ()! {
+        cdp_click_xy(self.cdp, x, y)?;
+        return;
+    }
+
+    /// The `elementFromPoint` probe behind `click_query`/`tap_query`:
+    /// `{ x, y, ok, top, el, pe }` for the centre of the element `expr`
+    /// resolves to. Raises when it resolves to nothing.
+    fn hit_test(self, expr: str) -> Value! {
+        let js = "(() => { const el = (" + expr + "); if (!el) return null;"
+            + " el.scrollIntoView({ block: 'nearest', inline: 'nearest' });"
+            + " const r = el.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2;"
+            + " const top = document.elementFromPoint(x, y);"
+            + " const name = (n) => n ? n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + [...n.classList].slice(0, 3).map((c) => '.' + c).join('') : 'nothing';"
+            + " const pe = getComputedStyle(el).pointerEvents;"
+            + " return { x, y, ok: !!top && (top === el || el.contains(top)), top: name(top), el: name(el), pe }; })()";
+        let hit = cdp_eval(self.cdp, js)?;
+        if hit.as_dict() == null {
+            raise t"hit_test: no element for {cdp_short(expr, 100)}";
+        }
+        hit
+    }
+
+    /// Whether a press at `hit`'s point reaches its element, or raises
+    /// naming what it would hit instead (js `clickQuery`'s cover check).
+    fn hit_check(self, hit: Value, expr: str, verb: str) -> ()! {
+        let _ = self;
+        if !hit.get("ok").bool_or(false) {
+            let el = hit.get("el").str_or("?");
+            let top = hit.get("top").str_or("?");
+            let why = if hit.get("pe").str_or("") == "none" { f" ({el} has pointer-events: none)" } else { " (it is covered)" };
+            raise t"{verb}: a press on {cdp_short(expr, 80)} ({el}) would reach {top} instead{why}; pass through = true if that is meant";
+        }
+        return;
+    }
+
+    /// Clicks the centre of the element a JavaScript expression resolves to,
+    /// the way a person does. First it checks that a press there would reach
+    /// that element (`elementFromPoint` is it or inside it) and raises naming
+    /// what would be hit instead; `through` skips the check.
+    #[scans]
+    fn click_query_through(self, expr: str, through: bool) -> ()! {
+        let hit = self.hit_test(expr)?;
+        if !through { self.hit_check(hit, expr, "click_query")?; }
+        cdp_click_xy(self.cdp, hit.get("x").float_or(0.0), hit.get("y").float_or(0.0))?;
+        return;
+    }
+
+    /// `click_query_through` carrying button and modifier bits
+    /// (js `clickQuery(expr, { through, button, modifiers })`).
+    fn click_query_opts(self, expr: str, through: bool, button: str, modifiers: int) -> ()! {
+        let hit = self.hit_test(expr)?;
+        if !through { self.hit_check(hit, expr, "click_query")?; }
+        self.click_opts(hit.get("x").float_or(0.0), hit.get("y").float_or(0.0), button, modifiers)?;
+        return;
+    }
+
+    #[scans]
+    fn click_query(self, expr: str) -> ()! {
+        self.click_query_through(expr, false)?;
+        return;
+    }
+
+    /// Clicks the first element matching the CSS selector `sel`.
+    #[scans]
+    fn click(self, sel: str) -> ()! {
+        self.click_query("document.querySelector(" + js_str(sel) + ")")?;
+        return;
+    }
+
+    /// A double press on `sel` (js `clickEl(sel, { clickCount: 2 })`).
+    fn click_dbl(self, sel: str) -> ()! {
+        let hit = self.hit_test("document.querySelector(" + js_str(sel) + ")")?;
+        self.hit_check(hit, "document.querySelector(" + js_str(sel) + ")", "click_dbl")?;
+        let x = hit.get("x").float_or(0.0);
+        let y = hit.get("y").float_or(0.0);
+        self.mouse("mousePressed", x, y, "left", 1, 0, 1)?;
+        self.mouse("mouseReleased", x, y, "left", 0, 0, 1)?;
+        self.mouse("mousePressed", x, y, "left", 1, 0, 2)?;
+        self.mouse("mouseReleased", x, y, "left", 0, 0, 2)?;
+        return;
+    }
+
+    /// Types `text` into whatever has focus, as one IME commit (`Input.insertText`).
+    #[scans]
+    fn type_text(self, text: str) -> ()! {
+        cdp_insert_text(self.cdp, text)?;
+        return;
+    }
+
+    /// Types `text` one key press per character at `cps` characters a second:
+    /// letters, digits and space as key events, other characters as insertText
+    /// (a punctuation key code can edit instead of type; see `drive.js`).
+    #[scans]
+    fn type_keys(self, text: str, cps: int) -> ()! {
+        let gap = if cps > 0 { 1000 ~/ cps } else { 0 };
+        for ch in text.chars() {
+            let o = ch.ord() ?? 0;
+            let plain = (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || o == 32;
+            if plain {
+                cdp_key(self.cdp, ch, 0)?;
+            } else {
+                cdp_insert_text(self.cdp, ch)?;
+            }
+            if gap > 0 { cdp_pump(self.cdp, gap); }
+        }
+        return;
+    }
+
+    /// Presses and releases a named key (`Enter`, `Escape`, `ArrowDown`, ...)
+    /// or a single character.
+    #[scans]
+    fn press(self, key: str) -> ()! {
+        cdp_key(self.cdp, key, 0)?;
+        return;
+    }
+
+    /// `press` with CDP modifier bits (1 Alt, 2 Ctrl, 4 Meta, 8 Shift).
+    #[scans]
+    fn press_mod(self, key: str, modifiers: int) -> ()! {
+        cdp_key(self.cdp, key, modifiers)?;
+        return;
+    }
+
+    /// Saves a PNG of the viewport.
+    #[scans]
+    fn screenshot(self, path: str) -> ()! {
+        cdp_screenshot(self.cdp, path)?;
+        return;
+    }
+
+    /// Sets the viewport to `width`×`height` CSS px (desktop, scale 1).
+    #[scans]
+    fn viewport(self, width: int, height: int) -> ()! {
+        cdp_viewport(self.cdp, width, height, 1.0, false)?;
+        return;
+    }
+
+    /// `Emulation.setDeviceMetricsOverride`: a `width`×`height` CSS-px
+    /// viewport at device `scale`, phone-style when `mobile`.
+    #[scans]
+    fn metrics(self, width: int, height: int, scale: float, mobile: bool) -> ()! {
+        cdp_viewport(self.cdp, width, height, scale, mobile)?;
+        return;
+    }
+
+    /// Emulated media features, each `"name=value"`.
+    #[scans]
+    fn media(self, pairs: [str]) -> ()! {
+        cdp_media_features(self.cdp, pairs)?;
+        return;
+    }
+
+    /// Touch emulation on (a phone's `pointer: coarse`, touch events).
+    #[scans]
+    fn touch_on(self) -> ()! {
+        let p = cdp_obj();
+        p["enabled"] = vbool(true);
+        p["maxTouchPoints"] = vnum(5);
+        cdp_send(self.cdp, "Emulation.setTouchEmulationEnabled", p)?;
+        return;
+    }
+
+    /// Moves the mouse to CSS-px `(x, y)` with no button down.
+    #[scans]
+    fn mouse_move(self, x: float, y: float) -> ()! {
+        cdp_mouse(self.cdp, "mouseMoved", x, y, "none", 0, 0)?;
+        return;
+    }
+
+    /// Saves a PNG of the CSS-px box `(x, y, w, h)`; `beyond` lets it reach
+    /// past the viewport.
+    #[scans]
+    fn shot_clip(self, path: str, x: float, y: float, w: float, h: float, beyond: bool) -> ()! {
+        cdp_screenshot_clip(self.cdp, path, x, y, w, h, beyond)?;
+        return;
+    }
+
+    /// Waits until the document is complete (`document.readyState`).
+    #[scans]
+    fn wait_ready(self, timeout_ms: int) -> ()! {
+        self.wait_for("document.readyState === 'complete'", timeout_ms, "document complete")?;
+        return;
+    }
+
+    /// Waits for the page's fonts, then two animation frames.
+    #[scans]
+    fn settle_fonts(self) -> ()! {
+        cdp_eval(self.cdp, "document.fonts.ready.then(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))")?;
+        return;
+    }
+
+    /// Lets `ms` milliseconds pass while CDP events are handled.
+    #[scans]
+    fn sleep(self, ms: int) {
+        cdp_pump(self.cdp, ms);
+    }
+
+    /// Uncaught exceptions so far, first line each, joined with "; ".
+    #[scans]
+    fn exception_summary(self) -> str {
+        self.cdp.exceptions.map(|e| e.split("\n")[0]).join("; ")
+    }
+
+    // ── drive.js parity: raw protocol ──────────────────────────────────
+
+    /// A raw CDP command on the page session (js `d.send`).
+    fn send(self, method: str, params: {Value}) -> Value! {
+        cdp_send(self.cdp, method, params)
+    }
+
+    /// `send` with its own deadline in milliseconds.
+    fn send_timeout(self, method: str, params: {Value}, timeout_ms: int) -> Value! {
+        cdp_send_timeout(self.cdp, method, params, timeout_ms)
+    }
+
+    /// Waits up to `timeout_ms` for a CDP event named `method` (js `d.waitEvent`).
+    fn wait_event(self, method: str, timeout_ms: int) -> Value! {
+        cdp_wait_event(self.cdp, method, timeout_ms)
+    }
+
+    /// Lets `ms` milliseconds pass while events are handled (js `elapse`;
+    /// a suite that sleeps says why in its own comment).
+    fn elapse(self, ms: int) {
+        cdp_pump(self.cdp, ms);
+    }
+
+    // ── drive.js parity: polling ───────────────────────────────────────
+
+    /// Whether `expr` becomes truthy within `timeout_ms` (js `d.holds`).
+    fn holds(self, expr: str, timeout_ms: int) -> bool {
+        let hit = true;
+        self.poll(expr, timeout_ms, expr, false) absolve |_| { hit = false; Value::Null };
+        hit
+    }
+
+    /// `expr` until it `===` the JavaScript literal `want_js` (js `d.settle`):
+    /// the value on a match, else the last read after `timeout_ms`, so a
+    /// `check` reports what the app actually settled on.
+    fn settle(self, expr: str, want_js: str, timeout_ms: int) -> Value {
+        self.settle_pred(expr, "v === (" + want_js + ")", timeout_ms)
+    }
+
+    /// `expr` until `pred_js(v)` holds. `pred_js` is either a JavaScript
+    /// expression over `v` (e.g. "v.length > 0") or a predicate function
+    /// applied to `v` (e.g. "(v) => v === 'x'"); the last read stands on
+    /// timeout.
+    fn settle_pred(self, expr: str, pred_js: str, timeout_ms: int) -> Value {
+        let t0 = time::now_ms();
+        let last = Value::Null;
+        loop {
+            let probe = "(async () => { const v = await (" + expr + "); const p = (" + pred_js + "); return { hit: typeof p === 'function' ? !!(await p(v)) : !!p, v }; })()";
+            let r = cdp_eval(self.cdp, probe) absolve |_| Value::Null;
+            if r.as_dict() != null {
+                last = r.get("v");
+                if r.get("hit").bool_or(false) { return last; }
+            }
+            if time::now_ms() - t0 >= timeout_ms { return last; }
+            cdp_pump(self.cdp, 50);
+        }
+    }
+
+    /// The dev boot's background bundle mint landed: every `bundleSpecs()`
+    /// name is in `__lit.pages` (js `waitForBundle`). Until then opening a
+    /// bundle page mints a blank one. Outside vite dev the `__lit.mod`
+    /// probe falls back to "more than 10 pages listed".
+    fn wait_for_bundle(self, timeout_ms: int) -> ()! {
+        self.wait_for_bundle_names([], timeout_ms)
+    }
+
+    /// `waitForBundle` narrowed to `names` (js `waitForBundle({ names })`).
+    fn wait_for_bundle_names(self, names: [str], timeout_ms: int) -> ()! {
+        let want = if names.len() == 0 {
+            "null"
+        } else {
+            "[" + names.map(|n| js_str(n)).join(", ") + "]"
+        };
+        // On a static LIT_E2E_DIST serve the dev mint never runs (it is
+        // import.meta.env.DEV-only): 'listed' is the name being in
+        // `bundleSpecs()`, and `openPage` mints it on demand.
+        let js = if (sys::env("LIT_E2E_DIST") ?? "") != "" {
+            "(async () => {"
+            + " let want = " + want + ";"
+            + " let specs; try { specs = (await __lit.mod('bundle')).bundleSpecs().map((s) => s.name); } catch { return false; }"
+            + " if (!want) return specs.length > 10;"
+            + " const have = new Set(specs.flatMap((n) => [n, n.replace(/^nina\\//i, ''), n.slice(n.lastIndexOf('/') + 1)]));"
+            + " const missing = want.map((n) => n.replace(/^nina\\//i, '')).filter((n) => !have.has(n));"
+            + " return missing.length ? (window.__e2eBundleMissing = missing, false) : true; })()"
+        } else {
+            "(async () => { if (!window.__lit?.pages) return false;"
+            + " let want = " + want + ";"
+            + " if (!want) { try { want = (await __lit.mod('bundle')).bundleSpecs().map((s) => s.name); } catch { return __lit.pages.length > 10; } }"
+            // a shipped page answers to its unowned name (`nina/games/pong`
+            // is `games/pong`) and to its old leaf (`pong`)
+            + " const have = new Set(__lit.pages.flatMap((p) => [p.name, p.name.replace(/^nina\\//i, ''), p.name.slice(p.name.lastIndexOf('/') + 1)]));"
+            + " want = want.map((n) => n.replace(/^nina\\//i, ''));"
+            + " const missing = want.filter((n) => !have.has(n));"
+            + " return missing.length ? (window.__e2eBundleMissing = missing, false) : true; })()"
+        };
+        self.wait_for(js, timeout_ms, "bundle mint landed")?;
+        return;
+    }
+
+    /// `boot` followed by `wait_for_bundle` (js `boot(url, { bundle: true })`).
+    fn boot_bundle(self, url: str, app_timeout_ms: int, bundle_timeout_ms: int) -> ()! {
+        self.boot(url, false, app_timeout_ms)?;
+        self.wait_for_bundle(bundle_timeout_ms)?;
+        return;
+    }
+
+    /// `openPage` for a bundle page: waits for the name to be listed first,
+    /// for the dev mint lands it after boot (js `openPage(name, { listed: true })`).
+    fn open_page_listed(self, name: str, timeout_ms: int) -> ()! {
+        self.wait_for_bundle_names([name], 120000)?;
+        self.open_page(name, timeout_ms)
+    }
+
+    /// No save in flight: the doc's debounce has fired and every issued save
+    /// reached IndexedDB (js `waitForIdle`; reads Doc's private fields).
+    fn wait_for_idle(self, timeout_ms: int) -> ()! {
+        self.wait_for(
+            "(() => { const d = window.__lit?.doc; if (!d) return true;"
+            + " if (typeof __lit.idle === 'function') return __lit.idle();"
+            + " return d.saveTimer == null && !(d.constructor.pendingSaves?.size); })()",
+            timeout_ms, "doc saves drained")?;
+        return;
+    }
+
+    /// `__lit.status` matches the JavaScript RegExp `source`/`flags`
+    /// (js `waitForStatus`); returns the status text.
+    fn wait_for_status(self, source: str, flags: str, timeout_ms: int) -> Value! {
+        self.wait_for(
+            "(() => { const s = window.__lit?.status ?? ''; return new RegExp(" + js_str(source) + ", " + js_str(flags) + ").test(s) ? (s || true) : false; })()",
+            timeout_ms, f"status ~ {source}")
+    }
+
+    // ── drive.js parity: mouse, pen and touch ──────────────────────────
+
+    /// A raw `Input.dispatchMouseEvent` (js `d.mouse`). `button` "" picks
+    /// 'none' for a move and 'left' otherwise; `buttons` -1 tracks press
+    /// state so a move inside a real drag stays truthful.
+    fn mouse(self, kind: str, x: float, y: float, button: str, buttons: int, modifiers: int, click_count: int) -> ()! {
+        if kind == "mousePressed" { self.buttons = 1; }
+        if kind == "mouseReleased" { self.buttons = 0; }
+        let p = cdp_obj();
+        p["type"] = vstr(kind);
+        p["x"] = Value::Number(x);
+        p["y"] = Value::Number(y);
+        p["button"] = vstr(if button != "" { button } else if kind == "mouseMoved" { "none" } else { "left" });
+        p["buttons"] = vnum(if buttons >= 0 { buttons } else if kind == "mouseReleased" { 0 } else if kind == "mouseMoved" { self.buttons } else { 1 });
+        p["clickCount"] = vnum(if click_count > 0 { click_count } else { 1 });
+        p["modifiers"] = vnum(modifiers);
+        cdp_send(self.cdp, "Input.dispatchMouseEvent", p)?;
+        return;
+    }
+
+    /// Click at CSS-px coords with `button`/`modifiers` (js `d.click(x, y, opts)`).
+    fn click_opts(self, x: float, y: float, button: str, modifiers: int) -> ()! {
+        self.mouse("mousePressed", x, y, button, -1, modifiers, 1)?;
+        self.mouse("mouseReleased", x, y, button, -1, modifiers, 1)?;
+        return;
+    }
+
+    /// Drags a polyline as one stroke — press, moves, release (js `d.stroke`).
+    /// `points` is `[[x, y], ...]`.
+    fn stroke(self, points: [[float]], step_ms: int) -> ()! {
+        if points.len() < 2 { raise t"stroke: need at least two points"; }
+        let p0 = points[0];
+        self.mouse("mousePressed", p0[0], p0[1], "", -1, 0, 1)?;
+        for p in points.slice(1, points.len()) {
+            self.mouse("mouseMoved", p[0], p[1], "", -1, 0, 1)?;
+            cdp_pump(self.cdp, step_ms);
+        }
+        let last = points[points.len() - 1];
+        self.mouse("mouseReleased", last[0], last[1], "", -1, 0, 1)?;
+        return;
+    }
+
+    /// Drags one pen contact with per-point pressure, tilt and twist
+    /// (js `penStroke`). A point is `[x, y, force?, tiltX?, tiltY?, twist?, dt?]`;
+    /// `dt` is the wait before moving to it, so a stroke keeps human timing.
+    fn pen_stroke(self, points: [[float]], step_ms: int, release_ms: int) -> ()! {
+        if points.len() < 2 { raise t"penStroke: need at least two points"; }
+        let first = pen_pose(points[0]);
+        first["type"] = vstr("mousePressed");
+        first["button"] = vstr("left");
+        first["buttons"] = vnum(1);
+        first["clickCount"] = vnum(1);
+        cdp_send(self.cdp, "Input.dispatchMouseEvent", first)?;
+        for p in points.slice(1, points.len()) {
+            let dt = if p.len() > 6 { p[6].to_int() } else { step_ms };
+            cdp_pump(self.cdp, dt);
+            let m = pen_pose(p);
+            m["type"] = vstr("mouseMoved");
+            m["button"] = vstr("none");
+            m["buttons"] = vnum(1);
+            cdp_send(self.cdp, "Input.dispatchMouseEvent", m)?;
+        }
+        cdp_pump(self.cdp, release_ms);
+        let last = pen_pose(points[points.len() - 1]);
+        last["type"] = vstr("mouseReleased");
+        last["button"] = vstr("left");
+        last["buttons"] = vnum(0);
+        last["clickCount"] = vnum(1);
+        cdp_send(self.cdp, "Input.dispatchMouseEvent", last)?;
+        return;
+    }
+
+    /// Drags one touch contact with per-point force, tilt and twist
+    /// (js `touchStroke`). A point is `[x, y, force?, tiltX?, tiltY?, twist?, dt?]`.
+    fn touch_stroke(self, points: [[float]], step_ms: int, id: int, release_ms: int) -> ()! {
+        let pts: [Value] = [];
+        for p in points {
+            if p.len() >= 2 { pts.push(touch_point(p, id)); }
+        }
+        if pts.len() < 2 { raise t"touchStroke: need at least two points"; }
+        let start = cdp_obj();
+        start["type"] = vstr("touchStart");
+        start["touchPoints"] = Value::Array([pts[0]]);
+        cdp_send(self.cdp, "Input.dispatchTouchEvent", start)?;
+        let i = 1;
+        for p in points.slice(1, points.len()) {
+            let dt = if p.len() > 6 { p[6].to_int() } else { step_ms };
+            cdp_pump(self.cdp, dt);
+            let mv = cdp_obj();
+            mv["type"] = vstr("touchMove");
+            mv["touchPoints"] = Value::Array([touch_point(p, id)]);
+            cdp_send(self.cdp, "Input.dispatchTouchEvent", mv)?;
+            i += 1;
+        }
+        cdp_pump(self.cdp, release_ms);
+        let e = cdp_obj();
+        e["type"] = vstr("touchEnd");
+        e["touchPoints"] = Value::Array([]);
+        cdp_send(self.cdp, "Input.dispatchTouchEvent", e)?;
+        return;
+    }
+
+    /// `fingers` touch contacts land in sequence at `(x, y)`, hold, then all
+    /// lift (js `fingerTap`); Chrome turns them into touch pointer events.
+    fn finger_tap(self, x: float, y: float, fingers: int, hold_ms: int, gap_ms: int) -> ()! {
+        let pts: [Value] = [];
+        let i = 0;
+        while i < fingers {
+            let tp = cdp_obj();
+            tp["x"] = Value::Number(x + i.to_float() * 26.0);
+            tp["y"] = Value::Number(y + i.to_float() * 6.0);
+            tp["id"] = vnum(i);
+            pts.push(Value::Object(tp));
+            let p = cdp_obj();
+            p["type"] = vstr("touchStart");
+            p["touchPoints"] = Value::Array(pts);
+            cdp_send(self.cdp, "Input.dispatchTouchEvent", p)?;
+            cdp_pump(self.cdp, gap_ms);
+            i += 1;
+        }
+        cdp_pump(self.cdp, hold_ms);
+        let e = cdp_obj();
+        e["type"] = vstr("touchEnd");
+        e["touchPoints"] = Value::Array([]);
+        cdp_send(self.cdp, "Input.dispatchTouchEvent", e)?;
+        return;
+    }
+
+    /// Two-finger tap at CSS-px coords (js `twoFingerTap`).
+    fn two_finger_tap(self, x: float, y: float) -> ()! {
+        self.finger_tap(x, y, 2, 60, 15)
+    }
+
+    /// Three-finger tap at CSS-px coords (js `threeFingerTap`).
+    fn three_finger_tap(self, x: float, y: float) -> ()! {
+        self.finger_tap(x, y, 3, 60, 15)
+    }
+
+    /// Tap the element `expr` resolves to with real touch input, the touch
+    /// version of `click_query` (js `tapQuery`); `through` skips the hit check.
+    fn tap_query_through(self, expr: str, through: bool, hold_ms: int) -> ()! {
+        let hit = self.hit_test(expr)?;
+        if !through { self.hit_check(hit, expr, "tap_query")?; }
+        self.finger_tap(hit.get("x").float_or(0.0), hit.get("y").float_or(0.0), 1, hold_ms, 15)
+    }
+
+    /// `tap_query_through` with the hit check on.
+    fn tap_query(self, expr: str) -> ()! {
+        self.tap_query_through(expr, false, 50)
+    }
+
+    /// Taps the first element matching the CSS selector `sel` (js `tapEl`).
+    fn tap(self, sel: str) -> ()! {
+        self.tap_query("document.querySelector(" + js_str(sel) + ")")
+    }
+
+    // ── drive.js parity: network ───────────────────────────────────────
+
+    /// The service worker target's socket (js `setOffline`'s `this.sw`),
+    /// opened on first use. Raises when the app has no worker target yet.
+    fn sw_conn(self) -> WsConn! {
+        if self.sw != null { return self.sw!; }
+        let url = "";
+        let tries = 0;
+        while url == "" && tries < 100 {
+            let body = http::get_text(f"http://127.0.0.1:{self.cdp.port}/json/list", [], 2000) absolve |_| "";
+            if body != "" {
+                let list = parse::from_json(body) absolve |_| Value::Null;
+                for t in list.as_array() ?? [] {
+                    if t.get("type").str_or("") == "service_worker" {
+                        url = t.get("webSocketDebuggerUrl").str_or("");
+                    }
+                }
+            }
+            if url == "" {
+                time::sleep_ms(100);
+                tries += 1;
+            }
+        }
+        if url == "" { raise t"sw_conn: no service worker target"; }
+        self.sw = ws::connect(url, 5000)?;
+        self.sw!
+    }
+
+    /// Sends `method` on the service worker socket and waits for its answer.
+    fn sw_send(self, method: str, params: {Value}) -> Value! {
+        let conn = self.sw_conn()?;
+        self.sw_id += 1;
+        let id = self.sw_id;
+        let m = cdp_obj();
+        m["id"] = vnum(id);
+        m["method"] = vstr(method);
+        m["params"] = Value::Object(params);
+        ws::send_text(conn, parse::to_json(Value::Object(m))?)?;
+        let deadline = time::now_ms() + 30000;
+        loop {
+            let left = deadline - time::now_ms();
+            if left <= 0 { raise t"CDP {method} (service worker) timed out"; }
+            let text = ws::recv(conn, left)?;
+            match text {
+                null => { raise t"CDP {method} (service worker) timed out"; },
+                t => {
+                    let msg = parse::from_json(t!)?;
+                    if msg.get("id").int_or(-1) == id {
+                        let err = msg.get("error");
+                        if err.as_dict() != null {
+                            raise t"CDP {method} (service worker): {err.get("message").str_or("error")}";
+                        }
+                        return msg.get("result");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cut (or restore) the network for the tab and for its service worker
+    /// (js `setOffline`): page emulation alone does not reliably cover the
+    /// worker's fetches, so the worker's target gets the same conditions
+    /// over `sw`. Returns `{ tab, worker }`, what a probe fetch did after.
+    fn set_offline(self, offline: bool) -> Value! {
+        let p = cdp_obj();
+        p["offline"] = vbool(offline);
+        p["latency"] = vnum(0);
+        p["downloadThroughput"] = vnum(-1);
+        p["uploadThroughput"] = vnum(-1);
+        self.sw_send("Network.enable", cdp_obj())?;
+        cdp_send(self.cdp, "Network.enable", cdp_obj())?;
+        cdp_send(self.cdp, "Network.emulateNetworkConditions", p)?;
+        self.sw_send("Network.emulateNetworkConditions", p)?;
+        self.net_state()
+    }
+
+    /// What a fetch from the tab and from its service worker does now
+    /// (js `netState`): `{ tab: "up"|"down", worker: "up"|"down"|"unknown" }`.
+    fn net_state(self) -> Value! {
+        let probe = "fetch('/__offline-probe?n=' + Date.now()).then(() => 'up', () => 'down')";
+        let tab = cdp_eval(self.cdp, probe) absolve |_| Value::String("down");
+        let worker = "unknown";
+        if self.sw != null {
+            let ep = cdp_obj();
+            ep["expression"] = vstr(probe);
+            ep["awaitPromise"] = vbool(true);
+            ep["returnByValue"] = vbool(true);
+            let w = self.sw_send("Runtime.evaluate", ep) absolve |_| Value::Null;
+            worker = w.get("result").get("value").str_or("unknown");
+        }
+        let d = cdp_obj();
+        d["tab"] = tab;
+        d["worker"] = vstr(worker);
+        Value::Object(d)
+    }
+
+    /// A bundled-dev first load after a server start compiles `/@vite/lazy`
+    /// chunks; one the tab fetched before the service worker took control
+    /// is not in the offline shell. When that happened, reload `url` once,
+    /// online, so the worker sees every chunk (js `keepDevShell`; a build
+    /// has no such chunks). Returns whether it reloaded.
+    fn keep_dev_shell(self, url: str) -> bool {
+        let missed = self.truthy("performance.getEntriesByType('resource').some((e) => !e.workerStart && e.name.includes('/@vite/lazy'))") absolve |_| false;
+        if !missed { return false; }
+        cdp_eval(self.cdp, "window.__keepDevShellOld = 1") absolve |_| Value::Null;
+        self.open(url) absolve |_| {};
+        self.wait_for("!window.__keepDevShellOld && !!(window.__lit && __lit.cards !== undefined)", 120000, "second online load") absolve |_| Value::Null;
+        true
+    }
+
+    // ── drive.js parity: console accounting ────────────────────────────
+
+    /// Console lines tagged with a kit prefix (`[pc]`, `[dh]`, `[idb]`,
+    /// `[rtc]`, `[wld]`, `[hub]`, `[session]`, `[wire]`, `[lease]`, `[snap]`,
+    /// `[atproto]`, `[host]`) seen so far (js `consoleAll`; the queue is
+    /// bounded at 256 events, so only the recent tail is available).
+    fn console_lines(self) -> [str] {
+        console_tagged(self.cdp, false)
+    }
+
+    /// `[vite] server connection lost` console lines so far (js `viteLost`).
+    fn vite_lost(self) -> int {
+        console_tagged(self.cdp, true).len()
+    }
+
+    /// Main-frame navigations seen (js `d.mainNavs`): a reload nobody
+    /// asked for — a vite restart or an HMR full reload — shows here.
+    fn main_navs(self) -> int {
+        self.cdp.main_navs
+    }
+
+    /// Raises when any uncaught exception, console.error or Log error arrived.
+    #[scans]
+    fn assert_no_errors(self) -> ()! {
+        cdp_pump(self.cdp, 0);
+        let errs = self.cdp.console_errors;
+        if errs.len() > 0 {
+            let head = errs.slice(0, if errs.len() < 5 { errs.len() } else { 5 }).map(|e| cdp_short(e.split("\n")[0], 200)).join("\n  ");
+            raise t"{errs.len()} page error(s):\n  {head}";
+        }
+        return;
+    }
+}
+
+// ── drive.js parity: free helpers ──────────────────────────────────────────
+
+/// One pen pose as `Input.dispatchMouseEvent` params (`pointerType: 'pen'`
+/// carries force, tilt and twist on trusted mouse input).
+fn pen_pose(p: [float]) -> {Value} {
+    let force = if p.len() > 2 { p[2] } else { 0.5 };
+    if force < 0.01 { force = 0.01; }
+    if force > 1.0 { force = 1.0; }
+    let tiltx = if p.len() > 3 { p[3] } else { 0.0 };
+    if tiltx < -90.0 { tiltx = -90.0; }
+    if tiltx > 90.0 { tiltx = 90.0; }
+    let tilty = if p.len() > 4 { p[4] } else { 0.0 };
+    if tilty < -90.0 { tilty = -90.0; }
+    if tilty > 90.0 { tilty = 90.0; }
+    let tw = if p.len() > 5 { p[5].to_int() } else { 0 };
+    let twist = (tw mod 360 + 360) mod 360;
+    let d = cdp_obj();
+    d["x"] = Value::Number(p[0]);
+    d["y"] = Value::Number(p[1]);
+    d["force"] = Value::Number(force);
+    d["tiltX"] = Value::Number(tiltx);
+    d["tiltY"] = Value::Number(tilty);
+    d["twist"] = vnum(twist);
+    d["pointerType"] = vstr("pen");
+    d
+}
+
+/// One touch contact as a `touchPoints` entry
+/// (`x, y, force?, tiltX?, tiltY?, twist?` under contact `id`).
+fn touch_point(p: [float], id: int) -> Value {
+    let d = cdp_obj();
+    d["x"] = Value::Number(p[0]);
+    d["y"] = Value::Number(p[1]);
+    d["id"] = vnum(id);
+    if p.len() > 2 {
+        let force = p[2];
+        if force < 0.01 { force = 0.01; }
+        if force > 1.0 { force = 1.0; }
+        d["force"] = Value::Number(force);
+    }
+    if p.len() > 3 {
+        let tx = p[3];
+        if tx < -90.0 { tx = -90.0; }
+        if tx > 90.0 { tx = 90.0; }
+        d["tiltX"] = Value::Number(tx);
+    }
+    if p.len() > 4 {
+        let ty = p[4];
+        if ty < -90.0 { ty = -90.0; }
+        if ty > 90.0 { ty = 90.0; }
+        d["tiltY"] = Value::Number(ty);
+    }
+    if p.len() > 5 {
+        let tw = p[5].to_int();
+        d["twist"] = vnum((tw mod 360 + 360) mod 360);
+    }
+    Value::Object(d)
+}
+
+/// The joined text of one `Runtime.consoleAPICalled` event's args.
+fn console_line_of(msg: Value) -> str {
+    let parts: [str] = [];
+    for a in msg.get("params").get("args").as_array() ?? [] {
+        let v = a.get("value");
+        let s = match v.as_str() {
+            null => a.get("description").str_or(parse::to_json(v) absolve |_| ""),
+            t => t!,
+        };
+        parts.push(s);
+    }
+    parts.join(" ")
+}
+
+/// `Runtime.consoleAPICalled` lines in the recent event queue: `vite_only`
+/// picks just '[vite] server connection lost' (js `viteLost`), else the
+/// kit-tagged `[pc]`/`[dh]`/`[idb]`/`[rtc]`/`[wld]`/`[hub]`/`[session]`/
+/// `[wire]`/`[lease]`/`[snap]`/`[atproto]`/`[host]` lines (js `consoleAll`).
+fn console_tagged(c: Cdp, vite_only: bool) -> [str] {
+    let out: [str] = [];
+    let tags = ["pc", "dh", "idb", "rtc", "wld", "hub", "session", "wire", "lease", "snap", "atproto", "host"];
+    for ev in c.events {
+        if ev.get("method").str_or("") != "Runtime.consoleAPICalled" { continue; }
+        let line = console_line_of(ev);
+        if vite_only {
+            if line.contains("[vite] server connection lost") { out.push(line); }
+            continue;
+        }
+        if line.len() < 4 || line.slice(0, 1) != "[" { continue; }
+        let tag = line.slice(1, line.len()).split("]")[0];
+        if tags.contains(tag) { out.push(line); }
+    }
+    out
+}

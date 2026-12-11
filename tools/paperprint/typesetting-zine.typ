@@ -1,0 +1,10 @@
+#set page(width: 792pt, height: 612pt, margin: 0pt)
+#place(top + left, dx: 0pt, dy: 0pt)[#rotate(180deg)[#image("typesetting-zine-pages.pdf", page: 8, width: 198pt)]]
+#place(top + left, dx: 198pt, dy: 0pt)[#rotate(180deg)[#image("typesetting-zine-pages.pdf", page: 1, width: 198pt)]]
+#place(top + left, dx: 396pt, dy: 0pt)[#rotate(180deg)[#image("typesetting-zine-pages.pdf", page: 2, width: 198pt)]]
+#place(top + left, dx: 594pt, dy: 0pt)[#rotate(180deg)[#image("typesetting-zine-pages.pdf", page: 7, width: 198pt)]]
+#place(top + left, dx: 0pt, dy: 306pt)[#image("typesetting-zine-pages.pdf", page: 4, width: 198pt)]
+#place(top + left, dx: 198pt, dy: 306pt)[#image("typesetting-zine-pages.pdf", page: 5, width: 198pt)]
+#place(top + left, dx: 396pt, dy: 306pt)[#image("typesetting-zine-pages.pdf", page: 6, width: 198pt)]
+#place(top + left, dx: 594pt, dy: 306pt)[#image("typesetting-zine-pages.pdf", page: 3, width: 198pt)]
+#place(top + left, dx: 0pt, dy: 306pt)[#line(length: 792pt, stroke: (paint: luma(170), thickness: 0.35pt, dash: "dashed"))]

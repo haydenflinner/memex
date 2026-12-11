@@ -1,0 +1,376 @@
+use std::polars::*;
+
+use "chart-kit";
+
+```
+agent-cost. What it costs to keep 2-4 persistent agents inside
+nina.family, infrastructure only (no AI tokens). The agents run on the
+user's MacBook — that is where the headless browsers live. The server
+side is one $5/mo VPS doing backend duty only: the keeper, sync relay,
+blob/page storage and egress, plus Cloudflare's free plan in front for
+DNS, the static site and R2 recordings.
+
+Every number is a knob: drag AGENTS to 1, drop BROWSERS to 0, flip
+LOCAL_RECS or CF_PAID — the tables, the meter chart and the "first
+thing to break" verdict all recompute. The model is a handful of
+lines: agents fan traffic out to each other through the keeper, the
+VPS meters RAM/disk/egress against its plan, and the Cloudflare leg
+bills requests, KV writes and R2 storage past the free allotments.
+The devlog companion with sources is
+docs/devlog/agent-infra-cost-2026-11-18.md.
+```
+
+/// ——— the knobs ———
+/// every const here is scrubbable in edit mode. Rates are November
+/// 2026: CF free plan incl. 100k Worker req/day, 1k KV writes/day,
+/// R2 free tier 10 GB; a $5-class VPS is 1 GB RAM / 25 GB disk /
+/// 1 TB transfer.
+const AGENTS = 4.0        // persistent agents on the keeper
+const ACT_H = 8.0h/d      // active creating hours per agent-day
+const GAME_H = 2.0h/d     // game/voice session hours per agent-day
+const TALK = 30.0pct      // of session time an agent is speaking
+const VIDEO_H = 0.5h/d    // webcam hours per agent-day
+const REC_GB = 1.0GB      // recordings kept per agent per month
+const REC_VIEWS = 3.0     // times a recording is served back out
+const R2_MONTHS = 3.0     // months of recordings held in R2
+const VISITORS = 800.0    // human published-page reads per month
+const BROWSERS = 2.0      // agents driving headless Chrome on the laptop
+const LOCAL_RECS = false  // keep recordings on the VPS instead of R2
+const CF_PAID = false     // the $5 Workers Paid plan — unneeded here
+
+/// wire rates, measured or listed. voice is the ~4 kB/s per speaker
+/// docs/multiplayer.md reports; video is the call stack's 400 kbps vp8
+const SYNC_KBS = 0.3kB/s  // loro ops + ink while active (≈1 op/s × 300 B)
+const VOICE_KBS = 4.0kB/s // presence datagrams per speaker while talking
+const VIDEO_KBS = 50.0kB/s
+const OPS_S = 1.0         // page ops per active agent-second
+
+/// the $5 VPS box (Vultr/Linode class: 1 vCPU, 1 GB, 25 GB, 1 TB).
+/// Agent compute is not here — it is on the MacBook below.
+const VPS_USD = 5.0usd
+const VPS_RAM = 1.0GB
+const VPS_DISK = 25.0GB
+const VPS_XFER = 1000.0GB
+const XFER_OVER = 0.01usd/GB // DO/Vultr overage rate, docs.digitalocean.com
+
+/// resident set on the box: OS + keeper + static site + a small
+/// per-connection sync state. No browsers, no agent daemons.
+const OS_RAM = 0.35GB     // debian, sshd, systemd
+const KEEPER_RAM = 0.15GB // literate-keeper + sqlite
+const SITE_RAM = 0.05GB   // caddy static files
+const CONN_RAM = 0.01GB   // per-agent sync connection state
+
+/// the MacBook side: free to the project, not free of limits
+const LAPTOP_RAM = 16.0GB // the machine the agents already live on
+const AGENT_LOCAL_RAM = 0.3GB // one agent's runtime + tooling
+const CHROME_RAM = 0.4GB  // one headless Chrome, ~300-500 MB
+
+/// resident disk on the box
+const OS_DISK = 8.0GB     // OS + swap file
+const DB_GB = 1.0GB       // keeper.db per agent (sealed log + rosters)
+const MONTHS = 12.0       // disk is judged after a year of recording
+
+/// Cloudflare, both plans. Paid $5 buys 10M req/mo + 1M KV writes;
+/// free buys 100k req/day + 1k KV writes/day. R2's free tier — 10 GB,
+/// 1M writes, 10M reads — rides either plan.
+const CF_PAID_USD = 5.0usd
+const REQ_PAID = 10.0e6   // worker req/mo on Paid
+const REQ_FREE = 3.0e6    // ~100k/day on Free
+const KVW_PAID = 1.0e6    // KV writes+deletes+lists/mo on Paid
+const KVW_FREE = 30.0e3   // ~1k/day on Free
+const REQ_OVER = 0.30usd  // per additional 1e6 (Paid only)
+const KVW_OVER = 5.0usd   // per additional 1e6 — the meter that breaks
+const R2_INCL = 10.0GB    // R2 free-tier storage, both plans
+const R2_OVER = 0.015usd/GB
+const REQ_PER_VISIT = 3.0 // worker hits per visitor page-read
+const KV_SYNC = false     // hypothetical: page ops as KV writes
+
+/// ——— the model ———
+/// one function of one bundle of numbers, factory-style: `assume()`
+/// gathers the consts, `scaled` nudges one field for the vary table,
+/// and `monthly` turns an Assume into the bill.
+struct Assume {
+    agents: float, act: h/d, game: h/d, talk: float,
+    video: h/d, rec: GB, views: float, visitors: float,
+    browsers: float, kv: bool, local: bool, paid: bool,
+    ram_cap: GB, disk_cap: GB, xfer_cap: GB, vps_usd: usd,
+}
+
+fn assume() -> Assume {
+    Assume {
+        agents = AGENTS, act = ACT_H, game = GAME_H, talk = TALK,
+        video = VIDEO_H, rec = REC_GB, views = REC_VIEWS,
+        visitors = VISITORS, browsers = BROWSERS,
+        kv = KV_SYNC, local = LOCAL_RECS, paid = CF_PAID,
+        ram_cap = VPS_RAM, disk_cap = VPS_DISK, xfer_cap = VPS_XFER,
+        vps_usd = VPS_USD,
+    }
+}
+
+const DAYS = 30.0d
+
+/// keeper egress: each agent's stream fans out to the other agents-1.
+/// Inbound puts are free — only outbound counts. Recordings bank
+/// through the keeper's vfs_blobs like any blob, then a keeper-side
+/// offload moves them to R2: that upload leaves the box once (below).
+/// Serving then leaves from R2, free — unless LOCAL_RECS keeps them
+/// on the box and every view leaves from here (rec × views).
+fn egress(a: Assume) -> GB {
+    let fan = a.agents * (a.agents - 1.0).max(0.0);
+    let streams = (SYNC_KBS * a.act + VOICE_KBS * a.talk * a.game +
+        VIDEO_KBS * a.video) * DAYS;
+    let rec_out = a.agents * a.rec;
+    if a.local { rec_out = a.agents * a.rec * a.views; }
+    fan * streams + rec_out
+}
+
+/// what the box holds resident: OS + keeper + site + a per-agent
+/// connection state. No browsers — they are on the laptop.
+fn ram(a: Assume) -> GB {
+    OS_RAM + KEEPER_RAM + SITE_RAM + a.agents * CONN_RAM
+}
+
+/// disk after MONTHS of recording, if recordings stay on the box
+fn disk(a: Assume) -> GB {
+    let rec_disk = 0.0GB;
+    if a.local { rec_disk = a.agents * a.rec * MONTHS; }
+    OS_DISK + a.agents * DB_GB + rec_disk
+}
+
+/// recordings resting in R2 — nothing, when LOCAL_RECS keeps them
+fn r2_gb(a: Assume) -> GB {
+    let resting = a.agents * a.rec * R2_MONTHS;
+    if a.local { resting = 0.0GB; }
+    resting
+}
+
+/// what the MacBook carries: the agents' own runtimes plus one
+/// headless Chrome per browsing agent
+fn laptop_ram(a: Assume) -> GB {
+    a.agents * AGENT_LOCAL_RAM + a.browsers.min(a.agents) * CHROME_RAM
+}
+
+/// page ops as hypothetical KV writes — the "what if sync were a
+/// keyspace" column. ~1 op/s per active agent
+fn kv_writes(a: Assume) -> float {
+    if a.kv { a.agents * OPS_S * (a.act * DAYS).to(1s) } else { 0.0 }
+}
+
+fn with_kv(a: Assume) -> Assume { a.kv = true; a }
+fn with_local(a: Assume) -> Assume { a.local = true; a }
+fn with_paid(a: Assume) -> Assume { a.paid = true; a }
+
+fn worker_reqs(a: Assume) -> float { a.visitors * REQ_PER_VISIT }
+fn req_cap(a: Assume) -> float {
+    let cap = REQ_FREE;
+    if a.paid { cap = REQ_PAID; }
+    cap
+}
+fn kvw_cap(a: Assume) -> float {
+    let cap = KVW_FREE;
+    if a.paid { cap = KVW_PAID; }
+    cap
+}
+
+fn cf_bill(a: Assume) -> usd {
+    let base = 0.0usd;
+    if a.paid { base = CF_PAID_USD; }
+    let r2_over = 0.0usd;
+    if r2_gb(a) > R2_INCL { r2_over = (r2_gb(a) - R2_INCL) * R2_OVER; }
+    (base + (worker_reqs(a) - req_cap(a)).max(0.0) / 1.0e6 * REQ_OVER +
+        (kv_writes(a) - kvw_cap(a)).max(0.0) / 1.0e6 * KVW_OVER +
+        r2_over)
+}
+
+fn vps_bill(a: Assume) -> usd {
+    let e = egress(a);
+    let over = 0.0usd;
+    if e > a.xfer_cap { over = (e - a.xfer_cap) * XFER_OVER; }
+    a.vps_usd + over
+}
+
+struct Bill { vps: usd, cf: usd, total: usd }
+
+fn monthly(a: Assume) -> Bill {
+    let vps = vps_bill(a);
+    let cf = cf_bill(a);
+    Bill { vps, cf, total = vps + cf }
+}
+
+/// the meter under most pressure, as (name, used/cap). ≥1.0 = billed
+/// or broken. The laptop meter is free but real — it is where the
+/// browsers went.
+fn pressure(a: Assume) -> (str, float) {
+    let meters: [(str, float)] = [
+        ("ram", ram(a) / a.ram_cap),
+        ("disk", disk(a) / a.disk_cap),
+        ("egress", egress(a) / a.xfer_cap),
+        ("kv writes", kv_writes(a) / kvw_cap(a)),
+        ("worker requests", worker_reqs(a) / req_cap(a)),
+        ("r2 storage", r2_gb(a) / R2_INCL),
+        ("laptop ram", laptop_ram(a) / LAPTOP_RAM),
+    ];
+    let bi = 0;
+    for i in 0 .. meters.len() {
+        if meters[i].1 > meters[bi].1 { bi = i; }
+    }
+    meters[bi]
+}
+
+fn first_break(a: Assume) -> str {
+    let (name, u) = pressure(a);
+    if u >= 1.0 { name } else { "nothing this month" }
+}
+
+/// ——— what if ———
+/// every float field scaled by its own factor (`scaled` does one).
+/// This is what the vary table below pulls on: it shows the bill
+/// barely moves until a cap does.
+fn scaled_all(a: Assume, f: [float]) -> Assume {
+    Assume {
+        agents = a.agents * f[0], act = a.act * f[1], game = a.game * f[2],
+        talk = a.talk * f[3], video = a.video * f[4], rec = a.rec * f[5],
+        views = a.views * f[6], visitors = a.visitors * f[7],
+        browsers = a.browsers * f[8], kv = a.kv, local = a.local,
+        paid = a.paid,
+        ram_cap = a.ram_cap * f[9], disk_cap = a.disk_cap * f[10],
+        xfer_cap = a.xfer_cap * f[11], vps_usd = a.vps_usd * f[12],
+    }
+}
+fn scaled(a: Assume, k: int, factor: float) -> Assume {
+    scaled_all(a, for i in 0 .. 13 collect if i == k { factor } else { 1.0 })
+}
+
+/// the three activity levels the report's table uses
+fn level(name: str) -> Assume {
+    let a = assume();
+    if name == "low" {
+        a.act = 4.0h/d; a.game = 1.0h/d; a.talk = 30.0pct;
+        a.video = 0.0h/d; a.rec = 0.2GB; a.visitors = 200.0;
+    } else if name == "heavy" {
+        a.act = 16.0h/d; a.game = 4.0h/d; a.talk = 50.0pct;
+        a.video = 2.0h/d; a.rec = 4.0GB; a.visitors = 3000.0;
+    }
+    a
+}
+fn scenario(agents: float, lvl: str) -> Assume {
+    let a = level(lvl);
+    a.agents = agents;
+    a
+}
+
+/// ——— the tables ———
+fn r2(x: float) -> float { (x * 100.0).round() / 100.0 }
+
+/// the report's monthly table: 1/2/4 agents × low/normal/heavy
+fn grid_df() -> DataFrame! {
+    let csv = "scenario,usd,egress_gb,ram_gb,breaks\n";
+    for n in [1.0, 2.0, 4.0] {
+        for lvl in ["low", "normal", "heavy"] {
+            let a = scenario(n, lvl);
+            let b = monthly(a);
+            csv += f"{n.to_int()}a-{lvl},{r2(b.total.to(1usd))},{r2(egress(a).to(1GB))},{r2(ram(a).to(1GB))},{first_break(a)}\n";
+        }
+    }
+    std::polars::from_csv(csv)!
+}
+
+/// the meters at the current knobs, as used/cap fractions. The bar
+/// over 1.0 is the one that bills or breaks first.
+fn meters_df() -> DataFrame! {
+    let a = assume();
+    let meters: [(str, float)] = [
+        ("ram", ram(a) / a.ram_cap),
+        ("disk", disk(a) / a.disk_cap),
+        ("egress", egress(a) / a.xfer_cap),
+        ("kv writes", kv_writes(a) / kvw_cap(a)),
+        ("worker req", worker_reqs(a) / req_cap(a)),
+        ("r2 storage", r2_gb(a) / R2_INCL),
+        ("laptop ram", laptop_ram(a) / LAPTOP_RAM),
+    ];
+    let csv = "meter,frac\n";
+    for m in meters { csv += f"{m.0},{r2(m.1)}\n"; }
+    std::polars::from_csv(csv)!
+}
+
+/// vary each knob ±30%: how far the monthly total swings. Mostly zero
+/// — the bill is flat until a cap breaks, which is the point.
+fn vary_df() -> DataFrame! {
+    let a = assume();
+    let names = ["agents", "act", "game", "talk", "video", "rec",
+        "views", "visitors", "browsers", "ram cap", "disk cap",
+        "xfer cap", "vps price"];
+    let csv = "knob,lo_usd,hi_usd\n";
+    for k in 0 .. names.len() {
+        let lo = monthly(scaled(a, k, 0.7)).total;
+        let hi = monthly(scaled(a, k, 1.3)).total;
+        csv += f"{names[k]},{r2(lo.to(1usd))},{r2(hi.to(1usd))}\n";
+    }
+    std::polars::from_csv(csv)!
+}
+
+/// the hypothetical that decides the architecture: page ops billed as
+/// KV writes. Two normal agents overflow even the Paid 1M allotment —
+/// on the free plan's ~30k/day-equivalent they drown in a morning.
+fn kv_df() -> DataFrame! {
+    let csv = "scenario,kv_writes_m,over_usd\n";
+    for n in [1.0, 2.0, 4.0] {
+        for lvl in ["low", "normal", "heavy"] {
+            let a = scenario(n, lvl);
+            a.kv = true; a.paid = true;
+            let w = kv_writes(a);
+            csv += f"{n.to_int()}a-{lvl},{r2(w / 1.0e6)},{r2((w - KVW_PAID).max(0.0) / 1.0e6 * KVW_OVER.to(1usd))}\n";
+        }
+    }
+    std::polars::from_csv(csv)!
+}
+
+let grid = grid_df()!
+let meters = meters_df()!
+let varying = vary_df()!
+let kv_hypo = kv_df()!
+
+let bill = monthly(assume())
+let verdict = first_break(assume())
+let headline = f"${bill.total.to(1usd).round()}/mo — nothing breaks; first paid meter: {verdict}"
+
+let cost_chart = chart_render(grid_df()!, ChartSpec {
+    title = "monthly total by scenario — $5 flat until R2 storage bills",
+    ylabel = "$/mo", ..chart_spec("bar", "scenario", "usd") })!
+
+let meter_chart = chart_render(meters_df()!, ChartSpec {
+    title = "used / included, per meter — over 1.0 bills or breaks",
+    ylabel = "× cap", ..chart_spec("bar", "meter", "frac") })!
+
+# the floor: units and the verdict
+check (4.0kB/s * 1.0h).to(1MB) > 14.0 && (4.0kB/s * 1.0h).to(1MB) < 15.0
+check (8.0h/d * 30.0d).to(1h) == 240.0
+// backend only: keeper + site + connections is ~0.6 GB of the 1 GB box
+check ram(assume()) < 0.6 * VPS_RAM
+// nothing breaks at defaults; the first meter past included is R2's
+// free 10 GB — 4 agents × 1 GB × 3 months = 12 GB, a $0.03 bill
+check first_break(assume()) == "r2 storage"
+check pressure(assume()).1 > 1.0 && pressure(assume()).1 < 1.5
+// one agent alone has nobody to fan out to — box egress is just
+// the one-way recording upload through the keeper to R2
+check egress(scenario(1.0, "low")) < 0.5GB
+// the heaviest modeled month still fits the 1 TB plan ~6x over
+check egress(scenario(4.0, "heavy")) < 0.2 * VPS_XFER
+// keep the recordings on the box instead and disk is what breaks
+check first_break(with_local(scenario(4.0, "heavy"))) == "disk"
+check disk(with_local(scenario(1.0, "normal"))) < VPS_DISK
+// the laptops: four agent runtimes + two Chromes ≈ 2 GB of 16
+check laptop_ram(assume()) < 0.15 * LAPTOP_RAM
+// KV-as-keyspace: two normal agents overflow even the Paid allotment
+check kv_writes(with_kv(scenario(2.0, "normal"))) > KVW_PAID
+check kv_writes(with_kv(scenario(1.0, "low"))) < KVW_PAID
+// the honest bill: $5 box + pennies of R2; Workers Paid adds $5 for
+// allotments this workload cannot reach
+check monthly(assume()).total < 6.0usd
+check monthly(with_paid(assume())).total > 10.0usd
+// visitor reads ride free static assets — requests stay orders of
+// magnitude under even the free plan's ~3M/mo cap
+check worker_reqs(scenario(4.0, "heavy")) < 0.01 * REQ_FREE
+let usd_col: [float] = grid.pull("usd")!
+check usd_col.len() == 9
+check usd_col[8] > 5.0 && usd_col[8] < 6.0

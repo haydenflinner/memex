@@ -1,0 +1,388 @@
+/// tools/memex-lock/build-lock-test.lina — Pure-Lina acceptance test suite for
+/// `tools/build-lock` (private lock path, kill -9 failover, hold limits,
+/// compile ceilings, re-entrancy, memory gate, and disk gate).
+///
+/// Subsumes `tools/build-lock.test.sh` (including removing its inline `python3` calls).
+///
+/// Usage:
+///   tools/lina run tools/memex-lock/build-lock-test.lina --
+///   tools/memex verify build-lock-test
+
+use std::fs;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+struct RunOut {
+    code: int,
+    stdout: str,
+    stderr: str,
+}
+
+fn clone_env(base: {str}) -> {str} {
+    let out: {str} = dict::new();
+    for k in base.keys() {
+        out[k] = base[k]!;
+    }
+    out
+}
+
+fn with_env(base: {str}, extra: [(str, str)]) -> {str} {
+    let out = clone_env(base);
+    for (k, v) in extra {
+        out[k] = v;
+    }
+    out
+}
+
+fn run_capture(cmd: str, args: [str], env_vars: {str}) -> RunOut {
+    let opts = SpawnOpts::new()
+        .env(env_vars)
+        .stdout("piped")
+        .stderr("piped");
+    let child = process::spawn(cmd, args, opts)!;
+    let out_lines: [str] = [];
+    let err_lines: [str] = [];
+    let exited = false;
+    let exit_code = -1;
+    while !exited {
+        let evs = process::poll_events([child], 5000);
+        for ev in evs {
+            match ev {
+                ProcEvent::Stdout { id = _, line = l } => { out_lines.push(l); },
+                ProcEvent::Stderr { id = _, line = l } => { err_lines.push(l); },
+                ProcEvent::Exited { id = _, code = c, signal = _ } => {
+                    exit_code = c ?? -1;
+                    exited = true;
+                },
+                ProcEvent::Signal { name = _ } => {},
+            }
+        }
+        if !exited {
+            let st = child.try_wait();
+            match st {
+                s? => {
+                    exit_code = s.code ?? -1;
+                    exited = true;
+                },
+                null => {},
+            }
+        }
+    }
+    RunOut {
+        code = exit_code,
+        stdout = out_lines.join("\n"),
+        stderr = err_lines.join("\n"),
+    }
+}
+
+fn spawn_bg(cmd: str, args: [str], env_vars: {str}) -> Child {
+    let opts = SpawnOpts::new()
+        .env(env_vars)
+        .stdout("null")
+        .stderr("null");
+    process::spawn(cmd, args, opts)!
+}
+
+fn wait_for(limit_ms: int, pred: () -> bool) -> bool {
+    let deadline = time::now_ms() + limit_ms;
+    while true {
+        if pred() { return true; }
+        if time::now_ms() >= deadline { return false; }
+        time::sleep_ms(20);
+    }
+    false
+}
+
+fn clean_lock_state(tmp: str) {
+    for entry in fs::list_dir(tmp) absolve |_| [] {
+        let parts = entry.split("/");
+        let name = parts[parts.len() - 1];
+        if name.starts_with("lock") {
+            let full = if entry.contains("/") { entry } else { tmp + "/" + entry };
+            if fs::is_dir(full) {
+                let _r = fs::remove_dir(full) absolve |_| ();
+            } else {
+                let _r = fs::remove(full) absolve |_| ();
+            }
+        }
+    }
+}
+
+fn held_pid(lock_path: str) -> int {
+    let raw = fs::read(lock_path + ".holder") absolve |_| "";
+    if raw.trim() == "" { return -1; }
+    raw.split("|")[0].trim().to_int() ?? -1
+}
+
+fn has_waiting_ticket(lock_path: str) -> bool {
+    let qdir = lock_path + ".queue";
+    if !fs::is_dir(qdir) { return false; }
+    for entry in fs::list_dir(qdir) absolve |_| [] {
+        let parts = entry.split("/");
+        let name = parts[parts.len() - 1];
+        if name.starts_with("w-") { return true; }
+    }
+    false
+}
+
+fn pgrep_matches(pat: str) -> bool {
+    let r = run_capture("pgrep", ["-f", pat], dict::new());
+    r.code == 0
+}
+
+fn kill_tree(pid: int) {
+    let _pk = run_capture("pkill", ["-9", "-P", pid.to_str()], dict::new());
+    let _k = process::kill_pid(pid, "SIGKILL") absolve |_| false;
+}
+
+fn expect(cond: bool, msg: str, tmp: str) {
+    if !cond {
+        let _rm = fs::remove_dir(tmp) absolve |_| ();
+        panic("FAIL: " + msg);
+    }
+}
+
+fn main() {
+    let repo_root = fs::realpath(".")!;
+    let bl = sys::env("BL") ?? (repo_root + "/tools/build-lock");
+    let tmp = fs::mkdtemp("build-lock-test-")!;
+    let lock_path = tmp + "/lock";
+    let waiter_log = tmp + "/waiter.err";
+
+    let base_env: {str} = dict::new();
+    base_env["DSA_BUILD_LOCK"] = lock_path;
+    base_env["DSA_LOCK_BEAT"] = "0.1";
+    base_env["DSA_LOCK_TICK"] = "0.05";
+    base_env["DSA_LOCK_QUEUE_POLL"] = "0.02";
+    base_env["DSA_LOCK_MEMFREE"] = "0";
+    base_env["DSA_LOCK_DISKFREE_GB"] = "0";
+
+    let is_held = || -> bool {
+        let r = run_capture(bl, ["--status"], base_env);
+        r.stdout.contains("held by pid") || r.stderr.contains("held by pid")
+    };
+
+    let passed = 0;
+    let ok_msg = |label: str| {
+        passed += 1;
+        print("ok: " + label);
+    };
+
+    // --- 1. First holder + --try fails fast while held ---
+    let outer1 = spawn_bg(bl, ["sleep", "30"], base_env);
+    expect(wait_for(3000, is_held), "--status saw no holder", tmp);
+
+    let t0 = time::now_ms();
+    let r_try = run_capture(bl, ["--try", "true"], base_env);
+    let dt_try = time::now_ms() - t0;
+    expect(r_try.code != 0, "--try ran while the lock was held", tmp);
+    expect(dt_try <= 1500, f"--try waited too long ({dt_try}ms)", tmp);
+    ok_msg("--try refused at once while held");
+
+    // --- 2. Waiting build-lock prints holder line ---
+    let waiter = spawn_bg("sh", ["-c", f"\"{bl}\" true 2>\"{waiter_log}\""], base_env);
+    let saw_wait = wait_for(3000, || -> bool {
+        let txt = fs::read(waiter_log) absolve |_| "";
+        txt.contains("still waiting — held by pid")
+    });
+    kill_tree(waiter.pid());
+    let _w1 = waiter.wait() absolve |_| process::ExitStatus { code = null, signal = null };
+    expect(saw_wait, "waiter never printed the holder line", tmp);
+    ok_msg("waiter printed the holder line");
+
+    // --- 3. kill -9 holder; next waiter acquires in < 1s ---
+    let hpid = held_pid(lock_path);
+    expect(hpid > 0, "no holder meta pid", tmp);
+    let _k1 = process::kill_pid(hpid, "SIGKILL") absolve |_| false;
+    let _k2 = process::kill_pid(outer1.pid(), "SIGKILL") absolve |_| false;
+    let _w2 = outer1.wait() absolve |_| process::ExitStatus { code = null, signal = null };
+    let _gone = wait_for(2000, || -> bool { !process::pid_alive(hpid) });
+
+    let t_acq = time::now_ms();
+    let r_acq = run_capture(bl, ["--try", "true"], base_env);
+    let dt_acq = time::now_ms() - t_acq;
+    expect(r_acq.code == 0, f"lock still held after kill -9 (rc={r_acq.code})", tmp);
+    expect(dt_acq < 1000, f"acquire took {dt_acq}ms (>1000ms) after kill -9", tmp);
+    ok_msg("acquired <1s after kill -9 of holder");
+
+    // --- 4. Stale mkdir lock dir is swept with a notice ---
+    clean_lock_state(tmp);
+    fs::make_dir(lock_path)!;
+    let r_stale = run_capture(bl, ["--status"], base_env);
+    expect((r_stale.stdout + "\n" + r_stale.stderr).contains("removed stale mkdir lock dir"),
+        "stale dir not swept", tmp);
+    ok_msg("stale mkdir lock dir swept");
+
+    // --- 5. No orphaned heartbeat ---
+    let no_beat = wait_for(2000, || -> bool { !pgrep_matches("build-lock sleep 30") });
+    expect(no_beat, "orphaned heartbeat outlived its wrapper", tmp);
+    ok_msg("no orphaned heartbeat");
+
+    // --- 6. Dead waiting ticket is swept and cannot deadlock the queue ---
+    clean_lock_state(tmp);
+    let holdq = spawn_bg(bl, ["sleep", "0.4"], base_env);
+    expect(wait_for(3000, is_held), "no holder before dead-ticket test", tmp);
+    let deadq = spawn_bg(bl, ["true"], base_env);
+    expect(wait_for(2000, || -> bool { has_waiting_ticket(lock_path) }), "dead-ticket test never queued a waiter", tmp);
+    kill_tree(deadq.pid());
+    let _wd = deadq.wait() absolve |_| process::ExitStatus { code = null, signal = null };
+    let st_hq = holdq.wait()!;
+    expect((st_hq.code ?? -1) == 0, "holder failed during dead-ticket test", tmp);
+    let r_after_dead = run_capture(bl, ["--try", "true"], base_env);
+    expect(r_after_dead.code == 0, "dead waiting ticket blocked the queue", tmp);
+    ok_msg("a dead waiting ticket is swept");
+
+    // --- 7. Hold limit: over-limit job exits 124 and stops children ---
+    clean_lock_state(tmp);
+    let t_lim = time::now_ms();
+    let r_lim = run_capture(bl, ["sh", "-c", "sleep 41 & sleep 42; wait"], with_env(base_env, [("DSA_LOCK_TIMEOUT", "0.15")]));
+    let dt_lim = time::now_ms() - t_lim;
+    expect(r_lim.code == 124, f"over-limit job exited {r_lim.code}, not 124", tmp);
+    expect(dt_lim <= 2500, f"hold limit took {dt_lim}ms (>2500ms)", tmp);
+    expect(r_lim.stderr.contains("stopped (sh -c"), "stop message missing job name", tmp);
+    let no_kids = wait_for(1500, || -> bool { !pgrep_matches("^(sleep|/bin/sleep) 4[12]$") });
+    expect(no_kids, "child of stopped job survived", tmp);
+    let r_post_lim = run_capture(bl, ["--try", "true"], base_env);
+    expect(r_post_lim.code == 0, "lock still held after hold limit fired", tmp);
+    ok_msg("hold limit stops process group with 124");
+
+    // --- 8. Limit clamping, compile ceilings, exit code pass-through ---
+    let r_clamp = run_capture(bl, ["sh", "-c", "echo $DSA_LOCK_HOLD"], with_env(base_env, [("DSA_LOCK_TIMEOUT", "9999")]));
+    expect(r_clamp.stdout.trim() == "300", f"limit not clamped to 300: '{r_clamp.stdout}'", tmp);
+    ok_msg("limit clamped to 300s");
+
+    let r_cargo = run_capture(bl, ["sh", "-c", "echo $DSA_LOCK_HOLD", "cargo", "build"], with_env(base_env, [("DSA_LOCK_TIMEOUT", "9999")]));
+    expect(r_cargo.stdout.trim() == "1200", f"cargo build ceiling not 1200: '{r_cargo.stdout}'", tmp);
+    ok_msg("cargo build gets 1200s");
+
+    let r_wasm = run_capture(bl, ["sh", "-c", "echo $DSA_LOCK_HOLD", "npm run wasm:fast"], base_env);
+    expect(r_wasm.stdout.trim() == "1200", f"npm run wasm ceiling not 1200: '{r_wasm.stdout}'", tmp);
+    ok_msg("npm run wasm gets 1200s");
+
+    let r_ctest = run_capture(bl, ["sh", "-c", "echo $DSA_LOCK_HOLD", "cargo", "test", "-p", "x"], base_env);
+    expect(r_ctest.stdout.trim() == "300", f"cargo test not 300: '{r_ctest.stdout}'", tmp);
+    ok_msg("cargo test keeps 300s");
+
+    let r_chain = run_capture(bl, ["sh", "-c", "echo $DSA_LOCK_HOLD", "npm run wasm && node e2e/a.js"], base_env);
+    expect(r_chain.stdout.trim() == "300", f"build+e2e not 300: '{r_chain.stdout}'", tmp);
+    ok_msg("build chained to e2e keeps 300s");
+
+    let r_short = run_capture(bl, ["sh", "-c", "echo $DSA_LOCK_HOLD", "cargo", "build"], with_env(base_env, [("DSA_LOCK_TIMEOUT", "60")]));
+    expect(r_short.stdout.trim() == "60", f"shorter DSA_LOCK_TIMEOUT ignored: '{r_short.stdout}'", tmp);
+    ok_msg("shorter DSA_LOCK_TIMEOUT wins for builds");
+
+    let r_exit3 = run_capture(bl, ["sh", "-c", "exit 3"], base_env);
+    expect(r_exit3.code == 3, f"exit code 3 lost (got {r_exit3.code})", tmp);
+    ok_msg("job exit code passes through");
+
+    // --- 9. Re-entrancy ---
+    let r_reent = run_capture(bl, ["sh", "-c", "\"$0\" sh -c \"exit 4\"", bl], with_env(base_env, [("DSA_LOCK_TIMEOUT", "0.5")]));
+    expect(r_reent.code == 4, f"re-entrant call lost or deadlocked (rc {r_reent.code})", tmp);
+    ok_msg("build-lock inside held job is re-entrant");
+
+    // --- 10. Memory gate ---
+    let mem_file = tmp + "/mem";
+    let mem_out = tmp + "/memout";
+    let mem_err = tmp + "/memerr";
+    fs::write(mem_file, "System-wide memory free percentage: 12%\n")!;
+    let mem_base = with_env(base_env, [
+        ("DSA_LOCK_MEMPROBE", "cat " + mem_file),
+        ("DSA_LOCK_MEMPOLL", "0.05"),
+    ]);
+
+    let r_m0 = run_capture(bl, ["true"], with_env(mem_base, [("DSA_LOCK_MEMFREE", "0")]));
+    expect(r_m0.code == 0, "memory gate ran when DSA_LOCK_MEMFREE=0", tmp);
+    ok_msg("DSA_LOCK_MEMFREE=0 turns gate off");
+
+    let gated = spawn_bg("sh", ["-c", f"\"{bl}\" sh -c 'echo ran' >\"{mem_out}\" 2>\"{mem_err}\""], with_env(mem_base, [("DSA_LOCK_MEMFREE", "30")]));
+    expect(wait_for(2500, || -> bool {
+        (fs::read(mem_err) absolve |_| "").contains("waiting for memory: 12% free, need 30%")
+    }), "no memory wait message", tmp);
+    expect((fs::read(mem_out) absolve |_| "").trim() == "", "job started below memory threshold", tmp);
+
+    let r_mstat = run_capture(bl, ["--status"], mem_base);
+    expect(r_mstat.stdout.contains("waiting for 30% free memory before: sh -c"), "status did not show memory wait", tmp);
+    ok_msg("--status shows holder waits for memory");
+
+    expect(wait_for(2500, || -> bool {
+        (fs::read(mem_err) absolve |_| "").contains("still waiting for memory")
+    }), "no memory heartbeat", tmp);
+    ok_msg("memory wait prints heartbeat");
+
+    fs::write(mem_file, "System-wide memory free percentage: 45%\n")!;
+    let st_g = gated.wait()!;
+    expect((st_g.code ?? -1) == 0 && (fs::read(mem_out) absolve |_| "").contains("ran"), "gated job did not run after memory freed", tmp);
+    ok_msg("job starts once memory is free");
+
+    // Memory wait does not count against hold limit
+    fs::write(mem_file, "12\n")!;
+    let flipper = spawn_bg("sh", ["-c", f"sleep 0.25; echo 50 > \"{mem_file}\""], base_env);
+    let r_mhold = run_capture(bl, ["true"], with_env(mem_base, [("DSA_LOCK_MEMFREE", "30"), ("DSA_LOCK_TIMEOUT", "0.1")]));
+    let _wf = flipper.wait() absolve |_| process::ExitStatus { code = null, signal = null };
+    expect(r_mhold.code == 0, f"memory wait counted as hold (rc {r_mhold.code})", tmp);
+    ok_msg("memory wait does not count against hold");
+
+    // Bounded wait gives up with 75
+    fs::write(mem_file, "12\n")!;
+    let r_mgive = run_capture(bl, ["sh", "-c", "echo ran"], with_env(mem_base, [("DSA_LOCK_MEMFREE", "30"), ("DSA_LOCK_MEMWAIT", "0.1")]));
+    expect(r_mgive.code == 75 && r_mgive.stdout.trim() == "" && r_mgive.stderr.contains("gave up after 0.1s"),
+        f"memory gave-up path failed: rc={r_mgive.code}", tmp);
+    ok_msg("memory gate gives up with 75");
+
+    let r_mrel = run_capture(bl, ["--try", "true"], base_env);
+    expect(r_mrel.code == 0, "lock still held after memory gate gave up", tmp);
+
+    let r_mtry = run_capture(bl, ["--try", "true"], with_env(mem_base, [("DSA_LOCK_MEMFREE", "30")]));
+    expect(r_mtry.code == 75, f"--try waited for memory (rc {r_mtry.code})", tmp);
+    ok_msg("--try does not wait for memory");
+
+    let r_mnonum = run_capture(bl, ["true"], with_env(base_env, [("DSA_LOCK_MEMFREE", "30"), ("DSA_LOCK_MEMPROBE", "echo none")]));
+    expect(r_mnonum.code == 0 && r_mnonum.stderr.contains("gave no number"), "numberless memory probe blocked", tmp);
+    ok_msg("probe without number does not block");
+
+    // --- 11. Disk gate ---
+    let disk_file = tmp + "/disk";
+    let disk_pruned = tmp + "/diskpruned";
+    fs::write(disk_file, "5\n")!;
+    let disk_base = with_env(base_env, [("DSA_LOCK_DISKPROBE", "cat " + disk_file)]);
+
+    let r_d0 = run_capture(bl, ["true"], with_env(disk_base, [("DSA_LOCK_DISKFREE_GB", "0")]));
+    expect(r_d0.code == 0, "disk gate ran at 0", tmp);
+    ok_msg("DSA_LOCK_DISKFREE_GB=0 turns gate off");
+
+    let r_dprune = run_capture(bl, ["sh", "-c", "echo ran"], with_env(disk_base, [
+        ("DSA_LOCK_DISKFREE_GB", "20"),
+        ("DSA_LOCK_DISKPRUNE", f"echo 50 > \"{disk_file}\""),
+    ]));
+    expect(r_dprune.code == 0 && r_dprune.stdout.contains("ran") && r_dprune.stderr.contains("5 GB free on the disk, need 20 GB"),
+        f"disk prune-then-run failed: rc={r_dprune.code}", tmp);
+    ok_msg("low disk prunes first, then job starts");
+
+    fs::write(disk_file, "5\n")!;
+    let r_dstill = run_capture(bl, ["sh", "-c", "echo ran"], with_env(disk_base, [
+        ("DSA_LOCK_DISKFREE_GB", "20"),
+        ("DSA_LOCK_DISKPRUNE", "true"),
+    ]));
+    expect(r_dstill.code == 75 && r_dstill.stdout.trim() == "" && r_dstill.stderr.contains("still 5 GB free after the prune"),
+        f"disk still-low path failed: rc={r_dstill.code}", tmp);
+    ok_msg("still-low disk refuses with 75");
+
+    let r_drel = run_capture(bl, ["--try", "true"], base_env);
+    expect(r_drel.code == 0, "lock still held after disk gate refused", tmp);
+
+    let r_dtry = run_capture(bl, ["--try", "true"], with_env(disk_base, [
+        ("DSA_LOCK_DISKFREE_GB", "20"),
+        ("DSA_LOCK_DISKPRUNE", f"touch \"{disk_pruned}\""),
+    ]));
+    expect(r_dtry.code == 75 && !fs::exists(disk_pruned), f"--try pruned or ran (rc={r_dtry.code})", tmp);
+    ok_msg("--try does not prune");
+
+    let _rm = fs::remove_dir(tmp) absolve |_| ();
+    print(f"ok   build-lock-test.lina: all {passed} acceptance checks passed");
+}
+
+main();

@@ -1,0 +1,599 @@
+/// wave-kit. The numerics behind [[wave-turbulence]]: a 1D wave field
+/// under the Majda–McLaughlin–Tabak (MMT) equation, stepped in Fourier
+/// space with a forcing band and dissipation at both ends.
+///
+///     i ψ_t = |∂x|^(1/2) ψ + λ |ψ|² ψ        (MMT with α = 1/2, β = 0)
+///
+/// on the periodic line [0, 2π). The dispersion is ω(k) = √|k|. A
+/// concave dispersion like this one has resonant four-wave quartets
+/// in one dimension (k1 + k2 = k3 + k4 and ω1 + ω2 = ω3 + ω4 with
+/// non-trivial solutions), which cubic NLS (ω = k²) does not. That
+/// is why MMT built this model to study wave turbulence in 1D.
+///
+/// Time stepping is Strang split-step. For β = 0 each half is solved
+/// exactly:
+///
+///   · linear part, in Fourier space: a_k ← a_k · e^((γ_k − iω_k) h),
+///     where γ_k is the forcing growth in the band minus the damping;
+///   · nonlinear part, in physical space: ψ ← ψ · e^(−iλ|ψ|² h),
+///     exact because that flow keeps |ψ| fixed at every point.
+///
+/// So with no forcing and no damping every substep is unitary, and the
+/// total wave action Σ|a_k|² is conserved to rounding. The `check`
+/// lines at the bottom say so on a small grid.
+///
+/// The FFT is written here, in Lina: radix-2, in place, on split
+/// re/im lists. Lists are shared, so the step functions write into the
+/// world's lists and hand the world back.
+
+/// 2π as a plain number: the grid is [0, 2π), and std::math::TAU is an
+/// angle (rad), which `sqrt` refuses
+const TWO_PI = 6.283185307179586;
+
+/// the forcing band, in |k|
+const KF_LO = 3;
+const KF_HI = 5;
+/// the low-k sink: |k| ≤ K_LOW is damped at D_LOW, so the inverse
+/// cascade of wave action has somewhere to go
+const K_LOW = 1;
+const D_LOW = 2.0;
+/// the nonlinear phase λ|ψ|²·dt one substep may turn, at most. The
+/// step shrinks below DT0 when the field gets loud.
+const PHASE_MAX = 0.2;
+const DT0 = 0.05;
+/// time constants of the averaged spectra: `avg` is the one drawn,
+/// `slow` the one the slope is fitted to. Instability forcing is
+/// bursty, so a short average wanders by ±0.5 in slope.
+const TAU_AVG = 8.0;
+const TAU_SLOW = 60.0;
+/// samples of the wave-action history kept for the sparkline
+const HIST = 240;
+
+struct Wave {
+    n: int,
+    re: [float], im: [float],     // Fourier coefficients a_k; slot i holds k = kof(i, n)
+    pr: [float], pi: [float],     // scratch for the step
+    fr: [float], fi: [float],     // the physical field ψ(x) at time t
+    mr: [float], mi: [float],     // linear propagator for a full step, times 1/n
+    qr: [float], qi: [float],     // ...for a half step, times 1/n
+    hr: [float], hi: [float],     // ...for a half step, unscaled
+    mkey: [float],                // (dt, force, nu, low, dealias) the propagators were built for
+    twr: [float],                 // cos(2πj/n), j < n/2: the FFT's twiddles
+    twf: [float], twb: [float],   // −sin and +sin: forward and inverse
+    rev: [int],                   // bit-reversal permutation
+    k8: [float],                  // |k|^8, for the hyperviscosity
+    inst: [float],                // n(|k|) now, |k| = 0 .. n/2
+    avg: [float],                 // n(|k|) averaged over TAU_AVG
+    slow: [float],                // n(|k|) averaged over TAU_SLOW
+    hist: [float],                // total wave action, one sample a frame
+    t: float, dt: float,
+    force: float,                 // growth rate in the forcing band
+    nu: float,                    // hyperviscosity: damping ν|k|^8
+    lam: float,                   // +1 defocusing, −1 focusing
+    dealias: bool,                // zero |k| > n/3 every step
+    low: bool,                    // the low-k sink on or off
+    amax: float,                  // max |ψ|² over x, last frame
+    steps: int,
+    seed: int,
+}
+
+/// The signed wavenumber in slot i.
+fn kof(i: int, n: int) -> int { if i < n ~/ 2 { i } else { i - n } }
+
+/// The slot of signed wavenumber k.
+fn slot(k: int, n: int) -> int { if k >= 0 { k } else { k + n } }
+
+fn omega(k: int) -> float { k.abs().to_float().sqrt() }
+
+/// A small linear congruential stream, so a reset is repeatable and
+/// the checks are deterministic. Returns the next state; `unit` maps a
+/// state to [0, 1).
+fn lcg(s: int) -> int { (s * 1103515245 + 12345) mod 2147483648 }
+fn unit(s: int) -> float { s / 2147483648.0 }
+
+fn zeros(n: int) -> [float] { for _i in 0 .. n collect 0.0 }
+
+/// An empty field of n points (n a power of two).
+fn wave_new(n: int) -> Wave {
+    Wave {
+        n,
+        re = zeros(n), im = zeros(n), pr = zeros(n), pi = zeros(n),
+        fr = zeros(n), fi = zeros(n), mr = zeros(n), mi = zeros(n),
+        qr = zeros(n), qi = zeros(n), hr = zeros(n), hi = zeros(n),
+        mkey = [],
+        twr = for j in 0 .. n ~/ 2 collect (TWO_PI * j / n).cos(),
+        twf = for j in 0 .. n ~/ 2 collect 0.0 - (TWO_PI * j / n).sin(),
+        twb = for j in 0 .. n ~/ 2 collect (TWO_PI * j / n).sin(),
+        rev = bitrev(n),
+        k8 = for i in 0 .. n collect kof(i, n).abs().to_float().pow(8.0),
+        inst = zeros(n ~/ 2 + 1), avg = zeros(n ~/ 2 + 1),
+        slow = zeros(n ~/ 2 + 1), hist = [],
+        t = 0.0, dt = DT0,
+        force = 0.02, nu = 1.0e-16, lam = 1.0,
+        dealias = true, low = true,
+        amax = 0.0, steps = 0, seed = 7,
+    }
+}
+
+# the transform
+
+/// The bit-reversal permutation of 0 .. n.
+fn bitrev(n: int) -> [int] {
+    let out: [int] = [];
+    let j = 0;
+    for _i in 0 .. n {
+        out.push(j);
+        let m = n ~/ 2;
+        while m >= 1 && j >= m { j -= m; m = m ~/ 2; }
+        j += m;
+    }
+    out
+}
+
+/// In-place radix-2 FFT of (re, im), length n, with precomputed tables.
+/// `twi` = `twf` (−sin) is the forward transform Σ x_j e^(−2πi jk/n),
+/// `twb` (+sin) the inverse without the 1/n. The loop runs each
+/// stage twiddle by twiddle, so a twiddle is read once per stage, and
+/// each butterfly reads its four inputs once. This shape costs about
+/// half the VM ops of the textbook loop.
+fn fft(re: [float], im: [float], n: int, twr: [float], twi: [float], rev: [int]) {
+    for i in 0 .. n {
+        let j = rev[i];
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr;
+            let ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+    }
+    let len = 2;
+    while len <= n {
+        let half = len ~/ 2;
+        let step = n ~/ len;
+        for k in 0 .. half {
+            let cr = twr[k * step];
+            let ci = twi[k * step];
+            let a = k;
+            while a < n {
+                let b = a + half;
+                let br = re[b];
+                let bi = im[b];
+                let xr = br * cr - bi * ci;
+                let xi = br * ci + bi * cr;
+                let ar = re[a];
+                let ai = im[a];
+                re[b] = ar - xr; im[b] = ai - xi;
+                re[a] = ar + xr; im[a] = ai + xi;
+                a += len;
+            }
+        }
+        len *= 2;
+    }
+}
+
+/// The forward (sign −1) or inverse (+1) transform with the field's
+/// own tables: what the checks call.
+fn fft_w(w: Wave, re: [float], im: [float], sign: float) {
+    fft(re, im, w.n, w.twr, if sign < 0.0 { w.twf } else { w.twb }, w.rev);
+}
+
+/// ψ(x_j) = Σ_k a_k e^(ikx_j), into (fr, fi).
+fn synth(w: Wave) -> Wave {
+    let fr = w.fr;
+    let fi = w.fi;
+    let re = w.re;
+    let im = w.im;
+    for i in 0 .. w.n { fr[i] = re[i]; fi[i] = im[i]; }
+    fft(fr, fi, w.n, w.twr, w.twb, w.rev);
+    let a = 0.0;
+    for i in 0 .. w.n {
+        let q = fr[i] * fr[i] + fi[i] * fi[i];
+        if q > a { a = q; }
+    }
+    w.amax = a;
+    w
+}
+
+/// a_k from ψ held in (fr, fi): the forward transform over n.
+fn analyse(w: Wave) -> Wave {
+    for i in 0 .. w.n { w.re[i] = w.fr[i]; w.im[i] = w.fi[i]; }
+    fft(w.re, w.im, w.n, w.twr, w.twf, w.rev);
+    let inv = 1.0 / w.n;
+    for i in 0 .. w.n { w.re[i] = w.re[i] * inv; w.im[i] = w.im[i] * inv; }
+    w
+}
+
+# the equation
+
+/// The linear growth (positive) or damping (negative) rate of mode k.
+fn gamma(w: Wave, i: int) -> float {
+    let k = kof(i, w.n).abs();
+    let g = 0.0 - w.nu * w.k8[i];
+    if k >= KF_LO && k <= KF_HI { g += w.force; }
+    if w.low && k <= K_LOW { g -= D_LOW; }
+    g
+}
+
+/// The exact linear propagator for time h, with the dealiasing mask
+/// folded in: (mr, mi) for h = dt and (qr, qi) for h = dt/2, both
+/// times 1/n (they finish a forward FFT), and (hr, hi) for dt/2
+/// unscaled. Rebuilt only when dt or a rate has changed.
+fn multipliers(w: Wave) -> Wave {
+    let key = [w.dt, w.force, w.nu, if w.low { 1.0 } else { 0.0 }, if w.dealias { 1.0 } else { 0.0 }];
+    if w.mkey.len() == 5 && w.mkey == key { return w; }
+    w.mkey = key;
+    let kcut = w.n ~/ 3;
+    let inv = 1.0 / w.n;
+    for i in 0 .. w.n {
+        let k = kof(i, w.n);
+        if w.dealias && k.abs() > kcut {
+            w.mr[i] = 0.0; w.mi[i] = 0.0; w.qr[i] = 0.0; w.qi[i] = 0.0;
+            w.hr[i] = 0.0; w.hi[i] = 0.0;
+        } else {
+            let g = gamma(w, i);
+            let om = omega(k);
+            let e = (g * w.dt).exp();
+            w.mr[i] = e * (om * w.dt).cos() * inv;
+            w.mi[i] = 0.0 - e * (om * w.dt).sin() * inv;
+            let eh = (g * w.dt * 0.5).exp();
+            w.hr[i] = eh * (om * w.dt * 0.5).cos();
+            w.hi[i] = 0.0 - eh * (om * w.dt * 0.5).sin();
+            w.qr[i] = w.hr[i] * inv;
+            w.qi[i] = w.hi[i] * inv;
+        }
+    }
+    w
+}
+
+/// The leading half step, a_k ← a_k · h_k.
+fn half_step(w: Wave) -> Wave {
+    let re = w.re;
+    let im = w.im;
+    let hr = w.hr;
+    let hi = w.hi;
+    for i in 0 .. w.n {
+        let r = re[i];
+        let m = im[i];
+        re[i] = r * hr[i] - m * hi[i];
+        im[i] = r * hi[i] + m * hr[i];
+    }
+    w
+}
+
+/// One substep: the exact nonlinear flow ψ ← ψ e^(−iλ|ψ|²dt) in physical
+/// space, then back to Fourier space and the linear propagator for a
+/// full step (or a half, to close the Strang sequence). The 1/n of the
+/// forward transform rides in the propagator.
+#[scans]
+fn substep(w: Wave, half: bool) -> Wave {
+    let n = w.n;
+    let re = w.re;
+    let im = w.im;
+    let pr = w.pr;
+    let pi = w.pi;
+    for i in 0 .. n { pr[i] = re[i]; pi[i] = im[i]; }
+    fft(pr, pi, n, w.twr, w.twb, w.rev);
+    let c0 = 0.0 - w.lam * w.dt;
+    for i in 0 .. n {
+        let r = pr[i];
+        let m = pi[i];
+        let th = c0 * (r * r + m * m);
+        let c = th.cos();
+        let s = th.sin();
+        pr[i] = r * c - m * s;
+        pi[i] = r * s + m * c;
+    }
+    fft(pr, pi, n, w.twr, w.twf, w.rev);
+    let mr = if half { w.qr } else { w.mr };
+    let mi = if half { w.qi } else { w.mi };
+    for i in 0 .. n {
+        let r = pr[i];
+        let m = pi[i];
+        let a = mr[i];
+        let b = mi[i];
+        re[i] = r * a - m * b;
+        im[i] = r * b + m * a;
+    }
+    w
+}
+
+/// The substep for the field's present loudness: DT0, or less when
+/// λ|ψ|²·dt would turn more than PHASE_MAX in one substep.
+fn pick_dt(w: Wave) -> float {
+    let need = PHASE_MAX / (w.lam.abs() * w.amax + 1.0e-9);
+    if need < DT0 { need } else { DT0 }
+}
+
+/// Advance m substeps as one Strang sequence: L(h/2) [N(h) L(h)]… with
+/// the last linear step a half. Refreshes ψ, the spectra and history.
+#[scans]
+fn advance(w: Wave, m: int) -> Wave {
+    if m <= 0 { return spectra(w, 0.0); }
+    w.dt = pick_dt(w);
+    w = multipliers(w);
+    w = half_step(w);
+    for s in 0 .. m {
+        w = substep(w, s == m - 1);
+        w.t += w.dt;
+        w.steps += 1;
+    }
+    w = synth(w);
+    spectra(w, w.dt * m.to_float())
+}
+
+# what is measured
+
+/// n(|k|) = |a_k|² + |a_−k|², into `inst`; `avg` relaxes toward it
+/// with time constant TAU_AVG over the time `span` just stepped.
+fn spectra(w: Wave, span: float) -> Wave {
+    let h = w.n ~/ 2;
+    let f = if span <= 0.0 { 0.0 } else { 1.0 - (0.0 - span / TAU_AVG).exp() };
+    let fs = if span <= 0.0 { 0.0 } else { 1.0 - (0.0 - span / TAU_SLOW).exp() };
+    let re = w.re;
+    let im = w.im;
+    let inst = w.inst;
+    let avg = w.avg;
+    let slow = w.slow;
+    for k in 0 .. h + 1 {
+        let q = re[k] * re[k] + im[k] * im[k];
+        if k > 0 && k < h {
+            let b = w.n - k;
+            q += re[b] * re[b] + im[b] * im[b];
+        }
+        inst[k] = q;
+        // an empty bin (after a reseed) starts at the reading itself,
+        // so the averages do not ramp up from zero
+        if span > 0.0 && avg[k] == 0.0 { avg[k] = q; slow[k] = q; }
+        avg[k] = avg[k] + (q - avg[k]) * f;
+        slow[k] = slow[k] + (q - slow[k]) * fs;
+    }
+    if span > 0.0 {
+        w.hist.push(action(w));
+        if w.hist.len() > HIST { w.hist = [w.hist[j] for j in 1 .. w.hist.len()]; }
+    }
+    w
+}
+
+/// Total wave action N = Σ|a_k|² (= the mean of |ψ|² over x, by Parseval).
+fn action(w: Wave) -> float {
+    let re = w.re;
+    let im = w.im;
+    let s = 0.0;
+    for i in 0 .. w.n { s += re[i] * re[i] + im[i] * im[i]; }
+    s
+}
+
+/// The Hamiltonian H = Σ ω_k |a_k|² + (λ/2)·mean |ψ|⁴. Needs ψ fresh
+/// in (fr, fi), as `advance` and `synth` leave it.
+fn energy(w: Wave) -> float {
+    let lin = 0.0;
+    for i in 0 .. w.n { lin += omega(kof(i, w.n)) * (w.re[i] * w.re[i] + w.im[i] * w.im[i]); }
+    let q = 0.0;
+    for i in 0 .. w.n {
+        let a = w.fr[i] * w.fr[i] + w.fi[i] * w.fi[i];
+        q += a * a;
+    }
+    lin + 0.5 * w.lam * q / w.n
+}
+
+/// The wavenumber where the hyperviscosity alone damps at rate 1:
+/// ν k^8 = 1. Past it the cascade is eaten.
+fn k_nu(w: Wave) -> float {
+    let k = (1.0 / w.nu).pow(0.125);
+    let cut = (w.n ~/ 3).to_float();
+    if w.dealias && k > cut { cut } else { k }
+}
+
+/// The fitting window: from twice the forcing band's top (past the
+/// band's own tail) to half of k_ν. Returns (lo, hi); hi < lo + 5
+/// means there is no room.
+fn fit_window(w: Wave) -> (int, int) {
+    let lo = 2 * KF_HI + 2;
+    let hi = (k_nu(w) * 0.5).to_int();
+    (lo, hi)
+}
+
+/// Least-squares slope of log n against log k over [lo, hi] of the
+/// averaged spectrum, with its intercept: n ≈ e^b k^s. Bins at zero are
+/// skipped. Returns (s, b, points used).
+fn fit_slope(sp: [float], lo: int, hi: int) -> (float, float, int) {
+    let sx = 0.0; let sy = 0.0; let sxx = 0.0; let sxy = 0.0;
+    let c = 0;
+    for k in lo .. hi + 1 {
+        if k < sp.len() && sp[k] > 1.0e-30 {
+            let x = k.to_float().ln();
+            let y = sp[k].ln();
+            sx += x; sy += y; sxx += x * x; sxy += x * y;
+            c += 1;
+        }
+    }
+    if c < 3 { return (0.0, 0.0, c); }
+    let cf = c.to_float();
+    let d = cf * sxx - sx * sx;
+    if d.abs() < 1.0e-12 { return (0.0, 0.0, c); }
+    let s = (cf * sxy - sx * sy) / d;
+    (s, (sy - s * sx) / cf, c)
+}
+
+/// The nonlinearity ratio ε = |λ|·⟨|ψ|²⟩ / ω at the forcing band's
+/// middle. Weak turbulence theory assumes ε ≪ 1.
+fn eps_nl(w: Wave) -> float {
+    w.lam.abs() * action(w) / omega((KF_LO + KF_HI) ~/ 2)
+}
+
+# pokes
+
+/// Add a Gaussian packet A·e^(−(x−x0)²/2σ²)·e^(ik0x) to the field,
+/// straight in Fourier space: its coefficients are
+/// a_k = A σ/√(2π) · e^(−(k−k0)²σ²/2) · e^(−i(k−k0)x0).
+#[scans]
+fn packet(w: Wave, x0: float, amp: float, k0: float, sig: float) -> Wave {
+    let c = amp * sig / TWO_PI.sqrt();
+    for i in 0 .. w.n {
+        let k = kof(i, w.n).to_float();
+        let g = c * (0.0 - (k - k0) * (k - k0) * sig * sig * 0.5).exp();
+        let ph = 0.0 - (k - k0) * x0;
+        w.re[i] += g * ph.cos();
+        w.im[i] += g * ph.sin();
+    }
+    synth(w)
+}
+
+/// Set every mode with |k| in [0.88·kc, 1.12·kc] (at least kc itself)
+/// so the band's n(|k|) reads `level`, keeping each mode's phase. A
+/// level above the spectrum pumps the band, below it drains it.
+#[scans]
+fn pump(w: Wave, kc: int, level: float) -> Wave {
+    let lo = (kc * 0.88).round().to_int().max(1);
+    let hi = (kc * 1.12).round().to_int().max(lo);
+    let top = w.n ~/ 2 - 1;
+    for k in lo .. hi + 1 {
+        if k <= top {
+            for sg in [1, -1] {
+                let i = slot(sg * k, w.n);
+                let r = w.re[i];
+                let m = w.im[i];
+                let mag = (r * r + m * m).sqrt();
+                let want = (level * 0.5).sqrt();
+                if mag > 1.0e-12 {
+                    w.re[i] = r / mag * want;
+                    w.im[i] = m / mag * want;
+                } else {
+                    w.seed = lcg(w.seed);
+                    let ph = unit(w.seed) * TWO_PI;
+                    w.re[i] = want * ph.cos();
+                    w.im[i] = want * ph.sin();
+                }
+            }
+        }
+    }
+    synth(w)
+}
+
+/// Clear the field and seed random phases in 1 ≤ |k| ≤ 10 with total
+/// wave action amp², so ⟨|ψ|²⟩ = amp².
+#[scans]
+fn seed_field(w: Wave, amp: float) -> Wave {
+    for i in 0 .. w.n { w.re[i] = 0.0; w.im[i] = 0.0; }
+    let cnt = 20.0;
+    let each = (amp * amp / cnt).sqrt();
+    for k in 1 .. 11 {
+        for sg in [1, -1] {
+            let i = slot(sg * k, w.n);
+            w.seed = lcg(w.seed);
+            let ph = unit(w.seed) * TWO_PI;
+            w.re[i] = each * ph.cos();
+            w.im[i] = each * ph.sin();
+        }
+    }
+    for k in 0 .. w.avg.len() { w.avg[k] = 0.0; w.slow[k] = 0.0; }
+    w.hist = [];
+    w.t = 0.0;
+    w.steps = 0;
+    w = synth(w);
+    spectra(w, 0.0)
+}
+
+# laws
+
+/// forward then inverse is the identity, to rounding
+fn _fft_roundtrip() -> bool {
+    let n = 64;
+    let re = for i in 0 .. n collect (i * 0.37).sin() + 0.1 * i;
+    let im = for i in 0 .. n collect (i * 1.3).cos();
+    let r0 = for v in re collect v;
+    let i0 = for v in im collect v;
+    let w = wave_new(n);
+    fft_w(w, re, im, -1.0);
+    fft_w(w, re, im, 1.0);
+    let err = 0.0;
+    for i in 0 .. n {
+        err = err.max((re[i] / n - r0[i]).abs());
+        err = err.max((im[i] / n - i0[i]).abs());
+    }
+    err < 1.0e-12
+}
+check _fft_roundtrip()
+
+/// a pure mode e^(i·3x) lands in slot 3 with coefficient 1, nowhere else
+fn _fft_mode() -> bool {
+    let n = 32;
+    let w = wave_new(n);
+    for i in 0 .. n {
+        let x = TWO_PI * i / n;
+        w.fr[i] = (3.0 * x).cos();
+        w.fi[i] = (3.0 * x).sin();
+    }
+    w = analyse(w);
+    let off = 0.0;
+    for i in 0 .. n { if i != 3 { off = off.max(w.re[i].abs() + w.im[i].abs()); } }
+    (w.re[3] - 1.0).abs() < 1.0e-12 && w.im[3].abs() < 1.0e-12 && off < 1.0e-12
+}
+check _fft_mode()
+
+/// Parseval: Σ|a_k|² equals the mean of |ψ|² over x
+fn _parseval() -> bool {
+    let w = seed_field(wave_new(64), 0.7);
+    let m = 0.0;
+    for i in 0 .. w.n { m += w.fr[i] * w.fr[i] + w.fi[i] * w.fi[i]; }
+    m = m / w.n;
+    (m - action(w)).abs() < 1.0e-12 && (action(w) - 0.49).abs() < 1.0e-12
+}
+check _parseval()
+
+/// A conservative run (no forcing, no damping, no mask). Each substep is
+/// unitary, so wave action holds to rounding over 200 steps.
+fn _conserve() -> (float, float, float, float) {
+    let w = wave_new(64);
+    w.force = 0.0; w.nu = 0.0; w.low = false; w.dealias = false;
+    w = seed_field(w, 0.8);
+    let n0 = action(w);
+    let h0 = energy(w);
+    for _r in 0 .. 20 { w = advance(w, 10); }
+    (n0, action(w), h0, energy(w))
+}
+// No top-level `let` here: a page that uses this kit runs the kit's
+// lets (not its checks) before its own code, and a game card would pay
+// for this run before its first frame.
+fn _conserve_n() -> bool {
+    let c = _conserve();
+    (c.1 - c.0).abs() < 1.0e-11
+}
+check _conserve_n()
+/// the Hamiltonian is not conserved exactly by the splitting, only to
+/// O(dt²): a small drift, not a growing one
+fn _conserve_h() -> bool {
+    let c = _conserve();
+    ((c.3 - c.2) / c.2).abs() < 2.0e-3
+}
+check _conserve_h()
+
+/// λ = 0: one mode turns at ω = √|k| and nothing else happens
+fn _dispersion() -> bool {
+    let w = wave_new(32);
+    w.force = 0.0; w.nu = 0.0; w.low = false; w.lam = 0.0;
+    w.re[5] = 0.3;
+    w = synth(w);
+    for _r in 0 .. 10 { w = advance(w, 10); }
+    let want = 0.0 - 5.0.sqrt() * w.t;
+    (w.re[5] - 0.3 * want.cos()).abs() < 1.0e-12 && (w.im[5] - 0.3 * want.sin()).abs() < 1.0e-12
+}
+check _dispersion()
+
+/// a packet dropped at x0 peaks there
+fn _packet_lands() -> bool {
+    let w = packet(wave_new(128), 2.0, 0.5, 10.0, 0.3);
+    let best = 0;
+    for i in 0 .. w.n {
+        if w.fr[i] * w.fr[i] + w.fi[i] * w.fi[i] > w.fr[best] * w.fr[best] + w.fi[best] * w.fi[best] { best = i; }
+    }
+    let x = TWO_PI * best / w.n;
+    (x - 2.0).abs() < TWO_PI / w.n && (w.amax.sqrt() - 0.5).abs() < 0.01
+}
+check _packet_lands()
+
+/// a pure power law k^−1.25 fits back to slope −1.25
+fn _fit_exact() -> bool {
+    let sp = for k in 0 .. 60 collect if k == 0 { 0.0 } else { 3.0 * k.to_float().pow(-1.25) };
+    let (s, b, c) = fit_slope(sp, 10, 40);
+    (s + 1.25).abs() < 1.0e-9 && (b - 3.0.ln()).abs() < 1.0e-9 && c == 31
+}
+check _fit_exact()

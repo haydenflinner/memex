@@ -1,0 +1,138 @@
+= Tier ABI, 2026-12-05
+<tier-abi-2026-12-05>
+This lane attacks the fixed cost of a compiled-body boundary: the work every entry and exit pays before the operation-count-dependent shadow writeback is even considered. It follows `tierwire-2026-12-04.md` and `tierwire-economics-2026-12-04.md`. The dirty-writeback phase is deliberately out of scope here.
+
+The first implementation checkpoint is deliberately small: make re-entry cheaper, instrument the exact `RtResult<Flow>` shapes, and put a torture test in place before any result-register ABI change.
+
+== ABI evidence and the pinned-register verdict
+<abi-evidence-and-the-pinned-register-verdict>
+Cranelift 0.135.8 exposes exactly one ISA-fixed pinned register. On x64 it is `r15`; on aarch64 it is `x21`. `enable_pinned_reg` removes that register from the allocator's normal callee-save set and enables `GetPinnedReg` / `SetPinnedReg` in emitted code.
+
+That mechanism does not express the contract this lane wants. The desired contract is several invariant context words --- thread, register window, state --- visible to handwritten Rust helper shims across every helper call. Cranelift offers one pinned register, not a bank of them. More importantly, the helpers are ordinary `extern "C"` Rust functions. Their ABI does not receive arguments in the pinned register, and Rust cannot name that register as part of a normal function signature. A true multi-word pinned-context ABI would need handwritten or naked shim entry code that copies fixed registers into the Rust helper arguments, plus a proof that every emitter and every target preserves the contract. That is a different, much riskier ABI project.
+
+The fallback is already the right shape for most helpers: pass one `BodyEnv` pointer and let the body or helper derive the small number of fields it uses. The remaining fixed cost is therefore not ten argument words per helper call; it is body-entry environment reconstruction, repeated result-slot traffic, and the driver/body round trip. This lane attacks those directly.
+
+== Correctness harness before mutation
+<correctness-harness-before-mutation>
+`mimas/crates/jit-test/tests/it/tier.rs` now has `tier_helper_dense_torture`. The compiled body keeps integer and float scalar state live across helper calls on every loop iteration. It also exercises array push and indexing, dict reads and writes, string formatting, a direct call, a conditional writeback path, and modulo arithmetic. The tiered result must be bit-identical to the interpreter. This shape is aimed at the exact failure a bad context/result ABI produces: a live shadow or context word silently clobbered across a helper boundary.
+
+The fixture passed once before the lane commit:
+
+```text
+cargo test -p mimas-jit-test --test it -- tier::tier_helper_dense_torture
+test tier::tier_helper_dense_torture ... ok
+```
+
+== Cheaper re-entry: implemented
+<cheaper-re-entry-implemented>
+`run_dispatch_inner` previously rebuilt an eleven-field `BodyEnv` on every compiled-body invocation. Almost every word was invariant for the whole dispatch entry: thread, decoder, context words, interner, chunk and signature tables, the fuel cell, the op-ip cell, and the tier counter base. Only the decoder's current `ip` and the result payload changed.
+
+The driver now builds one `BodyEnv` per dispatch entry. `op_ip` lives in one stack cell refreshed before each body invocation. The `RtResult<Flow>` slot is also stable. After a body returns, the driver moves the written result out with `ptr::read` and reseeds the slot with `Ok(Flow::Next)` using `ptr::write`, so the moved value is never dropped twice and helper assignments still have a valid occupant to drop.
+
+This is the fixed re-entry portion of the boundary cost. It does not touch the O(R) shadow reload or writeback.
+
+== Result-shape probe
+<result-shape-probe>
+`mimas-vm` has a compile-time `flow-probe` feature. With the feature off the probe compiles to no-ops and the production ABI path carries no counter cost. With it on, the JIT result helpers count:
+
+- `Next`
+- payload-free errors
+- `Flow::Call`
+- returns of null, bool, int, float, fn, string, containers, closures, and other shapes
+
+The tier speed probe prints separate tiered and upfront-JIT distributions. The purpose is not speculative design: the register-return fast path should cover the variants measurements prove hot, with memory fallback for everything else.
+
+A cross-chunk mutual-recursion timing case now sits beside `fib_rec` in the ignored tier speed probe. Self-recursive `fib_rec` can stay inside one compiled module; `mutual_rec` is the boundary-dense shape that forces the module/driver contract to matter.
+
+== Measurements, first checkpoint
+<measurements-first-checkpoint>
+Correctness is green at the checkpoint:
+
+```text
+cargo test -p mimas-jit-test --test it --features vm/flow-probe
+test result: ok. 29 passed; 0 failed; 2 ignored
+```
+
+`cargo check -p mimas-vm --target wasm32-unknown-unknown` also passed. The first two attempts died inside the sccache wrapper while the machine was under memory pressure; the successful check ran with `RUSTC_WRAPPER=` scoped to that command only. No wasm-specific source change was needed.
+
+The ignored timing probe then ran in the same binary. These are contended-machine numbers, useful for shape and relative comparison rather than publication-quality absolute timing:
+
+```text
+hot_loop:   interp 153.1445ms   tiered 12.396375ms  (12.35x)
+            upfront 8.962291ms  (17.09x), compile 3.130583ms, code 6280B
+fib_iter:   interp 4.326230583s tiered 452.436833ms (9.56x)
+            upfront 475.432625ms (9.10x), compile 3.814917ms, code 6908B
+fib_rec:    interp 88.552375ms  tiered 18.762542ms  (4.72x)
+            upfront 17.658417ms (5.01x), compile 2.531167ms, code 4548B
+mutual_rec: interp 4.942875ms   tiered 7.632584ms   (0.65x)
+            upfront 3.838291ms  (1.29x), compile 3.408626ms, code 2x3668B
+floats:     interp 31.189917ms  tiered 7.450959ms   (4.19x)
+            upfront 2.417291ms  (12.90x), compile 4.355125ms, code 9272B
+```
+
+The compile times are still in the same few-millisecond range as the earlier microbenchmarks, and the bodies here are small. This checkpoint does not change emission shape, so it neither inflates nor shrinks generated code.
+
+The flow probe is the important result. `fib_rec` produced 1,199,268 integer returns in the tiered run and only 5,260 `Next` batch exits. `mutual_rec` produced 59,872 integer returns, zero observed `Flow::Call` outcomes after tier-up, and only 233 `Next` exits. Yet tiered `mutual_rec` was 0.65x --- slower than interpretation --- while even upfront whole-program JIT was only 1.29x. That isolates the cross-call return boundary: almost every productive call is returning a small integer, but every one still pays the wide `RtResult<Flow>` memory write and read. `hot_loop` and `fib_iter` have the opposite shape: `Next` dominates because loop batch exits are frequent. A useful result ABI therefore needs a small tagged fast result for at least `Next` and integer returns, with memory fallback for wide/control payloads.
+
+== Honest remaining work
+<honest-remaining-work>
+The register-returned result path is not implemented at this checkpoint. The measured design center is now clear: a small tagged result must cover `Next` and scalar integer returns, not just returns. `Next` dominates loop batch boundaries; integer returns dominate recursive cross-call boundaries. Wide payloads --- calls, strings, containers, closures, and payload-carrying errors --- keep the memory slot.
+
+The implementation is backend-wide rather than cranelift-local. `BodyFn` is shared by the cranelift JIT, bcgen shims, plgen/plwasm bodies, the driver, and the megashims. Changing its return contract therefore has to update all four producers/consumers in one correctness step; a cranelift-only signature would silently miscompile the other lanes.
+
+The concrete ABI sketch for the next implementation step is a single result word:
+
+- `0`: memory fallback; `env.out` contains the full `RtResult<Flow>`;
+- `1`: `Ok(Flow::Next)`;
+- a small error-code range: payload-free `Err` variants;
+- a high-bit tagged sign/magnitude integer: `Ok(Flow::Return(Val::Int))` for every integer whose magnitude fits the payload bits;
+- optionally later, equally small encodings for null, bool and fn returns.
+
+Everything else writes the memory slot exactly as today. The important semantic rule is propagation: a fast `Next` or payload-free error crossing an inlined callee boundary must remain the same fast word all the way out, while a fast integer is consumed by the immediate caller as that call's return value. The megashim interface needs one extra shape change for this --- either returning the result word and letting emitted code rebuild its register window, or writing the rebuilt window pointer through an env scratch cell. Returning the pointer alone cannot represent the fast outcomes.
+
+== Implementation, second checkpoint
+<implementation-second-checkpoint>
+The single-result-word ABI is now implemented across the boundary in one migration step. `BodyFn` is `unsafe extern "C" fn(env) -> u64`; zero selects the memory fallback, one is `Next`, a small range carries payload-free error kinds, and bit 63 tags sign/magnitude integer returns with bit 62 as the sign and 62 payload bits. `1 << 62` itself is reserved as plgen's internal segmented-body redispatch sentinel and is never a valid whole-body result.
+
+All producers and consumers moved together:
+
+- the driver decodes the word and only reads/reseeds `env.out` on the memory fallback;
+- cranelift exits return constant words for `Next` and payload-free errors, and `mj_out_return` returns the fast integer word when the magnitude fits;
+- cranelift's inline callee path classifies the callee word: fast nonlocal outcomes propagate unchanged, fast integers are decoded straight into the caller's return slot, and wide results still read the memory payload;
+- the `mj_call_body`/`mj_call_dyn` megashims resolve, enter, and run the callee, then hand its result word back unchanged;
+- plgen's segmented bodies, outer dispatchers, trampolines, exits, helper declarations, and direct inline calls use the same contract;
+- bcgen's driver-facing shims implement the new ABI correctly but conservatively: they always use the memory fallback. That leaves bcgen correct while keeping this migration step scoped.
+
+The first full test run after the migration exposed exactly the propagation miscompile the matrix was designed for: a fast `Next` or error from an inlined callee was classified with bitwise AND instead of OR, so `Next` fell through as if it were integer 1. `fib(10)` stayed correct because it never exhausted a fuel batch; `fib(12)` crossed a batch boundary and collapsed to 1, turning the basic fixture's 208 into 65. The fix is one instruction selector in cranelift and the equivalent `llvm.or` in plgen. After it, the full JIT integration suite passed: 33 passed, 0 failed, 2 ignored timing probes.
+
+The first shape of that migration still let the megashim perform the `Flow::Return` pop in Rust and report a private continue sentinel. That kept a Rust-memory-Rust round trip in exactly the recursive integer case the ABI was meant to remove. The final shape moves the whole return classify into the emitted caller epilogue, shared by the direct-native-call path and the megashim path. The callee frame remains on the thread when the callee body returns; emitted code distinguishes memory outcomes, propagating fast nonlocal outcomes, and integer returns. Only for a return outcome does it pop the callee frame, truncate `regs`, restore the caller ip, and deliver the value. In cranelift, when the destination register already has an integer shadow, the decoded word becomes that shadow directly and memory catches up at the next ordinary dirty flush --- the same invariant arithmetic already uses. plgen uses the same frame/result control flow, but its block terminator discipline flushes dirty shadows at every branch, so it writes the integer into memory immediately rather than gaining the shadow shortcut.
+
+The propagation tests now cover the required shapes directly:
+
+- exact integer values through nested compiled frames at `2^62 - 1`, `2^62`, and the matching negative magnitudes;
+- payload-free division-by-zero propagation through nested compiled callers;
+- a pause/`Next` produced inside an inlined callee, resumed to an exact integer result through the caller;
+- mixed compiled/interpreted error propagation through the existing tiering test.
+
+To distinguish a miscompile from correct-but-slow degradation, the flow probe now also counts memory-fallback results and memory-fallback `Next` separately. A memory `Next` is ABI-legal fallback but a lost fast path in the cranelift lane, so the propagation test asserts that count is zero while exactness assertions catch corruption.
+
+== Cross-module visibility and the depth-cap measurement artifact
+<cross-module-visibility-and-the-depth-cap-measurement-artifact>
+The first timing run after the no-pop epilogue was instructive and mostly negative. `fib_rec` moved only from 4.72x to 4.85x tiered (upfront improved from 5.01x to 6.37x), and `mutual_rec` was still 0.64x tiered. Its probe line showed about 54k `Flow::Call` memory fallbacks against about 60k integer returns. That contradicts the first checkpoint's "zero observed Flow::Call" line because the original probe counted the `out_call` helper, while the megashim's null/depth-cap fallback wrote `Flow::Call` directly. In other words, the first checkpoint did not prove those calls were absent; it failed to count the path that mattered.
+
+Two separate causes fell out:
+
++ Tier-compiled cranelift modules baked their body-pointer table at compile time. Whichever half of mutual recursion compiled first permanently held a null entry for the other, even after the other tiered in. That is now removed: `BodyEnv` carries the dispatch entry's installed body table, the VM stores that table as raw machine words, and generated megashim calls index the live table. `install_bc` pads sparse host tables to the program's body count because generated code indexes it without a length. Cranelift no longer emits a per-module body table at all. A shallow-cross-chunk probe test resets the counters after a warmup pause and asserts zero driver-call degradation once both sides are compiled.
++ Most of `mutual_rec`'s depth-300 recursion is over the debug-build inline cap of 48. Once the cap is hit, every deeper call must unwind the native host chain and re-enter callers through the driver; no result-word encoding can remove that control-flow cost. The 48 cap exists for unoptimized Rust bcgen bodies, not for backend-emitted machine code. The cranelift/plgen lanes and their megashims therefore use a separate `JIT_INLINE_CALL_DEPTH` in every cargo profile while bcgen keeps the debug-smaller `INLINE_CALL_DEPTH`. The first correction used 256, the old release bcgen value; that still left depth-300 mutual recursion in the catastrophic unwind/re-enter regime, so the native-machine-code cap is now 512. This is a policy tradeoff, not a claim that deep-call re-entry is solved: 512 narrow backend frames are the accepted host-stack budget, and deeper recursion still falls back to the driver.
+
+The live table also removes the reason cross-module `CallDirect` had to pay a Rust megashim on every call. Cranelift now uses the same emitted frame-push fast path for a callee outside the module, but calls it indirectly through the live table; a zero entry, capacity growth, or the depth gate still falls back to the megashim and then the driver. This is the tiered counterpart of the upfront direct call and is the last boundary-cost piece whose measurement is pending. The shallow cross-chunk correctness test uses integer returns, so it exercises the fast-result epilogue across exactly this indirect tier-crossing call rather than only the memory-returning bool shape.
+
+The emission-size cost of the richer call epilogue is visible but small on these fixtures: `fib_rec` grew from 4548B at the first checkpoint to about 5160B, and each mutual-recursion body from 3668B to about 3860B. That is the price of moving the return classify/pop into emitted code. The growth is per call-site-shaped control flow, not per op, but it is still a real constraint for the 60MB-body pathology and should be watched if call density rises.
+
+== Batch-compile checkpoint --- the compile-cost half of mutual recursion
+<batch-compile-checkpoint-the-compile-cost-half-of-mutual-recursion>
+The cap-512/indirect measurement passed all 34 non-ignored JIT integration tests and the wasm32 `mimas-plwasm` check before batching. Its probe lines were clean --- zero `Flow::Call`, zero memory fallbacks, and integer returns dominating --- but `mutual_rec` still measured tiered 0.84x against upfront 3.36x. The breakdown is now unambiguous: two bodies cost 4.69 ms of synchronous cranelift compile against a 5.43 ms interpreted run, while the post-compile native execution is roughly upfront speed. This is no longer a boundary-result cost; it is the one-module-per-body compile policy plus the emitted-body size.
+
+The controller therefore now batches chunks that tier at the same boundary with the same knob vector. The compiler seam gained `compile_chunks` with a per-body default, and the cranelift backend overrides it to compile the group into one module. That shares module construction/finalization and, just as importantly, makes static calls inside the batch direct same-module native calls instead of live-table indirect calls. Per-body report times are an amortization of the one measured batch compile; their sum remains exact. Different knob vectors still compile separately, preserving the policy seam.
+
+The batch measurement is green on correctness but red on the benchmark gate: 34/34 non-ignored JIT integration tests passed, and the wasm32 `mimas-plwasm` check passed. `mutual_rec` improved only from 0.84x to 0.87x tiered on the first batch run and 0.96x on the quieter repeat; its compile total fell from 4.69 ms to 4.40 ms and then 3.82 ms and each body from 4596B to 4580B, while upfront stayed 3.35x. Probes remained clean (zero driver calls and zero memory fallbacks; 59,872 integer returns), so the remaining gap is compile cost, not boundary execution. `fib_rec` stayed improved at 4.96x tiered and 6.55x upfront on the quieter repeat; `fib_iter` was 9.91x on the quieter repeat; `floats` was 4.43x on the quieter repeat; `hot_loop` was still fast at 11.72x tiered and 17.62x upfront on the quieter repeat, though its single-body compile-time sample was visibly contention-noisy (7.32 ms against an earlier 3.32 ms). The honest conclusion is that the ABI work is doing what it was meant to do --- native execution is at upfront speed --- but the tiered `mutual_rec` gate cannot cross 1.0x while two small bodies cost roughly 4.4 ms of synchronous cranelift compilation inside a 5.3 ms interpreted run.

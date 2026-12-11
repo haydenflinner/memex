@@ -1,0 +1,780 @@
+// The flight recorder core: a bounded rolling ring of the last 30 s of
+// app events, a strict secret redactor, layout anomaly tests and a
+// deterministic JSON export (`memex.flight.v1`).
+//
+// Pure Lina. The same file runs natively (`tools/lina run
+// host/web/memex/flightrecorder.lina` runs every `check` below) and ejects
+// through tsgen to `src/flightrecorder.gen.ts` for the app. So it uses only
+// what both sides agree on: structs, lists, `chars()`, string compares and
+// ints. It holds no clock and no DOM; the capture layer
+// (`nina/app/flightrecorder.svelte.lina`) passes `now` in.
+//
+// Kinds of event (`k`): nav, input, crdt, wire, layout, error. Every string
+// field goes through `fr_redact` before the event enters the ring, and typed
+// text waits in a pending buffer until it is whole, so a secret typed one
+// key at a time is redacted as one string.
+//
+// r[impl app.flight.ring]
+// r[impl app.flight.redact]
+
+/// One recorded moment. A field left at its default is not exported.
+struct FrEvent {
+    /// Absolute time in ms (the capture clock). The export writes `t`, the
+    /// offset from the first event in the window, and never `at`.
+    at: int,
+    /// nav | input | crdt | wire | layout | error
+    k: str,
+    /// The variant: pointerdown, key, text, tx, rx, dirty, rect, console, ...
+    sub: str,
+    /// Where: a CSS selector, a card id, a URL or a page id.
+    sel: str,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    /// A key name, typed text, a frame kind or a manifest.
+    key: str,
+    /// A count: bytes, buttons, cards, a wheel delta.
+    n: int,
+    /// A message or summary.
+    msg: str,
+    /// A layout anomaly, or a redacted secret input.
+    flag: bool,
+}
+
+/// A rectangle in CSS px, rounded.
+struct FrRect {
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+}
+
+/// The ring. `events` is oldest first.
+struct FrRing {
+    window_ms: int,
+    cap: int,
+    /// The approximate byte budget of the retained events.
+    budget: int,
+    events: [FrEvent],
+    bytes: int,
+    /// Events evicted by the window, the cap or the budget.
+    dropped: int,
+    /// Secrets replaced by `[REDACTED]` so far.
+    redactions: int,
+    /// The URL of the newest nav event that left the window: the page the
+    /// window opened on when its own first nav event is gone.
+    base_url: str,
+    /// Typed text that is not yet whole.
+    pend_text: str,
+    pend_sel: str,
+    pend_at: int,
+    pend_last: int,
+    pend_secret: bool,
+}
+
+/// What `stats()` shows.
+struct FrStats {
+    events: int,
+    bytes: int,
+    dropped: int,
+    redactions: int,
+    span_ms: int,
+}
+
+const FR_SCHEMA = "memex.flight.v1";
+
+const FR_WINDOW_MS = 30000;
+
+const FR_CAP = 2000;
+
+const FR_BUDGET = 96000;
+
+const FR_REDACTED = "[REDACTED]";
+
+/// The longest string field, in chars, after redaction.
+#[ts(private)]
+const FR_MAX_CHARS = 160;
+
+/// Typed text older than this (ms since the last key) is flushed as one event.
+#[ts(private)]
+const FR_TEXT_GAP_MS = 1000;
+
+#[ts(private)]
+const FR_HEX = "0123456789abcdefABCDEF";
+
+#[ts(private)]
+const FR_IDENT = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+
+/// C0 control chars other than \t, \n and \r.
+#[ts(private)]
+const FR_CTRL = "\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{b}\u{c}\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f}";
+
+#[ts(private)]
+const FR_DIGITS = "0123456789";
+
+/// Chars a base64, base64url or dotted token may hold.
+#[ts(private)]
+const FR_TOKEN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.~+/=";
+
+/// Chars that end a secret value.
+#[ts(private)]
+const FR_STOP = " \t\r\n\"'`&<>()[]{},;";
+
+/// Name endings that mark the value after `=` or `:` as a secret.
+#[ts(private)]
+const FR_SECRET_NAMES: [str] = ["key", "token", "secret", "password", "passwd", "pwd", "credential", "credentials", "apikey", "auth", "authorization", "cookie", "signature", "seed", "privkey", "ticket"];
+
+/// An empty event of kind `k` and variant `sub` at time `at`.
+fn fr_ev(at: int, k: str, sub: str) -> FrEvent {
+    FrEvent { at, k, sub, sel: "", x: 0, y: 0, w: 0, h: 0, key: "", n: 0, msg: "", flag: false }
+}
+
+fn fr_rect(x: int, y: int, w: int, h: int) -> FrRect {
+    FrRect { x, y, w, h }
+}
+
+fn fr_new(window_ms: int, cap: int, budget: int) -> FrRing {
+    FrRing {
+        window_ms,
+        cap,
+        budget,
+        events: [],
+        bytes: 0,
+        dropped: 0,
+        redactions: 0,
+        base_url: "",
+        pend_text: "",
+        pend_sel: "",
+        pend_at: 0,
+        pend_last: 0,
+        pend_secret: false,
+    }
+}
+
+fn fr_default() -> FrRing {
+    fr_new(FR_WINDOW_MS, FR_CAP, FR_BUDGET)
+}
+
+// ------------------------------------------------------------------ redaction
+
+/// The char at `i`, or "" past the end.
+#[ts(private)]
+fn fr_at(cs: [str], i: int) -> str {
+    cs.get(i) ?? ""
+}
+
+#[ts(private)]
+fn fr_in(set: str, ch: str) -> bool {
+    ch != "" && set.contains(ch)
+}
+
+/// `pat` (lower case) starts at `fr_at(cs, i)`, compared without case.
+#[ts(private)]
+#[scans]
+fn fr_match_at(cs: [str], i: int, pat: [str]) -> bool {
+    if i + pat.len() > cs.len() {
+        return false;
+    }
+    for j in 0..pat.len() {
+        if fr_at(cs, i + j).to_lower() != fr_at(pat, j) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The index after the value that starts at `i`: up to a stop char.
+#[ts(private)]
+#[scans]
+fn fr_value_end(cs: [str], i: int) -> int {
+    let j = i;
+    while j < cs.len() && !fr_in(FR_STOP, fr_at(cs, j)) {
+        j += 1;
+    }
+    j
+}
+
+/// The index after the run of chars in `set` that starts at `i`.
+#[ts(private)]
+#[scans]
+fn fr_run_end(cs: [str], i: int, set: str) -> int {
+    let j = i;
+    while j < cs.len() && fr_in(set, fr_at(cs, j)) {
+        j += 1;
+    }
+    j
+}
+
+#[ts(private)]
+fn fr_secret_name(word: str) -> bool {
+    let w = word.to_lower();
+    FR_SECRET_NAMES.any(|s| w.ends_with(s))
+}
+
+/// The redacted text and how many secrets it replaced.
+///
+/// It replaces, with `[REDACTED]`: a `vcap_1.` keycard; the value of a
+/// `#t=`, `&t=` or `?t=` capability ticket; the token after `Bearer `; the
+/// value after `NAME=` or `NAME:` when NAME ends in key, token, secret,
+/// password and the like (`MEMEX_KEY=...`, `"api_key": "..."`); a run of 32
+/// or more hex digits (an Ed25519 seed or key, an HMAC); and a run of 40 or
+/// more token chars with both letters and digits (a base64 key). It scans
+/// the chars once, left to right, and keeps everything else as it is.
+fn fr_redact_count(s: str) -> (str, int) {
+    let cs = s.chars();
+    let n = cs.len();
+    let out: [str] = [];
+    let count = 0;
+    let vcap = "vcap_1.".chars();
+    let bearer = "bearer ".chars();
+    let i = 0;
+    while i < n {
+        let ch = fr_at(cs, i);
+        // A keycard: vcap_1.<token>
+        if fr_match_at(cs, i, vcap) {
+            out.push(FR_REDACTED);
+            count += 1;
+            i = fr_run_end(cs, i + vcap.len(), FR_TOKEN);
+            continue;
+        }
+        // A capability ticket: #t=<value> (also &t= and ?t=)
+        if (ch == "#" || ch == "&" || ch == "?") && i + 2 < n && fr_at(cs, i + 1) == "t" && fr_at(cs, i + 2) == "=" {
+            let end = fr_value_end(cs, i + 3);
+            out.push(ch + "t=");
+            if end > i + 3 {
+                out.push(FR_REDACTED);
+                count += 1;
+            }
+            i = end;
+            continue;
+        }
+        // An Authorization header value: Bearer <token>
+        if fr_match_at(cs, i, bearer) && (i == 0 || !fr_in(FR_IDENT, fr_at(cs, i - 1))) {
+            let j = i + bearer.len();
+            while j < n && fr_at(cs, j) == " " {
+                j += 1;
+            }
+            let end = fr_value_end(cs, j);
+            out.push(cs.slice(i, j).join(""));
+            if end > j {
+                out.push(FR_REDACTED);
+                count += 1;
+            }
+            i = end;
+            continue;
+        }
+        if fr_in(FR_IDENT, ch) && (i == 0 || !fr_in(FR_IDENT, fr_at(cs, i - 1))) {
+            let wend = fr_run_end(cs, i, FR_IDENT);
+            let word = cs.slice(i, wend).join("");
+            // NAME=value, NAME: value, "NAME": "value"
+            if fr_secret_name(word) {
+                let j = wend;
+                if j < n && (fr_at(cs, j) == "\"" || fr_at(cs, j) == "'") {
+                    j += 1;
+                }
+                while j < n && fr_at(cs, j) == " " {
+                    j += 1;
+                }
+                if j < n && (fr_at(cs, j) == "=" || fr_at(cs, j) == ":") {
+                    j += 1;
+                    while j < n && fr_at(cs, j) == " " {
+                        j += 1;
+                    }
+                    let q = j < n && (fr_at(cs, j) == "\"" || fr_at(cs, j) == "'");
+                    let v0 = if q { j + 1 } else { j };
+                    let vend = fr_value_end(cs, v0);
+                    // `Authorization: Bearer <token>`: the scheme word is not the secret.
+                    let scheme = cs.slice(v0, vend).join("").to_lower();
+                    if !q && (scheme == "bearer" || scheme == "basic" || scheme == "token" || scheme == "digest") {
+                        let k = vend;
+                        while k < n && fr_at(cs, k) == " " {
+                            k += 1;
+                        }
+                        if fr_value_end(cs, k) > k {
+                            vend = fr_value_end(cs, k);
+                        }
+                    }
+                    if vend > v0 {
+                        out.push(cs.slice(i, v0).join(""));
+                        out.push(FR_REDACTED);
+                        count += 1;
+                        i = vend;
+                        continue;
+                    }
+                }
+            }
+            // A long token: hex secrets and base64 keys.
+            let tend = fr_run_end(cs, i, FR_TOKEN);
+            let hend = fr_run_end(cs, i, FR_HEX);
+            if hend - i >= 32 && (hend >= n || !fr_in(FR_IDENT, fr_at(cs, hend))) {
+                out.push(FR_REDACTED);
+                count += 1;
+                i = hend;
+                continue;
+            }
+            if tend - i >= 40 {
+                let tok = cs.slice(i, tend);
+                let digits = tok.any(|c| fr_in(FR_DIGITS, c));
+                let letters = tok.any(|c| fr_in(FR_IDENT, c) && !fr_in(FR_DIGITS, c) && c != "_");
+                if digits && letters {
+                    out.push(FR_REDACTED);
+                    count += 1;
+                    i = tend;
+                    continue;
+                }
+            }
+            out.push(word);
+            i = wend;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    (out.join(""), count)
+}
+
+/// `s` with every secret replaced by `[REDACTED]` (see `fr_redact_count`).
+fn fr_redact(s: str) -> str {
+    fr_redact_count(s).0
+}
+
+/// At most `FR_MAX_CHARS` chars, with an ellipsis when cut.
+#[ts(private)]
+fn fr_clamp(s: str) -> str {
+    let cs = s.chars();
+    if cs.len() <= FR_MAX_CHARS {
+        return s;
+    }
+    cs.slice(0, FR_MAX_CHARS - 1).join("") + "…"
+}
+
+/// `e` with each string field redacted and clamped, and how many secrets
+/// went. A flagged text input (a password field) loses its text whole.
+fn fr_redact_event(e: FrEvent) -> (FrEvent, int) {
+    let (sel, a) = fr_redact_count(e.sel);
+    let (key, b) = fr_redact_count(e.key);
+    let (msg, c) = fr_redact_count(e.msg);
+    let extra = 0;
+    if e.k == "input" && e.sub == "text" && e.flag && key != FR_REDACTED {
+        key = FR_REDACTED;
+        extra = 1;
+    }
+    let out = FrEvent {
+        at: e.at,
+        k: e.k,
+        sub: e.sub,
+        sel: fr_clamp(sel),
+        x: e.x,
+        y: e.y,
+        w: e.w,
+        h: e.h,
+        key: fr_clamp(key),
+        n: e.n,
+        msg: fr_clamp(msg),
+        flag: e.flag,
+    };
+    (out, a + b + c + extra)
+}
+
+// ------------------------------------------------------------------ the ring
+
+/// The approximate JSON size of an event, in bytes.
+fn fr_event_bytes(e: FrEvent) -> int {
+    48 + e.k.chars().len() + e.sub.chars().len() + e.sel.chars().len() + e.key.chars().len() + e.msg.chars().len()
+}
+
+/// Drops events older than the window, then the oldest events until the
+/// ring fits the cap and the byte budget.
+fn fr_evict(r: FrRing, now: int) -> () {
+    let n = r.events.len();
+    let drop = 0;
+    let bytes = r.bytes;
+    for e in r.events {
+        let left = n - drop;
+        let old = e.at < now - r.window_ms;
+        if !(old || left > r.cap || bytes > r.budget) {
+            break;
+        }
+        bytes -= fr_event_bytes(e);
+        if e.k == "nav" {
+            r.base_url = e.sel;
+        }
+        drop += 1;
+    }
+    if drop > 0 {
+        r.events = r.events.slice(drop, n);
+        r.bytes = bytes;
+        r.dropped += drop;
+    }
+}
+
+/// Redacts `e` and appends it. It does not flush pending text.
+#[ts(private)]
+fn fr_append(r: FrRing, e: FrEvent, now: int) -> () {
+    let (clean, hits) = fr_redact_event(e);
+    r.redactions += hits;
+    r.events.push(clean);
+    r.bytes += fr_event_bytes(clean);
+    fr_evict(r, now);
+}
+
+/// Moves pending typed text into the ring as one redacted `input/text` event.
+fn fr_flush(r: FrRing, now: int) -> () {
+    if r.pend_text == "" && !r.pend_secret {
+        return;
+    }
+    let e = fr_ev(r.pend_at, "input", "text");
+    e.sel = r.pend_sel;
+    e.key = r.pend_text;
+    e.flag = r.pend_secret;
+    r.pend_text = "";
+    r.pend_sel = "";
+    r.pend_secret = false;
+    fr_append(r, e, now);
+}
+
+/// Records event `e` at `now`: pending text first, then `e`, redacted.
+#[scans]
+fn fr_push(r: FrRing, e: FrEvent, now: int) -> () {
+    fr_flush(r, now);
+    fr_append(r, e, now);
+}
+
+/// Records typed text. Text into the same target with gaps under a second
+/// joins the pending buffer, so a secret typed key by key is redacted whole.
+/// `secret` (a password field) records `[REDACTED]` in place of the text.
+#[scans]
+fn fr_text(r: FrRing, sel: str, data: str, now: int, secret: bool) -> () {
+    let joins = (r.pend_text != "" || r.pend_secret) && r.pend_sel == sel && now - r.pend_last <= FR_TEXT_GAP_MS;
+    if !joins {
+        fr_flush(r, now);
+        r.pend_sel = sel;
+        r.pend_at = now;
+    }
+    if secret {
+        r.pend_secret = true;
+    } else {
+        r.pend_text = r.pend_text + data;
+    }
+    r.pend_last = now;
+    if r.pend_text.chars().len() >= FR_MAX_CHARS {
+        fr_flush(r, now);
+    }
+}
+
+/// Flushes text whose last key is older than the gap; a timer calls this.
+fn fr_tick(r: FrRing, now: int) -> () {
+    if (r.pend_text != "" || r.pend_secret) && now - r.pend_last > FR_TEXT_GAP_MS {
+        fr_flush(r, now);
+    }
+    fr_evict(r, now);
+}
+
+fn fr_clear(r: FrRing) -> () {
+    r.events = [];
+    r.bytes = 0;
+    r.dropped = 0;
+    r.redactions = 0;
+    r.base_url = "";
+    r.pend_text = "";
+    r.pend_sel = "";
+    r.pend_secret = false;
+}
+
+/// The oldest event, or an empty one.
+fn fr_first(r: FrRing) -> FrEvent {
+    r.events.get(0) ?? fr_ev(0, "", "")
+}
+
+/// The newest event, or an empty one.
+fn fr_last(r: FrRing) -> FrEvent {
+    r.events.get(r.events.len() - 1) ?? fr_ev(0, "", "")
+}
+
+fn fr_count(r: FrRing, k: str) -> int {
+    r.events.filter(|e| e.k == k).len()
+}
+
+fn fr_anomalies(r: FrRing) -> int {
+    r.events.filter(|e| e.k == "layout" && e.flag).len()
+}
+
+fn fr_stats(r: FrRing) -> FrStats {
+    let n = r.events.len();
+    let span = fr_last(r).at - fr_first(r).at;
+    FrStats { events: n, bytes: r.bytes, dropped: r.dropped, redactions: r.redactions, span_ms: span }
+}
+
+// ------------------------------------------------------------------ layout
+
+/// `inner` leaves `outer` by more than `tol` px on any side.
+fn fr_escapes(inner: FrRect, outer: FrRect, tol: int) -> bool {
+    inner.x < outer.x - tol
+        || inner.y < outer.y - tol
+        || inner.x + inner.w > outer.x + outer.w + tol
+        || inner.y + inner.h > outer.y + outer.h + tol
+}
+
+/// The document is wider than the viewport: a horizontal scroll appeared.
+fn fr_overflows(scroll_w: int, view_w: int) -> bool {
+    scroll_w > view_w + 1
+}
+
+/// A `layout/rect` event for element `sel` at `r`. It is flagged when it
+/// escapes `card` (a popover outside its card; `card.w == 0` for none) or
+/// the `vw` x `vh` viewport.
+fn fr_layout(at: int, sel: str, r: FrRect, card: FrRect, vw: int, vh: int) -> FrEvent {
+    let e = fr_ev(at, "layout", "rect");
+    e.sel = sel;
+    e.x = r.x;
+    e.y = r.y;
+    e.w = r.w;
+    e.h = r.h;
+    let out_card = card.w > 0 && fr_escapes(r, card, 2);
+    let out_view = fr_escapes(r, fr_rect(0, 0, vw, vh), 2);
+    e.flag = out_card || out_view;
+    if out_card {
+        e.msg = "escapes card";
+    } else if out_view {
+        e.msg = "escapes viewport";
+    }
+    e
+}
+
+// ------------------------------------------------------------------ JSON
+
+/// `s` as a JSON string literal. Control chars other than \n, \r and \t
+/// become spaces, so the output never depends on a char code table.
+fn fr_json_str(s: str) -> str {
+    let out: [str] = ["\""];
+    for ch in s.chars() {
+        if ch == "\"" {
+            out.push("\\\"");
+        } else if ch == "\\" {
+            out.push("\\\\");
+        } else if ch == "\n" {
+            out.push("\\n");
+        } else if ch == "\r" {
+            out.push("\\r");
+        } else if ch == "\t" {
+            out.push("\\t");
+        } else if fr_in(FR_CTRL, ch) {
+            out.push(" ");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push("\"");
+    out.join("")
+}
+
+/// One event as compact JSON, fields in a fixed order, defaults left out.
+/// `t` is ms since `base`.
+fn fr_event_json(e: FrEvent, base: int) -> str {
+    let parts: [str] = [f"\"t\":{e.at - base}", "\"k\":" + fr_json_str(e.k)];
+    if e.sub != "" {
+        parts.push("\"sub\":" + fr_json_str(e.sub));
+    }
+    if e.sel != "" {
+        parts.push("\"sel\":" + fr_json_str(e.sel));
+    }
+    if e.x != 0 || e.y != 0 || e.k == "input" || e.k == "layout" {
+        parts.push(f"\"x\":{e.x}");
+        parts.push(f"\"y\":{e.y}");
+    }
+    if e.w != 0 || e.h != 0 {
+        parts.push(f"\"w\":{e.w}");
+        parts.push(f"\"h\":{e.h}");
+    }
+    if e.key != "" {
+        parts.push("\"key\":" + fr_json_str(e.key));
+    }
+    if e.n != 0 {
+        parts.push(f"\"n\":{e.n}");
+    }
+    if e.msg != "" {
+        parts.push("\"msg\":" + fr_json_str(e.msg));
+    }
+    if e.flag {
+        parts.push("\"flag\":true");
+    }
+    "{" + parts.join(",") + "}"
+}
+
+/// The URL the window opens on: the newest nav that left the window, else
+/// the first nav inside it, else `url`.
+fn fr_start_url(r: FrRing, url: str) -> str {
+    if r.base_url != "" {
+        return r.base_url;
+    }
+    for e in r.events {
+        if e.k == "nav" {
+            return e.sel;
+        }
+    }
+    fr_redact(url)
+}
+
+/// The replay fixture: flushes pending text, drops what left the window,
+/// and writes `memex.flight.v1` JSON. The same ring and arguments always
+/// give the same bytes.
+fn fr_export(r: FrRing, now: int, brand: str, vw: int, vh: int, url: str) -> str {
+    fr_flush(r, now);
+    fr_evict(r, now);
+    let base = if r.events.len() > 0 { fr_first(r).at } else { now };
+    let evs = r.events.map(|e| fr_event_json(e, base));
+    let head = "{\"schema\":" + fr_json_str(FR_SCHEMA)
+        + ",\"brand\":" + fr_json_str(brand)
+        + f",\"viewport\":{{\"w\":{vw},\"h\":{vh}}}"
+        + ",\"start_url\":" + fr_json_str(fr_start_url(r, url))
+        + f",\"window_ms\":{r.window_ms},\"cap\":{r.cap},\"dropped\":{r.dropped},\"redactions\":{r.redactions}"
+        + f",\"errors\":{fr_count(r, "error")},\"anomalies\":{fr_anomalies(r)}";
+    head + ",\"events\":[" + evs.join(",") + "]}"
+}
+
+// ------------------------------------------------------------------ checks
+// `tools/lina run host/web/memex/flightrecorder.lina` runs these natively;
+// tsgen ejects the same lines to test/flightrecorder.gen.test.ts.
+// r[verify app.flight.ring]
+// r[verify app.flight.redact]
+
+/// 30 s eviction: an event 30.001 s old leaves; one exactly 30 s old stays.
+fn fr_test_window() -> bool {
+    let r = fr_default();
+    fr_push(r, fr_ev(1000, "input", "pointerdown"), 1000);
+    fr_push(r, fr_ev(2000, "input", "pointerup"), 2000);
+    fr_evict(r, 31000);
+    let kept_both = r.events.len() == 2;
+    fr_evict(r, 31001);
+    kept_both && r.events.len() == 1 && fr_first(r).sub == "pointerup" && r.dropped == 1
+}
+
+/// The cap: 2,500 pushes in the window keep the newest 2,000.
+fn fr_test_cap() -> bool {
+    let r = fr_new(30000, 2000, 1000000);
+    for i in 0..2500 {
+        let e = fr_ev(i, "input", "pointermove");
+        e.n = i;
+        fr_push(r, e, i);
+    }
+    r.events.len() == 2000 && fr_first(r).n == 500 && r.dropped == 500
+}
+
+/// The byte budget holds even when every event carries a long message.
+fn fr_test_budget() -> bool {
+    let r = fr_default();
+    let long = "x".repeat(150);
+    for i in 0..2000 {
+        let e = fr_ev(i, "error", "console");
+        e.msg = long;
+        fr_push(r, e, i);
+    }
+    r.bytes <= FR_BUDGET && r.events.len() < 2000 && r.events.len() > 100
+}
+
+/// A nav that leaves the window becomes the export's start_url.
+fn fr_test_base_url() -> bool {
+    let r = fr_default();
+    let nav = fr_ev(0, "nav", "open");
+    nav.sel = "http://127.0.0.1:5199/?record=1#zz-a";
+    fr_push(r, nav, 0);
+    fr_push(r, fr_ev(40000, "input", "pointerdown"), 40000);
+    let j = fr_export(r, 40000, "nina", 800, 600, "http://127.0.0.1:5199/#zz-b");
+    r.events.len() == 1 && j.contains("\"start_url\":\"http://127.0.0.1:5199/?record=1#zz-a\"")
+}
+
+/// Typed text joins until the gap, and a secret typed key by key is redacted whole.
+fn fr_test_text_join() -> bool {
+    let r = fr_default();
+    let secret = "#t=hunter2secret";
+    let t = 100;
+    for c in secret.chars() {
+        fr_text(r, ".cm-content", c, t, false);
+        t += 50;
+    }
+    fr_tick(r, t + 2000);
+    r.events.len() == 1 && fr_first(r).key == "#t=[REDACTED]" && r.redactions == 1
+}
+
+/// A password field records `[REDACTED]`, never the text.
+fn fr_test_password() -> bool {
+    let r = fr_default();
+    fr_text(r, "input[type=password]", "correct horse", 10, true);
+    let j = fr_export(r, 20, "nina", 800, 600, "http://x/");
+    !j.contains("correct") && j.contains("\"key\":\"[REDACTED]\"") && r.redactions == 1
+}
+
+/// Every string field of a pushed event is redacted before it is stored.
+fn fr_test_event_fields() -> bool {
+    let r = fr_default();
+    let e = fr_ev(5, "wire", "tx");
+    e.sel = "wss://keeper/relay#t=abcDEF123";
+    e.key = "Bearer eyJhbGciOi.payload.sig";
+    e.msg = "join vcap_1.AAAAbbbbCCCC1234 MEMEX_KEY=sk_live_9999";
+    fr_push(r, e, 5);
+    let j = fr_export(r, 5, "nina", 800, 600, "http://x/");
+    !j.contains("abcDEF123") && !j.contains("eyJhbGciOi") && !j.contains("AAAAbbbb") && !j.contains("sk_live") && r.redactions == 4
+}
+
+/// Export is byte-for-byte stable and its shape is the v1 schema.
+fn fr_test_json() -> bool {
+    let r = fr_default();
+    let nav = fr_ev(1000, "nav", "boot");
+    nav.sel = "http://127.0.0.1:5199/?record=1";
+    nav.n = 3;
+    fr_push(r, nav, 1000);
+    let d = fr_ev(1250, "input", "pointerdown");
+    d.x = 10;
+    d.y = 20;
+    d.n = 1;
+    d.sel = ".card[data-card-id=\"c1\"]";
+    fr_push(r, d, 1250);
+    let a = fr_export(r, 1300, "nina", 1280, 900, "http://127.0.0.1:5199/");
+    let b = fr_export(r, 1300, "nina", 1280, 900, "http://127.0.0.1:5199/");
+    let want = "{\"schema\":\"memex.flight.v1\",\"brand\":\"nina\",\"viewport\":{\"w\":1280,\"h\":900},\"start_url\":\"http://127.0.0.1:5199/?record=1\",\"window_ms\":30000,\"cap\":2000,\"dropped\":0,\"redactions\":0,\"errors\":0,\"anomalies\":0,\"events\":[{\"t\":0,\"k\":\"nav\",\"sub\":\"boot\",\"sel\":\"http://127.0.0.1:5199/?record=1\",\"n\":3},{\"t\":250,\"k\":\"input\",\"sub\":\"pointerdown\",\"sel\":\".card[data-card-id=\\\"c1\\\"]\",\"x\":10,\"y\":20,\"n\":1}]}";
+    a == b && a == want
+}
+
+/// Layout: a popover past its card's right edge, or past the viewport, is flagged.
+fn fr_test_layout() -> bool {
+    let card = fr_rect(100, 100, 300, 200);
+    let inside = fr_layout(0, ".symmenu", fr_rect(120, 120, 100, 50), card, 1280, 900);
+    let past_card = fr_layout(0, ".symmenu", fr_rect(350, 120, 100, 50), card, 1280, 900);
+    let past_view = fr_layout(0, ".symmenu", fr_rect(1250, 10, 100, 50), fr_rect(0, 0, 0, 0), 1280, 900);
+    !inside.flag && past_card.flag && past_card.msg == "escapes card" && past_view.flag && past_view.msg == "escapes viewport"
+}
+
+// Redaction: each pattern goes, ordinary text stays.
+check fr_redact("open #t=AbC123xyz now") == "open #t=[REDACTED] now"
+check fr_redact("https://nina.family/@me/page#t=tk_ABCDEF&x=1") == "https://nina.family/@me/page#t=[REDACTED]&x=1"
+check fr_redact("cap vcap_1.eyJ2IjoxfQ.sig-abc_123 end") == "cap [REDACTED] end"
+check fr_redact("Authorization: Bearer abc.def.ghi") == "Authorization: [REDACTED]"
+check fr_redact("bearer xyz") == "bearer [REDACTED]"
+check fr_redact("MEMEX_KEY=supersecret42 tools/memex") == "MEMEX_KEY=[REDACTED] tools/memex"
+check fr_redact("{\"api_key\": \"k-123\", \"name\": \"ok\"}") == "{\"api_key\": \"[REDACTED]\", \"name\": \"ok\"}"
+check fr_redact("password=hunter2") == "password=[REDACTED]"
+check fr_redact("seed 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 ok") == "seed [REDACTED] ok"
+check fr_redact("hmac=0123456789abcdef0123456789abcdef") == "hmac=[REDACTED]"
+check fr_redact("k QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkwMTIz end") == "k [REDACTED] end"
+check fr_redact("fn add(a: int, b: int) -> int { a + b }") == "fn add(a: int, b: int) -> int { a + b }"
+check fr_redact(".card[data-card-id=\"c7\"] .cm-content") == ".card[data-card-id=\"c7\"] .cm-content"
+check fr_redact("deadbeef short hex stays") == "deadbeef short hex stays"
+check fr_redact_count("#t=a vcap_1.b Bearer c").1 == 3
+check fr_redact("") == ""
+
+// The ring.
+check fr_test_window()
+check fr_test_cap()
+check fr_test_budget()
+check fr_test_base_url()
+check fr_test_text_join()
+check fr_test_password()
+check fr_test_event_fields()
+
+// JSON and layout.
+check fr_json_str("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\""
+check fr_test_json()
+check fr_test_layout()
+check fr_overflows(1300, 1280)
+check !fr_overflows(1281, 1280)

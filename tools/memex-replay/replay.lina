@@ -1,0 +1,570 @@
+/// tools/memex-replay/replay.lina — replays a flight recorder fixture in
+/// headless Chrome, in pure Lina.
+///
+///     tools/memex replay fixture.json [--assert-clean | --expect-repro]
+///         [--base URL] [--speed F] [--max-gap MS] [--full] [--shot FILE] [--json]
+///
+/// A fixture is the `memex.flight.v1` JSON that the app's flight recorder
+/// exports (`__lit.flightRecorder.exportJson()`, the ⌘K row, or the pill).
+/// The runner:
+///
+///   1. opens Chrome (chrome-headless-shell; `--full` for full Chrome) at
+///      the fixture's viewport,
+///   2. loads `start_url` on the app server that `LIT_BASE` (or
+///      `LIT_E2E_DIST`) names, with `record=1` so the replay records itself,
+///   3. replays every `nav` and `input` event at its recorded time, with real
+///      CDP mouse, wheel, key and insertText input (never a synthetic DOM
+///      event),
+///   4. exports the replay's own fixture and compares: the discrete inputs
+///      the replay heard against the ones captured, and the errors and
+///      layout anomalies of both.
+///
+/// Modes. With no mode it prints the comparison and exits 0 once the replay
+/// ran. `--assert-clean` turns a saved fixture into a regression test: it
+/// fails on any error or layout anomaly in the replay, or on an input the
+/// replay did not reproduce. `--expect-repro` confirms a bug still
+/// reproduces: it fails unless each captured error and anomaly comes back.
+///
+/// Exit status: 0 pass, 1 fail, 2 usage or setup error. `--self-test` runs
+/// the helpers' `check` lines and nothing else.
+///
+/// r[impl app.flight.replay]
+
+use "../../host/web/e2e/drive";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::sys;
+use std::time;
+
+struct ReplayOpts {
+    fixture: str,
+    mode: str,
+    base: str,
+    speed: float,
+    max_gap: int,
+    full: bool,
+    shot: str,
+    json: bool,
+}
+
+/// What one replay found.
+struct ReplayRun {
+    replayed: int,
+    skipped: int,
+    navs: int,
+    navs_reached: int,
+    failures: [str],
+    replay_fixture: Value,
+}
+
+fn usage() -> str {
+    "usage: tools/memex replay <fixture.json> [--assert-clean | --expect-repro] [--base URL] [--speed F] [--max-gap MS] [--full] [--shot FILE] [--json]"
+}
+
+fn parse_args(args: [str]) -> ReplayOpts! {
+    let o = ReplayOpts { fixture: "", mode: "report", base: "", speed: 1.0, max_gap: 2000, full: false, shot: "", json: false };
+    let i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--assert-clean" {
+            o.mode = "assert-clean";
+        } else if a == "--expect-repro" {
+            o.mode = "expect-repro";
+        } else if a == "--full" {
+            o.full = true;
+        } else if a == "--json" {
+            o.json = true;
+        } else if (a == "--base" || a == "--speed" || a == "--max-gap" || a == "--shot") && i + 1 < args.len() {
+            let v = args[i + 1];
+            i += 1;
+            if a == "--base" {
+                o.base = v;
+            } else if a == "--speed" {
+                o.speed = (parse::from_json(v) absolve |_| Value::Null).float_or(1.0);
+            } else if a == "--max-gap" {
+                o.max_gap = (parse::from_json(v) absolve |_| Value::Null).int_or(2000);
+            } else {
+                o.shot = v;
+            }
+        } else if a.starts_with("--") {
+            raise t"unknown flag {a}";
+        } else if o.fixture == "" {
+            o.fixture = a;
+        } else {
+            raise t"one fixture at a time (got {o.fixture} and {a})";
+        }
+        i += 1;
+    }
+    if o.fixture == "" {
+        raise t"no fixture given";
+    }
+    if o.speed <= 0.0 {
+        o.speed = 1.0;
+    }
+    o
+}
+
+// ------------------------------------------------------------------ URLs
+
+/// `scheme://host[:port]` of `url`, or "" when it has none.
+fn url_origin(url: str) -> str {
+    let parts = url.split("://");
+    if parts.len() < 2 {
+        return "";
+    }
+    let rest = parts[1];
+    let host = rest.split("/")[0].split("?")[0].split("#")[0];
+    parts[0] + "://" + host
+}
+
+/// `url` on the server at `base`: the path, query and hash stay, the origin
+/// becomes base's. A redacted capability ticket (`t=[REDACTED]`) is dropped,
+/// and `record=1` is added so the replay records itself.
+fn rebase_url(url: str, base: str) -> str {
+    let origin = url_origin(url);
+    let rest = if origin != "" { url.slice(origin.len(), url.len()) } else { url };
+    if rest == "" {
+        rest = "/";
+    }
+    let b = url_origin(base);
+    if b == "" {
+        b = base;
+    }
+    // Split the hash off, clean the redacted ticket out of it.
+    let hash = "";
+    let hp = rest.split("#");
+    let path = hp[0];
+    if hp.len() > 1 {
+        let h = hp.slice(1, hp.len()).join("#");
+        let keep = h.split("&").filter(|p| !(p.starts_with("t=") && p.contains("[REDACTED]")));
+        let joined = keep.join("&");
+        if joined != "" && joined != "t=" {
+            hash = "#" + joined;
+        }
+    }
+    if !path.contains("record=1") {
+        path = path + (if path.contains("?") { "&" } else { "?" }) + "record=1";
+    }
+    b + path + hash
+}
+
+// ------------------------------------------------------------------ events
+
+fn ev_str(e: Value, k: str) -> str { e.get(k).str_or("") }
+fn ev_int(e: Value, k: str) -> int { e.get(k).int_or(0) }
+
+fn events_of(fx: Value) -> [Value] {
+    fx.get("events").as_array() ?? []
+}
+
+/// A discrete input as a comparable line: pointer presses, keys, wheel.
+/// Typed text is compared as one joined string (see `typed_text`), and
+/// pointer moves are thinned by time, so neither is in this list.
+fn input_sig(e: Value) -> str {
+    let sub = ev_str(e, "sub");
+    if sub == "pointerdown" || sub == "pointerup" {
+        return f"{sub} {ev_int(e, "x")},{ev_int(e, "y")} b{ev_int(e, "n")}";
+    }
+    if sub == "key" {
+        return f"key {ev_str(e, "key")} m{ev_int(e, "n")}";
+    }
+    if sub == "wheel" {
+        return f"wheel {ev_int(e, "x")},{ev_int(e, "y")} {ev_int(e, "w")},{ev_int(e, "h")}";
+    }
+    ""
+}
+
+fn input_sigs(fx: Value) -> [str] {
+    let out: [str] = [];
+    for e in events_of(fx) {
+        if ev_str(e, "k") == "input" && !e.get("flag").bool_or(false) {
+            let s = input_sig(e);
+            if s != "" && !s.contains("[REDACTED]") {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn typed_text(fx: Value) -> str {
+    let out: [str] = [];
+    for e in events_of(fx) {
+        if ev_str(e, "k") == "input" && ev_str(e, "sub") == "text" && !e.get("flag").bool_or(false) {
+            out.push(ev_str(e, "key"));
+        }
+    }
+    out.join("")
+}
+
+fn errors_of(fx: Value) -> [str] {
+    events_of(fx).filter(|e| ev_str(e, "k") == "error").map(|e| ev_str(e, "sub") + ": " + ev_str(e, "msg"))
+}
+
+fn anomalies_of(fx: Value) -> [str] {
+    events_of(fx).filter(|e| ev_str(e, "k") == "layout" && e.get("flag").bool_or(false)).map(|e| ev_str(e, "sel") + " " + ev_str(e, "msg"))
+}
+
+/// A message with its digits blanked, so `line 41` matches `line 42`.
+fn err_key(s: str) -> str {
+    let out: [str] = [];
+    for ch in s.chars() {
+        out.push(if "0123456789".contains(ch) { "#" } else { ch });
+    }
+    let k = out.join("");
+    if k.chars().len() > 80 { k.chars().slice(0, 80).join("") } else { k }
+}
+
+// ------------------------------------------------------------------ input
+
+fn mouse_button(n: int) -> str {
+    if n == 1 { "middle" } else if n == 2 { "right" } else { "left" }
+}
+
+fn button_bit(n: int) -> int {
+    if n == 1 { 4 } else if n == 2 { 2 } else { 1 }
+}
+
+/// A key press. A chord (Alt, Ctrl or Meta held) types no text.
+fn replay_key(c: Cdp, key: str, mods: int) -> ()! {
+    let chord = (mods mod 8) != 0;
+    let down = cdp_key_def(key);
+    let up = cdp_key_def(key);
+    if key.chars().len() == 1 {
+        let letter = key.to_upper();
+        if letter != key.to_lower() {
+            down["code"] = vstr("Key" + letter);
+            up["code"] = vstr("Key" + letter);
+        }
+    }
+    if chord {
+        down["text"] = vstr("");
+        down["unmodifiedText"] = vstr("");
+    }
+    down["type"] = vstr(if chord || key.chars().len() > 1 { "rawKeyDown" } else { "keyDown" });
+    if key == "Enter" || key == "Tab" {
+        down["type"] = vstr("keyDown");
+    }
+    down["modifiers"] = vnum(mods);
+    cdp_send(c, "Input.dispatchKeyEvent", down)?;
+    up["type"] = vstr("keyUp");
+    up["modifiers"] = vnum(mods);
+    cdp_send(c, "Input.dispatchKeyEvent", up)?;
+    return;
+}
+
+fn replay_wheel(c: Cdp, e: Value) -> ()! {
+    let p = cdp_obj();
+    p["type"] = vstr("mouseWheel");
+    p["x"] = Value::Number(ev_int(e, "x").to_float());
+    p["y"] = Value::Number(ev_int(e, "y").to_float());
+    p["deltaX"] = Value::Number(ev_int(e, "w").to_float());
+    p["deltaY"] = Value::Number(ev_int(e, "h").to_float());
+    p["modifiers"] = vnum(ev_int(e, "n"));
+    cdp_send(c, "Input.dispatchMouseEvent", p)?;
+    return;
+}
+
+/// The page the app has open, by name.
+#[scans]
+fn open_page_name(d: Drive) -> str {
+    (d.eval_js("String(window.__lit?.doc?.name?.() ?? '')") absolve |_| Value::Null).str_or("")
+}
+
+/// A nav event: wait for the app to reach the page by itself (an input
+/// before it may have opened it); if it does not, open it the app's way.
+fn replay_nav(d: Drive, e: Value, run: ReplayRun) -> ()! {
+    let name = ev_str(e, "msg");
+    if name == "" {
+        return;
+    }
+    run.navs += 1;
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < 1500 {
+        let now = open_page_name(d);
+        if now == name || now.ends_with("/" + name) {
+            run.navs_reached += 1;
+            return;
+        }
+        time::sleep_ms(50);
+    }
+    d.open_page(name, 20000)?;
+    run.navs_reached += 1;
+    return;
+}
+
+const EDITABLE_JS = "(() => { const a = document.activeElement; return !!a && (a.isContentEditable || a.tagName === 'TEXTAREA' || a.tagName === 'INPUT'); })()";
+
+/// True when the captured event went to a text field.
+fn to_field(e: Value) -> bool {
+    let sel = ev_str(e, "sel");
+    sel.contains("cm-content") || sel.contains("textarea") || sel.contains("input") || sel.contains("[contenteditable")
+}
+
+/// Text needs a focused field. The replayed app can be slower than the
+/// captured one (a card mounts later), so wait up to 5 s for the caret
+/// instead of typing into nothing.
+fn wait_editable(d: Drive) -> ()! {
+    d.wait_for(EDITABLE_JS, 5000, "a focused text field") absolve |_| Value::Null;
+}
+
+#[scans]
+fn replay_event(d: Drive, e: Value, run: ReplayRun) -> ()! {
+    let k = ev_str(e, "k");
+    let sub = ev_str(e, "sub");
+    let c = d.cdp;
+    if k == "nav" {
+        if sub != "start" {
+            replay_nav(d, e, run)?;
+        }
+        return;
+    }
+    if k != "input" {
+        return;
+    }
+    let x = ev_int(e, "x").to_float();
+    let y = ev_int(e, "y").to_float();
+    let n = ev_int(e, "n");
+    if sub == "pointerdown" {
+        cdp_mouse(c, "mouseMoved", x, y, "none", 0, 0)?;
+        cdp_mouse(c, "mousePressed", x, y, mouse_button(n), button_bit(n), 0)?;
+    } else if sub == "pointerup" {
+        cdp_mouse(c, "mouseReleased", x, y, mouse_button(n), 0, 0)?;
+    } else if sub == "pointermove" {
+        cdp_mouse(c, "mouseMoved", x, y, if (n mod 2) == 1 { "left" } else { "none" }, n, 0)?;
+    } else if sub == "wheel" {
+        replay_wheel(c, e)?;
+    } else if sub == "key" {
+        let key = ev_str(e, "key");
+        if key == "" || key.contains("[REDACTED]") {
+            run.skipped += 1;
+            return;
+        }
+        if to_field(e) {
+            wait_editable(d)?;
+        }
+        replay_key(c, key, n)?;
+    } else if sub == "text" {
+        let text = ev_str(e, "key");
+        if e.get("flag").bool_or(false) || text == "" {
+            run.skipped += 1;
+            return;
+        }
+        wait_editable(d)?;
+        cdp_insert_text(c, text)?;
+    } else {
+        run.skipped += 1;
+        return;
+    }
+    run.replayed += 1;
+    return;
+}
+
+/// Loads the start URL and replays every event at its time.
+fn replay(d: Drive, fx: Value, o: ReplayOpts, base: str) -> ReplayRun! {
+    let run = ReplayRun { replayed: 0, skipped: 0, navs: 0, navs_reached: 0, failures: [], replay_fixture: Value::Null };
+    let url = rebase_url(fx.get("start_url").str_or(""), base);
+    d.open(url)?;
+    // 90 s: the first load from a cold Vite server can take 30 to 40 s.
+    d.wait_for_app(90000)?;
+    d.wait_for("!!window.__lit?.flightRecorder?.stats?.().on", 15000, "the replay's own flight recorder is on")?;
+    let evs = events_of(fx);
+    // The page the window opened on: the first nav event's page, when there is one.
+    let first_page = "";
+    for e in evs {
+        if ev_str(e, "k") == "nav" && ev_str(e, "msg") != "" {
+            first_page = ev_str(e, "msg");
+            break;
+        }
+    }
+    if first_page != "" {
+        d.wait_for_page(first_page, 20000) absolve |_| {};
+    }
+    d.frames(2)?;
+    let prev_t = 0;
+    let started = false;
+    for e in evs {
+        let t = ev_int(e, "t");
+        if started {
+            let gap = ((t - prev_t).to_float() / o.speed).round().to_int();
+            let wait = if gap > o.max_gap { o.max_gap } else { gap };
+            if wait > 0 {
+                cdp_pump(d.cdp, wait);
+            }
+        }
+        started = true;
+        prev_t = t;
+        replay_event(d, e, run) absolve |err| {
+            run.failures.push(f"t={t} {ev_str(e, "k")}/{ev_str(e, "sub")}: {err}");
+        };
+    }
+    // Let late work land (an eval, a re-layout), then read the replay's ring.
+    cdp_pump(d.cdp, 1500);
+    d.frames(2)?;
+    let json = (d.eval_js("window.__lit.flightRecorder.exportJson()")?).str_or("");
+    run.replay_fixture = parse::from_json(json) absolve |_| Value::Null;
+    if o.shot != "" {
+        d.screenshot(o.shot) absolve |_| {};
+    }
+    run
+}
+
+// ------------------------------------------------------------------ verdict
+
+fn count_in(xs: [str], x: str) -> int {
+    xs.filter(|y| y == x).len()
+}
+
+/// The captured lines the replay did not reproduce, as a multiset.
+fn missing(want: [str], got: [str]) -> [str] {
+    let left: [str] = [];
+    let used: {int} = dict::new();
+    for w in want {
+        let seen = used.get(w) ?? 0;
+        if count_in(got, w) > seen {
+            used[w] = seen + 1;
+        } else {
+            left.push(w);
+        }
+    }
+    left
+}
+
+fn kb(n: int) -> str {
+    f"{n ~/ 1024}.{(n mod 1024) * 10 ~/ 1024} KB"
+}
+
+fn jstr(s: str) -> str {
+    parse::to_json(Value::String(s)) absolve |_| "\"\""
+}
+
+fn main() {
+    // `--self-test` returns before any exit, so the `check` lines below run.
+    let argv = sys::args();
+    if argv.len() > 0 && argv[0] == "--self-test" {
+        return;
+    }
+    let o = parse_args(argv) absolve |e| {
+        print(f"replay: {e}");
+        print(usage());
+        sys::exit(2);
+    };
+    let raw = fs::read(o.fixture) absolve |e| {
+        print(f"replay: cannot read {o.fixture}: {e}");
+        sys::exit(2);
+    };
+    let fx = parse::from_json(raw) absolve |e| {
+        print(f"replay: {o.fixture} is not JSON: {e}");
+        sys::exit(2);
+    };
+    let schema = fx.get("schema").str_or("");
+    if schema != "memex.flight.v1" {
+        print(f"replay: {o.fixture} has schema {jstr(schema)}, want \"memex.flight.v1\"");
+        sys::exit(2);
+    }
+    let base = if o.base != "" { o.base } else {
+        e2e_base() absolve |e| {
+            print(f"replay: {e}");
+            sys::exit(2);
+        }
+    };
+    let vw = fx.get("viewport").get("w").int_or(1280);
+    let vh = fx.get("viewport").get("h").int_or(900);
+    let evs = events_of(fx);
+    let span = if evs.len() > 0 { ev_int(evs[evs.len() - 1], "t") } else { 0 };
+    if !o.json {
+        print(f"replay: {o.fixture} ({schema}, {evs.len()} events, {kb(raw.len())}, {span} ms window)");
+        print(f"  start   {rebase_url(fx.get("start_url").str_or(""), base)} at {vw}x{vh}");
+    }
+
+    let dopts = DriveOpts::default();
+    dopts.shell = !o.full;
+    let d = Drive::launch(dopts) absolve |e| {
+        print(f"replay: browser launch failed: {e}");
+        sys::exit(2);
+    };
+    d.viewport(vw, vh) absolve |_| {};
+    let setup = "";
+    let run = replay(d, fx, o, base) absolve |e| {
+        setup = f"{e}";
+        ReplayRun { replayed: 0, skipped: 0, navs: 0, navs_reached: 0, failures: [], replay_fixture: Value::Null }
+    };
+    let exceptions = d.cdp.exceptions;
+    d.close();
+    if setup != "" {
+        print(f"replay: FAILED to run: {setup}");
+        sys::exit(1);
+    }
+
+    let rf = run.replay_fixture;
+    let want_in = input_sigs(fx);
+    let got_in = input_sigs(rf);
+    let miss_in = missing(want_in, got_in);
+    let want_text = typed_text(fx);
+    let got_text = typed_text(rf);
+    let text_ok = got_text.contains(want_text);
+    let cap_err = errors_of(fx);
+    let rep_err = errors_of(rf);
+    for x in exceptions {
+        let line = "exception: " + x;
+        if !rep_err.any(|r| err_key(r).contains(err_key(x).chars().slice(0, 40).join(""))) {
+            rep_err.push(line);
+        }
+    }
+    let cap_lay = anomalies_of(fx);
+    let rep_lay = anomalies_of(rf);
+    let repro_err = cap_err.filter(|c| rep_err.any(|r| err_key(r) == err_key(c))).len();
+    let repro_lay = cap_lay.filter(|c| rep_lay.contains(c)).len();
+
+    let fails: [str] = [];
+    for f in run.failures { fails.push("dispatch " + f); }
+    if rf.get("schema").str_or("") != "memex.flight.v1" {
+        fails.push("the replay exported no fixture");
+    }
+    if o.mode == "assert-clean" {
+        if rep_err.len() > 0 { fails.push(f"{rep_err.len()} error(s) in the replay: {rep_err[0]}"); }
+        if rep_lay.len() > 0 { fails.push(f"{rep_lay.len()} layout anomal(ies) in the replay: {rep_lay[0]}"); }
+        if miss_in.len() > 0 { fails.push(f"{miss_in.len()} captured input(s) not heard in the replay: {miss_in[0]}"); }
+        if !text_ok { fails.push(f"typed text differs: captured {jstr(want_text)}, replayed {jstr(got_text)}"); }
+        if run.navs_reached < run.navs { fails.push(f"reached {run.navs_reached} of {run.navs} pages"); }
+    } else if o.mode == "expect-repro" {
+        if cap_err.len() + cap_lay.len() == 0 { fails.push("the fixture captured no error or anomaly to reproduce"); }
+        if repro_err < cap_err.len() { fails.push(f"reproduced {repro_err} of {cap_err.len()} error(s)"); }
+        if repro_lay < cap_lay.len() { fails.push(f"reproduced {repro_lay} of {cap_lay.len()} anomal(ies)"); }
+    }
+    let verdict = if fails.len() == 0 { "pass" } else { "fail" };
+
+    if o.json {
+        let fl = fails.map(|f| jstr(f)).join(",");
+        print(f"{{\"verdict\":{jstr(verdict)},\"mode\":{jstr(o.mode)},\"events\":{evs.len()},\"bytes\":{raw.len()},\"replayed\":{run.replayed},\"skipped\":{run.skipped},\"inputs\":{want_in.len()},\"inputs_matched\":{want_in.len() - miss_in.len()},\"text_ok\":{text_ok},\"navs\":{run.navs},\"navs_reached\":{run.navs_reached},\"errors_captured\":{cap_err.len()},\"errors_replayed\":{rep_err.len()},\"anomalies_captured\":{cap_lay.len()},\"anomalies_replayed\":{rep_lay.len()},\"failures\":[{fl}]}}");
+    } else {
+        print(f"  input   {run.replayed} replayed, {run.skipped} skipped (redacted or not replayable); {want_in.len() - miss_in.len()}/{want_in.len()} presses and keys heard again; typed text {if text_ok { "matches" } else { "differs" }} ({want_text.chars().len()} chars)");
+        print(f"  nav     {run.navs_reached}/{run.navs} pages reached");
+        print(f"  errors  captured {cap_err.len()}, replayed {rep_err.len()}, reproduced {repro_err}");
+        print(f"  layout  anomalies captured {cap_lay.len()}, replayed {rep_lay.len()}, reproduced {repro_lay}");
+        for e in rep_err.slice(0, if rep_err.len() > 3 { 3 } else { rep_err.len() }) { print(f"    replay error: {e}"); }
+        for m in miss_in.slice(0, if miss_in.len() > 3 { 3 } else { miss_in.len() }) { print(f"    not heard: {m}"); }
+        for f in fails { print(f"  FAIL {f}"); }
+        let label = if o.mode == "assert-clean" {
+            if verdict == "pass" { "CLEAN (--assert-clean ok)" } else { "NOT CLEAN" }
+        } else if o.mode == "expect-repro" {
+            if verdict == "pass" { "REPRODUCED (--expect-repro ok)" } else { "DID NOT REPRODUCE" }
+        } else if verdict == "pass" { "ran" } else { "ran with failures" };
+        print(f"replay: {label}");
+    }
+    sys::exit(if verdict == "pass" { 0 } else { 1 });
+}
+
+// The pure helpers: `tools/lina run tools/memex-replay/replay.lina -- --self-test`.
+check url_origin("http://127.0.0.1:5199/?record=1#zz") == "http://127.0.0.1:5199"
+check url_origin("/just/a/path") == ""
+check rebase_url("http://127.0.0.1:5199/?record=1&nomint=1#zz-a", "http://127.0.0.1:5191/") == "http://127.0.0.1:5191/?record=1&nomint=1#zz-a"
+check rebase_url("https://nina.family/@me/page", "http://127.0.0.1:5191/") == "http://127.0.0.1:5191/@me/page?record=1"
+check rebase_url("http://x:1/#t=[REDACTED]", "http://127.0.0.1:5191") == "http://127.0.0.1:5191/?record=1"
+check rebase_url("http://x:1/#p&t=[REDACTED]", "http://127.0.0.1:5191") == "http://127.0.0.1:5191/?record=1#p"
+check missing(["a", "b", "b"], ["b", "a"]) == ["b"]
+check missing(["a"], ["a", "a"]).len() == 0
+check err_key("line 41: boom") == err_key("line 42: boom")
+
+main();

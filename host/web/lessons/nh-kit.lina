@@ -1,0 +1,625 @@
+// nh-kit: the nh context-mixing compressor, the readable reference.
+//
+// The Rust twin is hutter/src/lib.rs. Both are written from textbook
+// descriptions only, and both must write the same archive byte for byte
+// (hutter/tests/twin.rs checks it). Every number is an int: a product
+// is always below 2^63, and `>>` of a negative number is an arithmetic
+// shift in both languages.
+//
+// Include it with `use "nh-kit";`. The entry points:
+//   nh_compress(data, flags, tbits) -> [int]   bytes in, archive out
+//   nh_decompress(archive) -> [int]
+//   nh_run(data, flags, tbits) -> Run          the archive and each byte's cost
+//   utf8(s) -> [int]                           a str as UTF-8 bytes
+
+const M32 = 0xffffffff;
+const K1 = 0x2f0b3c35;
+
+// component switches, as in the archive header
+const F_O0 = 1;
+const F_ORD_LO = 2;
+const F_ORD_MID = 4;
+const F_ORD_HI = 8;
+const F_WORD = 16;
+const F_MARKUP = 32;
+const F_MATCH = 64;
+const F_HISTORY = 128;
+const F_COUNTER = 256;
+const F_GATE = 512;
+const F_SSE = 1024;
+const F_ALL = 2047;
+
+const CLIMIT = 127;
+const SMLIMIT = 1023;
+const LR1 = 24;
+const LR2 = 8;
+const WINIT = 4096;
+const MINLEN = 6;
+const MAXVERIFY = 48;
+const HCAP = 30;
+const HEADER_LEN = 15;
+
+/// one hashing step: fold x into h (both below 2^32); the xor-shift
+/// brings the mixed high bits down so the low byte can be a check byte
+fn hc(h: int, x: int) -> int {
+    let m = (((h xor x) & M32) * K1) & M32;
+    m xor (m >> 15)
+}
+
+/// n copies of v. Lists have no fill constructor, and a push loop of a
+/// million is slow, so double a short list and trim it
+fn filled(n: int, v: int) -> [int] {
+    let xs: [int] = [v];
+    while xs.len() * 2 <= n { xs = xs + xs; }
+    while xs.len() < n { xs.push(v); }
+    if n == 0 { [] } else { xs }
+}
+
+/// logistic knots 4096 / (1 + e^(-x/2)), x = -8, -7.5, ..., 8
+fn knots() -> [int] {
+    [1, 2, 4, 6, 10, 17, 27, 45, 74, 120, 194, 311, 488, 747, 1102, 1546, 2048,
+     2550, 2994, 3349, 3608, 3785, 3902, 3976, 4022, 4051, 4069, 4079, 4086, 4090,
+     4092, 4094, 4095]
+}
+
+/// logit (1/256 units) -> 12-bit probability, interpolating the knots
+fn squash(kn: [int], d: int) -> int {
+    let e = d.clamp(-2047, 2047);
+    let w = e & 127;
+    let i = (e >> 7) + 16;
+    (kn[i] * (128 - w) + kn[i + 1] * w + 64) >> 7
+}
+
+fn discount(n: int) -> int {
+    if n > 2 { n ~/ 2 + 1 } else { n }
+}
+
+/// the fixed tables, built once
+struct Tabs {
+    kn: [int],      // squash knots
+    st: [int],      // stretch: 12-bit probability -> logit
+    dt: [int],      // rate for a hit count n: 2^17 / (2n + 3)
+    nxt: [int],     // bit-history transitions, nxt[state * 2 + bit]
+    p0: [int],      // a state's starting probability, 16 bits
+}
+
+fn tabs() -> Tabs {
+    let kn = knots();
+    let st = filled(4096, 0);
+    let pi = 0;
+    let x = -2047;
+    while x <= 2047 {
+        let v = squash(kn, x);
+        let j = pi;
+        while j <= v { st[j] = x; j += 1; }
+        pi = v + 1;
+        x += 1;
+    }
+    while pi < 4096 { st[pi] = 2047; pi += 1; }
+    let dt = [131072 ~/ (2 * n + 3) for n in 0..1024];
+    // bit histories: breadth first from (0, 0), bit 0 before bit 1
+    let n0s = [0];
+    let n1s = [0];
+    let nxt: [int] = [];
+    let i = 0;
+    while i < n0s.len() {
+        let a = n0s[i];
+        let b = n1s[i];
+        for y in 0..2 {
+            let na = if y == 0 { (a + 1).min(HCAP) } else { discount(a) };
+            let nb = if y == 0 { discount(b) } else { (b + 1).min(HCAP) };
+            let id = -1;
+            let k = 0;
+            while k < n0s.len() {
+                if n0s[k] == na && n1s[k] == nb { id = k; k = n0s.len(); }
+                k += 1;
+            }
+            if id < 0 { id = n0s.len(); n0s.push(na); n1s.push(nb); }
+            nxt.push(id);
+        }
+        i += 1;
+    }
+    let p0 = filled(256, 32768);
+    let s = 0;
+    while s < n0s.len() {
+        p0[s] = ((2 * n1s[s] + 1) * 65536 ~/ (2 * (n0s[s] + n1s[s]) + 2)).min(65535);
+        s += 1;
+    }
+    while nxt.len() < 512 { nxt.push(0); }
+    Tabs { kn, st, dt, nxt, p0 }
+}
+
+/// the components a flag set turns on: order k is k, then the word
+/// contexts 20, 21, 22, the markup state 23, the column 24
+fn kinds(flags: int) -> [int] {
+    let ks: [int] = [];
+    if flags & F_O0 != 0 { ks.push(0); }
+    if flags & F_ORD_LO != 0 { ks.push(1); ks.push(2); }
+    if flags & F_ORD_MID != 0 { ks.push(3); ks.push(4); }
+    if flags & F_ORD_HI != 0 { ks.push(5); ks.push(6); ks.push(8); }
+    if flags & F_WORD != 0 { ks.push(20); ks.push(21); ks.push(22); }
+    if flags & F_MARKUP != 0 { ks.push(23); ks.push(24); }
+    ks
+}
+
+/// the whole predictor's state
+struct Nh {
+    flags: int,
+    tbits: int,
+    t: Tabs,
+    kind: [int],
+    nslot: int,
+    // slots, flattened as comp * nslot + at
+    sp: [int],      // adaptive probability, 16 bits
+    sc: [int],      // check byte
+    ss: [int],      // bit-history state
+    sn: [int],      // hit count
+    smp: [int],     // state maps, comp * 256 + state
+    smn: [int],
+    ch: [int],      // per comp: context hash for this byte
+    cat: [int],     // per comp: slot index for this bit
+    buf: [int],
+    c0: int,
+    bitpos: int,
+    w0: int,
+    w1: int,
+    w2: int,
+    mstate: int,
+    line_start: int,
+    prev_line_start: int,
+    mm: [int],
+    mlen: int,
+    mptr: int,
+    msmp: [int],
+    msmn: [int],
+    mat: int,
+    x: [int],
+    nx: int,
+    wa: [int],      // gated weight sets: by c0, by match length and bit, by c1
+    wb: [int],
+    wc: [int],
+    sel: [int],
+    pk: [int],
+    x2: [int],
+    w2nd: [int],
+    pmix: int,
+    a1: [int],
+    a1at: int,
+    a2: [int],
+    a2at: int,
+    pr: int,
+}
+
+/// ctxs copies of the 33 knots of the identity map (ctxs a power of 2)
+/// the mixer's inputs: one or two per component, two for the match
+/// model, and a constant bias
+fn n_inputs(flags: int) -> int {
+    let per = (if flags & F_HISTORY != 0 { 1 } else { 0 }) + (if flags & F_COUNTER != 0 { 1 } else { 0 });
+    kinds(flags).len() * per + (if flags & F_MATCH != 0 { 2 } else { 0 }) + 1
+}
+
+fn apm_table(t: Tabs, ctxs: int) -> [int] {
+    let a = [squash(t.kn, (j - 16) * 128) * 16 for j in 0..33];
+    while a.len() < ctxs * 33 { a = a + a; }
+    a
+}
+
+fn nh_new(flags: int, tbits: int) -> Nh {
+    let t = tabs();
+    let kind = kinds(flags);
+    let nc = kind.len();
+    let nslot = 1 << tbits;
+    let nx = n_inputs(flags);
+    let smp: [int] = [];
+    for _c in 0..nc { for s in 0..256 { smp.push(t.p0[s]); } }
+    let gate = flags & F_GATE != 0;
+    let w2nd = filled(32, 21845);
+    for s in 0..8 { w2nd[s * 4 + 3] = 0; }
+    let msmp: [int] = [];
+    for i in 0..64 {
+        let conf = 32768 + (i >> 1).min(15) * 2000;
+        msmp.push(if i & 1 == 1 { conf } else { 65535 - conf });
+    }
+    let m = Nh {
+        flags, tbits, t, kind, nslot,
+        sp = filled(nc * nslot, 32768),
+        sc = filled(nc * nslot, 0),
+        ss = filled(nc * nslot, 0),
+        sn = filled(nc * nslot, 0),
+        smp,
+        smn = filled(nc * 256, 0),
+        ch = filled(nc, 0),
+        cat = filled(nc, 0),
+        buf = [],
+        c0 = 1, bitpos = 0, w0 = 0, w1 = 0, w2 = 0, mstate = 0,
+        line_start = 0, prev_line_start = 0,
+        mm = if flags & F_MATCH != 0 { filled(nslot, 0) } else { [] },
+        mlen = 0, mptr = 0, msmp,
+        msmn = filled(64, 0),
+        mat = 0,
+        x = filled(nx, 0),
+        nx,
+        wa = filled(nx * (if gate { 256 } else { 1 }), WINIT),
+        wb = filled(if gate { nx * 128 } else { 0 }, WINIT),
+        wc = filled(if gate { nx * 256 } else { 0 }, WINIT),
+        sel = [0, 0, 0],
+        pk = [2048, 2048, 2048],
+        x2 = [0, 0, 0, 0],
+        w2nd,
+        pmix = 2048,
+        a1 = apm_table(t, 256), a1at = 0,
+        a2 = apm_table(t, 65536), a2at = 0,
+        pr = 2048,
+    };
+    byte_contexts(m);
+    predict(m);
+    m
+}
+
+fn prev_byte(m: Nh, k: int) -> int {
+    let n = m.buf.len();
+    if k <= n && k > 0 { m.buf[n - k] } else { 0 }
+}
+
+/// context hashes for the next byte, at each byte boundary
+fn byte_contexts(m: Nh) {
+    let c1 = prev_byte(m, 1);
+    let c2 = prev_byte(m, 2);
+    let n = m.buf.len();
+    let col = n - m.line_start;
+    let above = if m.prev_line_start + col < m.line_start { m.buf[m.prev_line_start + col] } else { 0 };
+    let i = 0;
+    while i < m.kind.len() {
+        let k = m.kind[i];
+        let h = 0;
+        if k < 20 {
+            h = hc(0, (k + 1) << 8);
+            for b in 1..(k + 1) { h = hc(h, prev_byte(m, b) + 1); }
+        } else if k == 20 {
+            h = hc(hc(hc(0, 20 << 8), m.w0), if m.w0 == 0 { c1 } else { 0 });
+        } else if k == 21 {
+            h = hc(hc(hc(0, 21 << 8), m.w0), m.w1);
+        } else if k == 22 {
+            h = hc(hc(hc(hc(0, 22 << 8), m.w0), m.w1), m.w2);
+        } else if k == 23 {
+            h = hc(hc(hc(hc(0, 23 << 8), m.mstate), m.w0), if m.w0 == 0 { c1 | (c2 << 8) } else { 0 });
+        } else {
+            h = hc(hc(hc(hc(0, 24 << 8), above), c1), col.min(80));
+        }
+        m.ch[i] = h;
+        i += 1;
+    }
+}
+
+fn dot(w: [int], base: int, x: [int], n: int) -> int {
+    let s = 0;
+    let i = 0;
+    while i < n { s += w[base + i] * x[i]; i += 1; }
+    (s >> 16).clamp(-2047, 2047)
+}
+
+fn train(w: [int], base: int, x: [int], n: int, p: int, y: int, lr: int) {
+    let err = ((y << 12) - p) * lr;
+    let i = 0;
+    while i < n {
+        w[base + i] = (w[base + i] + ((x[i] * err) >> 16)).clamp(-16777216, 16777216);
+        i += 1;
+    }
+}
+
+fn apm_refine(t: Tabs, a: [int], p: int, ctx: int) -> (int, int) {
+    let s = t.st[p] + 2048;
+    let lo = s >> 7;
+    let w = s & 127;
+    let base = ctx * 33 + lo;
+    ((a[base] * (128 - w) + a[base + 1] * w) >> 11, base + (w >> 6))
+}
+
+/// P(next bit = 1) in 12 bits, into m.pr
+fn predict(m: Nh) {
+    let t = m.t;
+    let shift = 32 - m.tbits;
+    let hist = m.flags & F_HISTORY != 0;
+    let cnt = m.flags & F_COUNTER != 0;
+    let k = 0;
+    let i = 0;
+    while i < m.kind.len() {
+        let h = hc(m.ch[i], m.c0);
+        let at = i * m.nslot + (h >> shift);
+        m.cat[i] = at;
+        if m.sc[at] != (h & 255) {
+            m.sp[at] = 32768;
+            m.ss[at] = 0;
+            m.sn[at] = 0;
+            m.sc[at] = h & 255;
+        }
+        if hist { m.x[k] = t.st[m.smp[i * 256 + m.ss[at]] >> 4]; k += 1; }
+        if cnt { m.x[k] = t.st[m.sp[at] >> 4]; k += 1; }
+        i += 1;
+    }
+    let lq = 0;
+    if m.flags & F_MATCH != 0 {
+        let at = 0;
+        let dir = 0;
+        if m.mlen > 0 {
+            let eb = m.buf[m.mptr];
+            if (eb + 256) >> (8 - m.bitpos) == m.c0 {
+                let ebit = (eb >> (7 - m.bitpos)) & 1;
+                lq = m.mlen.min(15);
+                at = lq * 2 + ebit;
+                dir = (ebit * 2 - 1) * m.mlen.min(32) * 32;
+            }
+        }
+        m.mat = at;
+        m.x[k] = t.st[m.msmp[at] >> 4];
+        m.x[k + 1] = dir;
+        k += 2;
+    }
+    m.x[k] = 256;
+    if m.flags & F_GATE != 0 {
+        m.sel[0] = m.c0;
+        m.sel[1] = lq * 8 + m.bitpos;
+        m.sel[2] = prev_byte(m, 1);
+        let da = dot(m.wa, m.sel[0] * m.nx, m.x, m.nx);
+        let db = dot(m.wb, m.sel[1] * m.nx, m.x, m.nx);
+        let dc = dot(m.wc, m.sel[2] * m.nx, m.x, m.nx);
+        m.pk[0] = squash(t.kn, da);
+        m.pk[1] = squash(t.kn, db);
+        m.pk[2] = squash(t.kn, dc);
+        m.x2[0] = da;
+        m.x2[1] = db;
+        m.x2[2] = dc;
+        m.x2[3] = 256;
+        m.pmix = squash(t.kn, dot(m.w2nd, m.bitpos * 4, m.x2, 4));
+    } else {
+        m.pk[0] = squash(t.kn, dot(m.wa, 0, m.x, m.nx));
+        m.pmix = m.pk[0];
+    }
+    let p = m.pmix;
+    if m.flags & F_SSE != 0 {
+        let (r1, at1) = apm_refine(t, m.a1, p, m.c0);
+        let (r2, at2) = apm_refine(t, m.a2, p, m.c0 | (prev_byte(m, 1) << 8));
+        m.a1at = at1;
+        m.a2at = at2;
+        p = (p + r1 + 2 * r2 + 2) >> 2;
+    }
+    m.pr = p.clamp(1, 4095);
+}
+
+/// move a 16-bit probability toward bit y at the rate for count n
+fn learn(v: int, y: int, rate: int) -> int {
+    v + ((((y << 16) - y - v) * rate) >> 16)
+}
+
+/// learn bit y, then predict the next one. One walk of the components
+/// per bit is the point, so it is marked as a scan
+#[scans]
+fn update(m: Nh, y: int) {
+    let t = m.t;
+    if m.flags & F_GATE != 0 {
+        train(m.wa, m.sel[0] * m.nx, m.x, m.nx, m.pk[0], y, LR1);
+        train(m.wb, m.sel[1] * m.nx, m.x, m.nx, m.pk[1], y, LR1);
+        train(m.wc, m.sel[2] * m.nx, m.x, m.nx, m.pk[2], y, LR1);
+        train(m.w2nd, m.bitpos * 4, m.x2, 4, m.pmix, y, LR2);
+    } else {
+        train(m.wa, 0, m.x, m.nx, m.pk[0], y, LR1);
+    }
+    if m.flags & F_SSE != 0 {
+        m.a1[m.a1at] = m.a1[m.a1at] + (((y << 16) - y - m.a1[m.a1at]) >> 6);
+        m.a2[m.a2at] = m.a2[m.a2at] + (((y << 16) - y - m.a2[m.a2at]) >> 6);
+    }
+    let i = 0;
+    while i < m.kind.len() {
+        let at = m.cat[i];
+        let s = m.ss[at];
+        let si = i * 256 + s;
+        let n = m.smn[si];
+        m.smp[si] = learn(m.smp[si], y, t.dt[n]);
+        if n < SMLIMIT { m.smn[si] = n + 1; }
+        m.ss[at] = t.nxt[s * 2 + y];
+        m.sp[at] = learn(m.sp[at], y, t.dt[m.sn[at]]);
+        if m.sn[at] < CLIMIT { m.sn[at] += 1; }
+        i += 1;
+    }
+    if m.flags & F_MATCH != 0 {
+        let n = m.msmn[m.mat];
+        m.msmp[m.mat] = learn(m.msmp[m.mat], y, t.dt[n]);
+        if n < SMLIMIT { m.msmn[m.mat] = n + 1; }
+    }
+    m.c0 = (m.c0 << 1) | y;
+    m.bitpos += 1;
+    if m.bitpos == 8 {
+        end_byte(m, m.c0 & 255);
+        m.c0 = 1;
+        m.bitpos = 0;
+        byte_contexts(m);
+    }
+    predict(m);
+}
+
+fn end_byte(m: Nh, b: int) {
+    m.buf.push(b);
+    let n = m.buf.len();
+    // words: letters, case folded; bytes >= 128 count as letters (UTF-8)
+    let upper = b >= 65 && b <= 90;
+    if upper || (b >= 97 && b <= 122) || b >= 128 {
+        m.w0 = hc(m.w0, (if upper { b + 32 } else { b }) + 1);
+    } else if m.w0 != 0 {
+        m.w2 = m.w1;
+        m.w1 = m.w0;
+        m.w0 = 0;
+    }
+    // markup state: 1 in [[, 2 in {{, 3 in <tag>, 4 in &entity;
+    let c2 = prev_byte(m, 2);
+    if b == 91 && c2 == 91 { m.mstate = 1; }
+    else if b == 123 && c2 == 123 { m.mstate = 2; }
+    else if b == 60 { m.mstate = 3; }
+    else if b == 38 { m.mstate = 4; }
+    else if b == 93 || b == 125 || b == 62 || b == 10 { m.mstate = 0; }
+    else if b == 59 && m.mstate == 4 { m.mstate = 0; }
+    if b == 10 {
+        m.prev_line_start = m.line_start;
+        m.line_start = n;
+    }
+    if m.flags & F_MATCH != 0 {
+        if m.mlen > 0 {
+            if m.buf[m.mptr] == b {
+                m.mlen = (m.mlen + 1).min(65535);
+                m.mptr += 1;
+            } else {
+                m.mlen = 0;
+            }
+        }
+        if n >= MINLEN {
+            let h = hc(0, 99 << 8);
+            for k in 1..(MINLEN + 1) { h = hc(h, prev_byte(m, k) + 1); }
+            let at = h >> (32 - m.tbits);
+            if m.mlen == 0 {
+                let cand = m.mm[at];
+                if cand > 0 {
+                    let l = 0;
+                    while l < MAXVERIFY && l < cand && m.buf[cand - 1 - l] == m.buf[n - 1 - l] { l += 1; }
+                    if l >= MINLEN {
+                        m.mlen = l;
+                        m.mptr = cand;
+                    }
+                }
+            }
+            m.mm[at] = n;
+        }
+    }
+}
+
+// ---- the arithmetic coder: 32-bit, carry-less ----
+
+struct Coder {
+    x1: int,
+    x2: int,
+    x: int,
+    io: [int],      // the archive: written when encoding, read when decoding
+    at: int,
+}
+
+fn split(c: Coder, p: int) -> int {
+    let r = c.x2 - c.x1;
+    c.x1 + (r >> 12) * p + (((r & 4095) * p) >> 12)
+}
+
+fn encode(c: Coder, y: int, p: int) {
+    let xmid = split(c, p);
+    if y == 1 { c.x2 = xmid; } else { c.x1 = xmid + 1; }
+    while ((c.x1 xor c.x2) & 0xff000000) == 0 {
+        c.io.push(c.x2 >> 24);
+        c.x1 = (c.x1 << 8) & M32;
+        c.x2 = ((c.x2 << 8) & M32) | 255;
+    }
+}
+
+fn next_in(c: Coder) -> int {
+    let b = if c.at < c.io.len() { c.io[c.at] } else { 0 };
+    c.at += 1;
+    b
+}
+
+fn decode(c: Coder, p: int) -> int {
+    let xmid = split(c, p);
+    let y = if c.x <= xmid { 1 } else { 0 };
+    if y == 1 { c.x2 = xmid; } else { c.x1 = xmid + 1; }
+    while ((c.x1 xor c.x2) & 0xff000000) == 0 {
+        c.x1 = (c.x1 << 8) & M32;
+        c.x2 = ((c.x2 << 8) & M32) | 255;
+        c.x = ((c.x << 8) & M32) | next_in(c);
+    }
+    y
+}
+
+fn le(n: int, bytes: int) -> [int] {
+    [(n >> (8 * i)) & 255 for i in 0..bytes]
+}
+
+fn nh_compress(data: [int], flags: int, tbits: int) -> [int] {
+    let head = [110, 104, 48, 49] + le(flags, 2) + [tbits] + le(data.len(), 8);
+    let c = Coder { x1 = 0, x2 = M32, x = 0, io = head, at = 0 };
+    let m = nh_new(flags, tbits);
+    for b in data {
+        let i = 7;
+        while i >= 0 {
+            let y = (b >> i) & 1;
+            encode(c, y, m.pr);
+            update(m, y);
+            i -= 1;
+        }
+    }
+    c.io.push((c.x1 >> 24) + 1);
+    c.io
+}
+
+fn nh_decompress(a: [int]) -> [int] {
+    let flags = a[4] | (a[5] << 8);
+    let tbits = a[6];
+    let len = 0;
+    for i in 0..8 { len = len | (a[7 + i] << (8 * i)); }
+    let c = Coder { x1 = 0, x2 = M32, x = 0, io = a, at = 15 };
+    for _i in 0..4 { c.x = (c.x << 8) | next_in(c); }
+    let m = nh_new(flags, tbits);
+    let out: [int] = [];
+    for _j in 0..len {
+        let b = 0;
+        for _i in 0..8 {
+            let y = decode(c, m.pr);
+            update(m, y);
+            b = (b << 1) | y;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// one byte of a traced run: what the model expected and what it cost
+struct Step {
+    byte: int,
+    p: float,       // the model's probability of this byte
+    bits: float,    // bits the coder spent on it: -log2 p
+}
+
+struct Run {
+    steps: [Step],
+    archive: [int],
+}
+
+/// compress and trace in one pass: the archive is nh_compress's
+fn nh_run(data: [int], flags: int, tbits: int) -> Run {
+    let head = [110, 104, 48, 49] + le(flags, 2) + [tbits] + le(data.len(), 8);
+    let c = Coder { x1 = 0, x2 = M32, x = 0, io = head, at = 0 };
+    let m = nh_new(flags, tbits);
+    let steps: [Step] = [];
+    let ln2 = 2.0.ln();
+    for b in data {
+        let bits = 0.0;
+        let i = 7;
+        while i >= 0 {
+            let y = (b >> i) & 1;
+            let p1 = m.pr / 4096.0;
+            bits -= (if y == 1 { p1 } else { 1.0 - p1 }).ln() / ln2;
+            encode(c, y, m.pr);
+            update(m, y);
+            i -= 1;
+        }
+        steps.push(Step { byte = b, p = (0.0 - bits * ln2).exp(), bits });
+    }
+    c.io.push((c.x1 >> 24) + 1);
+    Run { steps, archive = c.io }
+}
+
+/// a str as UTF-8 bytes (Mimas strings have no bytes view yet)
+fn utf8(s: str) -> [int] {
+    let out: [int] = [];
+    for ch in s.chars() {
+        let c = ch.ord() ?? 0;
+        if c < 128 { out.push(c); }
+        else if c < 2048 { out.push(192 | (c >> 6)); out.push(128 | (c & 63)); }
+        else if c < 65536 { out.push(224 | (c >> 12)); out.push(128 | ((c >> 6) & 63)); out.push(128 | (c & 63)); }
+        else { out.push(240 | (c >> 18)); out.push(128 | ((c >> 12) & 63)); out.push(128 | ((c >> 6) & 63)); out.push(128 | (c & 63)); }
+    }
+    out
+}

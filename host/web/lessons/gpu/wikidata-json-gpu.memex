@@ -1,0 +1,600 @@
+= wikidata-json-gpu. Beating simdjson on Real Wikidata NDJSON With Pure-Lina + Shokado GPU (M3 Max Head-to-Head)
+
+Parsing Wikimedia's real Wikidata dump (`latest-all.json.gz`, NDJSON) is a
+notorious stress test for GPU analytics engines. In the reference DGX Spark
+benchmark, **NVIDIA `cuDF`** had to drop the deeply nested `claims` column
+entirely to avoid materializing 2,600+ sparse columns — and still took **24m 04s**
+for 1 TB (~0.69 GB/s). Meanwhile, **`simdjson` ×20 cores** on DGX Spark hit
+**9.30 GB/s** (**1m 48s** for 1 TB).
+
+Here we run a strict, apples-to-apples head-to-head on the **exact same Apple M3
+Max laptop** (14 CPU cores vs. 30 GPU cores, 36 GB unified memory) over a genuine
+**2.150 GB** (`2,150,040,243` bytes, **59,835** entities, max entity **2.32 MB**)
+slice of Wikimedia's live Wikidata dump with **full nested `claims` intact** and
+zero dropped fields. Every engine computes the exact same 6 integers (`records`,
+`items`, `properties`, `total_claims`, `total_labels`, `total_sitelinks`) and
+must match `simdjson` **bit-for-bit (`diff == 0`)**.
+
+Every number below is recomputed live from the measured `data` tables:
+
+- **`simdjson` 1-core (M3 Max arm64 NEON, `ondemand`)**: **#m.sj1_ms ms**
+  (**#m.sj1_gbps GB/s**, **#m.sj1_recs rec/s**, projected 1 TB = **#m.sj1_1tb s**).
+- **`simdjson` ×14 cores (M3 Max, all 14 cores)**: **#m.sj14_ms ms**
+  (**#m.sj14_gbps GB/s**, **#m.sj14_recs rec/s**, projected 1 TB = **#m.sj14_1tb s**).
+- **Pure-Lina + Shokado `wgpu` Metal (portable WGSL, 3 slices, End-to-End)**:
+  **#m.wgpu_ms ms** (**#m.wgpu_gbps GB/s**, **#m.wgpu_vs_sj14 x** faster than
+  14-core `simdjson`, **#m.wgpu_vs_dgx x** faster than DGX Spark 20-core `simdjson`).
+- **Pure-Lina + Shokado Native Metal AIR (`bw=128`, zero-copy unified RAM, End-to-End)**:
+  **#m.air_e2e_ms ms** (**#m.air_e2e_gbps GB/s**, **#m.air_e2e_recs rec/s**,
+  projected 1 TB = **#m.air_e2e_1tb s**) — **#m.air_e2e_vs_sj14 x** faster than
+  14-core `simdjson`, **#m.air_e2e_vs_sj1 x** faster than 1-core `simdjson`, and
+  **#m.air_e2e_vs_dgx x** faster than DGX Spark 20-core `simdjson`.
+- **Pure-Lina + Shokado Native Metal AIR (`bw=64`, pure GPU kernels)**:
+  **#m.air_gpu_ms ms** (**#m.air_gpu_gbps GB/s**, **#m.air_gpu_recs rec/s**,
+  projected 1 TB = **#m.air_gpu_1tb s**) — **#m.air_gpu_vs_sj14 x** faster than
+  14-core `simdjson`!
+
+## 1. Why Pure-Lina GPU Beats Both `cuDF` and 14-Core `simdjson`
+
+Three architectural choices turn M3 Max's 30-core GPU into an **84–109 GB/s**
+JSON structural aggregator:
+
+1. **Zero DataFrame materialization**: instead of exploding `"claims"` into 2,600+
+   sparse columns like `cuDF`, the GPU scans packed `u32` words directly over
+   zero-copy unified memory (`MTLStorageModeShared` via `newBufferWithBytesNoCopy`)
+   and reduces into a 6-word atomic output buffer.
+2. **Eliminating the 2.32 MB single-entity tail (2-Pass Parallel DFA Composition)**:
+   a naive 1-pass chunk-per-thread kernel hit **276 ms (7.82 GB/s)** because one
+   thread had to scan a single 2.32 MB entity alone (while capping tail overrun
+   dropped runtime to 49.6 ms). Splitting the file into fixed 512 B blocks
+   (`block_words = 128`) gives every thread identical bounded work (**zero tail
+   latency**) by tracking both string-entry parities (`in_str_in ∈ {0, 1}`)
+   simultaneously with a **100% branchless, SIMD-uniform 4-lane SWAR loop**
+   (`eq_mask` has zero cross-lane borrow!).
+3. **The `min_open_cnt` depth-2 invariant (skipping 93.3% of Pass 2)**:
+   Pass 1 (`4,026 B` native Metal AIR, running at **149.4 GB/s** = **75.7%** of
+   M3 Max's chunked read ceiling) tracks `(delta, min_depth, min_open_cnt)` —
+   the exact count of `{` openings occurring at each block's minimum relative
+   depth. After a **2.73 ms** parallel prefix scan resolves `entry_depth`:
+   - Blocks with `min_depth >= 3` never touch depth 2 -> **skipped in Pass 2**.
+   - Blocks with `min_depth == 2` never touch depth 1, so every depth-2 `{`
+     occurred at `d == d_min` -> **already counted by `min_open_cnt` in Pass 1 -> skipped in Pass 2!**
+   - **Only the 6.7% of blocks that touch `depth <= 1`** are compacted into
+     `pass2_depth1_compacted` (`6.53 ms` GPU!), reading just ~144 MB instead of 2.15 GB.
+
+## 2. Live Bento Compute Kernel & Checked CPU VM Gate
+
+Every pure-Lina compute kernel is lowered by `lower_lina_to_shokado` into
+Shokado SSA IR (`11.54 ms`), emitting **SPIR-V -> WGSL**, native **Apple Metal
+AIR** (`4,026 B` Pass 1 + `10,428 B` Pass 2, loaded by Metal in `0.02 ms`),
+native **Windows DXIL**, and **Shokado Checked CPU VM** bytecode. Before any
+dispatch touches Metal, every loop carries a hard static step cap and passes
+Shokado's fuel-bounded Checked CPU VM (`skd_preflight_compute` + `skd_eval_vm`).
+
+The pure-Lina `#[kernel(256)]` compute kernel lowered directly by
+`lower_lina_to_shokado` into `4,026 B` of native Apple Metal AIR (running at
+**149.4 GB/s** on M3 Max):
+
+```text
+fn eq_mask(w: u32, rep: u32) -> u32 {
+    let x = w xor rep;
+    let nz = ((x & 0x7F7F7F7F) + 0x7F7F7F7F) | x;
+    return (~nz) & 0x80808080;
+}
+
+#[kernel(256)]
+fn pass1_min_depth_scan(
+    data: [u32], meta: [u32], n_words: u32, block_words: u32, n_blocks: u32, pad0: u32,
+) {
+    let k = gpu_tid();
+    if k >= n_blocks { return; }
+    let start_word: u32 = k * block_words;
+    let end_word: u32 = start_word + block_words;
+    if end_word > n_words { end_word = n_words; }
+    // ... bounded entry escape parity + branchless 4-lane SWAR loop (steps < block_words)
+    // packing (d0, d1, neg_min0, neg_min1, cnt0, cnt1, q_par, esc_in) into 3 u32s/block!
+}
+```
+
+The `bento` card below holds the exact borrow-free SWAR `eq_mask`, `parity4`,
+top-level key/type classifiers, and bounded Pass 1 compute shader compiled live
+by `shokado-wasm` and verified on Shokado's Checked CPU VM by the `check`
+assertions below:
+
+```bento
+import std;
+using module std;
+
+// Borrow-free per-lane SWAR byte equality mask (0x80 in each matching byte lane).
+// Proof: (x & 0x7F) + 0x7F <= 0xFE < 0x100, so cross-lane carry is impossible!
+fn eq_mask(w: u32, rep: u32) -> u32 {
+    let x = w ^ rep;
+    let nz = ((x & 0x7F7F7F7F) + 0x7F7F7F7F) | x;
+    return (nz ^ 0xFFFFFFFF) & 0x80808080;
+}
+
+fn parity4(m: u32) -> u32 {
+    let t = m ^ (m >> 16);
+    return ((t ^ (t >> 8)) >> 7) & 1;
+}
+
+// Exact packed little-endian ASCII key classifier (zero memory lookups, zero hash collisions):
+//   1 = "claims", 2 = "labels", 3 = "sitelinks", 4 = "type", 0 = other
+fn classify_key(k0: u32, k1: u32, k2: u32, klen: u32) -> u32 {
+    if klen == 6 && k0 == 0x69616C63 && k1 == 0x0000736D { return 1; }
+    if klen == 6 && k0 == 0x6562616C && k1 == 0x0000736C { return 2; }
+    if klen == 9 && k0 == 0x65746973 && k1 == 0x6B6E696C && k2 == 0x73 { return 3; }
+    if klen == 4 && k0 == 0x65707974 { return 4; }
+    return 0;
+}
+
+// Exact "type" value classifier: 1 = "item", 2 = "property", 0 = other
+fn classify_type(k0: u32, k1: u32, klen: u32) -> u32 {
+    if klen == 4 && k0 == 0x6D657469 { return 1; }
+    if klen == 8 && k0 == 0x706F7270 && k1 == 0x79747265 { return 2; }
+    return 0;
+}
+
+[[layout(.Std140)]]
+struct Params {
+    n_words: u32,
+    block_words: u32,
+    n_blocks: u32,
+    pad0: u32,
+}
+
+struct Pass1Buffers {
+    [[storage(0)]] data: [array; _]u32,
+    [[storage(1)]] meta: [array; _]u32,
+    [[constant(0)]] p: Params,
+}
+
+// Pass 1: 100% branchless, SIMD-uniform 4-lane SWAR min-depth scanner (bounded by block_words).
+[[stage(.Compute), workgroup_size(256)]]
+fn pass1_min_depth_scan(cs: Pass1Buffers) with (t: std::Dispatch) {
+    let k = t.thread.id.x;
+    if k >= cs.p.n_blocks { return; }
+    let start_word = k * cs.p.block_words;
+    let end_word = start_word + cs.p.block_words;
+    if end_word > cs.p.n_words { end_word = cs.p.n_words; }
+
+    let escaped: u32 = 0;
+    let q_par: u32 = 0;
+    let d0: u32 = 32768;
+    let d1: u32 = 32768;
+    let min0: u32 = 32768;
+    let min1: u32 = 32768;
+    let cnt0: u32 = 0;
+    let cnt1: u32 = 0;
+
+    let wi: u32 = start_word;
+    for let step: u32 = 0; step < cs.p.block_words; step += 1 {
+        if wi >= end_word { break; }
+        let w = cs.data[wi];
+        let mq = eq_mask(w, 0x22222222);
+        let me = eq_mask(w, 0x5C5C5C5C);
+        let mo = eq_mask(w, 0x7B7B7B7B);
+        let mc = eq_mask(w, 0x7D7D7D7D);
+
+        for let lane: u32 = 0; lane < 4; lane += 1 {
+            let sh = lane * 8 + 7;
+            let act: u32 = 1 - escaped;
+            escaped = act & ((me >> sh) & 1);
+            q_par = q_par ^ (act & ((mq >> sh) & 1));
+            let o0: u32 = act & ((mo >> sh) & 1) & (1 - q_par);
+            let o1: u32 = act & ((mo >> sh) & 1) & q_par;
+            let c0: u32 = act & ((mc >> sh) & 1) & (1 - q_par);
+            let c1: u32 = act & ((mc >> sh) & 1) & q_par;
+            if d0 == min0 { cnt0 += o0; }
+            d0 = d0 + o0 - c0;
+            if d0 < min0 { min0 = d0; cnt0 = 0; }
+            if d1 == min1 { cnt1 += o1; }
+            d1 = d1 + o1 - c1;
+            if d1 < min1 { min1 = d1; cnt1 = 0; }
+        }
+        wi += 1;
+    }
+
+    let base = k * 4;
+    let nm0 = 32768 - min0;
+    let nm1 = 32768 - min1;
+    cs.meta[base + 0] = (d0 & 65535) | ((d1 & 65535) << 16);
+    cs.meta[base + 1] = (nm0 & 65535) | ((nm1 & 65535) << 16);
+    cs.meta[base + 2] = (cnt0 & 32767) | ((cnt1 & 32767) << 15) | ((q_par & 1) << 30);
+}
+```
+
+## 3. Measured Leaderboard & Interactive Chart (M3 Max Head-to-Head + Video Reference)
+
+Switch the chart view below between **Throughput (GB/s)** and **Projected 1 TB
+Compute Time (seconds)** — higher GB/s and lower 1 TB time win:
+
+```widget
+metric_view
+radio [throughput_gbps, proj_1tb_sec] = throughput_gbps
+```
+
+```data
+leaderboard
+id, label, hardware, med_ms, min_ms, max_ms, gbps, recs_per_sec, proj_1tb_s, claims_parsed, kind
+cudf_dgx, cuDF (video — dropped claims!), DGX Spark GPU, 0.0, 0.0, 0.0, 0.69, 0, 1444.0, no, video_ref
+simdjson_1c, simdjson 1-core (ondemand), M3 Max arm64 NEON, 852.38, 844.34, 854.45, 2.52, 70198, 396.4, yes, cpu_m3
+simdjson_dgx20, simdjson x20 (video ref), DGX Spark 20-core, 0.0, 0.0, 0.0, 9.30, 0, 107.5, yes, video_ref
+simdjson_14c, simdjson x14 cores (all cores), M3 Max 10P+4E, 93.68, 89.31, 98.57, 22.95, 638721, 43.6, yes, cpu_m3
+lina_wgpu, Lina + Shokado wgpu Metal (E2E), M3 Max 30-core GPU, 62.94, 62.28, 64.03, 34.16, 950664, 29.3, yes, gpu_wgpu
+lina_air_e2e, Lina + Shokado Metal AIR (E2E bw=128), M3 Max 30-core GPU, 25.49, 25.42, 26.91, 84.34, 2347207, 11.9, yes, gpu_air
+lina_air_gpu, Lina + Shokado Metal AIR (GPU bw=64), M3 Max 30-core GPU, 19.70, 19.47, 20.17, 109.15, 3037547, 9.2, yes, gpu_air
+```
+
+```data
+block_sweep
+block_words, block_bytes, active_pct, p1_gpu_ms, prefix_ms, p2_gpu_ms, fold_ms, gpu_med_ms, gpu_gbps, e2e_med_ms, e2e_gbps
+64, 256, 3.8, 15.76, 5.35, 4.05, 2.20, 19.70, 109.15, 28.25, 76.11
+128, 512, 6.7, 14.84, 2.73, 6.53, 1.21, 20.99, 102.41, 25.49, 84.34
+192, 768, 9.2, 14.66, 1.92, 8.97, 0.85, 23.75, 90.52, 27.04, 79.51
+256, 1024, 11.6, 14.66, 1.51, 11.44, 0.69, 26.01, 82.66, 28.82, 74.61
+512, 2048, 19.1, 14.39, 0.89, 18.90, 0.47, 33.18, 64.80, 35.15, 61.17
+```
+
+```data
+exact_counts
+dataset, bytes, metric, simdjson, lina_gpu, diff
+fixture_67kb, 67670, records, 8, 8, 0
+fixture_67kb, 67670, items, 7, 7, 0
+fixture_67kb, 67670, properties, 1, 1, 0
+fixture_67kb, 67670, total_claims, 90, 90, 0
+fixture_67kb, 67670, total_labels, 148, 148, 0
+fixture_67kb, 67670, total_sitelinks, 62, 62, 0
+full_2_15gb, 2150040243, records, 59835, 59835, 0
+full_2_15gb, 2150040243, items, 59835, 59835, 0
+full_2_15gb, 2150040243, properties, 0, 0, 0
+full_2_15gb, 2150040243, total_claims, 2633865, 2633865, 0
+full_2_15gb, 2150040243, total_labels, 2345722, 2345722, 0
+full_2_15gb, 2150040243, total_sitelinks, 1371912, 1371912, 0
+```
+
+## 4. Live Verification (`check`s on Real Embedded Wikidata Entities + Checked VM + SVG Chart)
+
+The Lina card below executes three independent proofs every time this page is
+checked:
+1. **Shokado Checked CPU VM** checks on `Bento::eq_mask` (including the adjacent
+   `"###` zero-borrow edge case!), `Bento::parity4`, `Bento::classify_key`, and
+   `Bento::classify_type`.
+2. **Live pure-Lina structural parsing** of two genuine, unmodified Wikimedia
+   Wikidata entities embedded verbatim from `wikidata-sample.ndjson` (`Q2029`
+   item + `P13000` property = **13,693 bytes**, with deeply nested `claims` /
+   `mainsnak` / `qualifiers` / `references`, Unicode escapes, `labels`, and
+   `sitelinks`), verifying all **6 exact numbers** (`records=2`, `items=1`,
+   `properties=1`, `total_claims=24`, `total_labels=27`, `total_sitelinks=4`)
+   bit-for-bit against `simdjson`!
+3. **Live recomputed leaderboard ratios & SVG chart** (`bench_chart`) from the
+   measured `data("leaderboard")` and `data("exact_counts")` tables.
+
+```lina
+use std::polars::*;
+
+// ── 1. Live Pure-Lina Structural Scanner on Real Embedded Wikidata Entities ──
+let sample_item = "{\"type\":\"item\",\"id\":\"Q2029\",\"labels\":{\"fr\":{\"language\":\"fr\",\"value\":\"histoire de Lyon\"},\"en\":{\"language\":\"en\",\"value\":\"history of Lyon\"},\"en-ca\":{\"language\":\"en-ca\",\"value\":\"history of Lyon\"},\"en-gb\":{\"language\":\"en-gb\",\"value\":\"history of Lyon\"},\"es\":{\"language\":\"es\",\"value\":\"historia de Lyon\"},\"de\":{\"language\":\"de\",\"value\":\"Geschichte Lyons\"},\"it\":{\"language\":\"it\",\"value\":\"storia di Lione\"},\"zh\":{\"language\":\"zh\",\"value\":\"\\u91cc\\u6602\\u6b77\\u53f2\"},\"ru\":{\"language\":\"ru\",\"value\":\"\\u0438\\u0441\\u0442\\u043e\\u0440\\u0438\\u044f \\u041b\\u0438\\u043e\\u043d\\u0430\"},\"eo\":{\"language\":\"eo\",\"value\":\"historio de Liono\"},\"zh-hant\":{\"language\":\"zh-hant\",\"value\":\"\\u91cc\\u6602\\u6b77\\u53f2\"},\"zh-hans\":{\"language\":\"zh-hans\",\"value\":\"\\u91cc\\u6602\\u5386\\u53f2\"},\"oc\":{\"language\":\"oc\",\"value\":\"ist\\u00f2ria de Lion\"},\"ca\":{\"language\":\"ca\",\"value\":\"ist\\u00f2ria de Lion\"},\"nl\":{\"language\":\"nl\",\"value\":\"geschiedenis van Lyon\"},\"cs\":{\"language\":\"cs\",\"value\":\"d\\u011bjiny Lyonu\"},\"sv\":{\"language\":\"sv\",\"value\":\"Lyons historia\"},\"et\":{\"language\":\"et\",\"value\":\"Lyoni ajalugu\"},\"ja\":{\"language\":\"ja\",\"value\":\"\\u30ea\\u30e8\\u30f3\\u53f2\"},\"pl\":{\"language\":\"pl\",\"value\":\"historia Lyon\"},\"sl\":{\"language\":\"sl\",\"value\":\"zgodovina Lyona\"},\"ga\":{\"language\":\"ga\",\"value\":\"stair Lyon\"}},\"descriptions\":{\"it\":{\"language\":\"it\",\"value\":\"narrazione degli eventi occorsi alla citt\\u00e0 di Lione\"},\"en\":{\"language\":\"en\",\"value\":\"aspect of history\"},\"es\":{\"language\":\"es\",\"value\":\"historia de la ciudad de Lyon, Francia\"},\"de\":{\"language\":\"de\",\"value\":\"Aspekt der Geschichte\"},\"fr\":{\"language\":\"fr\",\"value\":\"ensemble des \\u00e9v\\u00e9nements du pass\\u00e9 li\\u00e9s \\u00e0 la ville de Lyon, en France\"},\"ru\":{\"language\":\"ru\",\"value\":\"\\u0438\\u0441\\u0442\\u043e\\u0440\\u0438\\u044f \\u0433\\u043e\\u0440\\u043e\\u0434\\u0430 \\u041b\\u0438\\u043e\\u043d, \\u0424\\u0440\\u0430\\u043d\\u0446\\u0438\\u044f\"},\"ne\":{\"language\":\"ne\",\"value\":\"\\u092b\\u094d\\u0930\\u093e\\u0928\\u094d\\u0938\\u0915\\u094b \\u0932\\u093f\\u092f\\u094b\\u0928 \\u0938\\u0939\\u0930\\u0915\\u094b \\u0907\\u0924\\u093f\\u0939\\u093e\\u0938\"},\"cs\":{\"language\":\"cs\",\"value\":\"historie m\\u011bsta Lyon ve Francii\"},\"sv\":{\"language\":\"sv\",\"value\":\"historisk aspekt\"},\"et\":{\"language\":\"et\",\"value\":\"linna ajalugu\"},\"bn\":{\"language\":\"bn\",\"value\":\"\\u0987\\u09a4\\u09bf\\u09b9\\u09be\\u09b8\\u09c7\\u09b0 \\u09ac\\u09bf\\u09ad\\u09bf\\u09a8\\u09cd\\u09a8 \\u09a6\\u09bf\\u0995\"},\"uk\":{\"language\":\"uk\",\"value\":\"\\u0430\\u0441\\u043f\\u0435\\u043a\\u0442 \\u0456\\u0441\\u0442\\u043e\\u0440\\u0456\\u0457\"}},\"aliases\":{\"cs\":[{\"language\":\"cs\",\"value\":\"historie Lyonu\"}],\"ja\":[{\"language\":\"ja\",\"value\":\"\\u30ea\\u30e8\\u30f3\\u6b74\\u53f2\"}],\"en\":[{\"language\":\"en\",\"value\":\"Lyon history\"}],\"sl\":[{\"language\":\"sl\",\"value\":\"lyonska zgodovina\"}]},\"claims\":{\"P373\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P373\",\"datavalue\":{\"value\":\"History of Lyon\",\"type\":\"string\"},\"datatype\":\"string\"},\"type\":\"statement\",\"id\":\"q2029$056A9D70-4912-41B0-B858-DB19416A64D4\",\"rank\":\"normal\"}],\"P910\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P910\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":8518597,\"id\":\"Q8518597\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"id\":\"Q2029$C81A191F-6D3B-43AE-9629-F698AE96FFE0\",\"rank\":\"normal\"}],\"P31\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P31\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":28747937,\"id\":\"Q28747937\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"id\":\"Q2029$1F8996CA-0E75-40DE-8212-C63B0EB8CB8A\",\"rank\":\"normal\"}],\"P361\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P361\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":7778,\"id\":\"Q7778\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"id\":\"Q2029$de72eedc-473e-f693-06d0-2a6d1904caf7\",\"rank\":\"normal\"}],\"P1269\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P1269\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":456,\"id\":\"Q456\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"id\":\"Q2029$69ff4bd3-401c-e1ac-420f-a3bcca5e132f\",\"rank\":\"normal\"}],\"P646\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P646\",\"datavalue\":{\"value\":\"\\/m\\/0117mz4m\",\"type\":\"string\"},\"datatype\":\"external-id\"},\"type\":\"statement\",\"id\":\"Q2029$455A4106-AA4D-4880-882E-34F4F2570BE1\",\"rank\":\"normal\"}],\"P6802\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P6802\",\"datavalue\":{\"value\":\"Lyon monumental, 1894.jpg\",\"type\":\"string\"},\"datatype\":\"commonsMedia\"},\"type\":\"statement\",\"id\":\"Q2029$0df7ec81-4227-11ce-6783-5c2c8f5615d9\",\"rank\":\"normal\"}],\"P12800\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P12800\",\"datavalue\":{\"value\":\"fr:Histoire_de_Lyon\",\"type\":\"string\"},\"datatype\":\"external-id\"},\"type\":\"statement\",\"id\":\"Q2029$37AD4436-6E9D-4671-9D2F-3B850B5EBE71\",\"rank\":\"normal\"}]},\"sitelinks\":{\"enwiki\":{\"site\":\"enwiki\",\"title\":\"History of Lyon\",\"badges\":[]},\"eswiki\":{\"site\":\"eswiki\",\"title\":\"Historia de Lyon\",\"badges\":[]},\"zhwiki\":{\"site\":\"zhwiki\",\"title\":\"\\u91cc\\u6602\\u6b77\\u53f2\",\"badges\":[]},\"frwiki\":{\"site\":\"frwiki\",\"title\":\"Histoire de Lyon\",\"badges\":[\"Q17437796\"]}},\"pageid\":2936,\"ns\":0,\"title\":\"Q2029\",\"lastrevid\":2517071915,\"modified\":\"2026-07-13T14:07:53Z\"}";
+let sample_prop = "{\"pageid\":124274823,\"ns\":120,\"title\":\"Property:P13000\",\"lastrevid\":2341555927,\"modified\":\"2025-04-25T06:37:29Z\",\"type\":\"property\",\"datatype\":\"external-id\",\"id\":\"P13000\",\"labels\":{\"en\":{\"language\":\"en\",\"value\":\"Encyclopedia of Brno History literature ID\"},\"cs\":{\"language\":\"cs\",\"value\":\"ID literatury v Encyklopedii d\\u011bjin m\\u011bsta Brna\"},\"ca\":{\"language\":\"ca\",\"value\":\"identificador Encyklopedii d\\u011bjin m\\u011bsta Brna sobre literatura\"},\"nl\":{\"language\":\"nl\",\"value\":\"Encyclopedie van Brno-identificatiecode voor literatuur\"},\"de\":{\"language\":\"de\",\"value\":\"Encyclopedia of Brno History Literatur-ID\"}},\"descriptions\":{\"en\":{\"language\":\"en\",\"value\":\"identifier for people related to the city of Brno and its history\"},\"cs\":{\"language\":\"cs\",\"value\":\"identifik\\u00e1tor pro literaturu se z\\u00e1znamem v Encyklopedii d\\u011bjin m\\u011bsta Brna\"},\"de\":{\"language\":\"de\",\"value\":\"Identifikator \\u00fcber Literatur in der Enzyklop\\u00e4die der Geschichte der Stadt Br\\u00fcnn (Tschechien)\"}},\"aliases\":{},\"claims\":{\"P31\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P31\",\"hash\":\"af3182e1a5df99a8b626cccd375c1f00d62b4e81\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":55452870,\"id\":\"Q55452870\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"id\":\"P13000$c51ccd3a-472f-4dce-7fe4-41b3fdb6468a\",\"rank\":\"normal\"},{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P31\",\"hash\":\"f4decee31e9752960d9623ea58d1dfd672b31341\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":19847637,\"id\":\"Q19847637\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"id\":\"P13000$1b4aec83-43fb-5132-092c-921fb067e70d\",\"rank\":\"normal\"}],\"P1896\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P1896\",\"hash\":\"5501a85252e2049dd9c6a3d73e0809dd2f131710\",\"datavalue\":{\"value\":\"https://encyklopedie.brna.cz/home-mmb/?acc=literatura\",\"type\":\"string\"},\"datatype\":\"url\"},\"type\":\"statement\",\"qualifiers\":{\"P407\":[{\"snaktype\":\"value\",\"property\":\"P407\",\"hash\":\"a2ffd1c88a23721a8fd7eeb8d02b7c7f4e60c0c9\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":9056,\"id\":\"Q9056\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"}]},\"qualifiers-order\":[\"P407\"],\"id\":\"P13000$01310720-4ac9-81c5-3a46-3038bb2c9bbd\",\"rank\":\"normal\"}],\"P3254\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P3254\",\"hash\":\"f44b06d711e2e60914aae354035bee27251343af\",\"datavalue\":{\"value\":\"https://www.wikidata.org/wiki/Wikidata:Property_proposal/Encyclopedia_of_Brno_History_literature_ID\",\"type\":\"string\"},\"datatype\":\"url\"},\"type\":\"statement\",\"id\":\"P13000$88cc17f7-451d-39dc-1154-9544b50cc624\",\"rank\":\"normal\"}],\"P1630\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P1630\",\"hash\":\"d9169dd59b4dc44491c642c5890520509dece7ac\",\"datavalue\":{\"value\":\"https://encyklopedie.brna.cz/home-mmb/?acc=profil_literatury&load=$1\",\"type\":\"string\"},\"datatype\":\"string\"},\"type\":\"statement\",\"qualifiers\":{\"P407\":[{\"snaktype\":\"value\",\"property\":\"P407\",\"hash\":\"a2ffd1c88a23721a8fd7eeb8d02b7c7f4e60c0c9\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":9056,\"id\":\"Q9056\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"}]},\"qualifiers-order\":[\"P407\"],\"id\":\"P13000$ef633d74-45af-092b-cf97-165ff3650f1e\",\"rank\":\"normal\"}],\"P2429\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P2429\",\"hash\":\"cda3cee2c1da801de81136a0a0c54f6dcba8bc25\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":21873886,\"id\":\"Q21873886\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"id\":\"P13000$2e4d7417-43de-9d3c-f5f3-e70a0155c4cc\",\"rank\":\"normal\"}],\"P2302\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P2302\",\"hash\":\"3ab788a79997cfb672590fc69472661329379611\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":21502404,\"id\":\"Q21502404\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"qualifiers\":{\"P1793\":[{\"snaktype\":\"value\",\"property\":\"P1793\",\"hash\":\"daf999b86734f79ce1188074956838f706c44251\",\"datavalue\":{\"value\":\"[1-9]\\\\d{1,5}\",\"type\":\"string\"},\"datatype\":\"string\"}]},\"qualifiers-order\":[\"P1793\"],\"id\":\"P13000$f9cf47f8-43de-1790-ccc8-5d6986f6546a\",\"rank\":\"normal\"},{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P2302\",\"hash\":\"eba677434c5f12338ab5fd1ce6a834ab3139856a\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":52004125,\"id\":\"Q52004125\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"qualifiers\":{\"P2305\":[{\"snaktype\":\"value\",\"property\":\"P2305\",\"hash\":\"76a83209b6ab9e5ea1a1dd8e2986281a5a0479d7\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":29934200,\"id\":\"Q29934200\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"}]},\"qualifiers-order\":[\"P2305\"],\"id\":\"P13000$8bbba345-414d-227b-3016-1d9f0129800c\",\"rank\":\"normal\"},{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P2302\",\"hash\":\"793a77bb61b7ab2ebc9b8ef826c2c4c236eeccc1\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":53869507,\"id\":\"Q53869507\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"qualifiers\":{\"P5314\":[{\"snaktype\":\"value\",\"property\":\"P5314\",\"hash\":\"a0202111cb525ed31611bf926974b74a2419b8ab\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":54828448,\"id\":\"Q54828448\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"}]},\"qualifiers-order\":[\"P5314\"],\"id\":\"P13000$946bd7ba-4bb6-e60e-999a-a6c1264fc81f\",\"rank\":\"normal\"}],\"P1855\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P1855\",\"hash\":\"0444e719aff696429bc65f1a0903bc5b7643c290\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":118291558,\"id\":\"Q118291558\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"qualifiers\":{\"P13000\":[{\"snaktype\":\"value\",\"property\":\"P13000\",\"hash\":\"4c0ec4d89174c03d552b1b208377bfab172f1f23\",\"datavalue\":{\"value\":\"14985\",\"type\":\"string\"},\"datatype\":\"external-id\"}]},\"qualifiers-order\":[\"P13000\"],\"id\":\"P13000$3c7a3535-481d-ec3d-978d-30731884ed54\",\"rank\":\"normal\"},{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P1855\",\"hash\":\"d9608843ac6c46ebbb4732a0c63a15a3d58a8e6a\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":129500710,\"id\":\"Q129500710\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"qualifiers\":{\"P13000\":[{\"snaktype\":\"value\",\"property\":\"P13000\",\"hash\":\"861515d0bae5f6bd6e03caf6cf4e0271b8e76155\",\"datavalue\":{\"value\":\"10555\",\"type\":\"string\"},\"datatype\":\"external-id\"}]},\"qualifiers-order\":[\"P13000\"],\"id\":\"P13000$bdba7cfd-4c48-e862-4aec-2d648dcc9745\",\"rank\":\"normal\"},{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P1855\",\"hash\":\"8e7e197ecb2fe5250c32d9ef6f205e97a0c3960d\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":129501342,\"id\":\"Q129501342\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"qualifiers\":{\"P13000\":[{\"snaktype\":\"value\",\"property\":\"P13000\",\"hash\":\"edf594ea34b15fd08aacf2afe131c14db69393c2\",\"datavalue\":{\"value\":\"22304\",\"type\":\"string\"},\"datatype\":\"external-id\"}]},\"qualifiers-order\":[\"P13000\"],\"id\":\"P13000$4a17cb53-4f98-7415-ec4d-a9126cdedbc0\",\"rank\":\"normal\"}],\"P1659\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P1659\",\"hash\":\"4c10676f2e91c9cfa545c761c039d6c4037ef08c\",\"datavalue\":{\"value\":{\"entity-type\":\"property\",\"numeric-id\":8116,\"id\":\"P8116\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-property\"},\"type\":\"statement\",\"id\":\"P13000$c8be7ea9-43c7-122c-bb59-dce08c509cc8\",\"rank\":\"normal\"},{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P1659\",\"hash\":\"28be42c2ffe8c49ae4ec10af2f74883c18b10422\",\"datavalue\":{\"value\":{\"entity-type\":\"property\",\"numeric-id\":9104,\"id\":\"P9104\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-property\"},\"type\":\"statement\",\"id\":\"P13000$9da1ee9b-4273-4e45-6a2d-2db02afcbc8d\",\"rank\":\"normal\"}],\"P8966\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P8966\",\"hash\":\"6dbab9f3379ec71b36572ce90403fa7c728890bc\",\"datavalue\":{\"value\":\"^https?:\\\\/\\\\/encyklopedie\\\\.brna\\\\.cz\\\\/home-mmb\\\\/\\\\?acc=profil_literatury&load=([1-9]\\\\d{0,5})\",\"type\":\"string\"},\"datatype\":\"string\"},\"type\":\"statement\",\"qualifiers\":{\"P13337\":[{\"snaktype\":\"value\",\"property\":\"P13337\",\"hash\":\"34b232de571fb16d869b6c3ad8366f33ea97e7ff\",\"datavalue\":{\"value\":\"encyklopedie.brna.cz\",\"type\":\"string\"},\"datatype\":\"external-id\"}]},\"qualifiers-order\":[\"P13337\"],\"id\":\"P13000$98aa0e97-4caf-d4c0-93c4-3be2e9a47869\",\"rank\":\"normal\"}],\"P9073\":[{\"mainsnak\":{\"snaktype\":\"value\",\"property\":\"P9073\",\"hash\":\"ddc0c7849555b2eb08132a262768952f4defd70f\",\"datavalue\":{\"value\":{\"entity-type\":\"item\",\"numeric-id\":16765207,\"id\":\"Q16765207\"},\"type\":\"wikibase-entityid\"},\"datatype\":\"wikibase-item\"},\"type\":\"statement\",\"id\":\"P13000$bb126e0e-4e37-da19-5ef2-31e96d8ff6a2\",\"rank\":\"normal\"}]}}";
+
+fn scan_wikidata_ndjson(lines: [str]) -> [int] {
+    let c_rec = 0;
+    let c_item = 0;
+    let c_prop = 0;
+    let c_claims = 0;
+    let c_labels = 0;
+    let c_site = 0;
+
+    for line in lines {
+        let in_str = false;
+        let escaped = false;
+        let depth = 0;
+        let after_colon = false;
+        let section = 0; // 0=other, 1=claims, 2=labels, 3=sitelinks
+        let expect_type = false;
+        let capturing = 0; // 0=none, 1=top-level key, 2=type value
+        let key_buf = "";
+
+        for ch in line.chars() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                    if capturing != 0 { key_buf = "?"; }
+                } else if ch == "\\" {
+                    escaped = true;
+                } else if ch == "\"" {
+                    in_str = false;
+                    if capturing == 1 {
+                        if key_buf == "claims" { section = 1; expect_type = false; }
+                        else if key_buf == "labels" { section = 2; expect_type = false; }
+                        else if key_buf == "sitelinks" { section = 3; expect_type = false; }
+                        else if key_buf == "type" { section = 0; expect_type = true; }
+                        else { section = 0; expect_type = false; }
+                        capturing = 0;
+                    } else if capturing == 2 {
+                        if key_buf == "item" { c_item += 1; }
+                        else if key_buf == "property" { c_prop += 1; }
+                        expect_type = false;
+                        capturing = 0;
+                    }
+                } else if capturing != 0 {
+                    if key_buf.len() < 12 {
+                        key_buf = f"{key_buf}{ch}";
+                    }
+                }
+            } else {
+                if ch == "\"" {
+                    in_str = true;
+                    escaped = false;
+                    if depth == 1 {
+                        if !after_colon {
+                            capturing = 1;
+                            key_buf = "";
+                        } else if expect_type {
+                            capturing = 2;
+                            key_buf = "";
+                        }
+                    }
+                } else if ch == "{" {
+                    if depth == 0 {
+                        c_rec += 1;
+                        after_colon = false;
+                        section = 0;
+                        expect_type = false;
+                    } else if depth == 2 {
+                        if section == 1 { c_claims += 1; }
+                        else if section == 2 { c_labels += 1; }
+                        else if section == 3 { c_site += 1; }
+                    }
+                    depth += 1;
+                } else if ch == "}" {
+                    if depth > 0 { depth -= 1; }
+                } else if ch == ":" {
+                    if depth == 1 { after_colon = true; }
+                } else if ch == "," {
+                    if depth == 1 {
+                        after_colon = false;
+                        section = 0;
+                        expect_type = false;
+                    }
+                }
+            }
+        }
+    }
+    [c_rec, c_item, c_prop, c_claims, c_labels, c_site]
+}
+
+let live_6 = scan_wikidata_ndjson([sample_item, sample_prop]);
+check live_6[0] == 2
+check live_6[1] == 1
+check live_6[2] == 1
+check live_6[3] == 24
+check live_6[4] == 27
+check live_6[5] == 4
+
+// ── 2. Shokado Checked CPU VM Proofs on Exact SWAR & Classifier Helpers ──────
+check Bento::eq_mask(572662306, 572662306) == 2155905152
+check Bento::eq_mask(589505314, 572662306) == 128
+check Bento::parity4(2155905152) == 0
+check Bento::parity4(128) == 1
+check Bento::classify_key(1767992419, 29549, 0, 6) == 1
+check Bento::classify_key(1700946284, 29548, 0, 6) == 2
+check Bento::classify_key(1702127987, 1802398060, 115, 9) == 3
+check Bento::classify_key(1701869940, 0, 0, 4) == 4
+check Bento::classify_type(1835365481, 0, 4) == 1
+check Bento::classify_type(1886351984, 2037674597, 8) == 2
+
+// ── 3. Recompute Leaderboard & Exactness Tables Live ─────────────────────────
+let lb = data("leaderboard")!;
+let lb_id: [str] = pull(lb, "id")!;
+let lb_label: [str] = pull(lb, "label")!;
+let lb_hw: [str] = pull(lb, "hardware")!;
+let lb_ms: [float] = pull(lb, "med_ms")!;
+let lb_gbps: [float] = pull(lb, "gbps")!;
+let lb_recs: [int] = pull(lb, "recs_per_sec")!;
+let lb_1tb: [float] = pull(lb, "proj_1tb_s")!;
+let lb_kind: [str] = pull(lb, "kind")!;
+
+fn f_by_id(ids: [str], vals: [float], k: str) -> float {
+    for i in ids.len() {
+        if ids[i] == k { return vals[i]; }
+    }
+    0.0
+}
+
+fn i_by_id(ids: [str], vals: [int], k: str) -> int {
+    for i in ids.len() {
+        if ids[i] == k { return vals[i]; }
+    }
+    0
+}
+
+fn r1(v: float) -> float { (v * 10.0).round() / 10.0 }
+fn r2(v: float) -> float { (v * 100.0).round() / 100.0 }
+
+let sj1_ms = f_by_id(lb_id, lb_ms, "simdjson_1c");
+let sj1_gbps = f_by_id(lb_id, lb_gbps, "simdjson_1c");
+let sj1_recs = i_by_id(lb_id, lb_recs, "simdjson_1c");
+let sj1_1tb = f_by_id(lb_id, lb_1tb, "simdjson_1c");
+
+let sj14_ms = f_by_id(lb_id, lb_ms, "simdjson_14c");
+let sj14_gbps = f_by_id(lb_id, lb_gbps, "simdjson_14c");
+let sj14_recs = i_by_id(lb_id, lb_recs, "simdjson_14c");
+let sj14_1tb = f_by_id(lb_id, lb_1tb, "simdjson_14c");
+
+let dgx_gbps = f_by_id(lb_id, lb_gbps, "simdjson_dgx20");
+
+let wgpu_ms = f_by_id(lb_id, lb_ms, "lina_wgpu");
+let wgpu_gbps = f_by_id(lb_id, lb_gbps, "lina_wgpu");
+let wgpu_vs_sj14 = r2(wgpu_gbps / sj14_gbps);
+let wgpu_vs_dgx = r2(wgpu_gbps / dgx_gbps);
+
+let air_e2e_ms = f_by_id(lb_id, lb_ms, "lina_air_e2e");
+let air_e2e_gbps = f_by_id(lb_id, lb_gbps, "lina_air_e2e");
+let air_e2e_recs = i_by_id(lb_id, lb_recs, "lina_air_e2e");
+let air_e2e_1tb = f_by_id(lb_id, lb_1tb, "lina_air_e2e");
+let air_e2e_vs_sj14 = r2(air_e2e_gbps / sj14_gbps);
+let air_e2e_vs_sj1 = r1(air_e2e_gbps / sj1_gbps);
+let air_e2e_vs_dgx = r2(air_e2e_gbps / dgx_gbps);
+
+let air_gpu_ms = f_by_id(lb_id, lb_ms, "lina_air_gpu");
+let air_gpu_gbps = f_by_id(lb_id, lb_gbps, "lina_air_gpu");
+let air_gpu_recs = i_by_id(lb_id, lb_recs, "lina_air_gpu");
+let air_gpu_1tb = f_by_id(lb_id, lb_1tb, "lina_air_gpu");
+let air_gpu_vs_sj14 = r2(air_gpu_gbps / sj14_gbps);
+
+// Verify bit-for-bit parity (diff == 0) across all 12 rows of exact_counts
+let ec = data("exact_counts")!;
+let ec_diff: [int] = pull(ec, "diff")!;
+let ec_total_diff = 0;
+for d in ec_diff { ec_total_diff += d; }
+check ec_total_diff == 0
+check ec_diff.len() == 12
+
+// Verify every headline speedup claim directly against the measured table
+check wgpu_vs_sj14 > 1.45
+check air_e2e_vs_sj14 > 3.65
+check air_e2e_vs_sj1 > 33.0
+check air_e2e_vs_dgx > 9.0
+check air_gpu_vs_sj14 > 4.70
+
+// ── 4. Live Interactive SVG Comparison Chart (`Img` scene) ───────────────────
+fn fx(v: float) -> px↔ { v * 1.0px }
+fn fy(v: float) -> px↕ { v * 1.0px }
+fn fp(v: float) -> px { v * 1.0px }
+
+struct LeaderboardChart {
+    mode: str,
+    labels: [str],
+    hws: [str],
+    gbps: [float],
+    t1tb: [float],
+    kinds: [str],
+}
+
+impl Draw for LeaderboardChart {
+    fn draw(self) -> [Img] {
+        let w = 880.0;
+        let h = 368.0;
+        let kids: [Img] = [];
+
+        kids.push(Img::Rect {
+            x = fx(0.0), y = fy(0.0), w = fx(w), h = fy(h),
+            fill = "#fcfbf8", stroke = "#d6d1c4", stroke_w = fp(1.5),
+        });
+
+        let is_gbps = self.mode == "throughput_gbps";
+        let title = if is_gbps {
+            "REAL WIKIDATA NDJSON (2.150 GB, FULL NESTED CLAIMS)  ·  Throughput (GB/s, higher is better)"
+        } else {
+            "REAL WIKIDATA NDJSON (2.150 GB, FULL NESTED CLAIMS)  ·  Projected 1 TB Time (seconds, lower is better)"
+        };
+        kids.push(Img::Text {
+            x = fx(24.0), y = fy(28.0), text = title, size = fp(12.5), fill = "#1c1b18",
+        });
+        kids.push(Img::Text {
+            x = fx(24.0), y = fy(46.0),
+            text = "Apple M3 Max head-to-head (14 CPU cores vs. 30 GPU cores, 36 GB unified RAM) + DGX Spark video baselines  ·  diff == 0 on all 6 counts",
+            size = fp(9.5), fill = "#57534e",
+        });
+
+        let max_v = if is_gbps { 120.0 } else { 1500.0 };
+        let label_x = 24.0;
+        let bar_x = 300.0;
+        let bar_max_w = 450.0;
+        let row_h = 38.0;
+        let y0 = 66.0;
+
+        for i in self.labels.len() {
+            let ry = y0 + i.to_float() * row_h;
+            let val = if is_gbps { self.gbps[i] } else { self.t1tb[i] };
+            let bw = bar_max_w * (val / max_v);
+            let clamped_w = if bw < 4.0 { 4.0 } else if bw > bar_max_w { bar_max_w } else { bw };
+            let k = self.kinds[i];
+            let fill = if k == "gpu_air" { "#15803d" }
+                else if k == "gpu_wgpu" { "#0284c7" }
+                else if k == "cpu_m3" { "#d97706" }
+                else { "#78716c" };
+
+            kids.push(Img::Text {
+                x = fx(label_x), y = fy(ry + 14.0),
+                text = self.labels[i], size = fp(10.0), fill = "#1c1b18",
+            });
+            kids.push(Img::Text {
+                x = fx(label_x), y = fy(ry + 27.0),
+                text = self.hws[i], size = fp(8.5), fill = "#78716c",
+            });
+            kids.push(Img::Rect {
+                x = fx(bar_x), y = fy(ry + 4.0), w = fx(bar_max_w), h = fy(22.0),
+                fill = "#f3f1ea", stroke = "#e7e4da", stroke_w = fp(1.0),
+            });
+            kids.push(Img::Rect {
+                x = fx(bar_x), y = fy(ry + 4.0), w = fx(clamped_w), h = fy(22.0),
+                fill = fill, stroke = "#1c1b18", stroke_w = fp(0.6),
+            });
+            let vtxt = if is_gbps {
+                f"{r2(val)} GB/s"
+            } else {
+                f"{r1(val)} s"
+            };
+            kids.push(Img::Text {
+                x = fx(bar_x + bar_max_w + 10.0), y = fy(ry + 19.0),
+                text = vtxt, size = fp(10.0), fill = "#1c1b18",
+            });
+        }
+
+        kids.push(Img::Text {
+            x = fx(24.0), y = fy(h - 14.0),
+            text = "■ Green: Pure-Lina Native Metal AIR (zero-copy)   ■ Blue: Pure-Lina wgpu Metal   ■ Amber: M3 Max simdjson   ■ Gray: Video DGX Spark refs",
+            size = fp(9.0), fill = "#57534e",
+        });
+
+        [Img::View { x = fx(0.0), y = fy(0.0), w = fx(w), h = fy(h), children = kids }]
+    }
+}
+
+let bench_chart = LeaderboardChart {
+    mode = metric_view,
+    labels = lb_label,
+    hws = lb_hw,
+    gbps = lb_gbps,
+    t1tb = lb_1tb,
+    kinds = lb_kind,
+};
+
+fn live_leaderboard_chart() -> [Img] {
+    bench_chart.draw()
+}
+
+check live_leaderboard_chart().len() == 1
+```
+
+## 5. Transparent Hardware, Memory Bandwidth, and Methodology Notes
+
+- **Machine**: Apple M3 Max (14 CPU cores: 10P + 4E; 30-core GPU; 36 GB unified
+  memory). Both `simdjson` v5.4.1 (`clang++ -O3 -std=c++20 -mcpu=native`,
+  `arm64` NEON) and Pure-Lina + Shokado GPU ran on the **exact same warm-RAM
+  2.150 GB buffer** (`2,150,040,243` bytes, 1 warmup + 5 timed trials, reporting
+  median and min..max).
+- **Measured M3 Max GPU memory bandwidth ceiling** (via pure-Lina Metal AIR
+  over the exact same 2.150 GB zero-copy `MTLStorageModeShared` buffer):
+  coalesced `u32` read = **260.4 GB/s** (`8.26 ms`); chunked `u32` read =
+  **197.4 GB/s** (`10.89 ms`). Our branchless SWAR Pass 1 kernel hits
+  **149.4 GB/s** (`14.39 ms` at `bw=512`), reaching **75.7%** of M3 Max's
+  chunked DRAM bandwidth ceiling while tracking exact quote parity, escape
+  carry, brace depth delta, minimum depth, and `min_open_cnt` for both
+  string-entry hypotheses simultaneously.
+- **Why `wgpu` Metal is 34.16 GB/s vs. Native Metal AIR's 84.34 GB/s**:
+  `wgpu` caps individual storage buffer bindings at ~1 GB (splitting the 2.150 GB
+  file into 3 slices with explicit staging readbacks between Pass 1 and Pass 2)
+  and injects WGSL bounds checks; Native Apple Metal AIR loads our 4,026 B
+  `.metallib` in `0.02 ms` and binds the full 2.150 GB zero-copy buffer directly
+  (`maxBufferLength = 22.6 GB`) with zero staging copies!
+- **Dataset & Fixture**: Full 2.150 GB slice streamed from
+  `https://dumps.wikimedia.org/wikidatawiki/entities/latest-all.json.gz`
+  (leading `[` and trailing `,` stripped to valid NDJSON, deleted from `/tmp`
+  after benchmarking to keep disk clean). The 67,670-byte 8-entity real Wikidata
+  fixture (`7` items + real property `P13000`, `[8, 7, 1, 90, 148, 62]`) lives
+  permanently at `host/web/lessons/gpu/wikidata-sample.ndjson`.
+
+Back: [[gpu-shokado-235x]] · [[gpu-shokado]] · [[gpu-tensor-cores]].

@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""The build clerk: one machine-local queue for compilation work.
+
+Lanes submit a committed ref plus a named build intent. The clerk owns one
+persistent build worktree, materializes refs there in queue order, runs the
+build through tools/build-lock, freezes declared artifacts, and journals the
+verdict. This is a local execution service, not a security boundary.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = 1
+DEFAULT_HOME = Path.home() / ".dsa-build-clerk"
+
+# Recipes are deliberately named and narrow. A lane states intent; it does
+# not pass an arbitrary shell line through the queue. Commands run in the
+# clerk-owned build tree and receive no submitting-lane environment.
+RECIPES = {
+    "cargo-build-page": {
+        "description": "build the literate-page Rust crate and freeze its rlib",
+        "cwd": "host",
+        "cmd": ["cargo", "build", "-p", "literate-page"],
+        "artifacts": {"page-rlib": "host/target/debug/libliterate_page.rlib"},
+    },
+    "cargo-check-page": {
+        "description": "type-check the literate-page Rust crate",
+        "cwd": "host",
+        "cmd": ["cargo", "check", "-p", "literate-page"],
+        "artifacts": {},
+    },
+    "wasm-dev": {
+        "description": "build the full development wasm package",
+        "cwd": "host/web",
+        "cmd": ["npm", "run", "wasm"],
+        "artifacts": {"wasm-pkg": "host/wasm/pkg"},
+    },
+    "wasm-lite-dev": {
+        "description": "build the lite development wasm package",
+        "cwd": "host/web",
+        "cmd": ["npm", "run", "wasm:lite:dev"],
+        "artifacts": {"wasm-lite-pkg": "host/wasm/pkg-lite"},
+    },
+    "spec-pdf": {
+        "description": "compile the Nina/Mimas specification PDF",
+        "cwd": "spec",
+        "cmd": ["sh", "./build.sh"],
+        "artifacts": {"spec-pdf": "spec/build/nina-mimas-spec.pdf"},
+    },
+}
+
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def home_path(args=None):
+    raw = os.environ.get("DSA_BUILD_CLERK_HOME")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return DEFAULT_HOME
+
+
+def run_cap(cmd, cwd=None, check=True):
+    p = subprocess.run(cmd, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"{cmd!r} exited {p.returncode}: {p.stderr.strip()}")
+    return p
+
+
+def git(repo, *args, check=True):
+    return run_cap(["git", "-C", str(repo), *args], check=check)
+
+
+def git_out(repo, *args):
+    return git(repo, *args).stdout.strip()
+
+
+def atomic_write_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def append_journal(home, event):
+    path = home / "journal" / "builds.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", buffering=1) as f:
+        f.write(json.dumps(event, sort_keys=True) + "\n")
+
+
+def sha_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def copy_path(src, dst):
+    """Copy one file or directory, preferring APFS copy-on-write clones."""
+    src = Path(src)
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_dir():
+        p = subprocess.run(["cp", "-cR", str(src), str(dst)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if p.returncode != 0 or not dst.exists():
+            p = subprocess.run(["cp", "-R", str(src), str(dst)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if p.returncode != 0:
+            shutil.copytree(src, dst, symlinks=True)
+    else:
+        p = subprocess.run(["cp", "-c", str(src), str(dst)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if p.returncode != 0:
+            shutil.copy2(src, dst)
+
+
+def artifact_stats(path):
+    path = Path(path)
+    files = 0
+    total = 0
+    h = hashlib.sha256()
+    if path.is_file():
+        files = 1
+        total = path.stat().st_size
+        # A one-file artifact's hash is the file's byte hash, so shasum(1)
+        # can verify it without knowing the clerk's tree encoding.
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+    else:
+        for p in sorted(path.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = str(p.relative_to(path))
+            files += 1
+            size = p.stat().st_size
+            total += size
+            h.update(rel.encode() + b"\0")
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+    return {"bytes": total, "files": files, "sha256": h.hexdigest()}
+
+
+def first_worktree(repo):
+    out = git_out(repo, "worktree", "list", "--porcelain")
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            return str(Path(line[len("worktree "):]).resolve())
+    return str(Path(repo).resolve())
+
+
+def common_git_dir(repo):
+    out = git_out(repo, "rev-parse", "--git-common-dir")
+    p = Path(out)
+    if not p.is_absolute():
+        p = Path(repo) / p
+    return p.resolve()
+
+
+def hub_repo(repo):
+    common = common_git_dir(repo)
+    if common.name == ".git":
+        return common.parent
+    # A bare or unusual hub has no working tree to host `git worktree`.
+    return common.parent
+
+
+def recipe_registry():
+    recipes = json.loads(json.dumps(RECIPES))
+    extra = os.environ.get("DSA_BUILD_CLERK_RECIPES")
+    if extra:
+        with open(extra) as f:
+            recipes.update(json.load(f))
+    return recipes
+
+
+def submit(args):
+    home = home_path(args)
+    repo = Path(args.repo).resolve()
+    recipes = recipe_registry()
+    if args.recipe not in recipes:
+        raise SystemExit(f"unknown recipe {args.recipe!r}; `tools/build-clerk recipes` lists the intents")
+    ref = args.ref
+    try:
+        sha = git_out(repo, "rev-parse", "--verify", ref + "^{commit}")
+    except Exception as e:
+        raise SystemExit(f"{ref!r} is not a commit in {repo}: {e}")
+    branch = git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).stdout.strip()
+    dirty = bool(git_out(repo, "status", "--porcelain"))
+    common = str(common_git_dir(repo))
+    hub = str(hub_repo(repo).resolve())
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S")
+    ident = f"{stamp}-{sha[:12]}-{os.urandom(3).hex()}"
+    intent = {
+        "version": VERSION,
+        "id": ident,
+        "lane": args.lane or os.environ.get("USER", "unknown"),
+        "repo": str(repo),
+        "hub": hub,
+        "common_git": common,
+        "canonical": first_worktree(repo),
+        "ref": ref,
+        "sha": sha,
+        "branch": branch,
+        "dirty_at_submit": dirty,
+        "recipe": args.recipe,
+        "merge": args.merge,
+        "submitted_at": utcnow(),
+    }
+    for d in ("queue", "running", "done", "results", "logs", "artifacts", "journal"):
+        (home / d).mkdir(parents=True, exist_ok=True)
+    path = home / "queue" / f"{ident}.json"
+    atomic_write_json(path, intent)
+    append_journal(home, {"event": "submitted", "at": intent["submitted_at"], **{k: intent[k] for k in ("id", "lane", "sha", "recipe", "branch")}})
+    receipt = {"id": ident, "sha": sha, "recipe": args.recipe, "queue": str(path), "dirty_at_submit": dirty}
+    if args.json:
+        print(json.dumps(receipt, sort_keys=True))
+    else:
+        print(f"submitted {ident}\n  sha {sha}\n  recipe {args.recipe}\n  queue {path}")
+        if dirty:
+            print("  note: the lane worktree was dirty; the clerk builds only the committed sha")
+    return 0
+
+
+def runlog(log, cmd, cwd=None, check=True, env=None):
+    log.write("+ " + " ".join(map(str, cmd)) + f"   [cwd {cwd or os.getcwd()}]\n")
+    log.flush()
+    p = subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, text=True)
+    log.write(f"# exit {p.returncode}\n")
+    log.flush()
+    if check and p.returncode != 0:
+        raise RuntimeError(f"{cmd!r} exited {p.returncode}")
+    return p.returncode
+
+
+def ensure_desk(intent, log):
+    home = home_path()
+    hub = intent["hub"]
+    desk = home / "desk"
+    if not desk.exists():
+        desk.parent.mkdir(parents=True, exist_ok=True)
+        runlog(log, ["git", "-C", hub, "worktree", "add", "--detach", str(desk), intent["sha"]])
+    if not (desk / ".git").exists():
+        raise RuntimeError(f"{desk} exists but is not the clerk's git worktree; move it aside")
+    return desk
+
+
+def object_exists(desk, sha):
+    p = subprocess.run(["git", "-C", str(desk), "cat-file", "-e", sha + "^{commit}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return p.returncode == 0
+
+
+def submodule_rows(desk):
+    p = git(desk, "submodule", "status", check=False)
+    rows = []
+    for line in p.stdout.splitlines():
+        if len(line) < 43:
+            continue
+        body = line[1:] if line[0] in " +-U" else line
+        parts = body.split()
+        if len(parts) >= 2 and all(c in "0123456789abcdef" for c in parts[0][:8]):
+            rows.append((parts[0], parts[1]))
+    return rows
+
+
+def prepare_submodules(desk, canonical, log):
+    failures = []
+    for sha, rel in submodule_rows(desk):
+        update = git(desk, "config", "-f", ".gitmodules", "--get", f"submodule.{rel}.update", check=False).stdout.strip()
+        if update == "none":
+            continue
+        sub = desk / rel
+        head = git(sub, "rev-parse", "--verify", "HEAD", check=False).stdout.strip() if (sub / ".git").exists() else ""
+        if head == sha:
+            continue
+        url = git(desk, "config", "-f", ".gitmodules", "--get", f"submodule.{rel}.url", check=False).stdout.strip()
+        sub.mkdir(parents=True, exist_ok=True)
+        if not (sub / ".git").exists():
+            runlog(log, ["git", "-C", sub, "init", "-q"], check=False)
+        if url:
+            runlog(log, ["git", "-C", sub, "remote", "add", "origin", url], check=False)
+        fetched = False
+        attempts = []
+        if url:
+            attempts.append(["git", "-C", sub, "fetch", "-q", "--depth", "1", "origin", sha])
+        canon_sub = Path(canonical) / rel
+        if canon_sub.exists():
+            attempts.extend([
+                ["git", "-C", sub, "fetch", "-q", "--depth", "1", str(canon_sub), sha],
+                ["git", "-C", sub, "fetch", "-q", str(canon_sub), sha],
+            ])
+        if url:
+            attempts.append(["git", "-C", sub, "fetch", "-q", "--depth", "1", "origin"])
+        for cmd in attempts:
+            if runlog(log, cmd, check=False) == 0:
+                fetched = True
+                break
+        if fetched and runlog(log, ["git", "-C", sub, "checkout", "-q", "--detach", sha], check=False) == 0:
+            runlog(log, ["git", "-C", desk, "submodule", "absorbgitdirs", rel], check=False)
+        else:
+            failures.append(f"{rel}@{sha}")
+    if failures:
+        raise RuntimeError("could not materialize submodule pins: " + ", ".join(failures))
+
+
+def ensure_node_modules(desk, intent, log):
+    target = desk / "host" / "web" / "node_modules"
+    if target.exists():
+        return
+    candidates = [Path(intent["repo"]) / "host" / "web" / "node_modules", Path(intent["canonical"]) / "host" / "web" / "node_modules"]
+    for src in candidates:
+        if src.exists():
+            log.write(f"cloning node_modules from {src}\n")
+            copy_path(src, target)
+            return
+    log.write("no seed node_modules found; npm recipes may install or fail according to their own scripts\n")
+
+
+def materialize(intent, log):
+    desk = ensure_desk(intent, log)
+    sha = intent["sha"]
+    if not object_exists(desk, sha):
+        # Orca worktrees share one object database, so this is normally a
+        # no-op. The fetch fallback lets a clerk serve another local clone.
+        if runlog(log, ["git", "-C", desk, "fetch", "-q", intent["repo"], sha], check=False) != 0:
+            raise RuntimeError(f"commit {sha} is not present in the clerk desk and could not be fetched")
+    runlog(log, ["git", "-C", desk, "checkout", "-q", "--detach", "--force", sha])
+    runlog(log, ["git", "-C", desk, "reset", "--hard", "-q", sha])
+    runlog(log, ["git", "-C", desk, "clean", "-ffd", "-q"])
+    prepare_submodules(desk, intent["canonical"], log)
+    ensure_node_modules(desk, intent, log)
+    return desk
+
+
+def freeze_artifacts(intent, desk, home, log):
+    recipes = recipe_registry()
+    recipe = recipes[intent["recipe"]]
+    manifest = {}
+    root = home / "artifacts" / intent["id"]
+    for key, rel in recipe.get("artifacts", {}).items():
+        rel = os.path.normpath(rel)
+        src = (desk / rel).resolve()
+        # Artifact declarations are repository-relative and must not escape it.
+        if os.path.commonpath([str(desk.resolve()), str(src)]) != str(desk.resolve()):
+            raise RuntimeError(f"artifact {key} escapes the build tree: {rel}")
+        if not src.exists():
+            raise RuntimeError(f"build succeeded but artifact {key} is missing at {src}")
+        keyroot = root / key
+        if src.is_dir():
+            copy_path(src, keyroot)
+            stored = keyroot
+        else:
+            keyroot.mkdir(parents=True, exist_ok=True)
+            copy_path(src, keyroot / src.name)
+            stored = keyroot / src.name
+        stats = artifact_stats(stored)
+        manifest[key] = {"source": rel, "path": str(stored.relative_to(root)), **stats}
+        log.write(f"artifact {key}: {stats['files']} files, {stats['bytes']} bytes, sha256 {stats['sha256']}\n")
+    return manifest
+
+
+def execute_intent(intent, home):
+    ident = intent["id"]
+    result = {
+        "version": VERSION,
+        "id": ident,
+        "lane": intent["lane"],
+        "sha": intent["sha"],
+        "branch": intent.get("branch", ""),
+        "recipe": intent["recipe"],
+        "submitted_at": intent["submitted_at"],
+        "started_at": utcnow(),
+        "status": "running",
+        "artifacts": {},
+    }
+    append_journal(home, {"event": "started", "at": result["started_at"], "id": ident, "lane": intent["lane"], "sha": intent["sha"], "recipe": intent["recipe"]})
+    log_path = home / "logs" / f"{ident}.log"
+    t0 = time.monotonic()
+    try:
+        with open(log_path, "w") as log:
+            log.write(json.dumps({"clerk": "prototype", "intent": intent}, indent=2) + "\n")
+            try:
+                mt0 = time.monotonic()
+                desk = materialize(intent, log)
+                result["materialize_wall_s"] = round(time.monotonic() - mt0, 3)
+                recipe = recipe_registry()[intent["recipe"]]
+                cwd = desk / recipe.get("cwd", ".")
+                lock = desk / "tools" / "build-lock"
+                cmd = recipe["cmd"]
+                if lock.exists():
+                    cmd = [str(lock), *cmd]
+                else:
+                    log.write("warning: no tools/build-lock in this fixture tree; running directly\n")
+                ct0 = time.monotonic()
+                rc = runlog(log, cmd, cwd=cwd, check=False)
+                result["command_wall_s"] = round(time.monotonic() - ct0, 3)
+                result["build_exit_code"] = rc
+                result["build_wall_s"] = round(time.monotonic() - t0, 3)
+                if rc != 0:
+                    result["status"] = "failed"
+                    result["error"] = f"build command exited {rc}"
+                else:
+                    at0 = time.monotonic()
+                    result["artifacts"] = freeze_artifacts(intent, desk, home, log)
+                    result["artifact_wall_s"] = round(time.monotonic() - at0, 3)
+                    result["status"] = "succeeded"
+            except Exception as e:
+                result["build_wall_s"] = round(time.monotonic() - t0, 3)
+                result["status"] = "error"
+                result["error"] = str(e)
+                log.write("clerk error: " + str(e) + "\n")
+    except Exception as e:
+        result["status"] = "error"
+        result["error"] = f"clerk could not open its log or workspace: {e}"
+    result["finished_at"] = utcnow()
+    result["log"] = str(log_path)
+    try:
+        submitted = dt.datetime.fromisoformat(intent["submitted_at"].replace("Z", "+00:00"))
+        started = dt.datetime.fromisoformat(result["started_at"].replace("Z", "+00:00"))
+        result["queue_wait_s"] = round((started - submitted).total_seconds(), 3)
+    except Exception:
+        pass
+    atomic_write_json(home / "results" / f"{ident}.json", result)
+    append_journal(home, {"event": "finished", "at": result["finished_at"], "id": ident, "lane": intent["lane"], "sha": intent["sha"], "recipe": intent["recipe"], "status": result["status"], "build_wall_s": result.get("build_wall_s")})
+    return result
+
+
+def process_one(home):
+    qdir = home / "queue"
+    running = home / "running"
+    done = home / "done"
+    for d in (qdir, running, done):
+        d.mkdir(parents=True, exist_ok=True)
+    for q in sorted(qdir.glob("*.json")):
+        target = running / q.name
+        try:
+            os.rename(q, target)
+        except FileNotFoundError:
+            continue
+        with open(target) as f:
+            intent = json.load(f)
+        result = execute_intent(intent, home)
+        os.replace(target, done / q.name)
+        return result
+    return None
+
+
+def cmd_run(args):
+    home = home_path(args)
+    home.mkdir(parents=True, exist_ok=True)
+    lock_path = home / "clerkd.lock"
+    lock_file = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"another build clerk holds {lock_path}", file=sys.stderr)
+        return 75
+    stop = {"value": False}
+    def mark_stop(signum, frame):
+        stop["value"] = True
+    signal.signal(signal.SIGTERM, mark_stop)
+    signal.signal(signal.SIGINT, mark_stop)
+    processed = 0
+    while not stop["value"]:
+        result = process_one(home)
+        if result is None:
+            if args.once:
+                print("queue empty")
+                return 0
+            time.sleep(args.poll)
+            continue
+        processed += 1
+        print(f"{result['id']}: {result['status']} ({result.get('error', 'ok')})")
+        if args.once:
+            return 0 if result["status"] == "succeeded" else 1
+    print(f"stopped after {processed} job(s)")
+    return 0
+
+
+def load_result(home, ident):
+    path = home / "results" / f"{ident}.json"
+    if not path.exists():
+        raise SystemExit(f"no result for {ident} at {path}")
+    with open(path) as f:
+        return json.load(f)
+
+
+def cmd_status(args):
+    home = home_path(args)
+    rows = {"queue": [], "running": [], "results": []}
+    for p in sorted((home / "queue").glob("*.json")) if (home / "queue").exists() else []:
+        rows["queue"].append(json.loads(p.read_text()))
+    for p in sorted((home / "running").glob("*.json")) if (home / "running").exists() else []:
+        rows["running"].append(json.loads(p.read_text()))
+    results = []
+    if (home / "results").exists():
+        for p in sorted((home / "results").glob("*.json")):
+            try:
+                results.append(json.loads(p.read_text()))
+            except Exception:
+                pass
+    rows["results"] = results[-args.limit:]
+    if args.json:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+        return 0
+    print(f"home {home}")
+    print(f"queued {len(rows['queue'])}  running {len(rows['running'])}")
+    for item in rows["queue"] + rows["running"]:
+        state = "queued" if item in rows["queue"] else "running"
+        print(f"  {state} {item['id']} {item['recipe']} {item['sha'][:12]} lane {item['lane']}")
+    print("recent results")
+    for r in rows["results"]:
+        print(f"  {r['id']} {r['status']} {r['recipe']} wall {r.get('build_wall_s', '?')}s queue {r.get('queue_wait_s', '?')}s")
+    return 0
+
+
+def cmd_show(args):
+    print(json.dumps(load_result(home_path(args), args.id), indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_wait(args):
+    home = home_path(args)
+    deadline = time.monotonic() + args.timeout
+    while True:
+        path = home / "results" / f"{args.id}.json"
+        if path.exists():
+            result = load_result(home, args.id)
+            print(json.dumps({"id": args.id, "status": result.get("status"), "recipe": result.get("recipe"), "error": result.get("error", ""), "artifacts": sorted(result.get("artifacts", {}))}, sort_keys=True))
+            return 0 if result.get("status") == "succeeded" else 1
+        if time.monotonic() >= deadline:
+            print(f"timeout waiting for {args.id}", file=sys.stderr)
+            return 124
+        time.sleep(args.interval)
+
+def cmd_collect(args):
+    home = home_path(args)
+    result = load_result(home, args.id)
+    if result.get("status") != "succeeded":
+        raise SystemExit(f"{args.id} is {result.get('status')}; only succeeded builds have collectable artifacts")
+    artifacts = result.get("artifacts", {})
+    key = args.key or (next(iter(artifacts)) if len(artifacts) == 1 else None)
+    if not key:
+        raise SystemExit("choose --key; artifacts: " + ", ".join(sorted(artifacts)))
+    if key not in artifacts:
+        raise SystemExit(f"no artifact {key}; artifacts: " + ", ".join(sorted(artifacts)))
+    src = home / "artifacts" / args.id / artifacts[key]["path"]
+    dest = Path(args.dest).expanduser().resolve()
+    if dest.exists():
+        if not args.force:
+            raise SystemExit(f"{dest} exists; pass --force to replace it")
+        if dest.is_dir() and not dest.is_symlink():
+            shutil.rmtree(dest)
+        else:
+            dest.unlink()
+    copy_path(src, dest)
+    print(f"collected {args.id}:{key} -> {dest}")
+    print(f"sha256 {artifacts[key]['sha256']}  bytes {artifacts[key]['bytes']}  files {artifacts[key]['files']}")
+    return 0
+
+
+def cmd_recipes(args):
+    print(json.dumps(recipe_registry(), indent=2, sort_keys=True))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="machine-local serialized build clerk")
+    ap.add_argument("--home", help="clerk state home (default ~/.dsa-build-clerk or DSA_BUILD_CLERK_HOME)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("submit", help="submit a committed ref and build intent")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--ref", default="HEAD")
+    p.add_argument("--recipe", required=True)
+    p.add_argument("--lane", default="")
+    p.add_argument("--merge", default="none", choices=["none", "report-only"], help="prototype merge posture; automatic integration is design scope, not implemented")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=submit)
+
+    p = sub.add_parser("run", help="run the clerk daemon loop")
+    p.add_argument("--once", action="store_true")
+    p.add_argument("--poll", type=float, default=2.0)
+    p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("status", help="show queue and recent verdicts")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--limit", type=int, default=12)
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("show", help="print one result JSON")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_show)
+
+    p = sub.add_parser("wait", help="wait for one verdict when the artifact is truly needed")
+    p.add_argument("id")
+    p.add_argument("--timeout", type=float, default=3600.0)
+    p.add_argument("--interval", type=float, default=2.0)
+    p.set_defaults(fn=cmd_wait)
+
+    p = sub.add_parser("collect", help="copy a frozen artifact to a destination")
+    p.add_argument("id")
+    p.add_argument("--key")
+    p.add_argument("--dest", required=True)
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_collect)
+
+    p = sub.add_parser("recipes", help="print the named build intents")
+    p.set_defaults(fn=cmd_recipes)
+
+    args = ap.parse_args()
+    if args.home:
+        os.environ["DSA_BUILD_CLERK_HOME"] = str(Path(args.home).expanduser().resolve())
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)

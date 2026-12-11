@@ -1,0 +1,536 @@
+```
+sync-pipe. The keeper's transport as a deterministic world.
+
+[[sync-world]] models the protocol over perfect links. This page
+models the links. Four visitors dial one keeper, subscribe to one
+page and read what it sends. Every frame goes through queues with
+a fixed size, and the page asks what happens when one is full.
+
+Two topologies are under test:
+
+· `Shared`, the transport today. Each browser's frames go to the
+  relay, which keeps a queue per client. All clients share ONE pipe
+  up to the keeper and one pipe down. A full queue or a full pipe
+  drops the frame, like a datagram.
+· `Carrier`, the proposed fix. The keeper accepts each visitor's
+  WebSocket itself. Up, each visitor has its own FIFO. Down, each
+  visitor has its own bounded queue. A full queue closes that one
+  link. It never drops a frame and keeps the link.
+
+`held` is the keeper bug that 4058975d fixed (`keeper.lock.no-io`):
+with it on, a keeper whose output finds a full queue blocks, holding
+the world, until that queue drains. `retry` re-sends an unanswered
+`Hi` in `Shared` after a timeout that doubles, as QUIC does.
+
+The keeper is `keeper_step` from [[sync-kit]], unchanged: this page
+only carries its frames. A run is a tape of actions, as in
+[[sync-world]]. A prefix is adversarial; the liveness claims are
+judged in `settle`, the fair half of a run.
+```
+
+use "sync-kit";
+
+# sizes and switches
+
+```
+The real sizes scaled down so a search reaches their edges. The
+relay's queues hold 512 packets; here `PIPECAP` and `QCAP` hold 3.
+Time passes only on a tick. One fair round of `settle` is one tick,
+in which the shared pipe carries one frame each way and the keeper
+takes one frame.
+
+The bounds come from the carrier's worst case, with room to spare.
+In a burst the carrier admits the last of `NV` visitors after about
+`NV + 2` rounds, so `DIAL_BOUND` allows a dial that needs one
+retransmit (`RTO0` plus a round trip) and refuses a dial that needs
+two. `LIVE_BOUND` is above the most frames the world can hold at
+once, which the keeper takes one per round.
+```
+
+const NV = 4
+const WRITER = 0
+const PIPECAP = 3
+const QCAP = 3
+const MAXPUTS = 4
+const RTO0 = 6
+const DIAL_BOUND = 16
+const LIVE_BOUND = 24
+const SETTLE_R = 64
+
+enum Topo { Shared, Carrier }
+
+/// The switches: the topology, the old blocking keeper, the `Hi` retry.
+struct Net { topo: Topo, held: bool, retry: bool }
+
+const SHARED = Net { topo = Topo::Shared, held = false, retry = true }
+const SHARED_HELD = Net { topo = Topo::Shared, held = true, retry = true }
+const SHARED_NORETRY = Net { topo = Topo::Shared, held = false, retry = false }
+const CARRIER = Net { topo = Topo::Carrier, held = false, retry = false }
+const CARRIER_HELD = Net { topo = Topo::Carrier, held = true, retry = false }
+
+fn carrier(n: Net) -> bool {
+    match n.topo {
+        Topo::Carrier => true,
+        Topo::Shared => false,
+    }
+}
+
+fn net_name(n: Net) -> str {
+    let t = if carrier(n) { "carrier" } else { "shared" };
+    f"{t}{if n.held { " held" } else { "" }}{if !carrier(n) && !n.retry { " no-retry" } else { "" }}"
+}
+
+# the world
+
+```
+A frame `Fr` is a message on its way to or from visitor `v`, with
+the tick it was sent (`born`). A visitor's `upq` is the relay's
+queue for it in `Shared` and its own socket FIFO in `Carrier`; its
+`downq` is the last queue before it reads, in both. `up` and `down`
+are the shared pipes, used in `Shared` only. `stuck` holds the
+outputs a blocked keeper (`held`) has not placed yet.
+
+`lost` is a ghost: every frame a full queue dropped, with where.
+`s0` is the tick the last settle started, or -1 outside a settle.
+```
+
+struct Fr { v: int, m: Msg, born: int }
+struct Lost { v: int, m: Msg, at: str }
+
+struct Vis {
+    dialed: bool, hi_at: int, last_hi: int, rto: int, tries: int,
+    dev_at: int, reading: bool, closed: bool, at: int,
+    upq: [Fr], downq: [Fr], why: str,
+}
+
+struct World {
+    net: Net, k: Keeper, vs: [Vis], up: [Fr], down: [Fr], stuck: [Fr],
+    rr: int, t: int, puts: int, s0: int, lost: [Lost], viol: [str], log: [str],
+}
+
+const VIS0 = Vis {
+    dialed = false, hi_at = -1, last_hi = -1, rto = RTO0, tries = 0,
+    dev_at = -1, reading = true, closed = false, at = 0, upq = [], downq = [], why = "",
+}
+
+/// Visitor 0 is devon and writes page 0; the rest are georgie's tabs,
+/// readers. The page log starts empty.
+#[scans]
+fn init(net: Net) -> World {
+    let log = KLog { page = 0, owner = 0, base = 0, gen = 1, envs = [], wiped = [] };
+    let who = [if v == WRITER { 0 } else { 1 } for v in 0..NV];
+    let k = Keeper { logs = [log], subs = [], names = [], who, ndev = 1, liar = false, name_role = true,
+        out = [], echo = true };
+    World { net, k, vs = [VIS0 for v in 0..NV], up = [], down = [], stuck = [], rr = 0, t = 0, puts = 0,
+        s0 = -1, lost = [], viol = [], log = [] }
+}
+
+fn max_int(a: int, b: int) -> int { if a > b { a } else { b } }
+
+fn tail(q: [Fr]) -> [Fr] { [q[j] for j in 1..q.len()] }
+
+fn set_vis(w: World, i: int, v: Vis) -> World { World { vs = put_at(w.vs, i, v), ..w } }
+
+/// A visitor that dialed and was not closed.
+fn live(v: Vis) -> bool { v.dialed && !v.closed }
+
+/// `Hi` and `Dev` are the handshake: P2 judges them, P1 the rest.
+fn handshake(m: Msg) -> bool {
+    match m {
+        Msg::Hi => true,
+        Msg::Dev { .. } => true,
+        _ => false,
+    }
+}
+
+/// A violation reads `property: visitor, detail`. `key` drops the
+/// detail, so the fault a tape reproduces does not hang on counts.
+fn key(v: str) -> str { v.split(",")[0] }
+
+#[scans]
+fn viol(w: World, s: str) -> World {
+    for v in w.viol { if v == s { return w; } }
+    World { viol = app(w.viol, s), ..w }
+}
+
+#[scans]
+fn say(w: World, s: str) -> World {
+    let log: [str] = if w.log.len() >= 40 { [w.log[j] for j in 1..w.log.len()] } else { [x for x in w.log] };
+    log.push(f"{w.t}: {s}");
+    World { log, ..w }
+}
+
+/// A full queue drops `f`: the ghost keeps it, the visitor keeps why.
+fn lose(w: World, f: Fr, at: str) -> World {
+    let vi = w.vs[f.v];
+    let w2 = set_vis(w, f.v, Vis { why = f"{tag(f.m)} dropped at {at}", ..vi });
+    say(World { lost = app(w2.lost, Lost { v = f.v, m = f.m, at }), ..w2 }, f"v{f.v}: {tag(f.m)} dropped at {at}")
+}
+
+/// Why visitor `v` is waiting, for a violation's text.
+fn cause(w: World, v: int) -> str {
+    if w.stuck.len() > 0 { return f"keeper blocked behind link {w.stuck[0].v}"; }
+    if w.vs[v].why != "" { return w.vs[v].why; }
+    "queued"
+}
+
+# moving frames
+
+```
+A visitor sends into its `upq`. In `Shared` that queue is the
+relay's and a full one drops; in `Carrier` it is the visitor's own
+socket, which TCP flow control never overfills.
+```
+
+fn send_up(w: World, v: int, m: Msg) -> World {
+    let vi = w.vs[v];
+    let f = Fr { v, m, born = w.t };
+    if !carrier(w.net) && vi.upq.len() >= QCAP { return lose(w, f, "relay queue"); }
+    set_vis(w, v, Vis { upq = app(vi.upq, f), ..vi })
+}
+
+fn dial(w: World, v: int) -> World {
+    let vi = w.vs[v];
+    if vi.dialed { return w; }
+    let w2 = set_vis(w, v, Vis { dialed = true, hi_at = w.t, last_hi = w.t, ..vi });
+    send_up(say(w2, f"v{v} dials"), v, Msg::Hi)
+}
+
+#[scans]
+fn burst(w: World) -> World {
+    let cur = w;
+    for v in 0..NV { cur = dial(cur, v); }
+    cur
+}
+
+/// `Shared` only: the relay moves visitor `v`'s oldest frame into the
+/// shared pipe up, and drops it when the pipe is full.
+fn hop(w: World, v: int) -> World {
+    if carrier(w.net) { return w; }
+    let vi = w.vs[v];
+    if vi.upq.len() == 0 { return w; }
+    let f = vi.upq[0];
+    let w2 = set_vis(w, v, Vis { upq = tail(vi.upq), ..vi });
+    if w2.up.len() >= PIPECAP { return lose(w2, f, "up pipe"); }
+    World { up = app(w2.up, f), ..w2 }
+}
+
+```
+The keeper takes one frame: in `Shared` the shared pipe's oldest,
+in `Carrier` the next visitor's oldest, round robin. It runs
+`keeper_step` and places each output. A blocked keeper (`stuck`)
+first tries to place what it holds and takes nothing new.
+```
+
+#[scans]
+fn keeper(w: World) -> World {
+    if w.stuck.len() > 0 { return flush(w); }
+    if carrier(w.net) {
+        for j in 0..NV {
+            let v = (w.rr + j) mod NV;
+            let vi = w.vs[v];
+            if vi.upq.len() > 0 && !vi.closed {
+                let w2 = set_vis(World { rr = (v + 1) mod NV, ..w }, v, Vis { upq = tail(vi.upq), ..vi });
+                return take(w2, vi.upq[0]);
+            }
+        }
+        return w;
+    }
+    if w.up.len() == 0 { return w; }
+    take(World { up = tail(w.up), ..w }, w.up[0])
+}
+
+#[scans]
+fn take(w: World, f: Fr) -> World {
+    let w1 = late(w, f, "up");
+    let (k, outs) = keeper_step(w1.k, f.v, f.m);
+    emit(World { k, ..w1 }, [Fr { v = o.dst, m = o.m, born = w1.t } for o in outs])
+}
+
+/// Is there room on the way down to `v`?
+fn room(w: World, v: int) -> bool {
+    if carrier(w.net) { w.vs[v].downq.len() < QCAP } else { w.down.len() < PIPECAP }
+}
+
+fn push_down(w: World, f: Fr) -> World {
+    if !carrier(w.net) { return World { down = app(w.down, f), ..w }; }
+    let vi = w.vs[f.v];
+    set_vis(w, f.v, Vis { downq = app(vi.downq, f), ..vi })
+}
+
+/// Place the keeper's outputs in order. A full queue blocks (`held`),
+/// closes the link (`Carrier`) or drops the frame (`Shared`).
+#[scans]
+fn emit(w: World, fs: [Fr]) -> World {
+    let cur = w;
+    for i in 0..fs.len() {
+        let f = fs[i];
+        if cur.vs[f.v].closed { continue; }
+        if room(cur, f.v) { cur = push_down(cur, f); continue; }
+        if cur.net.held {
+            let rest: [Fr] = [fs[j] for j in i..fs.len()];
+            if cur.stuck.len() == 0 { cur = say(cur, f"keeper blocks on link {f.v}"); }
+            return World { stuck = rest, ..cur };
+        }
+        if carrier(cur.net) { cur = close(cur, f.v, "its queue was full"); } else { cur = lose(cur, f, "down pipe"); }
+    }
+    cur
+}
+
+fn flush(w: World) -> World {
+    let fs = w.stuck;
+    emit(World { stuck = [], ..w }, fs)
+}
+
+/// `Carrier`: the keeper closes a link whose queue is full. Closing a
+/// visitor that still reads, inside a fair settle, breaks P1.
+fn close(w: World, v: int, why: str) -> World {
+    let vi = w.vs[v];
+    let cur = if w.s0 >= 0 && vi.reading { viol(w, f"P1 isolation: v{v}, closed while reading ({why})") } else { w };
+    let (k, _) = keeper_step(cur.k, v, Msg::Bye);
+    let cur2 = set_vis(World { k, ..cur }, v, Vis { closed = true, upq = [], downq = [], why = f"closed: {why}", ..vi });
+    say(cur2, f"keeper closes v{v}: {why}")
+}
+
+/// `Shared` only: the relay moves the down pipe's oldest frame to its
+/// visitor's queue, and drops it when that queue is full (iroh-relay's
+/// "client too busy").
+fn relay(w: World) -> World {
+    if carrier(w.net) || w.down.len() == 0 { return w; }
+    let f = w.down[0];
+    let cur = World { down = tail(w.down), ..w };
+    let vi = cur.vs[f.v];
+    if vi.downq.len() >= QCAP { return lose(cur, f, "relay (client too busy)"); }
+    set_vis(cur, f.v, Vis { downq = app(vi.downq, f), ..vi })
+}
+
+```
+A visitor reads its oldest frame. Its first `Dev` admits it; every
+`Dev` makes it subscribe to page 0 from where it is, the way a
+client resubscribes after a hello. A `Chunk` moves its position
+only when it starts at or before it: a chunk after a gap is a loss
+the visitor cannot mend.
+```
+
+fn read(w: World, v: int) -> World {
+    let vi = w.vs[v];
+    if !vi.reading || vi.closed || vi.downq.len() == 0 { return w; }
+    let f = vi.downq[0];
+    let cur = late(set_vis(w, v, Vis { downq = tail(vi.downq), ..vi }), f, "down");
+    let me = cur.vs[v];
+    match f.m {
+        Msg::Dev { .. } => {
+            let first = me.dev_at < 0;
+            let c2 = if first { admit(cur, v) } else { cur };
+            send_up(c2, v, Msg::Sub { page = 0, at = me.at, gen = 1 })
+        }
+        Msg::Chunk { envs, at, .. } => {
+            if at - envs.len() <= me.at && at > me.at { set_vis(cur, v, Vis { at, ..me }) } else { cur }
+        }
+        _ => cur,
+    }
+}
+
+/// The first `Dev`: inside a settle, P2 times it from the first `Hi`.
+fn admit(w: World, v: int) -> World {
+    let vi = w.vs[v];
+    let cur = say(set_vis(w, v, Vis { dev_at = w.t, ..vi }), f"v{v} admitted");
+    if w.s0 < 0 { return cur; }
+    let lat = w.t - max_int(vi.hi_at, w.s0);
+    if lat <= DIAL_BOUND { return cur; }
+    viol(cur, f"P2 admission: v{v}, Dev after {lat} > DIAL_BOUND {DIAL_BOUND} ticks ({vi.why}; {vi.tries} retries)")
+}
+
+/// P1's clock: inside a settle, a frame of a reading visitor that took
+/// longer than `LIVE_BOUND` to move is late.
+fn late(w: World, f: Fr, dir: str) -> World {
+    if w.s0 < 0 || handshake(f.m) || !w.vs[f.v].reading || w.vs[f.v].closed { return w; }
+    let age = w.t - max_int(f.born, w.s0);
+    if age <= LIVE_BOUND { return w; }
+    viol(w, f"P1 isolation: v{f.v}, {dir} {tag(f.m)} took {age} > LIVE_BOUND {LIVE_BOUND} ticks ({cause(w, f.v)})")
+}
+
+fn stop(w: World, v: int) -> World {
+    let vi = w.vs[v];
+    if !vi.reading { return w; }
+    say(set_vis(w, v, Vis { reading = false, ..vi }), f"v{v} stops reading")
+}
+
+/// The writer puts one envelope on page 0; the keeper fans it out.
+fn put(w: World) -> World {
+    let vi = w.vs[WRITER];
+    if !live(vi) || vi.dev_at < 0 || w.puts >= MAXPUTS { return w; }
+    let n = w.puts + 1;
+    let o = Op { peer = WRITER, ctr = n, deps = [], card = 1, val = n, nm = "" };
+    let env = env_of(0, 0, 0, n, 1, 0, [o]);
+    send_up(say(World { puts = n, ..w }, f"v{WRITER} puts #{n}"), WRITER, Msg::Put { env })
+}
+
+/// Time passes one tick. In `Shared` with `retry`, an unanswered `Hi`
+/// goes again once its timeout has run, and the timeout doubles.
+#[scans]
+fn clock(w: World) -> World {
+    let cur = World { t = w.t + 1, ..w };
+    if carrier(cur.net) || !cur.net.retry { return cur; }
+    for v in 0..NV {
+        let vi = cur.vs[v];
+        if live(vi) && vi.dev_at < 0 && cur.t >= vi.last_hi + vi.rto {
+            cur = set_vis(cur, v, Vis { last_hi = cur.t, rto = vi.rto * 2, tries = vi.tries + 1, ..vi });
+            cur = send_up(say(cur, f"v{v} sends hi again"), v, Msg::Hi);
+        }
+    }
+    cur
+}
+
+# the actions
+
+```
+An action is a short string. `d2` dials visitor 2 and `b` dials
+every visitor not yet up, in one tick (a burst). `m2` moves visitor
+2's oldest frame from the relay into the shared pipe. `k` lets the
+keeper take one frame. `r` lets the relay move one frame down. `g2`
+makes visitor 2 read one frame and `x2` makes it stop reading for
+good (a stalled reader). `p` is a put by the writer, `t` a tick and
+`z` a settle. In `Carrier` the hop and the relay have nothing to do.
+```
+
+#[scans]
+fn acts() -> [str] {
+    let out: [str] = [];
+    for c in ["d", "m", "g", "x"] {
+        for v in 0..NV { out.push(f"{c}{v}"); }
+    }
+    for c in ["b", "k", "r", "p", "t", "z"] { out.push(c); }
+    out
+}
+
+fn vis_of(a: str) -> int {
+    if a.ends_with("1") { 1 } else if a.ends_with("2") { 2 } else if a.ends_with("3") { 3 } else { 0 }
+}
+
+fn act(w: World, a: str) -> World {
+    let v = vis_of(a);
+    if a == "z" { settle(w) }
+    else if a == "b" { burst(w) }
+    else if a == "k" { keeper(w) }
+    else if a == "r" { relay(w) }
+    else if a == "p" { put(w) }
+    else if a == "t" { clock(w) }
+    else if a.starts_with("d") { dial(w, v) }
+    else if a.starts_with("m") { hop(w, v) }
+    else if a.starts_with("g") { read(w, v) }
+    else if a.starts_with("x") { stop(w, v) }
+    else { w }
+}
+
+/// A tape run from the start.
+#[scans]
+fn run(net: Net, tape: [str]) -> World {
+    let w = init(net);
+    for a in tape { w = act(w, a); }
+    w
+}
+
+# settling
+
+```
+`settle` is the fair scheduler. Each round every reading visitor
+reads all it holds, the relay moves one frame down, the keeper takes
+one frame, the relay moves one frame up for each visitor, and one
+tick passes. It stops when a round moves nothing and no retry is
+due, or after `SETTLE_R` rounds. A frame still waiting then waits
+forever.
+```
+
+#[scans]
+fn fair_round(w: World) -> World {
+    let cur = w;
+    for v in 0..NV {
+        while cur.vs[v].reading && !cur.vs[v].closed && cur.vs[v].downq.len() > 0 { cur = read(cur, v); }
+    }
+    cur = keeper(relay(cur));
+    for v in 0..NV { cur = hop(cur, v); }
+    clock(cur)
+}
+
+/// A dial still waiting for its `Dev` that a retry may yet answer.
+#[scans]
+fn retry_due(w: World) -> bool {
+    if carrier(w.net) || !w.net.retry { return false; }
+    w.vs.any(|v| live(v) && v.dev_at < 0)
+}
+
+#[scans]
+fn settle(w: World) -> World {
+    let cur = World { s0 = w.t, ..w };
+    let r = 0;
+    while r < SETTLE_R {
+        r += 1;
+        let nw = fair_round(cur);
+        let moved = World { t = cur.t, log = cur.log, ..nw } != cur;
+        cur = nw;
+        if !moved && !retry_due(cur) { break; }
+    }
+    // the next actions are a prefix again: adversarial, not judged
+    World { s0 = -1, ..check_settled(cur) }
+}
+
+# the invariants
+
+```
+After a settle, for every visitor that is up and still reading:
+
+· P1, isolation: it received every frame addressed to it, and the
+  keeper took every frame it sent, each within `LIVE_BOUND` fair
+  ticks, whatever any other visitor did. A stalled reader may be
+  closed; no one else may. A dropped frame breaks P1 at once.
+· P2, admission: it got its `Dev` within `DIAL_BOUND` ticks of its
+  first `Hi`.
+· P3, convergence: it ends at page 0's log end.
+
+The handshake frames (`Hi`, `Dev`) belong to P2, the rest to P1.
+```
+
+/// The frames that are still on their way to or from visitor `v`.
+#[scans]
+fn pending(w: World, v: int) -> [Fr] {
+    let out: [Fr] = [f for f in w.vs[v].upq];
+    out.extend(w.vs[v].downq);
+    for f in w.up { if f.v == v { out.push(f); } }
+    for f in w.down { if f.v == v { out.push(f); } }
+    for f in w.stuck { if f.v == v { out.push(f); } }
+    out
+}
+
+#[scans]
+fn check_settled(w: World) -> World {
+    let cur = w;
+    let end = klog_end(w.k.logs[0]);
+    for v in 0..NV {
+        let vi = w.vs[v];
+        if !live(vi) || !vi.reading { continue; }
+        for f in pending(w, v) {
+            if !handshake(f.m) { cur = viol(cur, f"P1 isolation: v{v}, {tag(f.m)} never arrives ({cause(w, v)})"); }
+        }
+        for l in w.lost {
+            if l.v == v && !handshake(l.m) { cur = viol(cur, f"P1 isolation: v{v}, {tag(l.m)} dropped at {l.at}"); }
+        }
+        if vi.dev_at < 0 {
+            let waited = w.t - max_int(vi.hi_at, w.s0);
+            cur = viol(cur, f"P2 admission: v{v}, no Dev after {waited} ticks, DIAL_BOUND {DIAL_BOUND} ({cause(w, v)}; {vi.tries} retries)");
+        } else if vi.at != end {
+            cur = viol(cur, f"P3 convergence: v{v}, at {vi.at} of log end {end} ({cause(w, v)})");
+        }
+    }
+    cur
+}
+
+/// The properties a world breaks, by number: `[1, 3]` for P1 and P3.
+#[scans]
+fn props(w: World) -> [int] {
+    let out: [int] = [];
+    for p in 1..4 {
+        if w.viol.any(|s| s.starts_with(f"P{p} ")) { out.push(p); }
+    }
+    out
+}

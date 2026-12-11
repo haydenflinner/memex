@@ -1,0 +1,684 @@
+/// tools/memex-wasm/wasm-guard.lina — the wasm deploy and freshness guard (audit P-1).
+///
+/// It replaces `host/web/scripts/wasm-guard.mjs`. `tools/memex wasm guard` runs it, and the
+/// dev server's `wasm-fresh` plugin starts it once with `--no-names`. It refuses, with
+/// exit 1, when:
+///
+///   1. a wasm module (a pkg, or a bundle asset in --dist) has a `name` or `.debug_*`
+///      custom section: a dev build, or a release build that skipped wasm-opt;
+///   2. a pkg's `.wasm` is stale against the sources of its crate closure. A package
+///      with a SOURCES content stamp is judged by content, an unstamped one by mtime;
+///   3. a pkg's ARTIFACT.json names an output that is missing or has another digest;
+///   4. a `.wasm.gz` / `.wasm.br` sidecar is older than its `.wasm` (the loader takes the
+///      sidecar first, so a stale one ships old code next to new JS glue);
+///   5. (--dist) the bundle's index.html is older than a pkg `.wasm`.
+///   With --exports it checks only the core boot packages (stamps, sidecars,
+///   ARTIFACT.json) and that every name `host/web/src` imports from a side package
+///   is in that package's glue.
+///
+/// Speed: the build-graph engine runs in this process (no `tools/nina bg` starts), and
+/// every expensive answer is cached in `host/web/.devnet/wasm-guard-cache.json` under a
+/// stat key: a crate closure under the walk entries and mtimes of its crates, a SOURCES
+/// digest under the same key, an ARTIFACT.json verdict under the manifest bytes and the
+/// size and mtime of each output, a section scan under the module's size and mtime, and
+/// the export gaps under the mtimes of `src/` and the glue. A warm start re-stats and
+/// rehashes nothing that did not change.
+///
+///   tools/memex wasm guard                 # check the pkgs
+///   tools/memex wasm guard --dist dist-lit # pkgs + the bundle
+///   tools/memex wasm guard --sizes         # also print section sizes
+///   tools/memex wasm guard --no-stale      # skip the source-age checks
+///   tools/memex wasm guard --no-names      # skip the pkg debug-section check (dev)
+///   tools/memex wasm guard --exports       # core stamps + sidecars + src/ exports
+///   tools/memex wasm guard --self-test     # unit checks, no repo access
+///
+/// No override flag for (1): stripping a module is cheap (host/web/scripts/wasm-strip.sh).
+
+use std::crypto;
+use std::fs;
+use std::json;
+use std::Path;
+use std::process;
+use std::sys;
+use "../build-graph";
+use "../lib/cli" as cli;
+
+struct WasmMod { pkg: str, crate_dir: str, build: str }
+
+struct SidePkg { spec: str, glue: str, script: str, keyring: [str] }
+
+/// Each wasm module the app bundles: its pkg file and the crate that builds it. Keep in
+/// step with vite.config.ts's aliases (checked below) and the `wasm:*` scripts.
+const MODULES: [WasmMod] = [
+    WasmMod { pkg: "host/wasm/pkg/literate_wasm_bg.wasm", crate_dir: "host/wasm", build: "wasm:release" },
+    WasmMod { pkg: "host/wasm/pkg-lite/literate_wasm_bg.wasm", crate_dir: "host/wasm", build: "wasm:lite" },
+    WasmMod { pkg: "host/net/pkg/literate_net_bg.wasm", crate_dir: "host/net", build: "wasm:net:release" },
+    WasmMod { pkg: "host/seal-wasm/pkg/literate_seal_wasm_bg.wasm", crate_dir: "host/seal-wasm", build: "wasm:seal" },
+    WasmMod { pkg: "host/mls-wasm/pkg/literate_mls_wasm_bg.wasm", crate_dir: "host/mls-wasm", build: "wasm:mls:release" },
+    WasmMod { pkg: "host/typeset-wasm/pkg/literate_typeset_wasm_bg.wasm", crate_dir: "host/typeset-wasm", build: "wasm:typeset:release" },
+    WasmMod { pkg: "host/nu/pkg/lit_nu_bg.wasm", crate_dir: "host/nu", build: "wasm:nu:release" },
+    WasmMod { pkg: "host/py/pkg/lit_py_bg.wasm", crate_dir: "host/py", build: "wasm:py:release" },
+    WasmMod { pkg: "host/racer/pkg/racer_bg.wasm", crate_dir: "host/racer", build: "wasm:racer:release" },
+    WasmMod { pkg: "host/cppwasm/pkg/literate_cppwasm_bg.wasm", crate_dir: "host/cppwasm", build: "wasm:cpp" },
+    WasmMod { pkg: "deps/rapier/bindings/typescript/builds/rapier3d/pkg/rapier_wasm3d_bg.wasm", crate_dir: "deps/rapier/bindings/typescript/builds/rapier3d", build: "wasm:rapier" },
+    WasmMod { pkg: "deps/rapier/bindings/typescript/builds/rapier2d/pkg/rapier_wasm2d_bg.wasm", crate_dir: "deps/rapier/bindings/typescript/builds/rapier2d", build: "wasm:rapier2d" },
+];
+
+/// Core boot packages that must be present, stamped against live sources, have fresh
+/// sidecars, and satisfy every `src/` import (`--exports`).
+const CORE_BOOT_PKGS: [str] = [
+    "host/wasm/pkg/literate_wasm_bg.wasm",
+    "host/wasm/pkg-lite/literate_wasm_bg.wasm",
+    "host/mls-wasm/pkg/literate_mls_wasm_bg.wasm",
+    "host/seal-wasm/pkg/literate_seal_wasm_bg.wasm",
+    "host/net/pkg/literate_net_bg.wasm",
+];
+
+/// The side packages `src/` imports by bare name (kept in step with e2e/serve.js).
+const SIDE_PKGS: [SidePkg] = [
+    SidePkg { spec: "literate-mls-wasm", glue: "../mls-wasm/pkg/literate_mls_wasm.js", script: "wasm:mls", keyring: [] },
+    SidePkg {
+        spec: "literate-seal-wasm",
+        glue: "../seal-wasm/pkg/literate_seal_wasm.js",
+        script: "wasm:seal",
+        keyring: ["seal_batch", "set_signature_mode", "signature_mode", "migration_box_rotation_needed", "crypto_op", "crypto_op_keycard", "crypto_ready", "crypto_keys"],
+    },
+    SidePkg { spec: "literate-net", glue: "../net/pkg/literate_net.js", script: "wasm:net", keyring: [] },
+];
+
+// ── the stat-keyed cache ──────────────────────────────────────────────────────
+
+struct ClosureMemo { key: str, crates: [str], files: [str], newest_t: int, newest_f: str, digest: str }
+
+struct VerdictMemo { key: str, errors: [str] }
+
+struct SectionMemo { key: str, total: int, secs: {int} }
+
+struct Gap { spec: str, script: str, missing: [str] }
+
+struct GapsMemo { key: str, gaps: [Gap] }
+
+struct Cache {
+    version: int,
+    closures: {ClosureMemo},
+    artifacts: {VerdictMemo},
+    sections: {SectionMemo},
+    exports: GapsMemo?,
+}
+
+const CACHE_VERSION: int = 1;
+
+fn empty_cache() -> Cache {
+    Cache { version: CACHE_VERSION, closures: dict::new(), artifacts: dict::new(), sections: dict::new(), exports: null }
+}
+
+fn cache_path(root: str) -> str { f"{root}/host/web/.devnet/wasm-guard-cache.json" }
+
+fn load_cache(root: str) -> Cache {
+    let raw = fs::read(cache_path(root)) absolve |_| "";
+    if raw == "" { return empty_cache(); }
+    let c: Cache = json::decode(raw) absolve |_| empty_cache();
+    if c.version != CACHE_VERSION { empty_cache() } else { c }
+}
+
+fn save_cache(root: str, c: Cache) {
+    let text = json::encode(c) absolve |_| "";
+    if text == "" { return; }
+    let dir = f"{root}/host/web/.devnet";
+    fs::make_dir(dir) absolve |_exists| ();
+    let tmp = f"{cache_path(root)}.tmp.{sys::pid()}";
+    fs::write(tmp, text) absolve |_why| ();
+    process::run("mv", ["-f", tmp, cache_path(root)]) absolve |_| "";
+}
+
+fn mtime(p: str) -> int { Path::new(p).mtime_ms() absolve |_| -1 }
+
+fn size(p: str) -> int { Path::new(p).size() absolve |_| -1 }
+
+fn stat_key(p: str) -> str { f"{size(p)}:{mtime(p)}" }
+
+/// The key of a resolved closure: every walk entry of its crates (as the engine's walk
+/// filters them) with its mtime, plus the mtime of each closure file outside them
+/// (Cargo.lock, .cargo/config.toml, include_str! targets). A new, removed or edited
+/// file changes an entry or its directory's mtime, so the key moves.
+#[scans]
+fn closure_key(crates: [str], files: [str]) -> str {
+    let parts: [str] = [];
+    for c in crates {
+        for p in fs::walk(c) absolve |_| [] {
+            if !bg_path_has_skip_segment(p, c, true) {
+                parts.push(f"{p}:{mtime(p)}");
+            }
+        }
+    }
+    for f in files {
+        if !crates.any(|c| f.starts_with(c + "/")) {
+            parts.push(f"{f}:{mtime(f)}");
+        }
+    }
+    fs::sha256(parts.sorted().join("\n"))
+}
+
+/// The closure of `crate_rel` (`rs_only` for the literate-wasm stamp's file set),
+/// from the cache when its key still holds.
+#[scans]
+fn closure(ctx: BgCtx, cache: Cache, root: str, crate_rel: str, rs_only: bool) -> ClosureMemo {
+    let id = if rs_only { f"{crate_rel}#rs" } else { crate_rel };
+    match cache.closures.get(id) {
+        null => {},
+        hit => {
+            if closure_key(hit!.crates, hit!.files) == hit!.key { return hit!; }
+        },
+    }
+    let (crates, files) = bg_resolve_crate_closure(ctx, bg_join(root, crate_rel), root, false, rs_only, true);
+    let newest_t = 0;
+    let newest_f = "";
+    for f in files {
+        let t = mtime(f);
+        if t > newest_t {
+            newest_t = t;
+            newest_f = f;
+        }
+    }
+    let memo = ClosureMemo { key: closure_key(crates, files), crates, files, newest_t, newest_f, digest: "" };
+    cache.closures[id] = memo;
+    memo
+}
+
+/// The SOURCES digest of a crate as the build scripts stamp it: the literate-wasm
+/// package hashes its `.rs` closure, every side package its whole closure, both with
+/// paths relative to host/web (`tools/nina bg stamp`, `wasm-stamp.mjs`).
+#[scans]
+fn current_digest(ctx: BgCtx, cache: Cache, root: str, crate_rel: str) -> str {
+    let rs_only = crate_rel == "host/wasm";
+    let memo = closure(ctx, cache, root, crate_rel, rs_only);
+    if memo.digest != "" { return memo.digest; }
+    let digest = bg_hash_files_raw(memo.files, bg_join(root, "host/web")) absolve |_| "";
+    cache.closures[if rs_only { f"{crate_rel}#rs" } else { crate_rel }] = ClosureMemo { digest, ..memo };
+    digest
+}
+
+fn read_stamp(pkg_dir: str) -> str { (fs::read(f"{pkg_dir}/SOURCES") absolve |_| "").trim() }
+
+/// ARTIFACT.json errors of one package dir, keyed by the manifest bytes and the size and
+/// mtime of every output it names. One call covers every package, with no process start.
+#[scans]
+fn artifact_errors(cache: Cache, root: str, pkg_dir: str) -> [str] {
+    let mpath = f"{pkg_dir}/ARTIFACT.json";
+    if !fs::is_file(mpath) { return []; }
+    let raw = fs::read(mpath) absolve |_| "";
+    let outputs = re"\"([^\"]+)\"\s*:\s*\"[0-9a-f]{16,}\"".captures_all(raw).map(|c| c[1]);
+    let key = fs::sha256(([raw] + outputs.sorted().map(|rel| f"{rel}:{stat_key(bg_join(root, rel))}")).join("\n"));
+    match cache.artifacts.get(pkg_dir) {
+        null => {},
+        hit => if hit!.key == key { return hit!.errors; },
+    }
+    let errors = bg_verify_pkg_errors(root, pkg_dir).map(|v| v.str_or(""));
+    cache.artifacts[pkg_dir] = VerdictMemo { key, errors };
+    errors
+}
+
+// ── wasm sections (a module read as base64, parsed in place) ─────────────────
+
+fn b64_val(o: int) -> int {
+    if o >= 65 && o <= 90 { return o - 65; }
+    if o >= 97 && o <= 122 { return o - 71; }
+    if o >= 48 && o <= 57 { return o + 4; }
+    if o == 43 { return 62; }
+    if o == 47 { return 63; }
+    0
+}
+
+fn b64_at(b64: str, i: int) -> int { b64_val(b64.slice(i, i + 1).ord() ?? 0) }
+
+fn b64_byte_len(b64: str) -> int {
+    let n = b64.len();
+    if n < 4 { return 0; }
+    let pad = (if b64.ends_with("==") { 2 } else if b64.ends_with("=") { 1 } else { 0 });
+    (n ~/ 4) * 3 - pad
+}
+
+fn b64_byte_at(b64: str, pos: int) -> int {
+    let ci = (pos ~/ 3) * 4;
+    let r = pos rem 3;
+    let v0 = b64_at(b64, ci);
+    let v1 = b64_at(b64, ci + 1);
+    if r == 0 { return v0 * 4 + v1 ~/ 16; }
+    let v2 = b64_at(b64, ci + 2);
+    if r == 1 { return (v1 rem 16) * 16 + v2 ~/ 4; }
+    (v2 rem 4) * 64 + b64_at(b64, ci + 3)
+}
+
+fn b64_text(b64: str, start: int, len: int) -> str {
+    let hex = "0123456789abcdef";
+    let parts: [str] = [];
+    for k in 0 .. len {
+        let b = b64_byte_at(b64, start + k);
+        parts.push(hex.slice(b ~/ 16, b ~/ 16 + 1) + hex.slice(b rem 16, b rem 16 + 1));
+    }
+    crypto::hex_decode(parts.join("")) absolve |_| ""
+}
+
+fn leb128(b64: str, total: int, pos: int) -> (int, int) {
+    let r = 0;
+    let mult = 1;
+    let i = pos;
+    while i < total {
+        let x = b64_byte_at(b64, i);
+        i += 1;
+        r += (x rem 128) * mult;
+        if x < 128 { return (r, i); }
+        mult *= 128;
+    }
+    (r, i)
+}
+
+/// Section sizes by name (`sec<id>` for standard sections, the custom name for id 0)
+/// of a base64-encoded module, in time proportional to the number of sections.
+/// Returns `(error, total bytes, sizes)`; the error is "" on success.
+fn wasm_sections(b64: str) -> (str, int, {int}) {
+    let secs: {int} = dict::new();
+    let total = b64_byte_len(b64);
+    if total < 8 || b64_byte_at(b64, 0) != 0 || b64_byte_at(b64, 1) != 97 || b64_byte_at(b64, 2) != 115 || b64_byte_at(b64, 3) != 109 {
+        return ("not a wasm module", total, secs);
+    }
+    let i = 8;
+    while i < total {
+        let id = b64_byte_at(b64, i);
+        let (n, start) = leb128(b64, total, i + 1);
+        let end = start + n;
+        if end > total { return ("truncated wasm section", total, secs); }
+        let key = f"sec{id}";
+        if id == 0 {
+            let (name_len, name_at) = leb128(b64, total, start);
+            if name_at + name_len <= end { key = b64_text(b64, name_at, name_len); }
+        }
+        secs[key] = (secs.get(key) ?? 0) + n;
+        i = end;
+    }
+    ("", total, secs)
+}
+
+fn debug_sections(secs: {int}) -> [str] {
+    secs.keys().filter(|k| k == "name" || k.starts_with(".debug_") || k == "external_debug_info").sorted()
+}
+
+/// A module's sections, from the cache while its size and mtime hold. A `.gz`/`.br`
+/// asset is decoded through gzip/brotli into a scratch file first.
+fn sections_of(cache: Cache, path: str) -> (str, int, {int}) {
+    let key = stat_key(path);
+    match cache.sections.get(path) {
+        null => {},
+        hit => if hit!.key == key { return ("", hit!.total, hit!.secs); },
+    }
+    let src = path;
+    let tmp_dir = "";
+    if path.ends_with(".gz") || path.ends_with(".br") {
+        tmp_dir = fs::mkdtemp("wasm-guard-") absolve |_| "";
+        if tmp_dir == "" { return ("can't make a scratch dir", 0, dict::new()); }
+        src = f"{tmp_dir}/decoded.wasm";
+        let tool = if path.ends_with(".gz") { "gzip" } else { "brotli" };
+        let out = process::output("sh", ["-c", f"{tool} -dc \"$1\" > \"$2\"", "_", path, src]) absolve |e| process::Output { code: 127, stdout: "", stderr: f"{e}" };
+        if out.code != 0 {
+            fs::remove_dir(tmp_dir) absolve |_why| ();
+            return (f"{tool} -dc failed: {out.stderr.trim()}", 0, dict::new());
+        }
+    }
+    let b64 = Path::new(src).read_base64() absolve |_| "";
+    if tmp_dir != "" { fs::remove_dir(tmp_dir) absolve |_why| (); }
+    let (err, total, secs) = wasm_sections(b64);
+    if err == "" { cache.sections[path] = SectionMemo { key, total, secs }; }
+    (err, total, secs)
+}
+
+// ── side-package glue ────────────────────────────────────────────────────────
+
+/// The `_bg.js` file a split-target glue statically imports, or "". target-web glue
+/// also spells it as a WebAssembly import-module string; without a `from` it is not a
+/// filesystem dependency.
+fn split_glue_bg_import(glue: str) -> str {
+    let c = re"from\s+['\"]\./([\w-]+_bg\.js)['\"]".captures(glue);
+    if c.len() >= 2 { c[1] } else { "" }
+}
+
+fn add_wanted_imports(src: str, wanted: {[str]}) {
+    for c in re"import\s+(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*['\"]([^'\"]+)['\"]".captures_all(src) {
+        match wanted.get(c[2]) {
+            null => {},
+            list => {
+                for part in c[1].split(",") {
+                    let t = part.trim();
+                    if t == "" || t.starts_with("type ") { continue; }
+                    let name = t.split(" as ")[0].trim();
+                    if name != "" && !list!.contains(name) { list!.push(name); }
+                }
+            },
+        }
+    }
+}
+
+fn exported_names(glue: str) -> {bool} {
+    let have: {bool} = dict::new();
+    for c in re"export\s+(?:async\s+)?(?:function\*?|class|const|let|var)\s+([\w$]+)".captures_all(glue) {
+        have[c[1]] = true;
+    }
+    for c in re"export\s*\{([^}]*)\}".captures_all(glue) {
+        for part in c[1].split(",") {
+            let segs = part.trim().split(" as ");
+            let name = segs[segs.len() - 1].trim();
+            if name != "" { have[name] = true; }
+        }
+    }
+    have
+}
+
+/// The names `src/` imports from each side package that its glue does not export.
+/// Cached under the mtimes of every `src/` file and of each glue, `.d.ts` and split file.
+#[scans]
+fn side_pkg_gaps(cache: Cache, root: str) -> [Gap] {
+    let web = f"{root}/host/web";
+    let srcs = (fs::walk(f"{web}/src") absolve |_| []).filter(|f| f.ends_with(".ts") || f.ends_with(".svelte")).sorted();
+    let key_parts = srcs.map(|f| f"{f}:{mtime(f)}");
+    for sp in SIDE_PKGS {
+        let glue_path = f"{web}/{sp.glue}";
+        let dir = bg_dirname(glue_path);
+        for p in [glue_path, glue_path.slice(0, glue_path.len() - 3) + ".d.ts"] + (fs::list_dir(dir) absolve |_| []).filter(|e| e.ends_with("_bg.js")) {
+            key_parts.push(f"{p}:{mtime(p)}");
+        }
+    }
+    let key = fs::sha256(key_parts.join("\n"));
+    match cache.exports {
+        null => {},
+        hit => if hit!.key == key { return hit!.gaps; },
+    }
+    let wanted: {[str]} = dict::new();
+    for sp in SIDE_PKGS { wanted[sp.spec] = []; }
+    for f in srcs { add_wanted_imports(fs::read(f) absolve |_| "", wanted); }
+    let gaps: [Gap] = [];
+    for sp in SIDE_PKGS {
+        let glue_path = f"{web}/{sp.glue}";
+        let glue = fs::read(glue_path) absolve |_| "";
+        if glue == "" { continue; }
+        let missing: [str] = [];
+        let split_bg = split_glue_bg_import(glue);
+        if split_bg != "" && !fs::is_file(f"{bg_dirname(glue_path)}/{split_bg}") {
+            missing.push(f"split glue {split_bg}");
+        }
+        let have = exported_names(glue);
+        missing.extend((wanted.get(sp.spec) ?? []).filter(|n| !(have.get(n) ?? false)));
+        // Top-level export checks miss class methods, and TypeScript reads the .d.ts
+        // rather than the glue: check the Keyring methods in both halves.
+        if sp.keyring.len() > 0 {
+            let dts = fs::read(glue_path.slice(0, glue_path.len() - 3) + ".d.ts") absolve |_| "";
+            for name in sp.keyring {
+                let pat = f"\\n\\s*{name}\\s*\\(";
+                let in_glue = regex::is_match(pat, glue) absolve |_| false;
+                let in_types = regex::is_match(pat, dts) absolve |_| false;
+                if !in_glue { missing.push(f"Keyring.{name}"); } else if !in_types { missing.push(f"Keyring.{name} types"); }
+            }
+        }
+        if missing.len() > 0 { gaps.push(Gap { spec: sp.spec, script: sp.script, missing }); }
+    }
+    cache.exports = GapsMemo { key, gaps };
+    gaps
+}
+
+// ── verdict helpers ──────────────────────────────────────────────────────────
+
+/// Staleness of one package against its sources: `(stale, basis)`. A package newer
+/// than every source is current whatever its stamp says (side packages have no
+/// stamp-writing build script). Older-looking, the stamp decides when there is one:
+/// a match is the clone case, bitwise-valid bytes with misleading mtimes.
+fn source_stale(pkg_mtime: int, source_mtime: int, current: str, stamp: str) -> (bool, str) {
+    if pkg_mtime >= source_mtime { return (false, "mtime"); }
+    if stamp != "" && current != "" { return (stamp != current, "content"); }
+    (true, "mtime")
+}
+
+/// gzip -k copies the source's mtime at whole-second precision: compare in seconds.
+fn older_sec(a_ms: int, b_ms: int) -> bool { a_ms ~/ 1000 < b_ms ~/ 1000 }
+
+fn fmt_mb(n: int) -> str { f"{n / 1000000.0:.1} MB" }
+
+fn fmt_t(ms: int) -> str {
+    let out = process::output("date", ["-u", "-r", f"{ms ~/ 1000}", "+%Y-%m-%d %H:%MZ"]) absolve |_| process::Output { code: 1, stdout: "", stderr: "" };
+    if out.code == 0 { out.stdout.trim() } else { f"{ms}" }
+}
+
+fn short(d: str) -> str { if d.len() > 12 { d.slice(0, 12) } else { d } }
+
+fn top_sections(label: str, secs: {int}, total: int) -> str {
+    let top = secs.keys().map(|k| (-(secs[k] ?? 0), k)).sorted().take(5).map(|p| f"{p.1} {fmt_mb(-p.0)}");
+    f"       {label} {fmt_mb(total)}: {top.join(", ")}"
+}
+
+/// The modules to check: the table above plus any wasm alias in vite.config.ts that it
+/// does not list. Reading the aliases is one regex pass over vite.config.ts in this
+/// process, so it needs no cache.
+fn modules(ctx: BgCtx, root: str) -> [WasmMod] {
+    let mods = [...MODULES];
+    let known = mods.map(|m| bg_dirname(m.pkg));
+    bg_ensure_vite_aliases(ctx, root);
+    for alias in ctx.vite_wasm.keys().sorted() {
+        let rel = ctx.vite_wasm[alias]!;
+        let dir = if rel.ends_with(".js") { bg_dirname(rel) } else { rel };
+        if dir == "" || known.contains(dir) { continue; }
+        let fallback = f"{alias.replace("-", "_")}_bg.wasm";
+        let file = (fs::list_dir(bg_join(root, dir)) absolve |_| []).map(|e| bg_basename(e)).find(|e| e.ends_with(".wasm")) ?? fallback;
+        mods.push(WasmMod { pkg: f"{dir}/{file}", crate_dir: bg_dirname(dir), build: f"wasm:{alias}" });
+        known.push(dir);
+    }
+    mods
+}
+
+struct Report { fails: [str] }
+
+fn fail(r: Report, msg: str) {
+    r.fails.push(msg);
+    print(f"  FAIL {msg}");
+}
+
+// ── the two modes ────────────────────────────────────────────────────────────
+
+fn guard(root: str, dist: str, sizes: bool, names: bool, stale: bool) -> int {
+    let ctx = bg_new_ctx();
+    let cache = load_cache(root);
+    let r = Report { fails: [] };
+    print("wasm-guard: pkgs");
+    let newest_t = 0;
+    let newest_f = "";
+    for m in modules(ctx, root) {
+        let pkg = bg_join(root, m.pkg);
+        if !fs::is_file(pkg) {
+            print(f"  skip {m.pkg} (not built)");
+            continue;
+        }
+        let pkg_t = mtime(pkg);
+        if pkg_t > newest_t {
+            newest_t = pkg_t;
+            newest_f = m.pkg;
+        }
+        let n_before = r.fails.len();
+        let total = size(pkg);
+        let secs: {int} = dict::new();
+        if names || sizes {
+            let (err, t, s) = sections_of(cache, pkg);
+            if err != "" {
+                fail(r, f"{m.pkg}: {err}");
+            } else {
+                total = t;
+                secs = s;
+                let dbg = if names { debug_sections(secs) } else { [] };
+                if dbg.len() > 0 {
+                    let n = dbg.map(|k| secs[k] ?? 0).sum();
+                    fail(r, f"{m.pkg}: debug sections {dbg.join(",")} ({fmt_mb(n)} of {fmt_mb(total)}) — rebuild with `npm run {m.build}`");
+                }
+            }
+        }
+        let pkg_dir = bg_dirname(pkg);
+        if stale {
+            let src = closure(ctx, cache, root, m.crate_dir, false);
+            let stamp = read_stamp(pkg_dir);
+            // The digest costs a hash of the whole closure: only an older-looking
+            // stamped package needs it.
+            let current = if stamp != "" && pkg_t < src.newest_t { current_digest(ctx, cache, root, m.crate_dir) } else { "" };
+            let (is_stale, basis) = source_stale(pkg_t, src.newest_t, current, stamp);
+            if is_stale && basis == "content" {
+                fail(r, f"{m.pkg} was built from different wasm sources (SOURCES {short(stamp)}, current {short(current)}) — `npm run {m.build}`");
+            } else if is_stale {
+                fail(r, f"{m.pkg} ({fmt_t(pkg_t)}) is older than {src.newest_f.replace(root + "/", "")} ({fmt_t(src.newest_t)}) — `npm run {m.build}`");
+            }
+        }
+        for ext in [".gz", ".br"] {
+            let side = pkg + ext;
+            if fs::is_file(side) && older_sec(mtime(side), pkg_t) {
+                fail(r, f"{m.pkg}{ext} ({fmt_t(mtime(side))}) is older than its .wasm ({fmt_t(pkg_t)}) — the loader would serve the old module");
+            }
+        }
+        for err in artifact_errors(cache, root, pkg_dir) { fail(r, f"{m.pkg}: {err}"); }
+        if r.fails.len() == n_before { print(f"  ok   {m.pkg} {fmt_mb(total)}"); }
+        if sizes { print(top_sections(bg_basename(pkg), secs, total)); }
+    }
+
+    if dist != "" {
+        let dir = if dist.starts_with("/") { dist } else { f"{root}/host/web/{dist}" };
+        print(f"wasm-guard: bundle {dir}");
+        let index = f"{dir}/index.html";
+        if !fs::is_file(index) {
+            fail(r, f"{index} missing — build the bundle first");
+        } else if stale && newest_t > mtime(index) {
+            fail(r, f"bundle ({fmt_t(mtime(index))}) is older than {newest_f} ({fmt_t(newest_t)}) — rebuild the bundle");
+        }
+        let assets = f"{dir}/assets";
+        let files = (fs::list_dir(assets) absolve |_| []).map(|e| bg_basename(e)).filter(|n| re"\.wasm(\.gz|\.br)?$".is_match(n)).sorted();
+        for name in files {
+            let p = f"{assets}/{name}";
+            let (err, total, secs) = sections_of(cache, p);
+            if err != "" {
+                fail(r, f"{name}: can't decode ({err})");
+                continue;
+            }
+            let dbg = debug_sections(secs);
+            if dbg.len() > 0 {
+                fail(r, f"{name}: debug sections {dbg.join(",")} ({fmt_mb(dbg.map(|k| secs[k] ?? 0).sum())} of {fmt_mb(total)} decoded)");
+            } else {
+                print(f"  ok   {name} {fmt_mb(total)} decoded");
+            }
+            if sizes { print(top_sections(name, secs, total)); }
+            // A sidecar older than its module (same hash) means two builds wrote here.
+            let wasm = re"\.(gz|br)$".replace(p, "");
+            if wasm != p && fs::is_file(wasm) && older_sec(mtime(p), mtime(wasm)) {
+                fail(r, f"{name} is older than {bg_basename(wasm)}");
+            }
+        }
+    }
+
+    save_cache(root, cache);
+    print(if r.fails.len() > 0 { f"wasm-guard: {r.fails.len()} problem(s) — refusing" } else { "wasm-guard: ok" });
+    if r.fails.len() > 0 { 1 } else { 0 }
+}
+
+/// The fast pre-flight check (`--exports`): core boot stamps, sidecars, ARTIFACT.json,
+/// and every name `src/` imports from a side package.
+fn check_exports(root: str) -> int {
+    let ctx = bg_new_ctx();
+    let cache = load_cache(root);
+    let r = Report { fails: [] };
+    for m in modules(ctx, root) {
+        if !CORE_BOOT_PKGS.contains(m.pkg) { continue; }
+        let pkg = bg_join(root, m.pkg);
+        if !fs::is_file(pkg) {
+            fail(r, f"{m.pkg} is missing — run `tools/memex verify dev-ready`");
+            continue;
+        }
+        let pkg_dir = bg_dirname(pkg);
+        let stamp = read_stamp(pkg_dir);
+        if stamp == "" {
+            fail(r, f"{m.pkg} has no SOURCES stamp — run `tools/memex verify dev-ready`");
+        } else {
+            let current = current_digest(ctx, cache, root, m.crate_dir);
+            if stamp != current {
+                fail(r, f"{m.pkg} SOURCES mismatch ({short(stamp)} != {short(current)}) — run `tools/memex verify dev-ready`");
+            }
+        }
+        for err in artifact_errors(cache, root, pkg_dir) { fail(r, f"{m.pkg}: {err}"); }
+        for ext in [".gz", ".br"] {
+            let side = pkg + ext;
+            if fs::is_file(side) && older_sec(mtime(side), mtime(pkg)) {
+                fail(r, f"{m.pkg}{ext} is older than {m.pkg} — stale sidecar");
+            }
+        }
+    }
+    for g in side_pkg_gaps(cache, root) {
+        fail(r, f"{g.spec} does not export {g.missing.join(", ")}, which src/ imports — rebuild with `npm run {g.script}`");
+    }
+    save_cache(root, cache);
+    print(if r.fails.len() > 0 {
+        f"wasm-guard --exports: {r.fails.len()} problem(s) — refusing"
+    } else {
+        "wasm-guard --exports: ok (core stamps + sidecars + src/ exports verified)"
+    });
+    if r.fails.len() > 0 { 1 } else { 0 }
+}
+
+// ── self-test ────────────────────────────────────────────────────────────────
+
+fn self_test() -> int {
+    let bad: [str] = [];
+    let expect = |ok: bool, name: str| { if !ok { bad.push(name); } };
+
+    // The staleness verdict (formerly host/web/test/wasmguard.test.ts).
+    expect(source_stale(10, 20, "abc", "abc") == (false, "content"), "a matching stamp rescues the older-looking clone");
+    expect(source_stale(10, 20, "abc", "def") == (true, "content"), "a mismatched stamp is stale when the package is older");
+    expect(source_stale(20, 10, "abc", "def") == (false, "mtime"), "a package newer than every source is fresh whatever the stamp");
+    expect(source_stale(10, 20, "", "") == (true, "mtime"), "an unstamped older package is stale by mtime");
+    expect(source_stale(20, 10, "", "") == (false, "mtime"), "an unstamped newer package is fresh");
+    expect(older_sec(1000, 2000) && !older_sec(1999, 1001), "sidecars compare in whole seconds");
+
+    // 36 bytes: header, a 2-byte type section, a `name` and a `.debug_info` custom section.
+    let (err, total, secs) = wasm_sections("AGFzbQEAAAABAgAAAAcEbmFtZQAAAA0LLmRlYnVnX2luZm8A");
+    expect(err == "" && total == 36, f"synthetic module parses ({err}, {total} bytes)");
+    expect(secs.get("sec1") == 2 && secs.get("name") == 7 && secs.get(".debug_info") == 13, "section sizes");
+    expect(debug_sections(secs) == [".debug_info", "name"], "debug sections");
+    expect(wasm_sections(crypto::base64_encode("hello world!")).0 != "", "a non-wasm buffer is refused");
+
+    expect(split_glue_bg_import("import * as wasm from './literate_mls_wasm_bg.js';") == "literate_mls_wasm_bg.js", "split glue import");
+    expect(split_glue_bg_import("const mod = './literate_mls_wasm_bg.js';") == "", "a bare module string is not a split import");
+    let wanted: {[str]} = dict::new();
+    wanted["literate-mls-wasm"] = [];
+    add_wanted_imports("import { foo, type Bar, baz as qux } from 'literate-mls-wasm';", wanted);
+    expect(wanted["literate-mls-wasm"]! == ["foo", "baz"], "wanted imports skip type-only names");
+    let have = exported_names("export function foo() {}\nexport { internal as baz };");
+    expect((have.get("foo") ?? false) && (have.get("baz") ?? false), "exported names");
+
+    // The closure key moves when a file is added under a crate.
+    let dir = fs::mkdtemp("wasm-guard-test-") absolve |_| "";
+    fs::make_dir(f"{dir}/src") absolve |_why| ();
+    fs::write(f"{dir}/src/lib.rs", "") absolve |_why| ();
+    let k1 = closure_key([dir], [f"{dir}/src/lib.rs"]);
+    fs::write(f"{dir}/src/new.rs", "") absolve |_why| ();
+    expect(k1 != closure_key([dir], [f"{dir}/src/lib.rs"]), "a new source file moves the closure key");
+    process::run("rm", ["-rf", dir]) absolve |_| "";
+
+    for b in bad { print(f"FAIL: {b}"); }
+    print(f"wasm-guard self-test: {16 - bad.len()}/16 checks ok");
+    if bad.len() > 0 { 1 } else { 0 }
+}
+
+fn main() {
+    let p = cli::parse_or_exit(cli::spec("tools/memex wasm guard", "Check wasm packages and bundles before they ship", [
+        cli::flag("exports", "", "Core boot stamps, sidecars and src/ side-package exports only"),
+        cli::opt("dist", "", "", "Also check the bundle in this dir (relative to host/web)"),
+        cli::flag("sizes", "", "Print the five largest sections of each module"),
+        cli::flag("no-stale", "", "Skip the source-age checks"),
+        cli::flag("no-names", "", "Skip the pkg debug-section check (dev builds keep names)"),
+        cli::flag("self-test", "", "Run the unit checks and exit"),
+    ]), sys::args());
+    if p.bool("self-test") { sys::exit(self_test()); }
+    // Path::here() is this script's directory, tools/memex-wasm.
+    let root = bg_norm(sys::env("NINA_REPO_ROOT") ?? fs::realpath(f"{Path::here()}/../..")!);
+    if p.bool("exports") { sys::exit(check_exports(root)); }
+    sys::exit(guard(root, p.str("dist"), p.bool("sizes"), !p.bool("no-names"), !p.bool("no-stale")));
+}
+
+main();

@@ -1,0 +1,938 @@
+// memreclaim.lina — Pure-Lina resource disposal & idle heavy-worker reclamation.
+//
+// WASM linear memory cannot shrink in-place; the only way to return a heavy
+// worker's heap (Typst typeset, full literate-wasm eval/sim/sweep, Shokado/Bento
+// shader compiler, Goose GPU compiler, ELK atlas pool, ONNX/WebGPU vision/LLM
+// workers) back to the OS is to terminate idle workers once they have zero
+// in-flight work and transparently respawn them on demand.
+//
+// On navigation unmount, 3D / Rapier / game cards also dispose Three.js
+// geometries, materials, textures, render targets, EffectComposer, PMREM/RoomEnv,
+// WebGL contexts, Rapier Worlds, rAF loops, and ResizeObservers immediately,
+// tracked here and exposed on `window.__lit.memStats()`.
+
+#[ts(global)]
+struct Map {}
+
+#[ts(global)]
+struct Math {}
+
+#[ts(global)]
+struct Number {}
+
+#[ts(global)]
+struct URLSearchParams {}
+
+#[ts(global)]
+const clearTimeout: JsAny = null;
+
+#[ts(global)]
+const console: JsAny = null;
+
+#[ts(global)]
+const location: JsAny = null;
+
+#[ts(global)]
+const performance: JsAny = null;
+
+#[ts(global)]
+const setTimeout: JsAny = null;
+
+/// Default idle grace window before terminating idle heavy workers (45 s).
+const DEFAULT_RECLAIM_IDLE_MS: float = 45000.0;
+
+/// Minimum allowed non-zero idle grace window (100 ms; enables fast deterministic E2E).
+const MIN_RECLAIM_IDLE_MS: float = 100.0;
+
+/// Small cushion added to scheduled sweep timers so boundary comparisons pass cleanly.
+#[ts(private)]
+const SWEEP_CUSHION_MS: float = 25.0;
+
+/// Material texture slots disposed when tearing down a Three.js scene.
+#[ts(private)]
+const THREE_TEX_SLOTS: [str] = [
+    "map",
+    "alphaMap",
+    "aoMap",
+    "bumpMap",
+    "displacementMap",
+    "emissiveMap",
+    "envMap",
+    "lightMap",
+    "metalnessMap",
+    "normalMap",
+    "roughnessMap",
+    "specularMap",
+    "specularIntensityMap",
+    "specularColorMap",
+    "clearcoatMap",
+    "clearcoatNormalMap",
+    "clearcoatRoughnessMap",
+    "iridescenceMap",
+    "iridescenceThicknessMap",
+    "sheenColorMap",
+    "sheenRoughnessMap",
+    "transmissionMap",
+    "thicknessMap",
+    "matcap",
+    "gradientMap",
+];
+
+/// Parse `?reclaimIdleMs=<ms|off|0>` from a URL search string.
+/// Returns `0` when auto-reclaim is disabled, otherwise `>= MIN_RECLAIM_IDLE_MS`.
+fn parseReclaimIdleMs(search: str) -> float {
+    if (not search) {
+        return DEFAULT_RECLAIM_IDLE_MS;
+    }
+    let q = (if search.starts_with("?") { search.slice_from(1) } else { search });
+    let raw = "";
+    for part in q.split("&") {
+        let eq = part.index_of("=");
+        if (eq > 0) {
+            let k = part.slice(0, eq);
+            if (k == "reclaimIdleMs") {
+                raw = part.slice_from((eq + 1));
+                break;
+            }
+        }
+    }
+    if (not raw) {
+        return DEFAULT_RECLAIM_IDLE_MS;
+    }
+    let lower = raw.to_lower().trim();
+    if (((lower == "off") or (lower == "false")) or (lower == "0")) {
+        return 0.0;
+    }
+    let parsed = num_of(lower);
+    if ((not (parsed).is_finite()) or (parsed <= 0.0)) {
+        return DEFAULT_RECLAIM_IDLE_MS;
+    }
+    return (MIN_RECLAIM_IDLE_MS).max(parsed);
+}
+
+/// Pure eligibility predicate: should an alive worker be reclaimed now?
+fn shouldReclaimIdle(alive: bool, busy: bool, nowMs: float, lastUsedAt: float, graceMs: float) -> bool {
+    if ((not alive) or busy) {
+        return false;
+    }
+    if (graceMs <= 0.0) {
+        return false;
+    }
+    return ((nowMs - lastUsedAt) >= graceMs);
+}
+
+/// Pure scheduler math: milliseconds until the next idle sweep for one alive worker.
+/// Returns `-1` when no timer should be armed (dead or disabled).
+fn nextSweepDelayMs(alive: bool, busy: bool, nowMs: float, lastUsedAt: float, graceMs: float) -> float {
+    if ((not alive) or (graceMs <= 0.0)) {
+        return -1.0;
+    }
+    if busy {
+        return (graceMs + SWEEP_CUSHION_MS);
+    }
+    let elapsed = (0.0).max((nowMs - lastUsedAt));
+    let remain = (graceMs - elapsed);
+    if (remain <= 0.0) {
+        return SWEEP_CUSHION_MS;
+    }
+    return (remain + SWEEP_CUSHION_MS);
+}
+
+#[ts(optional, idleMs)]
+struct WorkerReclaimSpec {
+    id: str,
+    kind: str,
+    isAlive: () -> bool,
+    isBusy: () -> bool,
+    terminate: (str) -> (),
+    /// Optional per-worker grace override in ms; `0` or omitted uses the global grace window.
+    idleMs: float?,
+}
+
+#[ts(private)]
+struct WorkerEntry {
+    id: str,
+    kind: str,
+    isAlive: () -> bool,
+    isBusy: () -> bool,
+    terminate: (str) -> (),
+    idleMs: float,
+    lastUsedAt: float,
+    spawns: float,
+    reclaimed: float,
+    lastReclaimedAt: float,
+    everReclaimed: bool,
+}
+
+struct WorkerStatRow {
+    id: str,
+    kind: str,
+    alive: bool,
+    busy: bool,
+    spawns: float,
+    reclaimed: float,
+    idleMs: float,
+    lastReclaimedAt: float,
+}
+
+struct HandleStats {
+    active: float,
+    created: float,
+    disposed: float,
+    labels: [str],
+}
+
+struct MemStats {
+    idleGraceMs: float,
+    activeWorkers: float,
+    reclaimedCount: float,
+    respawnCount: float,
+    totalDisposed: float,
+    workers: [WorkerStatRow],
+    webgl: HandleStats,
+    rapier: HandleStats,
+    raf: HandleStats,
+    observers: HandleStats,
+    jsWorkers: HandleStats,
+}
+
+struct ReclaimRunResult {
+    reclaimed: [str],
+    skippedBusy: [str],
+    count: float,
+}
+
+#[ts(private)]
+#[ts(raw_type, "ReturnType<typeof setTimeout> | null")]
+type SweepTimerT1 = JsAny;
+
+#[ts(private)]
+struct HandleBucket {
+    active: float,
+    created: float,
+    disposed: float,
+    nextId: float,
+    live: Map<float, str>,
+}
+
+#[ts(private)]
+fn makeBucket() -> HandleBucket {
+    return {
+        active: 0.0,
+        created: 0.0,
+        disposed: 0.0,
+        nextId: 1.0,
+        live: js_new_typed("Map", "number, string"),
+    };
+}
+
+#[ts(private)]
+fn bucketSnap(b: HandleBucket) -> HandleStats {
+    let labels: [str] = [];
+    for lbl in b.live.values() {
+        labels.push(lbl);
+    }
+    return {
+        active: b.active,
+        created: b.created,
+        disposed: b.disposed,
+        labels: labels,
+    };
+}
+
+#[ts(private)]
+fn defaultNowMs() -> float {
+    if ((js_typeof(performance) != "undefined") and (js_typeof(performance?.now) == "function")) {
+        return performance.now();
+    }
+    return date_now();
+}
+
+#[ts(private)]
+fn initialIdleGraceMs() -> float {
+    if ((js_typeof(location) != "undefined") and location?.search) {
+        return parseReclaimIdleMs(str_of(location.search));
+    }
+    return DEFAULT_RECLAIM_IDLE_MS;
+}
+
+#[ts(class)]
+struct MemReclaimManager {
+    idleGraceMs: float,
+    reclaimedCount: float,
+    respawnCount: float,
+    workers: Map<str, JsAny>,
+    webgl: HandleBucket,
+    rapier: HandleBucket,
+    raf: HandleBucket,
+    observers: HandleBucket,
+    jsWorkers: HandleBucket,
+    sweepTimer: SweepTimerT1,
+    sweepDueAt: float,
+    autoSchedule: bool,
+    nowFn: () -> float,
+}
+
+impl MemReclaimManager {
+    #[ts(field_init, "idleGraceMs")]
+    fn __init_idleGraceMs() -> JsAny {
+        DEFAULT_RECLAIM_IDLE_MS
+    }
+
+    #[ts(field_init, "reclaimedCount")]
+    fn __init_reclaimedCount() -> JsAny {
+        0.0
+    }
+
+    #[ts(field_init, "respawnCount")]
+    fn __init_respawnCount() -> JsAny {
+        0.0
+    }
+
+    #[ts(field_init, "workers")]
+    fn __init_workers() -> JsAny {
+        js_new_typed("Map", "string, WorkerEntry")
+    }
+
+    #[ts(field_init, "webgl")]
+    fn __init_webgl() -> JsAny {
+        makeBucket()
+    }
+
+    #[ts(field_init, "rapier")]
+    fn __init_rapier() -> JsAny {
+        makeBucket()
+    }
+
+    #[ts(field_init, "raf")]
+    fn __init_raf() -> JsAny {
+        makeBucket()
+    }
+
+    #[ts(field_init, "observers")]
+    fn __init_observers() -> JsAny {
+        makeBucket()
+    }
+
+    #[ts(field_init, "jsWorkers")]
+    fn __init_jsWorkers() -> JsAny {
+        makeBucket()
+    }
+
+    #[ts(field_init, "sweepTimer")]
+    fn __init_sweepTimer() -> JsAny {
+        null
+    }
+
+    #[ts(field_init, "sweepDueAt")]
+    fn __init_sweepDueAt() -> JsAny {
+        0.0
+    }
+
+    #[ts(field_init, "autoSchedule")]
+    fn __init_autoSchedule() -> JsAny {
+        true
+    }
+
+    #[ts(field_init, "nowFn")]
+    fn __init_nowFn() -> JsAny {
+        defaultNowMs
+    }
+
+    #[ts(constructor)]
+    fn constructor(self, graceMs: float = DEFAULT_RECLAIM_IDLE_MS, autoSchedule: bool = true) -> () {
+        self.idleGraceMs = (if (graceMs <= 0.0) { 0.0 } else { (MIN_RECLAIM_IDLE_MS).max(graceMs) });
+        self.autoSchedule = autoSchedule;
+    }
+
+    fn setIdleGraceMs(self, ms: float) -> float {
+        self.idleGraceMs = (if (ms <= 0.0) { 0.0 } else { (MIN_RECLAIM_IDLE_MS).max(ms) });
+        self.clearTimer();
+        self.scheduleSweep();
+        return self.idleGraceMs;
+    }
+
+    fn getIdleGraceMs(self) -> float {
+        return self.idleGraceMs;
+    }
+
+    fn registerWorker(self, spec: WorkerReclaimSpec, now?: float) -> () -> () {
+        let t = (now ?? self.nowFn());
+        let prev: WorkerEntry? = js_get(self.workers, spec.id);
+        let entry: WorkerEntry = {
+            id: spec.id,
+            kind: spec.kind,
+            isAlive: spec.isAlive,
+            isBusy: spec.isBusy,
+            terminate: spec.terminate,
+            idleMs: (spec.idleMs ?? 0.0),
+            lastUsedAt: t,
+            spawns: (prev?.spawns ?? 0.0),
+            reclaimed: (prev?.reclaimed ?? 0.0),
+            lastReclaimedAt: (prev?.lastReclaimedAt ?? 0.0),
+            everReclaimed: (prev?.everReclaimed ?? false),
+        };
+        self.workers.set(spec.id, entry);
+        if spec.isAlive() {
+            self.scheduleSweep(t);
+        }
+        return || {
+            if (js_get(self.workers, spec.id) == entry) {
+                self.workers.delete(spec.id);
+            }
+        };
+    }
+
+    fn noteWorkerSpawn(self, id: str, now?: float) -> () {
+        let e: WorkerEntry? = js_get(self.workers, id);
+        if (not e) {
+            return;
+        }
+        let t = (now ?? self.nowFn());
+        e.spawns += 1.0;
+        if e.everReclaimed {
+            self.respawnCount += 1.0;
+        }
+        e.lastUsedAt = t;
+        self.scheduleSweep(t);
+    }
+
+    fn touchWorker(self, id: str, now?: float) -> () {
+        let e: WorkerEntry? = js_get(self.workers, id);
+        if (not e) {
+            return;
+        }
+        let t = (now ?? self.nowFn());
+        e.lastUsedAt = t;
+        if e.isAlive() {
+            self.scheduleSweep(t);
+        }
+    }
+
+    #[ts(private)]
+    fn graceFor(self, e: WorkerEntry) -> float {
+        if (self.idleGraceMs <= 0.0) {
+            return 0.0;
+        }
+        if (e.idleMs > 0.0) {
+            return (MIN_RECLAIM_IDLE_MS).max(e.idleMs);
+        }
+        return self.idleGraceMs;
+    }
+
+    #[ts(private)]
+    fn clearTimer(self) -> () {
+        if (self.sweepTimer != null) {
+            if (js_typeof(clearTimeout) == "function") {
+                clearTimeout(self.sweepTimer);
+            }
+            self.sweepTimer = null;
+            self.sweepDueAt = 0.0;
+        }
+    }
+
+    fn scheduleSweep(self, now?: float) -> () {
+        if ((not self.autoSchedule) or (self.idleGraceMs <= 0.0)) {
+            self.clearTimer();
+            return;
+        }
+        if (js_typeof(setTimeout) != "function") {
+            return;
+        }
+        let t = (now ?? self.nowFn());
+        let soonest = -1.0;
+        for e in self.workers.values() {
+            let delay = nextSweepDelayMs(e.isAlive(), e.isBusy(), t, e.lastUsedAt, self.graceFor(e));
+            if ((delay >= 0.0) and ((soonest < 0.0) or (delay < soonest))) {
+                soonest = delay;
+            }
+        }
+        if (soonest < 0.0) {
+            self.clearTimer();
+            return;
+        }
+        let due = (t + soonest);
+        if ((self.sweepTimer != null) and (self.sweepDueAt <= (due + 10.0))) {
+            return;
+        }
+        self.clearTimer();
+        self.sweepDueAt = due;
+        self.sweepTimer = setTimeout(|| {
+            self.sweepTimer = null;
+            self.sweepDueAt = 0.0;
+            self.sweepIdle();
+        }, (soonest).ceil());
+    }
+
+    /// Terminate any registered worker that is alive, non-busy, and past its idle grace window.
+    fn sweepIdle(self, now?: float) -> ReclaimRunResult {
+        let t = (now ?? self.nowFn());
+        let reclaimed: [str] = [];
+        let skippedBusy: [str] = [];
+        for e in self.workers.values() {
+            if (not e.isAlive()) {
+                continue;
+            }
+            if e.isBusy() {
+                e.lastUsedAt = t;
+                skippedBusy.push(e.id);
+                continue;
+            }
+            let grace = self.graceFor(e);
+            if shouldReclaimIdle(true, false, t, e.lastUsedAt, grace) {
+                let idleFor = (0.0).max((t - e.lastUsedAt));
+                let ok = true;
+                ({
+                    e.terminate("idle reclaim (" + str_of((idleFor).round()) + "ms)");
+                }) absolve |err| {
+                    ok = false;
+                    if (js_typeof(console) != "undefined") {
+                        console.warn("[memreclaim] terminate failed for " + e.id, err);
+                    }
+                }
+                if ok {
+                    e.reclaimed += 1.0;
+                    e.lastReclaimedAt = t;
+                    e.everReclaimed = true;
+                    self.reclaimedCount += 1.0;
+                    reclaimed.push(e.id);
+                }
+            }
+        }
+        self.scheduleSweep(t);
+        return { reclaimed: reclaimed, skippedBusy: skippedBusy, count: reclaimed.len() };
+    }
+
+    /// Immediately terminate every alive, non-busy registered worker (ignores grace window,
+    /// still strictly protects busy workers with in-flight jobs).
+    fn reclaimIdleNow(self, reason: str = "manual", now?: float) -> ReclaimRunResult {
+        let t = (now ?? self.nowFn());
+        let reclaimed: [str] = [];
+        let skippedBusy: [str] = [];
+        for e in self.workers.values() {
+            if (not e.isAlive()) {
+                continue;
+            }
+            if e.isBusy() {
+                skippedBusy.push(e.id);
+                continue;
+            }
+            let ok = true;
+            ({
+                e.terminate("reclaim (" + reason + ")");
+            }) absolve |err| {
+                ok = false;
+                if (js_typeof(console) != "undefined") {
+                    console.warn("[memreclaim] manual terminate failed for " + e.id, err);
+                }
+            }
+            if ok {
+                e.reclaimed += 1.0;
+                e.lastReclaimedAt = t;
+                e.everReclaimed = true;
+                self.reclaimedCount += 1.0;
+                reclaimed.push(e.id);
+            }
+        }
+        self.scheduleSweep(t);
+        return { reclaimed: reclaimed, skippedBusy: skippedBusy, count: reclaimed.len() };
+    }
+
+    #[ts(private)]
+    fn trackIn(self, bucket: HandleBucket, label: str) -> () -> () {
+        let id = bucket.nextId;
+        bucket.nextId += 1.0;
+        bucket.active += 1.0;
+        bucket.created += 1.0;
+        bucket.live.set(id, label);
+        let released = false;
+        return || {
+            if released {
+                return;
+            }
+            released = true;
+            bucket.live.delete(id);
+            bucket.active = (0.0).max((bucket.active - 1.0));
+            bucket.disposed += 1.0;
+        };
+    }
+
+    fn trackWebGL(self, label: str) -> () -> () {
+        return self.trackIn(self.webgl, label);
+    }
+
+    fn trackRapier(self, label: str) -> () -> () {
+        return self.trackIn(self.rapier, label);
+    }
+
+    fn trackRaf(self, label: str) -> () -> () {
+        return self.trackIn(self.raf, label);
+    }
+
+    fn trackObserver(self, label: str) -> () -> () {
+        return self.trackIn(self.observers, label);
+    }
+
+    fn trackJsWorker(self, label: str) -> () -> () {
+        return self.trackIn(self.jsWorkers, label);
+    }
+
+    fn onPageClose(self, now?: float) -> () {
+        let t = (now ?? self.nowFn());
+        self.scheduleSweep(t);
+    }
+
+    fn stats(self, now?: float) -> MemStats {
+        let t = (now ?? self.nowFn());
+        let rows: [WorkerStatRow] = [];
+        let activeWorkers = self.jsWorkers.active;
+        for e in self.workers.values() {
+            let alive = e.isAlive();
+            let busy = (if alive { e.isBusy() } else { false });
+            if alive {
+                activeWorkers += 1.0;
+            }
+            rows.push({
+                id: e.id,
+                kind: e.kind,
+                alive: alive,
+                busy: busy,
+                spawns: e.spawns,
+                reclaimed: e.reclaimed,
+                idleMs: (if (alive and (not busy)) { (0.0).max((t - e.lastUsedAt)).round() } else { 0.0 }),
+                lastReclaimedAt: e.lastReclaimedAt,
+            });
+        }
+        let webgl = bucketSnap(self.webgl);
+        let rapier = bucketSnap(self.rapier);
+        let raf = bucketSnap(self.raf);
+        let observers = bucketSnap(self.observers);
+        let jsWorkers = bucketSnap(self.jsWorkers);
+        let totalDisposed = (((((self.reclaimedCount + webgl.disposed) + rapier.disposed) + raf.disposed) + observers.disposed) + jsWorkers.disposed);
+        return {
+            idleGraceMs: self.idleGraceMs,
+            activeWorkers: activeWorkers,
+            reclaimedCount: self.reclaimedCount,
+            respawnCount: self.respawnCount,
+            totalDisposed: totalDisposed,
+            workers: rows,
+            webgl: webgl,
+            rapier: rapier,
+            raf: raf,
+            observers: observers,
+            jsWorkers: jsWorkers,
+        };
+    }
+}
+
+/// Dispose a single Three.js material and all texture maps attached to it.
+fn disposeThreeMaterial(mat: JsAny) -> () {
+    if (not mat) {
+        return;
+    }
+    for slot in THREE_TEX_SLOTS {
+        let tex = js_at(mat, slot);
+        if (tex and (js_typeof(tex.dispose) == "function")) {
+            ({
+                tex.dispose();
+            }) absolve |_err| {
+
+            }
+        }
+    }
+    if (js_typeof(mat.dispose) == "function") {
+        ({
+            mat.dispose();
+        }) absolve |_err| {
+
+        }
+    }
+}
+
+/// Dispose a Three.js Object3D subtree (geometries, materials, textures) without touching the renderer.
+fn disposeThreeObject(obj: JsAny) -> () {
+    if (not obj) {
+        return;
+    }
+    let visit = |o: JsAny| {
+        if (o?.geometry and (js_typeof(o.geometry.dispose) == "function")) {
+            ({
+                o.geometry.dispose();
+            }) absolve |_err| {
+
+            }
+        }
+        if o?.material {
+            if json_is_arr(o.material) {
+                for m in o.material {
+                    disposeThreeMaterial(m);
+                }
+            } else {
+                disposeThreeMaterial(o.material);
+            }
+        }
+    };
+    if (js_typeof(obj.traverse) == "function") {
+        obj.traverse(visit);
+    } else {
+        visit(obj);
+    }
+}
+
+/// Full Three.js teardown: disposes extra helpers (EffectComposer, passes, PMREMGenerator,
+/// RoomEnvironment, WebGLRenderTargets), traverses the scene to dispose all geometries,
+/// materials, and textures, clears environment/background textures, and disposes + force-loses
+/// the WebGL context.
+fn disposeThreeScene(scene: JsAny, renderer: JsAny, extras: [JsAny] = []) -> () {
+    for x in extras {
+        if (x and (js_typeof(x.dispose) == "function")) {
+            ({
+                x.dispose();
+            }) absolve |_err| {
+
+            }
+        }
+    }
+    if scene {
+        disposeThreeObject(scene);
+        if (scene.environment and (js_typeof(scene.environment.dispose) == "function")) {
+            ({
+                scene.environment.dispose();
+            }) absolve |_err| {
+
+            }
+        }
+        if (scene.background and (js_typeof(scene.background.dispose) == "function")) {
+            ({
+                scene.background.dispose();
+            }) absolve |_err| {
+
+            }
+        }
+    }
+    if renderer {
+        ({
+            renderer.renderLists?.dispose?.();
+        }) absolve |_err| {
+
+        }
+        ({
+            renderer.dispose?.();
+        }) absolve |_err| {
+
+        }
+        ({
+            if (js_typeof(renderer.forceContextLoss) == "function") {
+                renderer.forceContextLoss();
+            } else {
+                let gl = renderer.getContext?.();
+                gl?.getExtension?.("WEBGL_lose_context")?.loseContext?.();
+            }
+        }) absolve |_err| {
+
+        }
+    }
+}
+
+/// Process-wide singleton resource & idle-worker reclamation manager.
+const memReclaim = MemReclaimManager::new(initialIdleGraceMs(), true);
+
+fn registerHeavyWorker(spec: WorkerReclaimSpec) -> () -> () {
+    return memReclaim.registerWorker(spec);
+}
+
+fn noteWorkerSpawn(id: str) -> () {
+    memReclaim.noteWorkerSpawn(id);
+}
+
+fn touchWorker(id: str) -> () {
+    memReclaim.touchWorker(id);
+}
+
+fn trackWebGL(label: str) -> () -> () {
+    return memReclaim.trackWebGL(label);
+}
+
+fn trackRapier(label: str) -> () -> () {
+    return memReclaim.trackRapier(label);
+}
+
+fn trackRaf(label: str) -> () -> () {
+    return memReclaim.trackRaf(label);
+}
+
+fn trackObserver(label: str) -> () -> () {
+    return memReclaim.trackObserver(label);
+}
+
+fn trackJsWorker(label: str) -> () -> () {
+    return memReclaim.trackJsWorker(label);
+}
+
+fn onPageCloseReclaim() -> () {
+    memReclaim.onPageClose();
+}
+
+fn reclaimIdleNow(reason: str = "manual") -> ReclaimRunResult {
+    return memReclaim.reclaimIdleNow(reason);
+}
+
+fn memStats() -> MemStats {
+    return memReclaim.stats();
+}
+
+fn setReclaimIdleMs(ms: float) -> float {
+    return memReclaim.setIdleGraceMs(ms);
+}
+
+fn getReclaimIdleMs() -> float {
+    return memReclaim.getIdleGraceMs();
+}
+
+// ── Self-Contained Pure-Lina Verification Helpers & Checks ──────────────────
+
+fn testBusyProtectionScenario() -> bool {
+    let mgr = MemReclaimManager::new(500.0, false);
+    let st = { alive: true, busy: true, kills: 0.0 };
+    mgr.registerWorker({
+        id: "eval",
+        kind: "wasm",
+        isAlive: || st.alive,
+        isBusy: || st.busy,
+        terminate: |_why: str| {
+            st.alive = false;
+            st.kills += 1.0;
+        },
+    }, 1000.0);
+    mgr.noteWorkerSpawn("eval", 1000.0);
+    // Even 10 seconds later, a busy worker MUST NOT be killed by sweep or manual reclaim.
+    let r1 = mgr.sweepIdle(11000.0);
+    let r2 = mgr.reclaimIdleNow("manual", 11000.0);
+    if ((not st.alive) or (st.kills != 0.0)) {
+        return false;
+    }
+    if ((r1.count != 0.0) or (r2.count != 0.0)) {
+        return false;
+    }
+    if ((r1.skippedBusy.len() != 1) or (r2.skippedBusy.len() != 1)) {
+        return false;
+    }
+    // Once work completes and grace passes, sweep reclaims it cleanly.
+    st.busy = false;
+    mgr.touchWorker("eval", 11000.0);
+    let r3 = mgr.sweepIdle(11200.0);
+    if ((r3.count != 0.0) or (not st.alive)) {
+        return false;
+    }
+    let r4 = mgr.sweepIdle(11500.0);
+    let finalKills: float = js_as(st.kills, "number");
+    return (((r4.count == 1.0) and (not st.alive)) and (finalKills == 1.0));
+}
+
+fn testTransparentRespawnScenario() -> bool {
+    let mgr = MemReclaimManager::new(500.0, false);
+    let st = { alive: false, kills: 0.0 };
+    let spawn = |t: float| {
+        st.alive = true;
+        mgr.noteWorkerSpawn("typeset", t);
+    };
+    mgr.registerWorker({
+        id: "typeset",
+        kind: "wasm",
+        isAlive: || st.alive,
+        isBusy: || false,
+        terminate: |_why: str| {
+            st.alive = false;
+            st.kills += 1.0;
+        },
+    }, 100.0);
+    spawn(100.0);
+    // Reclaim after idle grace
+    let r1 = mgr.sweepIdle(700.0);
+    let s1 = mgr.stats(700.0);
+    if ((((r1.count != 1.0) or st.alive) or (s1.reclaimedCount != 1.0)) or (s1.respawnCount != 0.0)) {
+        return false;
+    }
+    // Transparent respawn on next demand
+    spawn(900.0);
+    let s2 = mgr.stats(900.0);
+    if ((((not st.alive) or (s2.activeWorkers != 1.0)) or (s2.respawnCount != 1.0)) or (s2.reclaimedCount != 1.0)) {
+        return false;
+    }
+    // Manual immediate reclaim
+    let r2 = mgr.reclaimIdleNow("cmd", 950.0);
+    let s3 = mgr.stats(950.0);
+    return (((((r2.count == 1.0) and (not st.alive)) and (st.kills == 2.0)) and (s3.activeWorkers == 0.0)) and (s3.reclaimedCount == 2.0));
+}
+
+fn testHandleAccountingScenario() -> bool {
+    let mgr = MemReclaimManager::new(500.0, false);
+    let relGl = mgr.trackWebGL("world3d");
+    let relRap = mgr.trackRapier("world3d");
+    let relRaf = mgr.trackRaf("fight2d");
+    let relObs = mgr.trackObserver("modelview");
+    let relJs = mgr.trackJsWorker("arrangements");
+    let s1 = mgr.stats(100.0);
+    if (((((s1.webgl.active != 1.0) or (s1.rapier.active != 1.0)) or (s1.raf.active != 1.0)) or (s1.observers.active != 1.0)) or (s1.jsWorkers.active != 1.0)) {
+        return false;
+    }
+    // Double-release must be idempotent (no negative active or double-counted disposed).
+    relGl();
+    relGl();
+    relRap();
+    relRap();
+    relRaf();
+    relObs();
+    relJs();
+    let s2 = mgr.stats(200.0);
+    return (((((((s2.webgl.active == 0.0) and (s2.webgl.disposed == 1.0)) and (s2.rapier.active == 0.0)) and (s2.rapier.disposed == 1.0)) and (s2.raf.active == 0.0)) and (s2.observers.active == 0.0)) and (s2.totalDisposed == 5.0));
+}
+
+fn testThreeSceneDisposalScenario() -> bool {
+    let disposed = 0.0;
+    let ctxLost = false;
+    let bump = || {
+        disposed += 1.0;
+    };
+    let tex = { dispose: bump };
+    let mat = { map: tex, roughnessMap: { dispose: bump }, dispose: bump };
+    let mesh = { geometry: { dispose: bump }, material: mat };
+    let scene = {
+        environment: { dispose: bump },
+        traverse: |cb: (JsAny) -> ()| cb(mesh),
+    };
+    let composer = { dispose: bump };
+    let renderer = {
+        renderLists: { dispose: bump },
+        dispose: bump,
+        forceContextLoss: || {
+            ctxLost = true;
+        },
+    };
+    disposeThreeScene(scene, renderer, [composer]);
+    return ((disposed == 8.0) and ctxLost);
+}
+
+// 1. Query-param parsing & idle grace clamping
+check parseReclaimIdleMs("") == DEFAULT_RECLAIM_IDLE_MS
+check parseReclaimIdleMs("?reclaimIdleMs=1000") == 1000.0
+check parseReclaimIdleMs("?foo=1&reclaimIdleMs=500&bar=2") == 500.0
+check parseReclaimIdleMs("?reclaimIdleMs=20") == MIN_RECLAIM_IDLE_MS
+check parseReclaimIdleMs("?reclaimIdleMs=0") == 0.0
+check parseReclaimIdleMs("?reclaimIdleMs=off") == 0.0
+
+// 2. Idle timer eligibility & next-sweep delay scheduling
+check shouldReclaimIdle(true, false, 1500.0, 1000.0, 500.0) == true
+check shouldReclaimIdle(true, false, 1499.0, 1000.0, 500.0) == false
+check shouldReclaimIdle(true, true, 9000.0, 1000.0, 500.0) == false
+check shouldReclaimIdle(false, false, 9000.0, 1000.0, 500.0) == false
+check shouldReclaimIdle(true, false, 9000.0, 1000.0, 0.0) == false
+check nextSweepDelayMs(false, false, 1000.0, 500.0, 500.0) == -1.0
+check nextSweepDelayMs(true, false, 1200.0, 1000.0, 500.0) == 325.0
+check nextSweepDelayMs(true, true, 1200.0, 1000.0, 500.0) == 525.0
+
+// 3. Busy-worker protection, transparent respawn, handle accounting, and Three.js disposal
+check testBusyProtectionScenario() == true
+check testTransparentRespawnScenario() == true
+check testHandleAccountingScenario() == true
+check testThreeSceneDisposalScenario() == true

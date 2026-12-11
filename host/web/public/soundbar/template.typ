@@ -1,0 +1,6 @@
+#set page(width: 297mm, height: 210mm, margin: 0mm)
+#image("template-1.svg", width: 297mm, height: 210mm)
+#pagebreak()
+#image("template-2.svg", width: 297mm, height: 210mm)
+#pagebreak()
+#image("template-3.svg", width: 297mm, height: 210mm)

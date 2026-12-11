@@ -1,0 +1,321 @@
+// W3C Compositing & Blending Level 1 compositor shader in Shokado/Bento.
+// Implements all 16 W3C/PDF blend modes, premultiplied source-over compositing,
+// mask attenuation, and both Fragment (WGSL + GLSL ES 3.00) and Compute (tile storage buffer) paths.
+// Specification: W3C Compositing and Blending Level 1 (https://www.w3.org/TR/compositing-1/).
+import std;
+using module std;
+
+fn splat3(v: f32) -> f32x3 {
+    return f32x3 { v, v, v };
+}
+
+fn clamp01(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+
+fn clamp01_3(c: f32x3) -> f32x3 {
+    return clamp(c, splat3(0.0), splat3(1.0));
+}
+
+// W3C §10.2 non-separable helpers (PDF §11.3.5)
+fn w3c_lum(c: f32x3) -> f32 {
+    return 0.3 * c.x + 0.59 * c.y + 0.11 * c.z;
+}
+
+fn w3c_sat(c: f32x3) -> f32 {
+    return max(c.x, max(c.y, c.z)) - min(c.x, min(c.y, c.z));
+}
+
+fn w3c_clip_color(c_in: f32x3) -> f32x3 {
+    let c = c_in;
+    let l = w3c_lum(c);
+    let n = min(c.x, min(c.y, c.z));
+    let x = max(c.x, max(c.y, c.z));
+    if n < 0.0 {
+        let denom = max(l - n, 1e-6);
+        c = splat3(l) + ((c - splat3(l)) * l) / denom;
+    }
+    if x > 1.0 {
+        let denom = max(x - l, 1e-6);
+        c = splat3(l) + ((c - splat3(l)) * (1.0 - l)) / denom;
+    }
+    return clamp01_3(c);
+}
+
+fn w3c_set_lum(c: f32x3, l: f32) -> f32x3 {
+    let d = l - w3c_lum(c);
+    return w3c_clip_color(c + splat3(d));
+}
+
+fn w3c_set_sat_sorted(cmin: f32, cmid: f32, cmax: f32, s: f32) -> f32x3 {
+    if cmax > cmin {
+        let new_mid = ((cmid - cmin) * s) / (cmax - cmin);
+        return f32x3 { 0.0, new_mid, s };
+    }
+    return f32x3 { 0.0, 0.0, 0.0 };
+}
+
+fn w3c_set_sat(c: f32x3, s: f32) -> f32x3 {
+    let r = c.x;
+    let g = c.y;
+    let b = c.z;
+    if r <= g && r <= b {
+        if g <= b {
+            let v = w3c_set_sat_sorted(r, g, b, s);
+            return f32x3 { v.x, v.y, v.z };
+        } else {
+            let v = w3c_set_sat_sorted(r, b, g, s);
+            return f32x3 { v.x, v.z, v.y };
+        }
+    } else if g <= r && g <= b {
+        if r <= b {
+            let v = w3c_set_sat_sorted(g, r, b, s);
+            return f32x3 { v.y, v.x, v.z };
+        } else {
+            let v = w3c_set_sat_sorted(g, b, r, s);
+            return f32x3 { v.z, v.x, v.y };
+        }
+    } else {
+        if r <= g {
+            let v = w3c_set_sat_sorted(b, r, g, s);
+            return f32x3 { v.y, v.z, v.x };
+        } else {
+            let v = w3c_set_sat_sorted(b, g, r, s);
+            return f32x3 { v.z, v.y, v.x };
+        }
+    }
+}
+
+fn blend_color_burn_ch(cb: f32, cs: f32) -> f32 {
+    if cb >= 1.0 {
+        return 1.0;
+    }
+    if cs <= 0.0 {
+        return 0.0;
+    }
+    return 1.0 - min(1.0, (1.0 - cb) / cs);
+}
+
+fn blend_color_dodge_ch(cb: f32, cs: f32) -> f32 {
+    if cb <= 0.0 {
+        return 0.0;
+    }
+    if cs >= 1.0 {
+        return 1.0;
+    }
+    return min(1.0, cb / (1.0 - cs));
+}
+
+fn blend_hard_light_ch(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        return 2.0 * cb * cs;
+    }
+    let s2 = 2.0 * cs - 1.0;
+    return cb + s2 - cb * s2;
+}
+
+fn blend_soft_light_ch(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+    }
+    let d: f32 = 0.0;
+    if cb <= 0.25 {
+        d = ((16.0 * cb - 12.0) * cb + 4.0) * cb;
+    } else {
+        d = sqrt(max(cb, 0.0));
+    }
+    return cb + (2.0 * cs - 1.0) * (d - cb);
+}
+
+// Evaluate any of the 16 W3C blend modes on unpremultiplied [0,1] RGB triples.
+// Modes:
+//  0=normal, 1=multiply, 2=darken, 3=color_burn,
+//  4=screen, 5=lighten, 6=color_dodge, 7=linear_dodge,
+//  8=overlay, 9=soft_light, 10=hard_light, 11=difference,
+// 12=hue, 13=saturation, 14=color, 15=luminosity.
+fn blend_mode_rgb(cb: f32x3, cs: f32x3, mode: i32) -> f32x3 {
+    if mode == 0 {
+        return cs;
+    }
+    if mode == 1 {
+        return cb * cs;
+    }
+    if mode == 2 {
+        return min(cb, cs);
+    }
+    if mode == 3 {
+        return f32x3 {
+            blend_color_burn_ch(cb.x, cs.x),
+            blend_color_burn_ch(cb.y, cs.y),
+            blend_color_burn_ch(cb.z, cs.z),
+        };
+    }
+    if mode == 4 {
+        return cb + cs - cb * cs;
+    }
+    if mode == 5 {
+        return max(cb, cs);
+    }
+    if mode == 6 {
+        return f32x3 {
+            blend_color_dodge_ch(cb.x, cs.x),
+            blend_color_dodge_ch(cb.y, cs.y),
+            blend_color_dodge_ch(cb.z, cs.z),
+        };
+    }
+    if mode == 7 {
+        return min(splat3(1.0), cb + cs);
+    }
+    if mode == 8 {
+        return f32x3 {
+            blend_hard_light_ch(cs.x, cb.x),
+            blend_hard_light_ch(cs.y, cb.y),
+            blend_hard_light_ch(cs.z, cb.z),
+        };
+    }
+    if mode == 9 {
+        return f32x3 {
+            blend_soft_light_ch(cb.x, cs.x),
+            blend_soft_light_ch(cb.y, cs.y),
+            blend_soft_light_ch(cb.z, cs.z),
+        };
+    }
+    if mode == 10 {
+        return f32x3 {
+            blend_hard_light_ch(cb.x, cs.x),
+            blend_hard_light_ch(cb.y, cs.y),
+            blend_hard_light_ch(cb.z, cs.z),
+        };
+    }
+    if mode == 11 {
+        return abs(cb - cs);
+    }
+    if mode == 12 {
+        return w3c_set_lum(w3c_set_sat(cs, w3c_sat(cb)), w3c_lum(cb));
+    }
+    if mode == 13 {
+        return w3c_set_lum(w3c_set_sat(cb, w3c_sat(cs)), w3c_lum(cb));
+    }
+    if mode == 14 {
+        return w3c_set_lum(cs, w3c_lum(cb));
+    }
+    if mode == 15 {
+        return w3c_set_lum(cb, w3c_lum(cs));
+    }
+    return cs;
+}
+
+// W3C premultiplied alpha source-over composite with blend mode + scalar opacity & mask.
+// Inputs `dst` and `src` are premultiplied RGBA in [0, 1].
+fn composite_premul(dst: f32x4, src_in: f32x4, opacity: f32, mask: f32, mode: i32) -> f32x4 {
+    let eff = clamp01(opacity) * clamp01(mask);
+    let src = src_in * eff;
+    let sa = clamp01(src.w);
+    let da = clamp01(dst.w);
+    if sa <= 1e-6 {
+        return dst;
+    }
+    if mode == 0 {
+        let out_rgb = src.xyz + dst.xyz * (1.0 - sa);
+        let out_a = sa + da * (1.0 - sa);
+        return f32x4 { clamp01_3(out_rgb), clamp01(out_a) };
+    }
+    let cs = clamp01_3(src.xyz / max(sa, 1e-6));
+    let cb = splat3(0.0);
+    if da > 1e-6 {
+        cb = clamp01_3(dst.xyz / da);
+    }
+    let cr = blend_mode_rgb(cb, cs, mode);
+    let out_rgb = (1.0 - da) * src.xyz + (1.0 - sa) * dst.xyz + sa * da * cr;
+    let out_a = sa + da * (1.0 - sa);
+    return f32x4 { clamp01_3(out_rgb), clamp01(out_a) };
+}
+
+fn unpack_rgba8(p: u32) -> f32x4 {
+    let r = ((p & 255) as f32) / 255.0;
+    let g = (((p >> 8) & 255) as f32) / 255.0;
+    let b = (((p >> 16) & 255) as f32) / 255.0;
+    let a = (((p >> 24) & 255) as f32) / 255.0;
+    return f32x4 { r, g, b, a };
+}
+
+fn pack_rgba8(c: f32x4) -> u32 {
+    let r = (clamp01(c.x) * 255.0 + 0.5) as u32;
+    let g = (clamp01(c.y) * 255.0 + 0.5) as u32;
+    let b = (clamp01(c.z) * 255.0 + 0.5) as u32;
+    let a = (clamp01(c.w) * 255.0 + 0.5) as u32;
+    return (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | ((a & 255) << 24);
+}
+
+[[layout(.Std140)]]
+struct ComposeParams {
+    pixel_count: u32,
+    mode: u32,
+    stride: u32,
+    has_mask: u32,
+    opacity: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+}
+
+struct ComposeBuffers {
+    [[storage(0)]] dst_buf: [array; _]u32,
+    [[storage(1)]] src_buf: [array; _]u32,
+    [[storage(2)]] mask_buf: [array; _]u32,
+    [[constant(0)]] p: ComposeParams,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn compose_tile(cs: ComposeBuffers) with (t: std::Dispatch) {
+    let step = max(cs.p.stride, 1);
+    let n = cs.p.pixel_count;
+    let mode_i = cs.p.mode as i32;
+    for let i = t.thread.id.x; i < n; i += step {
+        let dst = unpack_rgba8(cs.dst_buf[i]);
+        let src = unpack_rgba8(cs.src_buf[i]);
+        let mask: f32 = 1.0;
+        if cs.p.has_mask != 0 {
+            let mw = cs.mask_buf[i >> 2];
+            let shift = (i & 3) * 8;
+            mask = (((mw >> shift) & 255) as f32) / 255.0;
+        }
+        let out = composite_premul(dst, src, cs.p.opacity, mask, mode_i);
+        cs.dst_buf[i] = pack_rgba8(out);
+    }
+}
+
+// Fragment preview shader (compiles to both WGSL and GLSL ES 3.00 for WebGL2 fallback)
+[[layout(.Std140)]]
+struct PreviewUniforms {
+    resolution: f32x2,
+    opacity: f32,
+    mode: f32,
+    dst_color: f32x4,
+    src_color: f32x4,
+}
+
+struct Covered {
+    [[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn vs() -> Covered with (vert: std::Vertex) {
+    let uv = i32x2 { (vert.index << 1) & 2, vert.index & 2 } as f32x2;
+    return { f32x4 { uv * 2.0 - 1.0, 0.0, 1.0 } };
+}
+
+struct PreviewPaint {
+    [[constant(1)]] u: PreviewUniforms,
+}
+
+struct Painted {
+    [[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn fs(p: PreviewPaint) -> Painted with (frag: std::Fragment) {
+    let mode_i = (p.u.mode + 0.5) as i32;
+    let res = composite_premul(p.u.dst_color, p.u.src_color, p.u.opacity, 1.0, mode_i);
+    return { res };
+}
