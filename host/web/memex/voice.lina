@@ -1,0 +1,413 @@
+/// Voice for calls. Mumble's audio pipeline in the browser. call.ts owns
+/// the network (datagrams, hello/bye); this owns the sound:
+///
+///   mic → 'voice-tap' worklet → voicetx.worker (mic volume, RNNoise
+///     VAD or a set input sensitivity / push-to-talk gate, libopus encode with adaptive in-band FEC + DTX)
+///     → packets back here → call.ts datagrams
+///   datagrams → one 'voice-rx' worklet per speaker (adaptive jitter
+///     buffer, libopus decode, PLC/FEC, drift/burst drops) → volume →
+///     distance gain → stereo pan → one limiter → speakers
+///
+/// One AudioContext at 48 kHz for everything, so peers mix in one graph
+/// and one limiter keeps a loud room from clipping. The codec is
+/// host/voice (libopus 1.5 + nnnoiseless) as raw wasm, compiled here
+/// once and handed to the worklet scope and the worker.
+
+#[ts(default_import, "./voice-worklet.js?url")]
+const workletUrl: str = "";
+
+#[ts(default_import, "./voicetx.worker.ts?worker&url")]
+const txWorkerUrl: JsAny = null;
+
+#[ts(private)]
+#[ts(raw_type, "((key: string | null, on: boolean) => void) | undefined")]
+type VoiceHooksOnTalkT1 = JsAny;
+
+#[ts(private)]
+#[ts(raw_type, "((key: string, st: VoiceRxStats) => void) | undefined")]
+type VoiceHooksOnStatsT2 = JsAny;
+
+#[ts(private)]
+#[ts(raw_type, "((lvl: MicLevel) => void) | undefined")]
+type VoiceHooksOnLevelT3 = JsAny;
+
+#[ts(private)]
+#[ts(raw_type, "((blocked: boolean) => void) | undefined")]
+type VoiceHooksOnBlockedT4 = JsAny;
+
+#[ts(private)]
+#[ts(raw_type, "{ pan: number; gain: number } | null")]
+type SpatialOfT5 = JsAny;
+
+#[ts(string_union, snake_case)]
+enum VoiceMode { Vad, Ptt, Open }
+
+struct VoiceRxStats {
+    frames: float,
+    plc: float,
+    fec: float,
+    late: float,
+    expand: float,
+    drop: float,
+    spurts: float,
+    /// Lifetime fraction of frames concealed or FEC-rebuilt.
+    loss: float,
+    /// Measured transit spread (p95 − min) and the playout delay the
+    /// buffer aims for / actually runs at, ms.
+    jitter: float,
+    target: float,
+    delay: float,
+    mode: str,
+}
+
+struct MicLevel {
+    /// Level after the mic volume, dBFS.
+    db: float,
+    /// RNNoise speech probability, 0..1.
+    prob: float,
+    /// The automatic threshold's noise floor, dBFS.
+    floor: float,
+    /// The gate is open: this frame shipped.
+    open: bool,
+    /// Samples the mic volume clipped since the last reading.
+    clip: float,
+}
+
+#[ts(optional, onTalk, onStats, onLevel, onBlocked)]
+struct VoiceHooks {
+    /// A speaker (or `null`: us) started/stopped talking.
+    onTalk: VoiceHooksOnTalkT1,
+    onStats: VoiceHooksOnStatsT2,
+    /// Our mic, ~16/s, for the meter.
+    onLevel: VoiceHooksOnLevelT3,
+    /// Autoplay held the context, playback waits for a click/key.
+    onBlocked: VoiceHooksOnBlockedT4,
+}
+
+#[ts(private)]
+struct RxPeer {
+    node: AudioWorkletNode,
+    vol: GainNode,
+    dist: GainNode,
+    pan: StereoPannerNode,
+    rec: MediaStreamAudioDestinationNode?,
+}
+
+#[ts(private)]
+struct Tx {
+    worker: Worker,
+    src: MediaStreamAudioSourceNode,
+    tap: AudioWorkletNode,
+    sink: GainNode,
+    /// A capture-only context when the mic can't join the 48 kHz one
+    /// (Firefox refuses cross-rate MediaStream sources).
+    capCtx: AudioContext?,
+}
+
+#[ts(private)]
+const wasmUrls = js_as(import_meta().glob("../../voice/pkg/voice.wasm", { query: "?url", import: "default", eager: true }), "Record<string, string>");
+
+#[ts(private)]
+const WASM_URL: str? = (js_at(obj_values(wasmUrls), 0) ?? null);
+
+#[ts(private)]
+#[ts(mutable)]
+const modulePromise: Promise<JsAny>? = null;
+
+#[ts(private)]
+fn voiceModule() -> Promise<JsAny> {
+    if (not WASM_URL) {
+        return Promise.reject(error_new("voice codec not built (npm run wasm:voice)"));
+    }
+    if modulePromise == null {
+        modulePromise = WebAssembly.compileStreaming(fetch(WASM_URL)).catch(async || {
+        return WebAssembly.compile((await ((await fetch(WASM_URL))).arrayBuffer()));
+    });
+    }
+    return modulePromise;
+}
+
+#[ts(class)]
+struct Voice {
+    master: DynamicsCompressorNode,
+    /// After the limiter: 0 while deafened.
+    out: GainNode,
+    peers: Map<str, JsAny>,
+    tx: Tx?,
+    mode: VoiceMode,
+    muted: bool,
+    gain: float,
+    threshold: float?,
+    /// Our gate is open, we're transmitting.
+    talking: bool,
+    ctx: AudioContext,
+    module: JsAny,
+    hooks: VoiceHooks,
+}
+
+impl Voice {
+    #[ts(field_init, "peers")]
+    fn __init_peers() -> JsAny {
+        js_new_typed("Map", "string, RxPeer")
+    }
+
+    #[ts(field_init, "tx")]
+    fn __init_tx() -> JsAny {
+        null
+    }
+
+    #[ts(field_init, "mode")]
+    fn __init_mode() -> JsAny {
+        "vad"
+    }
+
+    #[ts(field_init, "muted")]
+    fn __init_muted() -> JsAny {
+        false
+    }
+
+    #[ts(field_init, "gain")]
+    fn __init_gain() -> JsAny {
+        1
+    }
+
+    #[ts(field_init, "threshold")]
+    fn __init_threshold() -> JsAny {
+        null
+    }
+
+    #[ts(field_init, "talking")]
+    fn __init_talking() -> JsAny {
+        false
+    }
+
+    #[ts(constructor)]
+    fn constructor(self, ctx: AudioContext, module_val: JsAny, hooks: VoiceHooks) -> () {
+        self.ctx = ctx;
+        self.module = module_val;
+        self.hooks = hooks;
+        let m = (({ self.master = ctx.createDynamicsCompressor(); self.master }));
+        m.threshold.value = -9;
+        m.knee.value = 6;
+        m.ratio.value = 12;
+        m.attack.value = 0.003;
+        m.release.value = 0.15;
+        self.out = ctx.createGain();
+        m.connect(self.out).connect(ctx.destination);
+        ctx.onstatechange = || hooks.onBlocked?.((ctx.state == "suspended"));
+        if (ctx.state == "suspended") {
+            self.unblockOnGesture();
+        }
+    }
+
+    #[ts(static)]
+    async fn create(self, hooks: VoiceHooks) -> Voice {
+        let module_val = (await voiceModule());
+        let ctx = AudioContext::new({ sampleRate: 48000, latencyHint: "interactive" });
+        (await ctx.audioWorklet.addModule(workletUrl));
+        return Voice::new(ctx, module_val, hooks);
+    }
+
+    #[ts(get)]
+    fn blocked(self) -> bool {
+        return (self.ctx.state == "suspended");
+    }
+
+    #[ts(private)]
+    fn unblockOnGesture(self) -> () {
+        let go = || {
+            let _ = self.ctx.resume();
+            removeEventListener("pointerdown", go, true);
+            removeEventListener("keydown", go, true);
+        };
+        addEventListener("pointerdown", go, true);
+        addEventListener("keydown", go, true);
+        self.hooks.onBlocked?.(true);
+    }
+
+    async fn startTx(self, track: MediaStreamTrack, emit: (float, float, Bytes) -> ()) -> () {
+        self.stopTx();
+        let _ = self.ctx.resume();
+        let stream = MediaStream::new([track]);
+        let ctx = self.ctx;
+        let capCtx: AudioContext? = null;
+        let src: MediaStreamAudioSourceNode = js_as(undefined, "any");
+        ({
+            src = ctx.createMediaStreamSource(stream);
+        }) absolve |_err| {
+            capCtx = ({ ctx = AudioContext::new(); ctx });
+            (await ctx.audioWorklet.addModule(workletUrl));
+            if (track.readyState == "ended") {
+                let _ = ctx.close();
+                return;
+            }
+            src = ctx.createMediaStreamSource(stream);
+        }
+        let tap = AudioWorkletNode::new(ctx, "voice-tap", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: "explicit", channelInterpretation: "speakers" });
+        let sink = ctx.createGain();
+        sink.gain.value = 0;
+        src.connect(tap).connect(sink).connect(ctx.destination);
+        let worker = Worker::new(txWorkerUrl, { type: "module", name: "voice-tx" });
+        let frames = MessageChannel::new();
+        tap.port.postMessage({ port: frames.port1 }, [frames.port1]);
+        worker.postMessage({ t: "init", module: self.module, frames: frames.port2, bitrate: 32000 }, [frames.port2]);
+        worker.postMessage({ t: "mode", mode: (if self.muted { "mute" } else { self.mode }) });
+        worker.postMessage({ t: "gain", g: self.gain });
+        worker.postMessage({ t: "threshold", db: self.threshold });
+        worker.onmessage = |e| {
+            let m = e.data;
+            if (m.t == "pkt") {
+                emit(m.seq, m.flags, m.data);
+            } else if (m.t == "talk") {
+                self.talking = m.on;
+                self.hooks.onTalk?.(null, m.on);
+            } else if (m.t == "lvl") {
+                self.hooks.onLevel?.({ db: m.db, prob: m.prob, floor: m.floor, open: m.open, clip: m.clip });
+            }
+        };
+        self.tx = { worker: worker, src: src, tap: tap, sink: sink, capCtx: capCtx };
+    }
+
+    fn stopTx(self) -> () {
+        let tx = self.tx;
+        if (not tx) {
+            return;
+        }
+        self.tx = null;
+        tx.tap.port.postMessage({ t: "stop" });
+        tx.worker.postMessage({ t: "stop" });
+        tx.src.disconnect();
+        tx.tap.disconnect();
+        tx.sink.disconnect();
+        let _ = tx.capCtx?.close();
+        if self.talking {
+            self.talking = false;
+            self.hooks.onTalk?.(null, false);
+        }
+    }
+
+    #[ts(get)]
+    fn voiceMode(self) -> VoiceMode {
+        return self.mode;
+    }
+
+    fn setMode(self, mode: VoiceMode) -> () {
+        self.mode = mode;
+        if (not self.muted) {
+            self.tx?.worker.postMessage({ t: "mode", mode: mode });
+        }
+    }
+
+    fn setMuted(self, muted: bool) -> () {
+        self.muted = muted;
+        self.tx?.worker.postMessage({ t: "mode", mode: (if muted { "mute" } else { self.mode }) });
+    }
+
+    fn setDeafened(self, on: bool) -> () {
+        self.out.gain.setTargetAtTime((if on { 0 } else { 1 }), self.ctx.currentTime, 0.01);
+    }
+
+    fn setInputGain(self, g: float) -> () {
+        self.gain = g;
+        self.tx?.worker.postMessage({ t: "gain", g: g });
+    }
+
+    fn setThreshold(self, db: float?) -> () {
+        self.threshold = db;
+        self.tx?.worker.postMessage({ t: "threshold", db: db });
+    }
+
+    fn ptt(self, down: bool) -> () {
+        self.tx?.worker.postMessage({ t: "ptt", down: down });
+    }
+
+    fn tune(self, lossPct: float) -> () {
+        self.tx?.worker.postMessage({ t: "loss", pct: lossPct });
+    }
+
+    #[ts(private)]
+    fn peer(self, key: str) -> RxPeer {
+        let p = js_get(self.peers, key);
+        if p {
+            return p;
+        }
+        let ctx = self.ctx;
+        let node = AudioWorkletNode::new(ctx, "voice-rx", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { module: self.module } });
+        let vol = ctx.createGain();
+        let dist = ctx.createGain();
+        let pan = ctx.createStereoPanner();
+        node.connect(vol).connect(dist).connect(pan).connect(self.master);
+        node.port.onmessage = |e| {
+            let m = e.data;
+            if (m.t == "talk") {
+                self.hooks.onTalk?.(key, m.on);
+            } else if (m.t == "st") {
+                self.hooks.onStats?.(key, js_as(m, "VoiceRxStats"));
+            }
+        };
+        p = { node: node, vol: vol, dist: dist, pan: pan, rec: null };
+        self.peers.set(key, p);
+        return p;
+    }
+
+    fn packet(self, key: str, seq: float, flags: float, data: Bytes) -> () {
+        let buf = (if ((data.byteOffset == 0) and (data.byteLength == data.buffer.byteLength)) { data } else { data.slice() });
+        self.peer(key).node.port.postMessage({ t: "pkt", seq: seq, flags: flags, data: buf }, [buf.buffer]);
+    }
+
+    fn drop(self, key: str) -> () {
+        let p = js_get(self.peers, key);
+        if (not p) {
+            return;
+        }
+        self.peers.delete(key);
+        p.node.port.postMessage({ t: "stop" });
+        p.node.disconnect();
+        p.pan.disconnect();
+        self.hooks.onTalk?.(key, false);
+    }
+
+    fn setVolume(self, key: str, v: float) -> () {
+        let p = self.peer(key);
+        p.vol.gain.setTargetAtTime((0).max((2).min(v)), self.ctx.currentTime, 0.02);
+    }
+
+    fn volumeOf(self, key: str) -> float? {
+        return (js_get(self.peers, key)?.vol.gain.value ?? null);
+    }
+
+    fn setSpatial(self, key: str, pan: float, gain: float) -> () {
+        let p = js_get(self.peers, key);
+        if (not p) {
+            return;
+        }
+        let t = self.ctx.currentTime;
+        p.pan.pan.setTargetAtTime((-1).max((1).min(pan)), t, 0.08);
+        p.dist.gain.setTargetAtTime((0).max((1).min(gain)), t, 0.08);
+    }
+
+    fn spatialOf(self, key: str) -> SpatialOfT5 {
+        let p = js_get(self.peers, key);
+        return (if p { { pan: p.pan.pan.value, gain: p.dist.gain.value } } else { null });
+    }
+
+    fn recStream(self, key: str) -> MediaStream? {
+        let p = js_get(self.peers, key);
+        if (not p) {
+            return null;
+        }
+        if (not p.rec) {
+            p.rec = self.ctx.createMediaStreamDestination();
+            p.node.connect(p.rec);
+        }
+        return p.rec.stream;
+    }
+
+    fn close(self) -> () {
+        self.stopTx();
+        for k in [...js_method(self.peers, "keys")] {
+            self.drop(k);
+        }
+        let _ = self.ctx.close();
+    }
+}

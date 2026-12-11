@@ -1,0 +1,815 @@
+// Exclusive camera-reader device lease, 2-tag desk-dispenser hit state machine,
+// synced particle burst physics, and hit-table CSV/percentile helpers.
+//
+// Pure Mimas source (`host/web/memex/taglease.lina`), ejected via `tools/tsgen`
+// to `host/web/src/taglease.gen.ts` and `host/web/test/taglease.gen.test.ts`.
+
+#[ts(string_union, snake_case)]
+enum LeaseOutcome {
+    Acquired,
+    Renewed,
+    Denied,
+    TakenOver,
+    HandedOff,
+    Released,
+}
+
+/// Exclusive camera-reader lease shared across connected devices (phone, iPad,
+/// laptop). Only the active holder processes camera frames and emits hits.
+struct CameraLease {
+    holder_id: str,
+    holder_label: str,
+    epoch: int,
+    acquired_ms: float,
+    lease_expires_ms: float,
+    ttl_ms: float,
+}
+
+struct LeaseDecision {
+    lease: CameraLease,
+    outcome: LeaseOutcome,
+    admitted: bool,
+    reason: str,
+}
+
+/// One detected AprilTag in a camera frame (center, average side length, hamming).
+struct TagObs {
+    id: int,
+    cx: float,
+    cy: float,
+    side: float,
+    hamming: int,
+}
+
+/// Configuration for the two desk dispensers (default Tag 0 = Dispenser A,
+/// Tag 1 = Dispenser B).
+struct DispenserConfig {
+    tag_a: int,
+    name_a: str,
+    tag_b: int,
+    name_b: str,
+    cooldown_ms: float,
+    jolt_pos_ratio: float,
+    squash_ratio: float,
+    occlude_frames: int,
+    calibrate_frames: int,
+}
+
+/// Per-dispenser tracking state for calibration, occlusion, jolt, and cooldown.
+struct DispenserTrack {
+    tag_id: int,
+    name: str,
+    rest_cx: float,
+    rest_cy: float,
+    rest_side: float,
+    calibrated: bool,
+    calm_frames: int,
+    missing_frames: int,
+    stirred: bool,
+    last_hit_ms: float,
+    hits: int,
+}
+
+/// One row appended to the shared `dispenser_hits` table on a physical hit.
+struct HitRow {
+    time_ms: float,
+    dispenser: str,
+    tag_id: int,
+    reader_device: str,
+    detect_ms: float,
+    sync_ms: float,
+    epoch: int,
+    trigger: str,
+}
+
+/// Complete 2-dispenser detector engine state.
+struct DispenserEngine {
+    cfg: DispenserConfig,
+    track_a: DispenserTrack,
+    track_b: DispenserTrack,
+    frame_seq: int,
+    suppressed_frames: int,
+    total_hits: int,
+}
+
+struct StepResult {
+    engine: DispenserEngine,
+    emitted: [HitRow],
+    suppressed: bool,
+}
+
+/// Single particle in a synced in-page dispenser burst (~600 ms lifetime).
+struct BurstParticle {
+    x: float,
+    y: float,
+    vx: float,
+    vy: float,
+    radius: float,
+    color: str,
+    age_ms: float,
+    ttl_ms: float,
+    alpha: float,
+}
+
+// ── Exclusive Camera Lease Protocol ─────────────────────────────────────────
+
+fn lease_empty(ttl_ms: float) -> CameraLease {
+    let safe_ttl = if ttl_ms > 100.0 { ttl_ms } else { 3000.0 };
+    CameraLease {
+        holder_id: "",
+        holder_label: "None",
+        epoch: 0,
+        acquired_ms: 0.0,
+        lease_expires_ms: 0.0,
+        ttl_ms: safe_ttl,
+    }
+}
+
+fn lease_is_active(lease: CameraLease, now_ms: float) -> bool {
+    lease.holder_id != "" && now_ms < lease.lease_expires_ms
+}
+
+fn lease_is_holder(lease: CameraLease, device_id: str, now_ms: float) -> bool {
+    device_id != "" && lease_is_active(lease, now_ms) && lease.holder_id == device_id
+}
+
+fn lease_remaining_ms(lease: CameraLease, now_ms: float) -> float {
+    if !lease_is_active(lease, now_ms) {
+        return 0.0;
+    }
+    let rem = lease.lease_expires_ms - now_ms;
+    if rem > 0.0 { rem } else { 0.0 }
+}
+
+/// Gate checked before any device runs camera hit emission.
+fn lease_can_emit(lease: CameraLease, device_id: str, now_ms: float) -> bool {
+    lease_is_holder(lease, device_id, now_ms)
+}
+
+/// Acquire an unheld lease, renew an existing lease, or take over a stale lease.
+fn lease_acquire_or_renew(
+    lease: CameraLease,
+    device_id: str,
+    label: str,
+    now_ms: float,
+    ttl_ms: float,
+) -> LeaseDecision {
+    let safe_ttl = if ttl_ms > 100.0 { ttl_ms } else { lease.ttl_ms };
+    if device_id == "" {
+        return LeaseDecision {
+            lease: lease,
+            outcome: LeaseOutcome::Denied,
+            admitted: false,
+            reason: "empty device id",
+        };
+    }
+    if lease.holder_id == "" {
+        let next = CameraLease {
+            holder_id: device_id,
+            holder_label: label,
+            epoch: lease.epoch + 1,
+            acquired_ms: now_ms,
+            lease_expires_ms: now_ms + safe_ttl,
+            ttl_ms: safe_ttl,
+        };
+        return LeaseDecision {
+            lease: next,
+            outcome: LeaseOutcome::Acquired,
+            admitted: true,
+            reason: f"{label} acquired camera lease",
+        };
+    }
+    if lease.holder_id == device_id && now_ms < lease.lease_expires_ms {
+        let next = CameraLease {
+            holder_id: device_id,
+            holder_label: label,
+            epoch: lease.epoch,
+            acquired_ms: lease.acquired_ms,
+            lease_expires_ms: now_ms + safe_ttl,
+            ttl_ms: safe_ttl,
+        };
+        return LeaseDecision {
+            lease: next,
+            outcome: LeaseOutcome::Renewed,
+            admitted: true,
+            reason: f"{label} renewed camera lease",
+        };
+    }
+    if now_ms >= lease.lease_expires_ms {
+        let prev_label = lease.holder_label;
+        let next = CameraLease {
+            holder_id: device_id,
+            holder_label: label,
+            epoch: lease.epoch + 1,
+            acquired_ms: now_ms,
+            lease_expires_ms: now_ms + safe_ttl,
+            ttl_ms: safe_ttl,
+        };
+        return LeaseDecision {
+            lease: next,
+            outcome: LeaseOutcome::TakenOver,
+            admitted: true,
+            reason: f"{label} took over stale lease from {prev_label}",
+        };
+    }
+    LeaseDecision {
+        lease: lease,
+        outcome: LeaseOutcome::Denied,
+        admitted: false,
+        reason: f"lease held by {lease.holder_label}",
+    }
+}
+
+/// Explicit handoff from the active holder to a chosen target device.
+fn lease_handoff(
+    lease: CameraLease,
+    from_device: str,
+    to_device: str,
+    to_label: str,
+    now_ms: float,
+    ttl_ms: float,
+) -> LeaseDecision {
+    let safe_ttl = if ttl_ms > 100.0 { ttl_ms } else { lease.ttl_ms };
+    if to_device == "" {
+        return LeaseDecision {
+            lease: lease,
+            outcome: LeaseOutcome::Denied,
+            admitted: false,
+            reason: "empty target device",
+        };
+    }
+    let can_transfer = !lease_is_active(lease, now_ms) || lease.holder_id == from_device;
+    if !can_transfer {
+        return LeaseDecision {
+            lease: lease,
+            outcome: LeaseOutcome::Denied,
+            admitted: false,
+            reason: f"only {lease.holder_label} can hand off active lease",
+        };
+    }
+    let next = CameraLease {
+        holder_id: to_device,
+        holder_label: to_label,
+        epoch: lease.epoch + 1,
+        acquired_ms: now_ms,
+        lease_expires_ms: now_ms + safe_ttl,
+        ttl_ms: safe_ttl,
+    };
+    LeaseDecision {
+        lease: next,
+        outcome: LeaseOutcome::HandedOff,
+        admitted: true,
+        reason: f"handed lease to {to_label}",
+    }
+}
+
+/// Release an active lease early so another device can acquire immediately.
+fn lease_release(lease: CameraLease, device_id: str, now_ms: float) -> LeaseDecision {
+    if lease.holder_id != device_id {
+        return LeaseDecision {
+            lease: lease,
+            outcome: LeaseOutcome::Denied,
+            admitted: false,
+            reason: "not current lease holder",
+        };
+    }
+    let next = CameraLease {
+        holder_id: "",
+        holder_label: "None",
+        epoch: lease.epoch + 1,
+        acquired_ms: now_ms,
+        lease_expires_ms: now_ms,
+        ttl_ms: lease.ttl_ms,
+    };
+    LeaseDecision {
+        lease: next,
+        outcome: LeaseOutcome::Released,
+        admitted: true,
+        reason: f"{lease.holder_label} released lease",
+    }
+}
+
+#[ts(private)]
+fn char_rank(ch: str) -> int {
+    let chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_:".split("");
+    let i = 0;
+    for c in chars {
+        if c == ch {
+            return i + 1;
+        }
+        i += 1;
+    }
+    99
+}
+
+#[ts(private)]
+fn device_tie_score(id: str) -> int {
+    let h = 0;
+    let chars = id.split("");
+    for ch in chars {
+        h = (h * 131 + char_rank(ch)) mod 1000000007;
+    }
+    h
+}
+
+/// Deterministic CRDT/LWW merge for concurrent lease announcements across devices.
+/// Commutative, associative, and idempotent: higher epoch wins, then later
+/// expiry, then earlier acquired_ms, then deterministic tie score on holder_id.
+fn lease_merge(a: CameraLease, b: CameraLease) -> CameraLease {
+    if a.epoch > b.epoch {
+        return a;
+    }
+    if b.epoch > a.epoch {
+        return b;
+    }
+    if a.lease_expires_ms > b.lease_expires_ms {
+        return a;
+    }
+    if b.lease_expires_ms > a.lease_expires_ms {
+        return b;
+    }
+    if a.acquired_ms < b.acquired_ms {
+        return a;
+    }
+    if b.acquired_ms < a.acquired_ms {
+        return b;
+    }
+    if device_tie_score(a.holder_id) <= device_tie_score(b.holder_id) { a } else { b }
+}
+
+// ── 2-Tag Desk-Dispenser Hit State Machine ──────────────────────────────────
+
+fn default_dispenser_config() -> DispenserConfig {
+    DispenserConfig {
+        tag_a: 0,
+        name_a: "Dispenser A",
+        tag_b: 1,
+        name_b: "Dispenser B",
+        cooldown_ms: 450.0,
+        jolt_pos_ratio: 0.08,
+        squash_ratio: 0.04,
+        occlude_frames: 1,
+        calibrate_frames: 2,
+    }
+}
+
+fn track_new(tag_id: int, name: str) -> DispenserTrack {
+    DispenserTrack {
+        tag_id: tag_id,
+        name: name,
+        rest_cx: 0.0,
+        rest_cy: 0.0,
+        rest_side: 0.0,
+        calibrated: false,
+        calm_frames: 0,
+        missing_frames: 0,
+        stirred: false,
+        last_hit_ms: -100000.0,
+        hits: 0,
+    }
+}
+
+fn dispenser_engine_new(cfg: DispenserConfig) -> DispenserEngine {
+    DispenserEngine {
+        cfg: cfg,
+        track_a: track_new(cfg.tag_a, cfg.name_a),
+        track_b: track_new(cfg.tag_b, cfg.name_b),
+        frame_seq: 0,
+        suppressed_frames: 0,
+        total_hits: 0,
+    }
+}
+
+#[ts(private)]
+fn find_obs(obs_list: [TagObs], tag_id: int) -> TagObs? {
+    for o in obs_list {
+        if o.id == tag_id {
+            return o;
+        }
+    }
+    null
+}
+
+#[ts(private)]
+struct TrackStepOut {
+    track: DispenserTrack,
+    hits: [HitRow],
+}
+
+#[ts(private)]
+fn step_single_track(
+    tr: DispenserTrack,
+    obs: TagObs?,
+    cfg: DispenserConfig,
+    now_ms: float,
+    device_label: str,
+    detect_ms: float,
+    epoch: int,
+    both_missing: bool,
+) -> TrackStepOut {
+    let cooldown_ok = (now_ms - tr.last_hit_ms) >= cfg.cooldown_ms;
+    match obs {
+        null => {
+            if !tr.calibrated || both_missing {
+                return TrackStepOut { track: tr, hits: [] };
+            }
+            let miss = tr.missing_frames + 1;
+            if miss >= cfg.occlude_frames && !tr.stirred && cooldown_ok {
+                let next_tr = DispenserTrack {
+                    tag_id: tr.tag_id,
+                    name: tr.name,
+                    rest_cx: tr.rest_cx,
+                    rest_cy: tr.rest_cy,
+                    rest_side: tr.rest_side,
+                    calibrated: true,
+                    calm_frames: 0,
+                    missing_frames: miss,
+                    stirred: true,
+                    last_hit_ms: now_ms,
+                    hits: tr.hits + 1,
+                };
+                let row = HitRow {
+                    time_ms: now_ms,
+                    dispenser: tr.name,
+                    tag_id: tr.tag_id,
+                    reader_device: device_label,
+                    detect_ms: detect_ms,
+                    sync_ms: 0.0,
+                    epoch: epoch,
+                    trigger: "occlude",
+                };
+                return TrackStepOut { track: next_tr, hits: [row] };
+            }
+            let next_tr = DispenserTrack {
+                tag_id: tr.tag_id,
+                name: tr.name,
+                rest_cx: tr.rest_cx,
+                rest_cy: tr.rest_cy,
+                rest_side: tr.rest_side,
+                calibrated: tr.calibrated,
+                calm_frames: 0,
+                missing_frames: miss,
+                stirred: tr.stirred,
+                last_hit_ms: tr.last_hit_ms,
+                hits: tr.hits,
+            };
+            TrackStepOut { track: next_tr, hits: [] }
+        },
+        seen? => {
+            if !tr.calibrated {
+                let calm = tr.calm_frames + 1;
+                let w = if tr.calm_frames == 0 { 1.0 } else { 0.5 };
+                let rcx = tr.rest_cx * (1.0 - w) + seen.cx * w;
+                let rcy = tr.rest_cy * (1.0 - w) + seen.cy * w;
+                let rside = tr.rest_side * (1.0 - w) + seen.side * w;
+                let ready = calm >= cfg.calibrate_frames;
+                let next_tr = DispenserTrack {
+                    tag_id: tr.tag_id,
+                    name: tr.name,
+                    rest_cx: rcx,
+                    rest_cy: rcy,
+                    rest_side: rside,
+                    calibrated: ready,
+                    calm_frames: calm,
+                    missing_frames: 0,
+                    stirred: false,
+                    last_hit_ms: tr.last_hit_ms,
+                    hits: tr.hits,
+                };
+                return TrackStepOut { track: next_tr, hits: [] };
+            }
+            let base_side = if tr.rest_side > 1.0 { tr.rest_side } else { 1.0 };
+            let dx = seen.cx - tr.rest_cx;
+            let dy = seen.cy - tr.rest_cy;
+            let disp = (dx * dx + dy * dy).sqrt() / base_side;
+            let ds = seen.side - tr.rest_side;
+            let squash = (if ds < 0.0 { -ds } else { ds }) / base_side;
+            let is_jolt = disp >= cfg.jolt_pos_ratio;
+            let is_squash = squash >= cfg.squash_ratio;
+
+            if is_jolt || is_squash {
+                if !tr.stirred && cooldown_ok {
+                    let trig = if is_jolt { "pose_jolt" } else { "squash" };
+                    let next_tr = DispenserTrack {
+                        tag_id: tr.tag_id,
+                        name: tr.name,
+                        rest_cx: tr.rest_cx,
+                        rest_cy: tr.rest_cy,
+                        rest_side: tr.rest_side,
+                        calibrated: true,
+                        calm_frames: 0,
+                        missing_frames: 0,
+                        stirred: true,
+                        last_hit_ms: now_ms,
+                        hits: tr.hits + 1,
+                    };
+                    let row = HitRow {
+                        time_ms: now_ms,
+                        dispenser: tr.name,
+                        tag_id: tr.tag_id,
+                        reader_device: device_label,
+                        detect_ms: detect_ms,
+                        sync_ms: 0.0,
+                        epoch: epoch,
+                        trigger: trig,
+                    };
+                    return TrackStepOut { track: next_tr, hits: [row] };
+                }
+                let next_tr = DispenserTrack {
+                    tag_id: tr.tag_id,
+                    name: tr.name,
+                    rest_cx: tr.rest_cx,
+                    rest_cy: tr.rest_cy,
+                    rest_side: tr.rest_side,
+                    calibrated: true,
+                    calm_frames: 0,
+                    missing_frames: 0,
+                    stirred: true,
+                    last_hit_ms: tr.last_hit_ms,
+                    hits: tr.hits,
+                };
+                return TrackStepOut { track: next_tr, hits: [] };
+            }
+
+            // Calm frame: clear stirred/missing and gently track slow drift.
+            let next_tr = DispenserTrack {
+                tag_id: tr.tag_id,
+                name: tr.name,
+                rest_cx: tr.rest_cx * 0.9 + seen.cx * 0.1,
+                rest_cy: tr.rest_cy * 0.9 + seen.cy * 0.1,
+                rest_side: tr.rest_side * 0.9 + seen.side * 0.1,
+                calibrated: true,
+                calm_frames: tr.calm_frames + 1,
+                missing_frames: 0,
+                stirred: false,
+                last_hit_ms: tr.last_hit_ms,
+                hits: tr.hits,
+            };
+            TrackStepOut { track: next_tr, hits: [] }
+        },
+    }
+}
+
+/// Process one camera frame for a device. Strictly suppresses emission when
+/// `device_id` does not hold the active camera lease.
+fn dispenser_step_frame(
+    engine: DispenserEngine,
+    lease: CameraLease,
+    device_id: str,
+    device_label: str,
+    obs_list: [TagObs],
+    now_ms: float,
+    detect_ms: float,
+) -> StepResult {
+    if !lease_can_emit(lease, device_id, now_ms) {
+        let next_eng = DispenserEngine {
+            cfg: engine.cfg,
+            track_a: engine.track_a,
+            track_b: engine.track_b,
+            frame_seq: engine.frame_seq + 1,
+            suppressed_frames: engine.suppressed_frames + 1,
+            total_hits: engine.total_hits,
+        };
+        return StepResult {
+            engine: next_eng,
+            emitted: [],
+            suppressed: true,
+        };
+    }
+
+    let obs_a = find_obs(obs_list, engine.cfg.tag_a);
+    let obs_b = find_obs(obs_list, engine.cfg.tag_b);
+    let both_missing = match obs_a {
+        null => match obs_b { null => true, _? => false },
+        _? => false,
+    };
+
+    let out_a = step_single_track(
+        engine.track_a,
+        obs_a,
+        engine.cfg,
+        now_ms,
+        device_label,
+        detect_ms,
+        lease.epoch,
+        both_missing,
+    );
+    let out_b = step_single_track(
+        engine.track_b,
+        obs_b,
+        engine.cfg,
+        now_ms,
+        device_label,
+        detect_ms,
+        lease.epoch,
+        both_missing,
+    );
+
+    let emitted: [HitRow] = [];
+    for h in out_a.hits {
+        emitted.push(h);
+    }
+    for h in out_b.hits {
+        emitted.push(h);
+    }
+
+    let next_eng = DispenserEngine {
+        cfg: engine.cfg,
+        track_a: out_a.track,
+        track_b: out_b.track,
+        frame_seq: engine.frame_seq + 1,
+        suppressed_frames: engine.suppressed_frames,
+        total_hits: engine.total_hits + emitted.len(),
+    };
+    StepResult {
+        engine: next_eng,
+        emitted: emitted,
+        suppressed: false,
+    }
+}
+
+// ── Synced In-Page Particle Burst Physics (~600 ms decay) ───────────────────
+
+#[ts(private)]
+fn lcg_next(s: int) -> int {
+    ((s * 1103515245) + 12345) mod 2147483647
+}
+
+#[ts(private)]
+fn burst_palette_color(dispenser: str, idx: int) -> str {
+    let k = idx mod 5;
+    if dispenser == "Dispenser A" {
+        if k == 0 { return "#38bdf8"; }
+        if k == 1 { return "#22d3ee"; }
+        if k == 2 { return "#7dd3fc"; }
+        if k == 3 { return "#fbbf24"; }
+        return "#ffffff";
+    }
+    if k == 0 { return "#fb7185"; }
+    if k == 1 { return "#f43f5e"; }
+    if k == 2 { return "#facc15"; }
+    if k == 3 { return "#fb923c"; }
+    "#ffffff"
+}
+
+/// Emit a deterministic radial + ballistic particle burst anchored to the hit
+/// dispenser side, decaying cleanly over `ttl_ms` (default 600 ms).
+fn spawn_burst(
+    origin_x: float,
+    origin_y: float,
+    dispenser: str,
+    count: int,
+    seed: int,
+    ttl_ms: float,
+) -> [BurstParticle] {
+    let n = if count < 1 { 24 } else { count };
+    let life = if ttl_ms > 50.0 { ttl_ms } else { 600.0 };
+    let out: [BurstParticle] = [];
+    let st = if seed < 1 { 17 } else { seed };
+    for i in 0..n {
+        st = lcg_next(st);
+        let u1 = (st mod 1000).to_float() / 1000.0;
+        st = lcg_next(st);
+        let u2 = (st mod 1000).to_float() / 1000.0;
+        let angle = (i.to_float() / n.to_float()) * 6.2831853 + (u1 - 0.5) * 0.25;
+        let speed = 120.0 + u2 * 240.0;
+        let rad = 3.2 + u1 * 3.8;
+        out.push(BurstParticle {
+            x: origin_x,
+            y: origin_y,
+            vx: angle.cos() * speed,
+            vy: angle.sin() * speed - 90.0,
+            radius: rad,
+            color: burst_palette_color(dispenser, i),
+            age_ms: 0.0,
+            ttl_ms: life,
+            alpha: 1.0,
+        });
+    }
+    out
+}
+
+/// Advance burst particles by `dt_ms` and drop particles whose age reached `ttl_ms`.
+fn step_particles(ps: [BurstParticle], dt_ms: float) -> [BurstParticle] {
+    let dt_s = if dt_ms > 0.0 { dt_ms / 1000.0 } else { 0.0 };
+    let drag = 1.0 - (1.8 * dt_s).min(0.45);
+    let out: [BurstParticle] = [];
+    for p in ps {
+        let next_age = p.age_ms + dt_ms;
+        if next_age < p.ttl_ms {
+            let nvx = p.vx * drag;
+            let nvy = p.vy * drag + 420.0 * dt_s;
+            let life_left = 1.0 - (next_age / p.ttl_ms);
+            let alpha = if life_left > 0.0 { life_left } else { 0.0 };
+            out.push(BurstParticle {
+                x: p.x + nvx * dt_s,
+                y: p.y + nvy * dt_s,
+                vx: nvx,
+                vy: nvy,
+                radius: p.radius * (0.45 + 0.55 * alpha),
+                color: p.color,
+                age_ms: next_age,
+                ttl_ms: p.ttl_ms,
+                alpha: alpha,
+            });
+        }
+    }
+    out
+}
+
+// ── Hit Table CSV Codec & Latency Percentile Helpers ────────────────────────
+
+fn fmt_ms1(v: float) -> str {
+    let av = if v < 0.0 { 0.0 } else { v };
+    let scaled = (av * 10.0 + 0.5).to_int();
+    let whole = scaled ~/ 10;
+    let frac = scaled mod 10;
+    f"{whole}.{frac}"
+}
+
+fn hit_row_to_csv(row: HitRow) -> str {
+    let t = row.time_ms.to_int();
+    f"{t},{row.dispenser},{row.tag_id},{row.reader_device},{fmt_ms1(row.detect_ms)},{fmt_ms1(row.sync_ms)}"
+}
+
+/// Compute percentile `p` in `0.0..1.0` over a non-empty ascending float array.
+fn percentile_sorted(xs: [float], p: float) -> float {
+    let n = xs.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let clamped = if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p };
+    let span = (n - 1).to_float();
+    let idx = (span * clamped + 0.5).to_int();
+    let safe_idx = if idx < 0 { 0 } else if idx >= n { n - 1 } else { idx };
+    xs.get(safe_idx) ?? 0.0
+}
+
+// ── Pure-Mimas Self-Checks (run in Nina VM and ejected to Node tests) ───────
+
+// 1. Exclusive camera lease: acquire, renew, deny rival, stale takeover, handoff
+check lease_acquire_or_renew(lease_empty(3000.0), "iphone", "iPhone", 1000.0, 3000.0).admitted == true
+check lease_acquire_or_renew(lease_empty(3000.0), "iphone", "iPhone", 1000.0, 3000.0).lease.epoch == 1
+check lease_acquire_or_renew(
+    lease_acquire_or_renew(lease_empty(3000.0), "iphone", "iPhone", 1000.0, 3000.0).lease,
+    "ipad",
+    "iPad",
+    1500.0,
+    3000.0,
+).admitted == false
+check lease_acquire_or_renew(
+    lease_acquire_or_renew(lease_empty(3000.0), "iphone", "iPhone", 1000.0, 3000.0).lease,
+    "ipad",
+    "iPad",
+    4100.0,
+    3000.0,
+).admitted == true
+check lease_acquire_or_renew(
+    lease_acquire_or_renew(lease_empty(3000.0), "iphone", "iPhone", 1000.0, 3000.0).lease,
+    "ipad",
+    "iPad",
+    4100.0,
+    3000.0,
+).outcome == LeaseOutcome::TakenOver
+check lease_handoff(
+    lease_acquire_or_renew(lease_empty(3000.0), "iphone", "iPhone", 1000.0, 3000.0).lease,
+    "iphone",
+    "laptop",
+    "MacBook",
+    1800.0,
+    3000.0,
+).lease.holder_id == "laptop"
+check lease_handoff(
+    lease_acquire_or_renew(lease_empty(3000.0), "iphone", "iPhone", 1000.0, 3000.0).lease,
+    "ipad",
+    "laptop",
+    "MacBook",
+    1800.0,
+    3000.0,
+).admitted == false
+check lease_merge(
+    lease_acquire_or_renew(lease_empty(3000.0), "iphone", "iPhone", 1000.0, 3000.0).lease,
+    lease_acquire_or_renew(lease_empty(3000.0), "ipad", "iPad", 1000.0, 3000.0).lease,
+).holder_id == lease_merge(
+    lease_acquire_or_renew(lease_empty(3000.0), "ipad", "iPad", 1000.0, 3000.0).lease,
+    lease_acquire_or_renew(lease_empty(3000.0), "iphone", "iPhone", 1000.0, 3000.0).lease,
+).holder_id
+
+// 2. Particle burst spawns and decays cleanly to 0 after 600 ms
+check spawn_burst(180.0, 140.0, "Dispenser A", 24, 7, 600.0).len() == 24
+check step_particles(spawn_burst(180.0, 140.0, "Dispenser A", 24, 7, 600.0), 300.0).len() == 24
+check step_particles(spawn_burst(180.0, 140.0, "Dispenser A", 24, 7, 600.0), 650.0).len() == 0
+
+// 3. CSV format & percentile math
+check hit_row_to_csv(HitRow {
+    time_ms: 1700000000123.0,
+    dispenser: "Dispenser A",
+    tag_id: 0,
+    reader_device: "iPhone",
+    detect_ms: 4.3,
+    sync_ms: 76.2,
+    epoch: 1,
+    trigger: "occlude",
+}) == "1700000000123,Dispenser A,0,iPhone,4.3,76.2"
+check percentile_sorted([10.0, 20.0, 30.0, 40.0, 50.0], 0.5) == 30.0
+check percentile_sorted([10.0, 20.0, 30.0, 40.0, 50.0], 0.95) == 50.0

@@ -1,0 +1,67 @@
+= HotSpot-style adaptive JIT tiering for Mimas --- 2026-12-03
+<hotspot-style-adaptive-jit-tiering-for-mimas-2026-12-03>
+The VM now runs the loop a JVM runs, reduced to its mechanics: the interpreter counts ops per chunk, a chunk whose count crosses a threshold is compiled to native code at the next dispatch-batch boundary, and the body table is swapped mid-run --- the frame that is inside the hot loop when its chunk tiers up goes native at the next batch, which is the cheap form of on-stack replacement this interpreter gets for free. Before this, JIT compilation was all-or-nothing ahead of time: `jit::compile` compiled every chunk of the program and `install_bc` installed the whole table before anything ran.
+
+== The mechanics
+<the-mechanics>
+- #strong[Hotness.] The dispatch loop's interpreted lane increments the top frame's per-chunk counter once per op (saturating; the borrow discipline is the `Trace::tick` one, because a nested dispatch must never meet a live borrow). Compiled bodies never count --- they no longer dispatch per op. With tiering off, the counters vec is empty and the untiered path pays one branch per batch.
+- #strong[Trigger.] `run`/`run_frame` dispatch in FUEL-sized batches (1024 ops). Between batches the controller scans the counters --- only when the dirty flag says one crossed --- compiles the hot chunks synchronously through the installed `vm::tier::Compiler` trait object (hottest first, capped per boundary so a program that crosses many thresholds in one batch pays its compiles over several), and rebuilds the `install_bc` table. Synchronous compile-at-boundary is the stub's stand-in for HotSpot's compiler threads; the seam is exactly there.
+- #strong[Installation is mid-body safe.] The body table is consulted per dispatch iteration, compiled bodies enter at whatever `code.ip` the frame is at (the ip2idx dispatcher already re-enters mid-body at every batch boundary), and register state is canonical at every observable boundary because shadow writeback flushes there. What it does not do: mid-batch patching (a batch is at most 1024 ops) and host-injected entries with `usize::MAX` fuel, which never hit a batch boundary.
+- #strong[Generators stay interpreted.] `install_bc` refuses them (the compiled dynamic-call cache cannot tell a generator's register stack apart), so a program containing generators makes tiering inert --- nothing even counts.
+
+== The compiler side
+<the-compiler-side>
+`mimas-jit` gained a per-chunk compiler behind the same crate: `emit.rs` was decoupled from the whole-program `Program` view (it only ever needed `chunks` + `bytes`), and the new `jit::Compiler` implements `vm::tier::Compiler` --- one cranelift JITModule per hot chunk. Whole-program `jit::compile` is unchanged and all 15 existing parity tests pass unmodified.
+
+Two details make per-chunk modules work:
+
+- The module's `bodies` call table is sized to the whole program and baked with the raw pointers of #emph[already compiled] bodies --- so a call to a chunk that tiered up earlier still enters it inline through the megashim. Entries not yet compiled are null, and `call_body` / `call_dyn` in `bc.rs` now turn a null table entry into the driver's `Flow::Call` (semantically identical, one round-trip slower). A chunk compiled later never appears in earlier modules' baked tables --- cranelift modules are immutable once finalized; a shared runtime-owned table is the noted future optimization.
+- The direct-call fast path (`CallDirect` as a native `call` below `INLINE_CALL_DEPTH`) is kept only for self-recursion in a tier compile --- the only target guaranteed in-module. Whole-program compiles pass every body, as before.
+
+== Per-CPU specialization, honestly stated
+<per-cpu-specialization-honestly-stated>
+`cranelift-native` detects the host ISA and its feature flags at every module build, so compiled code has always been host-exact --- that part is free. What this lane adds is the plumbing a per-model policy needs: `jit::Compiler` records the detected host feature vector once (`Compiler::cpu()`, e.g.~`aarch64+neon,lse,crc,dotprod,fp16`), and the controller asks a `policy` closure for a `Knobs` vector per compile --- optimization level, tier --- which lands in cranelift's settings for that chunk alone and is recorded in the tier report. The knob test compiles even-indexed chunks at `opt_level=none` and odd at `speed` and reads both back out of the report. The per-model scheduling table itself is the unbuilt next step; the vector it keys on is now plumbed end to end.
+
+== Numbers
+<numbers>
+`cargo test -p mimas-jit-test --test it -- tier::speed --ignored --nocapture`, dev profile (the interpreter is opt-level 3 in dev builds; cranelift itself is now opt-level 2 --- see the papercut below). Tiered numbers include the compile cost, which happens inside the run:
+
+#figure(
+  align(center)[#table(
+    columns: (20%, 20%, 20%, 20%, 20%),
+    align: (auto,auto,auto,auto,auto,),
+    table.header([workload], [interpreted], [tiered], [upfront JIT], [compile cost],),
+    table.hline(),
+    [hot\_loop (3M int iterations)], [151 ms], [#strong[12.0 ms (12.6x)];], [8.7 ms (17.5x)], [3.3 ms, 1 chunk],
+    [fib\_iter (300× fib(300k))], [4226 ms], [#strong[487 ms (8.7x)];], [451 ms (9.4x)], [3.9 ms, 1 chunk],
+    [fib\_rec (8× fib(24))], [92 ms], [#strong[20.2 ms (4.6x)];], [17.6 ms (5.2x)], [2.6 ms, 1 chunk],
+    [floats (600k iterations)], [31 ms], [#strong[7.6 ms (4.1x)];], [2.6 ms (11.9x)], [5.1 ms, 1 chunk],
+  )]
+  , kind: table
+  )
+
+The shape is exactly the intended one: tiered ≈ upfront-JIT + compile cost + one threshold's worth of interpreted warm-up. Single-chunk compiles cost 2.6--5.1 ms for 4--9 KB of machine code, so the break-even is a handful of milliseconds of interpreted execution --- HotSpot's compiler threads exist precisely to hide even that, and the trait seam is where they would plug in.
+
+== Verification
+<verification>
+`cargo test -p mimas-jit-test --test it` --- 26 passed, 0 failed. New `tier::` tests, next to the untouched parity/repro suites:
+
+- `tier_up_mid_run` --- the central claim: a 100k-iteration loop tiers mid-run, and the proof installation happened mid-run is the frozen counter: every compiled chunk's op count stops within one FUEL batch of the threshold (≤ 512+1024) although the loop executes \~600k ops, because counting stops when the frame goes native. Result identical to the interpreter's.
+- `tier_parity` --- tiered lane and never-tiered lane agree on `TEST_VALUE`, the `keep` log and the error outcome, on a fixture with strings, formatting, closures and recursion.
+- `tier_cross_chunk_calls` --- mutual recursion across chunks: whichever compiles first bakes a table where the other is still null, so its calls ride the `Flow::Call` fallback until the callee tiers too. Both halves compile; the result is exact.
+- `tier_knob_plumbing` --- the per-compile `Knobs` vector lands in cranelift's settings and in the report.
+- `cpu_profile_detected` --- the host feature vector is detected and non-empty.
+- `tier_inert_with_generators` --- a generator program compiles nothing, counts nothing, and still produces the right answer.
+- `tier_resets_on_load` --- loading a new program drops the old compiled modules and resets the counters; a stale `BodyFn` never survives into the new program's table.
+- `untiered_vm_is_untouched` --- no `enable_tiering`, no counting, no report.
+
+== Papercut fixed along the way
+<papercut-fixed-along-the-way>
+Dev-profile builds compile cranelift itself at opt-level 0, which inflated tier-up compile times \~10x (31.8 ms → 3.3 ms for the same chunk) and distorted every measurement of the compile stall. The workspace now builds `cranelift-codegen`/`frontend`/`jit`/`module`/ `native` and `regalloc2` at opt-level 2 in dev, same as the interpreter itself already was.
+
+== What this is not yet
+<what-this-is-not-yet>
+- No compiler threads --- compiles stall the batch boundary they run in. The trait object is `&mut` on the Vm; a background-lane design starts there.
+- No tier 2. `Knobs.tier` is always 1; a hotter recompilation lane (the pliron backend) implements the same `Compiler` trait.
+- No shared runtime-owned bodies table, so cross-chunk calls in tier modules bake once and never update. The `Flow::Call` fallback makes this a performance footnote, not a correctness one.
+- No OSR in the strict sense: a frame that never yields the dispatch loop (host-injected, `usize::MAX` fuel) never tiers. Batches make this a non-issue for `run`/`run_frame` programs.

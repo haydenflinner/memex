@@ -1,0 +1,522 @@
+= Sync protocol audit: correctness, obviousness, simplicity (2026-11-23)
+<sync-protocol-audit-correctness-obviousness-simplicity-2026-11-23>
+An independent read of the sync protocol as the code implements it. It covers the keeper (`host/keeper`), the thin body (`host/thin`), the browser (`host/web/src`), crypto and rosters (`host/seal`, `host/names`) and the wire (`proto.rs`). I read the code first and the docs after. The devlogs from today were evidence, not conclusions. Where I agree or disagree with one, the section says so.
+
+Nothing was built or run. Every finding cites the code at `c1c953a3`. Ranks: #strong[data] (data loss or corruption), #strong[binding] (wrong binding or a security gap), #strong[liveness];, #strong[cosmetic];.
+
+== Executive summary: the top 10
+<executive-summary-the-top-10>
+#figure(
+  align(center)[#table(
+    columns: (20%, 20%, 20%, 20%, 20%),
+    align: (auto,auto,auto,auto,auto,),
+    table.header([\#], [Finding], [Axis], [Rank], [Where],),
+    table.hline(),
+    [1], [A compaction wipes writes the compactor never held: a concurrent writer's envelope that lands before the compaction's first part, or everything a stale (behind, forked) copy lacks. Nothing checks that the compactor is current.], [correctness], [data], [`session.ts:1678-1695`, `lib.rs:1869-1891`],
+    [2], [The browser stores the log position before `known`, in separate fire-and-forget IndexedDB writes. A tab that dies between them restarts past writes it never applied, with no gap visible to `checkBehind`.], [correctness], [data], [`hub.ts:1284`, `session.ts:1119-1123, 1305`],
+    [3], [Half-joined parts (both clients) and the thin's stash are memory-only, but the position that passed them is saved. A crash between parts, or with a stashed envelope, loses that write on the replica. `known` never learned it, so no heal fires.], [correctness], [data], [`main.rs:308-370, 1033-1109`, `hub.ts:1290-1316`],
+    [4], [The keeper meters a `put` before it dedups it, and both clients re-seal a failed write under a new id. A delta past the per-minute meters (about 64 MiB) can never land, and each try leaves orphan parts that count toward the 256 MiB page cap until every write to the page is refused `quota`.], [correctness], [liveness], [`lib.rs:2113-2190`, `sealed.rs:46-59`],
+    [5], [A roster batch refused part-way returns before the fan-out and before `revoke_subs`. Watchers miss the ops that landed, and a member removed by an earlier op of the batch keeps the sub.], [correctness], [binding], [`lib.rs:1572-1637`],
+    [6], [Both clients treat a `nameok {why: "stale"}` as success. When two devices of one person publish the same name, the loser is told it published, while the name points at the other device's page.], [correctness], [binding], [`hub.ts:799-807`, `main.rs:2390-2405`],
+    [7], [A roster `wipe{before}` is a position with no generation. A ban purge renumbers positions. A wipe that lands after a purge cuts frames past the compaction's first part.], [correctness], [data (rare)], [`sealedlog.rs:158-186`, `lib.rs:1894-1920`],
+    [8], [`wrote` and `deny` carry no request id, so writes pair with answers by position per page. The thin pops a pending put on a sub's `read` deny (the browser guards this). The keeper answers nothing to a `put` with bad base64. The model's `Wrote`/`Deny` carry an envelope id the real wire lacks, so the model cannot see this class.], [correctness, obviousness], [liveness, path to data], [`main.rs:2305-2340`, `hub.ts:927`, `lib.rs:2114`],
+    [9], [The thin and the browser resolve names by different rules. The thin has no `/`↔`~` mapping (`nav.wire-name`), so `@x/ns/leaf` never resolves on a thin. Bare names, tail matches, tombstones and mirror ids all differ.], [obviousness], [binding], [`ops.rs:2904-3000`, `nav.ts:204-262`, `docs.rs:21`, `session.ts:288`],
+    [10], [Four catch-up paths overlap and disagree. The browser heals on every serve end (replay, rebuild, trim). The thin heals only inside `self sync` (a read with side effects) and at boot, and it has no trim, so a compacted log leaves it "behind" for good.], [simplicity], [liveness], [`main.rs:971-1031`, `ops.rs:1101`, `session.ts:443-501`],
+  )]
+  , kind: table
+  )
+
+Findings 1 to 3 are the same mistake in three places: #strong[a position is saved as if it meant "everything before it is in my document", but the code never makes that true.] Section 9 proposes one rule that removes all three.
+
+== Contents
+<contents>
++ The wire format (`proto.rs`)
++ Keeper: links, frames, cancel-safety
++ Keeper: the sealed log, serves, wipes and purges
++ Keeper: rosters, read gates, links
++ Keeper: names and handles
++ Thin client: sync, stash, heal, push, persistence
++ Browser: hub, session, push, live, nav
++ Name state and name resolution (all parties)
++ Catch-up paths
++ Crypto and rosters (`host/seal`, `host/names`)
++ Correct, but only by a subtle argument
++ Unbounded growth
++ Doc and spec against code
++ Simplification plan
++ What the tests and the model do not cover
++ Agreement and disagreement with today's devlogs
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 1. The wire format
+<the-wire-format>
+#strong[Invariant.] Each side reads exactly the frames the other wrote, in order, and each request has exactly one answer the asker can pair with it.
+
+=== Correctness
+<correctness>
+- #strong[The ceiling holds both ways.] `MAX_FRAME` is checked on read (`proto.rs:502`) and on write (`proto.rs:531, 551`). A too-big outbound frame is dropped before a byte is written, so the stream stays usable (`proto.rs:513-523`).
+- #strong[A declared length allocates before a byte arrives] (`proto.rs:505`). A peer that declares 16 MiB and sends nothing pins 16 MiB. The keeper's first read (the `hi`) runs before the handshake finishes and has no timeout (`main.rs:578`). Fresh endpoint ids are free, so many such conns pin memory until the QUIC idle timeout. Rank: liveness (DoS). Fix: cap the first frame at a few KiB, and read the body in pieces.
+- #strong[Unknown tags parse] as `Frame::Unknown` (`proto.rs:477-479`), and the keeper ignores them (`lib.rs:1567`). A known tag with a missing required field fails `decode` and drops the link (`main.rs:709-713`). This is fine, but the `Touch` doc comment says "an older host drops the link on a frame it can't parse" (`proto.rs:213-215`). That is true only for hosts older than the catch-all.
+
+=== Obviousness
+<obviousness>
+- #strong[`tip` has three layouts under one name.] In `sub` it is a claim `u64le(at) ‖ u64le(gen) ‖ u64le(serve)`. In `chunk` it is the position after the chunk, in the same layout. In `wrote` it is 8 bytes: the log end only, with no generation and no serve (`lib.rs:2165`, `sealed.rs:84-86`). All three are base64 inside a JSON string. A reader of `Frame` cannot see any of this (`proto.rs:137, 175, 237`). The confusion is already in the code: the thin decodes `wrote.tip` with the 24-byte `pos_of_tip`, which fails on 8 bytes and falls back to `(0, 0)` (`main.rs:2346-2347`). The value is unused, so nothing breaks yet.
+- #strong[Two byte orders.] The stream length prefix is big-endian (`proto.rs:501, 534`). The envelope framing inside `chunk.bytes` is little-endian (`lib.rs:353-358`, `main.rs:162-177`, `hub.ts:188-199`). The part header inside a plaintext is little-endian (`main.rs:180-196`).
+- #strong[`deny` is overloaded.] The key is a page id for a refused `sub` and for a refused `put`, `roster:<id>` for a roster op, `blob:<hash>` for a blob, and `""` for "not connected" (`lib.rs:1511`). The hint `write` means any of: a bad signature, a role failure, the per-person rate, the per-transport meter, a missing log, or a failed SQLite append (`lib.rs:2117-2133, 2153`). A client cannot tell "slow down" from "you may not". The spec makes `write` the rate hint on purpose (`keeper.limits`), which hides the difference.
+- #strong[`hi.v` is one-way.] The keeper says `v: 6` (`lib.rs:1367`). The thin says 5 (`main.rs:49`). The keeper never reads a client's `v` (`on_hi`, `lib.rs:1381`). Clients gate features on the keeper's version. The keeper cannot gate on the client's.
+- `sealed.rs:82-92` calls the 8-byte position "the sealed frontier `sub.vv`". There is no `vv` on a sealed sub. The name is from an older design. `claim`'s doc says its shape is `(position, serve)` (`sealed.rs:106`). It is three words.
+- `chunk_fit` prices the tip as 8 bytes (`split.rs`, `chunk_fit`). The real tip is 24. The 1 MiB headroom absorbs it. Cosmetic.
+
+=== Simplicity
+<simplicity>
+- #strong[Four framings carry one idea, "this is too big for one unit".]
+  #block[
+  #set enum(numbering: "(1)", start: 1)
+  + `part`/`parts` on `blob` frames (`lib.rs:272-306`); (2) `more` on `roster`, `chunk`, `objects` and `txs`; (3) the 13-byte part header inside the sealed plaintext (`main.rs:180-196`, `hub.ts:218-234`); (4) `frameparts.ts` on the browser for outbound frames. Only (3) has to exist, because the keeper must not see write boundaries. (1) and (4) could be one generic `part` wrapper. (2) is fine as is.
+  ]
+- `tip` as packed base64 buys nothing over a JSON object `{at, gen, serve}`. The packing forces three decoders (`sealed.rs:111-124`, `main.rs:152-160`, `hub.ts:202-213`) that must agree on byte order.
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 2. Keeper: links, frames, cancel-safety
+<keeper-links-frames-cancel-safety>
+#strong[Invariant.] One live conn per device id. Every frame that conn sends is handled in order against that device's `Peer`. A dropped conn leaves no state that a later conn can misread.
+
+=== Correctness
+<correctness-1>
+- #strong[Cancel-safety holds in the serve loop.] Frames are read on a pump task that feeds a channel (`main.rs:673-688`). The `select!` arms are `frame_rx.recv()`, `conn.read_datagram()` and `dead_rx.recv()` (`main.rs:704-752`). All three are cancel-safe: the channel and the datagram yield whole items. The writer's `timeout(write_raw)` can tear a write, but a tear always ends the link (`main.rs:639-662`), which AGENTS.md allows.
+- #strong[The world lock is held across a network write.] The `hello` is written with `world.lock()` held (`main.rs:562-572`). The frame is small and normally fits the initial stream window, so this does not block today. It is one slow peer away from stalling every link. Rank: liveness (latent).
+- #strong[One device, one conn.] A re-dial closes the old conn and takes its slots (`main.rs:600-615`). The old serve loop may still hand a queued frame to `on_frame` after the new `on_hi` reset the peer (`main.rs:617-620`). Its answer goes to the new conn's sender. A stale `sub` then answers under its old serve id, and both clients drop chunks of an old serve (thin: mostly, see section 6). Safe, but only because of the serve id.
+- #strong[Browser tabs share one device key.] A Web Lock elects one tab per origin to hold the conn (`lease.ts`). Other tabs reach it through a BroadcastChannel (`tabsync.ts`). This works, but it is a third op transport (host, live, tab bus) that no doc in scope mentions.
+- `on_hi` on a live link clears subs, watches and tunes, but not `ledger_peers` (`lib.rs:1395-1407`, `on_leave` at `1441-1446`). A re-hi keeps hearing ledger entries. Cosmetic.
+
+=== Obviousness
+<obviousness-1>
+- The per-conn rate cap is a token bucket: 100 frames a second with a burst of 500 (`main.rs:699-724`). `hostile-client.md` says "100 f/s per link". The burst is the important part: it is why a thin with 650 rosters can relink.
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 3. Keeper: the sealed log, serves, wipes and purges
+<keeper-the-sealed-log-serves-wipes-and-purges>
+#strong[Invariants.]
+
+- L1. Positions are dense: the frame at position `p` is the `(p - base)`th survivor.
+- L2. A client's stored `(at, gen)` is honoured only when it names the same frames it named when stored.
+- L3. A wipe removes only frames that every future reader can do without, because a later frame carries their content.
+- L4. Every admitted `put` gets exactly one answer, and a replay of a landed `put` gets the same answer.
+
+=== Correctness
+<correctness-2>
+- #strong[L2 holds for purges, by the generation.] A ban purge deletes the writer's rows, renumbers the survivors and moves `gen` in one transaction (`sealedlog.rs:158-186`). `claim` honours a position only under the current `gen` and inside `base..=end` (`sealed.rs:111-124`). `purge_person` also rewinds every live sub to 0 (`lib.rs:1910-1915`). This is right.
+- #strong[L3 fails for concurrent writers (finding 1).] `compact` exports the compactor's whole document, writes it as parts, then wipes before the first part's position (`session.ts:1678-1695`). A write W from another device that lands at a position before the first part, but that the compactor had not applied when it exported, is wiped. It is in no later frame. W's author never re-sends it: its `known` moved on `wrote`. Readers that already merged W keep it. New readers, and readers whose saved position is before W, never get it. Later writes by W's author depend on W, so they park on those readers, and `stalls` reports a fork. Rank: data.
+- #strong[L3 fails worse for a stale compactor.] `compact` checks the admin role (`capsui.ts:309-312`) and nothing else. It does not ask `layoutSafe`, `behind`, `forked`, the stash, or parked ranges. A browser that is behind (the 2026-11-20 market had several) wipes every op its copy lacks. The button is manual ("Compact History"), so this is rare. When it happens, new readers lose a large part of the page.
+- #strong[L3 fails across a purge (finding 7).] `Wipe{before}` is a bare position (`lib.rs:1844-1846, 1869-1891`). If a ban purge lands between the compaction's parts and its wipe, the survivors shift down, and `before` now points past the compaction's first parts. The wipe deletes part of the snapshot. Rare (a ban during a compaction). Rank: data.
+- #strong[L4 fails for replays after a burst (finding 4).] `on_put` runs `meter_transport` and `log.admit` (the per-person rate and the page byte cap) before the `seen` dedup (`lib.rs:2121-2141`). A browser resends every pending `put` on relink (`hub.ts:653`). A replay of a landed write inside a full window gets `deny write`, which `wire.replay-safe` forbids. The `hello` comment claims v5 moved "dedup ahead of the rate windows" (`lib.rs:1359-1363`). That is true for roster ops, names and handles. It is not true for puts.
+- #strong[Large writes wedge a page (finding 4, continued).] The transport meter allows 64 MiB a minute (`lib.rs:133`), about 85 parts of 768 KiB. A delta over that is refused part-way, every time, because both clients send parts faster than the window refills. The parts that landed stay in the log forever. They can never join, because the retry re-seals under a new random write id (`main.rs:180-196`, `hub.ts:218-234`). Each try adds about 64 MiB. After about four tries the page passes `MAX_PAGE_BYTES` (`sealed.rs:12`), and every write to it, by anyone, is refused `quota`. The browser stops after 8 retries (`session.ts:1196`). The thin retries every 15 s forever (`main.rs:3073-3110`). Rank: liveness, with a permanent wedge.
+- #strong[`on_put` answers nothing to bad base64] (`lib.rs:2114-2116`). Both clients pair answers by position, so one unanswered put shifts every later pairing on that page (section 6). A client bug triggers it. A hostile client harms only itself.
+- #strong[A wiped id is "seen" forever] (`sealedlog.rs:43-51, 136-139`). A re-put of a wiped envelope is acked with `at: None` and not stored. This is correct only because the 8-byte random write id inside the plaintext makes a byte-identical re-put practically impossible.
+- A frame stored before the ingest cap, too big to serve, is skipped with a log line (`lib.rs:2254-2263`). Its readers never learn it was skipped. Rank: cosmetic (legacy rows only).
+
+=== Obviousness
+<obviousness-2>
+- `wrote.tip` is the log end, not the write's position. The browser computed the wipe from it and lost compaction parts (finding 3 of phase B). The fix added `at`. The field name `tip` still invites the old mistake.
+- `Sub.answer` (`lib.rs:376`) means "send a chunk even if empty". The empty chunk is the "you are current" signal. Nothing in `proto.rs` says that an empty `chunk` with `more` absent means current.
+
+=== Simplicity
+<simplicity-1>
+- #strong[Wipe by envelope id, not position.] The compactor knows its first part's head id. A `wipe{keep_from: <id>}` resolves on the keeper under its own lock. That removes `wrote.at`, the gen coupling of finding 7, and the "end minus parts" trap. Cost: a roster op shape change. There are no migrations yet.
+- `enc_wipes` stores every wiped id with its full page id, never pruned (section 12).
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 4. Keeper: rosters, read gates, links
+<keeper-rosters-read-gates-links>
+#strong[Invariants.]
+
+- R1. A roster op lands whole or not at all (`roster.refusal-atomic`).
+- R2. Every watcher sees every landed op, in order, with no gap.
+- R3. When a member loses read, their live sub ends at once (`keeper.access`).
+- R4. A link-proved read is served only while the link grants (`privacy.link.bounds`).
+
+=== Correctness
+<correctness-3>
+- #strong[R1 holds per op.] A removal carries its rotation in the same op (`rotate` on `Set` and `RemoveLink`, `roster.rs:775-853, 906-911`). `network.md` says "the op that removes and the op that rotates commit together", which reads as two ops. It is one.
+- #strong[R2 and R3 fail for a batch refused part-way (finding 5).] `on_roster` appends ops one at a time. On the first refusal it pushes the `deny` and returns (`lib.rs:1588-1606`). The fan-out to watchers and `revoke_subs` come after the loop (`lib.rs:1610-1636`) and never run. The ops that landed are stored. Watchers hear them only when they re-watch. Before that, the next fan-out starts past them, so a watcher sees a gap and its keyring refuses the chain (`roster.chain`). A member removed by an early op of the batch keeps its sub, its chat and its presence until some later roster change. Batches are common: `append` sends `Vec<Op>` (`main.rs:869-915`), and a birth resend carries a whole chain (`main.rs:1947-1961`).
+- #strong[R3 is not re-checked for time.] `link_reads` is judged per push (`lib.rs:2218-2227`), so a link that expires stops getting log bytes. Chat and presence fan out to every peer with a sub entry, with no read check (`lib.rs:1478-1503, 2396-2400`). An expired link is not a roster event, so `revoke_subs` never runs for it. Until the conn drops, its holder hears chat and sealed presence. It can open the presence: expiry does not rotate the key. Rank: binding (low).
+- #strong[The per-device person index re-binds] on every person-roster op and wakes the subs of any peer whose person changed (`lib.rs:1809-1820`). A device removed from its person loses every read gate at the next push. Right.
+- #strong[Store errors are swallowed.] `store_op` logs and moves on (`lib.rs:1762-1781`). The in-memory roster has the op. The disk does not. After a restart the chain no longer replays and the roster is dropped (`keeper.replay`). Rank: data (disk-full only).
+
+=== Obviousness
+<obviousness-3>
+- `role_of` includes the public floor; `member_role_of` does not (`roster.rs:1203-1226`). Reads use the first, names use the second. The names say which is which, which is good.
+- `keeper.access` says "a device with no person MUST be refused". The code serves person-less devices on public pages and through link proofs (`lib.rs:1993-2011`). The spec means private pages; the sentence does not say so.
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 5. Keeper: names and handles
+<keeper-names-and-handles>
+#strong[Invariants.]
+
+- N1. `(person, name)` maps to the latest record, by seq.
+- N2. A record is accepted only from a current device of the person, and (now) only for a page the person is a member of.
+- N3. A refusal tells the asker whether its own record landed.
+
+=== Correctness
+<correctness-4>
+- N1 and N2 hold. Idempotency runs before the cooldown (`lib.rs:2577-2585`). `name.role` uses `member_role_of` (`lib.rs:2594-2605`).
+- #strong[N3 fails for two devices of one person (finding 6).] The answer to a stale record carries only the stored seq (`lib.rs:2583`), not the stored page. Both clients map `stale` to success: "names are person-scoped, so a stored seq past ours can only be a record of ours" (`hub.ts:801-806`; thin `main.rs:2390-2405`). Two devices of one person that publish one name at the same seq both hear success. The name points at the first page. Rank: binding. Fix: send the stored record in the refusal, and compare its `page`.
+- Readers verify a record against the person roster at its `as_of`, not against the current device set (`device_of`, `roster.rs:1308-1325`). A name survives the removal of the device that signed it. A malicious keeper could accept a stolen device's record dated before its removal. `network.md` lists that as an honest limit.
+- The `thumb` rides unsigned (`names/src/lib.rs:136-150`). The keeper can swap it. A reader verifies the blob by hash, so the worst case is a wrong picture. Cosmetic.
+- Tombstones go to anyone (`lib.rs:2630-2656`). Documented, with a proposed fix.
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 6. Thin client: sync, stash, heal, push, persistence
+<thin-client-sync-stash-heal-push-persistence>
+#strong[Invariants.]
+
+- T1. A saved position `p` means: every write in frames before `p` is in the document, or will be replayed into it on boot.
+- T2. `known` is never less than what the keeper served, and never claims a write the keeper refused.
+- T3. Every local op reaches the keeper or stays marked unsynced.
+- T4. An op id is minted once (`sync.model.ids`).
+
+=== Correctness
+<correctness-5>
+- #strong[T1 fails for the stash (finding 3).] An envelope whose key the keyring lacks goes to `sub.stash` (`main.rs:1083-1101`). The position moves past it and is saved (`main.rs:1061-1062, 1078-1080`). The stash is not in `Persisted` (`main.rs:308-370`). After a crash, the envelope sits in the saved held log, but `boot_heal` replays the log only when the document trails `known` (`main.rs:2736-2754`), and `known` learns a write only when it applies (`main.rs:1199-1338`). The write is lost on that replica until something resubs from 0.
+- #strong[T1 fails for parts (finding 3).] `sub.parts` is memory-only (`main.rs:247-257, 1111-1173`). A crash between two parts of one write loses the first part's place in the assembly. The second part arrives after restart and never completes. `known` never moves. Assemblies that never complete are never dropped either.
+- #strong[T1 holds otherwise, by `known` plus the held log.] The position, `known` and the held log go into one `Persisted` snapshot (`main.rs:2509-2566`), written atomically by tmp and rename (`main.rs:83-136`). The document save trails by up to 30 s (`SAVE_MIN_GAP_S`). A crash leaves a document behind `known`, and `boot_heal` replays the held log. When more than `LOG_CAP` (8192) envelopes arrived since the last document save, the replay is short, and only `heal_behind` (section 9) closes the gap.
+- #strong[T2 holds loosely.] `learn` merges each applied write's end version (`main.rs:1340-1356`). It also runs when the import fails: `Err(_)` gives `(None, false)` and `learn` still follows (`main.rs:1280, 1328-1330`). No event names the failure. The browser does the opposite: a failed import does not learn (`session.ts:1294-1304`). With the thin's rule, `behind` shows the gap and `heal_behind` retries a write that will fail again, once a minute per `self sync`.
+- #strong[T3: the put pairing can shift (finding 8).] `push` queues one waiter per part in `asks.write[roster]` (`main.rs:1384-1400`) and pops it on `wrote` or `deny` with that key (`main.rs:2334-2352`). The `deny` handler pops a write waiter for any deny on the page key, including a `read` deny for a `sub` (`main.rs:2334-2338`). The browser skips `read` (`hub.ts:927`). After one wrong pop, each later `wrote` resolves the waiter behind its own. A success can then resolve a part that is still in flight, and if that part is refused, nobody hears it. `push` would learn the full version, and the op would never be pushed again. The trigger is a role change racing a push, so it is rare. Rank: liveness, with a path to data.
+- #strong[T3: the roster pairing can shift.] On `rosterok` the thin pops the head waiter and applies its ops to the keyring as landed (`main.rs:2277-2302`). `on_hello` resends pending births without a waiter (`main.rs:1947-1961`). If an `append` to the same roster is queued behind that resend, the birth's `rosterok` pops the append's waiter, applies the append's ops locally, and resolves it. If the keeper then refuses the append, the `deny` finds an empty queue. The local keyring keeps an op the keeper never took. The keeper sends the head `seq` in `rosterok`. Neither client uses it to pair.
+- #strong[T3 holds for a refused write by retrying forever.] A write the keeper refuses for good (a removed writer) stays in `unsynced` and is re-sealed every 15 s (`main.rs:3073-3110`). The receipt says `synced: false`. That is honest, but each retry is a new envelope.
+- #strong[T4 holds.] A fresh `tab_nonce` each boot (`main.rs:2589`), old nonces kept while a document holds their ops (`prune_nonces`, `main.rs:2756-2767`). I agree with the phase-B fix.
+- #strong[A stale serve's chunk is accepted when it is ahead.] `on_chunk` drops an old serve's chunk only when `at <= pos.at && gen <= pos.gen` (`main.rs:1042-1048`). The keeper documents the rule as "a client drops a chunk of any serve but its latest" (`sealed.rs:94-98`), and the browser follows it (`hub.ts:1233`). After `heal_behind` sets the position to 0, an in-flight chunk of the old serve moves it forward again. This is mostly harmless because imports dedup, but it fills the held log with duplicates and makes the rule unpredictable. Rank: cosmetic.
+- #strong[The held log evicts with `Vec::remove(0)`] (`main.rs:1049-1052`). At the cap, every new envelope shifts 8192 entries. A catch-up is quadratic. Rank: liveness (CPU).
+
+=== Obviousness
+<obviousness-4>
+- #strong[Runtime truth lives in `subs`, load-time truth in `st`.] `st.poss`, `st.knowns` and `st.logs` are read at load (`main.rs:2681-2694`) and rebuilt from `subs` on every persist (`main.rs:2541-2551`). `on_chunk` still writes `st.poss` (`main.rs:1062`) and `learn` writes `st.knowns` (`main.rs:1354`). Those writes are dead: the next persist overwrites them. A `learn` for a roster with no sub is lost the same way.
+- `Core.resolved` is never read (`main.rs:465-467`). `_claims_cover_static` is never called (`main.rs:1501-1504`).
+- #strong[`self sync` is a read that writes.] It runs `heal_behind`, which can replay the held log, persist, and resub (`ops.rs:1095-1106`). A monitoring loop that polls `self sync` causes whole-log resubs.
+
+=== Simplicity
+<simplicity-2>
+- The state file holds every sub's held log (up to 8192 base64 envelopes each) and is rewritten whole. The devlog notes a 69 MB state that blocked the reader. A per-roster file, or SQLite, removes the throttle machinery (`last_persist`, `SAVE_FLUSH_MS`, `save_deferred`, `doc_saved`).
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 7. Browser: hub, session, push, live, nav
+<browser-hub-session-push-live-nav>
+#strong[Invariants.] B1 to B4 are T1 to T4 for the browser. B5: a live write never leaves an op only on peers.
+
+=== Correctness
+<correctness-6>
+- #strong[B1 fails between the position and `known` (finding 2).] `drainStash` opens a chunk's envelopes, saves `pos:<page>` with a fire-and-forget IndexedDB write (`hub.ts:1284-1285`), and only after the loop hands the writes to the session (`hub.ts:1287`). The session imports them on its own apply chain (`session.ts:205`) and only then saves `known:<roster>` (`session.ts:1119-1123, 1305`). During a big catch-up the apply chain trails the hub by many chunks, because `docFor` and imports await. A reload in that window restarts with a position past writes that are in neither the document nor `known`. `checkBehind` compares the document with `known`, sees no gap, and the writes are gone on that replica. A reload during catch-up is a normal thing to do. Rank: data.
+- #strong[B1 fails for parts (finding 3).] A live subscriber gets each part of a multi-part write in its own chunk, because each part is a separate append and each append wakes the sub (`lib.rs:2155`). The position is saved after each chunk. The parts map is memory-only (`hub.ts:240`). A reload between parts loses the write. `joinParts` never drops an incomplete assembly.
+- #strong[B1 holds for the stash.] The browser stops at the first envelope it cannot open and does not move the position past it (`hub.ts:1259-1272`). This is the right rule, and the thin should copy it.
+- #strong[B3 stops after 8 tries.] A failed push retries on a doubling backoff, at most 8 times (`session.ts:1189-1197`). After that, an edit waits for the next edit or a reload. The thin retries forever. `thin.write.retry` binds only the thin. Rank: liveness.
+- #strong[B5 is narrowed, not fixed.] `livePush` waits for the document save before it sends (`session.ts:1206-1214`). The wait is bounded at 1.5 s, and a timeout or a failed save logs a warning and sends anyway (`savewait.ts:10-23`, `page.ts:2441-2447`). Even when the save lands, the op reaches the keeper only when its author reopens that page in that browser. A tab closed for good between the live send and the put leaves the op on the peers alone. Peers never push it: it is not their peer, and an admin's push skips foreign peers (`session.ts:1168-1172`). I disagree with "fixed" in the phase-B devlog: the fix covers a crash and a restart, not a tab that never comes back.
+- #strong[`known` after a push includes live peers' ops.] `push` learns the whole document version (`session.ts:1162, 1185`), which includes ops that arrived live and may never reach the keeper. That never causes a missed push (those peers are foreign), but `known` stops meaning "what the keeper holds".
+- #strong[Roster acks pair two ways.] `onRosterOk` pops the head waiter (`hub.ts:1152-1163`). `onDenyFrame` pairs by the refused op's seq (`hub.ts:908-924`). A deny that matches a waiter that is not the head leaves the head for a later `rosterok`, which then resolves the wrong ask.
+
+=== Obviousness
+<obviousness-5>
+- Pages, positions, `known`, roster ops and the document live in separate IndexedDB records with separate write paths and timers (`hub.ts:1284`, `session.ts:1122`, `hub.ts:958-975`, `page.ts` saves). Nothing states the order they reach disk in, and the protocol depends on that order.
+- `known` means "the version the host has" in the field comment (`session.ts:149`) and "what served writes claim" in `checkBehind` (`session.ts:436-442`). It is both, plus live ops (above).
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 8. Name state and name resolution
+<name-state-and-name-resolution>
+#strong[Invariant.] `goto X` and `#/X` bind the page X names for that reader, the same page on every body.
+
+=== How many kinds of name state are there?
+<how-many-kinds-of-name-state-are-there>
+#figure(
+  align(center)[#table(
+    columns: (25%, 25%, 25%, 25%),
+    align: (auto,auto,auto,auto,),
+    table.header([State], [Where], [Written by], [Read by],),
+    table.hline(),
+    [Handle record], [keeper `handles`], [owner], [lookups],
+    [Name record], [keeper `names`], [owner], [lookups, catalogs],
+    [Shelf name], [carry/index page manifest], [owner's devices], [both clients],
+    [Document's own name], [`Doc.name` / `DocState.name` (thin)], [`goto` stamps an empty one (`ops.rs:2843-2845`), `open_doc` names a mirror after its leaf (`ops.rs:3133-3141`), fold copies a stray's], [thin shortcut, `misbound`],
+    [Mirror label], [browser `library-*` page name], [filled from the document's own name (`app/pages.ts`)], [`classifyName`],
+    [Wire cache], [`wireHandles`, `wireNames` (`netsession.ts`)], [lookups], [nav, mentions],
+    [Thin `resolved`], [`Core.resolved`], [nothing], [nothing (dead)],
+    [Visited catalog], [browser], [host's names], [`classifyName`],
+    [Tombstoned names], [browser `gone`], [deletes], [revive],
+  )]
+  , kind: table
+  )
+
+That is eight live kinds and one dead one. The "recorded name" that `misbound` trusts is the least trustworthy: the thin's comes from the first goto that bound the document (`ops.rs:2843-2845`), and a wrong first binding stamps a wrong name for good. The spec admits the thin half as `#drift` under `sync.model.misbind`.
+
+=== Correctness
+<correctness-7>
+- #strong[The thin cannot resolve a namespaced published name.] The browser publishes `ta/hw1` as `ta~hw1` and maps `~` back (`nav.ts:32-33`, `publishing.ts:52-53`, `nav.wire-name`). The thin splits `@devon/games/pong` into handle `devon` and leaf `games/pong` and compares it with stored names (`ops.rs:3034-3086`). The stored name is `games~pong`. The goto fails. The thin's `publish_name` also does no mapping (`main.rs:1820-1866`). Rank: binding (a failure to bind, not a wrong bind).
+- #strong[Bare names resolve differently.] The thin tries a held document's name, the shelf, then the person's own published records, then the host person's (`ops.rs:2919-2989`). The browser tries the open page, the visited catalog, the same-namespace form, exact, a tail match (`pong` finds `games/pong`), tombstones, and goes to the wire only for names with `/` (`nav.ts:204-262`). The same bare name can bind different pages on a thin and a browser of one person.
+- #strong[Mirror ids differ.] The thin's is `library-<roster>` (`docs.rs:21-23`). The browser's is `library-<host12>-<roster>` (`session.ts:288-293`). Both pass the `library-` guards, so this is safe today, but the same concept has two id formats.
+- #strong[What is right:] both clients verify records against the person roster at the keeper's watermark before following them (`main.rs:818-867`, `netsession.ts:412-433`). Both refuse a bare name on a mirror. Both refuse a misbind with the same message.
+
+=== Simplicity
+<simplicity-3>
+- Put one resolver in Rust (`host/names` already ships to the browser through `seal-wasm`) that takes the evidence as data, as `classifyName` already does. Both clients call it. That removes the `~` gap, the bare-name split and the twin `misbound` implementations. Cost: moving `nav.ts`'s classifier (about 60 lines) and teaching the thin to supply the evidence it has.
+- Drop the stamped "recorded name" as a source of truth. Use the page's own name from the document (cards carry it) or the shelf. `misbound` then checks the page, not a stamp.
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 9. Catch-up paths
+<catch-up-paths>
+#strong[Invariant.] A replica that holds less than the keeper served eventually holds it, or says why not.
+
+=== What exists
+<what-exists>
+#figure(
+  align(center)[#table(
+    columns: (25%, 25%, 25%, 25%),
+    align: (auto,auto,auto,auto,),
+    table.header([Path], [Who], [When], [What],),
+    table.hline(),
+    [Relink resub], [both], [every link up], [`sub` at the saved position (`main.rs:1941-1943`, `hub.ts:653`)],
+    [`boot_heal`], [thin], [boot, if the document trails `known`], [replay the held log (`main.rs:2736-2754`)],
+    [`open_doc` replay], [thin], [a new or rebound binding], [replay the held log (`ops.rs:3168-3178`)],
+    [`heal_behind`], [thin], [inside `self sync` only], [replay the held log, then resub from 0, at most once a minute, only if `known` moved (`main.rs:971-1031`)],
+    [`checkBehind`], [browser], [every serve end], [replay from 0 once; rebuild a bare copy once; trim `known`; else forked (`session.ts:443-501`)],
+    [More-stall], [browser], [a `more` serve silent for 120 s], [resub from 0 (`hub.ts:1236-1241`)],
+    [`self heal` / `replay`], [browser], [agent op], [resub from 0 (`session.ts:546-552`)],
+    [`relay`], [thin admin], [agent op], [re-seal another peer's ops (`ops.rs:4179`)],
+  )]
+  , kind: table
+  )
+
+=== Correctness
+<correctness-8>
+- #strong[The thin never trims.] After a compaction, `known` names ops whose frames are gone. The browser trims `known` after a rebuild that parks nothing (`session.ts:481-493`). The thin has no such step. Its page reads "behind" for good, and every `self sync` past the one-minute limit resubs the whole log. Rank: liveness.
+- #strong[The thin heals only when asked.] `heal_behind` runs only from `self sync` (`ops.rs:1101`). A resident that never calls `self sync` never heals. The model drives the thin heal from a timer (`sync-kit.lina:966-1000`), which the thin does not have.
+- #strong[No path covers finding 2 or 3.] All of them start from `behind = doc < known`. A write that never reached `known` is invisible to every one of them.
+
+=== Simplicity
+<simplicity-4>
+- One ladder for both bodies: on every serve end, if the document is behind `known`, replay; if still behind and the copy holds nothing the host lacks, rebuild; if still behind with no parked range, trim; else report forked. The browser has it. Port it to the thin, run it on serve end, and make `self sync` a pure read. That removes `heal_behind`, `boot_heal` (the serve after boot runs the ladder), the `healed`/`last_heal` fields and the `self sync` side effect. Cost: medium. The thin needs a "rebuild" (a bare `Page`, a resub from 0), which `forgetPosition` already shows how to do.
+- The `open_doc` replay exists because a binding made after the log was fetched never sees it. With one local per roster (`sync.one-local`) enforced at bind time, a new binding can resub from 0 instead, and the held log is no longer needed for that.
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 10. Crypto and rosters
+<crypto-and-rosters>
+#strong[Invariants.] An envelope opens only for a reader with its epoch key. Its writer is a current device of a person with write at the cited roster state. A host cannot forge either.
+
+=== Correctness
+<correctness-9>
+- The envelope's dedup id is `HMAC(page key, "id" ‖ pt)` (`envelope.rs:48-55`). The keeper sees it but cannot check it. Readers check it after decrypting (`envelope.rs:214`). A writer could put a forged id. That only lets a writer shadow its own future write, so it is harmless.
+- The id covers the plaintext, which includes the random 8-byte write id of the part header. So two seals of the same delta never dedup. This is why retries grow the log (finding 4). A deterministic write id (a hash of the delta and the writer's peer and counter range) would make a retry dedup at the keeper for free.
+- Removal with rotation is one op (`roster.rs:829-853`). A removed member keeps old epochs. New epochs are wrapped without them. Right.
+- New members get every past epoch through `history` (`privacy.link.history`). The blob scope derives from the genesis key. That is a design choice, stated in the spec.
+
+=== Simplicity
+<simplicity-5>
+- Three blob sealing schemes stay readable (plaintext from pre-v3, v1, v2), and two presence forms (`hub.ts` `onDatagram` plaintext branch). Each has a stated removal plan. Track them as dated removals, not open-ended fallbacks.
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 11. Correct, but only by a subtle argument
+<correct-but-only-by-a-subtle-argument>
+These hold today. A new engineer would not see why. Each argument belongs in a code comment or the spec.
+
++ #strong[Resume is safe across a purge] because positions renumber only in a purge, a purge always moves `gen`, and `claim` honours a position only under the current `gen` (`sealed.rs:111-124`, `sealedlog.rs:170-182`). A wipe never renumbers, so it needs no `gen` change.
++ #strong[A stale sub frame after a re-dial is harmless] because every chunk carries the serve id, and the browser drops chunks of any serve but its latest (`hub.ts:1233`). The thin only half-follows this (section 6).
++ #strong[The keeper's serve loop is cancel-safe] because every `select!` arm yields whole items: a channel of parsed frames, whole datagrams, a unit signal (`main.rs:704-752`). The writer may tear a frame, but only on a path that kills the link.
++ #strong[An empty `chunk` means "current"] because `answer` forces one chunk per `sub` even with nothing new (`lib.rs:2241-2243`), and the chunk without `more` ends the serve. Nothing in `proto.rs` says so.
++ #strong[Op ids stay unique after a thin crash] because each boot draws a fresh nonce, a peer id is a hash of the nonce, and old nonces stay only while a document holds their ops (`main.rs:2589, 2756-2767`).
++ #strong[A thin's `known` after a push can include every non-own peer] because the thin has no live path, so every non-own op in its document came from the keeper. A browser's cannot claim that (section 7). The two `known`s mean different things.
++ #strong[`seen` blocks a re-put of a wiped envelope forever,] and this is safe only because the random write id makes identical plaintext unlikely (section 3).
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 12. Unbounded growth
+<unbounded-growth>
+#figure(
+  align(center)[#table(
+    columns: (33.33%, 33.33%, 33.33%),
+    align: (auto,auto,auto,),
+    table.header([What], [Where], [Bound],),
+    table.hline(),
+    [Wiped envelope ids, each with the page id], [keeper `enc_wipes` (`sealedlog.rs:34-38`)], [none; a compaction trades log bytes for about 100 bytes per wiped envelope],
+    [Orphan parts of failed multi-part writes], [keeper `sealed_log`], [the page cap (256 MiB), then the page is wedged (finding 4)],
+    [Incomplete assemblies], [thin `Sub.parts`, browser `Sub.parts`], [none; memory only],
+    [Name tombstones], [keeper `names`], [none (documented)],
+    [Per-person write windows], [keeper `Log.rate` (`sealed.rs:29`)], [one entry per writer per page, never pruned],
+    [Chat tails], [keeper `chat` (`lib.rs:525`)], [64 lines of 8 KiB per page, kept until the page is deleted],
+    [Foreign peers, peer→person maps], [thin `foreign`, `peer_people`; browser `foreign`, `peerPeople`], [none; `foreign` is persisted],
+    [The thin state file], [`Persisted.logs`], [8192 envelopes per sub, all subs, one file rewritten whole],
+    [Positions and `known` per roster], [browser IndexedDB `pos:*`, `known:*`], [never deleted],
+  )]
+  , kind: table
+  )
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 13. Doc and spec against code
+<doc-and-spec-against-code>
+#figure(
+  align(center)[#table(
+    columns: (25%, 25%, 25%, 25%),
+    align: (auto,auto,auto,auto,),
+    table.header([Doc or spec], [Says], [Code], [Verdict],),
+    table.hline(),
+    [`wire.answered` (03-sync)], [every durable ask pairs with its outcome exactly: tag, stored record, or op seq], [`put`s pair by position per page key; `wrote`/`deny` carry no id (`lib.rs:2160-2169`); a bad-base64 `put` gets no answer (`lib.rs:2114`)], [drift],
+    [`wire.replay-safe` (03-sync)], [a replay never gets a refusal a rate window would have given], [`on_put` meters before dedup (`lib.rs:2121-2141`)], [drift],
+    [`keeper.access` (03-sync)], [a device with no person MUST be refused], [public pages and link proofs serve person-less devices (`lib.rs:1993-2011`)], [wording drift; means private pages],
+    [`keeper.access` (03-sync)], [a removed member's live sub MUST go quiet], [not after a batch refused part-way (`lib.rs:1588-1606`)], [drift],
+    [`privacy.link.bounds` (03-sync)], [an expired link reads nothing], [log pushes stop; chat and presence keep flowing to an existing sub (`lib.rs:1478-1503, 2396-2400`)], [partial],
+    [`sync.model.lost` (03-sync), with two `#resolved` notes], [an acked write reaches every replica], [compaction race and stale compactor (finding 1), browser position before `known` (2), unsaved parts and stash (3)], [drift, not yet noted],
+    [`nav.classify`, `nav.wire-name` (02-pages)], [one classifier; `/` publishes as `~`], [the thin has its own resolver and no `~` mapping (`ops.rs:2904-3086`)], [drift for the thin],
+    [`docs/sync-model.md` "Names"], [the keeper does not check that the person owns the page], [`name.role` checks membership since `b07b052e` (`lib.rs:2594-2605`)], [stale doc],
+    [`docs/sync-model.md` "Names"], [thin `publish {name}` without `page` publishes `current`], [it refuses now], [stale doc],
+    [`docs/sync-model.md` frames table], [`wrote {key, tip}`; `deny` is write, size, quota], [`wrote` has `at`; `deny` also `read`, `rate`-as-`write`, `not connected`, roster denies], [stale doc],
+    [`docs/sync-model.md` "What Loro does"], [thin `heal_behind` runs on a catch-up timer (and the model's `timer` assumes so)], [`heal_behind` runs only inside `self sync` (`ops.rs:1101`)], [drift (model too)],
+    [`docs/sync-model.md`], [a delta larger than one envelope goes out as parts], [every write is part-framed, also a one-part one (`main.rs:1111-1123`)], [imprecise],
+    [`docs/network.md` "Never wedged"], [a `more` serve silent for 120 s replays from the start], [browser only; the thin fails the waiting op after 30 s and does not resub (`main.rs:932-944`)], [drift for the thin],
+    [`docs/network.md` Group and page rosters], [the op that removes and the op that rotates commit together], [one op carries both (`roster.rs:829-853`)], [imprecise],
+    [`docs/network.md` Live], [live write "the host's copy dedups when it lands"], [true; but no doc says a live op reaches the host only when its author returns], [gap],
+    [`docs/hostile-client.md`], [`MAX_FRAME_RATE` 100 f/s per link], [a per-conn token bucket, burst 500 (`main.rs:699-724`)], [imprecise],
+    [`docs/hostile-client.md`], [a removed member keeps reading: defended], [not after a partial batch (finding 5)], [partial],
+    [`docs/keeper.md`], [rosters, logs, handles, names write through], [SQLite errors are logged or dropped (`lib.rs:1762-1781, 2488, 2618`)], [partial],
+    [`proto.rs:213-215` (`Touch`)], [an older host drops the link on an unknown frame], [`Frame::Unknown` catches unknown tags], [stale comment],
+    [`sealed.rs:82-92, 106`], [`sub.vv`; claim is `(position, serve)`], [no `vv`; claim has three words], [stale comment],
+    [sync-dst devlog], ["the thin and the browser persist `known` with the position, ahead of the doc"], [the browser writes them separately, position first (`hub.ts:1284`, `session.ts:1122`)], [disagree],
+    [phase-B devlog, finding 6], [fixed], [narrowed: a 1.5 s bounded save that sends anyway, and the op still needs its author to return], [disagree],
+  )]
+  , kind: table
+  )
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 14. Simplification plan
+<simplification-plan>
+Ordered by value over effort. Each item says what it removes.
+
+=== S1. One "safe position" rule (high value, small effort)
+<s1.-one-safe-position-rule-high-value-small-effort>
+Save a position only when every write before it is applied or journaled. Concretely, both clients keep `safe = the position of the first envelope that is stashed or part of an incomplete write`, and save `min(pos, safe)`. Save it in the same write as `known`: one IndexedDB record `{pos, known}` written after the import, and the thin's existing single snapshot.
+
+Removes: findings 2 and 3, the need to persist the stash and parts, and most of what `boot_heal` and the `open_doc` replay exist for. A replay of a few envelopes after a crash costs nothing.
+
+=== S2. Compaction that cannot lose a write (high value, small effort)
+<s2.-compaction-that-cannot-lose-a-write-high-value-small-effort>
++ Refuse to compact unless the copy is current: a finished serve, not `behind`, no stash, no parked range, no open assembly.
++ Wipe before `min(first, p)`, where `p` is the safe position (S1) at export time. Frames between `p` and `first` stay.
++ Better: `wipe{keep_from: <head id of the first part>}`. The keeper resolves the id under its lock.
+
+Removes: findings 1 and 7, `wrote.at`, and the position arithmetic in `compact`.
+
+=== S3. Request ids on writes (high value, medium effort)
+<s3.-request-ids-on-writes-high-value-medium-effort>
+Echo the envelope's head id in `wrote` and in a put's `deny`. The keeper already parses it (`lib.rs:2124`). Both clients pair by id. Move `seen` ahead of every meter in `on_put`. Pair `rosterok` by the `seq` it already carries.
+
+Removes: finding 8, positional pairing, the `read` special case, and the drift against `wire.answered` and `wire.replay-safe`.
+
+=== S4. Retries that dedup, parts that pace (medium value, small effort)
+<s4.-retries-that-dedup-parts-that-pace-medium-value-small-effort>
+Make the part-header write id deterministic: a hash of the delta. Then a re-seal of the same delta has the same plaintext and the same content id, and the keeper dedups it. Cache sealed parts of an in-flight write until all ack. Pace parts under the keeper's meters, or raise the meters for a multi-part write the keeper cannot see.
+
+Removes: orphan parts, the page-cap wedge (finding 4), and duplicate log growth from thin retries.
+
+=== S5. One catch-up ladder (medium value, medium effort)
+<s5.-one-catch-up-ladder-medium-value-medium-effort>
+Port `checkBehind` to the thin and run it on every serve end. Make `self sync` a pure read. Remove `heal_behind`, `boot_heal`, `healed`, `last_heal`. The thin gains the trim step.
+
+Removes: section 9's four overlapping paths down to two (relink resub and the ladder), and the thin's permanent "behind" after a compaction.
+
+=== S6. One name resolver (medium value, medium effort)
+<s6.-one-name-resolver-medium-value-medium-effort>
+Move `classifyName` into `host/names` (already in wasm). The thin calls it with its evidence. Use one mirror id format. Drop `Core.resolved`. Stop stamping a document's name from the goto that first bound it.
+
+Removes: finding 9, the twin `misbound`, the `#drift` under `sync.model.misbind`.
+
+=== S7. Batch roster appends correctly (high value, tiny effort)
+<s7.-batch-roster-appends-correctly-high-value-tiny-effort>
+In `on_roster`, fan out the landed ops and run `revoke_subs` before returning a mid-batch deny. Also run the read check in `on_datagram` and `on_chat`, or end subs whose link stops granting.
+
+Removes: finding 5 and the presence half of the link-expiry gap.
+
+=== S8. Wire tidy (low value, small effort)
+<s8.-wire-tidy-low-value-small-effort>
+`tip` as a JSON object. One byte order. Distinct deny hints (`rate`, `forbidden`, `quota`, `size`, `read`). The keeper reads the client's `v`. A first-frame size cap and a hi timeout. Fix the stale comments.
+
+Removes: three tip decoders, the `write` ambiguity, the pre-auth DoS.
+
+=== S9. Thin state off one file (medium value, medium effort)
+<s9.-thin-state-off-one-file-medium-value-medium-effort>
+Per-roster files or SQLite for held logs and documents.
+
+Removes: the 69 MB rewrite, the persist throttles, `SAVE_FLUSH_MS`, `save_deferred`, `doc_saved`.
+
+=== S10. Dead and dated code
+<s10.-dead-and-dated-code>
+`Core.resolved`, `_claims_cover_static`, the dead `st.poss`/`st.knowns` writes, the plaintext presence branch (dated), plaintext and v1 page blob reads (dated), `enc_wipes` (replaced by S2's id-based wipe plus `seen` checks against live rows only).
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 15. What the tests and the model do not cover
+<what-the-tests-and-the-model-do-not-cover>
+=== The DST harness (`host/thin/src/dst.rs`)
+<the-dst-harness-hostthinsrcdst.rs>
+Five tests (`dst.rs:346-485`): the shared page, the stashed write, the crash before the document save, publish without a page, and a lying keeper. It runs the real keeper and real thin cores, which is its strength. It has none of these:
+
+- A browser. Only unit tests and e2e scripts test the TypeScript side.
+- A compaction or a wipe.
+- A ban purge or a generation change.
+- A multi-part write. Every test write is small.
+- A crash between parts, or a crash with a non-empty stash.
+- A link drop during a push (the put pairing).
+- Concurrent writers on one page.
+- A key rotation, a member removal, or a link expiry during a sub.
+- A keeper restart (rosters replayed from SQLite).
+- The meters. The test waits out cooldowns instead of hitting them.
+
+=== The model (`sync-kit.lina`, `sync-world.lina`)
+<the-model-sync-kit.lina-sync-world.lina>
+The model is good at what it chose to keep. Its blind spots matter because the search reported "no faults" over them:
+
+- #strong[It saves the position and `known` atomically] (`on_chunk`, `sync-kit.lina:766-790`). The browser does not. Finding 2 cannot occur in the model.
+- #strong[Its only multi-part write is a compaction,] whose ops every replica already holds (`compact`, `sync-kit.lina:946-964`). Losing one is invisible to the `lost` and `converge` checks. Finding 3 cannot be seen. Ordinary edits are one part.
+- #strong[`Wrote` and `Deny` carry the envelope id] (`on_wrote`, `BEv::Recv` `Msg::Deny`). The real wire does not. Finding 8 cannot occur.
+- #strong[No meters, no page cap.] Finding 4 cannot occur.
+- #strong[Roster ops are not modelled as batches.] Finding 5 cannot occur.
+- #strong[One generation,] so finding 7 cannot occur.
+- #strong[The thin heal runs on a timer] that the thin does not have (section 9).
+- #strong[The compaction race (finding 1) can occur in the model] (the compactor does not check that it is current), but the search did not find it. It needs a body whose saved position is before a concurrent write, a compaction that misses that write, and a later restart: about ten specific actions. The devlog already reports that tapes of 7 to 13 actions were never found by search. Write it as a hand tape.
+- #strong[No `~` names, no namespaces, no catalogs.] Finding 9 cannot be seen.
+- #strong[No tab bus] (`tabsync.ts`) and no keeper restart.
+
+=== Unit and e2e tests
+<unit-and-e2e-tests>
+- No test pairs a `sub` deny with a pending put on the thin.
+- No test publishes one name from two devices of one person.
+- No test reloads a browser in the middle of a catch-up and then compares its page with another replica.
+- `e2e/network_try.js` covers removal, but not removal inside a batch that fails later.
+
+#line(length: 100%, stroke: 0.4pt + luma(180))
+
+== 16. Agreement and disagreement with today's devlogs
+<agreement-and-disagreement-with-todays-devlogs>
+#strong[`sync-dst-model-2026-11-23.md`.]
+
+- Agree: the eight regression cases are real, and the fixes I could check in code hold (stash retry through `open_write`, cross-peer stalls, `wrote.at`, the fresh nonce, publish refusing without a page, the mirror guard in `navAnswer`).
+- Disagree: "The thin and the browser persist `known` with the position, ahead of the doc." True for the thin's single snapshot. False for the browser (finding 2). The model encodes the true-for-thin version for both.
+
+#strong[`sync-phase-b-2026-11-23.md`.]
+
+- Agree with findings 1, 2, 3, 4, 5, 7 and G4 as fixed.
+- Disagree that finding 6 is fixed. The save is bounded and sends anyway on timeout, and a tab that never returns strands the op.
+- Agree that the keeper name policy (`name.role`) is right. It does not close the multi-device `stale` case (finding 6 here).
+- "The only fault left is finding 6": true of what the model can express. Findings 2, 3, 4, 5, 7 and 8 here sit outside what it expresses.
+
+#strong[`privacy-fixes-2026-11-23.md`.]
+
+- Agree with G5: the read gate now checks link bounds on every push. The gap is chat and presence on an existing sub (section 4).
+- Agree with G2 and G3 as described. Not re-audited in depth here.

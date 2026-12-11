@@ -1,0 +1,295 @@
+/// tools/first-load.lina — the cold-load benchmark for a Nina page. Every
+/// first-load change is judged by these numbers (⚡ contracts).
+///
+///   tools/build-lock tools/lina run tools/first-load.lina -- \
+///       [--base http://localhost:5173] [--desktop] [--visits N] [--frozen web-*]
+///       [--throttle slow3g|fast3g] [--cpu N] [--trace] [--reqlog] [--lowwasm] [page]
+///
+/// A fresh profile, cache off, an emulated phone (or --desktop). Prints one
+/// JSON line per visit, then the biggest downloads:
+///   firstProseMs         first typeset prose on screen
+///   valuesMs             the page's live values computed (its code ran)
+///   requestsBeforeProse  requests issued before first prose: the round trips
+///                        first paint waits on
+///   requests, transferredMB  totals until values are ready
+///
+/// `--visits N` repeats the visit in the same profile through about:blank,
+/// so visit 2+ measures the service worker's cache and the snapshot path.
+/// `--throttle` is CDP network emulation (DevTools' presets), `--cpu N` CPU
+/// throttling (4 = a mid phone), `--trace` prints the status line once a
+/// second, `--reqlog` the request waterfall. `--lowwasm` rewrites the served
+/// index.html so the darkly and net wasm preloads ask for low priority (an
+/// A/B probe on a deployed build). `--frozen web-<sha>` sets the lit_frozen
+/// cookie first. `FIRST_LOAD_LIMIT_S` caps a visit (180 s);
+/// `FIRST_LOAD_QUIZ=1` stops at the landing quiz. The browser is `CHROME`,
+/// else the system Chrome, else Chrome for Testing.
+// r[impl app.load.bench]
+
+use "../host/web/e2e/drive";
+use "lib/json";
+use std::bytes;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::sys;
+use std::time;
+
+/// What the network did, from the queued `Network.*` events.
+struct Net {
+    bytes: {str: int},
+    start: {str: int},
+    fin: {str: int},
+    urls: {str: str},
+    issued_at: [int],
+}
+
+fn net_new() -> Net {
+    Net { bytes: dict::new(), start: dict::new(), fin: dict::new(), urls: dict::new(), issued_at: [] }
+}
+
+fn mb(n: int) -> float {
+    (n.to_float() / 1e5).round() / 10.0
+}
+
+fn main() -> ()! {
+    let argv = sys::args();
+    let opt = |k: str, dflt: str| -> str {
+        for (i, a) in argv.enumerate() {
+            if a == k && i + 1 < argv.len() {
+                let v = argv[i + 1];
+                argv.remove(i + 1);
+                argv.remove(i);
+                return v;
+            }
+        }
+        dflt
+    };
+    let flag = |k: str| -> bool {
+        if !argv.contains(k) { return false; }
+        argv = argv.filter(|a| a != k);
+        true
+    };
+    let base = opt("--base", "http://localhost:5173");
+    let frozen = opt("--frozen", "");
+    let visits = opt("--visits", "1").to_int() ?? 1;
+    let throttle = opt("--throttle", "");
+    let cpu = opt("--cpu", "1").to_int() ?? 1;
+    let desktop = flag("--desktop");
+    let trace = flag("--trace");
+    let reqlog = flag("--reqlog");
+    let lowwasm = flag("--lowwasm");
+    let page = if argv.len() > 0 { argv[0] } else { "foreman/hear-the-zeros" };
+    let limit = ((sys::env("FIRST_LOAD_LIMIT_S") ?? "180").to_int() ?? 180) * 1000;
+    let quiz_stop = (sys::env("FIRST_LOAD_QUIZ") ?? "") != "";
+
+    let opts = DriveOpts::bare();
+    let system = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    opts.chrome = sys::env("CHROME") ?? (if fs::is_file(system) { system } else { "" });
+    let d = Drive::launch(opts)?;
+    let c = d.cdp;
+    c.events_cap = 1000000;
+    let net = net_new();
+    let run_t0 = 0;
+    let err = "";
+
+    /// Records the network events, and answers a paused index.html under
+    /// `--lowwasm` with its wasm preloads at low priority.
+    let drain = || -> ()! {
+        for ev in cdp_take_events(c) {
+            let m = ev.get("method").str_or("");
+            let p = ev.get("params");
+            let at = ev.get("at").int_or(0);
+            let rid = p.get("requestId").str_or("");
+            if m == "Network.requestWillBeSent" {
+                net.issued_at.push(at);
+                net.start[rid] = at;
+                net.urls[rid] = p.get("request").get("url").str_or("");
+            } else if m == "Network.responseReceived" {
+                net.urls[rid] = p.get("response").get("url").str_or("");
+            } else if m == "Network.loadingFinished" {
+                net.bytes[rid] = p.get("encodedDataLength").int_or(0);
+                net.fin[rid] = at;
+            } else if m == "Fetch.requestPaused" {
+                let q = cdp_obj();
+                q["requestId"] = vstr(rid);
+                let r = cdp_send(c, "Fetch.getResponseBody", q)?;
+                let body = r.get("body").str_or("");
+                let html = if r.get("base64Encoded").bool_or(false) { bytes::to_utf8_lossy(bytes::from_base64(body)?) } else { body };
+                html = html.sed("(<link rel=\"preload\" href=\"[^\"]*(?:darkly|literate_net)[^\"]*\" as=\"fetch\" crossorigin)", "$1 fetchpriority=\"low\"");
+                let headers = (p.get("responseHeaders").as_array() ?? []).filter(|h| !h.get("name").str_or("").to_lower().starts_with("content-length") && !h.get("name").str_or("").to_lower().starts_with("content-encoding"));
+                let f = cdp_obj();
+                f["requestId"] = vstr(rid);
+                f["responseCode"] = vnum(200);
+                f["responseHeaders"] = Value::Array(headers);
+                f["body"] = vstr(bytes::to_base64(bytes::from_utf8(html)));
+                cdp_send(c, "Fetch.fulfillRequest", f)?;
+            }
+        }
+        return;
+    };
+    let truthy = |expr: str| -> bool { d.truthy(expr) absolve |_| false };
+
+    /// One visit: one navigate and the probe loop.
+    let measure = |reload: bool| -> ()! {
+        drain()?;
+        net.bytes = dict::new();
+        net.fin = dict::new();
+        net.issued_at = [];
+        // A second navigate to the same #/… URL stays inside the SPA: no
+        // reload, no fetches. Detouring through about:blank forces a real
+        // document load; the profile (and its service worker) survives.
+        if reload {
+            d.open("about:blank")?;
+            d.sleep(600);
+            drain()?;
+            net.bytes = dict::new();
+            net.fin = dict::new();
+            net.issued_at = [];
+        }
+        let t0 = time::now_ms();
+        let t_prose = -1;
+        let t_vals = -1;
+        let t_content = -1;
+        let t_quiz = -1;
+        let last_trace = "";
+        // page `-`: a bare first visit (the landing quiz's case)
+        d.open(if page == "-" { base + "/" } else { base + "/#/" + page })?;
+        let i = 0;
+        while time::now_ms() - t0 < limit {
+            d.sleep(100);
+            drain()?;
+            let now = time::now_ms();
+            if t_prose < 0 && truthy("document.querySelector('.card.prose .proseimg')") { t_prose = now - t0; }
+            // The landing quiz (a bare first visit) on screen.
+            if t_quiz < 0 && truthy("document.querySelector('.landing .col')") { t_quiz = now - t0; }
+            // First content: any card, canvas text bitmap or snapshot face on screen.
+            if t_content < 0 && truthy("document.querySelector('.card .proseimg, .card .cm-content, .liveprose .proseimg, .snapface, .pagetext')") { t_content = now - t0; }
+            if trace && i mod 5 == 0 {
+                let line = d.eval_str("(() => { const s = document.querySelector('.status')?.textContent ?? ''; const b = document.querySelector('.bootveil, .bootload')?.textContent ?? ''; return `${s.slice(0,120)} | ${b.slice(0,80)}`; })()") absolve |_| "";
+                if line != last_trace {
+                    print(f"  {(now - t0) ~/ 1000}s  {line}");
+                    last_trace = line;
+                }
+            }
+            if t_vals < 0 && truthy("window.__lit && ((__lit.liveInfo && __lit.liveInfo.src != null) || __lit.compileError != null || (__lit.liveVals && Object.keys(__lit.liveVals).length > 0))") { t_vals = now - t0; }
+            if (t_prose >= 0 && t_vals >= 0) || (quiz_stop && t_quiz >= 0) { break; }
+            i += 1;
+        }
+        d.sleep(1500);
+        drain()?;
+        let tot = 0;
+        for k in net.bytes.keys() { tot += net.bytes[k]!; }
+        // Paint timing from the page itself, and the bytes that had landed by
+        // first paint (resource timing's transfer sizes up to that moment).
+        let paint = d.eval_js("(() => { const p = Object.fromEntries(performance.getEntriesByType('paint').map((e) => [e.name, Math.round(e.startTime)])); const fp = p['first-paint'] ?? null; const nav = performance.getEntriesByType('navigation')[0]; let pre = nav && fp != null && nav.responseEnd <= fp ? nav.transferSize : 0; for (const r of performance.getEntriesByType('resource')) if (fp != null && r.responseEnd <= fp) pre += r.transferSize; return { fp, fcp: p['first-contentful-paint'] ?? null, kbBeforeFP: Math.round(pre / 1024) }; })()") absolve |_| Value::Null;
+        // mbBeforeProse: bytes that finished loading before first prose, what
+        // the paint actually waited on.
+        let prose_at = if t_prose < 0 { -1 } else { t0 + t_prose };
+        let pre = 0;
+        let issued_before = 0;
+        if prose_at >= 0 {
+            for k in net.fin.keys() {
+                if net.fin[k]! <= prose_at { pre += net.bytes[k] ?? 0; }
+            }
+            issued_before = net.issued_at.filter(|t| t >= t0 && t <= prose_at).len();
+        }
+        let ms = |t: int| -> Value { if t < 0 { Value::Null } else { vnum(t) } };
+        let rec = cdp_obj();
+        rec["page"] = vstr(page);
+        rec["mode"] = vstr(if desktop { "desktop" } else { "phone" });
+        rec["throttle"] = if throttle != "" { vstr(throttle) } else { Value::Null };
+        rec["cpu"] = vnum(cpu);
+        rec["paint"] = paint;
+        rec["quizMs"] = ms(t_quiz);
+        rec["lowwasm"] = vbool(lowwasm);
+        rec["firstContentMs"] = ms(t_content);
+        rec["firstProseMs"] = ms(t_prose);
+        rec["valuesMs"] = ms(t_vals);
+        rec["requestsBeforeProse"] = if prose_at < 0 { Value::Null } else { vnum(issued_before) };
+        rec["mbBeforeProse"] = if prose_at < 0 { Value::Null } else { Value::Number(mb(pre)) };
+        rec["requests"] = vnum(net.bytes.keys().len());
+        rec["transferredMB"] = Value::Number(mb(tot));
+        print(json_line(Value::Object(rec), ["page", "mode", "throttle", "cpu", "paint", "fp", "fcp", "kbBeforeFP", "quizMs", "lowwasm", "firstContentMs", "firstProseMs", "valuesMs", "requestsBeforeProse", "mbBeforeProse", "requests", "transferredMB"]));
+        return;
+    };
+
+    let run = || -> ()! {
+        let off = cdp_obj();
+        off["cacheDisabled"] = vbool(true);
+        cdp_send(c, "Network.enable", cdp_obj())?;
+        cdp_send(c, "Network.setCacheDisabled", off)?;
+        if throttle != "" {
+            let t = cdp_obj();
+            t["offline"] = vbool(false);
+            if throttle == "slow3g" {
+                t["latency"] = vnum(400);
+                t["downloadThroughput"] = Value::Number(400.0 * 1024.0 / 8.0);
+                t["uploadThroughput"] = Value::Number(400.0 * 1024.0 / 8.0);
+            } else if throttle == "fast3g" {
+                t["latency"] = vnum(150);
+                t["downloadThroughput"] = Value::Number(1.6 * 1024.0 * 1024.0 / 8.0);
+                t["uploadThroughput"] = Value::Number(750.0 * 1024.0 / 8.0);
+            } else {
+                raise t"--throttle {throttle}: use slow3g or fast3g";
+            }
+            cdp_send(c, "Network.emulateNetworkConditions", t)?;
+        }
+        if cpu > 1 {
+            let r = cdp_obj();
+            r["rate"] = vnum(cpu);
+            cdp_send(c, "Emulation.setCPUThrottlingRate", r)?;
+        }
+        if lowwasm {
+            let pat = cdp_obj();
+            pat["urlPattern"] = vstr(base + "/");
+            pat["requestStage"] = vstr("Response");
+            pat["resourceType"] = vstr("Document");
+            let f = cdp_obj();
+            f["patterns"] = Value::Array([Value::Object(pat)]);
+            cdp_send(c, "Fetch.enable", f)?;
+        }
+        if !desktop { d.metrics(390, 844, 2.0, true)?; }
+        // `--frozen web-<sha>` sets the lit_frozen cookie first, so the run
+        // measures the floor's bundle path instead of the live dev bundle.
+        if frozen != "" {
+            let ck = cdp_obj();
+            ck["name"] = vstr("lit_frozen");
+            ck["value"] = vstr(frozen);
+            ck["url"] = vstr(base);
+            ck["path"] = vstr("/");
+            cdp_send(c, "Network.setCookie", ck)?;
+        }
+        for v in 0..visits {
+            run_t0 = time::now_ms();
+            measure(v > 0)?;
+        }
+        return;
+    };
+    run() absolve |e| { err = f"{e}"; };
+    d.close();
+    if err != "" { raise t"{err}"; }
+
+    let rel = |u: str| -> str { u.replace(base, "") };
+    if reqlog {
+        let ids = net.start.keys().sorted_by(|k| net.start[k]!);
+        for k in ids {
+            let s = (net.start[k]! - run_t0).to_float() / 1000.0;
+            let f = match net.fin[k] { null => "   ...  ", t => (((t! - run_t0).to_float() / 1000.0).format(1)) + "s" };
+            let kb = ((net.bytes[k] ?? 0).to_float() / 1e3).format(0);
+            print(f"  {s.format(1)}s → {f} {kb}KB {rel(net.urls[k] ?? "").slice(0, 80)}");
+        }
+    }
+    let big = net.bytes.keys().sorted_by(|k| 0 - net.bytes[k]!);
+    let lines: [str] = [];
+    for k in big {
+        if lines.len() >= 8 { break; }
+        lines.push(f"{(net.bytes[k]!.to_float() / 1e6).format(1)} MB  {rel(net.urls[k] ?? "").slice(0, 70)}");
+    }
+    print(lines.join("\n"));
+    return;
+}
+
+main() absolve |e| {
+    sys::eprint(f"first-load: {e}");
+    sys::exit(1);
+};

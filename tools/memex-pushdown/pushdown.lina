@@ -1,0 +1,343 @@
+// r[impl data.pushdown.object-store]
+//
+// tools/memex-pushdown/pushdown.lina: HTTP byte-range (206 Partial Content)
+// pushdown over a Parquet-framed columnar object, in pure Lina (std::bytes +
+// std::http). Replaces range-pushdown.mjs.
+//
+// Binary layout (Parquet PAR1 framing):
+//   [0..4)                     "PAR1" header magic
+//   [4..footer_start)          row-group column chunks (little-endian columnar buffers)
+//   [footer_start..len-8)      UTF-8 JSON FileMetaData footer (schema, row groups,
+//                              column chunk offsets and min/max stats)
+//   [len-8..len-4)             u32 LE footer byte length
+//   [len-4..len)               "PAR1" trailer magic
+//
+// Query over HTTP / S3 / R2 / GCS:
+//   1. HEAD         -> Accept-Ranges: bytes and Content-Length (no body bytes).
+//   2. Range tail   -> bytes=(N-8)-(N-1): trailer magic and footer length.
+//   3. Range footer -> the FileMetaData only.
+//   4. Prune        -> drop row groups whose min/max stats cannot match the predicates.
+//   5. Project      -> fetch only the projected and filter column chunks of the row
+//                      groups that survive. A full-object GET is never sent.
+//
+// Cells are `parse::Value`s: `Number` for int64 and float64, `String` for utf8.
+
+use std::bytes;
+use std::bytes::Bytes;
+use std::http;
+use std::parse;
+use std::parse::Value;
+
+struct Field { name: str, ty: str }
+
+struct Pred { column: str, op: str, value: Value }
+
+struct ChunkOut { buf: Bytes, min: Value, max: Value }
+
+struct ParquetObject { buffer: Bytes, metadata: Value }
+
+struct FooterProbe { total_bytes: int, footer_bytes: int, metadata: Value }
+
+struct PushdownMetrics {
+    total_object_bytes: int,
+    footer_bytes: int,
+    data_bytes_fetched: int,
+    total_bytes_transferred: int,
+    transfer_ratio: float,
+    range_requests: int,
+    row_groups_total: int,
+    row_groups_scanned: int,
+    row_groups_pruned: int,
+    columns_total: int,
+    columns_fetched: int,
+}
+
+struct QueryResult {
+    schema: [Field],
+    columns: {[Value]},
+    row_count: int,
+    metrics: PushdownMetrics,
+}
+
+fn par1() -> Bytes { bytes::from_utf8("PAR1") }
+
+// ── Value helpers ─────────────────────────────────────────────────────
+
+fn num(v: Value) -> float { v.float_or(0.0) }
+
+/// -1, 0 or 1 for two numbers or two strings; `null` when the kinds differ (never matches).
+fn value_cmp(a: Value, b: Value) -> int? {
+    match a {
+        Value::Number(x) => match b {
+            Value::Number(y) => if x < y { -1 } else if x > y { 1 } else { 0 },
+            _ => null,
+        },
+        Value::String(x) => match b {
+            Value::String(y) => if x < y { -1 } else if x > y { 1 } else { 0 },
+            _ => null,
+        },
+        _ => null,
+    }
+}
+
+fn fields_json(schema: [Field]) -> Value {
+    let out: [Value] = [];
+    for f in schema {
+        out.push(Value::Object({"name": Value::String(f.name), "type": Value::String(f.ty)}));
+    }
+    Value::Array(out)
+}
+
+fn fields_of(v: Value) -> [Field] {
+    let out: [Field] = [];
+    for f in v.as_array() ?? [] {
+        out.push(Field { name = f.get("name").str_or(""), ty = f.get("type").str_or("") });
+    }
+    out
+}
+
+// ── Column chunk codec ────────────────────────────────────────────────
+
+/// One column of `values` as a little-endian buffer plus its min/max stats.
+/// utf8 layout: [u32 count][u32 offsets[count+1]][utf8 payload bytes].
+fn encode_column_chunk(ty: str, values: [Value]) -> ChunkOut! {
+    let n = values.len();
+    let mn = Value::Null;
+    let mx = Value::Null;
+    for v in values {
+        if mn == Value::Null || (value_cmp(v, mn) ?? 0) < 0 { mn = v; }
+        if mx == Value::Null || (value_cmp(v, mx) ?? 0) > 0 { mx = v; }
+    }
+    if ty == "int64" {
+        let parts: [Bytes] = [];
+        for v in values { parts.push(bytes::i64_le(num(v).to_int())); }
+        return ChunkOut { buf = bytes::join(parts), min = mn, max = mx };
+    }
+    if ty == "float64" {
+        let parts: [Bytes] = [];
+        for v in values { parts.push(bytes::f64_le(num(v))); }
+        return ChunkOut { buf = bytes::join(parts), min = mn, max = mx };
+    }
+    if ty == "utf8" {
+        let offsets: [Bytes] = [bytes::u32_le(n)?];
+        let payload: [Bytes] = [];
+        let cursor = 0;
+        for v in values {
+            let b = bytes::from_utf8(v.str_or(""));
+            offsets.push(bytes::u32_le(cursor)?);
+            payload.push(b);
+            cursor += b.len();
+        }
+        offsets.push(bytes::u32_le(cursor)?);
+        return ChunkOut { buf = bytes::concat(bytes::join(offsets), bytes::join(payload)), min = mn, max = mx };
+    }
+    raise f"Unsupported column type: {ty}";
+}
+
+/// A raw column chunk back into cells.
+fn decode_column_chunk(ty: str, buf: Bytes, row_count: int) -> [Value]! {
+    let out: [Value] = [];
+    if ty == "int64" {
+        let i = 0;
+        while i < row_count { out.push(Value::Number((buf.read_i64_le(i * 8)?).to_float())); i += 1; }
+        return out;
+    }
+    if ty == "float64" {
+        let i = 0;
+        while i < row_count { out.push(Value::Number(buf.read_f64_le(i * 8)?)); i += 1; }
+        return out;
+    }
+    if ty == "utf8" {
+        let n = buf.read_u32_le(0)?;
+        let data_start = 4 + (n + 1) * 4;
+        let i = 0;
+        while i < n {
+            let s = buf.read_u32_le(4 + i * 4)?;
+            let e = buf.read_u32_le(4 + (i + 1) * 4)?;
+            out.push(Value::String((buf.slice(data_start + s, data_start + e).to_utf8()?)));
+            i += 1;
+        }
+        return out;
+    }
+    raise f"Unsupported column type: {ty}";
+}
+
+/// A Parquet-framed object with several row groups. Each row group maps a
+/// column name to its cells; every column of a group has the same length.
+fn build_parquet_object(schema: [Field], row_groups: [{[Value]}]) -> ParquetObject! {
+    let parts: [Bytes] = [par1()];
+    let offset = 4;
+    let rg_metas: [Value] = [];
+    let total_rows = 0;
+    let rg_index = 0;
+    for rg in row_groups {
+        let num_rows = (rg[schema[0].name] ?? []).len();
+        total_rows += num_rows;
+        let cols: {Value} = dict::new();
+        for field in schema {
+            let vals = rg[field.name] ?? raise f"Row group {rg_index} column {field.name} missing";
+            if vals.len() != num_rows { raise f"Row group {rg_index} column {field.name} length mismatch"; }
+            let chunk = encode_column_chunk(field.ty, vals)?;
+            cols[field.name] = Value::Object({
+                "type": Value::String(field.ty),
+                "offset": Value::Number(offset.to_float()),
+                "length": Value::Number(chunk.buf.len().to_float()),
+                "min": chunk.min,
+                "max": chunk.max,
+            });
+            parts.push(chunk.buf);
+            offset += chunk.buf.len();
+        }
+        rg_metas.push(Value::Object({
+            "id": Value::Number(rg_index.to_float()),
+            "numRows": Value::Number(num_rows.to_float()),
+            "columns": Value::Object(cols),
+        }));
+        rg_index += 1;
+    }
+    let metadata = Value::Object({
+        "format": Value::String("nina-parquet-v1"),
+        "schema": fields_json(schema),
+        "totalRows": Value::Number(total_rows.to_float()),
+        "rowGroups": Value::Array(rg_metas),
+    });
+    let footer = bytes::from_utf8(parse::to_json(metadata)?);
+    parts.push(footer);
+    parts.push(bytes::u32_le(footer.len())?);
+    parts.push(par1());
+    ParquetObject { buffer = bytes::join(parts), metadata }
+}
+
+// ── Pruning ───────────────────────────────────────────────────────────
+
+/// Whether a row group might hold a row that passes every predicate, from its
+/// min/max stats alone. A column without stats never prunes. One walk of
+/// the predicates per row group is the point.
+#[scans]
+fn row_group_may_match(rg: Value, preds: [Pred]) -> bool {
+    for p in preds {
+        let col = rg.get("columns").get(p.column);
+        let mn = col.get("min");
+        let mx = col.get("max");
+        if col == Value::Null || mn == Value::Null || mx == Value::Null { continue; }
+        let below = value_cmp(p.value, mn) ?? 0;   // value vs min
+        let above = value_cmp(p.value, mx) ?? 0;   // value vs max
+        if p.op == "eq" && (below < 0 || above > 0) { return false; }
+        if p.op == "gte" && above > 0 { return false; }
+        if p.op == "gt" && above >= 0 { return false; }
+        if p.op == "lte" && below < 0 { return false; }
+        if p.op == "lt" && below <= 0 { return false; }
+    }
+    true
+}
+
+fn value_matches(v: Value, p: Pred) -> bool! {
+    let c = value_cmp(v, p.value);
+    if c == null { return false; }
+    let d = c;
+    if p.op == "eq" { return d == 0; }
+    if p.op == "gte" { return d >= 0; }
+    if p.op == "gt" { return d > 0; }
+    if p.op == "lte" { return d <= 0; }
+    if p.op == "lt" { return d < 0; }
+    raise f"Unknown predicate op: {p.op}";
+}
+
+// ── HTTP Range reader ─────────────────────────────────────────────────
+
+fn range_get(url: str, lo: int, hi: int) -> Bytes! {
+    let r = http::get_bytes(url, [f"Range: bytes={lo}-{hi}"])?;
+    if r.status != 206 || r.body.len() != hi - lo + 1 {
+        raise f"Expected 206 with {hi - lo + 1} bytes for bytes={lo}-{hi}, got {r.status} ({r.body.len()} bytes)";
+    }
+    r.body
+}
+
+/// The footer of a remote object, through one HEAD and two small Range reads.
+/// Never downloads column payloads.
+fn probe_parquet_footer(url: str) -> FooterProbe! {
+    let head = http::request_bytes("HEAD", url, null)?;
+    if head.status != 200 { raise f"HEAD {url} failed with HTTP {head.status}"; }
+    if (head.headers["accept-ranges"] ?? "") != "bytes" {
+        raise f"Object store at {url} does not advertise Accept-Ranges: bytes";
+    }
+    let total = (head.headers["content-length"] ?? "0").to_int() ?? 0;
+    if total < 12 { raise f"Invalid Content-Length: {total}"; }
+    // the last 8 bytes: [u32 LE footer length]["PAR1"]
+    let tail = range_get(url, total - 8, total - 1)?;
+    if tail.slice(4, 8) != par1() { raise f"Invalid Parquet trailer magic: {tail.slice(4, 8).to_hex()}"; }
+    let footer_len = tail.read_u32_le(0)?;
+    let footer = range_get(url, total - 8 - footer_len, total - 9)?;
+    FooterProbe { total_bytes = total, footer_bytes = 8 + footer_len, metadata = parse::from_json(footer.to_utf8()?)? }
+}
+
+/// A projected, predicate-pushed query over HTTP Range requests.
+fn query_parquet_range_pushdown(url: str, columns: [str], preds: [Pred]) -> QueryResult! {
+    let probe = probe_parquet_footer(url)?;
+    let meta = probe.metadata;
+    let schema = fields_of(meta.get("schema"));
+    let by_name: {Field} = dict::new();
+    for f in schema { by_name[f.name] = f; }
+    let out_schema: [Field] = [];
+    for c in columns { out_schema.push(by_name[c] ?? raise f"Unknown projected column: {c}"); }
+    for p in preds { if by_name[p.column] == null { raise f"Unknown predicate column: {p.column}"; } }
+
+    // fetch the projected columns plus the filter columns, each once
+    let fetch: [str] = [];
+    for c in columns { if !fetch.contains(c) { fetch.push(c); } }
+    for p in preds { if !fetch.contains(p.column) { fetch.push(p.column); } }
+
+    let out: {[Value]} = dict::new();
+    for c in columns { out[c] = []; }
+    let scanned = 0;
+    let pruned = 0;
+    let data_bytes = 0;
+    let ranges = 2;  // tail + footer
+    let groups = meta.get("rowGroups").as_array() ?? [];
+    for rg in groups {
+        if !row_group_may_match(rg, preds) { pruned += 1; continue; }
+        scanned += 1;
+        let rows = rg.get("numRows").int_or(0);
+        let decoded: {[Value]} = dict::new();
+        for c in fetch {
+            let chunk = rg.get("columns").get(c);
+            let off = chunk.get("offset").int_or(0);
+            let len = chunk.get("length").int_or(0);
+            let body = range_get(url, off, off + len - 1)?;
+            data_bytes += body.len();
+            ranges += 1;
+            decoded[c] = decode_column_chunk(chunk.get("type").str_or(""), body, rows)?;
+        }
+        let r = 0;
+        while r < rows {
+            let keep = true;
+            for p in preds {
+                if !value_matches(decoded[p.column]![r], p)? { keep = false; break; }
+            }
+            if keep {
+                for c in columns { out[c]!.push(decoded[c]![r]); }
+            }
+            r += 1;
+        }
+    }
+    let transferred = probe.footer_bytes + data_bytes;
+    let row_count = if columns.len() > 0 { out[columns[0]]!.len() } else { 0 };
+    QueryResult {
+        schema = out_schema,
+        columns = out,
+        row_count,
+        metrics = PushdownMetrics {
+            total_object_bytes = probe.total_bytes,
+            footer_bytes = probe.footer_bytes,
+            data_bytes_fetched = data_bytes,
+            total_bytes_transferred = transferred,
+            transfer_ratio = transferred.to_float() / probe.total_bytes.to_float(),
+            range_requests = ranges,
+            row_groups_total = groups.len(),
+            row_groups_scanned = scanned,
+            row_groups_pruned = pruned,
+            columns_total = schema.len(),
+            columns_fetched = fetch.len(),
+        },
+    }
+}

@@ -1,0 +1,1891 @@
+/// tools/memex-cluster/cluster-node.lina — the "join your cluster" node
+/// daemon, coordinator and owner CLI. One Lina script, every command:
+///
+///     tools/lina run tools/memex-cluster/cluster-node.lina -- coordinator --port 7411 --state DIR
+///     tools/lina run tools/memex-cluster/cluster-node.lina -- ticket --node laptop --state DIR
+///     tools/lina run tools/memex-cluster/cluster-node.lina -- join 'URL/#memex-join.<ticket>' --caps cpu,shell
+///     tools/lina run tools/memex-cluster/cluster-node.lina -- status|place|run|cancel|drain|replay ...
+///     tools/lina run tools/memex-cluster/cluster-node.lina -- --self-test
+///
+/// The scheduling decisions live in tools/lib/dice_cluster.lina: one `Cluster`
+/// value, `step(cluster, event) -> (cluster, [effect])`. This file is only the
+/// IO shell: it turns HTTP requests and process exits into events, and it
+/// performs the effects that come back (`Run`, `Stop`, `Start`, `Halt`,
+/// `Gone`). tools/lib/dice_wire.lina is the JSON on the wire and in the event
+/// log. A node behind NAT only pulls: it joins once, then heartbeats for its
+/// work — no open port on the node.
+///
+/// r[impl cluster.node.join]
+/// r[verify cluster.node.join]
+
+use "../lib/dice_cluster";
+use "../lib/dice_wire";
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::http;
+use std::http::HttpListener;
+use std::http::HttpRequest;
+use std::net;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::SpawnOpts;
+use std::process::ProcEvent;
+use std::sys;
+use std::time;
+
+// ── small helpers ─────────────────────────────────────────────────────
+
+fn dir_of(path: str) -> str {
+    let parts = path.split("/");
+    parts.slice(0, parts.len() - 1).join("/")
+}
+
+fn home_dir() -> str { sys::env("HOME") ?? "/tmp" }
+
+/// The Lina binary children run: `$LINA` when a caller names one (a remote
+/// node sets it), else the script's worktree `tools/lina`.
+fn lina_bin() -> str {
+    match sys::env("LINA") {
+        v? => v,
+        null => dir_of(dir_of(dir_of(sys::file()))) + "/tools/lina",
+    }
+}
+
+/// Command line after the command word: positionals plus `--opt value` and
+/// the bare switches `bools` names.
+struct Opts { pos: [str], opt: {str}, on: {bool} }
+
+#[scans]
+fn opts_of(xs: [str], bools: [str]) -> Opts {
+    let o = Opts { pos: [], opt: {:}, on: {:} };
+    let i = 0;
+    while i < xs.len() {
+        let a = xs[i];
+        if a.starts_with("--") {
+            let n = a.slice(2, a.len());
+            if bools.contains(n) { o.on[n] = true; }
+            else if i + 1 < xs.len() { o.opt[n] = xs[i + 1]; i += 1; }
+            else { o.on[n] = true; }
+        } else {
+            o.pos.push(a);
+        }
+        i += 1;
+    }
+    o
+}
+
+fn o_str(o: Opts, k: str, dflt: str) -> str { o.opt.get(k) ?? dflt }
+fn o_int(o: Opts, k: str, dflt: int) -> int { (o.opt.get(k) ?? "").to_int() ?? dflt }
+
+check opts_of(["a", "--port", "5", "--wait", "b"], ["wait"]).pos == ["a", "b"]
+check o_int(opts_of(["--port", "5"], []), "port", 0) == 5
+check opts_of(["--wait"], ["wait"]).on["wait"]!
+
+// ── json ──────────────────────────────────────────────────────────────
+
+fn jstr(s: str) -> Value { Value::String(s) }
+fn jint(n: int) -> Value { Value::Number(n.to_float()) }
+fn jbool(b: bool) -> Value { Value::Bool(b) }
+fn jobj(pairs: {Value}) -> Value { Value::Object(pairs) }
+fn json(v: Value) -> str { parse::to_json(v) absolve |_| "null" }
+fn bad(msg: str) -> Value { jobj({ ok: jbool(false), error: jstr(msg) }) }
+fn ok_obj(pairs: {Value}) -> Value { pairs["ok"] = jbool(true); jobj(pairs) }
+
+#[scans]
+fn jstrs(xs: [str]) -> Value {
+    let out: [Value] = [];
+    for x in xs { out.push(jstr(x)); }
+    Value::Array(out)
+}
+
+#[scans]
+fn vstrs(v: Value) -> [str] {
+    let out: [str] = [];
+    match v.as_array() {
+        null => {},
+        xs? => { for x in xs { match x.as_str() { null => {}, s => out.push(s!) } } },
+    }
+    out
+}
+
+check vstrs(parse::from_json("[\"a\",\"b\",1]")!) == ["a", "b"]
+
+/// One event as a JSON value (for the `reports` and `do` fields of the node
+/// protocol): the same encoding the event log writes, so `event_of` reads it.
+fn ev_value(ev: Event) -> Value {
+    parse::from_json(event_json(ev)) absolve |_| Value::Null
+}
+
+/// The report event a node POSTs in a heartbeat, re-stamped with the
+/// authenticated node so one node cannot speak for another. Anything that is
+/// not a node report is dropped.
+fn report_event(v: Value, node: str) -> Event? {
+    match event_of(v) {
+        null => null,
+        ev? => match ev {
+            Event::Done { key, ok, result, read, .. } => Event::Done { key, node, ok, result, read },
+            Event::Stopped { key, .. } => Event::Stopped { key, node },
+            Event::Blocked { key, needs, .. } => Event::Blocked { key, node, needs },
+            Event::SvcUp { name, .. } => Event::SvcUp { name, node },
+            Event::SvcDown { name, .. } => Event::SvcDown { name, node },
+            _ => null,
+        },
+    }
+}
+
+check report_event(ev_value(Event::Done { key: "t", node: "spoof", ok: true, result: "r", read: [] }), "n1") != null
+check (match report_event(ev_value(Event::Done { key: "t", node: "spoof", ok: true, result: "r", read: [] }), "n1")! { Event::Done { node, .. } => node, _ => "?" }) == "n1"
+check report_event(ev_value(Event::Drain { node: "n2" }), "n1") == null
+
+// ── base64url and the join link ───────────────────────────────────────
+
+fn b64url(s: str) -> str {
+    crypto::base64_encode(s).replace("+", "-").replace("/", "_").sed("=+$", "")
+}
+
+fn unb64url(s: str) -> str! {
+    let b = s.replace("-", "+").replace("_", "/");
+    let pad = (4 - b.len() % 4) % 4;
+    for _i in 0..pad { b = b + "="; }
+    crypto::base64_decode(b)?
+}
+
+/// A node, its cluster, the coordinator url and its join ticket.
+struct JoinSpec { cluster: str, url: str, node: str, ticket: str }
+
+/// The link `join` takes: `URL/#memex-join.<base64url JSON>` in the shape of
+/// the keycard tickets of tools/lib/keycard.lina.
+fn join_link(cluster: str, url: str, node: str, ticket: str) -> str {
+    let o: {Value} = {:};
+    o["k"] = jstr("cluster-join");
+    o["c"] = jstr(cluster);
+    o["u"] = jstr(url);
+    o["n"] = jstr(node);
+    o["t"] = jstr(ticket);
+    f"{url}/#memex-join.{b64url(json(jobj(o)))}"
+}
+
+fn parse_join_link(link: str) -> JoinSpec! {
+    let marker = "#memex-join.";
+    let b64 = if link.contains(marker) { link.split(marker)[1] } else { link };
+    let v = parse::from_json(unb64url(b64)?)!;
+    if v.get("k").str_or("") != "cluster-join" { raise t"the link is not a cluster join link"; }
+    JoinSpec {
+        cluster: v.get("c").str_or(""), url: v.get("u").str_or(""),
+        node: v.get("n").str_or(""), ticket: v.get("t").str_or(""),
+    }
+}
+
+check join_link("home", "http://127.0.0.1:7411", "n1", "1.abc").starts_with("http://127.0.0.1:7411/#memex-join.")
+check parse_join_link(join_link("home", "http://127.0.0.1:7411", "n1", "1.abc"))! == JoinSpec { cluster: "home", url: "http://127.0.0.1:7411", node: "n1", ticket: "1.abc" }
+
+// ── capabilities, secrets, result hashes ──────────────────────────────
+
+/// `hmac(secret, node|"hb")` — the per-node heartbeat token returned at join.
+fn hb_token(secret: str, node: str) -> str { crypto::hmac_sha256(secret, f"{node}|hb") }
+
+fn random_hex(nbytes: int) -> str {
+    let b = fs::read_range("/dev/urandom", 0, nbytes) absolve |_| bytes::zeros(0);
+    if b.len() == nbytes { return b.to_hex(); }
+    crypto::sha256(f"{time::now_ms()}|{sys::pid()}|{nbytes}")
+}
+
+/// `DIR/secret`, made mode 600 on first start.
+fn secret_in(dir: str) -> str! {
+    fs::make_dir(dir)?;
+    let path = dir + "/secret";
+    if !fs::exists(path) {
+        fs::write(path, random_hex(24) + "\n")?;
+        process::run("chmod", ["600", path], null, null) absolve |_| "";
+    }
+    let s = fs::read(path)?;
+    s.trim()
+}
+
+fn secret_file(dir: str, name: str) -> str! {
+    let path = dir + "/" + name;
+    if !fs::exists(path) {
+        fs::write(path, random_hex(24) + "\n")?;
+        process::run("chmod", ["600", path], null, null) absolve |_| "";
+    }
+    let s = fs::read(path)?;
+    s.trim()
+}
+
+/// A task key as a safe directory name.
+fn safe_key(key: str) -> str { key.sed("[^A-Za-z0-9._-]+", "_") }
+
+check safe_key("check0") == "check0"
+check safe_key("a/b:c") == "a_b_c"
+
+/// `--caps cpu,ram` as a list, trimming each entry and dropping empties.
+#[scans]
+fn caps_of(text: str) -> [str] {
+    let out: [str] = [];
+    for c in text.split(",") {
+        let c2 = c.trim();
+        if c2 != "" { out.push(c2); }
+    }
+    out
+}
+
+check caps_of("cpu, lina,,shell") == ["cpu", "lina", "shell"]
+check caps_of("") == []
+
+/// The capabilities a node honestly reports. `extra` adds flags like
+/// `webhost`/`public-ip` that a probe cannot see (they name what the owner
+/// knows, not what the machine claims).
+fn caps_probe(work: str, extra: str) -> [str] {
+    let out = ["cpu", "shell"];
+    let gb = ram_gb();
+    if gb >= 8 { out.push("ram"); }
+    if gpu_found() { out.push("gpu"); }
+    if (process::run("sh", ["-c", "command -v nix"], null, null) absolve |_| "") != "" { out.push("nix"); }
+    if (process::run("sh", ["-c", "command -v lina"], null, null) absolve |_| "") != "" { out.push("lina"); }
+    if disk_free_gb(work) >= 50 { out.push("storage"); }
+    for c in caps_of(extra) { if !out.contains(c) { out.push(c); } }
+    out.sorted()
+}
+
+/// Total RAM in GB, 0 when it cannot be read.
+fn ram_gb() -> int {
+    if sys::os() == "macos" {
+        let out = process::run("sysctl", ["-n", "hw.memsize"], null, null) absolve |_| "";
+        return (out.trim().to_int() ?? 0) ~/ 1073741824;
+    }
+    let mem = fs::read("/proc/meminfo") absolve |_| "";
+    for l in mem.lines() {
+        if l.starts_with("MemTotal:") { return (l.sed("[^0-9]", "") .to_int() ?? 0) ~/ 1048576; }
+    }
+    0
+}
+
+fn gpu_found() -> bool {
+    if sys::os() == "macos" {
+        let out = process::run("sh", ["-c", "system_profiler SPDisplaysDataType 2>/dev/null | grep -c 'Chipset Model\\|Metal'"], null, null) absolve |_| "";
+        return (out.trim().to_int() ?? 0) > 0;
+    }
+    (process::run("sh", ["-c", "command -v nvidia-smi || ls /dev/dri 2>/dev/null"], null, null) absolve |_| "") != ""
+}
+
+/// Free GB under `dir`, 0 when `df` cannot answer.
+fn disk_free_gb(dir: str) -> int {
+    let out = process::run("df", ["-k", dir], null, null) absolve |_| "";
+    let lines = out.lines();
+    if lines.len() < 2 { return 0; }
+    let parts = lines[1].split(" ");
+    let nums: [str] = [];
+    for p in parts { if p.trim() != "" { nums.push(p); } }
+    if nums.len() < 4 { return 0; }
+    (nums[3].to_int() ?? 0) ~/ 1048576
+}
+
+/// True while the person used the machine in the last `idle_ms`: on macOS
+/// the HID idle time, elsewhere only the `--foreground-file` marker the
+/// tests drive.
+fn foreground(fg_file: str, idle_ms: int) -> bool {
+    if fg_file != "" { return fs::exists(fg_file); }
+    if sys::os() == "macos" {
+        let out = process::run("sh", ["-c", "ioreg -c IOHIDSystem | sed -n 's/.*HIDIdleTime\" = \\([0-9]*\\).*/\\1/p' | head -1"], null, null) absolve |_| "";
+        let ns = out.trim().to_int() ?? -1;
+        return ns >= 0 && ns ~/ 1000000 < idle_ms;
+    }
+    false
+}
+
+/// The result hash a run reports: the BLAKE3 of the directory's output files
+/// (path=hash lines) plus its captured stdout, or of stdout alone when the
+/// run wrote no files.
+#[scans]
+fn result_hash(dir: str, stdout: str) -> str {
+    let files = (fs::walk(dir) absolve |_| []).sorted();
+    let parts: [str] = [];
+    for f in files {
+        if fs::is_dir(f) || f.ends_with("/stdout.log") { continue; }
+        let rel = if f.starts_with(dir + "/") { f.slice(dir.len() + 1, f.len()) } else { f };
+        let h = crypto::blake3_file(f) absolve |_| "?";
+        parts.push(f"{rel}={h}");
+    }
+    if parts.len() == 0 { return crypto::blake3_bytes(bytes::from_utf8(stdout)); }
+    crypto::blake3_bytes(bytes::from_utf8(parts.join("\n") + "\n-- stdout --\n" + stdout))
+}
+
+// ── the coordinator ───────────────────────────────────────────────────
+//
+// The coordinator owns the one `Cluster` value. Every event it feeds the
+// core first lands as one JSON line in `DIR/events.ndjson`, so `replay DIR`
+// rebuilds the same state (`digest` matches). Effects it cannot answer at
+// once are queued per node in `outbox` and drained at the node's next
+// heartbeat.
+
+struct Coord {
+    st: Cluster, dir: str, owner: str,
+    /// node -> effect JSON lines it has not taken yet
+    outbox: {[str]},
+    /// waiter -> notices it may pull
+    notices: {[Value]},
+    /// service -> last Route's ready node names
+    routes: {[str]},
+    /// service -> node -> the url the copy answers on
+    svc_url: {{str}},
+    /// service -> round-robin cursor for /svc/
+    rr: {int},
+    served: int,
+}
+
+fn coord_log_event(c: Coord, ev: Event) {
+    fs::append_bytes(c.dir + "/events.ndjson", bytes::from_utf8(event_json(ev) + "\n")) absolve |e| {
+        sys::eprint(f"[cluster] events.ndjson append failed: {e}");
+    };
+}
+
+fn push_out(c: Coord, node: str, e: Effect) {
+    let q = c.outbox.get(node) ?? [];
+    q.push(effect_json(e));
+    c.outbox[node] = q;
+    fs::append_bytes(c.dir + "/effects.log", bytes::from_utf8(f"{time::now_ms()} push {node} {fx_line(e)}\n")) absolve |_| {};
+}
+
+/// Feed one event: log it, step the core, route the effects.
+#[scans]
+fn coord_feed(c: Coord, ev: Event) -> [Effect] {
+    coord_log_event(c, ev);
+    let (_s, fx) = step(c.st, ev);
+    for e in fx {
+        match e {
+            Effect::Run { node, .. } => push_out(c, node, e),
+            Effect::Stop { node, .. } => push_out(c, node, e),
+            Effect::Start { node, .. } => push_out(c, node, e),
+            Effect::Halt { node, .. } => push_out(c, node, e),
+            Effect::Gone { node } => push_out(c, node, e),
+            // a (re)joining node comes back empty: drop whatever was queued
+            Effect::Admit { node, .. } => { c.outbox[node] = []; },
+            Effect::Route { service, nodes } => { c.routes[service] = nodes; },
+            Effect::Notify { waiter, key, state, result, via } => {
+                let ns = c.notices.get(waiter) ?? [];
+                ns.push(jobj({ key: jstr(key), state: jstr(state), result: jstr(result), via: jstr(via), at: jint(time::now_ms()) }));
+                c.notices[waiter] = ns;
+            },
+            _ => {},
+        }
+    }
+    // the digest the coordinator last computed: what `replay DIR` must print
+    fs::write(c.dir + "/digest", digest(c.st) + "\n") absolve |_| {};
+    fx
+}
+
+fn rj(q: HttpRequest, status: int, v: Value) -> ()! {
+    http::reply(q, status, json(v), "application/json")?;
+    return;
+}
+
+fn bearer(q: HttpRequest) -> str {
+    let h = q.headers.get("authorization") ?? "";
+    if h.starts_with("Bearer ") { h.slice(7, h.len()) } else { "" }
+}
+
+fn query_kv(q: HttpRequest, key: str) -> str {
+    for kv in q.query.split("&") {
+        match kv.split_once("=") {
+            null => {},
+            p => { let (k, v) = p!; if k == key { return v; } },
+        }
+    }
+    ""
+}
+
+#[scans]
+fn join_answer(c: Coord, q: HttpRequest, b: Value) -> ()! {
+    let node = b.get("node").str_or("");
+    if node == "" { rj(q, 400, bad("no node in the join body"))?; return; }
+    let fx = coord_feed(c, Event::Join {
+        node, caps: vstrs(b.get("caps")),
+        slots: b.get("slots").int_or(1), ticket: b.get("ticket").str_or(""),
+    });
+    for e in fx {
+        match e {
+            Effect::Admit { node: n, until } => {
+                if n == node {
+                    rj(q, 200, ok_obj({ node: jstr(node), cluster: jstr(c.st.id), until: jint(until), lease_ms: jint(c.st.lease_ms), hb: jstr(hb_token(c.st.secret, node)) }))?;
+                    return;
+                }
+            },
+            Effect::Reject { node: n, reason } => {
+                if n == node { rj(q, 403, bad(reason))?; return; }
+            },
+            _ => {},
+        }
+    }
+    rj(q, 500, bad("join produced no verdict"))?
+}
+
+#[scans]
+fn heartbeat_answer(c: Coord, q: HttpRequest, b: Value) -> ()! {
+    let node = b.get("node").str_or("");
+    if node == "" { rj(q, 400, bad("no node in the heartbeat body"))?; return; }
+    if !crypto::constant_time_eq(bearer(q), hb_token(c.st.secret, node)) {
+        rj(q, 401, bad("bad node token"))?;
+        return;
+    }
+    let fx = coord_feed(c, Event::Heartbeat { node, now: time::now_ms(), foreground: b.get("foreground").bool_or(false) });
+    let rejected = "";
+    for e in fx {
+        match e {
+            Effect::Reject { node: n, reason } => {
+                if n == node { rejected = reason; }
+            },
+            _ => {},
+        }
+    }
+    if rejected != "" {
+        // a node whose lease lapsed must still take its queue: a `gone` on
+        // the way out tells it to exit instead of rejoining
+        let out = c.outbox.get(node) ?? [];
+        c.outbox[node] = [];
+        if out.len() > 0 {
+            fs::append_bytes(c.dir + "/effects.log", bytes::from_utf8(f"{time::now_ms()} drain {node} {out.len()} (reject)\n")) absolve |_| {};
+        }
+        let o: {Value} = {:};
+        o["ok"] = jbool(false);
+        o["error"] = jstr(rejected);
+        o["do"] = Value::Array(out.map(|l| parse::from_json(l) absolve |_| Value::Null));
+        rj(q, 409, jobj(o))?;
+        return;
+    }
+    // the addresses its live service copies answer on
+    match b.get("svc_addr").as_dict() {
+        null => {},
+        d? => {
+            for name in d.keys() {
+                let urls = c.svc_url.get(name) ?? {:};
+                urls[node] = d[name]!.str_or("");
+                c.svc_url[name] = urls;
+            }
+        },
+    }
+    for field in ["done", "stopped", "blocked", "svc_up", "svc_down"] {
+        match b.get(field).as_array() {
+            null => {},
+            rs? => {
+                for r in rs {
+                    match report_event(r, node) {
+                        null => {},
+                        ev? => {
+                            coord_feed(c, ev);
+                            if r.get("e").str_or("") == "svc_down" {
+                                let name = r.get("name").str_or("");
+                                match c.svc_url.get(name) {
+                                    null => {},
+                                    d? => { d.remove(node); },
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+    let out = c.outbox.get(node) ?? [];
+    c.outbox[node] = [];
+    if out.len() > 0 {
+        fs::append_bytes(c.dir + "/effects.log", bytes::from_utf8(f"{time::now_ms()} drain {node} {out.len()}\n")) absolve |_| {};
+    }
+    rj(q, 200, ok_obj({ do: Value::Array(out.map(|l| parse::from_json(l) absolve |_| Value::Null)) }))?
+}
+
+fn leave_answer(c: Coord, q: HttpRequest, b: Value) -> ()! {
+    let node = b.get("node").str_or("");
+    if node == "" { rj(q, 400, bad("no node in the leave body"))?; return; }
+    if !crypto::constant_time_eq(bearer(q), hb_token(c.st.secret, node)) {
+        rj(q, 401, bad("bad node token"))?;
+        return;
+    }
+    coord_feed(c, Event::Leave { node });
+    rj(q, 200, ok_obj({:}))?
+}
+
+/// GET /svc/<service>/<rest>: forward to one ready copy in turn.
+fn ingress_answer(c: Coord, q: HttpRequest) -> ()! {
+    let rest = q.path.slice(5, q.path.len());
+    let (name, sub) = rest.split_once("/") ?? (rest, "");
+    let urls: [str] = [];
+    for n in c.routes.get(name) ?? [] {
+        match c.svc_url.get(name) {
+            null => {},
+            d? => { match d.get(n) { null => {}, u? => urls.push(u) } },
+        }
+    }
+    if urls.len() == 0 { rj(q, 503, bad(f"{name} has no ready copy"))?; return; }
+    let i = (c.rr.get(name) ?? 0) % urls.len();
+    c.rr[name] = i + 1;
+    let target = urls[i] + "/" + sub + (if q.query == "" { "" } else { "?" + q.query });
+    let err = "";
+    let (st, body) = http::request("GET", target, "", [], 4000) absolve |e| { err = f"{e}"; (-1, "") };
+    if st < 0 { rj(q, 502, bad(f"upstream: {err}"))?; return; }
+    http::reply(q, st, body, "application/json")?;
+    return;
+}
+
+#[scans]
+fn status_json(c: Coord) -> Value {
+    let nodes: {Value} = {:};
+    for id in c.st.nodes.keys().sorted() {
+        let n = c.st.nodes[id]!;
+        nodes[id] = jobj({ state: jstr(n.state), caps: jstrs(n.caps), slots: jint(n.slots),
+            running: jstrs(n.running), stopping: jstrs(n.stopping), foreground: jbool(n.foreground),
+            lease_until: jint(n.lease_until), joined_at: jint(n.joined_at) });
+    }
+    let tasks: {Value} = {:};
+    for k in c.st.tasks.keys().sorted() {
+        let t = c.st.tasks[k]!;
+        tasks[k] = jobj({ state: jstr(t.state), node: jstr(t.node), via: jstr(t.via), runs: jint(t.runs),
+            class: jstr(t.class), needs: jstrs(t.needs), waiters: jint(t.waiters.len()), why: jstr(t.why),
+            result: jstr(t.result), lease_until: jint(t.lease_until) });
+    }
+    let svcs: {Value} = {:};
+    for s in c.st.services.keys().sorted() {
+        let sv = c.st.services[s]!;
+        svcs[s] = jobj({ on: jstrs(sv.on), ready: jstrs(sv.ready), routed: jstrs(sv.routed),
+            replicas: jint(sv.replicas), generation: jint(sv.generation), port: jint(sv.port) });
+    }
+    jobj({ ok: jbool(true), lines: jstrs(status(c.st)), digest: jstr(digest(c.st)), now: jint(c.st.now),
+        version: jint(c.st.version), nodes: jobj(nodes), tasks: jobj(tasks), services: jobj(svcs),
+        log: jstrs(c.st.log.slice([0, c.st.log.len() - 40].max() ?? 0, c.st.log.len())) })
+}
+
+/// The event an owner POST names, or the error string.
+fn owner_event(path: str, b: Value) -> Event? {
+    match path {
+        "/v1/apply" => Event::Apply { name: b.get("name").str_or(""), cmd: b.get("cmd").str_or(""),
+            needs: vstrs(b.get("needs")), replicas: b.get("replicas").int_or(1), port: b.get("port").int_or(0) },
+        "/v1/remove" => Event::Remove { name: b.get("name").str_or("") },
+        "/v1/declare" => Event::Declare { key: b.get("key").str_or(""), cmd: b.get("cmd").str_or(""),
+            deps: vstrs(b.get("deps")), needs: vstrs(b.get("needs")), class: b.get("class").str_or("background") },
+        "/v1/input" => Event::Input { key: b.get("key").str_or(""), hash: b.get("hash").str_or("") },
+        "/v1/want" => Event::Want { waiter: b.get("waiter").str_or("owner"), key: b.get("key").str_or("") },
+        "/v1/cancel" => Event::Cancel { waiter: b.get("waiter").str_or("owner"), key: b.get("key").str_or("") },
+        "/v1/drain" => Event::Drain { node: b.get("node").str_or("") },
+        _ => null,
+    }
+}
+
+#[scans]
+fn coord_answer(c: Coord, q: HttpRequest) -> ()! {
+    let m = q.method;
+    let p = q.path;
+    if m == "GET" && p == "/health" { rj(q, 200, ok_obj({:}))?; return; }
+    if m == "GET" && p.starts_with("/svc/") { ingress_answer(c, q)?; return; }
+    let b = if m == "POST" { parse::from_json(q.body) absolve |_| Value::Null } else { Value::Null };
+    if m == "POST" && p == "/v1/join" { join_answer(c, q, b)?; return; }
+    if m == "POST" && p == "/v1/heartbeat" { heartbeat_answer(c, q, b)?; return; }
+    if m == "POST" && p == "/v1/leave" { leave_answer(c, q, b)?; return; }
+    if !crypto::constant_time_eq(bearer(q), c.owner) {
+        rj(q, 401, bad("owner token required"))?;
+        return;
+    }
+    if m == "GET" && p == "/v1/status" { rj(q, 200, status_json(c))?; return; }
+    if m == "GET" && p.starts_with("/v1/route/") {
+        let name = p.slice(10, p.len());
+        let rows: [Value] = [];
+        for n in c.routes.get(name) ?? [] {
+            let u = match c.svc_url.get(name) { null => "", d? => d.get(n) ?? "" };
+            rows.push(jobj({ node: jstr(n), url: jstr(u) }));
+        }
+        rj(q, 200, ok_obj({ service: jstr(name), nodes: jstrs(c.routes.get(name) ?? []), copies: Value::Array(rows) }))?;
+        return;
+    }
+    if m == "GET" && p == "/v1/notices" {
+        let w = query_kv(q, "waiter");
+        rj(q, 200, ok_obj({ notices: Value::Array(c.notices.get(w) ?? []) }))?;
+        return;
+    }
+    if m == "POST" {
+        match owner_event(p, b) {
+            null => {},
+            ev? => {
+                let fx = coord_feed(c, ev);
+                rj(q, 200, ok_obj({ fx: jstrs(fx_lines(fx)) }))?;
+                return;
+            },
+        }
+    }
+    rj(q, 404, bad(f"no such route: {m} {p}"))?
+}
+
+fn coordinator(o: Opts) -> ()! {
+    let port = o_int(o, "port", 7411);
+    let host = o_str(o, "host", "127.0.0.1");
+    let name = o_str(o, "cluster", "memex");
+    let dir = o_str(o, "state", home_dir() + "/.memex/cluster");
+    let lease_ms = o_int(o, "lease-ms", 15000);
+    fs::make_dir(dir)?;
+    let secret = secret_in(dir)?;
+    let owner = secret_file(dir, "owner-token")?;
+    let conf: {Value} = {:};
+    conf["name"] = jstr(name);
+    conf["lease_ms"] = jint(lease_ms);
+    fs::write(dir + "/cluster", json(jobj(conf)) + "\n")?;
+    let st = new_cluster(name, secret);
+    st.lease_ms = lease_ms;
+    let log_path = dir + "/events.ndjson";
+    if fs::exists(log_path) {
+        // an earlier coordinator's log is the same state again
+        let text = fs::read(log_path)?;
+        let st = replay(st, text.lines());
+        st.lease_ms = lease_ms;
+    } else {
+        fs::write(log_path, f"{{\"e\":\"cluster\",\"id\":\"{name}\"}}\n")?;
+    }
+    let c = Coord { st, dir, owner, outbox: {:}, notices: {:}, routes: {:}, svc_url: {:}, rr: {:}, served: 0 };
+    let l = http::listen(port, host)?;
+    fs::write(dir + "/url", l.url + "\n")?;
+    print(f"[cluster] {name} on {l.url} — state in {dir}, lease {lease_ms} ms");
+    while true {
+        match http::accept(l, 200) {
+            null => {},
+            q? => {
+                c.served += 1;
+                coord_answer(c, q) absolve |e| {
+                    sys::eprint(f"[cluster] {q.method} {q.path}: {e}");
+                    http::reply(q, 500, f"{e}", "text/plain") absolve |_| {};
+                };
+            },
+        }
+        coord_feed(c, Event::Tick { now: time::now_ms() });
+    }
+    return;
+}
+
+// ── the node agent ────────────────────────────────────────────────────
+
+/// A task run the node is doing: the `sh -c` in its own process group in
+/// `dir`, its stdout collected for the result hash. `stopping` means a Stop
+/// arrived: SIGTERM went to the group, SIGKILL follows at `kill_at`.
+struct RunState { key: str, child: Child, pid: int, dir: str, out: str, stopping: bool, kill_at: int }
+
+/// A service copy: spawned with `PORT` in its environment, `up` once the
+/// port answers, `halting` while a Halt is in flight.
+struct SvcState { name: str, child: Child, pid: int, port: int, up: bool, halting: bool, kill_at: int }
+
+struct Agent {
+    spec: JoinSpec, hb: str, caps: [str], slots: int, work: str,
+    fg_file: str, idle_ms: int, hb_ms: int,
+    runs: {RunState}, svcs: {SvcState},
+    /// reports the next heartbeat carries (event JSON values)
+    reports: [Value],
+    joined: bool, gone: bool, last_hb: int, log_path: str,
+}
+
+fn alog(a: Agent, line: str) {
+    let s = f"{time::now_ms()} {a.spec.node} {line}";
+    print(s);
+    fs::append_bytes(a.log_path, bytes::from_utf8(s + "\n")) absolve |_| {};
+}
+
+/// The pid table `agent.json` holds so a restarted agent can find orphans.
+#[scans]
+fn agent_save(a: Agent) {
+    let procs: {Value} = {:};
+    for k in a.runs.keys() { procs["run:" + k] = jint(a.runs[k]!.pid); }
+    for s in a.svcs.keys() { procs["svc:" + s] = jint(a.svcs[s]!.pid); }
+    let o: {Value} = {:};
+    o["node"] = jstr(a.spec.node);
+    o["cluster"] = jstr(a.spec.cluster);
+    o["url"] = jstr(a.spec.url);
+    o["hb"] = jstr(a.hb);
+    o["procs"] = jobj(procs);
+    fs::write(a.work + "/agent.json", json(jobj(o)) + "\n") absolve |_| {};
+}
+
+/// Kill every process the saved pid table still names, group by group, and
+/// queue the reports that free the keys and copies in the core. Used both by
+/// the 409 path and by a restarted agent before it rejoins.
+#[scans]
+fn agent_clean_orphans(a: Agent) {
+    let text = fs::read(a.work + "/agent.json") absolve |_| "";
+    if text == "" { return; }
+    let v = parse::from_json(text) absolve |_| Value::Null;
+    match v.get("procs").as_dict() {
+        null => {},
+        d? => {
+            for name in d.keys() {
+                let pid = d[name]!.int_or(0);
+                if pid > 0 && process::pid_alive(pid) {
+                    alog(a, f"orphan {name} pid={pid}: SIGTERM");
+                    process::kill_pid(-pid, "SIGTERM") absolve |_| false;
+                }
+            }
+            let t0 = time::now_ms();
+            while time::now_ms() - t0 < 400 { time::sleep_ms(50); }
+            for name in d.keys() {
+                let pid = d[name]!.int_or(0);
+                if pid > 0 && process::pid_alive(pid) {
+                    alog(a, f"orphan {name} pid={pid}: SIGKILL");
+                    process::kill_pid(-pid, "SIGKILL") absolve |_| false;
+                }
+            }
+            for name in d.keys() {
+                if name.starts_with("run:") {
+                    a.reports.push(ev_value(Event::Stopped { key: name.slice(4, name.len()), node: a.spec.node }));
+                }
+                if name.starts_with("svc:") {
+                    a.reports.push(ev_value(Event::SvcDown { name: name.slice(4, name.len()), node: a.spec.node }));
+                }
+            }
+        },
+    }
+}
+
+/// Kill every live child now (SIGTERM, then SIGKILL for laggards) and empty
+/// the maps. What `agent_clean_orphans` does by pid table this does by
+/// handle — both run on the 409 path.
+#[scans]
+fn agent_stop_all(a: Agent) {
+    for k in a.runs.keys() {
+        let r = a.runs[k]!;
+        if process::pid_alive(r.pid) { process::kill_pid(-r.pid, "SIGTERM") absolve |_| false; }
+    }
+    for s in a.svcs.keys() {
+        let sv = a.svcs[s]!;
+        if process::pid_alive(sv.pid) { process::kill_pid(-sv.pid, "SIGTERM") absolve |_| false; }
+    }
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < 500 { time::sleep_ms(50); }
+    for k in a.runs.keys() {
+        let r = a.runs[k]!;
+        if process::pid_alive(r.pid) { process::kill_pid(-r.pid, "SIGKILL") absolve |_| false; }
+    }
+    for s in a.svcs.keys() {
+        let sv = a.svcs[s]!;
+        if process::pid_alive(sv.pid) { process::kill_pid(-sv.pid, "SIGKILL") absolve |_| false; }
+    }
+    a.runs = {:};
+    a.svcs = {:};
+}
+
+fn agent_admit(a: Agent) -> bool! {
+    let body = jobj({ node: jstr(a.spec.node), caps: jstrs(a.caps), slots: jint(a.slots), ticket: jstr(a.spec.ticket) });
+    let (st, text) = http::post(a.spec.url + "/v1/join", json(body), ["Content-Type: application/json"], 8000)?;
+    if st == 200 {
+        let v = parse::from_json(text) absolve |_| Value::Null;
+        a.hb = v.get("hb").str_or("");
+        a.joined = true;
+        alog(a, f"joined {v.get("cluster").str_or(a.spec.cluster)} lease to {v.get("until").int_or(0)}");
+        agent_save(a);
+        return true;
+    }
+    let v = parse::from_json(text) absolve |_| Value::Null;
+    alog(a, f"join refused {st}: {v.get("error").str_or(text)}");
+    false
+}
+
+fn run_start(a: Agent, key: str, cmd: str) {
+    match a.runs.get(key) {
+        null => {},
+        r? => { process::kill_pid(-r.pid, "SIGKILL") absolve |_| false; },
+    }
+    let dir = a.work + "/run-" + safe_key(key);
+    fs::make_dir(dir) absolve |e| { alog(a, f"mkdir {dir}: {e}"); };
+    let env: {str} = {:};
+    env["MEMEX_NODE"] = a.spec.node;
+    env["LINA"] = lina_bin();
+    let opts = SpawnOpts::new().cwd(dir).detached(true).env(env).stdout("pipe").stderr("pipe");
+    let err = "";
+    let child = process::spawn("sh", ["-c", cmd], opts) absolve |e| { err = f"{e}"; Child { id: -1 } };
+    if err != "" {
+        alog(a, f"spawn {key}: {err}");
+        a.reports.push(ev_value(Event::Done { key, node: a.spec.node, ok: false, result: f"spawn failed: {err}", read: [] }));
+        return;
+    }
+    a.runs[key] = RunState { key, child, pid: child.pid(), dir, out: "", stopping: false, kill_at: 0 };
+    alog(a, f"run {key} pid={child.pid()}");
+    agent_save(a);
+}
+
+fn run_stop(a: Agent, key: str, reason: str) {
+    match a.runs.get(key) {
+        // no such run: still answer so the core frees the slot
+        null => { a.reports.push(ev_value(Event::Stopped { key, node: a.spec.node })); },
+        r? => {
+            r.stopping = true;
+            r.kill_at = time::now_ms() + 3000;
+            process::kill_pid(-r.pid, "SIGTERM") absolve |e| { alog(a, f"kill -TERM -{r.pid}: {e}"); false };
+            alog(a, f"stop {key}: {reason}");
+        },
+    }
+}
+
+fn svc_start(a: Agent, name: str, cmd: str, port: int) {
+    match a.svcs.get(name) { null => {}, _s => { return; } }
+    let p = port;
+    if p <= 0 { p = net::free_port() absolve |_| 0; }
+    if p > 0 && net::tcp_reachable("127.0.0.1", p, 200) {
+        let alt = net::free_port() absolve |_| p;
+        alog(a, f"port {p} is taken, {name} binds {alt} instead");
+        p = alt;
+    }
+    let dir = a.work + "/svc-" + safe_key(name);
+    fs::make_dir(dir) absolve |_| {};
+    let env: {str} = {:};
+    env["PORT"] = f"{p}";
+    env["MEMEX_NODE"] = a.spec.node;
+    env["MEMEX_SERVICE"] = name;
+    env["LINA"] = lina_bin();
+    let opts = SpawnOpts::new().cwd(dir).detached(true).env(env).stdout("pipe").stderr("pipe");
+    let err = "";
+    let child = process::spawn("sh", ["-c", cmd], opts) absolve |e| { err = f"{e}"; Child { id: -1 } };
+    if err != "" {
+        alog(a, f"spawn svc {name}: {err}");
+        a.reports.push(ev_value(Event::SvcDown { name, node: a.spec.node }));
+        return;
+    }
+    a.svcs[name] = SvcState { name, child, pid: child.pid(), port: p, up: false, halting: false, kill_at: 0 };
+    alog(a, f"start {name} pid={child.pid()} port={p}");
+    agent_save(a);
+}
+
+fn svc_halt(a: Agent, name: str, reason: str) {
+    match a.svcs.get(name) {
+        null => {},
+        s? => {
+            s.halting = true;
+            s.kill_at = time::now_ms() + 3000;
+            process::kill_pid(-s.pid, "SIGTERM") absolve |_| false;
+            alog(a, f"halt {name}: {reason}");
+        },
+    }
+}
+
+/// The effect a heartbeat's `do` list carries, performed for this node.
+#[scans]
+fn agent_perform(a: Agent, v: Value) {
+    match effect_of(v) {
+        null => {},
+        e? => match e {
+            Effect::Run { key, cmd, .. } => run_start(a, key, cmd),
+            Effect::Stop { key, reason } => run_stop(a, key, reason),
+            Effect::Start { service, cmd, port, .. } => svc_start(a, service, cmd, port),
+            Effect::Halt { service, reason } => svc_halt(a, service, reason),
+            Effect::Gone { .. } => { a.gone = true; },
+            _ => {},
+        },
+    }
+}
+
+fn agent_children(a: Agent) -> [Child] {
+    let out: [Child] = [];
+    for k in a.runs.keys() { out.push(a.runs[k]!.child); }
+    for s in a.svcs.keys() { out.push(a.svcs[s]!.child); }
+    out
+}
+
+/// One heartbeat: report state, take the effects the coordinator queues.
+/// The reports ride in the five fields the protocol names: `done`,
+/// `stopped`, `blocked`, `svc_up`, `svc_down`.
+fn agent_heartbeat(a: Agent) -> ()! {
+    let addrs: {Value} = {:};
+    for s in a.svcs.keys() {
+        let sv = a.svcs[s]!;
+        if sv.up { addrs[s] = jstr(f"http://127.0.0.1:{sv.port}"); }
+    }
+    let done: [Value] = [];
+    let stopped: [Value] = [];
+    let blocked: [Value] = [];
+    let svc_up: [Value] = [];
+    let svc_down: [Value] = [];
+    for r in a.reports {
+        match r.get("e").str_or("") {
+            "done" => done.push(r),
+            "stopped" => stopped.push(r),
+            "blocked" => blocked.push(r),
+            "svc_up" => svc_up.push(r),
+            "svc_down" => svc_down.push(r),
+            _ => {},
+        }
+    }
+    let body = jobj({
+        node: jstr(a.spec.node),
+        foreground: jbool(foreground(a.fg_file, a.idle_ms)),
+        svc_addr: jobj(addrs),
+        done: Value::Array(done), stopped: Value::Array(stopped), blocked: Value::Array(blocked),
+        svc_up: Value::Array(svc_up), svc_down: Value::Array(svc_down),
+    });
+    let (st, text) = http::post(a.spec.url + "/v1/heartbeat", json(body),
+        ["Content-Type: application/json", f"Authorization: Bearer {a.hb}"], 8000)?;
+    if st == 200 {
+        a.reports = [];
+        a.joined = true;
+        a.last_hb = time::now_ms();
+        let v = parse::from_json(text) absolve |_| Value::Null;
+        match v.get("do").as_array() {
+            null => {},
+            ds? => { for d in ds { agent_perform(a, d); } },
+        }
+        return;
+    }
+    if st == 409 {
+        let v = parse::from_json(text) absolve |_| Value::Null;
+        // a `gone` in the queue means the coordinator drained this node out:
+        // stop the work and exit, do not rejoin
+        match v.get("do").as_array() {
+            null => {},
+            ds? => {
+                for d in ds {
+                    let f = d.get("fx").str_or("");
+                    if f == "gone" || f == "stop" || f == "halt" { agent_perform(a, d); }
+                }
+            },
+        }
+        agent_stop_all(a);
+        agent_clean_orphans(a);
+        if a.gone {
+            fs::remove(a.work + "/agent.json") absolve |_| {};
+            alog(a, "the cluster says I am gone — exiting");
+            sys::exit(0);
+        }
+        alog(a, f"lease refused: {v.get("error").str_or(text)} — stopping and joining again");
+        a.reports = [];
+        if !agent_admit(a)? { raise t"cannot rejoin the cluster"; }
+        return;
+    }
+    raise t"heartbeat got {st}";
+}
+
+#[scans]
+fn agent_out(a: Agent, id: int, line: str, err: bool) {
+    let tag = if err { "e: " } else { "o: " };
+    for k in a.runs.keys() {
+        let r = a.runs[k]!;
+        if r.child.id == id {
+            fs::append_bytes(r.dir + "/stdout.log", bytes::from_utf8(tag + line + "\n")) absolve |_| {};
+            if !err { r.out = r.out + line + "\n"; }
+            return;
+        }
+    }
+    for s in a.svcs.keys() {
+        if a.svcs[s]!.child.id == id {
+            fs::append_bytes(a.work + "/svc-" + safe_key(s) + "/out.log", bytes::from_utf8(tag + line + "\n")) absolve |_| {};
+            return;
+        }
+    }
+}
+
+/// A child ended: finish its report (`done` or `stopped`, `svc_down`).
+#[scans]
+fn agent_exited(a: Agent, id: int, code: int?, signal: str?) {
+    for k in a.runs.keys() {
+        let r = a.runs[k]!;
+        if r.child.id == id {
+            if r.stopping {
+                a.reports.push(ev_value(Event::Stopped { key: k, node: a.spec.node }));
+                alog(a, f"stopped {k}");
+            } else {
+                let ok = (code ?? -1) == 0;
+                let result = if ok {
+                    result_hash(r.dir, r.out)
+                } else {
+                    f"exit {code ?? -1}{match signal { null => "", s => f" {s!}" }}"
+                };
+                a.reports.push(ev_value(Event::Done { key: k, node: a.spec.node, ok, result, read: [] }));
+                alog(a, f"done {k} ok={ok} result={result}");
+            }
+            a.runs.remove(k);
+            agent_save(a);
+            return;
+        }
+    }
+    for s in a.svcs.keys() {
+        let sv = a.svcs[s]!;
+        if sv.child.id == id {
+            if !sv.halting {
+                a.reports.push(ev_value(Event::SvcDown { name: s, node: a.spec.node }));
+                alog(a, f"{s} exited code={code ?? -1}");
+            }
+            a.svcs.remove(s);
+            agent_save(a);
+            return;
+        }
+    }
+}
+
+/// Stop the work, tell the coordinator we are leaving, exit 0.
+fn agent_leave(a: Agent) -> ()! {
+    agent_stop_all(a);
+    if a.hb != "" {
+        http::post(a.spec.url + "/v1/leave", json(jobj({ node: jstr(a.spec.node) })),
+            ["Content-Type: application/json", f"Authorization: Bearer {a.hb}"], 4000) absolve |_| (-1, "");
+    }
+    fs::remove(a.work + "/agent.json") absolve |_| {};
+    alog(a, "left");
+    sys::exit(0);
+}
+
+#[scans]
+fn agent_loop(a: Agent) -> ()! {
+    sys::trap_signals(["SIGTERM", "SIGINT"])?;
+    a.last_hb = time::now_ms();
+    while !a.gone {
+        for ev in process::poll_events(agent_children(a), 150) {
+            match ev {
+                ProcEvent::Stdout { id, line } => agent_out(a, id, line, false),
+                ProcEvent::Stderr { id, line } => agent_out(a, id, line, true),
+                ProcEvent::Exited { id, code, signal } => agent_exited(a, id, code, signal),
+                ProcEvent::Signal { name } => {
+                    alog(a, f"signal {name}");
+                    agent_leave(a)?;
+                },
+            }
+        }
+        for s in a.svcs.keys() {
+            let sv = a.svcs[s]!;
+            // `up` only while our own child lives — a dead child's port may
+            // still answer when another process holds it (a colliding copy)
+            if !sv.up && process::pid_alive(sv.pid) && net::tcp_reachable("127.0.0.1", sv.port, 50) {
+                sv.up = true;
+                a.reports.push(ev_value(Event::SvcUp { name: s, node: a.spec.node }));
+                alog(a, f"{s} answers on :{sv.port}");
+            }
+            if sv.halting && sv.kill_at > 0 && time::now_ms() > sv.kill_at && process::pid_alive(sv.pid) {
+                process::kill_pid(-sv.pid, "SIGKILL") absolve |_| false;
+            }
+        }
+        for k in a.runs.keys() {
+            let r = a.runs[k]!;
+            if r.stopping && r.kill_at > 0 && time::now_ms() > r.kill_at && process::pid_alive(r.pid) {
+                process::kill_pid(-r.pid, "SIGKILL") absolve |_| false;
+            }
+        }
+        if time::now_ms() - a.last_hb >= a.hb_ms {
+            agent_heartbeat(a) absolve |e| { alog(a, f"heartbeat: {e}"); };
+        }
+    }
+    return;
+}
+
+fn join_cmd(o: Opts) -> ()! {
+    if o.pos.len() == 0 { raise t"usage: join LINK [--caps a,b] [--slots N] [--work DIR] [--foreground-file PATH] [--idle-ms N]"; }
+    let spec = parse_join_link(o.pos[0])?;
+    if spec.node == "" || spec.url == "" || spec.ticket == "" { raise t"the link is missing node, url or ticket"; }
+    let work = o_str(o, "work", home_dir() + "/.memex/cluster-work/" + spec.node);
+    // before the probe: `storage` is the free space under the work dir
+    fs::make_dir(work)?;
+    let caps = match o.opt.get("caps") { null => caps_probe(work, o_str(o, "extra-caps", "")), s? => caps_of(s) };
+    let slots = o_int(o, "slots", 2);
+    let a = Agent {
+        spec, hb: "", caps, slots, work,
+        fg_file: o_str(o, "foreground-file", ""), idle_ms: o_int(o, "idle-ms", 60000),
+        hb_ms: o_int(o, "hb-ms", 1000),
+        runs: {:}, svcs: {:}, reports: [], joined: false, gone: false, last_hb: 0,
+        log_path: work + "/agent.log",
+    };
+    fs::make_dir(work)?;
+    // a restart: pick the saved identity up, kill the orphans it still
+    // holds, then heartbeat — a lost lease answers 409 and we join again.
+    let saved = parse::from_json(fs::read(work + "/agent.json") absolve |_| "{}") absolve |_| Value::Null;
+    if saved.get("hb").str_or("") != "" {
+        a.hb = saved.get("hb").str_or("");
+        agent_clean_orphans(a);
+        agent_heartbeat(a) absolve |e| { alog(a, f"resume heartbeat: {e}"); };
+    }
+    if !a.joined && !agent_admit(a)? { raise t"the cluster refused the join"; }
+    agent_loop(a)?;
+    return;
+}
+
+// ── the owner CLI over the API ────────────────────────────────────────
+
+fn cli_state(o: Opts) -> (str, str, str)! {
+    let dir = o_str(o, "state", home_dir() + "/.memex/cluster");
+    let url = (o.opt.get("url") ?? (fs::read(dir + "/url") absolve |_| "")).trim();
+    let tok = (o.opt.get("token") ?? (fs::read(dir + "/owner-token") absolve |_| "")).trim();
+    if url == "" { raise t"no coordinator url — {dir}/url is missing (pass --url)"; }
+    (url, tok, dir)
+}
+
+fn owner_headers(tok: str) -> [str] {
+    ["Content-Type: application/json", f"Authorization: Bearer {tok}"]
+}
+
+fn owner_post(url: str, tok: str, path: str, body: Value) -> (int, Value)! {
+    let (st, text) = http::post(url + path, json(body), owner_headers(tok), 10000)?;
+    (st, parse::from_json(text) absolve |_| Value::String(text))
+}
+
+fn owner_get(url: str, tok: str, path: str) -> (int, Value)! {
+    let (st, text) = http::get(url + path, owner_headers(tok), 10000)?;
+    (st, parse::from_json(text) absolve |_| Value::String(text))
+}
+
+fn cli_check(st: int, v: Value) -> ()! {
+    if v.get("ok").bool_or(false) { return; }
+    raise t"the coordinator answered {st}: {v.get("error").str_or(json(v))}";
+}
+
+/// `ticket --node NAME [--ttl-ms N] [--state DIR] [--url URL]` prints the
+/// join link. Only the owner (who can read `DIR/secret`) can mint one.
+fn ticket_cmd(o: Opts) -> ()! {
+    let dir = o_str(o, "state", home_dir() + "/.memex/cluster");
+    let node = o.opt.get("node") ?? (if o.pos.len() > 0 { o.pos[0] } else { "" });
+    if node == "" { raise t"usage: ticket --node NAME [--ttl-ms N] [--state DIR] [--url URL]"; }
+    let secret = secret_in(dir)?;
+    let conf = parse::from_json(fs::read(dir + "/cluster") absolve |_| "{}") absolve |_| Value::Null;
+    let name = conf.get("name").str_or(o_str(o, "cluster", "memex"));
+    let ttl = o_int(o, "ttl-ms", 3600000);
+    let url = (o.opt.get("url") ?? (fs::read(dir + "/url") absolve |_| "")).trim();
+    if url == "" { raise t"no coordinator url — {dir}/url is missing (pass --url)"; }
+    let ticket = join_ticket(secret, name, node, time::now_ms() + ttl);
+    print(join_link(name, url, node, ticket));
+    return;
+}
+
+fn cli_status(o: Opts) -> ()! {
+    let (url, tok, _dir) = cli_state(o)?;
+    let (st, v) = owner_get(url, tok, "/v1/status")?;
+    cli_check(st, v)?;
+    match v.get("lines").as_array() {
+        null => {},
+        ls? => { for l in ls { print(l.str_or("")); } },
+    }
+    print(f"digest {v.get("digest").str_or("")}");
+    return;
+}
+
+fn cli_place(o: Opts) -> ()! {
+    let (url, tok, _dir) = cli_state(o)?;
+    if o.pos.len() == 0 { raise t"usage: place NAME --cmd CMD [--needs a,b] [--replicas N] [--port P]"; }
+    let body = jobj({ name: jstr(o.pos[0]), cmd: jstr(o_str(o, "cmd", "")),
+        needs: jstrs(caps_of(o_str(o, "needs", ""))), replicas: jint(o_int(o, "replicas", 1)),
+        port: jint(o_int(o, "port", 0)) });
+    let (st, v) = owner_post(url, tok, "/v1/apply", body)?;
+    cli_check(st, v)?;
+    match v.get("fx").as_array() { null => {}, ls? => { for l in ls { print(l.str_or("")); } } }
+    return;
+}
+
+fn cli_remove(o: Opts) -> ()! {
+    let (url, tok, _dir) = cli_state(o)?;
+    if o.pos.len() == 0 { raise t"usage: remove NAME"; }
+    let (st, v) = owner_post(url, tok, "/v1/remove", jobj({ name: jstr(o.pos[0]) }))?;
+    cli_check(st, v)?;
+    return;
+}
+
+fn cli_drain(o: Opts) -> ()! {
+    let (url, tok, _dir) = cli_state(o)?;
+    if o.pos.len() == 0 { raise t"usage: drain NODE"; }
+    let (st, v) = owner_post(url, tok, "/v1/drain", jobj({ node: jstr(o.pos[0]) }))?;
+    cli_check(st, v)?;
+    match v.get("fx").as_array() { null => {}, ls? => { for l in ls { print(l.str_or("")); } } }
+    return;
+}
+
+fn cli_input(o: Opts) -> ()! {
+    let (url, tok, _dir) = cli_state(o)?;
+    if o.pos.len() < 2 { raise t"usage: input KEY HASH"; }
+    let (st, v) = owner_post(url, tok, "/v1/input", jobj({ key: jstr(o.pos[0]), hash: jstr(o.pos[1]) }))?;
+    cli_check(st, v)?;
+    return;
+}
+
+fn cli_route(o: Opts) -> ()! {
+    let (url, tok, _dir) = cli_state(o)?;
+    if o.pos.len() == 0 { raise t"usage: route NAME"; }
+    let (st, v) = owner_get(url, tok, "/v1/route/" + o.pos[0])?;
+    cli_check(st, v)?;
+    match v.get("copies").as_array() {
+        null => {},
+        cs? => { for c in cs { print(f"{c.get("node").str_or("")} {c.get("url").str_or("")}"); } },
+    }
+    return;
+}
+
+fn cli_notices(o: Opts) -> ()! {
+    let (url, tok, _dir) = cli_state(o)?;
+    let w = o_str(o, "waiter", "owner");
+    let (st, v) = owner_get(url, tok, f"/v1/notices?waiter={w}")?;
+    cli_check(st, v)?;
+    match v.get("notices").as_array() {
+        null => {},
+        ns? => { for n in ns { print(json(n)); } },
+    }
+    return;
+}
+
+/// `run KEY --cmd CMD [--needs a,b] [--deps k1,k2] [--class C] [--wait]`:
+/// declare the rule, then want the key. `--wait` polls the notices.
+fn cli_run(o: Opts) -> ()! {
+    let (url, tok, _dir) = cli_state(o)?;
+    if o.pos.len() == 0 { raise t"usage: run KEY --cmd CMD [--needs a,b] [--deps k1,k2] [--class background|interactive] [--wait]"; }
+    let key = o.pos[0];
+    let waiter = o_str(o, "waiter", "owner");
+    let class = o_str(o, "class", "background");
+    if class != "background" && class != "interactive" { raise t"--class is background or interactive"; }
+    let (st, v) = owner_post(url, tok, "/v1/declare", jobj({ key: jstr(key), cmd: jstr(o_str(o, "cmd", "")),
+        deps: jstrs(caps_of(o_str(o, "deps", ""))), needs: jstrs(caps_of(o_str(o, "needs", ""))), class: jstr(class) }))?;
+    cli_check(st, v)?;
+    let (st2, v2) = owner_post(url, tok, "/v1/want", jobj({ waiter: jstr(waiter), key: jstr(key) }))?;
+    cli_check(st2, v2)?;
+    if !(o.on.get("wait") ?? false) { print(f"{key} wanted as {waiter}"); return; }
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < 120000 {
+        let (_s, v3) = owner_get(url, tok, f"/v1/notices?waiter={waiter}")?;
+        match v3.get("notices").as_array() {
+            null => {},
+            ns? => {
+                for n in ns {
+                    if n.get("key").str_or("") == key {
+                        print(f"{key} {n.get("state").str_or("")} via {n.get("via").str_or("")} result={n.get("result").str_or("")}");
+                        if n.get("state").str_or("") != "done" { sys::exit(1); }
+                        return;
+                    }
+                }
+            },
+        }
+        time::sleep_ms(400);
+    }
+    raise t"{key}: no notice in 120 s";
+}
+
+fn cli_cancel(o: Opts) -> ()! {
+    let (url, tok, _dir) = cli_state(o)?;
+    if o.pos.len() == 0 { raise t"usage: cancel KEY [--waiter W]"; }
+    let key = o.pos[0];
+    let (st, v) = owner_post(url, tok, "/v1/cancel", jobj({ waiter: jstr(o_str(o, "waiter", "owner")), key: jstr(key) }))?;
+    cli_check(st, v)?;
+    let fx = vstrs(v.get("fx"));
+    if fx.len() == 0 {
+        print(f"{key}: no waiter holds it");
+    } else {
+        for l in fx { print(l); }
+    }
+}
+
+/// `replay DIR` rebuilds the core from DIR/events.ndjson and prints the
+/// digest — the same events give the same state.
+fn replay_cmd(o: Opts) -> ()! {
+    let dir = if o.pos.len() > 0 { o.pos[0] } else { o_str(o, "state", home_dir() + "/.memex/cluster") };
+    let conf = parse::from_json(fs::read(dir + "/cluster") absolve |_| "{}") absolve |_| Value::Null;
+    let name = conf.get("name").str_or("memex");
+    let secret = (fs::read(dir + "/secret") absolve |_| "").trim();
+    if secret == "" { raise t"{dir}/secret is missing"; }
+    let st = new_cluster(name, secret);
+    st.lease_ms = conf.get("lease_ms").int_or(15000);
+    let text = fs::read(dir + "/events.ndjson") absolve |_| "";
+    let st = replay(st, text.lines());
+    for l in status(st) { print(l); }
+    print(f"digest {digest(st)}");
+    return;
+}
+
+// ── demo-service ──────────────────────────────────────────────────────
+
+/// `demo-service --port P --name N`: the web workload the tests place.
+fn demo_service(o: Opts) -> ()! {
+    let port = o_int(o, "port", 0);
+    let name = o_str(o, "name", "svc");
+    let l = http::listen(port, "127.0.0.1")?;
+    let node = sys::env("MEMEX_NODE") ?? "?";
+    print(f"demo-service {name} node={node} pid={sys::pid()} on :{l.port}");
+    while true {
+        match http::accept(l, 1000) {
+            null => {},
+            q? => {
+                http::reply(q, 200, json(jobj({ service: jstr(name), node: jstr(node),
+                    pid: jint(sys::pid()), port: jint(l.port) })), "application/json") absolve |_| {};
+            },
+        }
+    }
+    return;
+}
+
+// ── the self-test ─────────────────────────────────────────────────────
+//
+// One coordinator and three node agents as real OS processes on loopback,
+// a short lease, and each claim printed with its measured milliseconds.
+
+struct T {
+    dir: str, url: str, tok: str, secret: str, lina: str, script: str,
+    kids: {Child}, pids: {int}, dead: {int}, fails: int, res: {Value}, logbuf: {int},
+}
+
+#[scans]
+fn t_log(t: T, id: int, tag: str, line: str) {
+    for n in t.kids.keys() {
+        if t.kids[n]!.id == id {
+            fs::append_bytes(t.dir + "/" + n + ".log", bytes::from_utf8(f"{time::now_ms()} {tag} {line}\n")) absolve |_| {};
+            return;
+        }
+    }
+}
+
+#[scans]
+fn t_pump(t: T, ms: int) {
+    let kids: [Child] = [];
+    for n in t.kids.keys() { kids.push(t.kids[n]!); }
+    for ev in process::poll_events(kids, ms) {
+        match ev {
+            ProcEvent::Stdout { id, line } => t_log(t, id, "o", line),
+            ProcEvent::Stderr { id, line } => t_log(t, id, "e", line),
+            ProcEvent::Exited { id, code, signal } => {
+                for n in t.kids.keys() {
+                    if t.kids[n]!.id == id {
+                        t.dead[n] = code ?? -1;
+                        t_log(t, id, "x", f"exited code={code ?? -1} signal={signal ?? "-"}");
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn t_wait(t: T, ms: int) {
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < ms { t_pump(t, 40); }
+}
+
+/// The wall clock the cluster agrees on (the coordinator's host).
+fn now() -> int { time::now_ms() }
+
+fn claim(t: T, name: str, ok: bool, ms: int, detail: str) {
+    let mark = if ok { "ok  " } else { "FAIL" };
+    print(f"{mark} {name} ({ms} ms) {detail}");
+    if !ok { t.fails += 1; }
+    let row: {Value} = {:};
+    row["ok"] = jbool(ok);
+    row["ms"] = jint(ms);
+    row["detail"] = jstr(detail);
+    t.res[name] = jobj(row);
+}
+
+#[scans]
+fn t_spawn(t: T, name: str, args: [str]) -> Child! {
+    let argv = ["run", t.script, "--"];
+    for a in args { argv.push(a); }
+    let c = process::spawn(t.lina, argv, SpawnOpts::new().stdout("pipe").stderr("pipe"))?;
+    t.kids[name] = c;
+    t.pids[name] = c.pid();
+    t_log(t, c.id, "s", f"spawn {name} pid={c.pid()}: {argv.join(" ")}");
+    c
+}
+
+fn t_post(t: T, path: str, body: str, tok: str) -> (int, Value) {
+    let (st, text) = http::post(t.url + path, body, ["Content-Type: application/json", f"Authorization: Bearer {tok}"], 8000)
+        absolve |e| (-1, f"post {path}: {e}");
+    (st, parse::from_json(text) absolve |_| Value::String(text))
+}
+
+fn t_get(t: T, path: str, tok: str) -> (int, Value) {
+    let (st, text) = http::get(t.url + path, [f"Authorization: Bearer {tok}"], 8000)
+        absolve |e| (-1, f"get {path}: {e}");
+    (st, parse::from_json(text) absolve |_| Value::String(text))
+}
+
+fn t_status(t: T) -> Value {
+    let (_st, v) = t_get(t, "/v1/status", t.tok);
+    v
+}
+
+fn t_node_state(t: T, node: str) -> str {
+    t_status(t).get("nodes").get(node).get("state").str_or("")
+}
+
+#[scans]
+fn route_nodes(t: T, svc: str) -> [str] {
+    let (_st, v) = t_get(t, "/v1/route/" + svc, t.tok);
+    let out: [str] = [];
+    match v.get("copies").as_array() {
+        null => {},
+        cs? => { for c in cs { out.push(c.get("node").str_or("")); } },
+    }
+    out
+}
+
+#[scans]
+fn route_urls(t: T, svc: str) -> [str] {
+    let (_st, v) = t_get(t, "/v1/route/" + svc, t.tok);
+    let out: [str] = [];
+    match v.get("copies").as_array() {
+        null => {},
+        cs? => { for c in cs { out.push(c.get("url").str_or("")); } },
+    }
+    out
+}
+
+/// GET /svc/<name>/ through the coordinator ingress: (status, body).
+fn ingress_get(t: T, name: str) -> (int, Value) {
+    let (st, text) = http::get(f"{t.url}/svc/{name}/", [], 4000) absolve |e| (-1, f"{e}");
+    (st, parse::from_json(text) absolve |_| Value::String(text))
+}
+
+/// Run the owner CLI to its end; (exit code, stdout text).
+fn cli_out(t: T, args: [str]) -> (int, str)! {
+    let c = process::spawn(t.lina, ["run", t.script, "--"] + args, SpawnOpts::new().stdout("bytes").stderr("null"))?;
+    let out = bytes::zeros(0);
+    while true {
+        let chunk = c.read_stdout_bytes(3000);
+        if chunk == null { break; }
+        out = out.concat(chunk!);
+    }
+    let code = -1;
+    for ev in process::poll_events([c], 5000) {
+        match ev {
+            ProcEvent::Exited { id: _id, code: cd, signal: _s } => { code = cd ?? -1; },
+            _ => {},
+        }
+    }
+    (code, bytes::to_utf8_lossy(out))
+}
+
+/// Poll `pred` every ~40 ms until `ms` runs out; returns elapsed or -1.
+fn wait_until(t: T, ms: int, pred: () -> bool) -> int {
+    let t0 = now();
+    while now() - t0 < ms {
+        if pred() { return now() - t0; }
+        t_pump(t, 40);
+    }
+    -1
+}
+
+fn ticket_for(t: T, node: str, ttl_ms: int) -> str! {
+    let cluster = "selftest";
+    let ticket = join_ticket(t.secret, cluster, node, now() + ttl_ms);
+    join_link(cluster, t.url, node, ticket)
+}
+
+/// The pid table one agent's agent.json holds.
+fn agent_pids(t: T, node: str) -> {int} {
+    let out: {int} = {:};
+    let v = parse::from_json(fs::read(t.dir + "/" + node + "/agent.json") absolve |_| "{}") absolve |_| Value::Null;
+    match v.get("procs").as_dict() {
+        null => {},
+        d? => { for k in d.keys() { out[k] = d[k]!.int_or(0); } },
+    }
+    out
+}
+
+/// The `[start,end]` interval a `run`/`done` pair logs in an agent log.
+fn log_window(t: T, node: str, key: str) -> (int, int) {
+    let text = fs::read(t.dir + "/" + node + ".log") absolve |_| "";
+    let start = -1;
+    let end = -1;
+    for l in text.lines() {
+        if l.contains(f" run {key} ") { start = (l.split(" ")[0]).to_int() ?? -1; }
+        if l.contains(f" done {key} ") { end = (l.split(" ")[0]).to_int() ?? -1; }
+    }
+    (start, end)
+}
+
+/// The `[start,end]` interval an agent log records for a `run`/`done` pair —
+/// same as `log_window` but on the agent's own agent.log (agent-side clock).
+#[scans]
+fn agent_log_window(t: T, node: str, key: str) -> (int, int) {
+    let text = fs::read(t.dir + "/" + node + "/agent.log") absolve |_| "";
+    let start = -1;
+    let end = -1;
+    for l in text.lines() {
+        if l.contains(f" run {key} ") { start = (l.split(" ")[0]).to_int() ?? -1; }
+        if l.contains(f" done {key} ") { end = (l.split(" ")[0]).to_int() ?? -1; }
+    }
+    (start, end)
+}
+
+/// The node whose agent log ran `key` ("" when no log names it) — a task's
+/// `t.node` clears when it finishes, so the logs are the record of where it
+/// ran.
+#[scans]
+fn who_ran(t: T, key: str) -> str {
+    for n in ["laptop", "desktop", "vps"] {
+        if log_find(t, n, f" run {key} ") >= 0 { return n; }
+    }
+    ""
+}
+
+#[scans]
+fn log_find(t: T, node: str, part: str) -> int {
+    let text = fs::read(t.dir + "/" + node + "/agent.log") absolve |_| "";
+    for l in text.lines() {
+        if l.contains(part) { return (l.split(" ")[0]).to_int() ?? -1; }
+    }
+    -1
+}
+
+fn notices_for(t: T, waiter: str) -> [Value] {
+    let (_st, v) = t_get(t, f"/v1/notices?waiter={waiter}", t.tok);
+    match v.get("notices").as_array() {
+        null => [],
+        ns? => ns,
+    }
+}
+
+fn notice_has(t: T, waiter: str, key: str, state: str) -> bool {
+    for n in notices_for(t, waiter) {
+        if n.get("key").str_or("") == key && n.get("state").str_or("") == state { return true; }
+    }
+    false
+}
+
+fn declare(t: T, key: str, cmd: str, needs: str, class: str) {
+    t_post(t, "/v1/declare", json(jobj({ key: jstr(key), cmd: jstr(cmd),
+        deps: Value::Array([]), needs: jstrs(caps_of(needs)), class: jstr(class) })), t.tok);
+}
+
+fn want(t: T, waiter: str, key: str) {
+    t_post(t, "/v1/want", json(jobj({ waiter: jstr(waiter), key: jstr(key) })), t.tok);
+}
+
+fn cancel(t: T, waiter: str, key: str) {
+    t_post(t, "/v1/cancel", json(jobj({ waiter: jstr(waiter), key: jstr(key) })), t.tok);
+}
+
+/// Start the three agents of the demo and return nothing until `status`
+/// shows them all `joined`.
+fn start_agents(t: T, links: {str}, fgs: {str}, caps: {str}) -> ()! {
+    for n in ["laptop", "desktop", "vps"] {
+        let w = t.dir + "/" + n;
+        fs::make_dir(w)?;
+        t_spawn(t, "agent-" + n, ["join", links[n]!, "--work", w, "--caps", caps[n]!,
+            "--slots", "2", "--foreground-file", fgs[n]!, "--hb-ms", "500"])?;
+    }
+}
+
+fn kill_all(t: T) {
+    for n in t.kids.keys() {
+        let pid = t.pids.get(n) ?? 0;
+        if pid > 0 && process::pid_alive(pid) {
+            process::kill_pid(pid, "SIGTERM") absolve |_| false;
+        }
+    }
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < 1500 {
+        let any = false;
+        for n in t.kids.keys() {
+            let pid = t.pids.get(n) ?? 0;
+            if pid > 0 && process::pid_alive(pid) { any = true; }
+        }
+        if !any { return; }
+        time::sleep_ms(50);
+    }
+    for n in t.kids.keys() {
+        let pid = t.pids.get(n) ?? 0;
+        if pid > 0 && process::pid_alive(pid) {
+            process::kill_pid(pid, "SIGKILL") absolve |_| false;
+        }
+    }
+}
+
+fn self_test() -> ()! {
+    let script = sys::file();
+    let base = fs::mkdtemp("cluster-node-")?;
+    let dir = base + "/coord";
+    let port = net::free_port()?;
+    let url = f"http://127.0.0.1:{port}";
+    let t = T {
+        dir: base, url, tok: "", secret: "", lina: lina_bin(), script,
+        kids: {:}, pids: {:}, dead: {:}, fails: 0, res: {:}, logbuf: {:},
+    };
+    let t_all = now();
+    // phase 0: coordinator up
+    t_spawn(t, "coord", ["coordinator", "--port", f"{port}", "--state", dir,
+        "--cluster", "selftest", "--lease-ms", "3000"])?;
+    let ok = wait_until(t, 10000, || net::tcp_reachable("127.0.0.1", port, 100)) >= 0;
+    claim(t, "00-coordinator-up", ok, 0, f"port {port}");
+    t.tok = (fs::read(dir + "/owner-token") absolve |_| "").trim();
+    t.secret = (fs::read(dir + "/secret") absolve |_| "").trim();
+    if t.tok == "" || t.secret == "" { raise t"the coordinator wrote no secret/owner-token"; }
+
+    // phase 1: join and auth
+    let caps: {str} = {:};
+    caps["laptop"] = "cpu,lina,shell,webhost,seat-laptop";
+    caps["desktop"] = "cpu,lina,shell,webhost,seat-desktop";
+    caps["vps"] = "shell,webhost,public-ip,seat-vps";
+    let fgs: {str} = {:};
+    for n in ["laptop", "desktop", "vps"] { fgs[n] = t.dir + "/" + n + "/foreground"; }
+    let links: {str} = {:};
+    for n in ["laptop", "desktop", "vps"] { links[n] = ticket_for(t, n, 600000)?; }
+    // a join with no ticket, a ticket minted for another node, an expired
+    // ticket — each refused, no node added
+    let (s1, _b1) = t_post(t, "/v1/join", json(jobj({ node: jstr("rogue"), caps: jstrs(["shell"]), slots: jint(1), ticket: jstr("") })), "");
+    let other_ticket = join_ticket(t.secret, "selftest", "laptop", now() + 600000);
+    let (s2, _b2) = t_post(t, "/v1/join", json(jobj({ node: jstr("rogue"), caps: jstrs(["shell"]), slots: jint(1), ticket: jstr(other_ticket) })), "");
+    let old_ticket = join_ticket(t.secret, "selftest", "rogue", now() - 1000);
+    let (s3, _b3) = t_post(t, "/v1/join", json(jobj({ node: jstr("rogue"), caps: jstrs(["shell"]), slots: jint(1), ticket: jstr(old_ticket) })), "");
+    claim(t, "01-bad-joins-403", s1 == 403 && s2 == 403 && s3 == 403, 0, f"no-ticket={s1} other-node={s2} expired={s3}");
+    start_agents(t, links, fgs, caps)?;
+    let ms = wait_until(t, 15000, || t_node_state(t, "laptop") == "joined" && t_node_state(t, "desktop") == "joined" && t_node_state(t, "vps") == "joined");
+    claim(t, "01-three-nodes-join", ms >= 0, if ms < 0 { 15000 } else { ms }, "laptop,desktop,vps joined");
+    // a heartbeat carrying another node's token is refused
+    let hb_desktop = hb_token(t.secret, "desktop");
+    let (s4, _b4) = t_post(t, "/v1/heartbeat", json(jobj({ node: jstr("laptop"), foreground: jbool(false) })), hb_desktop);
+    claim(t, "01-foreign-hb-401", s4 == 401, 0, f"status {s4}");
+    // the owner CLI works (status, run without --wait, cancel)
+    let (_cs, cout) = cli_out(t, ["status", "--state", dir])?;
+    claim(t, "01-cli-status", cout.contains("digest"), 0, "status prints digest");
+    let (rc, rout) = cli_out(t, ["run", "t-cli", "--cmd", "sleep 30; echo never", "--needs", "shell", "--state", dir])?;
+    claim(t, "01-cli-run-no-wait", rc == 0 && rout.contains("t-cli wanted as owner"), 0, f"exit {rc}: {rout.trim().slice(0, 60)}");
+    let (cc, cout2) = cli_out(t, ["cancel", "t-cli", "--state", dir])?;
+    let unwant = wait_until(t, 8000, || t_status(t).get("tasks").get("t-cli").get("waiters").int_or(-1) == 0);
+    claim(t, "01-cli-cancel", cc == 0 && cout2.contains("t-cli") && unwant >= 0, if unwant < 0 { 8000 } else { 0 }, f"{cout2.trim().slice(0, 60)}");
+
+    // phase 2: placement — a web service with 2 replicas and a compute fan-out
+    t_post(t, "/v1/apply", json(jobj({ name: jstr("site"), cmd: jstr(f"{t.lina} run {t.script} -- demo-service --port $PORT --name site"),
+        needs: jstrs(["webhost"]), replicas: jint(2), port: jint(0) })), t.tok);
+    let ms2 = wait_until(t, 20000, || route_urls(t, "site").len() == 2);
+    claim(t, "02-two-copies-up", ms2 >= 0, if ms2 < 0 { 20000 } else { ms2 }, f"copies {route_nodes(t, "site").join("+")}");
+    // the ingress answers from both copies (round robin)
+    let seen: {bool} = {:};
+    let probe_fails = 0;
+    for _i in 0..6 {
+        let (ps, body) = ingress_get(t, "site");
+        if ps == 200 { seen[body.get("node").str_or("")] = true; } else { probe_fails += 1; }
+    }
+    claim(t, "02-ingress-both-copies", seen.keys().len() == 2 && probe_fails == 0, 0, f"answered by {seen.keys().sorted().join("+")}, failures {probe_fails}");
+    // compute work: tasks with different needs land only where the caps hold
+    declare(t, "t-a", "sleep 0.9; echo out-a", "lina", "background");
+    declare(t, "t-b", "sleep 0.9; echo out-b", "lina", "background");
+    declare(t, "t-c", "sleep 0.9; echo out-c", "shell", "background");
+    declare(t, "t-d", "sleep 0.9; echo out-d", "shell", "background");
+    for k in ["t-a", "t-b", "t-c", "t-d"] { want(t, "selftest", k); }
+    let ms3 = wait_until(t, 30000, || notice_has(t, "selftest", "t-a", "done") && notice_has(t, "selftest", "t-b", "done") && notice_has(t, "selftest", "t-c", "done") && notice_has(t, "selftest", "t-d", "done"));
+    claim(t, "02-tasks-done", ms3 >= 0, if ms3 < 0 { 30000 } else { ms3 }, "four tasks done");
+    // each task's node (from the agents' logs) holds its needs
+    let stj = t_status(t);
+    let placed_ok = true;
+    let detail: [str] = [];
+    let ran_on: {str} = {:};
+    for k in ["t-a", "t-b", "t-c", "t-d"] {
+        let node = who_ran(t, k);
+        ran_on[k] = node;
+        detail.push(f"{k}@{node}");
+        let ncaps = vstrs(stj.get("nodes").get(node).get("caps"));
+        for need in vstrs(stj.get("tasks").get(k).get("needs")) {
+            if !ncaps.contains(need) { placed_ok = false; }
+        }
+        if stj.get("tasks").get(k).get("state").str_or("") != "done" { placed_ok = false; }
+    }
+    claim(t, "02-placement-honest", placed_ok, 0, detail.join(" "));
+    // overlap: two tasks ran on different nodes with overlapping windows
+    let nodes_busy: {bool} = {:};
+    let overlapped = false;
+    let wins: [[int]] = [];
+    let win_nodes: [str] = [];
+    for k in ["t-a", "t-b", "t-c", "t-d"] {
+        let node = ran_on[k]!;
+        nodes_busy[node] = true;
+        let (s, e) = agent_log_window(t, node, k);
+        wins.push([s, e]);
+        win_nodes.push(node);
+    }
+    for i in 0..wins.len() {
+        for j in i + 1..wins.len() {
+            let a = wins[i];
+            let b = wins[j];
+            if a[0] >= 0 && b[0] >= 0 && a[0] < b[1] && b[0] < a[1] && win_nodes[i] != win_nodes[j] { overlapped = true; }
+        }
+    }
+    claim(t, "02-parallel-different-nodes", nodes_busy.keys().len() >= 2 && overlapped, 0, f"nodes {nodes_busy.keys().sorted().join("+")} overlapped={overlapped}");
+
+    // phase 3: missed heartbeat — kill -9 the agent holding t-victim's slot.
+    // t-victim needs [webhost,lina]: only laptop and desktop qualify, and
+    // both host a site copy, so the killed node always has both.
+    declare(t, "t-victim", "sleep 6; echo victim", "webhost,lina", "background");
+    want(t, "selftest", "t-victim");
+    let ms4 = wait_until(t, 8000, || t_status(t).get("tasks").get("t-victim").get("state").str_or("") == "leased");
+    let victim_node = t_status(t).get("tasks").get("t-victim").get("node").str_or("");
+    let hosts_copy = route_nodes(t, "site").contains(victim_node);
+    claim(t, "03-victim-placed", ms4 >= 0 && victim_node != "" && hosts_copy, if ms4 < 0 { 8000 } else { ms4 }, f"t-victim on {victim_node} (hosts site: {hosts_copy})");
+    let victim_pid = t.pids.get("agent-" + victim_node) ?? 0;
+    let victim_procs = agent_pids(t, victim_node);
+    let svc_pid = victim_procs.get("svc:site") ?? 0;
+    process::kill_pid(victim_pid, "SIGKILL") absolve |_| false;
+    // probe the ingress at 10 Hz across the whole failover window
+    let ingress_fails = 0;
+    let new_copy_answers = false;
+    let lost_ms = wait_until(t, 20000, || {
+        let (_ps, _b) = ingress_get(t, "site");
+        if _ps != 200 { ingress_fails += 1; }
+        t_node_state(t, victim_node) == "lost"
+    });
+    claim(t, "03-node-lost", lost_ms >= 0, if lost_ms < 0 { 20000 } else { lost_ms }, f"{victim_node} marked lost");
+    let copy_ms = wait_until(t, 20000, || {
+        let (_ps, _b) = ingress_get(t, "site");
+        if _ps != 200 { ingress_fails += 1; }
+        let urls = route_urls(t, "site");
+        for u in urls {
+            let (_s2, t2) = http::get(u + "/", [], 2000) absolve |_| (-1, "");
+            let b2 = parse::from_json(t2) absolve |_| Value::Null;
+            if b2.get("node").str_or("") != "" && b2.get("node").str_or("") != victim_node { new_copy_answers = true; }
+        }
+        new_copy_answers && route_nodes(t, "site").len() == 2
+    });
+    claim(t, "03-copy-moved", copy_ms >= 0, if copy_ms < 0 { 20000 } else { copy_ms }, f"site route {route_nodes(t, "site").join("+")}");
+    let task_ms = wait_until(t, 30000, || {
+        let (_ps, _b) = ingress_get(t, "site");
+        if _ps != 200 { ingress_fails += 1; }
+        notice_has(t, "selftest", "t-victim", "done")
+    });
+    let reran = "";
+    for n in ["laptop", "desktop", "vps"] {
+        if n != victim_node && log_find(t, n, " run t-victim ") >= 0 { reran = n; }
+    }
+    claim(t, "03-task-finished-elsewhere", task_ms >= 0 && reran != "", if task_ms < 0 { 30000 } else { task_ms }, f"t-victim finished on survivor {reran}");
+    claim(t, "03-ingress-no-failures", ingress_fails == 0, 0, f"failed probes {ingress_fails} (10 Hz across the failover)");
+    // restart the agent: 409, orphans reaped, rejoin empty
+    let rejoin_t = now();
+    t_spawn(t, "agent-" + victim_node, ["join", links[victim_node]!, "--work", t.dir + "/" + victim_node, "--caps", caps[victim_node]!,
+        "--slots", "2", "--foreground-file", fgs[victim_node]!, "--hb-ms", "500"])?;
+    let rej_ms = wait_until(t, 15000, || t_node_state(t, victim_node) == "joined");
+    let orphan_gone = svc_pid == 0 || !process::pid_alive(svc_pid);
+    claim(t, "03-rejoin-empty", rej_ms >= 0, if rej_ms < 0 { 15000 } else { now() - rejoin_t }, f"{victim_node} joined again; orphan svc pid {svc_pid} gone: {orphan_gone}");
+    if !orphan_gone { claim(t, "03-orphan-reaped", false, 0, f"svc pid {svc_pid} still alive"); }
+
+    // phase 4: foreground yield. Occupiers pinned by seat fill desktop's
+    // and vps's slots for 30 s, so `shell` work has only laptop left.
+    declare(t, "t-occ-d1", "sleep 30; echo od1", "seat-desktop", "background");
+    declare(t, "t-occ-d2", "sleep 30; echo od2", "seat-desktop", "background");
+    declare(t, "t-occ-v1", "sleep 30; echo ov1", "seat-vps", "background");
+    declare(t, "t-occ-v2", "sleep 30; echo ov2", "seat-vps", "background");
+    declare(t, "t-yield", "sleep 8; echo yield", "shell", "background");
+    for k in ["t-occ-d1", "t-occ-d2", "t-occ-v1", "t-occ-v2", "t-yield"] { want(t, "selftest", k); }
+    let ms5 = wait_until(t, 8000, || t_status(t).get("tasks").get("t-yield").get("state").str_or("") == "leased" && t_status(t).get("tasks").get("t-yield").get("node").str_or("") == "laptop");
+    let ystate = t_status(t).get("tasks").get("t-yield");
+    claim(t, "04-yield-on-laptop", ms5 >= 0, if ms5 < 0 { 8000 } else { ms5 }, f"t-yield leased on laptop (saw {ystate.get("state").str_or("")} on {ystate.get("node").str_or("")})");
+    fs::write(fgs["laptop"]!, "typing\n")?;
+    let yield_stop = wait_until(t, 15000, || log_find(t, "laptop", " stop t-yield:") >= 0 || log_find(t, "laptop", "stop t-yield:") >= 0);
+    claim(t, "04-task-stopped-there", yield_stop >= 0, if yield_stop < 0 { 15000 } else { yield_stop }, "background work leaves a busy keyboard");
+    // free one vps slot so the displaced task has somewhere to land
+    cancel(t, "selftest", "t-occ-v1");
+    let yield_run = wait_until(t, 15000, || {
+        let n = t_status(t).get("tasks").get("t-yield").get("node").str_or("");
+        n != "" && n != "laptop" && t_status(t).get("tasks").get("t-yield").get("state").str_or("") == "leased"
+    });
+    claim(t, "04-task-runs-elsewhere", yield_run >= 0, if yield_run < 0 { 15000 } else { yield_run }, f"t-yield moved off laptop");
+    // an interactive task still runs on the foreground node
+    declare(t, "t-ui", "echo ui", "seat-laptop", "interactive");
+    want(t, "selftest", "t-ui");
+    let ui_ms = wait_until(t, 8000, || t_status(t).get("tasks").get("t-ui").get("node").str_or("") == "laptop");
+    claim(t, "04-interactive-stays", ui_ms >= 0, if ui_ms < 0 { 8000 } else { ui_ms }, "interactive work runs on the foreground node");
+    fs::remove(fgs["laptop"]!) absolve |_| {};
+    // desktop and vps are still full, so only an un-foregrounded laptop can
+    // take new `shell` work — were it still flagged this would sit unplaced
+    declare(t, "t-again", "echo again", "shell", "background");
+    want(t, "selftest", "t-again");
+    let again_ms = wait_until(t, 10000, || t_status(t).get("tasks").get("t-again").get("node").str_or("") == "laptop" && t_status(t).get("tasks").get("t-again").get("state").str_or("") == "leased" || notice_has(t, "selftest", "t-again", "done"));
+    claim(t, "04-background-returns", again_ms >= 0, if again_ms < 0 { 10000 } else { again_ms }, "node takes background work again");
+    for k in ["t-occ-d1", "t-occ-d2", "t-occ-v1", "t-occ-v2", "t-yield", "t-ui", "t-again"] { cancel(t, "selftest", k); }
+    t_wait(t, 1500);
+
+    // phase 5: drain a node that hosts a copy while another qualifies
+    let rnodes = route_nodes(t, "site");
+    let drain_node = if rnodes.len() > 0 { rnodes[0] } else { "vps" };
+    let drain_fails = 0;
+    let drain_t = now();
+    t_post(t, "/v1/drain", json(jobj({ node: jstr(drain_node) })), t.tok);
+    let new_ready = wait_until(t, 20000, || {
+        let (_ps, _b) = ingress_get(t, "site");
+        if _ps != 200 { drain_fails += 1; }
+        !route_nodes(t, "site").contains(drain_node) && route_urls(t, "site").len() == 2
+    });
+    claim(t, "05-new-copy-before-halt", new_ready >= 0, if new_ready < 0 { 20000 } else { new_ready }, f"{drain_node} drained to {route_nodes(t, "site").join("+")}, probe failures {drain_fails}");
+    let gone_ms = wait_until(t, 30000, || (t.dead.get("agent-" + drain_node) ?? -1) == 0);
+    claim(t, "05-agent-exits-0", gone_ms >= 0, if gone_ms < 0 { 30000 } else { gone_ms }, f"{drain_node} drained and its agent exited 0 in {now() - drain_t} ms");
+    claim(t, "05-drain-no-failures", drain_fails == 0, 0, f"failed probes {drain_fails}");
+
+    // phase 6: replay — the same events give the same state. The
+    // coordinator's last digest lives in DIR/digest (written on every feed),
+    // so the replay of the same event log must match it exactly.
+    let cpid = t.pids.get("coord") ?? 0;
+    if cpid > 0 { process::kill_pid(cpid, "SIGKILL") absolve |_| false; }
+    t_wait(t, 300);
+    let rp = process::spawn(t.lina, ["run", t.script, "--", "replay", dir], SpawnOpts::new().stdout("bytes"))?;
+    let rout = bytes::zeros(0);
+    while true {
+        let chunk = rp.read_stdout_bytes(8000);
+        if chunk == null { break; }
+        rout = rout.concat(chunk!);
+    }
+    let want_digest = (fs::read(dir + "/digest") absolve |_| "").trim();
+    let rtext = bytes::to_utf8_lossy(rout);
+    let got_digest = "";
+    for l in rtext.lines() {
+        if l.starts_with("digest ") { got_digest = l.slice(7, l.len()).trim(); }
+    }
+    claim(t, "06-replay-digest", got_digest == want_digest && want_digest != "", 0, f"digest {got_digest.slice(0, [12, got_digest.len()].min() ?? 0)}…");
+
+    // teardown: every process we started is gone
+    kill_all(t);
+    let leftovers: [str] = [];
+    for n in t.kids.keys() {
+        let pid = t.pids.get(n) ?? 0;
+        if pid > 0 && process::pid_alive(pid) { leftovers.push(f"{n}:{pid}"); }
+    }
+    claim(t, "07-no-leftovers", leftovers.len() == 0, 0, if leftovers.len() == 0 { "all children dead" } else { leftovers.join(",") });
+    if t.fails == 0 { fs::remove_dir(base) absolve |_| {}; }
+    else { print(f"scratch kept for inspection: {base}"); }
+
+    let out: {Value} = {:};
+    out["suite"] = jstr("cluster-node --self-test");
+    out["total_ms"] = jint(now() - t_all);
+    out["claims"] = jobj(t.res);
+    // the times go to the repo's results file only on request, so a
+    // plain test run leaves the checkout clean
+    let results = dir_of(script) + "/results/cluster-node-demo.json";
+    if sys::args().contains("--record") {
+        fs::make_dir(dir_of(script) + "/results")?;
+        fs::write(results, json(jobj(out)) + "\n")?;
+        print(f"self-test: {t.fails} failed claim(s), {now() - t_all} ms total, recorded in {results}");
+    } else {
+        print(f"self-test: {t.fails} failed claim(s), {now() - t_all} ms total (add --record to write {results})");
+    }
+    if t.fails > 0 { raise t"{t.fails} claims failed"; }
+    return;
+}
+
+// ── main ──────────────────────────────────────────────────────────────
+
+fn usage() {
+    print("cluster-node — a cluster's coordinator, node agent and owner CLI");
+    print("  coordinator [--port 7411] [--host 127.0.0.1] [--cluster NAME] [--state DIR] [--lease-ms N]");
+    print("  ticket --node NAME [--ttl-ms N] [--state DIR] [--url URL]");
+    print("  join LINK [--caps a,b] [--slots N] [--work DIR] [--foreground-file F] [--idle-ms N] [--hb-ms N]");
+    print("  demo-service --port P --name N");
+    print("  status | place NAME --cmd C [--needs a,b] [--replicas N] [--port P] | route NAME | notices [--waiter W]");
+    print("  run KEY --cmd C [--needs a,b] [--deps k1,k2] [--class background|interactive] [--wait] | cancel KEY | drain NODE");
+    print("  declare KEY --cmd C ... | input KEY HASH | remove NAME | replay DIR");
+    print("  --self-test [--record]   one coordinator + three nodes, real processes, real time");
+}
+
+fn main() -> ()! {
+    let args = sys::args();
+    if args.len() == 0 || args[0] == "help" || args[0] == "--help" { usage(); return; }
+    if args[0] == "--self-test" { self_test()?; return; }
+    let cmd = args[0];
+    let rest = args.slice(1, args.len());
+    let o = opts_of(rest, ["wait"]);
+    match cmd {
+        "coordinator" => coordinator(o)?,
+        "ticket" => ticket_cmd(o)?,
+        "join" => join_cmd(o)?,
+        "demo-service" => demo_service(o)?,
+        "status" => cli_status(o)?,
+        "place" => cli_place(o)?,
+        "remove" => cli_remove(o)?,
+        "drain" => cli_drain(o)?,
+        "input" => cli_input(o)?,
+        "route" => cli_route(o)?,
+        "notices" => cli_notices(o)?,
+        "run" => cli_run(o)?,
+        "cancel" => cli_cancel(o)?,
+        "replay" => replay_cmd(o)?,
+        _ => { usage(); sys::exit(2); },
+    }
+    return;
+}
+
+main() absolve |e| {
+    sys::eprint(f"cluster-node: {e}");
+    sys::exit(1);
+};

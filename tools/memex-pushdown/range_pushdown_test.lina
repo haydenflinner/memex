@@ -1,0 +1,269 @@
+// r[verify data.pushdown.object-store]
+// r[verify data.pushdown.flight-sql]
+//
+// tools/memex-pushdown/range_pushdown_test.lina: the proof suite for HTTP Range
+// Parquet pushdown, sql"..." Flight SQL wire framing, data_affinity worker
+// selection and Arrow IPC columnar transport. Pure Lina; replaces
+// range-pushdown.test.mjs.
+//
+//     tools/lina run tools/memex-pushdown/range_pushdown_test.lina
+//
+// The object store is std::http::serve_dir over a temp dir: it answers HEAD and
+// single `Range: bytes=...` requests with 206, and http::served counts every
+// request and byte it sent, so the "never a full GET" claims are checked on the
+// server side.
+
+use "flight_wire";
+use std::bytes;
+use std::fs;
+use std::http;
+use std::http::HttpServer;
+use std::parse::Value;
+use std::sys;
+
+struct Checks { passed: int, failed: [str] }
+
+fn expect(t: Checks, what: str, ok: bool, detail: str) {
+    if ok { t.passed += 1; } else { t.failed.push(f"{what}: {detail}"); }
+}
+
+struct WireStats { head: int, ranges: int, full_gets: int, bytes: int }
+
+fn wire_stats(srv: HttpServer) -> WireStats {
+    let s = WireStats { head = 0, ranges = 0, full_gets = 0, bytes = 0 };
+    for q in http::served(srv) {
+        if q.method == "HEAD" { s.head += 1; }
+        else if q.status == 206 { s.ranges += 1; }
+        else if q.method == "GET" && q.status == 200 { s.full_gets += 1; }
+        s.bytes += q.bytes;
+    }
+    s
+}
+
+fn n(x: float) -> Value { Value::Number(x) }
+fn s(x: str) -> Value { Value::String(x) }
+
+/// 8 row groups x 6 columns, about 320 KB:
+///   day (int64), region (utf8, "us-east" only in group 5), revenue (float64),
+///   item_count (int64), raw_payload (utf8, ~180 B a row), trace_blob (utf8, ~220 B a row).
+fn make_multi_group_dataset() -> ParquetObject! {
+    let schema = [
+        Field { name = "day", ty = "int64" },
+        Field { name = "region", ty = "utf8" },
+        Field { name = "revenue", ty = "float64" },
+        Field { name = "item_count", ty = "int64" },
+        Field { name = "raw_payload", ty = "utf8" },
+        Field { name = "trace_blob", ty = "utf8" },
+    ];
+    let regions = ["ap-northeast", "ap-south", "eu-central", "eu-west", "sa-east", "us-east", "us-central", "us-west"];
+    let groups: [{[Value]}] = [];
+    let xs = "x".repeat(150);
+    let ts = "t".repeat(200);
+    let g = 0;
+    while g < regions.len() {
+        let day: [Value] = [];
+        let region: [Value] = [];
+        let revenue: [Value] = [];
+        let items: [Value] = [];
+        let payload: [Value] = [];
+        let trace: [Value] = [];
+        let base_day = 20260100 + g * 100;
+        let r = 0;
+        while r < 100 {
+            day.push(n((base_day + (r mod 28) + 1).to_float()));
+            region.push(s(regions[g]));
+            revenue.push(n(((g + 1) * 100).to_float() + r.to_float() * 1.5));
+            items.push(n(((r mod 10) + 1).to_float()));
+            payload.push(s(f"{{\"rg\":{g},\"row\":{r},\"payload\":\"{xs}\"}}"));
+            trace.push(s(f"span-{g}-{r}:{ts}"));
+            r += 1;
+        }
+        groups.push({"day": day, "region": region, "revenue": revenue, "item_count": items, "raw_payload": payload, "trace_blob": trace});
+        g += 1;
+    }
+    build_parquet_object(schema, groups)
+}
+
+struct Store { dir: str, srv: HttpServer, url: str, size: int }
+
+fn start_store(obj: ParquetObject) -> Store! {
+    let dir = fs::mkdtemp("nina-pushdown-")?;
+    fs::make_dir(f"{dir}/warehouse")?;
+    fs::write_bytes(f"{dir}/warehouse/sales.parquet", obj.buffer)?;
+    let srv = http::serve_dir(dir)?;
+    Store { dir, srv, url = f"{srv.url}/warehouse/sales.parquet", size = obj.buffer.len() }
+}
+
+fn stop_store(st: Store) {
+    http::stop(st.srv) absolve |_| {};
+    fs::remove_dir(st.dir) absolve |_| {};
+}
+
+fn pct(x: float) -> str { f"{(x * 10000.0).round() / 100.0}%" }
+
+fn test_catalog_probe(t: Checks) -> ()! {
+    let obj = make_multi_group_dataset()?;
+    let st = start_store(obj)?;
+    let probe = probe_parquet_footer(st.url)?;
+    let w = wire_stats(st.srv);
+    stop_store(st);
+    let names: [str] = [];
+    for f in fields_of(probe.metadata.get("schema")) { names.push(f.name); }
+    let what = "catalog probe fetches only the footer";
+    expect(t, what, probe.total_bytes == obj.buffer.len(), f"total {probe.total_bytes}");
+    expect(t, what, (probe.metadata.get("rowGroups").as_array() ?? []).len() == 8, "8 row groups");
+    expect(t, what, probe.metadata.get("totalRows").int_or(0) == 800, "800 rows");
+    expect(t, what, names == ["day", "region", "revenue", "item_count", "raw_payload", "trace_blob"], f"{names}");
+    expect(t, what, w.head == 1, f"HEAD count {w.head}");
+    expect(t, what, w.ranges == 2, f"range count {w.ranges} (tail + footer)");
+    expect(t, what, w.full_gets == 0, f"full GETs {w.full_gets}");
+    let ratio = w.bytes.to_float() / obj.buffer.len().to_float();
+    expect(t, what, ratio < 0.05, f"transferred {pct(ratio)} of the object, want < 5%");
+}
+
+fn test_projection_and_predicate(t: Checks) -> ()! {
+    let st = start_store(make_multi_group_dataset()?)?;
+    // one column (revenue) of the one matching row group (region == "us-east")
+    let res = query_parquet_range_pushdown(st.url, ["revenue"], [Pred { column = "region", op = "eq", value = s("us-east") }])?;
+    let w = wire_stats(st.srv);
+    stop_store(st);
+    let rev = res.columns["revenue"]!;
+    let m = res.metrics;
+    let what = "projection + predicate pushdown";
+    expect(t, what, res.row_count == 100 && rev.len() == 100, f"rows {res.row_count}");
+    // group 5 is us-east: revenue[0] = 600, revenue[99] = 600 + 99 * 1.5 = 748.5
+    expect(t, what, num(rev[0]) == 600.0 && num(rev[99]) == 748.5, f"{rev[0]} .. {rev[99]}");
+    expect(t, what, m.row_groups_total == 8 && m.row_groups_scanned == 1 && m.row_groups_pruned == 7, "1 of 8 row groups scanned");
+    expect(t, what, m.columns_total == 6 && m.columns_fetched == 2, f"columns fetched {m.columns_fetched}");
+    expect(t, what, w.full_gets == 0, f"full GETs {w.full_gets}");
+    expect(t, what, w.bytes == m.total_bytes_transferred, f"server sent {w.bytes}, reader counted {m.total_bytes_transferred}");
+    expect(t, what, m.transfer_ratio < 0.05, f"transferred {pct(m.transfer_ratio)}, want < 5%");
+}
+
+fn test_single_column_range_predicate(t: Checks) -> ()! {
+    let st = start_store(make_multi_group_dataset()?)?;
+    // revenue >= 850: group 6 tops out at 848.5, so only group 7 matches (r = 34..99, 66 rows)
+    let res = query_parquet_range_pushdown(st.url, ["revenue"], [Pred { column = "revenue", op = "gte", value = n(850.0) }])?;
+    let w = wire_stats(st.srv);
+    stop_store(st);
+    let rev = res.columns["revenue"]!;
+    let what = "single-column range predicate";
+    expect(t, what, res.row_count == 66, f"rows {res.row_count}");
+    expect(t, what, num(rev[0]) == 851.0 && num(rev[65]) == 948.5, f"{rev[0]} .. {rev[65]}");
+    expect(t, what, res.metrics.row_groups_scanned == 1 && res.metrics.row_groups_pruned == 7, "1 of 8 scanned");
+    expect(t, what, res.metrics.columns_fetched == 1, f"columns {res.metrics.columns_fetched}");
+    expect(t, what, w.ranges == 3, f"range requests {w.ranges}, want tail + footer + 1 chunk");
+    expect(t, what, w.full_gets == 0 && res.metrics.transfer_ratio < 0.2, "no full GET, < 20%");
+}
+
+fn test_sql_template(t: Checks) -> ()! {
+    let hostile = "' OR 1=1; DROP TABLE sales; --";
+    let tm = make_template(
+        ["SELECT revenue FROM sales WHERE region = ", " AND revenue >= ", ""],
+        [Hole { expr = "target_region", ty = "utf8", value = s(hostile) }, Hole { expr = "min_rev", ty = "float64", value = n(650.0) }],
+    )?;
+    let req = build_flight_sql_request(tm, "r2-analytics", "duckdb")?;
+    let p = req.parameters;
+    let what = "sql template compiles to a parameterized request";
+    expect(t, what, req.protocol == "arrow.flight.protocol.sql.CommandPreparedStatementQuery", req.protocol);
+    expect(t, what, req.sql == "SELECT revenue FROM sales WHERE region = $1 AND revenue >= $2", req.sql);
+    expect(t, what, p.len() == 2, f"{p.len()} parameters");
+    expect(t, what, p[0].index == 1 && p[0].expr == "target_region" && p[0].arrow_type == "utf8" && p[0].value == s(hostile), "parameter 1");
+    expect(t, what, p[1].index == 2 && p[1].expr == "min_rev" && p[1].arrow_type == "float64" && p[1].value == n(650.0), "parameter 2");
+    expect(t, what, !req.sql.contains("DROP TABLE"), "static SQL never holds the input");
+    let bad = make_template(["a", "b"], []) absolve |_| Template { strings = [], holes = [] };
+    expect(t, what, bad.strings.len() == 0, "strings.len != holes.len + 1 is refused");
+    let untyped = Hole { expr = "k", ty = "", value = n(3.0) };
+    expect(t, what, infer_arrow_type(untyped) == "int64" && infer_arrow_type(Hole { expr = "f", ty = "", value = n(2.5) }) == "float64", "inferred types");
+}
+
+fn test_affinity_routing(t: Checks) -> ()! {
+    let workers = [
+        Worker { name = "local-laptop", online = true, load = 1.2, max_load = 8.0, priority = 10, caps = ["node", "mimas", "flight-sql"], data_affinity = ["local-nvme"] },
+        Worker { name = "big-vps-us-east", online = true, load = 2.5, max_load = 14.0, priority = 20, caps = ["rust", "wasm", "flight-sql", "arrow"], data_affinity = ["r2-us-east", "pg-prod"] },
+        Worker { name = "gpu-eu-west", online = true, load = 1.0, max_load = 12.0, priority = 30, caps = ["gpu", "flight-sql", "arrow"], data_affinity = ["s3-eu-west"] },
+        Worker { name = "overloaded-us-east", online = true, load = 15.0, max_load = 14.0, priority = 99, caps = ["flight-sql"], data_affinity = ["r2-us-east"] },
+    ];
+    let what = "data_affinity routing";
+    // gpu-eu-west has the higher priority, but r2-us-east routes to big-vps-us-east
+    // (and skips overloaded-us-east, whose load is past its max)
+    let r1 = select_data_adjacent_worker(workers, "r2-us-east", "flight-sql")?;
+    expect(t, what, r1.worker.name == "big-vps-us-east" && r1.affinity_match, r1.worker.name);
+    let r2 = select_data_adjacent_worker(workers, "s3-eu-west", "flight-sql")?;
+    expect(t, what, r2.worker.name == "gpu-eu-west" && r2.affinity_match, r2.worker.name);
+    // an unknown affinity falls back to the highest-priority capable worker
+    let r3 = select_data_adjacent_worker(workers, "gcs-tokyo", "flight-sql")?;
+    expect(t, what, r3.worker.name == "gpu-eu-west" && !r3.affinity_match, r3.worker.name);
+    let none = select_data_adjacent_worker(workers, "x", "quantum") absolve |_| r3;
+    expect(t, what, none.worker.name == r3.worker.name, "no capable worker raises");
+}
+
+fn test_arrow_ipc_round_trip(t: Checks) -> ()! {
+    let schema = [Field { name = "day", ty = "int64" }, Field { name = "region", ty = "utf8" }, Field { name = "revenue", ty = "float64" }];
+    let cols: {[Value]} = {
+        "day": [n(20260601.0), n(20260602.0), n(20260603.0)],
+        "region": [s("us-east"), s("us-east"), s("eu-west")],
+        "revenue": [n(600.0), n(601.5), n(412.25)],
+    };
+    let ipc = encode_arrow_ipc_batch(schema, cols, 3)?;
+    let back = decode_arrow_ipc_batch(ipc)?;
+    let what = "Arrow IPC framing round-trips";
+    expect(t, what, back.row_count == 3, f"rows {back.row_count}");
+    expect(t, what, back.columns["day"]! == cols["day"]! && back.columns["region"]! == cols["region"]! && back.columns["revenue"]! == cols["revenue"]!, "columns");
+    expect(t, what, back.wire_bytes == ipc.len(), "wire bytes");
+    expect(t, what, ipc.read_u32_le(0)? == 4294967295 && ipc.len() mod 8 == 0, "continuation marker and 8-byte alignment");
+    let torn = decode_arrow_ipc_batch(ipc.slice(0, ipc.len() - 8)) absolve |_| back;
+    expect(t, what, torn.wire_bytes == back.wire_bytes, "a frame without its EOS marker raises");
+}
+
+fn test_flight_worker_end_to_end(t: Checks) -> ()! {
+    let st = start_store(make_multi_group_dataset()?)?;
+    let worker = FlightWorker { name = "big-vps-us-east", data_affinity = ["r2-us-east"], catalog = {"sales": st.url} };
+    let what = "Flight SQL worker end to end";
+    // 1. a parameterized analytics query -> Arrow IPC batch
+    let tm = make_template(
+        ["SELECT day, revenue FROM sales WHERE region = ", " AND revenue >= ", ""],
+        [Hole { expr = "target_region", ty = "utf8", value = s("us-east") }, Hole { expr = "min_rev", ty = "float64", value = n(700.0) }],
+    )?;
+    let resp = execute_flight_sql(worker, build_flight_sql_request(tm, "r2-us-east", "duckdb")?)?;
+    let rev = resp.batch.columns["revenue"]!;
+    expect(t, what, resp.worker == "big-vps-us-east", resp.worker);
+    // us-east (g = 5): revenue = 600 + r * 1.5 >= 700 -> r >= 67, 33 rows
+    expect(t, what, resp.batch.row_count == 33, f"rows {resp.batch.row_count}");
+    expect(t, what, num(rev[0]) == 700.5 && num(rev[32]) == 748.5, f"{rev[0]} .. {rev[32]}");
+    expect(t, what, resp.batch.columns["day"]!.len() == 33, "day column");
+    let ratio = resp.range_bytes.to_float() / resp.object_bytes.to_float();
+    expect(t, what, ratio < 0.2, f"worker transferred {pct(ratio)}, want < 20%");
+    // 2. an injection payload in a hole matches nothing and leaves the plan alone
+    let inj = make_template(["SELECT revenue FROM sales WHERE region = ", ""], [Hole { expr = "user_input", ty = "utf8", value = s("' OR 1=1; DROP TABLE sales; --") }])?;
+    let inj_resp = execute_flight_sql(worker, build_flight_sql_request(inj, "r2-us-east", "duckdb")?)?;
+    expect(t, what, inj_resp.batch.row_count == 0 && inj_resp.batch.columns["revenue"]!.len() == 0, f"rows {inj_resp.batch.row_count}");
+    // 3. a statement the worker refuses comes back as a 400, not a crash
+    let bad = flight_do_get(worker, "POST", "/flight-sql/do-get", bytes::from_utf8("{\"protocol\":\"x\"}"));
+    expect(t, what, bad.status == 400 && bad.body.to_utf8_lossy().contains("Unsupported Flight protocol"), f"{bad.status}");
+    expect(t, what, flight_do_get(worker, "GET", "/", bytes::zeros(0)).status == 404, "wrong route is 404");
+    let w = wire_stats(st.srv);
+    stop_store(st);
+    expect(t, what, w.full_gets == 0, f"object store full GETs {w.full_gets}");
+}
+
+let t = Checks { passed = 0, failed = [] };
+let cases = [
+    "catalog probe", "projection + predicate", "single-column range predicate",
+    "sql template", "affinity routing", "arrow ipc round trip", "flight worker end to end",
+];
+let i = 0;
+for name in cases {
+    let run = if i == 0 { test_catalog_probe(t) }
+        else if i == 1 { test_projection_and_predicate(t) }
+        else if i == 2 { test_single_column_range_predicate(t) }
+        else if i == 3 { test_sql_template(t) }
+        else if i == 4 { test_affinity_routing(t) }
+        else if i == 5 { test_arrow_ipc_round_trip(t) }
+        else { test_flight_worker_end_to_end(t) };
+    run absolve |e| { t.failed.push(f"{name}: raised {e}"); };
+    i += 1;
+}
+for f in t.failed { print(f"FAIL {f}"); }
+print(f"nina-pushdown: {t.passed} checks passed, {t.failed.len()} failed, {cases.len()} cases");
+if t.failed.len() > 0 { sys::exit(1); }

@@ -1,0 +1,180 @@
+= GPU OOM on #cite(label("devon/commons"), form: "prose") --- mechanism and fix plan
+<gpu-oom-on-devoncommons-mechanism-and-fix-plan>
+Date: 2026-11-23. Contract: `🎨/gpu-commons-oom` (5e11eeee), take via steward. Probe: `host/web/e2e/gpu_commons_probe.mjs` (written, run under `tools/build-lock`).
+
+== Measured
+<measured>
+- Commons load: GPU process 951 MB → 5.4 GB at t≈9 s (still climbing when sampled; contract reported 9.7 GB and earlyoom kills at 14.7/26.6 GB).
+- Welcome control stays \~0.6--1.1 GB. Repro is solid.
+- Card extent per #cite(<fable>, form: "prose");'s thin: x 0..9180, y 0..13714 (103 cards) → a full-extent RGBA8 is \~500 MB, so a stroke set is 1--5 GB. One stray card may carry the deep-y extent; master 61220754 deleted the second "front peek" raster --- final numbers should be measured on a build at or after that commit.
+
+== Progress
+<progress>
+- Slice 1 landed: `darkly@36219a1` --- Scratch/StrokeBuffer take a `CanvasRect` extent, `grow_write`/`grow_preserving` re-anchor frames. Identity behaviour; `cargo check` + 301 brush tests green.
+- Slice 2 landed: `darkly@55b52e0` --- `commit_brush_dab` / `save_pre_stroke_snapshot` / `commit_scratch_blit` take the buffer's canvas frame: the composite quad covers it, the copies map covered canvas pixels by each texture's own anchor, and `fs_packed` remaps its packed texel by `target_offset - floor(origin)`. R8 paths keep whole-target behaviour under an assert. `commit_pre_stroke_undo` captures under the buffer frame and asserts it lies inside the target. 87 commit-path tests green; the frame-inside-target assert also caught two tests (clone, live\_sampler) still anchoring their buffers at canvas origin instead of the layer's.
+- Slice 3 landed: `darkly@c60e1ca9` --- the bound flip. `ScratchBounds` on the terminal registration: `Dabs` terminals (paint, blur, watercolor) open a 1-px buffer at the first position and `ensure_covers` grows it over each dab's footprint plus read reach; `Layer` terminals and R8 targets keep the whole extent. `PreStroke` is a growable field type, `seeded_baseline` records band init, a terminal change to layer bounds restores and re-covers, mid-stroke layer growth re-covers a layer-bounded buffer (the gap the `stroke_edit` oracle caught: a grown band otherwise never entered the snapshot or the undo capture), and the undo capture clips to the buffer frame. Full `-p darkly` suite green.
+
+== Mechanism
+<mechanism>
+Replay re-strokes every persisted stroke through the real brush pipeline. `BrushStroke::open_stroke_buffer` (engine/brush\_stroke.rs:351) allocates `StrokeBuffer::new` at the #emph[layer's full canvas extent];. On commons the ink layer is \~9216×7424 px (content to y≈6826, 256-chunk growth), so one RGBA8 texture is \~273 MB.
+
+Per stroke the transient set is:
+
+- `Scratch` write side --- 273 MB (`scratch.rs`, `create_write_texture`)
+- channels (same dims), when the terminal declares them
+- layer-framed appearance mirror (same dims) for live-source brushes
+- `pre_stroke_texture` --- 273 MB RGBA8
+- `CheckpointRing` slots --- #emph[each] lazily-allocated texture is layer-extent-sized (`checkpoint_ring.rs` \~line 171, frame = layer extent), up to 8 slots = \~2.2 GB worst case
+
+Strokes run back-to-back in one synchronous JS turn; wgpu texture drops free only after submissions execute, so \~50 sets coexist → multi-GB pile → earlyoom. Read mirror is already footprint-sized (not the problem).
+
+== Fix: bound the stroke buffer to the stroke's covered extent
+<fix-bound-the-stroke-buffer-to-the-strokes-covered-extent>
+Every per-stroke texture takes its frame from the buffer; bounding the buffer bounds all of them (including checkpoint slots, which pair to `stroke.canvas_extent`).
+
+Key enabler: dab WGSL is already frame-general. `u.intrinsic.layer_offset` /`layer_size` describe the #emph[scratch's] frame (canvas→scratch-local map), not the layer's --- pass the buffer extent and no dab shader changes. `CompositeUniforms` (commit paths), `CanvasFrame` (undo capture, checkpoint slots), and `Scratch::grow_write`'s `dst_offset` re-anchoring are all rect-general already.
+
+=== Design
+<design>
+- `Scratch` gains `extent: CanvasRect` (canvas-anchored). Write side, channels, and layer-framed appearance mirrors cover `extent`. Scratch-local texel = canvas pos − extent.origin (replaces today's layer origin, an implicit assumption).
+- `StrokeBuffer` gains `extent`. `pre_stroke` covers `extent`.
+- `open_stroke_buffer` creates the buffer at a small initial extent around the first `paint_to` position (chunk-rounded, layer-clamped) instead of the layer extent.
+- `StrokeBuffer::ensure_covers(canvas_rect)` grows the extent (union, chunk-rounded): `grow_write` preserves scratch at `dst_offset` (exists); `pre_stroke` grown bands are filled by re-capturing from the #emph[live] layer --- always correct because the layer is untouched inside the covered region until commit (and after a restore it holds pre-stroke pixels again). This unifies with today's `grow_preserving`-on-layer-growth: reading the target's post-grow default-filled pixels gives the same result.
+- Growth hook: dab-batching terminals call `gpu.ensure_stroke_cover(footprint ∪ read_plane)` right after `record_dab_footprint` in `evaluate_gpu` (BrushGpuContext carries device/encoder/queue). `read_plane` must be covered, not just the write footprint: mirrors/snapshots sample footprint+reach. `SnapshotRecord.origin` and `grid` become buffer-texel-relative.
+- Non-dab-batching terminals (whole-scratch prologues, warp fields, flood fill) conservatively `ensure_covers(layer_extent)` --- same memory as today, no regression.
+- R8 mask targets keep full-extent buffers (the broadcast blits have no sub-rect form): `ensure_covers(layer_extent)` when target is R8.
+- Commit/save/restore blits get rect params (RGBA8 `copy_texture_to_texture` src/dst origins = E − layer.origin; `commit_brush_dab` uniforms get E; `commit_pre_stroke_undo` passes `CanvasFrame{pre_stroke, E}`).
+- `checkpoint_ring` call sites pass buffer extent instead of `stroke.canvas_extent` (currently the layer's).
+- `record_dab_footprint` keeps clamping to the layer extent (the semantic bound); buffer is grown to cover before the pass encodes.
+
+=== Borrow wrinkle
+<borrow-wrinkle>
+`parts_for_brush_ctx` split-borrows `scratch: &mut` and pre\_stroke as `&` --- pre\_stroke can't regrow through it. Restructure: move `pre_stroke_{texture,view,bind_group}` into a small `PreStroke` field type, split it out as `&mut PreStroke`, and grow it in lockstep with the scratch (assert equal extents).
+
+=== Call-site inventory (the audit surface)
+<call-site-inventory-the-audit-surface>
+- `Scratch`: `new`, `grow_write` (add origin → returns new extent), `ensure_channels`, `ensure_appearance_mirrors` (layer-frame → buffer frame), `sync_read_mirror` (origin args are scratch-local --- callers subtract E.origin not layer origin), `seed_from_pre_stroke`, `seed_region_from_pre_stroke`, `clear_region` (rects stay scratch-local; callers' conversions must use E.origin).
+- `stroke_buffer.rs`: `new`, `ensure_scratch`, `grow_preserving` → `ensure_covers`, `save_pre_stroke`, `restore_pre_stroke`, `commit_pre_stroke_undo` (debug\_assert E ⊆ layer, not ==), `commit`, source/merged snapshots (unchanged --- own frames).
+- `paint_target_ext.rs`: `save_pre_stroke_snapshot`, `commit_scratch_blit`, `commit_brush_dab` --- take a rect; R8 paths keep whole-target behaviour (fallback covers).
+- `gpu_context.rs`: `StrokeResources.scratch_frame()` → E; `intrinsic_header` callers pass E (paint.rs flush \~line 845 packs `layer_offset/layer_size` --- becomes buffer frame); `record_dab_footprint` callers add the ensure.
+- `engine/brush_stroke.rs`: `open_stroke_buffer` (initial extent), `ensure_layer_covers` (drop the unconditional buffer grow\_to\_fit).
+- `engine/painting.rs`: flush/checkpoint `stroke.canvas_extent` sites → buffer extent.
+- `checkpoint_ring.rs`: slot `ensure` frame source.
+- `preview_renderer.rs`: `StrokeBuffer::new` → extent (0,0,w,h).
+- Terminals to audit for frame uses: paint, watercolor(\_batched), blur, liquify, clone\_source, smudge/read\_mirror\_terminal, flood\_fill, appearance\_snapshot, save\_points, resampler, warp\_field.
+
+=== Expected result
+<expected-result>
+Commons stroke coverage \~0.5--2 MB per buffer vs 546 MB--2.7 GB today. Peak ≈ baseline \~0.95 GB + small sets → comfortably \< 1.5 GB, flat during replay, pan and zoom.
+
+=== Verify
+<verify>
+- `tools/build-lock cargo test -p darkly` (extent/growth unit tests)
+- `npm run wasm` then `tools/build-lock node host/web/e2e/gpu_commons_probe.mjs` --- assert GPU \< \~1.5 GB on commons, and no ink corruption (the probe should keep a render diff or readback sanity check).
+- Contract also wants a committed e2e probe asserting \<1.5 GB with a WebGPU-adapter skip.
+
+== Verify findings (slice 3 landed, c60e1ca9)
+<verify-findings-slice-3-landed-c60e1ca9>
+Per-stroke buffers are bounded now (texprobe shows scratch/pre-stroke at \~0.5-2 MB each), but commons still trips \~5 GB at t=7.5-9s. Remaining suspects, measured by gpu\_commons\_texprobe.mjs:
+
++ #strong[Undo captures];: each replayed stroke allocates `undo-region-readback` + `undo-region-staging` pairs (\~8-64 MB each, \~51 strokes). `history_suppressed` only skips the action PUSH (undo\_dispatch.rs:26); the pixel capture in painting.rs `commit_undo_entry` still runs, and strokes bypass suppression anyway (`push_undo_without_flush`, painting.rs:113 comment). So replayed ink fills the undo stack it can never use. Fix: gate the whole capture+push on a suppression flag recorded at `begin_stroke`; skip capture when set. App wraps `Doc.replay` (and likely `replayLayer`/`resync`) in `engine.api.suppressHistory`.
+
++ #strong[Layer-growth dead generations];: texprobe shows the ink layer growing 4096x5376 → 7680x7168 in \~8 allocs during replay (\~1.4 GB cumulative; wgpu frees only on drain completion). Fix: a `ensure_layer_extent`/`grow_layer` op so `Doc.replay` pre-grows each layer once to the union of its stored strokes' points, or engine-side growth coalescing.
+
++ #strong[Pacing];: added a rAF yield every 4 strokes in `Doc.replay` (host/web/src/page.ts). Alone it did NOT get under trip (peak 5025 MB) --- captures and growth generations are live-too-long, not just un-drained. Kept: it still bounds transients; reassess after 1+2.
+
+Next beat: implement suppression-aware capture skip + replay pre-grow, rebuild wasm (`tools/build-lock npm run wasm` / make wasm in darkly), rerun `gpu_commons_probe.mjs`.
+
+== Slice 4 (darkly 8aec8573 + page.ts): suppression + pre-grow landed, probe still trips
+<slice-4-darkly-8aec8573-page.ts-suppression-pre-grow-landed-probe-still-trips>
+- `begin_stroke` freezes `history_suppressed` on the stroke; settle drops the capture AND the push (undo\_dispatch only skipped the push before). Gradient/fill pre-op snapshots skip under suppression; a pending suppressed stroke doesn't count in `history_status`. Pinned by `a_stroke_under_history_suppression_records_no_undo` (stroke\_undo.rs).
+- New `ensure_layer_extent` handler; `Doc.replay`/`replayLayer`/`replayInk` pre-grow each layer to the union of its strokes' dab centres + `size×256+64` pad (gradients cover the canvas window), inside a `suppressHistory` try/finally window.
+- `npm run wasm:darkly` rebuilt; `gpu_commons_probe.mjs`: welcome 1129 MB peak (control, unchanged); commons held \~1 GB to t=4.5 s then JUMPED 601 MB → 4500 MB at t=6 s. Suppression + bound
+  - pre-grow removed the steady 273 MB-per-stroke pile, but a single \~3.9 GB step remains --- next suspect is a one-shot full-extent allocation (pre-grow write, compositor target, or checkpoint ring) landing as one generation. Run `gpu_commons_texprobe.mjs` to name it.
+
+== Texprobe findings (run 82, \~10:30Z)
+<texprobe-findings-run-82-1030z>
+`gpu_commons_texprobe.mjs` now dumps `late` --- every alloc in the last 2.5 s of the log. The trip window shows the real mechanism: #strong[growth churn];. A stroke's buffer regrows \~3 px per dab --- the late window is hundreds of `pre-stroke-snapshot`/`scratch-write` pairs (72x32, 75x32, …, 278x32) inside \~6 ms. Every `ensure_covers` step allocates a new texture and the dead generations stay live until the queue retires the submits that reference them; thousands of submits pile up faster than the GPU retires them. texlog went 1203 → 2457 records after the pick pacing (each pick renders a frame --- pacing by render adds submits, not fewer).
+
+Tried and reverted: `pickColor` every 4 strokes as a GPU barrier. It is a real readback barrier, but (a) it calls `engine.render()` per poll --- a full composite each time --- and (b) `tries` bounds the wait, so a deep queue returns early with no barrier at all. Probe with it: 4574 MB (worse). Reverted to the committed `n % 4` rAF pacing.
+
+Persistent/inherent load, measured: card `layer-texture`s \~700 MB total (1654x2339 ×22 --- likely distinct card layers; check for an idempotent- growth bug later), ink layer 7680x6912/5888x7424 \~390 MB, `walk-prefix` \~110 MB, undo readbacks still \~64 MB (a path still captures --- small).
+
+=== Slice 5 plan: replay coverage hint, one alloc per stroke
+<slice-5-plan-replay-coverage-hint-one-alloc-per-stroke>
+Live drawing can't know the stroke's extent, but replay already has every dab. Give `beginStroke` a coverage hint and allocate the buffer once at the dab-union extent --- growth becomes a no-op per dab, churn disappears.
+
+Landed first (cheap half of the plan): `darkly@51cd6107` grows the buffer extent on the `LAYER_GROWTH_CHUNK` (256) grid like the layer path, so `ensure_covers` reallocates at grid crossings only, not per dab. `cargo check` + 51 scoped tests green (stroke\_edit incl. `discard_restores_beyond_a_grown_footprint`, brush\_begin\_stroke\_ lifecycle, live\_sampler, clone, dab\_footprint\_ledger). The coverage hint remains the complete fix --- rounding caps realloc count at \~extent/256 per stroke but each realloc still copies + retires a generation.
+
+- darkly: expose `ensure_stroke_cover(rect)` (or a `coverage` field on `begin_stroke`) that calls `StrokeBuffer::ensure_covers` on the in-flight buffer --- the slice-3 grow path, invoked once up front.
+- page.ts `Doc.replay`: compute the dab union from `stroke.points` (transformed) + the same `size×256+64` pad `preGrowLayers` uses, and issue the cover op right after `beginStroke`.
+- Live drawing unchanged: without a hint the per-dab ensure path is the same as today (the 3 px/dab churn is inherent there --- real artists don't draw 51 strokes in 100 ms; revisit growth quantization only if a human can trip it).
+- Verify: texprobe `late` window should show \~2 buffer allocs per stroke instead of \~60; probe must hold \< 1.5 GB.
+
+== Slice 5b landed (run \~85, \~13:20Z): replay coverage hint
+<slice-5b-landed-run-85-1320z-replay-coverage-hint>
+- darkly `7dc461f6`: `ensure_stroke_cover` handler --- grows the in-flight stroke buffer to a canvas-space rect once, through the same `ensure_cover` path dabs use.
+- host/web `page.ts`: `strokeCover()` computes the dab-union + the `size×256+64` pad `preGrowLayers` uses (canvas window for gradients); all three replay sites post it right after `beginStroke`.
+- texprobe: records 2457 → 593; late window shows \~2--4 allocs per stroke at coverage extent (was \~60 tiny regrowths). Probe: commons still trips but bursty --- 3.3--4.6 GB transient vs sustained 5 GB+.
+- Remaining: the pile is now deferred-free generations (each stroke's old buffer pair \~40 MB alive until the queue retires) plus inherent \~1 GB (card layers \~250 MB, ink 175 MB, walk-prefix, compositor). Next slice: real queue drain in replay pacing --- rAF yields do not make the queue catch up; a readback that awaits its map\_async is the honest barrier (pickColor's `tries` bound gave up early).
+
+== Slice 6 (2026-11-24): destroy retired buffers, drain by bytes. Contract met
+<slice-6-2026-11-24-destroy-retired-buffers-drain-by-bytes.-contract-met>
+Finished from georgie's uncommitted slice-6 edit in the devnet checkout (`drainQueue` after every stroke, with a leftover `% 1`).
+
+=== Where the memory went
+<where-the-memory-went>
+The queue was not the main problem. wgpu 30's WebGPU backend makes `Drop` for a texture or a buffer a no-op (`backend/webgpu.rs`), and darkly never called `destroy()`. A dropped texture lived until the JS garbage collector found its `GPUTexture` wrapper. V8 does not see GPU memory, so it ran late. The first probe run showed the sawtooth of a GC and a drop from 2100 MB to 1103 MB after a forced `collectGarbage`.
+
+A counter on `createTexture` and `destroy` over one replay of the 1517-stroke fixture:
+
+#figure(
+  align(center)[#table(
+    columns: 4,
+    align: (auto,right,right,right,),
+    table.header([label], [made], [destroyed before], [destroyed after],),
+    table.hline(),
+    [`scratch-write`], [1407 MB], [0], [1407 MB],
+    [`pre-stroke-snapshot`], [1407 MB], [0], [1407 MB],
+    [`layer-texture`], [369 MB], [0], [0 (live layers)],
+    [`readback-rows` (thumbnails)], [187 MB], [0], [187 MB],
+  )]
+  , kind: table
+  )
+
+=== What changed
+<what-changed>
+- darkly `gpu::retire`: `OwnedTexture` and `OwnedBuffer` hold a resource with one owner and retire it on drop. `destroy_retired()` destroys what was retired. The destroy cannot happen inside the drop: the encoder that copied the old texture into its grown successor (`Scratch::grow_write`) is not yet submitted, and WebGPU rejects a submit that names a destroyed texture. The wasm handle calls `destroy_retired()` after each request drain and after each frame, where no encoder is open. The scratch (write side, read mirror, channels, appearance mirrors), the pre-stroke snapshot, frozen sources and owned readback buffers use it. Native builds still drop at once. `set_deferred(true)` runs the web path in a native test.
+- `destroying_retired_stroke_resources_keeps_the_pixels` (darkly `tests/engine.rs`): three strokes with buffer growth and a cover hint, `destroy_retired` between every call, pixels equal to a dropping engine. Destroying at once instead of deferring makes wgpu panic ("Texture with 'pre-stroke-snapshot' label has been destroyed"), so the test has teeth.
+- host/web `replaypace.ts`: `ReplayPacer` counts each replayed stroke's scratch and snapshot bytes over its cover rect, rounded out to the 256 px chunk grid as darkly allocates them. Past 16 MB it awaits a request round-trip (the strokes sit in darkly's FIFO until a drain runs them) and then `engine.drainQueue()`. A drain gives up after 2 s, and an engine without `drainQueue` (a stale wasm package) gets a frame. `replay`, `replayLayer` and `replayInk` use it. The old rAF yield every 4 strokes is gone.
+
+=== Numbers
+<numbers>
+Headless Chrome 158 with a real Metal adapter, footprint of the GPU process, fixture `test/fixtures/commons-2026-11-23.loro`:
+
+#figure(
+  align(center)[#table(
+    columns: (20%, 26.67%, 26.67%, 26.67%),
+    align: (auto,right,right,right,),
+    table.header([build], [replay peak], [settled], [pan/zoom],),
+    table.hline(),
+    [before (darkly 153b2873, rAF every 4)], [2608-4007 MB], [2100-3505 MB], [up to 3886 MB],
+    [destroy only, rAF every 4], [1231 MB], [688 MB], [644-1058 MB],
+    [destroy + drain every 64 MB], [1340-1611 MB], [655-684 MB], [],
+    [destroy + drain every 16 MB (landed)], [1210-1270 MB], [641-650 MB], [629-1073 MB],
+    [destroy + drain after every stroke], [1274 MB, slower], [680 MB], [],
+  )]
+  , kind: table
+  )
+
+Replay of 1517 strokes takes about 10 s in each row. The thumbnail hash of the three ink layers after a resync is `16a01c822c7413d1` on both builds, so the pixels are the same.
+
+=== Verify
+<verify-1>
+- `tools/build-lock node e2e/gpu_commons_try.js` asserts under 1.5 GB while loading and while panning and zooming, same thumbnails after a second replay, and no WebGPU validation error. Exit 2 (SKIP) without an adapter. It replaces `gpu_commons_probe.mjs`.
+- `node test/replaypace.test.ts`, `cargo test -p darkly --features testing --test engine`.
+
+=== Still open
+<still-open>
+- The resync path (a remote change) replays into hidden layers while the old layers stay on screen (`ink.resync.no-blank`), so it holds two sets of layer textures. On the commons after a zoom it peaked at 1522 MB. The suite reports it and does not assert it.
+- Layer textures that a removed layer or a layer growth drops still wait for GC: compositor caches clone them, so they need an ownership audit before they can use `OwnedTexture`.

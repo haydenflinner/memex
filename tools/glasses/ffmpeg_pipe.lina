@@ -1,0 +1,152 @@
+/// tools/glasses/ffmpeg_pipe.lina: the relay-equivalent ffmpeg HEVC -> JPEG pipe
+/// that both latency probes drive, in pure Lina. Access units go into
+/// `ffmpeg -f hevc -i pipe:0` on a fixed cadence as raw bytes, and each complete
+/// JPEG (SOI 0xFFD8 .. EOI 0xFFD9) that comes out of `pipe:1` is timed. Nothing on
+/// either pipe is decoded as text, so no frame byte is lost.
+///
+/// One thread paces the writes and reads the output: between two writes it waits
+/// on ffmpeg's stdout (`child.read_stdout_bytes`) for at most the time left to the
+/// next write. Times are whole milliseconds from the start of the run.
+
+use std::bytes;
+use std::bytes::Bytes;
+use std::process;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+struct Nal { start: int, ty: int }
+
+/// One JPEG out of ffmpeg: its 1-based index, when it was complete, its size.
+struct Jpeg { index: int, out_ms: int, bytes: int }
+
+struct PipeRun { code: int, jpegs: [Jpeg], writes_ms: [int], elapsed_ms: int, err: str }
+
+/// `FFMPEG_INPUT_ARGS` / `FFMPEG_OUTPUT_ARGS` style: words split on spaces.
+fn env_words(name: str) -> [str] {
+    let out: [str] = [];
+    for w in (sys::env(name) ?? "").split(" ") { if w != "" { out.push(w); } }
+    out
+}
+
+fn env_float(name: str, fallback: float) -> float {
+    (sys::env(name) ?? "").to_float() ?? fallback
+}
+
+/// The HEVC NAL units of an Annex B stream: where each start code begins and the
+/// unit type (`(header >> 1) & 0x3f`). A 4-byte start code `00 00 00 01` starts
+/// one byte before the 3-byte `00 00 01` inside it.
+fn nal_units(buf: Bytes) -> [Nal]! {
+    let code = bytes::from_list([0, 0, 1])?;
+    let out: [Nal] = [];
+    let i = 0;
+    while i + 4 < buf.len() {
+        let p = buf.find(code, i);
+        if p < 0 || p + 3 >= buf.len() { break; }
+        let start = if p > 0 && buf.get(p - 1)? == 0 && p - 1 >= i { p - 1 } else { p };
+        let header = p + 3;
+        out.push(Nal { start, ty = (buf.get(header)? div 2) mod 64 });
+        i = header + 1;
+    }
+    out
+}
+
+/// The stream cut into access units at each access unit delimiter (NAL type 35).
+/// Bytes before the first delimiter are codec config and join the first unit. A
+/// stream with no delimiter is one unit.
+fn access_units(buf: Bytes) -> [Bytes]! {
+    let starts: [int] = [];
+    for u in nal_units(buf)? {
+        if u.ty == 35 && (starts.len() == 0 || starts[starts.len() - 1] != u.start) { starts.push(u.start); }
+    }
+    if starts.len() == 0 { return [buf]; }
+    let aus: [Bytes] = [];
+    let k = 0;
+    while k < starts.len() {
+        let lo = if k == 0 { 0 } else { starts[k] };
+        let hi = if k + 1 < starts.len() { starts[k + 1] } else { buf.len() };
+        aus.push(buf.slice(lo, hi));
+        k += 1;
+    }
+    aus
+}
+
+fn ffmpeg_args(q: str, input_args: [str], output_args: [str]) -> [str] {
+    let a = ["-hide_banner", "-loglevel", "error"];
+    for x in input_args { a.push(x); }
+    for x in ["-f", "hevc", "-i", "pipe:0", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", q] { a.push(x); }
+    for x in output_args { a.push(x); }
+    a.push("pipe:1");
+    a
+}
+
+/// Writes `units[i]` at `i * interval_ms`, closes stdin `close_ms` after the last
+/// write, and times every JPEG ffmpeg emits until it closes its stdout. `on_jpeg`
+/// sees each JPEG as it completes, with the number of units written so far.
+fn run_pipe(units: [Bytes], interval_ms: float, close_ms: float, args: [str], on_jpeg: (Jpeg, int, [int]) -> ()) -> PipeRun! {
+    let started = time::now_ms();
+    let ff = process::spawn("ffmpeg", args, SpawnOpts::new().stdin("pipe").stdout("bytes").stderr("bytes"))?;
+    let soi = bytes::from_list([0xFF, 0xD8])?;
+    let eoi = bytes::from_list([0xFF, 0xD9])?;
+    let pending = bytes::zeros(0);
+    let err = bytes::zeros(0);
+    let jpegs: [Jpeg] = [];
+    let writes: [int] = [];
+    let next = 0;
+    let close_at = -1.0;
+    let stdin_open = true;
+    while true {
+        let now = (time::now_ms() - started).to_float();
+        if next < units.len() && now >= next.to_float() * interval_ms {
+            writes.push(time::now_ms() - started);
+            ff.write_stdin_bytes(units[next]) absolve |_| {};
+            next += 1;
+            if next == units.len() { close_at = now + close_ms; }
+        }
+        if stdin_open && close_at >= 0.0 && now >= close_at {
+            ff.close_stdin();
+            stdin_open = false;
+        }
+        // wait for output no longer than the next scheduled write or close
+        let due = if next < units.len() { next.to_float() * interval_ms } else if stdin_open { close_at } else { now + 200.0 };
+        let wait = (due - now).max(1.0).min(200.0).to_int();
+        let chunk = ff.read_stdout_bytes(wait);
+        if chunk == null { break; }
+        pending = pending.concat(chunk!);
+        let e = ff.read_stderr_bytes(0);
+        if e != null { err = err.concat(e); }
+        while true {
+            let s = pending.find(soi);
+            if s < 0 { pending = bytes::zeros(0); break; }
+            let f = pending.find(eoi, s + 2);
+            if f < 0 { pending = pending.slice(s, pending.len()); break; }
+            let j = Jpeg { index = jpegs.len() + 1, out_ms = time::now_ms() - started, bytes = f + 2 - s };
+            jpegs.push(j);
+            on_jpeg(j, next, writes);
+            pending = pending.slice(f + 2, pending.len());
+        }
+    }
+    if stdin_open { ff.close_stdin(); }
+    let status = ff.wait()?;
+    while true {
+        let e = ff.read_stderr_bytes(0);
+        if e == null { break; }
+        err = err.concat(e!);
+    }
+    PipeRun { code = status.code ?? -1, jpegs, writes_ms = writes, elapsed_ms = time::now_ms() - started, err = err.to_utf8_lossy().trim() }
+}
+
+/// An AUD (type 35) after a 4-byte start code, then a VPS (type 32) after a 3-byte one.
+fn sample_nals() -> [Nal] {
+    nal_units(bytes::from_list([0, 0, 0, 1, 70, 1, 9, 0, 0, 1, 64, 1, 7, 7]) absolve |_| bytes::zeros(0)) absolve |_| []
+}
+
+/// Config bytes, then two AUD-led units: the config joins the first unit.
+fn sample_aus() -> [Bytes] {
+    access_units(bytes::from_list([0, 0, 1, 64, 1, 0, 0, 0, 1, 70, 1, 2, 0, 0, 0, 1, 70, 1, 3, 9]) absolve |_| bytes::zeros(0)) absolve |_| []
+}
+
+check sample_nals().len() == 2;
+check sample_nals()[0].start == 0 && sample_nals()[0].ty == 35;
+check sample_nals()[1].start == 7 && sample_nals()[1].ty == 32;
+check sample_aus().len() == 2 && sample_aus()[0].len() == 12 && sample_aus()[1].len() == 8;

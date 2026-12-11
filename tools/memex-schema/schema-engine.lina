@@ -1,0 +1,595 @@
+// r[impl data.schema.catalog]
+// r[impl data.schema.lens]
+// r[impl data.gc.tiered-lease]
+// r[verify data.schema.catalog]
+// r[verify data.schema.lens]
+// r[verify data.gc.tiered-lease]
+//
+// tools/memex-schema/schema-engine.lina
+// Pure-Mimas content-addressed schema catalog, Cambria-style bidirectional
+// compatibility classifier, O(1) runtime verification, and 3-tier persistence GC.
+// Replaces tools/memex-schema/schema-engine.mjs + schema-engine.test.mjs using
+// native std::regex and std::crypto.
+
+use std::crypto;
+use std::fs;
+use std::sys;
+
+struct FieldSpec {
+    name: str,
+    ty: str,
+    def: str,
+    has_def: bool,
+}
+
+struct SchemaSpec {
+    kind: str,
+    name: str,
+    source: str,
+    fields: [FieldSpec],
+    canonical: str,
+    hash: str,
+}
+
+struct DiffReport {
+    name: str,
+    from_hash: str,
+    to_hash: str,
+    compat: str,
+    reversible: bool,
+    reasons: [str],
+}
+
+struct GcArtifact {
+    id: str,
+    tier: str,
+    hash: str,
+    age_days: int,
+    bytes: int,
+}
+
+struct GcDecision {
+    id: str,
+    tier: str,
+    age_days: int,
+    bytes: int,
+    action: str,
+    reason: str,
+}
+
+// ── 1. Canonical Mimas Struct Extractor & SHA-256 Fingerprinter ─────
+
+fn extract_mimas_source(text: str, file_path: str) -> str {
+    if (!file_path.ends_with(".memex") && !file_path.ends_with(".memex")) { return text; }
+    let caps = re"(?s)```lina[ \\t]*\\r?\\n(.*?)```".captures_all(text);
+    let parts: [str] = [];
+    for c in caps {
+        if c.len() >= 2 { parts.push(c[1]); }
+    }
+    parts.join("\n\n")
+}
+
+fn strip_line_comments(src: str) -> str {
+    let lines = src.split("\n");
+    let out: [str] = [];
+    for line in lines {
+        let idx = find_comment_start(line);
+        if idx >= 0 { out.push(line.slice(0, idx)); } else { out.push(line); }
+    }
+    out.join("\n")
+}
+
+fn find_comment_start(line: str) -> int {
+    let n = line.len();
+    let in_str = false;
+    let i = 0;
+    while i < n - 1 {
+        let ch = line.slice(i, i + 1);
+        if ch == "\"" {
+            if i == 0 || line.slice(i - 1, i) != "\\" { in_str = !in_str; }
+        } else if !in_str && ch == "/" && line.slice(i + 1, i + 2) == "/" {
+            return i;
+        }
+        i += 1;
+    }
+    -1
+}
+
+fn split_top_level_commas(body: str) -> [str] {
+    let parts: [str] = [];
+    let n = body.len();
+    let depth = 0;
+    let start = 0;
+    let i = 0;
+    while i < n {
+        let ch = body.slice(i, i + 1);
+        if ch == "[" || ch == "(" || ch == "<" || ch == "{" { depth += 1; }
+        else if ch == "]" || ch == ")" || ch == ">" || ch == "}" {
+            if depth > 0 { depth -= 1; }
+        } else if ch == "," && depth == 0 {
+            let chunk = body.slice(start, i).trim();
+            if chunk != "" { parts.push(chunk); }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = body.slice(start, n).trim();
+    if tail != "" { parts.push(tail); }
+    parts
+}
+
+fn parse_fields(body: str) -> [FieldSpec] {
+    let cleaned = re"\s+".replace_all(strip_line_comments(body), " ").trim();
+    if cleaned == "" { return []; }
+    let out: [FieldSpec] = [];
+    for part in split_top_level_commas(cleaned) {
+        let split_colon = part.split_once(":");
+        if split_colon == null { continue; }
+        let (raw_name, raw_rhs) = split_colon!;
+        let name = raw_name.trim();
+        if !re"^[A-Za-z_][A-Za-z0-9_]*$".is_match(name) { continue; }
+        let rhs = raw_rhs.trim();
+        let split_eq = rhs.split_once("=");
+        if split_eq != null {
+            let (raw_ty, raw_def) = split_eq;
+            out.push(FieldSpec { name, ty = raw_ty.trim(), def = raw_def.trim(), has_def = true });
+        } else {
+            out.push(FieldSpec { name, ty = rhs, def = "", has_def = false });
+        }
+    }
+    out
+}
+
+fn canonicalize(kind: str, name: str, fields: [FieldSpec]) -> str {
+    let chunks: [str] = [];
+    for f in fields {
+        if f.has_def { chunks.push(f"{f.name}:{f.ty}={f.def}"); }
+        else { chunks.push(f"{f.name}:{f.ty}"); }
+    }
+    let inner = chunks.join(",");
+    kind + ":" + name + "{" + inner + "}"
+}
+
+fn hash_canonical(canon: str) -> str {
+    let digest = crypto::sha256(canon);
+    "sch:" + digest.slice(0, 16)
+}
+
+fn parse_schemas(text: str, file_path: str) -> [SchemaSpec] {
+    let src = strip_line_comments(extract_mimas_source(text, file_path));
+    let caps = re"(?s)\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]+>)?\s*\{([^}]*)\}".captures_all(src);
+    let out: [SchemaSpec] = [];
+    for c in caps {
+        if c.len() < 3 { continue; }
+        let name = c[1];
+        let fields = parse_fields(c[2]);
+        if fields.len() == 0 { continue; }
+        let canonical = canonicalize("struct", name, fields);
+        let hash = hash_canonical(canonical);
+        out.push(SchemaSpec { kind = "struct", name, source = file_path, fields, canonical, hash });
+    }
+    out
+}
+
+// ── 2. Dimensional Unit & Numeric Compatibility Classifier (Tables as Data) ──
+
+const UNIT_TABLE: [(str, str, float)] = [
+    ("kg", "mass", 1.0), ("g", "mass", 0.001), ("lb", "mass", 0.45359237),
+    ("s", "time", 1.0), ("ms", "time", 0.001), ("min", "time", 60.0),
+    ("m", "length", 1.0), ("cm", "length", 0.01), ("mm", "length", 0.001),
+    ("inch", "length", 0.0254), ("ft", "length", 0.3048),
+];
+
+const SAFE_WIDENINGS: [(str, str)] = [
+    ("int", "float"),
+    ("i32", "i64"), ("i32", "int"), ("i32", "float"),
+    ("f32", "f64"), ("f32", "float"),
+];
+
+#[scans]
+fn unit_scale(from_ty: str, to_ty: str) -> float {
+    let d1 = "";
+    let f1 = 0.0;
+    let d2 = "";
+    let f2 = 0.0;
+    for (u, dim, si) in UNIT_TABLE {
+        if u == from_ty { d1 = dim; f1 = si; }
+        if u == to_ty { d2 = dim; f2 = si; }
+    }
+    if d1 == "" || d1 != d2 { 0.0 } else { f1 / f2 }
+}
+
+#[scans]
+fn is_safe_widening(from_ty: str, to_ty: str) -> bool {
+    from_ty == to_ty || SAFE_WIDENINGS.contains((from_ty, to_ty))
+}
+
+fn map_rename(name: str, rename_from: str, rename_to: str) -> str {
+    if rename_from != "" && name == rename_from { rename_to } else { name }
+}
+
+#[scans]
+fn diff_schemas(old_s: SchemaSpec, new_s: SchemaSpec, rename_from: str = "", rename_to: str = "") -> DiffReport {
+    if old_s.hash == new_s.hash {
+        return DiffReport {
+            name = new_s.name, from_hash = old_s.hash, to_hash = new_s.hash,
+            compat = "IDENTICAL", reversible = true,
+            reasons = ["Canonical structural fingerprints match."],
+        };
+    }
+
+    let new_idx: {int} = dict::new();
+    for i in 0..new_s.fields.len() { new_idx[new_s.fields[i].name] = i; }
+    let old_mapped: {bool} = dict::new();
+
+    let reasons: [str] = [];
+    let breaking = false;
+    let needs_lens = false;
+
+    for oi in 0..old_s.fields.len() {
+        let of = old_s.fields[oi];
+        let mapped = map_rename(of.name, rename_from, rename_to);
+        old_mapped[mapped] = true;
+        let ni_opt = new_idx[mapped];
+        if ni_opt == null {
+            breaking = true;
+            reasons.push(f"Removed field '{of.name}' ({of.ty}) without migration lens.");
+            continue;
+        }
+        let ni = ni_opt!;
+        let nf = new_s.fields[ni];
+        if mapped != of.name {
+            needs_lens = true;
+            reasons.push(f"Renamed '{of.name}' -> '{mapped}' (bidirectional rename lens).");
+        }
+        if ni != oi {
+            needs_lens = true;
+            reasons.push(f"Reordered '{mapped}' ({oi} -> {ni}).");
+        }
+        if of.ty != nf.ty {
+            let scale = unit_scale(of.ty, nf.ty);
+            if scale > 0.0 {
+                needs_lens = true;
+                reasons.push(f"Unit conversion '{mapped}': {of.ty} -> {nf.ty} (x{scale.format(6)}).");
+            } else if is_safe_widening(of.ty, nf.ty) {
+                reasons.push(f"Safe numeric widening '{mapped}': {of.ty} -> {nf.ty}.");
+            } else {
+                breaking = true;
+                reasons.push(f"Incompatible type change '{mapped}': {of.ty} -> {nf.ty}.");
+            }
+        }
+    }
+
+    for ni in 0..new_s.fields.len() {
+        let nf = new_s.fields[ni];
+        if old_mapped[nf.name] ?? false { continue; }
+        if nf.has_def {
+            if ni >= old_s.fields.len() {
+                reasons.push(f"Append-only field '{nf.name}: {nf.ty} = {nf.def}' (safe additive).");
+            } else {
+                needs_lens = true;
+                reasons.push(f"Inserted defaulted field '{nf.name}: {nf.ty} = {nf.def}' at slot {ni}.");
+            }
+        } else {
+            breaking = true;
+            reasons.push(f"Added required field '{nf.name}: {nf.ty}' with no default value.");
+        }
+    }
+
+    let compat = if breaking { "BREAKING" } else if needs_lens { "LENS_ADAPTABLE" } else { "SAFE_ADDITIVE" };
+    DiffReport { name = new_s.name, from_hash = old_s.hash, to_hash = new_s.hash, compat, reversible = !breaking, reasons }
+}
+
+// ── 3. Three-Tier Persistence GC & Offline-Device Lease Planner ─────
+
+fn plan_gc(artifacts: [GcArtifact], pinned: [str], lease_days: int, soft_max_age: int) -> [GcDecision] {
+    let out: [GcDecision] = [];
+    for a in artifacts {
+        let (action, reason) = if a.tier == "AUTHORITATIVE" {
+            ("KEEP", "Authoritative root (never auto-swept)")
+        } else if a.tier == "RECOMPUTABLE" {
+            if a.age_days > soft_max_age {
+                ("EVICT_RECOMPUTABLE", f"Soft state older than {soft_max_age}d (recipe regenerates on demand)")
+            } else {
+                ("KEEP", f"Warm recomputable cache ({a.age_days}d <= {soft_max_age}d)")
+            }
+        } else if pinned.contains(a.hash) {
+            ("KEEP", "Reachable from device-circle pinned root")
+        } else if a.age_days < lease_days {
+            ("HOLD_LEASE", f"Unreferenced but within {lease_days}d offline-device grace lease ({a.age_days}d)")
+        } else {
+            ("SWEEP_CAS", f"Unreferenced past {lease_days}d offline-device lease")
+        };
+        out.push(GcDecision { id = a.id, tier = a.tier, age_days = a.age_days, bytes = a.bytes, action, reason });
+    }
+    out
+}
+
+// ── 4. CSV & Catalog Verification Helpers ───────────────────────────
+
+fn csv_quote(s: str) -> str {
+    if "," in s || "\"" in s || "\n" in s {
+        let escaped = re"\"".replace_all(s, "\"\"");
+        "\"" + escaped + "\""
+    } else {
+        s
+    }
+}
+
+fn split_csv_row(line: str) -> [str] {
+    let cols: [str] = [];
+    let cur = "";
+    let in_q = false;
+    let i = 0;
+    let n = line.len();
+    while i < n {
+        let ch = line.slice(i, i + 1);
+        if ch == "\"" {
+            in_q = !in_q;
+        } else if ch == "," && !in_q {
+            cols.push(cur);
+            cur = "";
+        } else {
+            cur = cur + ch;
+        }
+        i += 1;
+    }
+    cols.push(cur);
+    cols
+}
+
+fn resolve_path(root: str, p: str) -> str {
+    if p.starts_with("/") { p } else { root + "/" + p }
+}
+
+fn scan_files(files: [str], root: str) -> [SchemaSpec] {
+    let out: [SchemaSpec] = [];
+    for f in files {
+        let abs = resolve_path(root, f);
+        let text = fs::read(abs)!;
+        let list = parse_schemas(text, f);
+        for s in list { out.push(s); }
+    }
+    out
+}
+
+fn verify_catalog(catalog_rel: str, root: str) -> (bool, int, [str]) {
+    let abs = resolve_path(root, catalog_rel);
+    let text = fs::read(abs)!;
+    let caps = re"(?s)```data[ \\t]*\\r?\\nschema_catalog[ \\t]*\\r?\\n(.*?)```".captures(text);
+    if caps.len() < 2 {
+        return (false, 0, ["Missing schema_catalog data card"]);
+    }
+    let lines = caps[1].trim().split("\n");
+    if lines.len() < 2 {
+        return (false, 0, ["Empty schema_catalog data card"]);
+    }
+    let header = split_csv_row(lines[0]);
+    let idx_hash = -1;
+    let idx_type = -1;
+    let idx_file = -1;
+    let hi = 0;
+    while hi < header.len() {
+        if header[hi] == "schema_hash" { idx_hash = hi; }
+        if header[hi] == "type_name" { idx_type = hi; }
+        if header[hi] == "source_file" { idx_file = hi; }
+        hi += 1;
+    }
+
+    let drift: [str] = [];
+    let checked = 0;
+    let li = 1;
+    while li < lines.len() {
+        let row = lines[li].trim();
+        li += 1;
+        if row == "" { continue; }
+        let cols = split_csv_row(row);
+        let hash = cols[idx_hash];
+        let tname = cols[idx_type];
+        let sfile = cols[idx_file];
+        checked += 1;
+        let sabs = resolve_path(root, sfile);
+        if !fs::exists(sabs) {
+            drift.push(f"{tname}: source file missing ({sfile})");
+            continue;
+        }
+        let live_list = parse_schemas(fs::read(sabs)!, sfile);
+        let found = false;
+        for ls in live_list {
+            if ls.name == tname {
+                found = true;
+                if ls.hash != hash {
+                    drift.push(f"{tname} ({sfile}): catalog has {hash}, live source is {ls.hash}");
+                }
+            }
+        }
+        if !found {
+            drift.push(f"{tname}: struct not found in {sfile}");
+        }
+    }
+    (drift.len() == 0, checked, drift)
+}
+
+// ── 5. Built-in Self-Tests (replace schema-engine.test.mjs) ─────────
+
+fn must(cond: bool, msg: str) {
+    if !cond {
+        print(f"FAIL: {msg}");
+        sys::exit(1);
+    }
+}
+
+fn run_self_tests(root: str) -> bool {
+    // 1. Canonical fingerprint ignores comments and whitespace
+    let s1 = parse_schemas("// comment\nstruct Telemetry { day: str, tokens: int, spend_cents: float }", "a.lina")[0];
+    let s2 = parse_schemas("struct Telemetry {\n  day: str, // inline\n  tokens: int,\n  spend_cents: float,\n}", "b.lina")[0];
+    must(s1.hash == s2.hash, "canonical hashes must match");
+    must(s1.hash.starts_with("sch:") && s1.hash.len() == 20, "hash format sch:<16-hex>");
+
+    // 2. Compatibility classification: SAFE_ADDITIVE, LENS_ADAPTABLE, BREAKING
+    let v1 = parse_schemas("struct Reading { ts: int, weight: lb }", "v1.lina")[0];
+    let v2 = parse_schemas("struct Reading { ts: int, weight: lb, note: str = \"\" }", "v2.lina")[0];
+    let v3 = parse_schemas("struct Reading { ts: float, mass: kg, note: str = \"\" }", "v3.lina")[0];
+    let v4 = parse_schemas("struct Reading { ts: int }", "v4.lina")[0];
+
+    let d12 = diff_schemas(v1, v2);
+    must(d12.compat == "SAFE_ADDITIVE" && d12.reversible, "v1->v2 safe additive");
+
+    let d23 = diff_schemas(v2, v3, "weight", "mass");
+    must(d23.compat == "LENS_ADAPTABLE" && d23.reversible, "v2->v3 lens adaptable");
+
+    let d14 = diff_schemas(v1, v4);
+    must(d14.compat == "BREAKING" && !d14.reversible, "v1->v4 breaking");
+
+    // 3. Dimensional unit scaling accuracy (lb -> kg)
+    must((unit_scale("lb", "kg") - 0.45359237).abs() < 0.000001, "lb->kg scale");
+    must(unit_scale("kg", "usd") == 0.0, "kg->usd incompatible");
+
+    // 4. 3-tier GC lease protection (table-driven)
+    let gc_cases: [(GcArtifact, str)] = [
+        (GcArtifact { id = "loro:page", tier = "AUTHORITATIVE", hash = "blob:1", age_days = 400, bytes = 1000 }, "KEEP"),
+        (GcArtifact { id = "cache:old-wasm", tier = "RECOMPUTABLE", hash = "blob:2", age_days = 12, bytes = 50000 }, "EVICT_RECOMPUTABLE"),
+        (GcArtifact { id = "cache:hot-zarr", tier = "RECOMPUTABLE", hash = "blob:3", age_days = 2, bytes = 8000 }, "KEEP"),
+        (GcArtifact { id = "cas:phone-offline", tier = "CAS_BLOB", hash = "blob:4", age_days = 10, bytes = 12000 }, "HOLD_LEASE"),
+        (GcArtifact { id = "cas:pinned", tier = "CAS_BLOB", hash = "blob:5", age_days = 90, bytes = 4000 }, "KEEP"),
+        (GcArtifact { id = "cas:orphan-expired", tier = "CAS_BLOB", hash = "blob:6", age_days = 45, bytes = 20000 }, "SWEEP_CAS"),
+    ];
+    let arts: [GcArtifact] = [c.0 for c in gc_cases];
+    let decs = plan_gc(arts, ["blob:5"], 30, 7);
+    for idx in 0..gc_cases.len() {
+        must(decs[idx].action == gc_cases[idx].1, f"gc {gc_cases[idx].0.id}");
+    }
+
+    // 5. Real catalog verification against live repo files
+    let (ok, count, _drift) = verify_catalog("host/web/lessons/schema-catalog.memex", root);
+    must(ok && count == 7, "live schema-catalog.memex matches");
+    true
+}
+
+// ── 6. CLI Dispatch (`tools/nina schema <scan|diff|check|gc|test>`) ─
+
+fn main() {
+    let raw_args = sys::args();
+    let root = sys::env("NINA_REPO_ROOT") ?? fs::cwd()!;
+    let json_mode = false;
+    let args: [str] = [];
+    for a in raw_args {
+        if a == "--json" { json_mode = true; } else { args.push(a); }
+    }
+
+    if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
+        print("usage: schema-engine.lina <scan|diff|check|gc|test> [args...] [--json]");
+        return;
+    }
+
+    let sub = args[0];
+    let rest = args[1..];
+
+    if sub == "test" {
+        let _ok = run_self_tests(root);
+        print("schema-engine.lina: 5/5 pure-Mimas schema, lens, and GC checks ok");
+        return;
+    }
+
+    if sub == "scan" {
+        let files = if rest.len() > 0 {
+            rest
+        } else {
+            [
+                "host/web/lessons/leontief-kit.lina",
+                "host/web/lessons/spend-ledger.memex",
+                "tools/memex-cli.memex",
+                "host/web/lessons/device-pool.memex",
+            ]
+        };
+        let list = scan_files(files, root);
+        if json_mode {
+            let rows: [str] = [];
+            for s in list {
+                let esc = re"\"".replace_all(s.canonical, "\\\"");
+                rows.push(f"\{\"hash\":\"{s.hash}\",\"name\":\"{s.name}\",\"source\":\"{s.source}\",\"fields\":{s.fields.len()},\"canonical\":\"{esc}\"\}");
+            }
+            print("{\"count\":" + f"{list.len()}" + ",\"schemas\":[" + rows.join(",") + "]}");
+        } else {
+            print("schema_hash,type_name,source_file,field_count,canonical");
+            for s in list {
+                print(f"{s.hash},{s.name},{s.source},{s.fields.len()},{csv_quote(s.canonical)}");
+            }
+        }
+        return;
+    }
+
+    if sub == "diff" {
+        if rest.len() < 2 {
+            print("usage: schema diff <old-file> <new-file>");
+            sys::exit(2);
+        }
+        let old_list = scan_files([rest[0]], root);
+        let new_list = scan_files([rest[1]], root);
+        let any_break = false;
+        for ns in new_list {
+            let found = false;
+            for os in old_list {
+                if os.name == ns.name {
+                    found = true;
+                    let r = diff_schemas(os, ns);
+                    if r.compat == "BREAKING" { any_break = true; }
+                    print(f"{r.name}: {r.compat} ({r.from_hash} -> {r.to_hash})");
+                    for why in r.reasons { print(f"  - {why}"); }
+                }
+            }
+            if !found {
+                print(f"{ns.name}: NEW_TYPE (new -> {ns.hash})");
+            }
+        }
+        if any_break { sys::exit(1); }
+        return;
+    }
+
+    if sub == "check" {
+        let cat = if rest.len() > 0 { rest[0] } else { "host/web/lessons/schema-catalog.memex" };
+        let (ok, checked, drift) = verify_catalog(cat, root);
+        if json_mode {
+            print(f"\{\"ok\":{ok},\"checked\":{checked},\"drift_count\":{drift.len()}\}");
+        } else if ok {
+            print(f"schema catalog ok: {checked}/{checked} fingerprints match live sources");
+        } else {
+            print(f"schema catalog DRIFT ({drift.len()} mismatch(es)):");
+            for d in drift { print(f"  - {d}"); }
+        }
+        if !ok { sys::exit(1); }
+        return;
+    }
+
+    if sub == "gc" {
+        let lease_days = 30;
+        let arts = [
+            GcArtifact { id = "loro:leontief-valley", tier = "AUTHORITATIVE", hash = "blob:aa01", age_days = 120, bytes = 84000 },
+            GcArtifact { id = "ledger:origin-ledger", tier = "AUTHORITATIVE", hash = "blob:aa02", age_days = 240, bytes = 18400 },
+            GcArtifact { id = "cache:wasm-dev-old", tier = "RECOMPUTABLE", hash = "blob:cc01", age_days = 14, bytes = 42000000 },
+            GcArtifact { id = "cache:zarr-slice-warm", tier = "RECOMPUTABLE", hash = "blob:cc02", age_days = 2, bytes = 1600000 },
+            GcArtifact { id = "cas:phone-branch-blob", tier = "CAS_BLOB", hash = "blob:dd01", age_days = 9, bytes = 2400000 },
+            GcArtifact { id = "cas:active-media-png", tier = "CAS_BLOB", hash = "blob:dd02", age_days = 45, bytes = 950000 },
+            GcArtifact { id = "cas:expired-orphan", tier = "CAS_BLOB", hash = "blob:dd03", age_days = 62, bytes = 8500000 },
+        ];
+        let decs = plan_gc(arts, ["blob:dd02"], lease_days, 7);
+        let reclaim = 0;
+        let kept = 0;
+        for d in decs {
+            if d.action == "EVICT_RECOMPUTABLE" || d.action == "SWEEP_CAS" { reclaim += d.bytes; }
+            else { kept += d.bytes; }
+        }
+        let rec_mb = (reclaim / 1000000.0).format(2);
+        let keep_mb = (kept / 1000000.0).format(2);
+        print(f"gc plan (lease={lease_days}d, soft-max=7d): reclaim {rec_mb} MB, keep {keep_mb} MB");
+        for d in decs {
+            print(f"  [{d.action}] {d.id} ({d.tier}, {d.age_days}d) — {d.reason}");
+        }
+        return;
+    }
+
+    print(f"unknown schema subcommand: {sub}");
+    sys::exit(2);
+}
+
+main();

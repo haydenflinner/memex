@@ -1,0 +1,234 @@
+= pliron codegen for Mimas: `mimas-plgen` + `pliron-mimas` driver, 2026-11-17
+<pliron-codegen-for-mimas-mimas-plgen-pliron-mimas-driver-2026-11-17>
+A fourth compilation tier for Mimas. The pipeline is `Program` bytecode, `.pliron` text in pliron's LLVM dialect, `scan`, iropt passes, `pliron-clif-lower::lower_to_object`, a native `.o`, then `install_bc`. This proves the route "Mimas rides the rustc\_codegen\_pliron stack without rustc MIR" end to end. The emitted module parses, verifies, optimizes and lowers to a real object file. Every fixture runs with interpreter parity.
+
+== What landed
+<what-landed>
+- #strong[`mimas/crates/plgen`] (new crate, `mimas-plgen`): `emit_module(&program, &layout) -> String`. It emits one `llvm.func` per `Program` chunk at the `BodyFn` ABI, plus two exported globals: `@mimas_pliron_bodies` is an `llvm.array [N x i64]` the host fills from the `mimas_body_*` symbols after dlopen (the text path can't carry symbol initializers), `@mimas_pliron_nbodies` is the count. A host reads them after linking and feeds them to `Vm::install_bc`. The emitter is a line-by-line text port of the Cranelift JIT tier (`mimas/crates/jit/src/emit.rs`, itself shaped like the `fork/llvm-jit` branch). It keeps the scalar register shadows `(sv, ok)` in `alloca`s, the batched `bcn` fuel/op quota, the per-op gates, and the shared `estep`/`eerr`/`eret`/`enext`/`eoof`/`eend` exits. A `dispatch` block `llvm.switch`es on `code.ip` (absolute byte offsets).
+- #strong[`tools/pliron-lina`] (outer repo, own workspace): the driver. It compiles a fixture once with `Vm::compile_parts` and runs it interpreted. Then it emits `.pliron`, parses it with `Operation::top_level_parser()`, runs `scan` plus `inline`/`instcombine`/`memcpyopt`/`phisimp`/`sroa`/`constload`, and lowers to an object. It links the object with `cc -dynamiclib`, `dlopen`s it, reads the body table out of the exported globals, `install_bc`s it, and runs again. It diffs `TEST_VALUE`, the `keep` log, and the error outcome. That is jit-test's parity check verbatim. Its `[patch.crates-io]` block is the rustc\_codegen\_pliron vendored set, copied not linked. Keeping the driver in its own workspace means the patch set never redirects `mimas-jit`'s crates.io Cranelift. `/Users/wow/code/purerust` was not modified.
+- #strong[Fixtures];: the five jit-test fixtures (`basic`, `cold`, `deep`, `mixed`, `subscripts`) plus three new ones. `kernel.lina` is a prime-count int loop with calls and a float `poly` over arrays; it is Milestone B's non-trivial int/float/list/call/control-flow program. `floats.lina` is a flat 400k-iteration float loop. `calls.lina` is fib 22 × 6.
+
+== What lowered and what did not
+<what-lowered-and-what-did-not>
+Inline (native, no helper): int/float arithmetic (checked through the `.with.overflow` intrinsics, which lower to Cranelift overflow ops), int/float comparisons and fused `B*` branches, `ModInt` (including `x mod 0` → `RtErr::ModByZero` and `i64::MIN mod -1` → `estep`), `Move` (the flag-propagating shadow copy), `LoadConst` int/float/bool/null/fn, `LoadEntry`/`StoreEntry`, `Jump`/`JumpIf`/`ForNext`, `ToFloat`, `Sqrt`, `Return`, `Panic`, and `TraceEdge`/`Shadow` as no-ops. `Val` tag probing and register-window writes bake the probed `Layout` as immediates, exactly like the JIT.
+
+Helpers (`vm::bc::jit::*` extern-C shims, called by symbol name via real `llvm.func` extern decls --- the `inttoptr`-immediate binding is gone): all container ops (`New*`/`Push`/`Insert`/`SetIndex`/`GetIndex`/`SetField`/`GetField`/ `Len`/`In`), `Bin`, `Unary`, `Format`, `StrEq`/`StrNe` (fast path `bin_str`, miss → `estep`), the unwrap/raise family, `CallNative`, and calls. `Call` goes to `mj_call_dyn`, `CallDirect` to `mj_call_body` --- each with an inline fast path first (below). Any op the emitter does not recognize, or a scalar probe that misses, falls back to `mj_step_at`. That decodes and runs the op exactly as `step` does. Semantics coverage is total; only the speed of the unlowered slice differs.
+
+#strong[Inline calls.] Below `INLINE_CALL_DEPTH` (256 release / 48 debug) `CallDirect` pushes the callee frame in generated code, calls `mimas_body_N` directly, classifies the out-slot for `Flow::Return`, pops, writes the caller's `dst` and resumes --- the JIT's `mj_enter`/`mj_pop_return` path ported to pliron. At the cap or under register/frame-capacity pressure the site drops to `mj_call_body`'s megashim, and that falls back to `Flow::Call` for the driver. The gate checks `frames.len()`, `regs` capacity slack and `frames` capacity.
+
+Explicitly not lowered: `Op::Switch`, `Constant::Array`/`Dec` (all through `estep`), and the inline container element/field access with `borrow_ok`/`is_non_gc_tag` checks.
+
+== The ABI seam
+<the-abi-seam>
+`BodyFn` is `unsafe extern "C" fn(env: *const BodyEnv)`. Emitted bodies read `thread`/`code`/`mutation`/`state`/`strs`/`fuel`/`op_ip`/`out` off `BodyEnv` by baked `offset_of!` immediates, hoist `regs`/`base`/`nregs` from the top frame, and treat the register window as raw `Val` slots through the probed `Layout`. Helper calls are direct `llvm.call @mj_*` against an extern decl; `cc -dynamiclib` links the object against #strong[`libmimas_natrt.a`] (`mimas/crates/natrt`, a `staticlib`+`cdylib` that re-exports `vm::bc::jit` under `#[no_mangle] mj_*` symbols). The object now has real undefined symbols and a real link seam --- it is no longer bound to one process image, only to a natrt built from the same `mimas-vm`.
+
+`install_bc` keeps full interpreter compatibility. Bodies that are not `Some`, and programs with generator chunks, dispatch through `step_one` unchanged. Any op the emitter cannot lower runs `step_at`, which is the same semantics as the interpreter.
+
+== The ABI seam bite: `repr(Rust)` enums across two builds
+<the-abi-seam-bite-reprrust-enums-across-two-builds>
+The out-slot is `*mut RtResult<Flow>` --- a `repr(Rust)` type whose layout rustc chooses per compilation. Both the harness binary and `libmimas_natrt.a` compile `mimas-vm`, and the generated code bakes `Layout` constants (tag offsets, discriminant values) probed in the #emph[harness];. For a while the two builds disagreed and every `Flow::Return` check silently misread the slot: `fib(12)` came back 9, 142, `Null`, or crashed dropping a fabricated `Flow::Call`, depending on which stale artifacts were live.
+
+Two distinct drifts, both in transitive deps:
+
+- #strong[Version];: `Flow::Call` embeds `SmallVec<[Val; 8]>`. The mimas workspace locked `smallvec 1.15.1`; the harness workspace resolved `1.16.5` (its caret range admits it, cranelift also uses smallvec).
+- #strong[Features];: even at the same version, the natrt build gave smallvec no features while the harness's unify gave it `const_generics`+`serde`+`union` --- and `union` changes `SmallVecData`'s representation.
+
+Either shifts `Flow`'s niche shape, and rustc then picks a different `RtResult<Flow>` discriminant (the probe saw tag-width 4 / `Return`=2 vs tag-width 8 / `Return`=4 across the seam).
+
+Fixes, both layers:
+
+- `mimas-vm`'s `smallvec` dep is now `version = "=1.16.5"` with `features = ["const_generics", "serde", "union"]` --- version AND layout-affecting features pinned at the crate that owns the ABI-relevant type.
+- `mj_layout` (natrt export) lets the harness probe the #emph[archive's] `Layout` and assert it equals its own at run start --- a drift recurs as a loud panic, not a miscompile.
+- `tools/pliron-lina/build.rs` now emits `cargo:rerun-if-changed` for `mimas/crates/` --- the nested `cargo build -p mimas-natrt` used to be cached forever, so the archive silently lagged `bc.rs` (a debugging trap that cost a lot of false leads).
+
+== Numbers
+<numbers>
+Debug build of the driver, one representative run on this machine (release rebuild narrows `plir ms` considerably):
+
+#figure(
+  align(center)[#table(
+    columns: (12.5%, 12.5%, 12.5%, 12.5%, 12.5%, 12.5%, 12.5%, 12.5%),
+    align: (auto,auto,auto,auto,auto,auto,auto,auto,),
+    table.header([fixture], [front-end (compile\_parts)], [emit `.pliron`], [scan+iropt+lower], [obj], [interp run], [native run], [parity],),
+    table.hline(),
+    [basic], [12.8 ms], [7.4 ms], [2372 ms], [49.5 KB], [1.4 ms], [0.8 ms], [OK],
+    [calls], [4.9 ms], [4.7 ms], [1021 ms], [32.6 KB], [322 ms], [7.0 ms], [OK],
+    [calls\_big], [4.9 ms], [4.7 ms], [992 ms], [32.6 KB], [1120 ms], [22 ms], [OK],
+    [cold], [7.2 ms], [13.8 ms], [16907 ms], [123.4 KB], [0.5 ms], [1.0 ms], [OK],
+    [deep], [4.5 ms], [4.7 ms], [950 ms], [29.9 KB], [0.9 ms], [0.8 ms], [OK],
+    [floats], [4.4 ms], [4.5 ms], [1044 ms], [30.0 KB], [182 ms], [3.3 ms], [OK],
+    [floats\_big], [4.7 ms], [4.5 ms], [1509 ms], [30.0 KB], [2878 ms], [41 ms], [OK],
+    [floats\_huge], [8.3 ms], [4.5 ms], [1057 ms], [30.0 KB], [\~36 min (2e9 iters)], [20.4 s], [OK (native-only lane)],
+    [kernel], [9.0 ms], [8.5 ms], [4664 ms], [58.9 KB], [2559 ms], [18 ms], [OK],
+    [mixed], [6.6 ms], [5.9 ms], [4497 ms], [41.6 KB], [0.5 ms], [0.9 ms], [OK],
+    [subscripts], [11.0 ms], [17.8 ms], [15506 ms], [135.0 KB], [0.6 ms], [0.7 ms], [OK],
+    [fb12 (fib 12)], [4.4 ms], [4.5 ms], [980 ms], [30.2 KB], [0.8 ms], [0.6 ms], [OK],
+  )]
+  , kind: table
+  )
+
+Read them honestly: parity is total, and the native lane is now a real win, not break-even --- 45-140x on call/float-heavy loops (`calls` 322→7 ms, `floats_big` 2.9 s→41 ms, `kernel` 2.6 s→18 ms, `floats_huge` \~36 min→20 s). The inline call path carries it: `fib` pays a frame push + direct `mimas_body_1` call, not a megashim round-trip. `deep`'s 364 `slow calls` are the depth-cap fallback doing its job.
+
+Emission itself is fast (4-18 ms per program) and `compile_parts` does not change. The `scan`+`iropt`+`lower_to_object` cost (\~1-17 s here, all debug profile) is the remaining compile-time wall --- dwarfed, though, by the \~8 s the old bcgen-only front-end path used to cost on generated pages; `front ms` stays single-digit.
+
+== The wasm lane
+<the-wasm-lane>
+The same emit feeds wasm: `scan(Target::wasm32)` → the same iropt passes → `lower_clif_wasm` (waffle) → a `.wobj`, then `pliron-wasm-ld` links it into #strong[`mimas-plwasm`] --- the companion runtime crate that compiles `mimas-vm` (compile, library, `jit::*` shims, `install_bc`) to wasm32 and exports `mimas_wasm_run`. `tools/pliron-lina/wasm.sh` runs a fixture through the whole lane and `wasm_run.mjs` executes the module in node; the harness prints the interp result as `want` so the script diffs generated-body output against the interpreter exactly like the native lane.
+
+All ten non-huge fixtures pass wasm parity with generated bodies installed (`n=…` bodies in the table, `mimas_body_*` executes --- proven by patching them to `unreachable` and watching the run die, since an early version silently read `nbodies` as 0 and interpreted everything): basic `208`, calls `"17711"`, calls\_big `"121393"`, cold `"49:42:2"`, deep `400`, floats `"106665"`, floats\_big `"1066665"`, kernel `3245`, mixed `"mimas:11:3.14159:7"`, subscripts `"5|500|600|…"`.
+
+=== wasm32 ABI gotchas found the hard way
+<wasm32-abi-gotchas-found-the-hard-way>
+The emit assumed host layout in several places that were silent on native but fatal or wrong on wasm32:
+
+- #strong[`Layout` must be probed on the target.] `jit::layout()` walks the GC types at runtime; a new `Layout::probe_pairs`/`from_pairs` round-trips it through node (`wasm_probe.mjs` calls the shim's `mimas_plwasm_layout_pairs` export and writes `target/plgen/layout-wasm32.txt`). The harness loads that file when `--wasm`; without it every `offset_of!`-derived immediate was an 8-byte-stride lie. `layout()` itself assumed `size_of::<usize>() == 8` in its scan helpers (`b[off..off+8]`, `w*8`) --- those now key off `size_of::<usize>()` (the real 8-byte i64/f64 payload probes stay 8).
+- #strong[`BodyEnv` is all-pointer `repr(C)`, so its offsets rescale];: `envoff = host_off / size_of::<usize>() * word_size`. `envld` also used to hardcode `align 8` --- now `word_size`.
+- #strong[`usize`/`isize` fields are word-width, not i64];: `code.ip`, `*op_ip`, `*fuel`, `Frame.base`/`ip`, `Vec` len/cap, and the `isize` borrow flags (which need sign-extend, not zero-extend --- a `0xFFFF_FFFF` borrow flag is `-1`, not `4 GiB`). New helpers `ld_word`/`ld_flag`/`st_word` zext/sext/trunc at the target width. These all #emph[worked] on wasm before by luck: a 4-byte field read as i64 merges the next field's bytes, and most checks still happened to pass.
+- #strong[`Ctx` is ABI-lowered differently per target.] The `Ctx` (`{mutation, state}` two-pointer repr(C) struct) argument to the `mj_*` helpers is two words on AAPCS64 but one indirect pointer on wasm32's C ABI --- rustc lowers a by-value struct \>4 bytes to a pointer. `Pt::Ctx` now expands to one param (`env + off(mutation)`, legal because `mutation`/`state` are adjacent repr(C) fields) under `emit_module`'s new `wasm` flag. `mj_call_native` was the odd SPECS entry: its Rust sig already takes `mc`/`st` split, so it declares two `P` slots, not `Ctx`.
+- #strong[`mimas_pliron_bodies` is `*const usize` on the shim side];, so the global array and its stores are `i32` elements on wasm32 (`i64` natively), stepped by `word_size` --- and the shim's `tbl` pointer is now typed `*const usize`, not `*const i64` (the old `tbl.add(i)` strode 8 bytes and paired every odd slot wrong).
+- #strong[`mimas_pliron_nbodies` must be mutable and stored by `mimas_pliron_init`.] The textual wobj path emits no data-section initializer, so a `const` global's `= N` never materialized --- the shim read 0 bodies and interpreted everything while reporting "parity OK". Init now stores the count, then fills the table.
+- #strong[Two backend bugs the wasm verifier caught] (native let both slide): plgen emitted `llvm.icmp ... : i64` annotating the #emph[operand] width where `llvm.icmp`'s `$type` binds the #strong[result] --- every icmp result was typed i64, so a folded `and : i1` pulled an `iconst.i64` operand. Fixed to emit `: i1`. And iropt's `instcombine` keyed canonical constants by bits only (`K::C(u128)`), merging `0:i8` with `0:i64` classes --- a same-width key `K::C(u32, u128)` plus a regression test landed in `rustc_codegen_pliron` (commit 94598485).
+- #strong[`jit::format` had a latent release-mode bug] in `mimas-vm`: the opcode decode sat inside `debug_assert!`, so release builds (the wasm shim) never consumed the opcode byte --- `Reg::decode` read the opcode as a register and desynced the whole op. Now decodes unconditionally (`let _ =`).
+
+== What remains
+<what-remains>
+Items 1--3 of the original list landed: inline container fast paths, `Op::Switch` (a nested `llvm.switch` over `code.ip`), and extern decl attrs (`memory`/`nocapture`/`willreturn`, `nounwind` through the `llvm_func_attrs` attr dict --- the driver seeds `nocapture` because the dialect has no parameter-attribute slot). Item 4, wasm, is the section above --- done, linked and parity-checked.
+
+What is genuinely left, in rough order of payoff:
+
++ #strong[More inline lowering.] `Constant::Array`/`Dec` still go through `estep`; the remaining helper-call ops each pay a round trip. The pattern from calls/containers generalizes --- probe cheap, run fast path, miss → `estep`.
++ #strong[wasm compile time.] The wobj path currently lowers every body serially through the debug-profile dylib; the same `cgupool` parallelism the rustc driver uses applies here too.
++ #strong[wasm32-unknown-unknown end-user route.] The lane today is a companion-runtime `.wobj` linked with `plwasm-ld`; exposing it to `host/` means deciding how `literate-wasm` picks up `plwasm` and where `install_bc` hooks `Vm::run` in the shipped module.
++ #strong[Emit IR, not text.] The 100x blowup is text: \~290 MB of `.pliron` for a page, re-parsed by a char-stream parser per group. Emitting through pliron's builder API (or a binary form) removes the parse stage and most of the RSS in one move.
++ #strong[Stop re-lowering the kits.] `std`/`game`/`squish`/`music` are the same chunks on every page. Emit+lower per chunk, cache objects keyed by chunk content, and a page compile becomes "lower the few chunks that changed." `assemble_module` was built for this split.
++ #strong[Tiered emit.] Most chunks are cold. A thin body of `mj_step_at` calls is tiny IR. Keep the inline fast paths and direct `mimas_body_*` calls only where they pay. The 45-140x wins come from exactly those.
+
+== Page lane verification (resume, 2026-11-17)
+<page-lane-verification-resume-2026-11-17>
+`page_emit_lower` splits a page's program into `2*min(8, cores)` = 16 size-balanced group modules, lowered across 8 workers. Each `{name}.g{i}.pliron`/`.o` lands in `target/plgen/`. All three pages pass emit-only under the #strong[release] driver:
+
+#figure(
+  align(center)[#table(
+    columns: (14.29%, 14.29%, 14.29%, 14.29%, 14.29%, 14.29%, 14.29%),
+    align: (auto,auto,auto,auto,auto,auto,auto,),
+    table.header([fixture], [front-end], [emit], [parallel lower], [chunks], [objects], [obj total],),
+    table.hline(),
+    [page\_pong], [2874 ms], [4574 ms], [54663 ms], [272], [16], [52.5 MB],
+    [page\_asteroids], [2093 ms], [5250 ms], [100112 ms], [277], [16], [82.3 MB],
+    [page\_tetris], [4976 ms], [8520 ms], [159913 ms], [272], [16], [107.9 MB],
+  )]
+  , kind: table
+  )
+
+Debug profile does not hold up: pong's parallel lower took 250 s (4.6x the release time, peak RSS \~7 GB), and asteroids/tetris hit the 600 s watchdog. The limit is one monster chunk per page. The largest single body emits 107 MB (asteroids, `mimas_body_227`), 129 MB (tetris, `mimas_body_221`), while pong's largest is 31 MB. Bin packing cannot split a body, so that one group's serial parse+scan+iropt+lower is the floor. Emit itself is seconds. The text pipeline is the wall.
+
+#strong[Watchdog policy.] `--timeout SECS`/`MIMAS_TIMEOUT`, default 600 s, per item. On expiry the watchdog names the stage and exits 124, which also skips the multi-GB debug drop of the IR state. `floats_huge` runs full parity under `--timeout 2700`: interp 194 s, native 50.7 s, OK (the earlier "\~36 min" baseline was the debug interpreter). The rest of the suite needs no bump. `cargo run --release` over the 10 non-huge fixtures plus all 9 `vm_*.lina` workloads: 19/19 parity OK.
+
+#strong[`emit_module` refactor check.] Verified against the pre-split emitter (`1dac5d6`) on `kernel.lina`: output is set-identical, the same line multiset. "Byte-identical" is not a property the emitter ever had. The register-shadow `alloca` order follows `HashMap` iteration, so two runs of the same binary already differ. If a byte-stable `.pliron` ever matters (content-keyed caching, the kit reuse above), sort or deterministically number those allocas first.
+
+#strong[Post-`.o` burn, resolved.] The original serial run wrote `page_pong.o` \~20 min in and kept CPU \~4 min more. It was not the link: `cc -dynamiclib` on the largest page object (41 MB `.o` against the 125 MB `libmimas_natrt.a`) measures 0.4 s. It was not the `Context`/`st` drop either, since that happens inside `compile_pliron` before the `.o` write. The only stage after the write in that path was `vm.run()`, a page's event-loop program that never returns. The burn was the driver running the page until it was killed. The emit-only page path exists because of it.
+
+== Reproduce
+<reproduce>
+```sh
+cd tools/pliron-lina
+cargo run --release           # all fixtures, native lane
+cargo run --release -- fixtures/kernel.lina --dump   # one, print .pliron
+./wasm.sh fixtures/kernel.lina                       # wasm lane, one fixture
+for f in fixtures/*.lina; do ./wasm.sh "$f"; done    # wasm lane, all
+```
+
+Artifacts (`*.pliron`, `*.o`, `*.dylib`) land in `tools/pliron-lina/target/plgen/`. `cargo test -p mimas-plgen` runs the structural smoke test inside the mimas workspace.
+
+== 2026-11-18 --- stage timing, per-chunk cache
+<stage-timing-per-chunk-cache>
+#strong[Stage timing.] `PLIRON_STAGE_MS=1` makes `compile_pliron` print parse, scan, `iropt::inline`, `iropt::ipo`, `iropt::main` and `lower` per module. On release `page_pong` the split is roughly parse 30%, scan 1%, iropt 3-8%, `lower` \~60%. Parsing text is a real cost but lowering is the wall; both are now measured rather than guessed.
+
+#strong[Emit is now deterministic.] The register-shadow sets were `HashSet`s whose iteration order decided the `alloca` order. They are `BTreeSet`s now, so identical chunks emit identical text. That was a precondition for content-keyed caching of any kind.
+
+#strong[Per-chunk lower path replaces group packing for pages.] `assemble_module_ex(.., tail = false)` emits a chunk module with the program globals and `mimas_pliron_init` reduced to bodiless decls; the pair `assemble_init_module` owns the real definitions once per program. Each chunk then scans and lowers standalone on its own worker. There is no bin packing and no group floor. `page_pong` lowered in 13.5-32 s this way (54.7 s under group packing) and `page_asteroids` in \~32 s (100 s). `--groups` keeps the old path for comparison.
+
+#strong[Content-keyed object cache.] Chunk objects live in `target/plgen/cache/<sha256(lower_config + body text)>.o`. `lower_config` covers arch, the codegen ISA flags, SIMD/word mode, `PLIRON_SKIP`, `PLIRON_FP` and a schema constant. A warm rerun of `page_pong` is 272/272 hits: emit+lower drops to 135 ms, total run \~2.4 s. Cache misses also write `<key>.body` so the keyed text is inspectable.
+
+#strong[Cross-page kit reuse does not hit yet, and the reason is precise.] Identical kit chunks emit text that embeds callee chunk indexes: `mimas_body_2050` in pong is `mimas_body_2063` in asteroids. Asteroids scored 0/277 hits against pong's cache although the kits are shared. Same-page iteration does hit, because kit chunks keep their indexes. Real cross-page reuse needs content-hash symbol names (`mimas_body_<hash>` for the body and its call targets) plus a matching symbol lookup in the host shim. That is a plgen + natrt change of moderate size; it is the documented next step, not done here.
+
+#strong[Direct-IR emit investigation.] pliron has no binary module ingest: the only entry is the combinator text parser (`state_stream_from_iterator` / `parse_from_str`). `Operation::new` and `irbuild` exist, so building the module directly is possible, but it means porting the \~2.9 k-line `Em` emitter (about 30 distinct op shapes, value/block bookkeeping, attr encodings) rather than calling a library. Removing text emit plus parse would cut roughly a third of the cold wall time; the cache already removes the repeat cost. The port stays scoped-but-unbuilt until the cache numbers say parse of a cold chunk is the remaining wall.
+
+Fixture parity after the refactor: `kernel`, `calls`, `vm_loop` OK on the native lane (emit\_module -\> `assemble_module` tail path + link + run unchanged).
+
+== 2026-11-18 (later) --- content-hash body symbols
+<later-content-hash-body-symbols>
+Cross-page reuse is done, Unison-style. Bodies now carry content-addressed symbols and all program-assigned numbers moved out of emitted code.
+
+- `mimas_body_{i}` and its `off`/`idx` globals are renamed to `mimas_body_x{h}` / `mimas_body_off_x{h}` / `mimas_body_idx_x{h}`. `h` is a two-level FxHash: level 1 normalizes every `mimas_body_*` name, level 2 resolves callee refs to level-1 names. A body's hash covers what it calls content-wise, not where `compile_parts` put the callee.
+- Program numbers (code offsets, table indices) left the bodies and live in the `off_x{h}`/`idx_x{h}` globals. Identical chunks alias one canonical index; the init module defines each global once.
+- `mimas_body_{i}` survives as a per-index entry trampoline in the init module. `tbl[i]` and the interpreter's `bc[frame.chunk]` dispatch land there. The trampoline shifts `code.ip` into the canonical chunk's byte range when it points at the real range, then calls the shared body. Reentries pass through because bodies only ever write canonical offsets, and chunk ranges are disjoint.
+- `pliron-clif-lower`'s `scan` detaches every global initializer to zero for text-ingested modules. Scalar `off`/`idx` initializers were silently dropped. `mimas_pliron_init` now runs on native too, after `dlopen`, before the table read.
+- Verified: 19/19 fixture + `vm_*` parity including `floats_huge` (interp 58.6 s, native 11.7 s). Cold `page_pong` 13 s; warm 272/272 hits, 165 ms lower. `page_asteroids` after pong scored 218/277 cache hits, `page_tetris` 210/272. The misses are the page-specific chunks, including the 107-129 MB monster bodies.
+
+== 2026-11-18 (later still) --- wasm parity restored
+<later-still-wasm-parity-restored>
+The wasm lane was broken before the hash work landed: `kernel`, `calls`, `deep`, `floats` all failed with `null` results or `expected array, received <T>` arg errors, while `subscripts` and call-free programs passed. Bisection down to `let TEST_VALUE = f"{5}";` isolated it: any run whose program calls a native with a typed arg died. The root cause was registration drift, not codegen. `49dd4e28` moved the driver's `natives::install` from `library::codegen` to `library::std` (for `to_float`/`str.len`/ `str.contains` in the `vm_*` workloads), but `mimas-plwasm`'s shim kept `library::codegen` and no `print`. `compile_parts` numbers natives by registration order, so every `NativeId` baked into the emitted code indexed a shifted table inside the wasm module --- a `CallNative` meant for `keep`/`to_string` landed on an array-typed native and reported `expected array, received <whatever was in the register>`.
+
+Fix: the shim's `install` now mirrors the driver's verbatim (`library::std` + `host_add`/`keep`/`pause`/`print`), and `mimas_wasm_run` reports a run error even when `TEST_VALUE` resolved to `Null`, so failures print `ERR <err>` instead of `null`.
+
+Result: all 10 non-huge fixtures pass wasm parity with generated bodies executing. `floats_huge` is not a wasm datapoint: `wasm.sh` reads `want` from the driver's interp baseline, which does not fit the default watchdog; the wasm side did produce the correct `"1066665"`. The installs staying verbatim-identical is the real invariant here --- a `NativeId`-to-name handshake between the compile probe and the shim would turn this class of drift into a loud link-time error. Not built.
+
+What did not land: the builder-API emit (no binary ingest exists in pliron; the port stays scoped) and tiered emit, which waits on PGO evidence.
+
+== 2026-11-18 (evening) --- install-drift handshake, built
+<evening-install-drift-handshake-built>
+The "not built" handshake above is now in place, in two layers.
+
+Layer 1 is a shared crate: `mimas-fixture-natives` holds the fixture native table (`library::std` + `host_add`/`keep`/`pause`/`print` and the `Kept` guard) exactly once. `tools/pliron-lina` re-exports its `install` and `mimas-plwasm` calls it --- the two verbatim copies that drifted at `49dd4e28` can no longer exist.
+
+Layer 2 is a fingerprint check baked into the module. plgen emits `mimas_pliron_nsig`, a zero-arg `i64` fn returning `Library::fingerprint_install` --- a hash over just the entries the install fn registered (absolute `NativeId`s, names, modules, arities, adts, sources, intrinsic marks). `load_bodies` calls it after `dlopen` and asserts equality; `mimas_wasm_run` calls it before `install_bc` and reports `ERR native-table drift: module nsig ... != install ...` on a mismatch, with `Library::install_debug` (the full `id name@module#arity` list) appended on the wasm side. `install_into` records the span so the `inventory`-swept `#[mimas]` items a binary links (the driver links `literate-eval`, the shim does not) don't false-alarm --- they sit outside the install span, while absolute ids inside the span still catch a shifted prefix.
+
+Three false leads turned out to be one real bug. The whole-table `fingerprint` first flagged a driver/shim difference that was #emph[not] the inventory tail (both sweeps are empty: span `[0..343)`, 343 total). The per-entry tables then diffed identical. The actual cause: `usize` encodes its native width into `Hash` --- 8 bytes on aarch64, 4 on wasm32 --- so `id.index()`, `parameters.len()`, `variants.len()` and `Vec` length prefixes produced different hash streams for identical tables. `fingerprint` and `fingerprint_install` now hash every count and index as `u64`; `DefaultHasher` (SipHash) is byte-deterministic, so the value is now platform-stable. Native never tripped on it because both ends are aarch64.
+
+Verified: all 10 non-huge fixtures wasm parity OK under the live handshake (module nsig checked against the shim's own install on every run); native 20/20 (11 fixtures + 9 `vm_*` workloads, `floats_huge` included --- interp 58.2 s, native 10.9 s). `floats_huge` remains a wasm non-datapoint: `wasm.sh` extracts `want` from the debug driver's interp baseline, which the watchdog kills before emit even finishes --- the wasm side produced the correct `"1066665"` regardless.
+
+== 2026-11-18 (late) --- monster bodies: dirty-shadow tracking
+<late-monster-bodies-dirty-shadow-tracking>
+`floats_huge` wasm parity is now real: `wasm.sh` prefers the release driver for `want` extraction and refuses to relink a previous fixture's `.wobj` when emit produced none. Full wasm suite is 11/11; `floats_huge` gives `"533333332"`, which also proves the earlier `"1066665"` was `floats_big`'s stale object, not a real run.
+
+The 107-129 MB single bodies turned out to be writeback amplification, not bytecode size. `page_pong` body 220 is 344 registers and \~27 KB of bytecode but emitted 31.4 MB (1.85 M lines) because `flush_seq` wrote back #emph[every] shadowed register at every boundary --- ten lines of load/icmp/select/gep/store per shadowed reg, \~700 lines per op. A loaded-but-unwritten shadow already agrees with memory, so almost all of it was redundant.
+
+`Em` now carries `dirty_int`/`dirty_float` sets. `wr_int_dst`, `wr_float_dst`, the same-kind `Move` arm and `emit_move_wrv`'s good arm mark; `refresh_shadow`/`dst_refresh` unmark (they re-derive shadow state from memory, so they sync rather than dirty). `flush_seq` writes back only `dirty` and takes the set. The subtle half: a marked-but-unflushed reg on a branch edge never reaches a later emitted block (e.g. `ForNext` writes `idx` then `cbr`s to the loop header --- a backward edge), so `flush_seq` also runs inside `br`/`cbr`/`ret` and `emit_switch_tbl`. Every block then #emph[enters] with memory synced on all in-edges, and `dirty` only ever means "written since block entry" --- joins can't lose a write, and pure control-flow ops (Jump/If, dirty empty) add zero lines.
+
+page\_pong: total emitted text 247.1 MB → 85.4 MB (2.9x); worst body 31.4 MB → 2.76 MB (11.4x); emit 1151 → 482 ms; object total 50.8 → 24.6 MB (2.07x). 71/274 bodies came out byte-identical and kept their cache entries. Warm `page_pong` is now \~480 ms end to end (was \~2.4 s); asteroids/tetris keep \~65% cross-page reuse. Verified: 20/20 native (11 fixtures + 9 `vm_*`), wasm kernel/floats/deep parity OK under the live nsig handshake. Finer-grained intra-body sharding is deferred --- the monster was flush amplification, and a 2.8 MB worst body doesn't need it.
+
+== 2026-11-18 (later) --- tiered emit: thin bodies + two real bugs
+<later-tiered-emit-thin-bodies-two-real-bugs>
+Post-dirty-tracking, the cold-compile profile flipped: on `page_pong`, parse is \~7.6 s and scan/iropt \~1.2 s of \~130 s CPU --- clif-lower+codegen is \~88%. The builder-API port's "\~1/3 of cold wall" premise is stale; it would now buy \~6%. The dominant cost is cranelift on big functions, so the tier lever is emit-side.
+
+`PLIRON_OPTLEVEL=none` was measured first as a cheap tier axis and rejected: it makes lowering #emph[slower] (196 s CPU vs 124 s; c220 18.3 s vs 9.8 s). The optimizer shrinks functions enough that skipping it costs more downstream than it saves. The knob stays (plus a slot in `lower_config`) for future experiments.
+
+`Tier::Thin` instead: no op blocks, no shadow allocas --- dispatch records `code.ip` into `cur_ip` and enters the shared quota-gated `estep` loop, exactly a thick body's dispatch-miss path. Text is O(1) in op count. `MIMAS_TIER` selects `thick` (default), `thin`, `auto[=N]` (ops \> N, default 300), `init[=N]` (0-arg only), `map=i,j,...`. Tier is in the body text so the content cache separates tiers on its own.
+
+Two bugs surfaced and were fixed:
+
+- `estep` called `mj_step_at` (void). A nested call can resize `thread.regs`, leaving the loop's saved window pointer dangling; and a callee that exits mid-call with `Flow::Next` keeps its own frame on top, so looping would steal its dispatch (the `cold` absolve path returned the first handler's `0` instead of `99`). New `mj_step_at_w` returns the rebuilt caller window (null = propagate `out`), the same convention `post_call` uses. The estep block --- shared by thick bodies --- calls it too, so thick dispatch-miss paths get the fix.
+- All thin bodies are byte-identical (no ops in the text), so content-hash dedup folded them into one canonical body; every `mimas_body_{i}` trampoline then redirected `code.ip` to that chunk's ops. `cold` returned `0` from `|_| 0` where `|_| 99` should have run. A dead `a_coff` const salts each thin body with its chunk offset. `thin_bodies_do_not_dedup` in plgen's smoke test fails without the salt (verified by forcing it off).
+
+Runtime cost of thin, measured: all-thin `kernel` 143 ms vs interp 113 ms (\~1.3x); all-thin `floats_huge` \~interp (66.7 vs 62.3 s on a quiet box --- estep keeps the native frame, so thin is interp-speed, not worse). `page_pong` `auto=200`: 21/274 thin, lower 124 s CPU → 47.4 s, wall 20 s → 8.2 s, objects 24.6 → 15.0 MB. `auto=300` catches only 7 bodies and misses the dominators --- op count, not text size or regs, predicts lower cost (c152: 263 ops/206 regs/15.4 s).
+
+Verified after the fixes: 20/20 all-thin, 20/20 all-thick (the shared estep now uses `step_at_w`), mixed `auto=100` incl.~`cold`, `page_pong` `auto=200` emit+lower.
+
+== Segmented bodies (2026-11-18)
+<segmented-bodies-2026-11-18>
+A serial `llvm.func` is the unit clif-lower can't split: after `auto=200` thinned the \>200-op monsters to \~5 ms each, the tail was the 150-200-op mid bodies at 1.5-3 s apiece. `emit_body_tier` now takes `seg_ops`: a thick body over N ops emits as `ceil(ops/N)` `i8`-returning segment fns (`mimas_body_{i}s{k}`) plus a tiny outer dispatcher that keeps the body's `mimas_body_{i}` symbol and `void(env)` ABI --- `code.ip - @off_{i}` picks the segment, `0` loops back (cross-slice edge), anything else propagates.
+
+Correctness rests on the dirty-shadow invariant: every terminator flushes dirty shadows, so memory is authoritative at every block boundary --- a cross-slice edge is just `code.ip = target; ret 0` through an `xoff{off}` trampoline, and the next segment re-seeds shadows like any first touch. `tgt_blk`/`next_blk` are the only successor seams and now map out-of-slice targets to `xoff`s. Segment detail: a slice's first op must still honor the #emph[body's] previous op's `may_pause` (the gate's `i>0` lookahead doesn't reach across the slice), so `SegEmit.prev_may_pause` carries it. Segments share `estep`/exits emitted per-fn; the estep continue path returns `0` to the outer dispatcher instead of looping locally, since the stepped op may live in another segment. Segment names hash-normalize like body names (`{i}s{k}` → `x{h}s{k}`), so content-identical bodies still alias.
+
+`MIMAS_SEG=N` opts in (0 = off, default). Cold `page_pong`, `auto=200` + `seg=64`: worst chunk lower 2.9 s → 608 ms, lower wall 8.2 s → 5.4 s, objects 15.0 → 13.5 MB. Verified: 20/20 fixture+vm parity at `seg=30` (every multi-op body split, estep→cross\_ret and xoff paths exercised --- `kernel` still logged its 399 esteps), wasm parity on `kernel`/`cold`, and the `segmented_body_emits_segments_ and_trampolines` smoke test covers the outer/segment/xoff structure. Emit-side fixes needed to get here: `serialize_fn` emitted a stray `;` for an entry block with no prelude, and `llvm.return` can't take an inline const operand (segments materialize the `i8` code first).
+
+Runtime cost: a store + call + re-seed per cross-slice edge --- segment boundaries land wherever the slice ends, so a tight loop that straddles a boundary pays it per iteration. Keep `seg_ops` above typical loop bodies (64+ measured fine; hot-loop bodies are the thin tier's job anyway --- `auto` sends the \>200-op bodies to estep before `seg_ops` is consulted, since thin is checked first).
+
+== Profile-driven tiering (2026-11-18)
+<profile-driven-tiering-2026-11-18>
+HotSpot-style: the tier plan now follows measured hotness instead of an op-count coldness proxy. `mimas-vm`'s `op-count` feature already tallied interpreted ops per chunk in the dispatch loop (an atomic per op, the driver's interp baseline only --- native bodies don't `note`); `Vm::reset_op_counts`/`chunk_op_counts` expose it. The driver resets before the interp baseline, snapshots after, and `MIMAS_TIER=hot` keeps the smallest top-count prefix covering N% of stepped ops thick (default 99; `hot=NN` sets coverage, `hot=path` reads a profile file instead of the live run). `MIMAS_PROFILE=path` writes the tallies as `i:count` lines --- dependency-free, no serde. Pages never finish `vm.run()`, so `hot` on a page runs a bounded profile pass first: a fresh `Vm` under `set_op_budget(MIMAS_PROFILE_OPS)` (default 20 M) stops at OutOfFuel with the tallies captured --- they describe module init plus the first frames, which is where the leverage is anyway. An all-zero or missing profile leaves everything thick; `hot=path` on a page skips the live pass entirely.
+
+`page_pong` 2 M-op profile: 6 non-zero chunks, 3 of them (c220/c221/c86) covering 99% --- the tick/physics bodies, exactly the set `auto=200`'s op-count proxy was groping for. Cold emit+lower with `hot` + `seg=64`: emit 52 ms, lower #strong[1.77 s] wall (was 5.4 s under `auto=200`+`seg=64`, \~20 s all-thick), objects 11.6 MB. The serial tail is gone #emph[and] the mid-body mass no longer pays thick lowering at all --- 271/274 bodies thin. Warm `hot=path` rerun: 1.55 s end to end.
+
+Runtime is the point of keeping the profile honest: the 3 thick chunks carry 99% of stepped ops, so the page's hot loop stays native; the 271 thins are init/cold paths at interp speed. Verified: 20/20 fixture+vm parity under live `hot` (each fixture profiles its own baseline), `hot=path` reproduces the identical plan on `kernel` and `page_pong`, `hot=50` keeps 1 chunk on `kernel`, wasm `--wasm` emit green on `kernel`.

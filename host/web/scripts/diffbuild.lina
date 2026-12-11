@@ -1,0 +1,731 @@
+/// host/web/scripts/diffbuild.lina — Pure-Mimas dual-backend Rust compiler
+/// (stock rustc LLVM vs `rustc_codegen_pliron`), content-addressed build cache,
+/// and concurrent native execution stdout diff oracle.
+///
+/// Subsumes `host/web/scripts/diffbuild.mjs` CLI and build/run engine.
+///
+/// Usage:
+///   mimas run host/web/scripts/diffbuild.lina -- --caps
+///   mimas run host/web/scripts/diffbuild.lina -- <kernel.rs> [--mode nostd|std|native] [--emit outdir]
+///   mimas run host/web/scripts/diffbuild.lina -- --compile-json   (reads JSON from stdin)
+///   mimas run host/web/scripts/diffbuild.lina -- --run-pair <llvm> <pliron> [timeout_ms]
+///   mimas run host/web/scripts/diffbuild.lina -- test
+
+use std::Path;
+use std::crypto;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+use "../../../tools/lib/cli" as cli;
+
+struct DiffConfig {
+    schema: int,
+    toolchain: str,
+    backend_dll: Path,
+    pliron_wld: Path,
+    cache_dir: Path,
+}
+
+struct CmdOut {
+    code: int?,
+    signal: str?,
+    stdout: str,
+    stderr: str,
+    ms: int,
+}
+
+struct StdoutDiff {
+    line: int,
+    llvm: str,
+    pliron: str,
+}
+
+fn find_pliron_root() -> Path {
+    let starts: [Path] = [Path::here()];
+    let cwd_opt = Path::cwd() absolve |_| Path(".");
+    starts.push(cwd_opt);
+
+    for s in starts {
+        let cur = s.resolve() absolve |_| s;
+        while true {
+            let cand = cur / "rustc_codegen_pliron";
+            if (cand / "Cargo.toml").exists() {
+                return cand;
+            }
+            match cur.parent() {
+                null => break,
+                par => {
+                    if par! == cur { break; }
+                    cur = par!;
+                }
+            }
+        }
+    }
+    Path::here() / ".." / ".." / ".." / "rustc_codegen_pliron"
+}
+
+fn load_config() -> DiffConfig {
+    let pliron_root = find_pliron_root();
+    let home = Path::home() ?? Path("/tmp");
+    let toolchain = match sys::env("DIFFBUILD_TOOLCHAIN") {
+        null => "nightly-2026-10-06",
+        v => if v! != "" { v! } else { "nightly-2026-10-06" },
+    };
+    let backend = match sys::env("DIFFBUILD_BACKEND") {
+        null => pliron_root / "target" / "debug" / "rustc_codegen_pliron.dll",
+        v => if v! != "" { Path(v!) } else { pliron_root / "target" / "debug" / "rustc_codegen_pliron.dll" },
+    };
+    let wld = match sys::env("DIFFBUILD_WLD") {
+        null => pliron_root / "tools" / "pliron-wasm-ld" / "target" / "release" / "pliron-wasm-ld.exe",
+        v => if v! != "" { Path(v!) } else { pliron_root / "tools" / "pliron-wasm-ld" / "target" / "release" / "pliron-wasm-ld.exe" },
+    };
+    let cache = match sys::env("DIFFBUILD_CACHE") {
+        null => home / ".cache" / "nina-diffbuild",
+        v => if v! != "" { Path(v!) } else { home / ".cache" / "nina-diffbuild" },
+    };
+    DiffConfig {
+        schema = 1,
+        toolchain = toolchain,
+        backend_dll = backend,
+        pliron_wld = wld,
+        cache_dir = cache,
+    }
+}
+
+fn json_s(s: str) -> str {
+    parse::to_json(Value::String(s)) absolve |_| f"\"{s}\""
+}
+
+fn flags_for(mode: str) -> [str] {
+    if mode == "native" {
+        ["-O", "-Cpanic=abort", "bin", "-Ccodegen-units=1"]
+    } else {
+        ["-O", "-Cpanic=abort", "cdylib"]
+    }
+}
+
+fn src_mode(source: str) -> str {
+    if regex::is_match("fn\\s+main\\s*\\(", source) absolve |_| false {
+        "native"
+    } else if regex::is_match("#!?\\s*\\[\\s*no_std\\s*\\]", source) absolve |_| false {
+        "nostd"
+    } else {
+        "std"
+    }
+}
+
+fn needs_prelude(source: str) -> bool {
+    src_mode(source) == "nostd" && !(regex::is_match("panic_handler", source) absolve |_| false)
+}
+
+fn nostd_prelude() -> str {
+    "#[panic_handler]\nfn __diffbuild_ph(_: &core::panic::PanicInfo) -> ! {\n    core::arch::wasm32::unreachable()\n}\n"
+}
+
+/// Exact key-order canonical descriptor JSON matching `host/web/src/diffbuild.ts`:
+/// `{v, rustc, backend, wld, env, flags, mode, src}`.
+fn canonical_descriptor_json(
+    schema: int,
+    rustc: str,
+    backend: str,
+    wld: str,
+    env_hash: str,
+    mode: str,
+    src_hash: str,
+) -> str {
+    let fl = flags_for(mode);
+    let fl_parts: [str] = [];
+    for f in fl {
+        fl_parts.push(json_s(f));
+    }
+    f"\{\"v\":{schema},\"rustc\":{json_s(rustc)},\"backend\":{json_s(backend)},\"wld\":{json_s(wld)},\"env\":{json_s(env_hash)},\"flags\":[{fl_parts.join(",")}],\"mode\":{json_s(mode)},\"src\":{json_s(src_hash)}\}"
+}
+
+fn build_key_of(
+    schema: int,
+    rustc: str,
+    backend: str,
+    wld: str,
+    env_hash: str,
+    mode: str,
+    src_hash: str,
+) -> str {
+    crypto::sha256(canonical_descriptor_json(schema, rustc, backend, wld, env_hash, mode, src_hash))
+}
+
+fn pliron_env_hash() -> str {
+    let all = sys::envs();
+    let keys: [str] = [];
+    for (k, _v) in all {
+        if k.starts_with("PLIRON_") {
+            keys.push(k);
+        }
+    }
+    // Insertion sort keys lexicographically for deterministic hashing.
+    let i = 1;
+    while i < keys.len() {
+        let cur = keys[i];
+        let j = i - 1;
+        while j >= 0 && keys[j] > cur {
+            keys[j + 1] = keys[j];
+            j -= 1;
+        }
+        keys[j + 1] = cur;
+        i += 1;
+    }
+    let lines: [str] = [];
+    for k in keys {
+        lines.push(f"{k}={all[k]}");
+    }
+    crypto::sha256(lines.join("\n"))
+}
+
+fn artifact_sha(cache_dir: Path, p: Path) -> str {
+    if !p.is_file() {
+        return f"missing:{p}";
+    }
+    let sz = p.size() absolve |_| -1;
+    let mt = p.mtime_ms() absolve |_| -1;
+    if sz < 0 || mt < 0 {
+        return f"missing:{p}";
+    }
+    let key = f"{p}|{sz}|{mt}";
+    let revs_file = cache_dir / "revs.json";
+    let revs_map: {Value} = dict::new();
+    if revs_file.is_file() {
+        let raw = revs_file.read_text() absolve |_| "{}";
+        let parsed = parse::from_json(raw) absolve |_| Value::Null;
+        match parsed.as_dict() {
+            null => {},
+            d => {
+                revs_map = d!;
+                let entry = parsed.get(p.to_string());
+                if entry.get("key").str_or("") == key {
+                    let cached_sha = entry.get("sha").str_or("");
+                    if cached_sha != "" {
+                        return cached_sha;
+                    }
+                }
+            }
+        }
+    }
+    let sha = p.sha256() absolve |_| {
+        return f"missing:{p}";
+    };
+    let rec: {Value} = dict::new();
+    rec["key"] = Value::String(key);
+    rec["sha"] = Value::String(sha);
+    revs_map[p.to_string()] = Value::Object(rec);
+    cache_dir.mkdir() absolve |_| {};
+    let json = parse::to_json(Value::Object(revs_map)) absolve |_| "{}";
+    revs_file.write_text(json) absolve |_| {};
+    sha
+}
+
+fn spawn_capture(cmd: str, args: [str], opts: SpawnOpts, timeout_ms: int) -> CmdOut {
+    let t0 = time::now_ms();
+    let spawn_err = "";
+    let ch = process::spawn(cmd, args, opts) absolve |err| {
+        spawn_err = f"{err}";
+        Child { id = -1 }
+    };
+    if ch.id < 0 {
+        return CmdOut {
+            code = null,
+            signal = "spawn",
+            stdout = "",
+            stderr = spawn_err,
+            ms = time::now_ms() - t0,
+        };
+    }
+    let out_lines: [str] = [];
+    let err_lines: [str] = [];
+    let deadline = if timeout_ms > 0 { t0 + timeout_ms } else { 0 };
+    let code: int? = null;
+    let sig: str? = null;
+    let done = false;
+    while !done {
+        if deadline > 0 && time::now_ms() >= deadline {
+            ch.kill("SIGKILL") absolve |_| {};
+            sig = "SIGKILL";
+            break;
+        }
+        for ev in process::poll_events([ch], 100) {
+            match ev {
+                ProcEvent::Stdout { id, line } => {
+                    if id == ch.id { out_lines.push(line); }
+                }
+                ProcEvent::Stderr { id, line } => {
+                    if id == ch.id { err_lines.push(line); }
+                }
+                ProcEvent::Exited { id, code: c, signal: s } => {
+                    if id == ch.id {
+                        code = c;
+                        sig = s;
+                        done = true;
+                    }
+                }
+                ProcEvent::Signal { name: _ } => {}
+            }
+        }
+    }
+    let out_s = if out_lines.len() > 0 { out_lines.join("\n") + "\n" } else { "" };
+    let err_s = if err_lines.len() > 0 { err_lines.join("\n") + "\n" } else { "" };
+    CmdOut { code = code, signal = sig, stdout = out_s, stderr = err_s, ms = time::now_ms() - t0 }
+}
+
+fn rustc_version(toolchain: str) -> str {
+    let r = spawn_capture("rustup", ["run", toolchain, "rustc", "-Vv"], SpawnOpts::new(), 15000);
+    let first = (r.stdout.split("\n"))[0].trim();
+    if first != "" { first } else { "rustc?" }
+}
+
+fn toolchain_caps_value(cfg: DiffConfig) -> Value {
+    let d: {Value} = dict::new();
+    d["v"] = Value::Number(cfg.schema.to_float());
+    d["toolchain"] = Value::String(cfg.toolchain);
+    d["rustc"] = Value::String(rustc_version(cfg.toolchain));
+    d["backend"] = Value::String(artifact_sha(cfg.cache_dir, cfg.backend_dll));
+    d["wld"] = Value::String(artifact_sha(cfg.cache_dir, cfg.pliron_wld));
+    d["env"] = Value::String(pliron_env_hash());
+    Value::Object(d)
+}
+
+fn strip_trailing_nl(s: str) -> str {
+    let norm = s.replace("\r\n", "\n");
+    if norm.ends_with("\n") {
+        let cs = norm.chars();
+        let out: [str] = [];
+        for i in 0 .. (cs.len() - 1) {
+            out.push(cs[i]);
+        }
+        return out.join("");
+    }
+    norm
+}
+
+fn first_stdout_diff(a: str, b: str) -> StdoutDiff? {
+    let sa = strip_trailing_nl(a);
+    let sb = strip_trailing_nl(b);
+    let la = sa.split("\n");
+    let lb = sb.split("\n");
+    let n = if la.len() > lb.len() { la.len() } else { lb.len() };
+    for i in 0 .. n {
+        let va = if i < la.len() { la[i] } else { "" };
+        let vb = if i < lb.len() { lb[i] } else { "" };
+        if va != vb {
+            return StdoutDiff { line = i + 1, llvm = va, pliron = vb };
+        }
+    }
+    null
+}
+
+fn tail3(s: str) -> str {
+    let t = s.trim();
+    if t == "" { return ""; }
+    let lines = t.split("\n");
+    let start = if lines.len() > 3 { lines.len() - 3 } else { 0 };
+    let out: [str] = [];
+    for i in start .. lines.len() {
+        out.push(lines[i]);
+    }
+    out.join("\n")
+}
+
+/// Runs both native binaries concurrently via a single `poll_events` loop.
+fn run_pair_value(llvm_path: Path, pliron_path: Path, timeout_ms: int) -> Value {
+    let t0 = time::now_ms();
+    let deadline = t0 + timeout_ms;
+    let opts = SpawnOpts::new().stdin("ignore").stdout("pipe").stderr("pipe");
+
+    let l_err = "";
+    let c_l = process::spawn(llvm_path.to_string(), [], opts) absolve |err| { l_err = f"{err}"; Child { id = -1 } };
+    let p_err = "";
+    let c_p = process::spawn(pliron_path.to_string(), [], opts) absolve |err| { p_err = f"{err}"; Child { id = -1 } };
+
+    let l_out: [str] = [];
+    let l_errs: [str] = [];
+    let p_out: [str] = [];
+    let p_errs: [str] = [];
+    let l_done = c_l.id < 0;
+    let p_done = c_p.id < 0;
+    let l_code: int? = null;
+    let p_code: int? = null;
+    let l_sig: str? = if c_l.id < 0 { "spawn" } else { null };
+    let p_sig: str? = if c_p.id < 0 { "spawn" } else { null };
+    let l_ms = 0;
+    let p_ms = 0;
+    if l_err != "" { l_errs.push(l_err); }
+    if p_err != "" { p_errs.push(p_err); }
+
+    while !l_done || !p_done {
+        let now = time::now_ms();
+        if now >= deadline {
+            if !l_done { c_l.kill("SIGKILL") absolve |_| {}; l_sig = "SIGKILL"; l_ms = now - t0; l_done = true; }
+            if !p_done { c_p.kill("SIGKILL") absolve |_| {}; p_sig = "SIGKILL"; p_ms = now - t0; p_done = true; }
+            break;
+        }
+        let watched: [Child] = [];
+        if !l_done { watched.push(c_l); }
+        if !p_done { watched.push(c_p); }
+        for ev in process::poll_events(watched, 100) {
+            match ev {
+                ProcEvent::Stdout { id, line } => {
+                    if id == c_l.id { l_out.push(line); }
+                    else if id == c_p.id { p_out.push(line); }
+                }
+                ProcEvent::Stderr { id, line } => {
+                    if id == c_l.id { l_errs.push(line); }
+                    else if id == c_p.id { p_errs.push(line); }
+                }
+                ProcEvent::Exited { id, code, signal } => {
+                    let elapsed = time::now_ms() - t0;
+                    if id == c_l.id { l_code = code; l_sig = signal; l_ms = elapsed; l_done = true; }
+                    else if id == c_p.id { p_code = code; p_sig = signal; p_ms = elapsed; p_done = true; }
+                }
+                ProcEvent::Signal { name: _ } => {}
+            }
+        }
+    }
+
+    let l_stdout = if l_out.len() > 0 { l_out.join("\n") + "\n" } else { "" };
+    let p_stdout = if p_out.len() > 0 { p_out.join("\n") + "\n" } else { "" };
+    let diff = first_stdout_diff(l_stdout, p_stdout);
+
+    let nonempty_lines = 0;
+    for line in l_out {
+        if line != "" { nonempty_lines += 1; }
+    }
+
+    let d: {Value} = dict::new();
+    let codes_eq = match (l_code, p_code) {
+        (null, null) => true,
+        (a, b) => a != null && b != null && a == b,
+    };
+    d["same"] = Value::Bool(diff == null && codes_eq);
+    d["firstDiff"] = match diff {
+        null => Value::Null,
+        df => {
+            let dd: {Value} = dict::new();
+            dd["line"] = Value::Number(df!.line.to_float());
+            dd["llvm"] = Value::String(df!.llvm);
+            dd["pliron"] = Value::String(df!.pliron);
+            Value::Object(dd)
+        }
+    };
+    d["exit"] = Value::Array([
+        match l_code { null => Value::Null, c => Value::Number(c!.to_float()) },
+        match p_code { null => Value::Null, c => Value::Number(c!.to_float()) },
+    ]);
+    d["signal"] = Value::Array([
+        match l_sig { null => Value::Null, s => Value::String(s!) },
+        match p_sig { null => Value::Null, s => Value::String(s!) },
+    ]);
+    d["lines"] = Value::Number(nonempty_lines.to_float());
+    d["ms"] = Value::Array([Value::Number(l_ms.to_float()), Value::Number(p_ms.to_float())]);
+    d["stderrTail"] = Value::Array([
+        Value::String(tail3(l_errs.join("\n"))),
+        Value::String(tail3(p_errs.join("\n"))),
+    ]);
+    Value::Object(d)
+}
+
+fn scratch_project(cache_dir: Path, mode: str) -> Path! {
+    let dir = cache_dir / f"proj-{mode}";
+    (dir / "src").mkdir()?;
+    let toml = dir / "Cargo.toml";
+    if !toml.exists() {
+        toml.write_text("[package]\nname = \"diffkern\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[profile.release]\npanic = \"abort\"\n\n[workspace]\n")?;
+    }
+    dir
+}
+
+fn compile_pair_value(cfg: DiffConfig, source: str, mode_opt: str?, include_base64: bool) -> Value! {
+    let mode = mode_opt ?? src_mode(source);
+    let caps = toolchain_caps_value(cfg);
+    let rustc_v = caps.get("rustc").str_or("rustc?");
+    let backend_v = caps.get("backend").str_or("");
+    let wld_v = caps.get("wld").str_or("");
+    let env_v = caps.get("env").str_or("");
+    let src_hash = crypto::sha256(source);
+    let key = build_key_of(cfg.schema, rustc_v, backend_v, wld_v, env_v, mode, src_hash);
+
+    let out_dir = cfg.cache_dir / "build" / key;
+    let manifest_file = out_dir / "manifest.json";
+
+    if manifest_file.is_file() {
+        let raw = manifest_file.read_text() absolve |_| "";
+        let mv = parse::from_json(raw) absolve |_| Value::Null;
+        let lp = Path(mv.get("llvm").get("path").str_or(""));
+        let pp = Path(mv.get("pliron").get("path").str_or(""));
+        if mv.as_dict() != null && lp.is_file() && pp.is_file() {
+            let res: {Value} = dict::new();
+            res["v"] = Value::Number(cfg.schema.to_float());
+            res["key"] = Value::String(key);
+            res["cached"] = Value::Bool(true);
+            res["mode"] = Value::String(mode);
+            res["ms"] = Value::Number(mv.get("ms").float_or(0.0));
+            res["rustc"] = Value::String(rustc_v);
+            res["backend"] = Value::String(backend_v);
+            res["wld"] = Value::String(wld_v);
+            res["log"] = Value::String(mv.get("log").str_or(""));
+
+            let lv: {Value} = dict::new();
+            lv["path"] = Value::String(lp.to_string());
+            lv["bytes"] = Value::Number((lp.size() absolve |_| 0).to_float());
+            if include_base64 && mode != "native" {
+                lv["base64"] = Value::String(lp.read_base64()?);
+            }
+            let pv: {Value} = dict::new();
+            pv["path"] = Value::String(pp.to_string());
+            pv["bytes"] = Value::Number((pp.size() absolve |_| 0).to_float());
+            if include_base64 && mode != "native" {
+                pv["base64"] = Value::String(pp.read_base64()?);
+            }
+            res["llvm"] = Value::Object(lv);
+            res["pliron"] = Value::Object(pv);
+            if mode == "native" {
+                res["run"] = run_pair_value(lp, pp, 20000);
+            }
+            return Value::Object(res);
+        }
+    }
+
+    let t0 = time::now_ms();
+    let log: [str] = [];
+    let src = if needs_prelude(source) { nostd_prelude() + source } else { source };
+    let exe_ext = if sys::os() == "windows" { ".exe" } else { "" };
+    let ext = if mode == "native" { exe_ext } else { ".wasm" };
+
+    let lib_dir = out_dir / "src";
+    lib_dir.mkdir()?;
+    let lib_rs = lib_dir / "lib.rs";
+    lib_rs.write_text(src)?;
+    let llvm_art = out_dir / f"llvm{ext}";
+    let pliron_art = out_dir / f"pliron{ext}";
+
+    if mode == "native" {
+        let l = spawn_capture(
+            "rustup",
+            ["run", cfg.toolchain, "rustc", "--edition", "2024", "-O", "-Cpanic=abort", "-Ccodegen-units=1", lib_rs.to_string(), "-o", llvm_art.to_string()],
+            SpawnOpts::new(),
+            0,
+        );
+        log.push(f"── llvm: rustc {if l.code == 0 { "ok" } else { "FAIL" }}\n{l.stderr.trim()}");
+        if l.code != 0 {
+            raise f"llvm leg failed\n{log.join("\n")}";
+        }
+        let p = spawn_capture(
+            "rustup",
+            ["run", cfg.toolchain, "rustc", "--edition", "2024", "-O", "-Cpanic=abort", "-Ccodegen-units=1", f"-Zcodegen-backend={cfg.backend_dll}", lib_rs.to_string(), "-o", pliron_art.to_string()],
+            SpawnOpts::new(),
+            0,
+        );
+        log.push(f"── pliron: rustc {if p.code == 0 { "ok" } else { "FAIL" }}\n{p.stderr.trim()}");
+        if p.code != 0 {
+            raise f"pliron leg failed\n{log.join("\n")}";
+        }
+    } else {
+        let l = spawn_capture(
+            "rustup",
+            ["run", cfg.toolchain, "rustc", "--edition", "2024", "-O", "-Cpanic=abort", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", lib_rs.to_string(), "-o", llvm_art.to_string()],
+            SpawnOpts::new(),
+            0,
+        );
+        log.push(f"── llvm: rustc {if l.code == 0 { "ok" } else { "FAIL" }}\n{l.stderr.trim()}");
+        if l.code != 0 {
+            raise f"llvm leg failed\n{log.join("\n")}";
+        }
+        let proj = scratch_project(cfg.cache_dir, mode)?;
+        (proj / "src" / "lib.rs").write_text(src)?;
+        let target_dir = cfg.cache_dir / f"target-pliron-{mode}";
+        let build_std = if mode == "nostd" { "core" } else { "std,panic_abort" };
+        let env_map: {str} = dict::new();
+        env_map["CARGO_TARGET_DIR"] = target_dir.to_string();
+        env_map["RUSTFLAGS"] = f"-Zcodegen-backend={cfg.backend_dll} -Clinker={cfg.pliron_wld}";
+        let p = spawn_capture(
+            "rustup",
+            ["run", cfg.toolchain, "cargo", "build", "-q", "--release", "--target", "wasm32-unknown-unknown", f"-Zbuild-std={build_std}"],
+            SpawnOpts::new().cwd(proj).env(env_map),
+            0,
+        );
+        log.push(f"── pliron: cargo {if p.code == 0 { "ok" } else { "FAIL" }}\n{p.stderr.trim()}");
+        if p.code != 0 {
+            raise f"pliron leg failed\n{log.join("\n")}";
+        }
+        let built = target_dir / "wasm32-unknown-unknown" / "release" / "diffkern.wasm";
+        built.copy_to(pliron_art)?;
+    }
+
+    let elapsed = time::now_ms() - t0;
+    let log_str = log.join("\n");
+
+    let saved: {Value} = dict::new();
+    saved["v"] = Value::Number(cfg.schema.to_float());
+    saved["key"] = Value::String(key);
+    saved["cached"] = Value::Bool(false);
+    saved["mode"] = Value::String(mode);
+    saved["ms"] = Value::Number(elapsed.to_float());
+    saved["rustc"] = Value::String(rustc_v);
+    saved["backend"] = Value::String(backend_v);
+    saved["wld"] = Value::String(wld_v);
+    saved["log"] = Value::String(log_str);
+    let lp_only: {Value} = dict::new();
+    lp_only["path"] = Value::String(llvm_art.to_string());
+    let pp_only: {Value} = dict::new();
+    pp_only["path"] = Value::String(pliron_art.to_string());
+    saved["llvm"] = Value::Object(lp_only);
+    saved["pliron"] = Value::Object(pp_only);
+    manifest_file.write_text(parse::to_json(Value::Object(saved))!) absolve |_| {};
+
+    let res: {Value} = dict::new();
+    res["v"] = Value::Number(cfg.schema.to_float());
+    res["key"] = Value::String(key);
+    res["cached"] = Value::Bool(false);
+    res["mode"] = Value::String(mode);
+    res["ms"] = Value::Number(elapsed.to_float());
+    res["rustc"] = Value::String(rustc_v);
+    res["backend"] = Value::String(backend_v);
+    res["wld"] = Value::String(wld_v);
+    res["log"] = Value::String(log_str);
+    let lv: {Value} = dict::new();
+    lv["path"] = Value::String(llvm_art.to_string());
+    lv["bytes"] = Value::Number((llvm_art.size() absolve |_| 0).to_float());
+    if include_base64 && mode != "native" {
+        lv["base64"] = Value::String(llvm_art.read_base64()?);
+    }
+    let pv: {Value} = dict::new();
+    pv["path"] = Value::String(pliron_art.to_string());
+    pv["bytes"] = Value::Number((pliron_art.size() absolve |_| 0).to_float());
+    if include_base64 && mode != "native" {
+        pv["base64"] = Value::String(pliron_art.read_base64()?);
+    }
+    res["llvm"] = Value::Object(lv);
+    res["pliron"] = Value::Object(pv);
+    if mode == "native" {
+        res["run"] = run_pair_value(llvm_art, pliron_art, 20000);
+    }
+    Value::Object(res)
+}
+
+fn run_tests() {
+    let sample_nostd = "#![no_std]\n#[panic_handler]\nfn p(_: &core::panic::PanicInfo) -> ! { loop {} }\n#[unsafe(no_mangle)] pub extern \"C\" fn k_x(i: i32) -> i32 { i + 1 }\n";
+    check src_mode(sample_nostd) == "nostd";
+    check src_mode("pub fn k_x() {}") == "std";
+    check src_mode("fn main() { println!(\"x\"); }") == "native";
+    check !needs_prelude(sample_nostd);
+    check needs_prelude("#![no_std]\npub fn f() {}");
+
+    check first_stdout_diff("a\nb\nc\n", "a\nb\nc\n") == null;
+    let d1 = first_stdout_diff("a\nb\nc\n", "a\nX\nc\n");
+    check d1 != null && d1.line == 2 && d1.llvm == "b" && d1.pliron == "X";
+    let d2 = first_stdout_diff("a\n", "a\nb\n");
+    check d2 != null && d2.line == 2;
+    check first_stdout_diff("a\r\nb\r\n", "a\nb\n") == null;
+
+    let k1 = build_key_of(1, "rustc 1.x", "bbb", "www", "eee", "nostd", crypto::sha256(sample_nostd));
+    let k2 = build_key_of(1, "rustc 1.x", "bbb", "www", "eee", "std", crypto::sha256(sample_nostd));
+    check k1.len() == 64 && k1 != k2;
+    print("diffbuild.lina: self-tests ok");
+}
+
+fn main() {
+    let args = sys::args();
+    let cfg = load_config();
+
+    if args.len() > 0 && args[0] == "test" {
+        run_tests();
+        return;
+    }
+
+    for a in args {
+        if a == "--caps" {
+            print(parse::to_json(toolchain_caps_value(cfg))!);
+            return;
+        }
+    }
+
+    if args.len() > 0 && args[0] == "--run-pair" {
+        if args.len() < 3 {
+            sys::eprint("usage: diffbuild.lina --run-pair <llvm> <pliron> [timeout_ms]");
+            sys::exit(2);
+        }
+        let timeout_ms = if args.len() >= 4 {
+            (parse::from_json(args[3]) absolve |_| Value::Null).int_or(20000)
+        } else {
+            20000
+        };
+        let v = run_pair_value(Path(args[1]), Path(args[2]), timeout_ms);
+        print(parse::to_json(v)!);
+        return;
+    }
+
+    if args.len() > 0 && args[0] == "--compile-json" {
+        let raw_in = sys::stdin() absolve |err| {
+            sys::eprint(f"diffbuild: failed to read stdin: {err}");
+            sys::exit(1);
+        };
+        let req = parse::from_json(raw_in) absolve |err| {
+            sys::eprint(f"diffbuild: invalid stdin JSON: {err}");
+            sys::exit(1);
+        };
+        let source = req.get("source").str_or("");
+        let mode_s = req.get("mode").str_or("");
+        let mode_opt: str? = if mode_s != "" { mode_s } else { null };
+        let cd_s = req.get("cacheDir").str_or("");
+        if cd_s != "" {
+            cfg = DiffConfig {
+                schema = cfg.schema,
+                toolchain = cfg.toolchain,
+                backend_dll = cfg.backend_dll,
+                pliron_wld = cfg.pliron_wld,
+                cache_dir = Path(cd_s),
+            };
+        }
+        let out = compile_pair_value(cfg, source, mode_opt, true) absolve |err| {
+            sys::eprint(f"{err}");
+            sys::exit(1);
+        };
+        print(parse::to_json(out)!);
+        return;
+    }
+
+    // CLI mode: `<kernel.rs> [--mode nostd|std|native] [--emit outdir]`
+    let cl = cli::parse(cli::lenient("diffbuild", "", [
+        cli::opt("mode", "", "", "nostd, std or native"),
+        cli::opt("emit", "", "", "Write the emitted crate here"),
+    ]), args);
+    let mode_opt = cl.maybe("mode");
+    let emit_dir = cl.str("emit");
+    let file = cl.positionals.find(|a| !a.starts_with("--") && a != "native" && a != "nostd" && a != "std") ?? "";
+    if file == "" {
+        sys::eprint("usage: diffbuild.lina <kernel.rs> [--mode nostd|std|native] [--emit outdir] [--caps] [--run-pair L P]");
+        sys::exit(2);
+    }
+    let src_text = Path(file).read_text() absolve |err| {
+        sys::eprint(f"diffbuild: cannot read {file}: {err}");
+        sys::exit(1);
+    };
+    let out = compile_pair_value(cfg, src_text, mode_opt, false) absolve |err| {
+        sys::eprint(f"{err}");
+        sys::exit(1);
+    };
+    if emit_dir != "" {
+        let ed = Path(emit_dir);
+        ed.mkdir() absolve |_| {};
+        let ext = if out.get("mode").str_or("") == "native" { ".exe" } else { ".wasm" };
+        let lp = Path(out.get("llvm").get("path").str_or(""));
+        let pp = Path(out.get("pliron").get("path").str_or(""));
+        lp.copy_to(ed / f"llvm{ext}") absolve |_| {};
+        pp.copy_to(ed / f"pliron{ext}") absolve |_| {};
+    }
+    print(parse::to_json(out)!);
+}
+
+main();

@@ -1,0 +1,324 @@
+// r[impl data.pushdown.flight-sql]
+//
+// tools/memex-pushdown/flight_wire.lina: a typed sql"..." template to Flight SQL
+// wire request, the data_affinity worker router, Arrow IPC style RecordBatch
+// framing, and a Flight SQL worker that answers with Arrow IPC bytes after an
+// HTTP Range pushdown. Pure Lina; replaces flight-wire.mjs.
+//
+// The worker is a function from request bytes to reply bytes. Lina has no HTTP
+// server with request handlers yet (std::http::serve_dir serves files only), so
+// the client calls `flight_do_get` in process instead of over a socket. The
+// object store reads under it are real HTTP Range requests.
+
+use "pushdown";
+use std::bytes;
+use std::bytes::Bytes;
+use std::parse;
+use std::parse::Value;
+use std::regex;
+
+// Arrow IPC encapsulation continuation token (0xFFFFFFFF, little-endian).
+const ARROW_IPC_CONTINUATION = 4294967295;
+const FLIGHT_PROTOCOL = "arrow.flight.protocol.sql.CommandPreparedStatementQuery";
+
+struct Hole { expr: str, ty: str, value: Value }
+
+/// A cleavable `sql"..."` template: `strings.len() == holes.len() + 1`.
+struct Template { strings: [str], holes: [Hole] }
+
+struct Param { index: int, expr: str, arrow_type: str, value: Value }
+
+struct FlightRequest { protocol: str, dialect: str, source_id: str, sql: str, parameters: [Param] }
+
+struct Worker {
+    name: str,
+    online: bool,
+    load: float,
+    max_load: float,
+    priority: int,
+    caps: [str],
+    data_affinity: [str],
+}
+
+struct Route { worker: Worker, affinity_match: bool }
+
+struct Batch { schema: [Field], row_count: int, columns: {[Value]}, wire_bytes: int }
+
+struct SqlPlan { columns: [str], table: str, preds: [Pred] }
+
+struct FlightWorker { name: str, data_affinity: [str], catalog: {str} }
+
+struct FlightReply { status: int, headers: {str}, body: Bytes }
+
+struct FlightResult { batch: Batch, worker: str, range_bytes: int, object_bytes: int }
+
+// ── Templates and requests ────────────────────────────────────────────
+
+fn make_template(strings: [str], holes: [Hole]) -> Template! {
+    if strings.len() != holes.len() + 1 {
+        raise f"Template invariant violated: strings.len ({strings.len()}) != holes.len + 1 ({holes.len() + 1})";
+    }
+    Template { strings, holes }
+}
+
+fn infer_arrow_type(h: Hole) -> str {
+    if h.ty != "" { return h.ty; }
+    match h.value {
+        Value::Number(x) => if x == x.floor() { "int64" } else { "float64" },
+        Value::Bool(_) => "bool",
+        _ => "utf8",
+    }
+}
+
+/// Compiles a template into a parameterized Flight SQL request. Static SQL and
+/// hole values are never joined into SQL text, so a hostile value cannot change
+/// the query.
+fn build_flight_sql_request(t: Template, source_id: str, dialect: str) -> FlightRequest! {
+    let tm = make_template(t.strings, t.holes)?;
+    let sql = tm.strings[0];
+    let params: [Param] = [];
+    let i = 0;
+    while i < tm.holes.len() {
+        let idx = i + 1;
+        sql = sql + f"${idx}" + tm.strings[i + 1];
+        let h = tm.holes[i];
+        params.push(Param { index = idx, expr = h.expr, arrow_type = infer_arrow_type(h), value = h.value });
+        i += 1;
+    }
+    FlightRequest { protocol = FLIGHT_PROTOCOL, dialect, source_id, sql, parameters = params }
+}
+
+fn request_json(r: FlightRequest) -> Value {
+    let ps: [Value] = [];
+    for p in r.parameters {
+        ps.push(Value::Object({
+            "index": Value::Number(p.index.to_float()),
+            "expr": Value::String(p.expr),
+            "arrowType": Value::String(p.arrow_type),
+            "value": p.value,
+        }));
+    }
+    Value::Object({
+        "protocol": Value::String(r.protocol),
+        "dialect": Value::String(r.dialect),
+        "sourceId": Value::String(r.source_id),
+        "sql": Value::String(r.sql),
+        "parameters": Value::Array(ps),
+    })
+}
+
+// ── Worker routing ────────────────────────────────────────────────────
+
+fn better(a: Worker, b: Worker) -> bool {
+    a.priority > b.priority || (a.priority == b.priority && a.load < b.load)
+}
+
+/// The highest-priority online worker below `max_load` with `required_cap`,
+/// preferring one whose `data_affinity` holds `target`. Ties go to the lower load.
+fn select_data_adjacent_worker(workers: [Worker], target: str, required_cap: str) -> Route! {
+    let eligible: [Worker] = [];
+    for w in workers {
+        if w.online && w.load < w.max_load && w.caps.contains(required_cap) { eligible.push(w); }
+    }
+    if eligible.len() == 0 {
+        raise f"No online worker satisfies capability '{required_cap}' below maxLoad";
+    }
+    let affine: [Worker] = [];
+    for w in eligible { if w.data_affinity.contains(target) { affine.push(w); } }
+    let pool = if affine.len() > 0 { affine } else { eligible };
+    let best = pool[0];
+    for w in pool { if better(w, best) { best = w; } }
+    Route { worker = best, affinity_match = affine.len() > 0 }
+}
+
+// ── Arrow IPC framing ─────────────────────────────────────────────────
+
+fn align8(n: int) -> int { (n + 7) div 8 * 8 }
+
+fn pad8(b: Bytes) -> Bytes { b.concat(bytes::zeros(align8(b.len()) - b.len())) }
+
+/// One column's buffer, unpadded: int64 and float64 as 8-byte little-endian
+/// values, utf8 as u32 offsets[rows + 1] then the UTF-8 payload.
+fn column_raw(f: Field, vals: [Value]) -> Bytes! {
+    if f.ty == "int64" {
+        let parts: [Bytes] = [];
+        for v in vals { parts.push(bytes::i64_le(num(v).to_int())); }
+        return bytes::join(parts);
+    }
+    if f.ty == "float64" {
+        let parts: [Bytes] = [];
+        for v in vals { parts.push(bytes::f64_le(num(v))); }
+        return bytes::join(parts);
+    }
+    if f.ty == "utf8" {
+        let offsets: [Bytes] = [];
+        let data: [Bytes] = [];
+        let cursor = 0;
+        for v in vals {
+            let b = bytes::from_utf8(v.str_or(""));
+            offsets.push(bytes::u32_le(cursor)?);
+            data.push(b);
+            cursor += b.len();
+        }
+        offsets.push(bytes::u32_le(cursor)?);
+        return bytes::concat(bytes::join(offsets), bytes::join(data));
+    }
+    raise f"Unsupported Arrow IPC column type: {f.ty}";
+}
+
+/// Encodes a columnar RecordBatch in Arrow IPC stream framing:
+///   [0xFFFFFFFF][u32 metadata length][padded JSON metadata][8-aligned column buffers]
+///   [0xFFFFFFFF][0x00000000] (end of stream)
+fn encode_arrow_ipc_batch(schema: [Field], columns: {[Value]}, row_count: int) -> Bytes! {
+    let body: [Bytes] = [];
+    let descs: [Value] = [];
+    let body_offset = 0;
+    for f in schema {
+        let vals = columns[f.name] ?? [];
+        if vals.len() != row_count {
+            raise f"Column {f.name} has {vals.len()} rows, expected {row_count}";
+        }
+        let raw = column_raw(f, vals)?;
+        descs.push(Value::Object({
+            "name": Value::String(f.name),
+            "type": Value::String(f.ty),
+            "offset": Value::Number(body_offset.to_float()),
+            "length": Value::Number(raw.len().to_float()),
+        }));
+        let chunk = pad8(raw);
+        body.push(chunk);
+        body_offset += chunk.len();
+    }
+    let meta = pad8(bytes::from_utf8(parse::to_json(Value::Object({
+        "messageType": Value::String("RecordBatch"),
+        "rowCount": Value::Number(row_count.to_float()),
+        "schema": fields_json(schema),
+        "buffers": Value::Array(descs),
+        "bodyLength": Value::Number(body_offset.to_float()),
+    }))?));
+    let prefix = bytes::concat(bytes::u32_le(ARROW_IPC_CONTINUATION)?, bytes::u32_le(meta.len())?);
+    let eos = bytes::concat(bytes::u32_le(ARROW_IPC_CONTINUATION)?, bytes::u32_le(0)?);
+    bytes::join([prefix, meta, bytes::join(body), eos])
+}
+
+/// An Arrow IPC frame back into columns and metadata.
+fn decode_arrow_ipc_batch(buf: Bytes) -> Batch! {
+    let magic = buf.read_u32_le(0)?;
+    if magic != ARROW_IPC_CONTINUATION { raise f"Invalid Arrow IPC continuation marker: {magic}"; }
+    let meta_len = buf.read_u32_le(4)?;
+    let meta_raw = buf.slice(8, 8 + meta_len);
+    let nul = meta_raw.find(bytes::zeros(1));
+    let meta_text = (if nul >= 0 { meta_raw.slice(0, nul) } else { meta_raw }).to_utf8()?;
+    let meta = parse::from_json(meta_text)?;
+    let rows = meta.get("rowCount").int_or(0);
+    let body_start = 8 + meta_len;
+    let columns: {[Value]} = dict::new();
+    for d in meta.get("buffers").as_array() ?? [] {
+        let off = body_start + d.get("offset").int_or(0);
+        let col = buf.slice(off, off + d.get("length").int_or(0));
+        let ty = d.get("type").str_or("");
+        let out: [Value] = [];
+        let i = 0;
+        if ty == "int64" {
+            while i < rows { out.push(Value::Number((col.read_i64_le(i * 8)?).to_float())); i += 1; }
+        } else if ty == "float64" {
+            while i < rows { out.push(Value::Number(col.read_f64_le(i * 8)?)); i += 1; }
+        } else if ty == "utf8" {
+            let data_start = (rows + 1) * 4;
+            while i < rows {
+                let s = col.read_u32_le(i * 4)?;
+                let e = col.read_u32_le((i + 1) * 4)?;
+                out.push(Value::String(col.slice(data_start + s, data_start + e).to_utf8()?));
+                i += 1;
+            }
+        }
+        columns[d.get("name").str_or("")] = out;
+    }
+    let eos = body_start + meta.get("bodyLength").int_or(0);
+    if buf.read_u32_le(eos)? != ARROW_IPC_CONTINUATION || buf.read_u32_le(eos + 4)? != 0 {
+        raise "Missing Arrow IPC EOS marker";
+    }
+    Batch { schema = fields_of(meta.get("schema")), row_count = rows, columns, wire_bytes = buf.len() }
+}
+
+// ── Flight SQL worker ─────────────────────────────────────────────────
+
+/// Parses `SELECT a, b FROM table [WHERE col op $n [AND col op $m]...]`, binding
+/// each `$n` to its parameter. Refuses several statements and any predicate that
+/// is not a positional placeholder.
+fn parse_parameterized_sql(sql: str, params: [Value]) -> SqlPlan! {
+    let t = sql.trim();
+    if t.contains(";") { raise "Refusing multi-statement SQL"; }
+    let m = regex::captures("(?i)^SELECT\\s+([a-zA-Z0-9_,\\s]+)\\s+FROM\\s+([a-zA-Z0-9_./-]+)(?:\\s+WHERE\\s+(.+))?$", t)?;
+    if m.len() == 0 { raise f"Unsupported SQL shape: {t}"; }
+    let columns: [str] = [];
+    for c in m[1].split(",") { if c.trim() != "" { columns.push(c.trim()); } }
+    let preds: [Pred] = [];
+    if m[3] != "" {
+        for clause in regex::split("(?i)\\s+AND\\s+", m[3])? {
+            let pm = regex::captures("^([a-zA-Z0-9_]+)\\s*(=|>=|<=|>|<)\\s*\\$(\\d+)$", clause.trim())?;
+            if pm.len() == 0 {
+                raise f"Predicate must use positional parameter placeholder ($N): {clause}";
+            }
+            let op = if pm[2] == "=" { "eq" } else if pm[2] == ">=" { "gte" } else if pm[2] == "<=" { "lte" } else if pm[2] == ">" { "gt" } else { "lt" };
+            let idx = pm[3].to_int() ?? 0;
+            let bound = Value::Null;
+            let found = false;
+            for p in params {
+                if p.get("index").int_or(-1) == idx { bound = p.get("value"); found = true; }
+            }
+            if !found { raise f"Missing bound parameter ${idx}"; }
+            preds.push(Pred { column = pm[1], op, value = bound });
+        }
+    }
+    SqlPlan { columns, table = m[2].trim(), preds }
+}
+
+fn do_get_ok(w: FlightWorker, body: Bytes) -> FlightReply! {
+    let env = parse::from_json(body.to_utf8()?)?;
+    let protocol = env.get("protocol").str_or("");
+    if protocol != FLIGHT_PROTOCOL { raise f"Unsupported Flight protocol: {protocol}"; }
+    let plan = parse_parameterized_sql(env.get("sql").str_or(""), env.get("parameters").as_array() ?? [])?;
+    let url = w.catalog[plan.table] ?? raise f"Unknown table in worker catalog: {plan.table}";
+    let res = query_parquet_range_pushdown(url, plan.columns, plan.preds)?;
+    let ipc = encode_arrow_ipc_batch(res.schema, res.columns, res.row_count)?;
+    FlightReply {
+        status = 200,
+        headers = {
+            "content-type": "application/vnd.apache.arrow.stream",
+            "content-length": f"{ipc.len()}",
+            "x-nina-worker": w.name,
+            "x-nina-affinity": w.data_affinity.join(","),
+            "x-nina-range-bytes": f"{res.metrics.total_bytes_transferred}",
+            "x-nina-object-bytes": f"{res.metrics.total_object_bytes}",
+        },
+        body = ipc,
+    }
+}
+
+/// The worker's `POST /flight-sql/do-get` endpoint: a parameterized Flight SQL
+/// envelope in, an Arrow IPC batch out (or a 400 with a JSON error).
+fn flight_do_get(w: FlightWorker, method: str, path: str, body: Bytes) -> FlightReply {
+    if method != "POST" || path != "/flight-sql/do-get" {
+        return FlightReply { status = 404, headers = {:}, body = bytes::zeros(0) };
+    }
+    do_get_ok(w, body) absolve |e| {
+        let msg = parse::to_json(Value::Object({"error": Value::String(f"{e}")})) absolve |_| "{}";
+        FlightReply { status = 400, headers = {"content-type": "application/json"}, body = bytes::from_utf8(msg) }
+    }
+}
+
+/// Sends a compiled request to a worker and decodes its Arrow IPC reply.
+fn execute_flight_sql(w: FlightWorker, req: FlightRequest) -> FlightResult! {
+    let body = bytes::from_utf8(parse::to_json(request_json(req))?);
+    let reply = flight_do_get(w, "POST", "/flight-sql/do-get", body);
+    if reply.status != 200 {
+        raise f"Flight SQL failed ({reply.status}): {reply.body.to_utf8_lossy()}";
+    }
+    FlightResult {
+        batch = decode_arrow_ipc_batch(reply.body)?,
+        worker = reply.headers["x-nina-worker"] ?? "",
+        range_bytes = (reply.headers["x-nina-range-bytes"] ?? "0").to_int() ?? 0,
+        object_bytes = (reply.headers["x-nina-object-bytes"] ?? "0").to_int() ?? 0,
+    }
+}

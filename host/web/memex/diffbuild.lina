@@ -1,0 +1,252 @@
+// The [[diff]] page's compile half. The browser side of the
+// Rust-source → dual-wasm → diff REPL. The heavy lifting is
+// scripts/diffbuild.mjs (rustc + cargo -Zbuild-std through
+// rustc_codegen_pliron); this file owns the client-side cache and the
+// same-origin bridge call, and stays dependency-free so the page and
+// tests share it.
+//
+// Cache. Picante/salsa-shaped: input fingerprint → artifact.
+//   buildKey = sha256(descriptor)
+//   descriptor = {v, rustc, backend, wld, flags, mode, src}
+//   — the same canonical object scripts/diffbuild.mjs computes
+//   (descriptorOf there; keep the field order in sync). rustc is the
+//   toolchain's -Vv line, backend/wld are sha256 of the artifacts,
+//   src is sha256 of the kernel text. Anything that could change the
+//   output re-keys; everything else hits.
+//
+// Two stores, deliberately different scopes:
+//   kv (`nina-diffbuild` idb, buildKey → {llvm, pliron, at}
+//            (blob hashes)) OUR index, we own its lifetime.
+//   blobs. The shared `literate-vfs` content-addressed store via the
+//            host's putBlob/getBlob (blake3 keys). Compiled wasm is a
+//            cache artifact: the vfs GC stamping-and-reaping unnamed
+//            blobs is exactly the eviction policy a cache wants. A
+//            swept pair just recompiles on the next ask.
+//
+// Later, an ascent-style datalog layer could own invalidation inside
+// nina instead of key lookups: descriptor fields as input relations
+// (source, backend rev, flags), build rows as derived tuples, the
+// dirty set as "rows whose inputs changed". The schema is already
+// that shape; the kv store is its materialization.
+//
+// Bridge. Dev mode gets a vite middleware at /lit-diffbuild (GET =
+// caps, POST = build); the deployed home is a `literate --serve`
+// companion route speaking the same JSON (host/app/src/serve.rs).
+// No bridge → the page degrades to the .wasm drop zones.
+/// Toolchain descriptor the bridge's GET reports. The fields a
+/// client needs to reproduce buildKey locally.
+
+#[ts(string_union, snake_case)]
+enum PairRefModeT1 { Nostd, Std }
+
+#[ts(string_union, snake_case)]
+enum BuildResultModeT2 { Nostd, Std }
+
+#[ts(string_union, snake_case)]
+enum BuildResultCachedT3 { Idb, Built }
+
+#[ts(private)]
+#[ts(raw_type, "{ line: number; llvm: string; pliron: string } | null")]
+type NativeRunFirstDiffT4 = JsAny;
+
+#[ts(private)]
+#[ts(raw_type, "'native'")]
+type NativeResultModeT5 = JsAny;
+
+#[ts(private)]
+#[ts(raw_type, "'built'")]
+type NativeResultCachedT6 = JsAny;
+
+struct BuildCaps {
+    v: float,
+    toolchain: str,
+    rustc: str,
+    backend: str,
+    wld: str,
+    /// sha256 of the bridge process's PLIRON_* env, a bisect/pipeline
+    /// flip MUST re-key the build (cargo's fingerprinting has the same
+    /// env-blindness gotcha; the hash rides caps so client and server
+    /// agree).
+    env: str,
+}
+
+#[ts(string_union, snake_case)]
+enum BuildMode { Nostd, Std, Native }
+
+struct BuildDesc {
+    v: float,
+    rustc: str,
+    backend: str,
+    wld: str,
+    env: str,
+    flags: [str],
+    mode: BuildMode,
+    src: str,
+}
+
+struct PairRef {
+    llvm: str,
+    pliron: str,
+    at: float,
+    mode: PairRefModeT1,
+}
+
+struct BuildStore {
+    get: (str) -> Promise<PairRef?>,
+    put: (str, PairRef) -> Promise<()>,
+}
+
+struct BlobIo {
+    getBlob: (str) -> Promise<Bytes?>,
+    putBlob: (Bytes) -> Promise<str>,
+}
+
+struct BuildResult {
+    key: str,
+    mode: BuildResultModeT2,
+    /// 'idb', pair came straight out of the local cache; 'built',
+    /// the bridge compiled it (bridge-side cache or fresh rustc run).
+    cached: BuildResultCachedT3,
+    llvm: Bytes,
+    pliron: Bytes,
+    log: str,
+}
+
+struct NativeRun {
+    same: bool,
+    firstDiff: NativeRunFirstDiffT4,
+    exit: [float?],
+    signal: [str?],
+    lines: float,
+    ms: [float],
+    stderrTail: [str],
+}
+
+struct NativeResult {
+    key: str,
+    mode: NativeResultModeT5,
+    /// 'built', the run is always fresh (see diffbuild.mjs: a cached
+    /// verdict could hide an intermittent miscompile).
+    cached: NativeResultCachedT6,
+    run: NativeRun,
+    log: str,
+}
+
+#[ts(raw_type, "BuildResult | NativeResult | { error: string; log?: string; noBridge?: boolean }")]
+type PairOutcome = JsAny;
+
+fn srcMode(source: str) -> BuildMode {
+    (if re"/fn\\s+main\\s*\\(/".test(source) { BuildMode::Native } else { (if re"/#!?\\s*\\[\\s*no_std\\s*\\]/".test(source) { BuildMode::Nostd } else { BuildMode::Std }) })
+}
+
+const FLAGS: Record<BuildMode, [str]> = { nostd: ["-O", "-Cpanic=abort", "cdylib"], std: ["-O", "-Cpanic=abort", "cdylib"], native: ["-O", "-Cpanic=abort", "bin", "-Ccodegen-units=1"] };
+
+fn descriptorOf(caps: BuildCaps, mode: BuildMode, src: str) -> BuildDesc {
+    return { v: caps.v, rustc: caps.rustc, backend: caps.backend, wld: caps.wld, env: (caps.env ?? ""), flags: js_at(FLAGS, mode), mode: mode, src: src };
+}
+
+async fn sha256Hex(text: str | Bytes) -> str {
+    let b = (if json_is_str(text) { TextEncoder::new().encode(text) } else { text });
+    let d = (await crypto.subtle.digest("SHA-256", js_as(b, "BufferSource")));
+    return [...bytes_new(d)].map(|x| x.to_radix(16).pad_start(2, "0")).join("");
+}
+
+async fn buildKeyOf(desc: BuildDesc) -> str {
+    sha256Hex(json_stringify(desc))
+}
+
+#[ts(private)]
+const DB_NAME = "nina-diffbuild";
+
+#[ts(private)]
+#[ts(mutable)]
+const dbP: Promise<IDBDatabase>? = null;
+
+#[ts(private)]
+fn db() -> Promise<IDBDatabase> {
+    if dbP == null {
+        dbP = Promise::new(|res, rej| {
+        let r = indexedDB.open(DB_NAME, 1);
+        r.onupgradeneeded = || r.result.createObjectStore("kv");
+        r.onsuccess = || res(r.result);
+        r.onerror = || rej(r.error);
+    });
+    }
+    return dbP;
+}
+
+#[ts(private)]
+async fn kvOp<T>(mode: IDBTransactionMode, op: (IDBObjectStore) -> IDBRequest<T>) -> T {
+    let d = (await db());
+    return Promise::new(|res, rej| {
+        let tx = d.transaction("kv", mode);
+        let q = op(tx.objectStore("kv"));
+        tx.oncomplete = || res(q.result);
+        tx.onerror = || rej(tx.error);
+    });
+}
+
+#[ts(private)]
+fn kvGet(key: str) -> Promise<JsAny?> {
+    js_call_typed(kvOp, "PairRef | undefined", "readonly", |s| s.get(key)).then(|r| (r ?? null))
+}
+
+#[ts(private)]
+fn kvPut(key: str, ref_val: PairRef) -> Promise<()> {
+    kvOp("readwrite", |s| s.put(ref_val, key)).then(|| {
+
+    })
+}
+
+#[ts(private)]
+const idbStore: BuildStore = BuildStore { get: kvGet, put: kvPut };
+
+async fn buildPair(source: str, io: BlobIo, bridgeUrl: str = "/lit-diffbuild", store: BuildStore = idbStore, modeOpt?: BuildMode) -> PairOutcome {
+    let mode: BuildMode = (modeOpt ?? srcMode(source));
+    let caps: BuildCaps = js_as(undefined, "any");
+    ({
+        let r = (await fetch(bridgeUrl));
+        if (not r.ok) {
+            return { error: "bridge answered " + str_of(r.status), noBridge: (r.status == 404) };
+        }
+        caps = (await r.json());
+    }) absolve |_err| {
+        return { error: "no compile bridge on this host", noBridge: true };
+    }
+    if (mode == "native") {
+        ({
+            let r = (await fetch(bridgeUrl, { method: "POST", headers: { "content-type": "application/json" }, body: json_stringify({ v: 1, source: source, mode: "native" }) }));
+            let res = (await r.json());
+            if (not r.ok) {
+                return { error: (res?.error ?? "build failed (" + str_of(r.status) + ")"), log: res?.log };
+            }
+            return { key: res.key, mode: "native", cached: "built", run: (res.run ?? { same: false, firstDiff: null, exit: [null, null], signal: [null, null], lines: 0, ms: [0, 0], stderrTail: ["bridge returned no run verdict", ""] }), log: (res.log ?? "") };
+        }) absolve |e| {
+            return { error: "bridge build failed: " + str_of(e) };
+        }
+    }
+    let src = (await sha256Hex(source));
+    let key = (await buildKeyOf(descriptorOf(caps, mode, src)));
+    let hit = (await store.get(key));
+    if hit {
+        let (llvm, pliron) = (await Promise.all([io.getBlob(hit.llvm), io.getBlob(hit.pliron)]));
+        if (llvm and pliron) {
+            return { key: key, mode: mode, cached: "idb", llvm: llvm, pliron: pliron, log: "cache: idb hit" };
+        }
+    }
+    let res: JsAny = js_as(undefined, "any");
+    ({
+        let r = (await fetch(bridgeUrl, { method: "POST", headers: { "content-type": "application/json" }, body: json_stringify({ v: 1, source: source, mode: mode }) }));
+        res = (await r.json());
+        if (not r.ok) {
+            return { error: (res?.error ?? "build failed (" + str_of(r.status) + ")"), log: res?.log };
+        }
+    }) absolve |e| {
+        return { error: "bridge build failed: " + str_of(e) };
+    }
+    let b64 = |s: str| Uint8Array.from(atob(s), |c| c.char_code_at(0));
+    let (llvm, pliron) = [b64(res.llvm), b64(res.pliron)];
+    let (lh, ph) = (await Promise.all([io.putBlob(llvm), io.putBlob(pliron)]));
+    (await store.put(key, { llvm: lh, pliron: ph, at: date_now(), mode: mode }));
+    return { key: key, mode: mode, cached: "built", llvm: llvm, pliron: pliron, log: (res.log ?? "") };
+}

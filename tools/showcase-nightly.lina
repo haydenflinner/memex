@@ -1,0 +1,417 @@
+/// tools/showcase-nightly.lina — Pure-Mimas nightly showcase runner & supervisor.
+///
+/// Subsumes `tools/showcase-nightly.mjs`. Runs the showcase e2e scripts in
+/// `tools/showcase-list.txt` against `origin/master` in a dedicated worktree
+/// (or `--here` in the current checkout), records `runs.jsonl` and `latest.md`
+/// / `summary.md`, detects newly-failing regressions, and installs/uninstalls
+/// the 04:00 macOS launchd job.
+///
+/// Usage:
+///   tools/showcase-nightly [--here] [--only SCRIPT] [--install | --uninstall]
+
+use std::Path;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+use "lib/cli" as cli;
+
+struct CmdResult {
+    status: int,
+    stdout: str,
+    stderr: str,
+}
+
+struct ShowcaseResult {
+    script: str,
+    status: str,
+    exit_code: int,
+    seconds: int,
+    fails: [str],
+}
+
+fn prefix_slice(s: str, n: int) -> str {
+    let cs = s.chars();
+    let out: [str] = [];
+    let limit = if cs.len() < n { cs.len() } else { n };
+    for i in 0 .. limit {
+        out.push(cs[i]);
+    }
+    out.join("")
+}
+
+fn log_line(msg: str) {
+    print(f"[showcase {time::utc_iso()}] {msg}");
+}
+
+fn json_str(s: str) -> str {
+    parse::to_json(Value::String(s)) absolve |_| f"\"{s}\""
+}
+
+#[scans]
+fn sh_capture(cmd: str, cwd: Path, timeout_ms: int) -> CmdResult {
+    let opts = SpawnOpts::new()
+        .cwd(cwd)
+        .stdin("ignore")
+        .stdout("pipe")
+        .stderr("pipe");
+    let spawn_err = "";
+    let ch = process::spawn("sh", ["-c", cmd], opts) absolve |err| {
+        spawn_err = f"{err}";
+        Child { id = -1 }
+    };
+    if ch.id < 0 {
+        return CmdResult { status = 1, stdout = "", stderr = spawn_err };
+    }
+    let out_lines: [str] = [];
+    let err_lines: [str] = [];
+    let deadline = if timeout_ms > 0 { time::now_ms() + timeout_ms } else { 0 };
+    let code = -1;
+    let done = false;
+    while !done {
+        if deadline > 0 && time::now_ms() >= deadline {
+            ch.kill("SIGKILL") absolve |_| {};
+            err_lines.push(f"timed out after {timeout_ms}ms");
+            code = 124;
+            break;
+        }
+        for ev in process::poll_events([ch], 250) {
+            match ev {
+                ProcEvent::Stdout { id, line } => {
+                    if id == ch.id { out_lines.push(line); }
+                }
+                ProcEvent::Stderr { id, line } => {
+                    if id == ch.id { err_lines.push(line); }
+                }
+                ProcEvent::Exited { id, code: c, signal: _ } => {
+                    if id == ch.id {
+                        code = c ?? 1;
+                        done = true;
+                    }
+                }
+                ProcEvent::Signal { name: _ } => {}
+            }
+        }
+    }
+    CmdResult {
+        status = code,
+        stdout = out_lines.join("\n"),
+        stderr = err_lines.join("\n"),
+    }
+}
+
+fn last_line(s: str) -> str {
+    let lines = s.trim().split("\n");
+    if lines.len() == 0 { return ""; }
+    lines[lines.len() - 1]
+}
+
+fn sanitize_slug(s: str) -> str {
+    s.sed("[^A-Za-z0-9]+", "-")
+}
+
+fn run_step(run_dir: Path, what: str, cmd: str, cwd: Path) -> CmdResult {
+    log_line(what);
+    let r = sh_capture(cmd, cwd, 0);
+    let log_file = run_dir / f"{sanitize_slug(what)}.log";
+    log_file.write_text(f"$ {cmd}\n{r.stdout}\n{r.stderr}\n") absolve |_| {};
+    r
+}
+
+fn result_to_value(r: ShowcaseResult) -> Value {
+    let d: {Value} = dict::new();
+    d["script"] = Value::String(r.script);
+    d["status"] = Value::String(r.status);
+    d["exit"] = Value::Number(r.exit_code.to_float());
+    d["seconds"] = Value::Number(r.seconds.to_float());
+    let fs_arr: [Value] = [];
+    for f in r.fails {
+        fs_arr.push(Value::String(f));
+    }
+    d["fails"] = Value::Array(fs_arr);
+    Value::Object(d)
+}
+
+fn finish_run(
+    here_mode: bool,
+    only: str?,
+    dir: Path,
+    out_dir: Path,
+    run_dir: Path,
+    ready: bool,
+    why: str,
+    commit: str,
+    results: [ShowcaseResult],
+) {
+    let at = time::utc_iso();
+    let entry: {Value} = dict::new();
+    entry["at"] = Value::String(at);
+    entry["dir"] = Value::String(run_dir.to_string());
+    entry["ready"] = Value::Bool(ready);
+    if !ready {
+        entry["why"] = Value::String(why);
+    }
+    if commit != "" {
+        entry["commit"] = Value::String(commit);
+    }
+    let res_vals: [Value] = [];
+    for r in results {
+        res_vals.push(result_to_value(r));
+    }
+    entry["results"] = Value::Array(res_vals);
+
+    let runs_jsonl = out_dir / "runs.jsonl";
+    if !here_mode {
+        let line = parse::to_json(Value::Object(entry)) absolve |_| "{}";
+        runs_jsonl.append_text(line + "\n") absolve |_| {};
+    }
+
+    // Compare against the previous ready run in runs.jsonl to find newly-failing scripts.
+    let prev_status: {str} = dict::new();
+    if runs_jsonl.is_file() {
+        let raw = (runs_jsonl.read_text() absolve |_| "").trim();
+        let lines = raw.split("\n");
+        let idx = lines.len() - 2;
+        while idx >= 0 {
+            let rv = parse::from_json(lines[idx]) absolve |_| Value::Null;
+            if rv.get("ready").bool_or(false) {
+                let prev_arr = rv.get("results").as_array() ?? [];
+                for pr in prev_arr {
+                    let s = pr.get("script").str_or("");
+                    let st = pr.get("status").str_or("");
+                    if s != "" {
+                        prev_status[s] = st;
+                    }
+                }
+                break;
+            }
+            idx -= 1;
+        }
+    }
+
+    let newly: [str] = [];
+    let failing: [str] = [];
+    for r in results {
+        if r.status != "pass" {
+            failing.push(r.script);
+        }
+        if r.status == "fail" && (r.script in prev_status) && prev_status[r.script] == "pass" {
+            newly.push(r.script);
+        }
+    }
+
+    let md_lines: [str] = [f"# Showcase run {at}", ""];
+    if ready {
+        let dirty = if here_mode {
+            sh_capture("git status --porcelain", dir, 10000).stdout.trim() != ""
+        } else {
+            false
+        };
+        let where_txt = if here_mode { f"This checkout ({dir}) at" } else { "origin/master at" };
+        let dirty_txt = if dirty { " plus uncommitted changes" } else { "" };
+        let passed = results.len() - failing.len();
+        md_lines.push(f"{where_txt} `{commit}`{dirty_txt}. {passed} of {results.len()} pass.");
+    } else {
+        md_lines.push(f"Not run: {why}");
+    }
+    md_lines.push("");
+
+    for r in results {
+        let tag = if r.status == "pass" { "pass" } else { f"**{r.status}**" };
+        let sec_txt = if r.seconds > 0 { f" ({r.seconds} s)" } else { "" };
+        let new_txt = if newly.contains(r.script) { " — newly failing" } else { "" };
+        let line = f"- {tag} `{r.script}`{sec_txt}{new_txt}";
+        if r.fails.len() > 0 {
+            let trimmed: [str] = [];
+            for f in r.fails {
+                trimmed.push(f.trim());
+            }
+            line = f"{line}\n  {trimmed.join("\n  ")}";
+        }
+        md_lines.push(line);
+    }
+    md_lines.push("");
+    md_lines.push(f"Logs: {run_dir}");
+    md_lines.push("");
+    let md = md_lines.join("\n");
+
+    let summary_path = if here_mode { run_dir / "summary.md" } else { out_dir / "latest.md" };
+    summary_path.write_text(md) absolve |_| {};
+    print(md);
+
+    let say = if !ready {
+        f"showcase run did not start: {why}"
+    } else if newly.len() > 0 {
+        f"newly failing: {newly.join(", ")}"
+    } else if failing.len() > 0 {
+        f"{failing.len()} showcase(s) failing (as before)"
+    } else {
+        ""
+    };
+    if say != "" && sys::os() == "macos" && only == null && !here_mode {
+        let script_str = f"display notification {json_str(say)} with title \"dsa showcases\"";
+        let _ = process::run("osascript", ["-e", script_str]) absolve |_| "";
+    }
+
+    sys::exit(if ready && failing.len() == 0 { 0 } else { 1 });
+}
+
+fn main() {
+    let here_root = Path::here().parent()!;
+    let home = Path::home() ?? Path("/tmp");
+    let canon = Path(sys::env("DSA_CANON") ?? (home / "code" / "dsa").to_string());
+    let args = sys::args();
+    let p = cli::parse_or_exit(cli::spec("showcase-nightly", "Run the showcase e2e list and report at ~/.dsa-showcase/latest.md", [
+        cli::flag("here", "", "Run in this checkout instead of the nightly worktree"),
+        cli::opt("only", "", "", "Run only the scripts whose name contains this"),
+        cli::flag("install", "", "Install the 04:00 launchd job"),
+        cli::flag("uninstall", "", "Remove the launchd job"),
+    ]), args);
+    let here_mode = p.bool("here");
+    let dir = if here_mode {
+        here_root
+    } else {
+        Path(sys::env("DSA_SHOWCASE_DIR") ?? (home / "orca" / "workspaces" / "dsa" / "showcase-nightly").to_string())
+    };
+    let out_dir = Path(sys::env("DSA_SHOWCASE_OUT") ?? (home / ".dsa-showcase").to_string());
+    let label = "com.dsa.showcase-nightly";
+    let only = p.maybe("only");
+
+    // ── install / uninstall launchd job ─────────────────────────────────────
+    if p.bool("install") || p.bool("uninstall") {
+        let plist = home / "Library" / "LaunchAgents" / f"{label}.plist";
+        let _ = process::run("launchctl", ["unload", plist.to_string()]) absolve |_| "";
+        if p.bool("uninstall") {
+            plist.remove() absolve |_| {};
+            log_line(f"uninstalled {label}");
+            return;
+        }
+        out_dir.mkdir()!;
+        let path_env = [
+            "/opt/homebrew/bin",
+            (home / ".cargo" / "bin").to_string(),
+            "/opt/homebrew/opt/llvm/bin",
+            "/opt/local/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ].join(":");
+        let sh_cmd = f"f={dir}/tools/showcase-nightly; [ -x \"$f\" ] || f={canon}/tools/showcase-nightly; exec \"$f\"";
+        let xml = f"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>{label}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/bin/sh</string><string>-c</string>\n    <string>{sh_cmd}</string>\n  </array>\n  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>\n  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path_env}</string></dict>\n  <key>StandardOutPath</key><string>{out_dir / "launchd.log"}</string>\n  <key>StandardErrorPath</key><string>{out_dir / "launchd.log"}</string>\n</dict>\n</plist>\n";
+        plist.parent()!.mkdir()!;
+        plist.write_text(xml)!;
+        let rc = process::run_attached("launchctl", ["load", plist.to_string()]) absolve |_| 1;
+        if rc == 0 {
+            log_line(f"installed {label}: every day at 04:00, results in {out_dir}");
+        } else {
+            log_line("launchctl load failed");
+        }
+        sys::exit(rc);
+    }
+
+    // ── 1. worktree at origin/master ────────────────────────────────────────
+    out_dir.mkdir()!;
+    let stamp = prefix_slice(time::utc_iso().sed("[:.]", "-"), 19);
+    let run_dir = out_dir / (if here_mode { f"here-{stamp}" } else { stamp });
+    run_dir.mkdir()!;
+
+    if !here_mode && !(dir / ".git").exists() {
+        let r = run_step(
+            run_dir,
+            "create the worktree",
+            f"git -C {json_str(canon.to_string())} fetch -q origin master && git -C {json_str(canon.to_string())} worktree add --detach {json_str(dir.to_string())} origin/master",
+            canon,
+        );
+        if r.status != 0 {
+            finish_run(here_mode, only, dir, out_dir, run_dir, false, f"could not create {dir}: {last_line(r.stderr)}", "", []);
+        }
+        let s = run_step(run_dir, "setup-worktree", "./setup-worktree.sh", dir);
+        if s.status != 0 {
+            finish_run(here_mode, only, dir, out_dir, run_dir, false, "setup-worktree.sh failed", "", []);
+        }
+    }
+    if !here_mode {
+        let up = run_step(
+            run_dir,
+            "update to origin/master",
+            "git fetch -q origin master && git checkout -q --detach -f origin/master && git submodule update -q --init",
+            dir,
+        );
+        if up.status != 0 {
+            finish_run(here_mode, only, dir, out_dir, run_dir, false, f"update failed: {last_line(up.stderr)}", "", []);
+        }
+    }
+    let commit = sh_capture("git rev-parse --short HEAD", dir, 10000).stdout.trim();
+
+    // ── 2. doctor gate ──────────────────────────────────────────────────────
+    if !here_mode {
+        let _ = run_step(run_dir, "doctor --fix", "tools/doctor --fix", dir);
+    }
+    let doc = sh_capture("tools/doctor --json", dir, 60000);
+    let doc_json = parse::from_json(doc.stdout) absolve |_| Value::Null;
+    let blockers: [str] = [];
+    for item in (doc_json.get("results").as_array() ?? []) {
+        if item.get("level").str_or("") == "fail" && item.get("area").str_or("") != "machine" {
+            blockers.push(item.get("what").str_or("unknown"));
+        }
+    }
+    if blockers.len() > 0 {
+        finish_run(here_mode, only, dir, out_dir, run_dir, false, f"doctor: {blockers.join("; ")}", commit, []);
+    }
+
+    // ── 3. run showcases ────────────────────────────────────────────────────
+    let list_lines = (dir / "tools" / "showcase-list.txt").lines() absolve |_| [];
+    let list = list_lines
+        .each(|l| l.trim())
+        .where(|l| l != "" && !l.starts_with("#"))
+        .where(|l| match only {
+            null => true,
+            want => l == want!,
+        });
+
+    let results: [ShowcaseResult] = [];
+    let web_dir = dir / "host" / "web";
+    for script in list {
+        let script_path = web_dir / "e2e" / script;
+        if !script_path.exists() {
+            results.push(ShowcaseResult { script = script, status = "missing", exit_code = -1, seconds = 0, fails = [] });
+            continue;
+        }
+        log_line(f"run {script}");
+        let t0 = time::now_ms();
+        let cmd = if script.ends_with(".lina") {
+            f"../../tools/build-lock ../../tools/lina run e2e/{script}"
+        } else {
+            f"LIT_WASM_REBUILD=0 ../../tools/build-lock node e2e/{script}"
+        };
+        let r = sh_capture(cmd, web_dir, 45 * 60 * 1000);
+        let combined = f"{r.stdout}\n{r.stderr}";
+        (run_dir / f"{script}.log").write_text(combined) absolve |_| {};
+        let fails = combined.lines().grep("\\bFAIL\\b").slice(0, 5);
+        let status = if r.status == 0 {
+            "pass"
+        } else if r.status == 75 {
+            "not run (build-lock: low memory or disk)"
+        } else if r.status == 124 {
+            "timed out (build-lock hold limit)"
+        } else {
+            "fail"
+        };
+        let secs = (time::now_ms() - t0 + 500) div 1000;
+        results.push(ShowcaseResult { script = script, status = status, exit_code = r.status, seconds = secs, fails = fails });
+    }
+
+    // ── 4. prune target & finish ────────────────────────────────────────────
+    if !here_mode {
+        let _ = run_step(run_dir, "prune target", "tools/build-lock tools/target-prune --keep 1 host/target mimas/target", dir);
+    }
+    finish_run(here_mode, only, dir, out_dir, run_dir, true, "", commit, results);
+}
+
+main();

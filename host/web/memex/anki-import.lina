@@ -1,0 +1,459 @@
+/// Anki .apkg importer and Nina .memex deck exporter (browser- and Node-safe).
+/// Adapted from the client-side parser scouted in ~/code/coop/apkg.js.
+/// Supports all four Anki export formats:
+///   1. Anki <= 2.0        (collection.anki2, JSON decks/models in `col`)
+///   2. Anki 2.1 - 2.1.44  (collection.anki21, JSON decks/models in `col`)
+///   3. Anki 2.1.45 - 2.1.49 (collection.anki21, separate `decks` & `fields` tables)
+///   4. Anki 2.1.50+ / 23+ (collection.anki21b zstd-compressed SQLite + zstd protobuf media map)
+/// Uses host/web's existing `fflate` and `@bokuweb/zstd-wasm` dependencies and accepts
+/// a pluggable SQLite opener (e.g. Node 26's built-in `node:sqlite` or browser `sql.js`).
+
+#[ts(import, "fflate")]
+fn gunzipSync(_p0: Bytes) -> Bytes { bytes_new(0) }
+
+#[ts(import, "fflate")]
+fn unzipSync(_p0: Bytes, _p1: JsAny | Undef) -> {Bytes} { {} }
+
+#[ts(import, "@bokuweb/zstd-wasm", "decompress")]
+fn zstdWasmDecompress(_p0: Bytes, _p1: JsAny | Undef) -> Bytes { bytes_new(0) }
+
+#[ts(import, "@bokuweb/zstd-wasm", "init")]
+fn initZstdWasm() -> Promise<()> { null }
+
+#[ts(private)]
+struct ReadProtoVarintT1 {
+    value: float,
+    offset: float,
+}
+
+#[ts(private)]
+struct AnonValT2 {
+    front: str,
+    back: str,
+    tags: [str],
+}
+
+struct SqliteDb {
+    query: (str) -> [[Json]],
+    close: () -> (),
+}
+
+type SqliteOpener = (Bytes) -> SqliteDb | Promise<SqliteDb>;
+
+struct AnkiCard {
+    id: str,
+    front: str,
+    back: str,
+    rawFront: str,
+    rawBack: str,
+    tags: [str],
+    due: float,
+    interval: float,
+    ease: float,
+    fibStage: float,
+    imageName: str?,
+}
+
+struct AnkiDeck {
+    id: str,
+    name: str,
+    cards: [AnkiCard],
+    mediaBytesByName: {Bytes},
+}
+
+#[ts(optional, limit, dailySec, tableName)]
+struct ExportLitOptions {
+    /// Maximum cards to include in the emitted page (default 40).
+    limit: float?,
+    /// Daily recall time limit in seconds (default 10).
+    dailySec: float?,
+    /// Table identifier for the emitted data card (default "imported_cards").
+    tableName: str?,
+}
+
+#[ts(private)]
+const FIB_INTERVALS = js_as([
+    1,
+    2,
+    3,
+    5,
+    8,
+    13,
+    21,
+    34,
+    55,
+    89,
+    144,
+    233,
+], "const");
+
+fn fibInterval(stage: float) -> float {
+    let idx = (0).max(((FIB_INTERVALS.len() - 1)).min((stage).trunc()));
+    return js_at(FIB_INTERVALS, idx);
+}
+
+fn ankiIntervalToFibStage(ivlDays: float) -> float {
+    if ((not (ivlDays).is_finite()) or (ivlDays <= 1)) {
+        return 0;
+    }
+    let best = 0;
+    for s in 0..FIB_INTERVALS.len() {
+        if (js_at(FIB_INTERVALS, s) <= ivlDays) {
+            best = s;
+        }
+    }
+    return best;
+}
+
+fn isZstdFrame(u8: Bytes) -> bool {
+    return (((((u8.len() >= 4) and (js_at(u8, 0) == 40)) and (js_at(u8, 1) == 181)) and (js_at(u8, 2) == 47)) and (js_at(u8, 3) == 253));
+}
+
+#[ts(private)]
+fn isGzipFrame(u8: Bytes) -> bool {
+    return (((u8.len() >= 2) and (js_at(u8, 0) == 31)) and (js_at(u8, 1) == 139));
+}
+
+#[ts(private)]
+#[ts(mutable)]
+const zstdReady: Promise<()>? = null;
+
+#[ts(private)]
+async fn ensureZstd() -> (Bytes) -> Bytes {
+    if (not zstdReady) {
+        zstdReady = initZstdWasm();
+    }
+    (await zstdReady);
+    return |buf: Bytes| {
+        let sizes = [(1024 * 1024), ((4 * 1024) * 1024), ((16 * 1024) * 1024), ((64 * 1024) * 1024)];
+        let lastErr: Json = js_as(undefined, "any");
+        for defaultHeapSize in sizes {
+            ({
+                return zstdWasmDecompress(buf, { defaultHeapSize: defaultHeapSize });
+            }) absolve |err| {
+                lastErr = err;
+                if (not str_of(err).contains("-70")) {
+                    raise err;
+                }
+            }
+        }
+        raise lastErr;
+    };
+}
+
+fn extractFirstImgSrc(html_val: str) -> str? {
+    if (not html_val) {
+        return null;
+    }
+    let m = (js_match(html_val, re"/<img[^>]+src\\s*=\\s*[\"']([^\"']+)[\"']/i") or js_match(html_val, re"/<img[^>]+src\\s*=\\s*([^\\s>]+)/i"));
+    if (not m?.[1]) {
+        return null;
+    }
+    return js_at(m, 1).replace(re"/&amp;/g", "&").replace(re"/&quot;/g", "\"").trim();
+}
+
+fn stripHtml(html_val: str) -> str {
+    if (not html_val) {
+        return "";
+    }
+    return html_val.replace(re"/<br\\s*\\/?>/gi", " ").replace(re"/<\\/(div|p|li|tr)>/gi", " ").replace(re"/<[^>]+>/g", "").replace(re"/&nbsp;/gi", " ").replace(re"/&amp;/gi", "&").replace(re"/&lt;/gi", "<").replace(re"/&gt;/gi", ">").replace(re"/&quot;/gi", "\"").replace(re"/&#39;/gi", "'").replace(re"/\\s+/g", " ").trim();
+}
+
+#[ts(private)]
+fn trimBom(s: str) -> str {
+    return (if (s and (s.char_code_at(0) == 65279)) { s.slice(1) } else { s });
+}
+
+#[ts(private)]
+fn readProtoVarint(buf: Bytes, offset: float) -> ReadProtoVarintT1 {
+    let shift = 0;
+    let n = 0;
+    let o = offset;
+    {
+        let i = 0;
+        while ((i < 10) and (o < buf.len())) {
+            let b = js_at(buf, ({ let __p1 = o; o += 1; __p1 }));
+            n = (n | (((b & 127)) << shift));
+            if (((b & 128)) == 0) {
+                return { value: ushr(n, 0), offset: o };
+            }
+            shift += 7;
+            i += 1;
+        }
+    }
+    raise error_new("invalid protobuf varint");
+}
+
+#[ts(private)]
+fn skipProtoField(buf: Bytes, offset: float, wire: float) -> float {
+    if (wire == 0) {
+        return readProtoVarint(buf, offset).offset;
+    }
+    if (wire == 1) {
+        return (offset + 8);
+    }
+    if (wire == 2) {
+        let len = readProtoVarint(buf, offset);
+        return (len.offset + len.value);
+    }
+    if (wire == 5) {
+        return (offset + 4);
+    }
+    raise error_new("unsupported protobuf wire type " + str_of(wire));
+}
+
+#[ts(private)]
+fn parseMediaEntryName(buf: Bytes) -> str {
+    let dec = TextDecoder::new("utf-8", { fatal: false });
+    let name = "";
+    let o = 0;
+    while (o < buf.len()) {
+        let tr = readProtoVarint(buf, o);
+        o = tr.offset;
+        let fieldNum = ushr(tr.value, 3);
+        let wire = (tr.value & 7);
+        if ((fieldNum == 1) and (wire == 2)) {
+            let lr = readProtoVarint(buf, o);
+            o = lr.offset;
+            name = dec.decode(buf.subarray(o, (o + lr.value)));
+            o += lr.value;
+        } else {
+            o = skipProtoField(buf, o, wire);
+        }
+    }
+    return name;
+}
+
+fn decodeMediaEntriesProtobuf(payload: Bytes) -> [str] {
+    ({
+        let names: [str] = [];
+        let o = 0;
+        while (o < payload.len()) {
+            let tr = readProtoVarint(payload, o);
+            o = tr.offset;
+            let fieldNum = ushr(tr.value, 3);
+            let wire = (tr.value & 7);
+            if ((fieldNum != 1) or (wire != 2)) {
+                o = skipProtoField(payload, o, wire);
+                continue;
+            }
+            let lr = readProtoVarint(payload, o);
+            o = lr.offset;
+            let sub = payload.subarray(o, (o + lr.value));
+            o += lr.value;
+            let n = parseMediaEntryName(sub);
+            if n {
+                names.push(n);
+            }
+        }
+        return names;
+    }) absolve |_err| {
+        return [];
+    }
+}
+
+#[ts(private)]
+fn extractMediaFromZipFiles(files: {Bytes}, zstdDecompress: (Bytes) -> Bytes) -> {Bytes} {
+    let raw = js_at(files, "media");
+    if ((not raw) or (raw.len() == 0)) {
+        return Object.create(null);
+    }
+    let payload = raw;
+    if isZstdFrame(raw) {
+        payload = zstdDecompress(raw);
+    } else if isGzipFrame(raw) {
+        payload = gunzipSync(raw);
+    }
+    let out: {Bytes} = Object.create(null);
+    let register = |fname: str, entryBytes: Bytes| {
+        let decoded = (if isZstdFrame(entryBytes) { zstdDecompress(entryBytes) } else { entryBytes });
+        out[fname] = decoded;
+        let base = fname.replace(re"/^.*[/\\\\]/", "");
+        if (base and (base != fname)) {
+            out[base] = decoded;
+        }
+    };
+    let text = trimBom(TextDecoder::new("utf-8", { fatal: false }).decode(payload)).trim();
+    let jsonMap: {Json}? = null;
+    if text.starts_with("{") {
+        ({
+            let parsed = json_parse(text);
+            if ((parsed and (js_typeof(parsed) == "object")) and (not json_is_arr(parsed))) {
+                jsonMap = js_as(parsed, "Record<string, unknown>");
+            }
+        }) absolve |_err| {
+            jsonMap = null;
+        }
+    }
+    if jsonMap {
+        for (num, fname) in obj_entries(jsonMap) {
+            if (not json_is_str(fname)) {
+                continue;
+            }
+            let bytes = js_at(files, num);
+            if bytes {
+                register(fname, bytes);
+            }
+        }
+    } else {
+        let names = decodeMediaEntriesProtobuf(payload);
+        for i in 0..names.len() {
+            let bytes = js_at(files, str_of(i));
+            if bytes {
+                register(js_at(names, i), bytes);
+            }
+        }
+    }
+    return out;
+}
+
+async fn parseApkgBytes(apkgBytes: Bytes, openSqlite: SqliteOpener) -> [AnkiDeck] {
+    let files = unzipSync(apkgBytes);
+    let needsZstd = (bool_of(js_at(files, "collection.anki21b")) or ((if js_at(files, "media") { isZstdFrame(js_at(files, "media")) } else { false })));
+    let zstdDecompress = (if needsZstd { (await ensureZstd()) } else { |b: Bytes| b });
+    let mediaBytesByName = extractMediaFromZipFiles(files, zstdDecompress);
+    let candidates = ["collection.anki21b", "collection.anki21", "collection.anki2"];
+    let bestDb: SqliteDb? = null;
+    let bestCount = -1;
+    for name in candidates {
+        let raw = js_at(files, name);
+        if (not raw) {
+            continue;
+        }
+        ({
+            let rawDb = (if ((name == "collection.anki21b") or isZstdFrame(raw)) { zstdDecompress(raw) } else { raw });
+            let dbBytes = bytes_new(rawDb);
+            if ((dbBytes.len() >= 20) and (js_at(dbBytes, 18) == 2)) {
+                dbBytes[18] = 1;
+            }
+            if ((dbBytes.len() >= 20) and (js_at(dbBytes, 19) == 2)) {
+                dbBytes[19] = 1;
+            }
+            let db = (await openSqlite(dbBytes));
+            let countRows = db.query("SELECT COUNT(*) FROM notes");
+            let count = num_of((js_at(countRows, 0)?.[0] ?? 0));
+            if (count > bestCount) {
+                bestDb?.close();
+                bestDb = db;
+                bestCount = count;
+            } else {
+                db.close();
+            }
+        }) absolve |_err| {
+
+        }
+    }
+    if (not bestDb) {
+        raise error_new("No readable collection database found in .apkg");
+    }
+    js_finally(|| {
+        let tableNames = bestDb.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").map(|r| str_of(js_at(r, 0)));
+        let deckMap: {str} = dict::new();
+        if tableNames.contains("decks") {
+            for (id, name) in bestDb.query("SELECT id, name FROM decks") {
+                deckMap[str_of(id)] = str_of(name).replace(re"/\\x1f/g", " :: ");
+            }
+        }
+        if (obj_keys(deckMap).len() == 0) {
+            let colRows = bestDb.query("SELECT decks FROM col LIMIT 1");
+            if ((colRows.len() > 0) and js_at(js_at(colRows, 0), 0)) {
+                let parsed = js_as(json_parse(str_of(js_at(js_at(colRows, 0), 0))), "Record<string, { name?: string } | string>");
+                for (id, deck) in obj_entries(parsed) {
+                    deckMap[id] = (if ((js_typeof(deck) == "object") and deck) { str_of((deck.name ?? id)) } else { str_of(deck) });
+                }
+            }
+        }
+        if (obj_keys(deckMap).len() == 0) {
+            raise error_new("Could not find any decks in this .apkg file");
+        }
+        let noteMap: {AnonValT2} = dict::new();
+        for (id, flds, tags) in bestDb.query("SELECT id, flds, tags FROM notes") {
+            let fields = str_of((flds ?? "")).split("\u{1f}");
+            noteMap[str_of(id)] = { front: (js_at(fields, 0) ?? ""), back: (js_at(fields, 1) ?? ""), tags: str_of((tags ?? "")).trim().split(re"/\\s+/").filter(Boolean) };
+        }
+        let deckCards: {[AnkiCard]} = dict::new();
+        for (id, nid, did, odid, due, ivl, factor) in bestDb.query("SELECT id, nid, did, odid, due, ivl, factor FROM cards") {
+            let note = js_at(noteMap, str_of(nid));
+            if (not note) {
+                continue;
+            }
+            let origDid = num_of((odid ?? 0));
+            let deckId = str_of((if (origDid > 0) { origDid } else { did }));
+            if (not js_at(deckCards, deckId)) {
+                deckCards[deckId] = [];
+            }
+            let interval = (0).max(num_of((ivl ?? 0)));
+            let rawFront = note.front;
+            let rawBack = note.back;
+            js_at(deckCards, deckId).push({ id: str_of(id), front: stripHtml(rawFront), back: stripHtml(rawBack), rawFront: rawFront, rawBack: rawBack, tags: note.tags, due: num_of((due ?? 0)), interval: interval, ease: (num_of((factor ?? 2500)) / 1000), fibStage: ankiIntervalToFibStage(interval), imageName: (extractFirstImgSrc(rawFront) ?? extractFirstImgSrc(rawBack)) });
+        }
+        let decks: [AnkiDeck] = [];
+        for (id, name) in obj_entries(deckMap) {
+            let cards = (js_at(deckCards, id) ?? []);
+            if (((id == "1") and (name == "Default")) and (cards.len() == 0)) {
+                continue;
+            }
+            decks.push({ id: id, name: name, cards: cards, mediaBytesByName: mediaBytesByName });
+        }
+        for (id, cards) in obj_entries(deckCards) {
+            if (not js_at(deckMap, id)) {
+                decks.push({ id: id, name: "Deck " + id, cards: cards, mediaBytesByName: mediaBytesByName });
+            }
+        }
+        decks.sort_in_place(|a, b| (b.cards.len() - a.cards.len()));
+        return decks;
+    }, || {
+        bestDb.close();
+    });
+}
+
+#[ts(private)]
+fn csvCell(val: str) -> str {
+    let clean = val.replace(re"/\\r?\\n/g", " ").trim();
+    if (clean.contains(",") or clean.contains("\"")) {
+        return "\"" + clean.replace(re"/\"/g", "\"\"") + "\"";
+    }
+    return clean;
+}
+
+#[ts(private)]
+const DEFAULT_LOCI = [
+    "porch",
+    "coffee",
+    "bridge",
+    "library",
+    "park",
+    "bookshop",
+    "fountain",
+    "overlook",
+];
+
+fn exportDeckToNinaLit(deck: AnkiDeck, opts: ExportLitOptions = ExportLitOptions { limit: null, dailySec: null, tableName: null }) -> str {
+    let limit = (1).max((opts.limit ?? 40));
+    let dailySec = (5).max((opts.dailySec ?? 10));
+    let tableName = (opts.tableName ?? "imported_cards");
+    let selected = deck.cards.slice(0, limit);
+    let safeTitle = (deck.name.replace(re"/[\\[\\]#]/g", "").trim() or "Imported Anki Deck");
+    let rows: [str] = ["id,title,prompt,answer,insight,diagram,stage,due_day,base_sec,locus_id"];
+    selected.for_each(|c, i| {
+        let shortTitle = ((c.front or "Card " + str_of((i + 1)))).slice(0, 32);
+        let prompt = ((c.front or "(image card)")).slice(0, 140);
+        let answer = ((c.back or "(see original note)")).slice(0, 140);
+        let insight = (if (c.tags.len() > 0) { "Tags: " + c.tags.slice(0, 3).join(", ") + " (Anki ivl " + str_of(c.interval) + "d)" } else { "Imported from Anki with " + str_of(c.interval) + "d credit" });
+        let dueDay = (1 + ((i / 2)).floor());
+        let locus = js_at(DEFAULT_LOCI, (i mod DEFAULT_LOCI.len()));
+        rows.push([
+            csvCell("anki-" + str_of((i + 1))),
+            csvCell(shortTitle),
+            csvCell(prompt),
+            csvCell(answer),
+            csvCell(insight),
+            "table",
+            str_of(c.fibStage),
+            str_of(dueDay),
+            "6",
+            locus,
+        ].join(","));
+    });
+    return "#align(center)[\n  #text(size: 20pt, weight: \"bold\")[" + safeTitle + "]\n  #v(2pt)\n  #text(size: 13pt)[imported from Anki onto Nina's ten-second Fibonacci cadence]\n]\n#v(2pt)\n#rect(width: 100%, height: 1.2pt, fill: luma(60))\n\nThis deck was imported from Anki into Nina. Existing card intervals carry over as Fibonacci stage credit, and overdue debt starts clean at " + str_of(dailySec) + " seconds a day.\n\n```data\n" + tableName + "\n" + rows.join("\n") + "\n```\n\n```mimas\nuse \"spaced-kit\";\n\nstruct ImportedRow {\n    id: str,\n    title: str,\n    prompt: str,\n    answer: str,\n    insight: str,\n    diagram: str,\n    stage: int,\n    due_day: int,\n    base_sec: int,\n    locus_id: str,\n}\n\nlet imp_rows: [ImportedRow] = data(\"" + tableName + "\")!.rows()!\nlet imp_loci = default_palace_loci()\nlet imp_cards: [ReviewCard] = []\nfor r in imp_rows {\n    imp_cards.push(make_card(\n        r.id, \"anki\", r.title, r.prompt, r.answer, r.insight,\n        r.diagram, r.stage, r.due_day, r.base_sec, r.locus_id,\n    ));\n}\n\nlet imp_count = imp_cards.len()\nlet imp_day1 = select_daily_queue(imp_cards, 1, " + str_of(dailySec) + ")\nlet imp_day1_sec = queue_seconds(imp_cards, imp_day1)\n\ncheck imp_count == " + str_of(selected.len()) + "\ncheck imp_day1.len() >= 1\ncheck imp_day1_sec <= " + str_of(dailySec) + "\n\nlet live_imported = make_review_deck(\"" + safeTitle.replace(re"/\"/g", "'") + "\", imp_cards, imp_loci, " + str_of(dailySec) + ")\nfn live_imported_deck() -> [Img] { live_imported.draw() }\n```\n\nLoaded *#m.imp_count* imported cards. Day 1 queues *#m.imp_day1.len()* card(s) taking *#m.imp_day1_sec* seconds.\n";
+}

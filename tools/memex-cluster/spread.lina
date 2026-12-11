@@ -1,0 +1,1073 @@
+/// tools/memex-cluster/spread.lina — run a build or test plan across machines.
+///
+///     tools/lina run tools/memex-cluster/spread.lina -- probe
+///     tools/lina run tools/memex-cluster/spread.lina -- plan-corpus --out PLAN.json
+///     tools/lina run tools/memex-cluster/spread.lina -- run PLAN.json [--nodes local,big-vps]
+///     tools/lina run tools/memex-cluster/spread.lina -- harness
+///     tools/lina run tools/memex-cluster/spread.lina -- --self-test
+///
+/// This file decides nothing. Every decision (what is stale, which keys may
+/// run at once, which node takes a key, when a lease ends, when work stops)
+/// comes from `step` in tools/lib/dice_cluster.lina. This shell does three
+/// things. It turns the world into events: file hashes become `Input`, a
+/// process exit becomes `Done`, the clock becomes `Tick` and `Heartbeat`. It
+/// performs effects: `Run` starts a process here or through ssh, `Stop`
+/// sends SIGTERM to that process group on its machine. And it writes each
+/// event to `events.ndjson` before it applies it, so the next run replays
+/// the log and starts with every trace the last run made.
+///
+/// A plan is JSON: `tasks` (key, cmd, deps, inputs, needs, outs) and `want`.
+/// In a `cmd`, `$LINA` is the node's Lina binary, `$OUT` the task's output
+/// directory, `$SHA256` the node's checksum program and `$MANIFEST` the
+/// list of input hashes this run sent to the node. A task with no `outs`
+/// has the value "ok": its value is the verdict. A task with `outs` has the
+/// BLAKE3 of those files as its value, and the bytes go to the cache's
+/// content store, also from a remote node.
+///
+/// Two coordinators that share a cache directory never run one action
+/// twice at once. The first takes `claims/<action digest>.lock` (a kernel
+/// lock that ends with its holder), the second waits for
+/// `results/<action digest>.json` and uses it.
+// r[impl cluster.spread.shell]
+// r[impl cluster.spread.claim]
+// r[verify cluster.spread.shell]
+// r[verify cluster.spread.claim]
+
+use "../lib/dice_cluster";
+use "../lib/dice_wire";
+use "../lib/json";
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::fs::FileLock;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+/// A machine this shell can start a process on. `transport` is local or
+/// ssh. `root` is the directory the plan's paths are relative to there.
+struct Exec { id: str, transport: str, host: str, root: str, lina: str, caps: [str], slots: int, os: str }
+
+struct PlanTask { key: str, cmd: str, deps: [str], inputs: [str], needs: [str], outs: [str] }
+
+struct Plan { name: str, tasks: [PlanTask], want: [str] }
+
+/// A process that runs one key on one node.
+struct Job { key: str, node: str, child: Child, log: str, started: int, attempt: int, fp: str, lock: FileLock, stopping: bool }
+
+/// A key another coordinator runs right now: wait for its result.
+struct Foreign { key: str, node: str, cmd: str, attempt: int, fp: str, since: int }
+
+struct Row { key: str, node: str, start: int, end: int, ok: bool, how: str }
+
+struct Session {
+    st: Cluster, plan: Plan, execs: {Exec}, repo: str, dir: str, cache: str,
+    t0: int, base: int, last_beat: int, quiet: bool,
+    jobs: [Job], foreign: [Foreign], inbox: [Event], rows: [Row],
+    notices: {str}, via: {str}, alive: {bool}, outs: {[str]},
+    events: int, fetched: int, attached: int, shared: int, stops: int, seq: int,
+}
+
+struct Summary { ok: bool, makespan: int, sum_ms: int, runs: int, verified: int, fetched: int, attached: int, shared: int, stops: int, events: int, by_node: {int}, busy: {int} }
+
+// ── small pure helpers ────────────────────────────────────────────────
+
+fn dir_of(path: str) -> str {
+    let parts = path.split("/");
+    parts.slice(0, parts.len() - 1).join("/")
+}
+
+/// A key as a file name: letters, digits, `.`, `-` and `_` stay.
+fn slug(key: str) -> str {
+    key.sed("[^A-Za-z0-9._-]", "_")
+}
+
+check slug("suite:dice core@big-vps") == "suite_dice_core_big-vps"
+
+/// A string as one word of a POSIX shell command.
+fn q(s: str) -> str {
+    "'" + s.replace("'", "'\\''") + "'"
+}
+
+check q("a b") == "'a b'"
+check q("it's") == "'it'\\''s'"
+
+/// `a/b/../c/./d` as `a/c/d`.
+fn norm(path: str) -> str {
+    let out: [str] = [];
+    for seg in path.split("/") {
+        if seg == "" || seg == "." { continue; }
+        if seg == ".." { if out.len() > 0 { out.pop(); } continue; }
+        out.push(seg);
+    }
+    out.join("/")
+}
+
+check norm("tools/memex-cluster/../lib/./dice_cluster.lina") == "tools/lib/dice_cluster.lina"
+
+/// The files a Lina source names with `use "path";`, relative to the repo.
+fn uses_in(path: str, text: str) -> [str] {
+    let out: [str] = [];
+    for line in text.lines() {
+        let l = line.trim();
+        if !l.starts_with("use \"") { continue; }
+        let name = l.split("\"")[1];
+        let rel = norm(dir_of(path) + "/" + name);
+        out.push(if rel.ends_with(".lina") || rel.ends_with(".memex") { rel } else { rel + ".lina" });
+    }
+    out
+}
+
+check uses_in("tools/memex-cluster/spread.lina", "use \"../lib/json\";\nuse std::fs;\n  use \"wire\";") == ["tools/lib/json.lina", "tools/memex-cluster/wire.lina"]
+
+/// The ssh options every call uses: no prompt, a short connect wait, and
+/// one shared connection for each host so a task costs no new handshake.
+fn ssh_opts() -> [str] {
+    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/memex-spread-%C", "-o", "ControlPersist=120"]
+}
+
+fn ssh_line() -> str { ssh_opts().join(" ") }
+
+fn s_list(v: Value) -> [str] {
+    let out: [str] = [];
+    match v.as_array() {
+        null => {},
+        xs? => { for x in xs { out.push(x.str_or("")); } },
+    }
+    out
+}
+
+fn plan_of(v: Value) -> Plan {
+    let tasks: [PlanTask] = [];
+    match v.get("tasks").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                tasks.push(PlanTask { key: t.get("key").str_or(""), cmd: t.get("cmd").str_or(""), deps: s_list(t.get("deps")), inputs: s_list(t.get("inputs")), needs: s_list(t.get("needs")), outs: s_list(t.get("outs")) });
+            }
+        },
+    }
+    Plan { name: v.get("name").str_or("plan"), tasks, want: s_list(v.get("want")) }
+}
+
+fn execs_of(v: Value) -> [Exec] {
+    let out: [Exec] = [];
+    match v.get("nodes").as_array() {
+        null => {},
+        ns? => {
+            for n in ns {
+                out.push(Exec { id: n.get("id").str_or(""), transport: n.get("transport").str_or("local"), host: n.get("host").str_or(""), root: n.get("root").str_or("."), lina: n.get("lina").str_or(""), caps: s_list(n.get("caps")), slots: n.get("slots").int_or(1), os: n.get("os").str_or("") });
+            }
+        },
+    }
+    out
+}
+
+check plan_of(parse::from_json("{\"name\":\"p\",\"tasks\":[{\"key\":\"a\",\"cmd\":\"true\",\"inputs\":[\"x\"]}],\"want\":[\"a\"]}")!).tasks[0].inputs == ["x"]
+check execs_of(parse::from_json("{\"nodes\":[{\"id\":\"n\",\"slots\":3,\"caps\":[\"lina\"]}]}")!)[0].slots == 3
+
+/// The command text a node runs: the plan's words with the node's own
+/// program paths in them.
+fn expand(cmd: str, ex: Exec, out_dir: str, manifest: str) -> str {
+    let sha = if ex.os == "Darwin" { "shasum -a 256" } else { "sha256sum" };
+    cmd.replace("$LINA", ex.lina).replace("$OUT", out_dir).replace("$SHA256", sha).replace("$MANIFEST", manifest)
+}
+
+check expand("$LINA check a && $SHA256 -c $MANIFEST > $OUT/r", Exec { id: "n", transport: "ssh", host: "h", root: "/r", lina: "/bin/lina", caps: [], slots: 1, os: "Linux" }, ".spread/out/k", ".spread/m") == "/bin/lina check a && sha256sum -c .spread/m > .spread/out/k/r"
+
+/// A node's lease, in ms. A core that replays a log must use the same value.
+const LEASE_MS = 10000
+
+// ── the session ───────────────────────────────────────────────────────
+
+fn now(s: Session) -> int { s.base + (time::now_ms() - s.t0) }
+
+fn say(s: Session, line: str) {
+    if !s.quiet { print(f"[spread {now(s) - s.base} ms] {line}"); }
+}
+
+/// Log the event, apply it, perform what follows. Only the main loop and
+/// the setup call this; a process exit goes to the inbox first.
+#[scans]
+fn tell(s: Session, ev: Event) {
+    fs::append_bytes(s.dir + "/events.ndjson", bytes::from_utf8(event_json(ev) + "\n")) absolve |_| {};
+    s.events += 1;
+    let (_st, fx) = step(s.st, ev);
+    for e in fx { perform(s, e); }
+}
+
+fn out_dir(s: Session, ex: Exec, key: str) -> str {
+    if ex.transport == "local" { f"{s.dir}/out/{slug(key)}" } else { f".spread/out/{slug(key)}" }
+}
+
+fn manifest_path(s: Session, ex: Exec) -> str {
+    if ex.transport == "local" { s.dir + "/manifest.sha256" } else { ".spread/manifest.sha256" }
+}
+
+fn no_lock() -> FileLock { FileLock { id = -1 } }
+
+/// The result another coordinator left for an action, `null` when none.
+fn shared_result(s: Session, fp: str) -> Value {
+    let text = fs::read(f"{s.cache}/results/{fp}.json") absolve |_| "";
+    if text == "" { return Value::Null; }
+    parse::from_json(text) absolve |_| Value::Null
+}
+
+#[scans]
+fn launch(s: Session, key: str, node: str, cmd: str, attempt: int, fp: str, lock: FileLock) {
+    let ex = s.execs[node]!;
+    s.seq += 1;
+    let log = f"{s.dir}/logs/{slug(key)}.{s.seq}.log";
+    let od = out_dir(s, ex, key);
+    // a task that starts a Lina child of its own (a suite with a helper
+    // server) finds the node's binary in $LINA
+    // (as an absolute path: such a task may start the child elsewhere)
+    let env = if ex.lina == "" { "" } else if ex.lina.starts_with("/") { f"export LINA={q(ex.lina)} && " } else { f"export LINA=\"$PWD\"/{q(ex.lina)} && " };
+    let text = env + f"mkdir -p {q(od)} && " + expand(cmd, ex, od, manifest_path(s, ex));
+    let failed = "";
+    let child = if ex.transport == "local" {
+        process::spawn("sh", ["-c", f"cd {q(ex.root)} && ( {text} ) > {q(log)} 2>&1"], SpawnOpts::new().stdin("ignore").detached(true)) absolve |e| { failed = f"{e}"; Child { id = -1 } }
+    } else {
+        // the script goes over stdin, so its text needs no second quoting.
+        // The remote shell notes its process group first: `Stop` signals it.
+        let c = process::spawn("sh", ["-c", f"exec ssh {ssh_line()} {ex.host} sh -s > {q(log)} 2>&1"], SpawnOpts::new().stdin("pipe").detached(true)) absolve |e| { failed = f"{e}"; Child { id = -1 } };
+        if failed == "" {
+            let script = f"cd {q(ex.root)} || exit 97\nmkdir -p .spread\nps -o pgid= -p $$ | tr -d ' ' > .spread/{slug(key)}.pgid\n{text}\n";
+            c.write_stdin(script) absolve |e| { failed = f"{e}"; };
+            c.close_stdin();
+        }
+        c
+    };
+    if failed != "" {
+        lock.unlock();
+        s.inbox.push(Event::Done { key, node, ok: false, result: "could not start: " + failed, read: [] });
+        return;
+    }
+    fs::write(f"{s.cache}/claims/{fp}.json", f"{{\"key\":\"{key}\",\"node\":\"{node}\",\"pid\":{sys::pid()},\"plan\":\"{s.plan.name}\"}}") absolve |_| {};
+    s.jobs.push(Job { key, node, child, log, started: now(s), attempt, fp, lock, stopping: false });
+    say(s, f"run {key} on {node}");
+}
+
+/// `Run`: take the action's claim and start the process, or use a result
+/// that is already shared, or wait for the coordinator that holds the claim.
+#[scans]
+fn start_job(s: Session, key: str, node: str, cmd: str, attempt: int) {
+    let fp = fingerprint(key, s.st.tasks[key]!.snap);
+    let have = shared_result(s, fp);
+    if have.get("ok").bool_or(false) {
+        s.shared += 1;
+        s.rows.push(Row { key, node, start: now(s), end: now(s), ok: true, how: "shared result" });
+        s.inbox.push(Event::Done { key, node, ok: true, result: have.get("result").str_or("ok"), read: [] });
+        say(s, f"{key}: result shared by another coordinator");
+        return;
+    }
+    match fs::try_lock_exclusive(f"{s.cache}/claims/{fp}.lock") {
+        null => {
+            s.foreign.push(Foreign { key, node, cmd, attempt, fp, since: now(s) });
+            say(s, f"{key}: another coordinator holds the claim; attach");
+        },
+        lock? => { launch(s, key, node, cmd, attempt, fp, lock); },
+    }
+}
+
+/// `Stop`: SIGTERM to the key's process group, on the machine that runs it.
+#[scans]
+fn stop_job(s: Session, key: str, node: str, reason: str) {
+    s.stops += 1;
+    let waiting: [Foreign] = [];
+    let was_foreign = false;
+    for f in s.foreign { if f.key == key && f.node == node { was_foreign = true; } else { waiting.push(f); } }
+    s.foreign = waiting;
+    if was_foreign { s.inbox.push(Event::Stopped { key, node }); return; }
+    for j in s.jobs {
+        if j.key != key || j.node != node || j.stopping { continue; }
+        j.stopping = true;
+        let ex = s.execs[node]!;
+        if ex.transport == "ssh" {
+            let args = ssh_opts();
+            args.push(ex.host);
+            args.push(f"kill -TERM -$(cat {q(ex.root)}/.spread/{slug(key)}.pgid) 2>/dev/null; true");
+            process::run("ssh", args) absolve |_| "";
+        }
+        process::kill_pid(0 - j.child.pid(), "SIGTERM") absolve |_| false;
+        say(s, f"stop {key} on {node}: {reason}");
+    }
+}
+
+fn perform(s: Session, e: Effect) {
+    match e {
+        Effect::Run { key, node, cmd, attempt, .. } => { start_job(s, key, node, cmd, attempt); },
+        Effect::Stop { key, node, reason } => { stop_job(s, key, node, reason); },
+        Effect::Notify { key, state, via, .. } => {
+            s.notices[key] = state;
+            s.via[key] = via;
+            say(s, f"{key}: {state} ({via})");
+        },
+        Effect::Fetch { key, hash } => { s.fetched += 1; say(s, f"{key}: from the content store, {hash}"); },
+        Effect::Attach { waiter, key, node } => { s.attached += 1; say(s, f"{waiter} attached to {key} on {node}"); },
+        Effect::Reject { node, reason } => { say(s, f"{node} rejected: {reason}"); },
+        _ => {},
+    }
+}
+
+/// The bytes of one declared output of a finished task.
+fn read_out(s: Session, ex: Exec, key: str, name: str) -> bytes::Bytes? {
+    let path = out_dir(s, ex, key) + "/" + name;
+    if ex.transport == "local" {
+        let missing = false;
+        let b = fs::read_bytes(path) absolve |_| { missing = true; bytes::zeros(0) };
+        return if missing { null } else { b };
+    }
+    let args = ssh_opts();
+    args.push(ex.host);
+    args.push(f"cat {q(ex.root + "/" + path)}");
+    let failed = false;
+    let got = process::output_bytes("ssh", args, bytes::zeros(0)) absolve |_| { failed = true; process::output_bytes("true", [], bytes::zeros(0))! };
+    if failed || got.code != 0 { return null; }
+    got.stdout
+}
+
+fn last_line(path: str) -> str {
+    let size = fs::size(path) absolve |_| 0;
+    let from = if size > 2000 { size - 2000 } else { 0 };
+    let tail = fs::read_range(path, from, 2000) absolve |_| bytes::zeros(0);
+    let lines = bytes::to_utf8_lossy(tail).trim().lines();
+    if lines.len() == 0 { "" } else { lines[lines.len() - 1] }
+}
+
+/// A process ended: make the event that says so.
+#[scans]
+fn finish_job(s: Session, j: Job, code: int) {
+    let ex = s.execs[j.node]!;
+    let end = now(s);
+    if j.stopping {
+        j.lock.unlock();
+        s.rows.push(Row { key: j.key, node: j.node, start: j.started, end, ok: false, how: "stopped" });
+        s.inbox.push(Event::Stopped { key: j.key, node: j.node });
+        return;
+    }
+    if ex.transport == "ssh" && code == 255 {
+        // ssh itself failed: the node does not answer. Say nothing to the
+        // core; with no heartbeat its lease ends and the key runs elsewhere.
+        j.lock.unlock();
+        s.alive[j.node] = false;
+        s.rows.push(Row { key: j.key, node: j.node, start: j.started, end, ok: false, how: "node unreachable" });
+        say(s, f"{j.node} does not answer: {last_line(j.log)}");
+        return;
+    }
+    let ok = code == 0;
+    let result = if ok { "ok" } else { f"exit {code}: {last_line(j.log)}" };
+    let names = s.outs[j.key] ?? [];
+    if ok && names.len() > 0 {
+        let parts: [str] = [];
+        for name in names {
+            match read_out(s, ex, j.key, name) {
+                null => { ok = false; result = f"the declared output {name} is missing"; },
+                b? => {
+                    let h = crypto::blake3_bytes(b);
+                    fs::write_bytes(f"{s.cache}/cas/{h}", b) absolve |_| {};
+                    parts.push(f"{name}={h}");
+                },
+            }
+        }
+        if ok { result = "blake3:" + (if parts.len() == 1 { parts[0].split("=")[1] } else { crypto::sha256(parts.join("\n")) }); }
+    }
+    let rec: {Value} = dict::new();
+    rec["ok"] = Value::Bool(ok);
+    rec["result"] = Value::String(result);
+    rec["key"] = Value::String(j.key);
+    rec["node"] = Value::String(j.node);
+    rec["ms"] = Value::Number((end - j.started).to_float());
+    fs::write(f"{s.cache}/results/{j.fp}.json", parse::to_json(Value::Object(rec)) absolve |_| "{}") absolve |_| {};
+    j.lock.unlock();
+    s.rows.push(Row { key: j.key, node: j.node, start: j.started, end, ok, how: if ok { "ran" } else { "failed" } });
+    s.inbox.push(Event::Done { key: j.key, node: j.node, ok, result, read: [] });
+}
+
+#[scans]
+fn poll_jobs(s: Session) {
+    let keep: [Job] = [];
+    for j in s.jobs {
+        match j.child.try_wait() {
+            null => { keep.push(j); },
+            st? => { finish_job(s, j, st.code ?? -1); },
+        }
+    }
+    s.jobs = keep;
+}
+
+/// A key another coordinator runs: use its result when it lands, or take
+/// the claim when its holder is gone.
+#[scans]
+fn poll_foreign(s: Session) {
+    let keep: [Foreign] = [];
+    for f in s.foreign {
+        let have = shared_result(s, f.fp);
+        if have.as_dict() != null {
+            let ok = have.get("ok").bool_or(false);
+            s.shared += 1;
+            s.rows.push(Row { key: f.key, node: f.node, start: f.since, end: now(s), ok, how: "attached to another coordinator" });
+            s.inbox.push(Event::Done { key: f.key, node: f.node, ok, result: have.get("result").str_or(""), read: [] });
+            continue;
+        }
+        match fs::try_lock_exclusive(f"{s.cache}/claims/{f.fp}.lock") {
+            null => { keep.push(f); },
+            lock? => {
+                say(s, f"{f.key}: the claim's holder is gone; run it here");
+                launch(s, f.key, f.node, f.cmd, f.attempt, f.fp, lock);
+            },
+        }
+    }
+    s.foreign = keep;
+}
+
+/// One heartbeat for each node that answers, then one tick. The shell
+/// vouches for an ssh node while ssh to it works.
+#[scans]
+fn beat(s: Session) {
+    let t = now(s);
+    for id in s.execs.keys().sorted() {
+        if s.alive[id] ?? false { tell(s, Event::Heartbeat { node: id, now: t, foreground: false }); }
+    }
+    tell(s, Event::Tick { now: t });
+    s.last_beat = t;
+}
+
+fn all_noticed(s: Session, keys: [str]) -> bool {
+    for k in keys { if !s.notices.contains_key(k) { return false; } }
+    true
+}
+
+/// Run the loop until every key in `keys` has an answer, or `limit_ms`
+/// passes. On the limit every caller cancels, and the loop goes on until
+/// the stopped processes are gone.
+#[scans]
+fn pump(s: Session, waiter: str, keys: [str], limit_ms: int) -> bool {
+    let deadline = now(s) + limit_ms;
+    let gave_up = false;
+    while true {
+        let batch = s.inbox;
+        s.inbox = [];
+        // the core measures each node's speed from the time between a Run
+        // and its Done, so it must know the time before it hears the Done
+        if batch.len() > 0 { tell(s, Event::Tick { now: now(s) }); }
+        for ev in batch { tell(s, ev); }
+        poll_jobs(s);
+        poll_foreign(s);
+        if now(s) - s.last_beat >= 1000 { beat(s); }
+        if s.inbox.len() > 0 { continue; }
+        if gave_up && s.jobs.len() == 0 { return false; }
+        if !gave_up && all_noticed(s, keys) && s.jobs.len() == 0 { return true; }
+        if !gave_up && now(s) > deadline {
+            gave_up = true;
+            say(s, "time limit: cancel");
+            for k in keys { tell(s, Event::Cancel { waiter, key: k }); }
+        }
+        time::sleep_ms(10);
+    }
+    false
+}
+
+fn random_hex(n: int) -> str {
+    let b = fs::read_range("/dev/urandom", 0, n) absolve |_| bytes::from_utf8(f"{time::now_ms()}{sys::pid()}");
+    bytes::to_hex(b)
+}
+
+/// Open the state directory and bring the core back from its log. A node
+/// or a caller of the last run does not exist any more: each leaves.
+#[scans]
+fn open(plan: Plan, repo: str, dir: str, cache: str, fresh: bool, quiet: bool) -> Session {
+    for d in [dir, dir + "/logs", dir + "/out", cache, cache + "/claims", cache + "/results", cache + "/cas"] { fs::make_dir(d) absolve |_| {}; }
+    let log = dir + "/events.ndjson";
+    if fresh { fs::remove(log) absolve |_| {}; }
+    let secret = fs::read(dir + "/secret") absolve |_| "";
+    if secret == "" {
+        secret = random_hex(32);
+        fs::write(dir + "/secret", secret) absolve |_| {};
+    }
+    let st = new_cluster(plan.name, secret);
+    st.lease_ms = LEASE_MS;
+    let old = fs::read(log) absolve |_| "";
+    replay(st, old.lines());
+    let s = Session {
+        st, plan, execs: dict::new(), repo, dir, cache, t0: time::now_ms(), base: st.now + 1, last_beat: 0, quiet,
+        jobs: [], foreign: [], inbox: [], rows: [], notices: dict::new(), via: dict::new(), alive: dict::new(), outs: dict::new(),
+        events: 0, fetched: 0, attached: 0, shared: 0, stops: 0, seq: 0,
+    };
+    for id in st.nodes.keys().sorted() {
+        if st.nodes[id]!.state != "left" { tell(s, Event::Leave { node: id }); }
+    }
+    for k in st.tasks.keys().sorted() {
+        for w in st.tasks[k]!.waiters { tell(s, Event::Cancel { waiter: w, key: k }); }
+    }
+    s.notices = dict::new();
+    for t in plan.tasks { s.outs[t.key] = t.outs; }
+    s
+}
+
+#[scans]
+fn join_exec(s: Session, ex: Exec) {
+    s.execs[ex.id] = ex;
+    s.alive[ex.id] = true;
+    let caps = ex.caps;
+    caps.push("node:" + ex.id);
+    tell(s, Event::Join { node: ex.id, caps, slots: ex.slots, ticket: join_ticket(s.st.secret, s.st.id, ex.id, now(s) + 86400000) });
+}
+
+fn all_inputs(plan: Plan) -> [str] {
+    let seen: {bool} = dict::new();
+    for t in plan.tasks { for p in t.inputs { seen[p] = true; } }
+    seen.keys().sorted()
+}
+
+/// Tell the core the hash of every input file and every rule of the plan.
+#[scans]
+fn declare(s: Session) {
+    for p in all_inputs(s.plan) {
+        let h = crypto::blake3_file(s.repo + "/" + p) absolve |_| "missing";
+        tell(s, Event::Input { key: "file:" + p, hash: h });
+    }
+    for t in s.plan.tasks {
+        let deps = t.deps;
+        for p in t.inputs { deps.push("file:" + p); }
+        tell(s, Event::Declare { key: t.key, cmd: t.cmd, deps, needs: t.needs, class: "background" });
+    }
+}
+
+/// The list of input hashes in the form `sha256sum -c` reads.
+#[scans]
+fn write_manifest(s: Session) -> str {
+    let lines: [str] = [];
+    for p in all_inputs(s.plan) {
+        let b = fs::read_bytes(s.repo + "/" + p) absolve |_| bytes::zeros(0);
+        lines.push(f"{crypto::sha256_bytes(b)}  {p}");
+    }
+    let text = lines.join("\n") + "\n";
+    fs::write(s.dir + "/manifest.sha256", text) absolve |_| {};
+    fs::write(s.dir + "/files.txt", all_inputs(s.plan).join("\n") + "\n") absolve |_| {};
+    crypto::sha256(text)
+}
+
+/// Copy the plan's input files to an ssh node. Returns the ms it took, or
+/// -1 when the node did not take them.
+fn sync_node(s: Session, ex: Exec) -> int {
+    let t = time::now_ms();
+    let mk = ssh_opts();
+    mk.push(ex.host);
+    mk.push(f"mkdir -p {q(ex.root)}/.spread");
+    let failed = false;
+    process::run("ssh", mk) absolve |_| { failed = true; "" };
+    if failed { return -1; }
+    process::run("rsync", ["-a", "--files-from=" + s.dir + "/files.txt", "-e", "ssh " + ssh_line(), s.repo + "/", f"{ex.host}:{ex.root}/"]) absolve |_| { failed = true; "" };
+    if failed { return -1; }
+    process::run("rsync", ["-a", "-e", "ssh " + ssh_line(), s.dir + "/manifest.sha256", f"{ex.host}:{ex.root}/.spread/manifest.sha256"]) absolve |_| { failed = true; "" };
+    if failed { return -1; }
+    time::now_ms() - t
+}
+
+#[scans]
+fn summarize(s: Session, ok: bool, makespan: int) -> Summary {
+    let by_node: {int} = dict::new();
+    let busy: {int} = dict::new();
+    let sum = 0;
+    let runs = 0;
+    for r in s.rows {
+        if r.how != "ran" && r.how != "failed" { continue; }
+        runs += 1;
+        sum += r.end - r.start;
+        by_node[r.node] = (by_node[r.node] ?? 0) + 1;
+        busy[r.node] = (busy[r.node] ?? 0) + (r.end - r.start);
+    }
+    // keys that are up to date and whose last answer needed no process
+    let verified = 0;
+    for t in s.plan.tasks {
+        match s.st.tasks.get(t.key) {
+            null => {},
+            c? => { if c.via == "verified" && c.state == "done" && c.verified_at == s.st.version { verified += 1; } },
+        }
+    }
+    Summary { ok, makespan, sum_ms: sum, runs, verified, fetched: s.fetched, attached: s.attached, shared: s.shared, stops: s.stops, events: s.events, by_node, busy }
+}
+
+fn n(x: int) -> Value { Value::Number(x.to_float()) }
+
+fn counts(d: {int}) -> Value {
+    let o: {Value} = dict::new();
+    for k in d.keys() { o[k] = n(d[k]!); }
+    Value::Object(o)
+}
+
+fn summary_value(s: Session, sum: Summary) -> Value {
+    let o: {Value} = dict::new();
+    o["plan"] = Value::String(s.plan.name);
+    o["ok"] = Value::Bool(sum.ok);
+    o["makespan_ms"] = n(sum.makespan);
+    o["sum_task_ms"] = n(sum.sum_ms);
+    o["tasks"] = n(s.plan.tasks.len());
+    o["runs"] = n(sum.runs);
+    o["verified_without_run"] = n(sum.verified);
+    o["fetched_from_store"] = n(sum.fetched);
+    o["attached_in_process"] = n(sum.attached);
+    o["shared_across_coordinators"] = n(sum.shared);
+    o["stops"] = n(sum.stops);
+    o["events_logged"] = n(sum.events);
+    o["runs_by_node"] = counts(sum.by_node);
+    o["busy_ms_by_node"] = counts(sum.busy);
+    o["version"] = n(s.st.version);
+    o["digest"] = Value::String(digest(s.st));
+    let rows: [Value] = [];
+    for r in s.rows {
+        let row: {Value} = dict::new();
+        row["key"] = Value::String(r.key);
+        row["node"] = Value::String(r.node);
+        row["start_ms"] = n(r.start - s.base);
+        row["end_ms"] = n(r.end - s.base);
+        row["how"] = Value::String(r.how);
+        rows.push(Value::Object(row));
+    }
+    o["rows"] = Value::Array(rows);
+    Value::Object(o)
+}
+
+fn print_summary(s: Session, sum: Summary) {
+    let nodes: [str] = [];
+    for id in sum.by_node.keys().sorted() { nodes.push(f"{id}: {sum.by_node[id]!} runs, {sum.busy[id]!} ms busy"); }
+    let state = if sum.ok { "ok" } else { "FAILED" };
+    print(f"spread {s.plan.name}: {state}, {sum.makespan} ms wall, {sum.runs} runs ({sum.sum_ms} ms of task time), {sum.verified} keys verified with no run, {sum.fetched} fetched, {sum.shared} shared, {sum.stops} stops");
+    for l in nodes { print("  " + l); }
+    if sum.makespan > 0 && sum.runs > 0 { print(f"  task time / wall time = {(sum.sum_ms * 100 ~/ sum.makespan).to_float() / 100.0}"); }
+}
+
+// ── commands ──────────────────────────────────────────────────────────
+
+fn opt(args: [str], name: str, dflt: str) -> str {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1]; } }
+    dflt
+}
+
+fn repo_root() -> str { dir_of(dir_of(dir_of(sys::file()))) }
+
+fn home() -> str { sys::env("HOME") ?? "/tmp" }
+
+fn read_json(path: str) -> Value {
+    let text = fs::read(path) absolve |e| { sys::eprint(f"spread: {path}: {e}"); sys::exit(2); "" };
+    parse::from_json(text) absolve |e| { sys::eprint(f"spread: {path}: {e}"); sys::exit(2); Value::Null }
+}
+
+/// Ask one machine who it is. The answer is one line of facts, or "" when
+/// it does not answer in time.
+fn probe_exec(ex: Exec, repo: str) -> str {
+    let script = "printf '%s %s ' \"$(uname -s)\" \"$(uname -m)\"; (nproc 2>/dev/null || sysctl -n hw.ncpu) | tr '\\n' ' '; (cut -d' ' -f1 /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg | cut -d' ' -f2) | tr '\\n' ' '; if [ -n \"$L\" ] && [ -x \"$L\" ]; then echo lina; else echo no-lina; fi";
+    if ex.transport == "local" {
+        let lina = if ex.lina.starts_with("/") { ex.lina } else { repo + "/" + ex.lina };
+        return (process::run("sh", ["-c", f"L={q(lina)}; " + script]) absolve |_| "").trim();
+    }
+    let args = ssh_opts();
+    args.push(ex.host);
+    args.push(f"L={q(ex.lina)}; " + script);
+    (process::run("ssh", args) absolve |_| "").trim()
+}
+
+/// The machines of the cluster file that answer now, each with the OS it
+/// reported. One that does not answer is printed and left out.
+#[scans]
+fn reachable(execs: [Exec], repo: str, only: [str], quiet: bool) -> [Exec] {
+    let out: [Exec] = [];
+    for ex in execs {
+        if only.len() > 0 && !only.contains(ex.id) { continue; }
+        let t = time::now_ms();
+        let facts = probe_exec(ex, repo);
+        let ms = time::now_ms() - t;
+        if facts == "" {
+            print(f"probe {ex.id}: NO ANSWER after {ms} ms ({ex.transport} {ex.host})");
+            continue;
+        }
+        let f = facts.split(" ");
+        ex.os = f[0];
+        if ex.transport == "local" && ex.root == "." { ex.root = repo; }
+        if facts.ends_with("no-lina") { ex.caps = without(ex.caps, "lina"); }
+        if !quiet { print(f"probe {ex.id}: {f[0]} {f[1]}, {f[2]} cores, load {f[3]}, {f[4]}, answered in {ms} ms, caps [{ex.caps.join(" ")}] x{ex.slots}"); }
+        out.push(ex);
+    }
+    out
+}
+
+struct RunOpts { state: str, cache: str, fresh: bool, quiet: bool, limit_ms: int, serial: bool, report: str }
+
+/// Run a plan on the given machines. Returns the session and its summary.
+#[scans]
+fn run_plan(plan: Plan, execs: [Exec], repo: str, o: RunOpts) -> (Session, Summary) {
+    let s = open(plan, repo, o.state, o.cache, o.fresh, o.quiet);
+    let mhash = write_manifest(s);
+    for ex in execs {
+        if ex.transport == "ssh" {
+            let ms = sync_node(s, ex);
+            if ms < 0 { print(f"sync {ex.id}: FAILED, the node is left out"); continue; }
+            say(s, f"sync {ex.id}: {all_inputs(plan).len()} files in {ms} ms");
+        }
+        if o.serial { ex.slots = 1; }
+        join_exec(s, ex);
+    }
+    declare(s);
+    tell(s, Event::Input { key: "manifest", hash: mhash });
+    let wants = plan.want;
+    // each ssh node proves it holds the bytes this run hashed
+    for id in s.execs.keys().sorted() {
+        if s.execs[id]!.transport != "ssh" { continue; }
+        let key = "sync-ok@" + id;
+        tell(s, Event::Declare { key, cmd: "$SHA256 -c --status $MANIFEST && echo manifest ok", deps: ["manifest"], needs: ["node:" + id], class: "background" });
+        wants.push(key);
+    }
+    // the clock starts when the work may start
+    s.t0 = time::now_ms();
+    s.base = s.st.now + 1;
+    let begin = now(s);
+    beat(s);
+    for k in wants { tell(s, Event::Want { waiter: "spread", key: k }); }
+    let finished = pump(s, "spread", wants, o.limit_ms);
+    let ok = finished;
+    for k in wants { if (s.notices[k] ?? "") != "done" { ok = false; } }
+    let sum = summarize(s, ok, now(s) - begin);
+    if o.report != "" { fs::write(o.report, json_pretty(summary_value(s, sum), 1, ["plan", "ok", "makespan_ms", "sum_task_ms", "tasks", "runs"]) + "\n") absolve |e| { sys::eprint(f"spread: {o.report}: {e}"); }; }
+    (s, sum)
+}
+
+fn cmd_probe(args: [str]) {
+    let repo = repo_root();
+    let execs = execs_of(read_json(opt(args, "--cluster", repo + "/tools/memex-cluster/cluster.json")));
+    let up = reachable(execs, repo, [], false);
+    print(f"{up.len()} of {execs.len()} machines answer");
+}
+
+fn cmd_run(args: [str]) {
+    let repo = repo_root();
+    if args.len() < 2 { sys::eprint("usage: spread run PLAN.json [--nodes a,b] [--serial] [--fresh] [--state DIR] [--cache DIR] [--report FILE] [--limit-ms N] [--quiet]"); sys::exit(2); }
+    let plan = plan_of(read_json(args[1]));
+    let execs = execs_of(read_json(opt(args, "--cluster", repo + "/tools/memex-cluster/cluster.json")));
+    let only = opt(args, "--nodes", "");
+    let up = reachable(execs, repo, if only == "" { [] } else { only.split(",") }, args.contains("--quiet"));
+    if up.len() == 0 { sys::eprint("spread: no machine answers"); sys::exit(2); }
+    let base = home() + "/.cache/memex-cluster/" + slug(plan.name);
+    let o = RunOpts {
+        state: opt(args, "--state", base + "/state"), cache: opt(args, "--cache", base + "/cache"),
+        fresh: args.contains("--fresh"), quiet: args.contains("--quiet"),
+        limit_ms: opt(args, "--limit-ms", "900000").to_int() ?? 900000, serial: args.contains("--serial"), report: opt(args, "--report", ""),
+    };
+    let (s, sum) = run_plan(plan, up, repo, o);
+    print_summary(s, sum);
+    for k in s.st.tasks.keys().sorted() {
+        let t = s.st.tasks[k]!;
+        if t.state == "failed" { print(f"  FAILED {k}: {t.why}"); }
+    }
+    if !sum.ok { sys::exit(1); }
+}
+
+/// Build a plan from the repo: compile-check every Lina file that the
+/// command line can check, in shards; run the test suites written in Lina;
+/// check the syntax of the shell scripts; write a report. Each candidate
+/// is tried here first, and one that does not pass here is listed under
+/// `skipped`, so the plan holds only work that is green on this machine.
+#[scans]
+fn cmd_plan_corpus(args: [str]) {
+    let repo = repo_root();
+    let out = opt(args, "--out", repo + "/tools/memex-cluster/plans/lina-corpus.json");
+    let per = opt(args, "--shard", "12").to_int() ?? 12;
+    let dirs = opt(args, "--dirs", "tools/,host/web/scripts/,host/web/e2e/,host/quick/tools/,bots/,docs/,proofs/").split(",");
+    let lina = repo + "/tools/lina";
+    let listed = (process::run("git", ["-C", repo, "ls-files", "*.lina"]) absolve |_| "").lines();
+    let pass: [str] = [];
+    let skipped: [Value] = [];
+    let t = time::now_ms();
+    for f in listed {
+        if !dirs.any(|d| f.starts_with(d)) { continue; }
+        let ok = true;
+        process::run("sh", ["-c", f"cd {q(repo)} && {q(lina)} check {q(f)} > /dev/null 2>&1"]) absolve |_| { ok = false; "" };
+        if ok { pass.push(f); } else { skipped.push(Value::String(f)); }
+    }
+    print(f"plan-corpus: {pass.len()} files check clean here, {skipped.len()} do not, in {time::now_ms() - t} ms");
+    let closure = |path: str| {
+        let seen: {bool} = dict::new();
+        let stack = [path];
+        while stack.len() > 0 {
+            let p = stack.pop()!;
+            if seen.contains_key(p) { continue; }
+            let text = fs::read(repo + "/" + p) absolve |_| "";
+            if text == "" { continue; }
+            seen[p] = true;
+            for u in uses_in(p, text) { stack.push(u); }
+        }
+        seen.keys().sorted()
+    };
+    let tasks: [Value] = [];
+    let shard_of: {str} = dict::new();
+    let task = |key: str, cmd: str, deps: [str], inputs: [str], needs: [str], outs: [str]| {
+        let o: {Value} = dict::new();
+        o["key"] = Value::String(key);
+        o["cmd"] = Value::String(cmd);
+        o["deps"] = Value::Array(deps.map(|d| Value::String(d)));
+        o["inputs"] = Value::Array(inputs.map(|d| Value::String(d)));
+        o["needs"] = Value::Array(needs.map(|d| Value::String(d)));
+        o["outs"] = Value::Array(outs.map(|d| Value::String(d)));
+        Value::Object(o)
+    };
+    let all: [str] = [];
+    let i = 0;
+    while i < pass.len() {
+        let files = pass.slice(i, i + per);
+        let key = f"check-{100 + i ~/ per}".replace("check-1", "check-");
+        let inputs: {bool} = dict::new();
+        for f in files { shard_of[f] = key; for c in closure(f) { inputs[c] = true; } }
+        let cmd = "for f in " + files.join(" ") + "; do $LINA check \"$f\" > /dev/null 2>&1 || { echo \"does not check: $f\"; exit 1; }; done; echo \"" + f"{files.len()}" + " files check clean\"";
+        tasks.push(task(key, cmd, [], inputs.keys().sorted(), ["lina"], []));
+        all.push(key);
+        i += per;
+    }
+    // the suites: (key, file, arguments after the file)
+    let suites = [
+        ["suite:dice-core", "tools/lib/dice_cluster_test.lina", ""],
+        ["suite:dice-wire", "tools/lib/dice_wire.lina", ""],
+        ["suite:json", "tools/lib/json.lina", ""],
+        ["suite:keycard", "tools/lib/keycard.lina", ""],
+        ["suite:pushdown", "tools/memex-pushdown/range_pushdown_test.lina", ""],
+        ["suite:build-clerk", "tools/build-clerk.test.lina", ""],
+        ["suite:frozen-serve", "host/web/scripts/frozen-serve.lina", "-- --self-test"],
+        ["suite:tail-pushdown", "tools/memex-cluster/tail-pushdown.lina", "-- --self-test"],
+        ["suite:memex-job", "tools/memex-job/memex-job.lina", "-- --self-test"],
+        // cluster-node.lina --self-test is not here: it runs agents in real
+        // time for 25 s, so it is its own build target (cluster-node-test)
+        ["suite:spread-helpers", "tools/memex-cluster/spread.lina", "-- help"],
+    ];
+    for su in suites {
+        let run = f"$LINA run {su[1]} {su[2]}".trim();
+        let ok = fs::is_file(repo + "/" + su[1]);
+        if ok { process::run("sh", ["-c", f"cd {q(repo)} && " + run.replace("$LINA", q(lina)) + " > /dev/null 2>&1"]) absolve |_| { ok = false; "" }; }
+        if !ok { skipped.push(Value::String(su[0] + " (" + su[1] + ")")); continue; }
+        let deps: [str] = [];
+        match shard_of.get(su[1]) { null => {}, k? => { deps.push(k); } }
+        tasks.push(task(su[0], run + " > $OUT/log.txt 2>&1 || { tail -5 $OUT/log.txt; exit 1; }; echo passed", deps, closure(su[1]), ["lina"], []));
+        all.push(su[0]);
+    }
+    // shell scripts: syntax only, so any node with a shell can take them
+    let scripts: [str] = [];
+    for f in (process::run("git", ["-C", repo, "ls-files", "tools", "*.sh"]) absolve |_| "").lines() {
+        if f.ends_with(".lina") || f.ends_with(".memex") || f.ends_with(".json") || f.ends_with(".txt") || f.ends_with(".mjs") || f.ends_with(".js") || f.ends_with(".ts") || f.ends_with(".py") || f.ends_with(".rs") || f.ends_with(".md") || f.ends_with(".toml") || f.ends_with(".lock") { continue; }
+        let head = bytes::to_utf8_lossy(fs::read_range(repo + "/" + f, 0, 40) absolve |_| bytes::zeros(0));
+        let first = if head.lines().len() > 0 { head.lines()[0] } else { "" };
+        if !(first.starts_with("#!") && (first.ends_with("/sh") || first.ends_with("bash") || first.ends_with("bash -e") || first.ends_with("/sh -e"))) { continue; }
+        let ok = true;
+        process::run("sh", ["-c", f"cd {q(repo)} && bash -n {q(f)} 2> /dev/null"]) absolve |_| { ok = false; "" };
+        if ok && !scripts.contains(f) { scripts.push(f); } else if !ok { skipped.push(Value::String(f)); }
+    }
+    i = 0;
+    while i < scripts.len() {
+        let files = scripts.slice(i, i + per);
+        let key = f"sh-syntax-{i ~/ per}";
+        tasks.push(task(key, "for f in " + files.join(" ") + "; do bash -n \"$f\" || exit 1; done; echo \"" + f"{files.len()}" + " scripts parse\"", [], files, ["shell"], []));
+        all.push(key);
+        i += per;
+    }
+    tasks.push(task("report", f"printf 'lina-corpus: %s Lina files check clean, %s shell scripts parse, %s tasks passed\\n' {pass.len()} {scripts.len()} {all.len()} > $OUT/report.txt", all, [], ["shell"], ["report.txt"]));
+    let plan: {Value} = dict::new();
+    plan["name"] = Value::String("lina-corpus");
+    plan["tasks"] = Value::Array(tasks);
+    plan["want"] = Value::Array([Value::String("report")]);
+    plan["skipped"] = Value::Array(skipped);
+    fs::make_dir(dir_of(out)) absolve |_| {};
+    fs::write(out, json_pretty(Value::Object(plan), 1, ["name", "want", "tasks", "key", "cmd", "deps", "needs", "outs", "inputs"]) + "\n") absolve |e| { sys::eprint(f"spread: {out}: {e}"); sys::exit(1); };
+    print(f"plan-corpus: {tasks.len()} tasks ({pass.len()} Lina files in shards of {per}, {scripts.len()} shell scripts) -> {out}");
+}
+
+// ── the harness: three nodes, real processes, real time ───────────────
+
+fn harness_plan(ms: int, counter: str) -> Plan {
+    let sec = f"{ms ~/ 1000}.{(ms mod 1000) ~/ 100}";
+    let tasks: [PlanTask] = [];
+    let t = |key: str, deps: [str]| PlanTask { key, cmd: f"echo {key} >> {q(counter)}; sleep {sec}; echo done", deps, inputs: [], needs: ["shell"], outs: [] };
+    for i in 0..6 { tasks.push(t(f"check{i}", [])); }
+    tasks.push(t("suite-a", ["check0", "check1"]));
+    tasks.push(t("suite-b", ["check2", "check3"]));
+    tasks.push(t("suite-c", ["check4", "check5"]));
+    tasks.push(t("report", ["suite-a", "suite-b", "suite-c"]));
+    Plan { name: "harness", tasks, want: ["report"] }
+}
+
+fn local_nodes(count: int, root: str) -> [Exec] {
+    let out: [Exec] = [];
+    for i in 0..count { out.push(Exec { id: f"n{i + 1}", transport: "local", host: "", root, lina: "", caps: ["shell"], slots: 1, os: sys::os() }); }
+    out
+}
+
+fn line_count(path: str) -> int {
+    (fs::read(path) absolve |_| "").lines().len()
+}
+
+struct Checks { passed: int, failed: [str] }
+
+fn expect(c: Checks, what: str, ok: bool, detail: str) {
+    if ok { c.passed += 1; print(f"  ok   {what}: {detail}"); } else { c.failed.push(what); print(f"  FAIL {what}: {detail}"); }
+}
+
+/// Is any process of a job's group still there?
+fn any_alive(pids: [int]) -> bool {
+    for p in pids { if process::pid_alive(p) { return true; } }
+    false
+}
+
+#[scans]
+fn cmd_harness(args: [str]) {
+    let repo = repo_root();
+    let tmp = fs::mkdtemp("memex-spread-harness-") absolve |e| { sys::eprint(f"spread: {e}"); sys::exit(1); "" };
+    let c = Checks { passed: 0, failed: [] };
+    let ms = opt(args, "--task-ms", "400").to_int() ?? 400;
+    let results: {Value} = dict::new();
+    let o = |name: str| RunOpts { state: f"{tmp}/{name}/state", cache: f"{tmp}/{name}/cache", fresh: true, quiet: true, limit_ms: 120000, serial: false, report: "" };
+
+    // 1. antichains in parallel: the same ten tasks on one node, then three
+    print(f"harness 1: ten tasks of {ms} ms, one node then three (real processes)");
+    let (_s1, one) = run_plan(harness_plan(ms, tmp + "/ran-1.txt"), local_nodes(1, tmp), repo, o("one"));
+    let (s3, three) = run_plan(harness_plan(ms, tmp + "/ran-3.txt"), local_nodes(3, tmp), repo, o("three"));
+    let speedup = one.makespan.to_float() / three.makespan.to_float();
+    expect(c, "one node runs the plan", one.ok && one.runs == 10, f"{one.makespan} ms wall, {one.runs} runs");
+    expect(c, "three nodes run the plan", three.ok && three.runs == 10, f"{three.makespan} ms wall, runs by node {three.by_node["n1"] ?? 0}/{three.by_node["n2"] ?? 0}/{three.by_node["n3"] ?? 0}");
+    expect(c, "three nodes are at least 2x faster", speedup >= 2.0, f"{(speedup * 100.0).to_int().to_float() / 100.0}x (ideal 2.5x: 10 rounds against 4)");
+    let overlap = 0;
+    for a in s3.rows { for b in s3.rows { if a.key < b.key && a.node != b.node && a.start < b.end && b.start < a.end { overlap += 1; } } }
+    expect(c, "tasks of one antichain overlap in time on different nodes", overlap >= 6, f"{overlap} overlapping pairs");
+    results["serial_ms"] = n(one.makespan);
+    results["three_node_ms"] = n(three.makespan);
+    results["speedup_x100"] = n((speedup * 100.0).to_int());
+    results["runs_by_node"] = counts(three.by_node);
+    results["overlapping_pairs"] = n(overlap);
+
+    // 2. a warm second run: every key is verified from its trace, no process
+    print("harness 2: the same plan again on the same state");
+    let warm = o("three");
+    warm.fresh = false;
+    let (_sw, again) = run_plan(harness_plan(ms, tmp + "/ran-3.txt"), local_nodes(3, tmp), repo, warm);
+    expect(c, "a second run starts no process", again.ok && again.runs == 0 && line_count(tmp + "/ran-3.txt") == 10, f"{again.makespan} ms wall, {again.runs} runs, {again.events} events, counter file has {line_count(tmp + "/ran-3.txt")} lines");
+    results["warm_ms"] = n(again.makespan);
+
+    // 3. two callers in one coordinator: the second attaches
+    print("harness 3: two callers want one key in one coordinator");
+    let s = open(harness_plan(ms, tmp + "/ran-att.txt"), repo, tmp + "/att/state", tmp + "/att/cache", true, true);
+    for ex in local_nodes(3, tmp) { join_exec(s, ex); }
+    declare(s);
+    s.t0 = time::now_ms();
+    beat(s);
+    tell(s, Event::Want { waiter: "alice", key: "report" });
+    time::sleep_ms(100);
+    tell(s, Event::Want { waiter: "bob", key: "check0" });
+    tell(s, Event::Want { waiter: "bob", key: "report" });
+    pump(s, "alice", ["report"], 60000);
+    expect(c, "the second caller attached to the running key", s.attached == 1 && line_count(tmp + "/ran-att.txt") == 10, f"{s.attached} attach, {line_count(tmp + "/ran-att.txt")} processes for 10 keys, check0 ran {s.st.tasks["check0"]!.runs} time");
+    results["attached"] = n(s.attached);
+
+    // 4. two coordinators, one cache: each action runs once
+    print("harness 4: two coordinators share a cache and run the same plan at once");
+    let plan_file = tmp + "/plan.json";
+    let hp = harness_plan(ms, tmp + "/ran-two.txt");
+    let tv: [Value] = [];
+    for t in hp.tasks {
+        let ov: {Value} = dict::new();
+        ov["key"] = Value::String(t.key);
+        ov["cmd"] = Value::String(t.cmd);
+        ov["deps"] = Value::Array(t.deps.map(|d| Value::String(d)));
+        ov["needs"] = Value::Array([Value::String("shell")]);
+        tv.push(Value::Object(ov));
+    }
+    let pv: {Value} = dict::new();
+    pv["name"] = Value::String("harness");
+    pv["tasks"] = Value::Array(tv);
+    pv["want"] = Value::Array([Value::String("report")]);
+    fs::write(plan_file, parse::to_json(Value::Object(pv)) absolve |_| "{}") absolve |_| {};
+    let cluster_file = tmp + "/cluster.json";
+    fs::write(cluster_file, f"{{\"nodes\":[{{\"id\":\"m1\",\"transport\":\"local\",\"root\":\"{tmp}\",\"caps\":[\"shell\"],\"slots\":2}},{{\"id\":\"m2\",\"transport\":\"local\",\"root\":\"{tmp}\",\"caps\":[\"shell\"],\"slots\":2}}]}}") absolve |_| {};
+    let other = process::spawn(repo + "/tools/lina", ["run", sys::file(), "--", "run", plan_file, "--cluster", cluster_file, "--state", tmp + "/two/state-b", "--cache", tmp + "/two/cache", "--fresh", "--quiet", "--report", tmp + "/two-b.json"], SpawnOpts::new().stdin("ignore").stdout("ignore").stderr("ignore")) absolve |e| { sys::eprint(f"spread: {e}"); sys::exit(1); Child { id = -1 } };
+    let two = RunOpts { state: tmp + "/two/state-a", cache: tmp + "/two/cache", fresh: true, quiet: true, limit_ms: 120000, serial: false, report: "" };
+    let nodes2 = [Exec { id: "m1", transport: "local", host: "", root: tmp, lina: "", caps: ["shell"], slots: 2, os: sys::os() }, Exec { id: "m2", transport: "local", host: "", root: tmp, lina: "", caps: ["shell"], slots: 2, os: sys::os() }];
+    let (_sa, a) = run_plan(hp, nodes2, repo, two);
+    let waited = 0;
+    while other.try_wait() == null && waited < 60000 { time::sleep_ms(50); waited += 50; }
+    let b = parse::from_json(fs::read(tmp + "/two-b.json") absolve |_| "{}") absolve |_| Value::Null;
+    let b_runs = b.get("runs").int_or(-1);
+    let b_shared = b.get("shared_across_coordinators").int_or(-1);
+    let ran = line_count(tmp + "/ran-two.txt");
+    expect(c, "each action ran once across both coordinators", a.ok && b.get("ok").bool_or(false) && ran == 10 && a.runs + b_runs == 10, f"{ran} processes for 10 keys: coordinator A ran {a.runs} and shared {a.shared}, coordinator B ran {b_runs} and shared {b_shared}");
+    results["two_coordinators_processes"] = n(ran);
+    results["two_coordinators_a_runs"] = n(a.runs);
+    results["two_coordinators_b_runs"] = n(b_runs);
+
+    // 5. the last caller leaves: every process stops
+    print("harness 5: both callers cancel a plan of 30 s tasks");
+    let long = open(harness_plan(30000, tmp + "/ran-cancel.txt"), repo, tmp + "/cancel/state", tmp + "/cancel/cache", true, true);
+    for ex in local_nodes(3, tmp) { join_exec(long, ex); }
+    declare(long);
+    long.t0 = time::now_ms();
+    beat(long);
+    tell(long, Event::Want { waiter: "alice", key: "report" });
+    tell(long, Event::Want { waiter: "bob", key: "report" });
+    time::sleep_ms(300);
+    let pids: [int] = [];
+    for j in long.jobs { pids.push(j.child.pid()); }
+    tell(long, Event::Cancel { waiter: "alice", key: "report" });
+    time::sleep_ms(200);
+    let after_one = long.jobs.len();
+    let still = any_alive(pids);
+    let stops_after_one = long.stops;
+    let t_cancel = time::now_ms();
+    tell(long, Event::Cancel { waiter: "bob", key: "report" });
+    let gone_ms = -1;
+    while time::now_ms() - t_cancel < 5000 {
+        poll_jobs(long);
+        let batch = long.inbox;
+        long.inbox = [];
+        for ev in batch { tell(long, ev); }
+        if long.jobs.len() == 0 && !any_alive(pids) { gone_ms = time::now_ms() - t_cancel; break; }
+        time::sleep_ms(5);
+    }
+    let busy = 0;
+    for id in long.st.nodes.keys() { busy += long.st.nodes[id]!.running.len() + long.st.nodes[id]!.stopping.len(); }
+    expect(c, "one caller of two leaves: the work goes on", after_one == 3 && still && stops_after_one == 0, f"{after_one} processes still run, {stops_after_one} stops");
+    expect(c, "the last caller leaves: every process is gone", gone_ms >= 0 && long.stops == 3 && busy == 0, f"{pids.len()} process groups gone {gone_ms} ms after the cancel, {long.stops} stops, {busy} busy slots");
+    results["cancel_processes"] = n(pids.len());
+    results["cancel_to_zero_ms"] = n(gone_ms);
+
+    // 6. the log is the state
+    let logged = (fs::read(tmp + "/three/state/events.ndjson") absolve |_| "").lines();
+    let fresh_core = new_cluster("harness", fs::read(tmp + "/three/state/secret") absolve |_| "");
+    fresh_core.lease_ms = LEASE_MS;
+    let twin = replay(fresh_core, logged);
+    expect(c, "replay of the event log gives the same state", digest(twin) == digest(_sw.st), f"{logged.len()} events, digest {digest(twin).slice(0, 12)}");
+    results["replayed_events"] = n(logged.len());
+
+    let report = opt(args, "--report", "");
+    if report != "" { fs::write(report, json_pretty(Value::Object(results), 1, ["serial_ms", "three_node_ms", "speedup_x100"]) + "\n") absolve |_| {}; }
+    process::run("rm", ["-rf", tmp]) absolve |_| "";
+    print(f"spread harness: {c.passed} passed, {c.failed.len()} failed");
+    if c.failed.len() > 0 { sys::exit(1); }
+}
+
+fn main() {
+    let args = sys::args();
+    let cmd = if args.len() > 0 { args[0] } else { "help" };
+    match cmd {
+        "probe" => cmd_probe(args),
+        "run" => cmd_run(args),
+        "plan-corpus" => cmd_plan_corpus(args),
+        "harness" => cmd_harness(args),
+        "--self-test" => cmd_harness(args),
+        _ => {
+            print("spread: run a build or test plan across the machines of tools/memex-cluster/cluster.json");
+            print("  probe                       which machines answer, and what they have");
+            print("  plan-corpus [--out FILE]    make the Lina corpus plan from this repo");
+            print("  run PLAN.json [--nodes a,b] [--serial] [--fresh] [--report FILE]");
+            print("  harness | --self-test       three local nodes, real processes: fan-out, attach, shared claims, cancel");
+        },
+    }
+}
+
+main();

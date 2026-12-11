@@ -1,0 +1,117 @@
+//! JNI entry points for `family.nina.app.Native` (host/android/app).
+//!
+//! The Java side has three jobs, and each maps to one call here:
+//!
+//! - `call(msg)` from the WebView's JavaScript interface starts an async
+//!   bridge op.
+//! - `callSync(msg)` runs a sync op and returns its answer.
+//! - `next(ms)` blocks a Java pump thread until answers are ready, then
+//!   returns them as one JSON array (null after `ms` with none). The pump
+//!   posts each batch to the WebView.
+//!
+//! Rust never calls into the JVM, so no thread attaches and no global
+//! reference is held. `init` must run once before the others.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use jni::objects::{JClass, JString};
+use jni::sys::{jint, jstring};
+use jni::JNIEnv;
+use literate_bridge::{Bridge, Config};
+
+static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn Java_family_nina_app_Native_verifyGuardian(
+    mut env: JNIEnv, _c: JClass, wire: JString, guardian: JString, request: JString, now: jni::sys::jlong,
+) -> jni::sys::jboolean {
+    let wire = text(&mut env, &wire);
+    let guardian = text(&mut env, &guardian);
+    let request = text(&mut env, &request);
+    u8::from(literate_seal::guardian::authorizes(&wire, &guardian, &request, now as u64))
+}
+
+#[cfg(target_os = "android")]
+mod alog {
+    use std::ffi::CString;
+    #[link(name = "log")]
+    extern "C" {
+        fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+    }
+    pub fn info(msg: &str) {
+        let (Ok(tag), Ok(text)) = (CString::new("nina"), CString::new(msg.replace('\0', " "))) else { return };
+        // 4 = ANDROID_LOG_INFO
+        unsafe { __android_log_write(4, tag.as_ptr(), text.as_ptr()) };
+    }
+}
+#[cfg(not(target_os = "android"))]
+mod alog {
+    pub fn info(msg: &str) {
+        eprintln!("nina: {msg}");
+    }
+}
+
+fn text(env: &mut JNIEnv, s: &JString) -> String {
+    env.get_string(s).map(Into::into).unwrap_or_default()
+}
+
+fn out(env: &mut JNIEnv, s: &str) -> jstring {
+    env.new_string(s).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// `alias` is the loopback alias (`10.0.2.2` on the emulator), or empty.
+#[no_mangle]
+pub extern "system" fn Java_family_nina_app_Native_init(mut env: JNIEnv, _c: JClass, alias: JString) -> jstring {
+    let alias = text(&mut env, &alias);
+    let cfg = Config { loopback_alias: alias.parse().ok() };
+    let msg = match BRIDGE.get() {
+        Some(_) => "bridge: already up".to_string(),
+        None => match Bridge::new(cfg.clone()) {
+            Ok(b) => {
+                let _ = BRIDGE.set(b);
+                format!("bridge: up, loopback alias {:?}", cfg.loopback_alias)
+            }
+            Err(e) => format!("bridge: runtime failed: {e}"),
+        },
+    };
+    alog::info(&msg);
+    out(&mut env, &msg)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_family_nina_app_Native_call(mut env: JNIEnv, _c: JClass, msg: JString) {
+    let msg = text(&mut env, &msg);
+    if let Some(b) = BRIDGE.get() {
+        b.call(&msg);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_family_nina_app_Native_callSync(mut env: JNIEnv, _c: JClass, msg: JString) -> jstring {
+    let msg = text(&mut env, &msg);
+    let r = match BRIDGE.get() {
+        Some(b) => b.call_sync(&msg),
+        None => r#"{"err":"bridge: not initialized"}"#.to_string(),
+    };
+    out(&mut env, &r)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_family_nina_app_Native_next(mut env: JNIEnv, _c: JClass, ms: jint) -> jstring {
+    let Some(b) = BRIDGE.get() else {
+        std::thread::sleep(Duration::from_millis(ms.max(0) as u64));
+        return std::ptr::null_mut();
+    };
+    match b.next_batch(Duration::from_millis(ms.max(0) as u64)) {
+        Some(s) => out(&mut env, &s),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// A line in logcat under the tag `nina`, for the Java side's own notes.
+#[no_mangle]
+pub extern "system" fn Java_family_nina_app_Native_log(mut env: JNIEnv, _c: JClass, msg: JString) {
+    let msg = text(&mut env, &msg);
+    alog::info(&msg);
+}

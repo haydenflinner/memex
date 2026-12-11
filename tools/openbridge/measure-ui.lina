@@ -1,0 +1,263 @@
+/// tools/openbridge/measure-ui.lina — measure a rendered UI page: text sizes,
+/// ink coverage and empty space.
+///
+/// It starts a headless Chrome, so run it under the build lock:
+///
+///   tools/build-lock tools/lina run tools/openbridge/measure-ui.lina -- \
+///     --url https://openbridge-demo.web.app/ --w 1920 --h 1080 \
+///     --wait 9000 --out /tmp/ob-psv
+///
+/// (`/` is the demo's Conning PSV page and `/ferry` its Conning ferry.)
+/// `--theme` sets `data-obc-theme` on the root after load. The live
+/// OpenBridge demo keeps its palette in its own store and puts it back, so
+/// the switch has no effect there.
+///
+/// It writes <out>/shot.png, <out>/runs.json (one row per visible text run)
+/// and <out>/summary.json, and prints the summary.
+///
+/// What it measures (facts about the rendered page at this viewport):
+/// - every visible text run: its rendered font size in CSS px (an SVG text's
+///   computed size times its screen transform scale), family, weight, colour
+///   and box;
+/// - ink: a pixel is ink when its colour is more than --ink-delta (max
+///   channel difference, 0..255) from every background colour; the
+///   background colours are the screenshot colours that each cover at least
+///   --bg-share of the viewport;
+/// - empty cells: the viewport split into --cell px squares; a cell is empty
+///   when it holds no ink pixel;
+/// - per text run, the ink box in the screenshot; for digits and capitals its
+///   height is the measured cap height, and cap / 0.714 the size.
+/// What it does not measure: physical size, viewing distance, sunlight.
+/// Those are model inputs; see devlog-openbridge-research-2026-12-05.
+
+use "../../host/web/e2e/drive";
+use "../lib/json";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::regex;
+use std::sys;
+use std::time;
+
+// Noto Sans 2.012 OS/2 sCapHeight / unitsPerEm (714 / 1000)
+const CAP = 0.714;
+
+const RUNS_JS = "(() => {
+  const out = [];
+  const vw = innerWidth, vh = innerHeight;
+  const walk = (root) => {
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    for (let n = tw.currentNode; n; n = tw.nextNode()) {
+      if (n.nodeType === 1) { if (n.shadowRoot) walk(n.shadowRoot); continue; }
+      const t = n.textContent.replace(/\\s+/g, ' ').trim();
+      if (!t) continue;
+      // A text node slotted straight into a shadow root renders with its
+      // slot's style (the flat tree), not its light-DOM parent's.
+      let el = n.parentElement; if (!el) continue;
+      for (let s = n.assignedSlot; s; s = s.assignedSlot) el = s;
+      const cs = getComputedStyle(el);
+      if (cs.visibility === 'hidden' || cs.display === 'none' || +cs.opacity === 0) continue;
+      const r = document.createRange(); r.selectNodeContents(n);
+      const b = r.getBoundingClientRect();
+      if (b.width < 1 || b.height < 1 || b.right < 0 || b.bottom < 0 || b.left > vw || b.top > vh) continue;
+      let fs = parseFloat(cs.fontSize), scale = 1;
+      if (el instanceof SVGElement && el.getScreenCTM) {
+        const m = el.getScreenCTM(); if (m) scale = Math.sqrt(Math.abs(m.a * m.d - m.b * m.c));
+      }
+      out.push({ text: t.slice(0, 80), chars: t.length, fs_css: fs, scale: +scale.toFixed(4), fs_px: +(fs * scale).toFixed(2),
+        family: cs.fontFamily.split(',')[0].replace(/[\"']/g, '').trim(), weight: cs.fontWeight, color: cs.color,
+        svg: el instanceof SVGElement, x: Math.round(b.left), y: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height) });
+    }
+  };
+  walk(document.documentElement);
+  return out;
+})()";
+
+// Pixel statistics over the screenshot, run on about:blank so the page's CSP
+// cannot block the image. @SHOT@, @BOXES@ and the numbers are filled in.
+const PIX_JS = "(async () => {
+  const img = new Image(); img.src = 'data:image/png;base64,@SHOT@';
+  await img.decode();
+  const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+  const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0);
+  const d = g.getImageData(0, 0, c.width, c.height).data, N = c.width * c.height;
+  const hist = new Map();
+  for (let i = 0; i < d.length; i += 4) { const k = (d[i] << 16) | (d[i+1] << 8) | d[i+2]; hist.set(k, (hist.get(k) || 0) + 1); }
+  const top = [...hist.entries()].sort((a, b) => b[1] - a[1]);
+  const bg = top.filter(([, n]) => n / N >= @BGSHARE@).map(([k, n]) => ({ rgb: [k >> 16, (k >> 8) & 255, k & 255], share: +(n / N).toFixed(4) }));
+  const isInk = (i) => bg.every(({ rgb }) => Math.max(Math.abs(d[i] - rgb[0]), Math.abs(d[i+1] - rgb[1]), Math.abs(d[i+2] - rgb[2])) > @INK@);
+  const cell = Math.round(@CELL@ * @DPR@), cw = Math.ceil(c.width / cell), ch = Math.ceil(c.height / cell);
+  const cells = new Uint8Array(cw * ch); let ink = 0;
+  for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) {
+    const i = (y * c.width + x) * 4;
+    if (isInk(i)) { ink++; cells[((y / cell) | 0) * cw + ((x / cell) | 0)] = 1; }
+  }
+  let full = 0; for (const v of cells) full += v;
+  // Per run: the ink box inside its text box, against the box's own most
+  // common colour. For a run of digits or capitals the ink height is the
+  // measured cap height (lining figures stand on the baseline at cap height).
+  const runs = @BOXES@;
+  const inkBoxes = runs.map(([x0, y0, w0, h0]) => {
+    const x1 = Math.max(0, Math.round(x0 * @DPR@)), y1 = Math.max(0, Math.round(y0 * @DPR@));
+    const x2 = Math.min(c.width, Math.round((x0 + w0) * @DPR@)), y2 = Math.min(c.height, Math.round((y0 + h0) * @DPR@));
+    const local = new Map();
+    for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) { const i = (y * c.width + x) * 4; const k = (d[i] << 16) | (d[i+1] << 8) | d[i+2]; local.set(k, (local.get(k) || 0) + 1); }
+    let bk = 0, bn = -1; for (const [k, n] of local) if (n > bn) { bk = k; bn = n; }
+    const br = bk >> 16, bgc = (bk >> 8) & 255, bb = bk & 255;
+    let top = Infinity, bot = -Infinity, ink = 0;
+    for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) {
+      const i = (y * c.width + x) * 4;
+      if (Math.max(Math.abs(d[i] - br), Math.abs(d[i+1] - bgc), Math.abs(d[i+2] - bb)) > @INK@) { top = Math.min(top, y); bot = Math.max(bot, y); ink++; }
+    }
+    return { ink_h_px: ink ? (bot - top + 1) / @DPR@ : 0, ink_px: ink, local_bg: [br, bgc, bb] };
+  });
+  return { inkBoxes, px_w: c.width, px_h: c.height, bg, ink_share: +(ink / N).toFixed(4), cells: cw * ch, empty_cell_share: +(1 - full / (cw * ch)).toFixed(4), distinct_colors: hist.size };
+})()";
+
+/// `--name value` flags; a flag with no value reads "1".
+fn flags(args: [str]) -> {str: str} {
+    let out: {str: str} = dict::new();
+    for (i, a) in args.enumerate() {
+        if a.starts_with("--") {
+            let v = if i + 1 < args.len() && !args[i + 1].starts_with("--") { args[i + 1] } else { "1" };
+            out[a.slice_from(2)] = v;
+        }
+    }
+    out
+}
+
+
+fn main() -> ()! {
+    let a = flags(sys::args());
+    let url = a["url"] ?? "";
+    if url == "" {
+        sys::eprint("usage: measure-ui.lina -- --url URL [--w 1920] [--h 1080] [--dpr 1] [--theme day|dusk|night|bright] [--wait 6000] [--cell 16] [--ink-delta 24] [--bg-share 0.04] [--out DIR]");
+        sys::exit(2);
+    }
+    let w = (a["w"] ?? "1920").to_int() ?? 1920;
+    let h = (a["h"] ?? "1080").to_int() ?? 1080;
+    let dpr = (a["dpr"] ?? "1").to_float() ?? 1.0;
+    let wait = (a["wait"] ?? "6000").to_int() ?? 6000;
+    let cell = a["cell"] ?? "16";
+    let ink = a["ink-delta"] ?? "24";
+    let bg_share = a["bg-share"] ?? "0.04";
+    let theme = a["theme"] ?? "";
+    let out = match a["out"] { null => fs::mkdtemp("measure-ui-")?, o => o! };
+    fs::make_dir(out) absolve |_| {};
+
+    let opts = DriveOpts::bare();
+    opts.args = ["--hide-scrollbars", "--force-color-profile=srgb", f"--window-size={w},{h}"];
+    let d = Drive::launch(opts)?;
+    let err = "";
+    let runs = Value::Null;
+    let pix = Value::Null;
+    let measure = || -> ()! {
+        d.metrics(w, h, dpr, false)?;
+        d.open(url)?;
+        d.sleep(wait);
+        if theme != "" {
+            d.eval_js(f"document.documentElement.setAttribute('data-obc-theme', {js_str(theme)}); 1")?;
+            d.sleep(800);
+        }
+        // Text runs, through open shadow roots.
+        runs = d.eval_js(RUNS_JS)?;
+        let p = cdp_obj();
+        p["format"] = vstr("png");
+        p["captureBeyondViewport"] = vbool(false);
+        let shot = cdp_capture(d.cdp, p)?;
+        fs::write_base64(out + "/shot.png", shot)?;
+        let boxes = (runs.as_array() ?? []).map(|r| Value::Array([r.get("x"), r.get("y"), r.get("w"), r.get("h")]));
+        d.open("about:blank")?;
+        d.wait_for("location.href === 'about:blank'", 10000, "about:blank")?;
+        let js = PIX_JS.replace("@SHOT@", shot).replace("@BOXES@", json_line(Value::Array(boxes), []))
+            .replace("@BGSHARE@", bg_share).replace("@INK@", ink).replace("@CELL@", cell).replace("@DPR@", f"{dpr}");
+        pix = d.eval_js_timeout(js, 120000)?;
+        return;
+    };
+    measure() absolve |e| { err = f"{e}"; };
+    d.close();
+    if err != "" { raise t"{err}"; }
+
+    // Merge each run's ink box; digits and capitals only: their ink height is
+    // the cap height. Size used below: the size the measured cap height
+    // implies where the run allows it, else the CSS size times the SVG scale.
+    let ink_boxes = pix.get("inkBoxes").as_array() ?? [];
+    let rows: [{Value}] = [];
+    for (i, r) in (runs.as_array() ?? []).enumerate() {
+        let row = r.as_dict() ?? cdp_obj();
+        let b = if i < ink_boxes.len() { ink_boxes[i] } else { Value::Null };
+        for k in ["ink_h_px", "ink_px", "local_bg"] { row[k] = b.get(k); }
+        let t = r.get("text").str_or("");
+        let ink_h = b.get("ink_h_px").float_or(0.0);
+        let fs_px = r.get("fs_px").float_or(0.0);
+        let capsy = (regex::is_match("^[-+−]?[0-9A-Z.,:°]+$", t) absolve |_| false) && (regex::is_match("[0-9A-Z]", t) absolve |_| false) && !t.contains(",");
+        let from_ink = if capsy && ink_h > 0.0 { (ink_h / CAP * 10.0).round() / 10.0 } else { -1.0 };
+        if from_ink >= 0.0 { row["fs_from_ink"] = Value::Number(from_ink); }
+        row["fs_eff"] = Value::Number(if from_ink >= 0.0 { from_ink } else { fs_px });
+        rows.push(row);
+    }
+    // Summary. Sizes are weighted by characters, so a long label counts more than a unit.
+    let sizes: [float] = [];
+    for r in rows {
+        let n = r["chars"]!.int_or(0);
+        let fe = r["fs_eff"]!.float_or(0.0);
+        for _ in 0..n { sizes.push(fe); }
+    }
+    sizes = sizes.sorted();
+    let q = |p: float| -> Value {
+        if sizes.len() == 0 { return Value::Null; }
+        let i = (p * sizes.len().to_float()).floor().to_int();
+        Value::Number(sizes[if i < sizes.len() - 1 { i } else { sizes.len() - 1 }])
+    };
+    let hist = cdp_obj();
+    for r in rows {
+        let k = f"{r["fs_eff"]!.float_or(0.0).round().to_int()}";
+        hist[k] = vnum((hist[k] ?? vnum(0)).int_or(0) + r["chars"]!.int_or(0));
+    }
+    let numeric = rows.filter(|r| regex::is_match("^[-+−]?\\d[\\d.,:]*$", r["text"]!.str_or("")) absolve |_| false);
+    let families: [str] = [];
+    for r in rows {
+        let f = r["family"]!.str_or("");
+        if !families.contains(f) { families.push(f); }
+    }
+    let viewport = cdp_obj();
+    viewport["w"] = vnum(w);
+    viewport["h"] = vnum(h);
+    viewport["dpr"] = Value::Number(dpr);
+    let font = cdp_obj();
+    font["min"] = q(0.0);
+    font["p10"] = q(0.1);
+    font["median"] = q(0.5);
+    font["p90"] = q(0.9);
+    font["max"] = q(1.0);
+    let pixels = pix.as_dict() ?? cdp_obj();
+    pixels.remove("inkBoxes");
+    let s = cdp_obj();
+    s["url"] = vstr(url);
+    s["viewport"] = Value::Object(viewport);
+    s["theme"] = if theme != "" { vstr(theme) } else { Value::Null };
+    s["when"] = vstr(time::utc_iso());
+    s["text_runs"] = vnum(rows.len());
+    s["chars"] = vnum(sizes.len());
+    s["numeric_runs"] = vnum(numeric.len());
+    s["font_px_chars"] = Value::Object(font);
+    s["font_px_hist_chars"] = Value::Object(hist);
+    s["families"] = Value::Array(families.map(|f| vstr(f)));
+    s["numeric_cap_px"] = Value::Array(numeric.map(|r| r["ink_h_px"]!.float_or(0.0)).sorted().map(|v| Value::Number(v)));
+    s["numeric_fs_px"] = Value::Array(numeric.map(|r| r["fs_eff"]!.float_or(0.0)).sorted().map(|v| Value::Number(v)));
+    s["css_vs_ink"] = Value::Array(rows.filter(|r| r["fs_from_ink"] != null).map(|r| Value::Array([vstr(r["text"]!.str_or("").slice(0, 12)), r["fs_px"]!, r["fs_from_ink"]!])));
+    s["pixels"] = Value::Object(pixels);
+    let run_keys = ["text", "chars", "fs_css", "scale", "fs_px", "family", "weight", "color", "svg", "x", "y", "w", "h", "ink_h_px", "ink_px", "local_bg", "fs_from_ink", "fs_eff"];
+    fs::write(out + "/runs.json", json_pretty(Value::Array(rows.map(|r| Value::Object(r))), 1, run_keys))?;
+    let sum_keys = ["url", "viewport", "theme", "when", "text_runs", "chars", "numeric_runs", "font_px_chars", "min", "p10", "median", "p90", "max", "font_px_hist_chars", "families", "numeric_cap_px", "numeric_fs_px", "css_vs_ink", "pixels", "px_w", "px_h", "bg", "rgb", "share", "ink_share", "cells", "empty_cell_share", "distinct_colors"];
+    let text = json_pretty(Value::Object(s), 1, sum_keys);
+    fs::write(out + "/summary.json", text)?;
+    print(text);
+    sys::eprint(f"wrote {out}/shot.png runs.json summary.json");
+    return;
+}
+
+main() absolve |e| {
+    sys::eprint(f"measure-ui: {e}");
+    sys::exit(1);
+};

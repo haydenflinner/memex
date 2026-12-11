@@ -1,0 +1,646 @@
+use "sdf-kit";
+use std::parse;
+use std::parse::Value;
+
+// The sdf-kit reads a solid one point at a time. This kit adds the three
+// algorithms a mesher needs, ported from Matt Keeter's fidget (the
+// fidget-mesh and interval evaluators, rev 3afc520):
+//
+// 1. `isdf`: bounds on the distance over a whole box (interval
+//    arithmetic), so a box with no surface in it is skipped unread.
+// 2. `gsdf`: the distance and its gradient at a point (forward-mode
+//    dual numbers), so each surface crossing knows its normal.
+// 3. `contour` and `mesh`: dual contouring. Each grid cell that the
+//    surface passes through gets one vertex, placed where the tangent
+//    planes of its crossings meet (`qsolve`). Each grid edge that the
+//    surface crosses joins the vertices of the cells around it: a
+//    segment in 2D, a quad in 3D.
+//
+// The grid is `n` cells a side over [-1, 1] (2D) or [-1, 1]³ (3D), and
+// `n` is a power of two. Lattice point `i` sits at -1 + 2i/n, the same
+// lattice fidget-mesh samples at octree depth log2(n).
+
+// ---------------------------------------------------------------------
+// 1. Intervals
+
+/// A closed interval of floats.
+struct Iv { lo: float, hi: float }
+
+fn iv(lo: float, hi: float) -> Iv { Iv { lo, hi } }
+fn iadd(a: Iv, b: Iv) -> Iv { iv(a.lo + b.lo, a.hi + b.hi) }
+fn isubk(a: Iv, k: float) -> Iv { iv(a.lo - k, a.hi - k) }
+fn imin(a: Iv, b: Iv) -> Iv { iv(a.lo.min(b.lo), a.hi.min(b.hi)) }
+fn imax(a: Iv, b: Iv) -> Iv { iv(a.lo.max(b.lo), a.hi.max(b.hi)) }
+fn ineg(a: Iv) -> Iv { iv(-a.hi, -a.lo) }
+fn iabs(a: Iv) -> Iv {
+    if a.lo >= 0.0 { a } else if a.hi <= 0.0 { ineg(a) } else { iv(0.0, (-a.lo).max(a.hi)) }
+}
+fn isq(a: Iv) -> Iv {
+    let b = iabs(a)
+    iv(b.lo * b.lo, b.hi * b.hi)
+}
+fn isqrt(a: Iv) -> Iv { iv(a.lo.max(0.0).sqrt(), a.hi.max(0.0).sqrt()) }
+fn iscale(a: Iv, k: float) -> Iv { if k >= 0.0 { iv(a.lo * k, a.hi * k) } else { iv(a.hi * k, a.lo * k) } }
+
+/// Bounds on `sdf(s, x, y, z)` over the box `x` by `y` by `z`: every
+/// point in the box has a distance inside the result.
+fn isdf(s: Shape, x: Iv, y: Iv, z: Iv) -> Iv {
+    match s {
+        Shape::Ball { r } => isubk(isqrt(iadd(iadd(isq(x), isq(y)), isq(z))), r),
+        Shape::Brick { hx, hy, hz } => {
+            let qx = isubk(iabs(x), hx)
+            let qy = isubk(iabs(y), hy)
+            let qz = isubk(iabs(z), hz)
+            let zero = iv(0.0, 0.0)
+            let o = isqrt(iadd(iadd(isq(imax(qx, zero)), isq(imax(qy, zero))), isq(imax(qz, zero))))
+            iadd(o, imin(imax(qx, imax(qy, qz)), zero))
+        }
+        Shape::Egg { rx, ry, rz } => {
+            let len = isqrt(iadd(iadd(isq(iscale(x, 1.0 / rx)), isq(iscale(y, 1.0 / ry))), isq(iscale(z, 1.0 / rz))))
+            iscale(isubk(len, 1.0), rx.min(ry.min(rz)))
+        }
+        Shape::Cone { r, h } => {
+            let q = isqrt(iadd(isq(y), isq(z)))
+            let len = (h * h + r * r).sqrt()
+            imax(isubk(iadd(iscale(q, h / len), iscale(x, r / len)), r * h / len), ineg(x))
+        }
+        Shape::Move { dx, dy, dz, s } => isdf(s, isubk(x, dx), isubk(y, dy), isubk(z, dz)),
+        // a turned box is bounded by the box around it
+        Shape::Turn { ax, co, si, s } => {
+            if ax == 0 { isdf(s, x, iadd(iscale(y, co), iscale(z, si)), iadd(iscale(z, co), iscale(y, -si))) }
+            else if ax == 1 { isdf(s, iadd(iscale(x, co), iscale(z, -si)), y, iadd(iscale(z, co), iscale(x, si))) }
+            else { isdf(s, iadd(iscale(x, co), iscale(y, si)), iadd(iscale(y, co), iscale(x, -si)), z) }
+        }
+        Shape::Mirror { s } => isdf(s, x, y, iabs(z)),
+        Shape::Round { s, r } => isubk(isdf(s, x, y, z), r),
+        Shape::Tint { s, .. } => isdf(s, x, y, z),
+        Shape::Union { a, b } => imin(isdf(a, x, y, z), isdf(b, x, y, z)),
+        Shape::Inter { a, b } => imax(isdf(a, x, y, z), isdf(b, x, y, z)),
+        Shape::Cut { a, b } => imax(isdf(a, x, y, z), ineg(isdf(b, x, y, z))),
+        // the polynomial smooth min lies in [min - k/4, min]
+        Shape::Blend { a, b, k } => {
+            let m = imin(isdf(a, x, y, z), isdf(b, x, y, z))
+            iv(m.lo - 0.25 * k, m.hi)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// 2. Gradients: `D4`, `gsdf` and `grad` are in `sdf-kit`.
+
+// ---------------------------------------------------------------------
+// 3. Placing a vertex: the quadratic error function
+
+/// A point in space.
+struct P3 { x: float, y: float, z: float }
+
+fn p3(x: float, y: float, z: float) -> P3 { P3 { x, y, z } }
+fn mid(a: P3, b: P3) -> P3 { p3(0.5 * (a.x + b.x), 0.5 * (a.y + b.y), 0.5 * (a.z + b.z)) }
+
+/// The surface crossing on the segment from `a` (inside) to `b`
+/// (outside), found by halving the segment 16 times.
+fn crossing(s: Shape, a: P3, b: P3) -> P3 {
+    let lo = a
+    let hi = b
+    for _ in 0 .. 16 {
+        let m = mid(lo, hi)
+        if sdf(s, m.x, m.y, m.z) < 0.0 { lo = m } else { hi = m }
+    }
+    mid(lo, hi)
+}
+
+/// The sums that define a quadratic error function: for crossings `p`
+/// with unit normals `nrm`, the error of a point `x` is
+/// Σ (nrm · (x - p))². `ata` is Σ nrm nrmᵀ (row-major 3×3), `atb` is
+/// Σ nrm (nrm · p), and `mass` is the sum of the crossings, `count` of them.
+struct Qef { ata: [float], atb: [float], mass: [float], count: int }
+
+fn qef() -> Qef { Qef { ata = [0.0 for _ in 0 .. 9], atb = [0.0, 0.0, 0.0], mass = [0.0, 0.0, 0.0], count = 0 } }
+
+/// Adds the crossing `p` with gradient `g` (normalised here). A crossing
+/// with no gradient adds only to the mass point.
+fn qadd(q: Qef, p: P3, g: D4) {
+    let pv = [p.x, p.y, p.z]
+    for i in 0 .. 3 { q.mass[i] += pv[i] }
+    q.count += 1
+    let len = (g.dx * g.dx + g.dy * g.dy + g.dz * g.dz).sqrt()
+    if len > 1e-12 {
+        let nv = [g.dx / len, g.dy / len, g.dz / len]
+        let d = nv[0] * pv[0] + nv[1] * pv[1] + nv[2] * pv[2]
+        for i in 0 .. 3 {
+            q.atb[i] += nv[i] * d
+            for j in 0 .. 3 { q.ata[i * 3 + j] += nv[i] * nv[j] }
+        }
+    }
+}
+
+/// Eigenvalues and eigenvectors of a symmetric 3×3 matrix (row-major).
+/// `vecs` holds eigenvector `k` in column `k`.
+struct Eig { vals: [float], vecs: [float] }
+
+/// The cyclic Jacobi method: each rotation zeroes one off-diagonal
+/// entry, and ten sweeps leave the matrix diagonal to rounding.
+fn eigen3(m: [float]) -> Eig {
+    let a = [v for v in m]
+    let v = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    for _ in 0 .. 10 {
+        for pq in [(0, 1), (0, 2), (1, 2)] {
+            let p = pq.0
+            let q = pq.1
+            let apq = a[p * 3 + q]
+            if apq.abs() > 1e-15 {
+                let theta = (a[q * 3 + q] - a[p * 3 + p]) / (2.0 * apq)
+                let sign = if theta < 0.0 { -1.0 } else { 1.0 }
+                let t = sign / (theta.abs() + (theta * theta + 1.0).sqrt())
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let sn = t * c
+                // A ← A P, then A ← Pᵀ A, then V ← V P
+                for k in 0 .. 3 {
+                    let akp = a[k * 3 + p]
+                    let akq = a[k * 3 + q]
+                    a[k * 3 + p] = c * akp - sn * akq
+                    a[k * 3 + q] = sn * akp + c * akq
+                }
+                for k in 0 .. 3 {
+                    let apk = a[p * 3 + k]
+                    let aqk = a[q * 3 + k]
+                    a[p * 3 + k] = c * apk - sn * aqk
+                    a[q * 3 + k] = sn * apk + c * aqk
+                }
+                for k in 0 .. 3 {
+                    let vkp = v[k * 3 + p]
+                    let vkq = v[k * 3 + q]
+                    v[k * 3 + p] = c * vkp - sn * vkq
+                    v[k * 3 + q] = sn * vkp + c * vkq
+                }
+            }
+        }
+    }
+    Eig { vals = [a[0], a[4], a[8]], vecs = v }
+}
+
+/// fidget's cutoff: an eigenvalue below 1/1000 of the largest counts as
+/// zero. Too small and a near-flat cell throws its vertex far off; too
+/// large and a corner or an edge no longer snaps sharp.
+const QEF_CUTOFF = 0.001;
+
+/// The point that minimises the error, nearest the mass point along the
+/// directions the crossings leave free. A flat patch leaves two
+/// directions free, an edge one, a corner none.
+fn qsolve(q: Qef) -> P3 {
+    let n = q.count.to_float()
+    let c = [q.mass[0] / n, q.mass[1] / n, q.mass[2] / n]
+    // solve for the offset from the mass point: ata · off = atb - ata · c
+    let rhs = [q.atb[i] - (q.ata[i * 3] * c[0] + q.ata[i * 3 + 1] * c[1] + q.ata[i * 3 + 2] * c[2]) for i in 0 .. 3]
+    let e = eigen3(q.ata)
+    let top = e.vals[0].abs().max(e.vals[1].abs()).max(e.vals[2].abs())
+    let off = [0.0, 0.0, 0.0]
+    for k in 0 .. 3 {
+        let lam = e.vals[k]
+        if lam.abs() > top * QEF_CUTOFF && lam.abs() > 1e-12 {
+            let along = (e.vecs[k] * rhs[0] + e.vecs[3 + k] * rhs[1] + e.vecs[6 + k] * rhs[2]) / lam
+            for i in 0 .. 3 { off[i] += along * e.vecs[i * 3 + k] }
+        }
+    }
+    p3(c[0] + off[0], c[1] + off[1], c[2] + off[2])
+}
+
+// ---------------------------------------------------------------------
+// 4. The grid
+
+/// Lattice coordinate `i` of an `n`-cell side of [-1, 1].
+fn at(n: int, i: int) -> float { -1.0 + 2.0 * i / n }
+
+/// The state of one contouring run. `vals` caches the distance at each
+/// lattice point read so far (`known` marks them), `vid` maps a cell to
+/// its vertex (-1 for none), and `cells` lists the cells with a vertex.
+/// `dims` is 2 (the slice at height `z0`) or 3.
+struct Grid {
+    s: Shape, n: int, dims: int, z0: float,
+    vals: [float], known: [bool], vid: [int], cells: [int], verts: [P3],
+    // counters, for the oracle comparison and the pruning figure
+    tiles: int, reads: int,
+}
+
+fn grid(s: Shape, n: int, dims: int, z0: float) -> Grid {
+    let m = n + 1
+    let corners = if dims == 3 { m * m * m } else { m * m }
+    let cells = if dims == 3 { n * n * n } else { n * n }
+    Grid { s, n, dims, z0, vals = [0.0 for _ in 0 .. corners], known = [false for _ in 0 .. corners],
+        vid = [-1 for _ in 0 .. cells], cells = [], verts = [], tiles = 0, reads = 0 }
+}
+
+fn zat(g: Grid, k: int) -> float { if g.dims == 3 { at(g.n, k) } else { g.z0 } }
+fn cell_id(g: Grid, i: int, j: int, k: int) -> int { i + g.n * (j + g.n * k) }
+
+/// The distance at lattice point `(i, j, k)`, read once and cached.
+fn corner(g: Grid, i: int, j: int, k: int) -> float {
+    let m = g.n + 1
+    let c = i + m * (j + m * k)
+    if !g.known[c] {
+        g.vals[c] = sdf(g.s, at(g.n, i), at(g.n, j), zat(g, k))
+        g.known[c] = true
+        g.reads += 1
+    }
+    g.vals[c]
+}
+
+/// The corners of a cell, numbered `dx + 2 dy + 4 dz`, and its edges as
+/// pairs of corners: four along x, four along y, four along z.
+fn corner_offset(c: int) -> (int, int, int) { (c mod 2, (c ~/ 2) mod 2, c ~/ 4) }
+fn cell_edges(dims: int) -> [(int, int)] {
+    if dims == 3 {
+        [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+    } else {
+        [(0, 1), (2, 3), (0, 2), (1, 3)]
+    }
+}
+
+/// Reads cell `(i, j, k)`. If the surface passes through it (its corners
+/// differ in sign), finds the crossing and normal on each edge that
+/// changes sign, places the cell's vertex by the error function, and
+/// keeps it inside the cell.
+fn visit_cell(g: Grid, i: int, j: int, k: int) {
+    let nc = if g.dims == 3 { 8 } else { 4 }
+    let inside = []
+    let pts = []
+    for c in 0 .. nc {
+        let o = corner_offset(c)
+        inside.push(corner(g, i + o.0, j + o.1, k + o.2) < 0.0)
+        pts.push(p3(at(g.n, i + o.0), at(g.n, j + o.1), zat(g, k + o.2)))
+    }
+    let some_in = inside.any(|b: bool| b)
+    let some_out = inside.any(|b: bool| !b)
+    if some_in && some_out {
+        let q = qef()
+        for e in cell_edges(g.dims) {
+            if inside[e.0] != inside[e.1] {
+                let p = if inside[e.0] { crossing(g.s, pts[e.0], pts[e.1]) } else { crossing(g.s, pts[e.1], pts[e.0]) }
+                let gr = grad(g.s, p.x, p.y, p.z)
+                // in 2D the slice's own normal is the gradient's x and y
+                qadd(q, p, if g.dims == 3 { gr } else { D4 { v = gr.v, dx = gr.dx, dy = gr.dy, dz = 0.0 } })
+            }
+        }
+        let v = qsolve(q)
+        let lo = pts[0]
+        let hi = pts[nc - 1]
+        let kept = p3(v.x.max(lo.x).min(hi.x), v.y.max(lo.y).min(hi.y), v.z.max(lo.z).min(hi.z))
+        g.vid[cell_id(g, i, j, k)] = g.verts.len()
+        g.verts.push(kept)
+        g.cells.push(cell_id(g, i, j, k))
+    }
+}
+
+/// Walks the tile of `w` cells a side at cell `(i0, j0, k0)`. A tile
+/// whose distance bounds have one sign holds no surface and is skipped
+/// unread; a mixed one splits in four (2D) or eight (3D) down to single
+/// cells. This is fidget's octree descent, with every leaf at full depth.
+fn walk(g: Grid, i0: int, j0: int, k0: int, w: int) {
+    g.tiles += 1
+    let z = if g.dims == 3 { iv(at(g.n, k0), at(g.n, k0 + w)) } else { iv(g.z0, g.z0) }
+    let d = isdf(g.s, iv(at(g.n, i0), at(g.n, i0 + w)), iv(at(g.n, j0), at(g.n, j0 + w)), z)
+    if d.lo >= 0.0 || d.hi < 0.0 {
+        return
+    }
+    if w == 1 {
+        visit_cell(g, i0, j0, k0)
+    } else {
+        let h = w ~/ 2
+        let kmax = if g.dims == 3 { 2 } else { 1 }
+        for dk in 0 .. kmax {
+            for dj in 0 .. 2 {
+                for di in 0 .. 2 { walk(g, i0 + di * h, j0 + dj * h, k0 + dk * h, h) }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// 5. Contours and meshes
+
+/// A closed 2D contour: `pts` and segments `a` → `b` with the inside on
+/// the left, so the loops run counter-clockwise around the solid.
+struct Seg { a: int, b: int }
+struct Contour { pts: [P3], segs: [Seg], n: int, tiles: int, reads: int }
+
+/// The outline of `s` where the plane `z = z0` cuts it, on an `n`-cell grid.
+fn contour(s: Shape, n: int, z0: float) -> Contour {
+    let g = grid(s, n, 2, z0)
+    walk(g, 0, 0, 0, n)
+    let segs = []
+    for c in g.cells {
+        let i = c mod n
+        let j = c ~/ n
+        // the x edge along the top of the cell, shared with the cell above
+        if j + 1 < n {
+            let a = corner(g, i, j + 1, 0) < 0.0
+            if a != (corner(g, i + 1, j + 1, 0) < 0.0) {
+                let lo = g.vid[cell_id(g, i, j, 0)]
+                let up = g.vid[cell_id(g, i, j + 1, 0)]
+                segs.push(if a { Seg { a = lo, b = up } } else { Seg { a = up, b = lo } })
+            }
+        }
+        // the y edge along the right of the cell, shared with the cell to the right
+        if i + 1 < n {
+            let a = corner(g, i + 1, j, 0) < 0.0
+            if a != (corner(g, i + 1, j + 1, 0) < 0.0) {
+                let left = g.vid[cell_id(g, i, j, 0)]
+                let right = g.vid[cell_id(g, i + 1, j, 0)]
+                segs.push(if a { Seg { a = right, b = left } } else { Seg { a = left, b = right } })
+            }
+        }
+    }
+    Contour { pts = g.verts, segs, n, tiles = g.tiles, reads = g.reads }
+}
+
+/// The area inside a contour (the shoelace sum; each segment adds the
+/// signed area of the triangle it makes with the origin).
+fn area(c: Contour) -> float {
+    let total = 0.0
+    for sg in c.segs {
+        let p = c.pts[sg.a]
+        let q = c.pts[sg.b]
+        total += 0.5 * (p.x * q.y - q.x * p.y)
+    }
+    total
+}
+
+/// The area inside the slice `z = z0` by counting: the cells of an
+/// `n`-cell grid whose centres are inside, times the area of a cell. A
+/// slow, plain answer to check `area(contour(..))` against.
+fn sampled_area(s: Shape, n: int, z0: float) -> float {
+    let inside = 0
+    for j in 0 .. n {
+        for i in 0 .. n {
+            if sdf(s, at(2 * n, 2 * i + 1), at(2 * n, 2 * j + 1), z0) < 0.0 { inside += 1 }
+        }
+    }
+    inside * 4.0 / (n * n).to_float()
+}
+
+/// A triangle mesh: `verts` and triangles `a`, `b`, `c` wound
+/// counter-clockwise seen from outside.
+struct Tri { a: int, b: int, c: int }
+struct Mesh { verts: [P3], tris: [Tri], n: int, tiles: int, reads: int }
+
+fn quad(tris: [Tri], q0: int, q1: int, q2: int, q3: int, out: bool) {
+    if out {
+        tris.push(Tri { a = q0, b = q1, c = q2 })
+        tris.push(Tri { a = q0, b = q2, c = q3 })
+    } else {
+        tris.push(Tri { a = q0, b = q2, c = q1 })
+        tris.push(Tri { a = q0, b = q3, c = q2 })
+    }
+}
+
+/// The surface of `s` as a triangle mesh, on an `n`-cell grid over [-1, 1]³.
+/// Each crossed lattice edge gives one quad (two triangles) through the
+/// vertices of its four cells, wound so that its normal points from the
+/// inside end of the edge to the outside end.
+fn mesh(s: Shape, n: int) -> Mesh {
+    let g = grid(s, n, 3, 0.0)
+    walk(g, 0, 0, 0, n)
+    let tris = []
+    for c in g.cells {
+        let i = c mod n
+        let j = (c ~/ n) mod n
+        let k = c ~/ (n * n)
+        let v = |a: int, b: int, cc: int| g.vid[cell_id(g, a, b, cc)]
+        // the three edges that leave the cell's far corner backwards: each
+        // is shared by this cell and three neighbours on the far side
+        if j + 1 < n && k + 1 < n {
+            let a = corner(g, i, j + 1, k + 1) < 0.0
+            if a != (corner(g, i + 1, j + 1, k + 1) < 0.0) {
+                quad(tris, v(i, j, k), v(i, j + 1, k), v(i, j + 1, k + 1), v(i, j, k + 1), a)
+            }
+        }
+        if i + 1 < n && k + 1 < n {
+            let a = corner(g, i + 1, j, k + 1) < 0.0
+            if a != (corner(g, i + 1, j + 1, k + 1) < 0.0) {
+                quad(tris, v(i, j, k), v(i, j, k + 1), v(i + 1, j, k + 1), v(i + 1, j, k), a)
+            }
+        }
+        if i + 1 < n && j + 1 < n {
+            let a = corner(g, i + 1, j + 1, k) < 0.0
+            if a != (corner(g, i + 1, j + 1, k + 1) < 0.0) {
+                quad(tris, v(i, j, k), v(i + 1, j, k), v(i + 1, j + 1, k), v(i, j + 1, k), a)
+            }
+        }
+    }
+    Mesh { verts = g.verts, tris, n, tiles = g.tiles, reads = g.reads }
+}
+
+// ---------------------------------------------------------------------
+// 5a. Content-addressed mesh artifacts
+
+/// The cache key of `mesh(s, n)`. `shape_key` is the whole shape tree;
+/// `n` is the whole control input. There is deliberately no seed here:
+/// meshing has no randomness. The recipe string is the algorithm/format
+/// version, part of the key rather than invalidation metadata.
+fn mesh_cache_key(s: Shape, n: int) -> str {
+    cache::key("sdf-mesh-kit.mesh.v1", "{\"shape\":\"" + shape_key(s) + "\",\"n\":" + f"{n}" + "}")
+}
+
+/// The artifact JSON of `m`: vertices, triangles, and the counters a
+/// reader may ask about. Coordinates are JSON strings in the same text
+/// form Nina prints and `str.to_float` reads with Rust's exact f64
+/// parser; JSON strings, not host JSON number parsing, carry the bits.
+fn mesh_to_json(m: Mesh) -> str {
+    let vs = [f"[\"{p.x}\",\"{p.y}\",\"{p.z}\"]" for p in m.verts]
+    let ts = [f"[{t.a},{t.b},{t.c}]" for t in m.tris]
+    "{\"v\": [" + vs.join(",") + "], \"t\": [" + ts.join(",") + "], \"n\": " + f"{m.n}" + ", \"tiles\": " + f"{m.tiles}" + ", \"reads\": " + f"{m.reads}" + "}"
+}
+
+fn num_at(v: parse::Value, i: int) -> float {
+    let a = v.as_array() ?? []
+    if i >= a.len() { return 0.0 }
+    let x = a[i]
+    // exact by construction: the coordinate strings were printed by
+    // Nina and `to_float` uses the host's correctly rounded f64 parser
+    (x.as_str() ?? "").to_float() ?? x.float_or(0.0)
+}
+fn int_at(v: parse::Value, i: int) -> int {
+    let a = v.as_array() ?? []
+    if i < a.len() { a[i].int_or(0) } else { 0 }
+}
+
+/// Restore `mesh_to_json`'s artifact. Malformed numeric fields read as
+/// zero and fail the shape check below rather than becoming a mesh.
+fn mesh_from_json(text: str) -> Mesh {
+    let j = parse::from_json(text) absolve |_e| { Value::Null }
+    let verts = [p3(num_at(row, 0), num_at(row, 1), num_at(row, 2)) for row in j.get("v").as_array() ?? []]
+    let tris = [Tri { a = int_at(row, 0), b = int_at(row, 1), c = int_at(row, 2) } for row in j.get("t").as_array() ?? []]
+    Mesh { verts, tris, n = j.get("n").int_or(0), tiles = j.get("tiles").int_or(0), reads = j.get("reads").int_or(0) }
+}
+
+/// Structural verification before a hit is used: grid size and every
+/// triangle index must agree with the artifact's own shape. This is not
+/// the oracle; the page's oracle-checked measurements are. It keeps a
+/// torn or mismatched artifact from ever reaching them.
+fn mesh_json_ok(m: Mesh, n: int) -> bool {
+    n > 0 && m.n == n && m.tris.all(|t| t.a >= 0 && t.a < m.verts.len() && t.b >= 0 && t.b < m.verts.len() && t.c >= 0 && t.c < m.verts.len())
+}
+
+/// Exact mesh equality, field by field. The cache artifact is valid only
+/// when its numbers read back as the same f64s, so structural equality of
+/// instances is not enough to assume here.
+fn same_mesh(a: Mesh, b: Mesh) -> bool {
+    if a.n != b.n || a.tiles != b.tiles || a.reads != b.reads { return false }
+    if a.verts.len() != b.verts.len() || a.tris.len() != b.tris.len() { return false }
+    for i in 0 .. a.verts.len() {
+        let p = a.verts[i]
+        let q = b.verts[i]
+        if p.x != q.x || p.y != q.y || p.z != q.z { return false }
+    }
+    for i in 0 .. a.tris.len() {
+        let t = a.tris[i]
+        let u = b.tris[i]
+        if t.a != u.a || t.b != u.b || t.c != u.c { return false }
+    }
+    true
+}
+
+/// `mesh(s, n)` through the platform's content-addressed cache. A hit
+/// restores the artifact and never walks the grid; a miss computes the
+/// mesh exactly as before and stores its JSON for every later page and
+/// open. The input key covers the shape tree and `n`, so staleness is
+/// impossible by construction.
+fn cached_mesh(s: Shape, n: int) -> Mesh {
+    let key = mesh_cache_key(s, n)
+    if let hit? = cache::get(key) {
+        let m = mesh_from_json(hit)
+        if mesh_json_ok(m, n) { return m }
+    }
+    let m = mesh(s, n)
+    let text = mesh_to_json(m)
+    // Prove the artifact round-trips before anyone can ship it. A failed
+    // proof means no cache write, never a failed computation: absence is
+    // the only legal cache failure. The lazy re-verifier compares this
+    // exact text with a later recomputation.
+    if same_mesh(mesh_from_json(text), m) {
+        cache::put(key, text) absolve |_e| { false }
+    } else { false }
+    m
+}
+
+fn sub3(a: P3, b: P3) -> P3 { p3(a.x - b.x, a.y - b.y, a.z - b.z) }
+fn cross3(a: P3, b: P3) -> P3 { p3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+fn dot3(a: P3, b: P3) -> float { a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// The volume a closed mesh encloses (the divergence theorem: each
+/// triangle adds the signed volume of the tetrahedron it makes with the origin).
+fn volume(m: Mesh) -> float {
+    let total = 0.0
+    for t in m.tris { total += dot3(m.verts[t.a], cross3(m.verts[t.b], m.verts[t.c])) / 6.0 }
+    total
+}
+
+/// The surface area of a mesh.
+fn surface(m: Mesh) -> float {
+    let total = 0.0
+    for t in m.tris {
+        let a = m.verts[t.a]
+        total += 0.5 * dot3(cross3(sub3(m.verts[t.b], a), sub3(m.verts[t.c], a)), cross3(sub3(m.verts[t.b], a), sub3(m.verts[t.c], a))).sqrt()
+    }
+    total
+}
+
+/// Whether a mesh is closed: every directed edge appears exactly once,
+/// and so does its reverse. A closed mesh has no holes and no fins.
+fn closed(m: Mesh) -> bool {
+    let seen: {int} = dict::new()
+    let ok = true
+    for t in m.tris {
+        for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            let key = f"{e.0},{e.1}"
+            if seen.contains_key(key) { ok = false }
+            seen.insert(key, 1);
+        }
+    }
+    for t in m.tris {
+        for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            if !seen.contains_key(f"{e.1},{e.0}") { ok = false }
+        }
+    }
+    ok
+}
+
+/// V - E + F. A closed mesh of a solid with no handles gives 2.
+fn euler(m: Mesh) -> int { m.verts.len() - 3 * m.tris.len() ~/ 2 + m.tris.len() }
+
+/// The mesh as Wavefront OBJ text, which most 3D tools (and the fidget
+/// oracle) read.
+fn obj(m: Mesh) -> str {
+    let lines = [f"v {p.x} {p.y} {p.z}" for p in m.verts]
+    for t in m.tris { lines.push(f"f {t.a + 1} {t.b + 1} {t.c + 1}") }
+    lines.join("\n")
+}
+
+/// The contour as one `x1 y1 x2 y2` line per segment.
+fn segs_text(c: Contour) -> str {
+    [f"{c.pts[sg.a].x} {c.pts[sg.a].y} {c.pts[sg.b].x} {c.pts[sg.b].y}" for sg in c.segs].join("\n")
+}
+
+// ---------------------------------------------------------------------
+// 6. Pictures
+
+/// A contour drawn in a `size`-pixel square: the grid's frame, and each
+/// segment as a line. The contour's y points up and the picture's y
+/// points down, so y turns over.
+fn outline(c: Contour, size: px) -> [Img] {
+    let half = size * 0.5
+    let out = [Img::Path { points = [(0.0px, 0.0px), (size, 0.0px), (size, size), (0.0px, size)], closed = true, fill = "", stroke = "#888888", stroke_w = 1.0px }]
+    for sg in c.segs {
+        let p = c.pts[sg.a]
+        let q = c.pts[sg.b]
+        out.push(Img::Line { x = half + half * p.x, y = half - half * p.y, x2 = half + half * q.x, y2 = half - half * q.y, stroke = "#2266cc", stroke_w = 2.0px })
+    }
+    out
+}
+
+impl Draw for Contour {
+    fn draw(self) -> [Img] { outline(self, 240px) }
+}
+
+/// The mesh seen from the front-right and above: each triangle a flat
+/// grey by how far it faces the light, far ones painted first.
+fn shaded(m: Mesh, size: px) -> [Img] {
+    let half = size * 0.5
+    // turn 35° about z, then tip 25° about x. In view space x is right,
+    // z is up and y points away from the eye, so a picture is (x, −z):
+    // the picture's y points down.
+    let ca = 0.819
+    let sa = 0.574
+    let cb = 0.906
+    let sb = 0.423
+    let view = [p3(ca * p.x - sa * p.y, cb * (sa * p.x + ca * p.y) - sb * p.z, sb * (sa * p.x + ca * p.y) + cb * p.z) for p in m.verts]
+    // far first: sort by minus the depth
+    let near = [-(view[t.a].y + view[t.b].y + view[t.c].y) for t in m.tris]
+    let out = []
+    for ti in near.argsort() {
+        let t = m.tris[ti]
+        let a = view[t.a]
+        let b = view[t.b]
+        let c = view[t.c]
+        let nrm = cross3(sub3(b, a), sub3(c, a))
+        let len = dot3(nrm, nrm).sqrt()
+        // faces toward the eye (−y in view space) only
+        if len > 0.0 && nrm.y < 0.0 {
+            let light = (-0.3 * nrm.x - 0.6 * nrm.y + 0.74 * nrm.z) / len
+            out.push(Img::Path { points = [(half + half * a.x, half - half * a.z), (half + half * b.x, half - half * b.z), (half + half * c.x, half - half * c.z)], closed = true, fill = grey(light.max(-1.0).min(1.0)), stroke = "", stroke_w = 0.0px })
+        }
+    }
+    out
+}
+
+impl Draw for Mesh {
+    fn draw(self) -> [Img] { shaded(self, 240px) }
+}
+
+check isdf(ball(1.0), iv(2.0, 3.0), iv(0.0, 0.0), iv(0.0, 0.0)).lo == 1.0
+check isdf(egg(2.0, 1.0, 1.0), iv(4.0, 6.0), iv(0.0, 0.0), iv(0.0, 0.0)).lo == 1.0
+check isdf(rounded(brick(1.0, 1.0, 1.0), 0.5), iv(3.0, 4.0), iv(0.0, 0.0), iv(0.0, 0.0)).lo == 1.5
+check eigen3([2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 1.0]).vals == [2.0, 3.0, 1.0]
+check (area(contour(ball(0.5), 16, 0.0)) - 0.785).abs() < 0.01
+check closed(mesh(ball(0.5), 8))
+check euler(mesh(ball(0.5), 8)) == 2

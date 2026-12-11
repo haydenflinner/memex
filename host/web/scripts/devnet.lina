@@ -1,0 +1,1101 @@
+/// host/web/scripts/devnet.lina — Pure-Mimas local devnet supervisor.
+///
+/// Subsumes `host/web/scripts/devnet.mjs`, `machine-admit.mjs`, and the
+/// relay/keeper/owner-reaper supervision logic on top of Mimas's supervisor
+/// stdlib (`std::Path`, `std::process`, `std::time`, `std::sys`, `std::net`,
+/// `std::http`). The one-time headless-Chrome fresh-world seed runs as its own
+/// script, `scripts/seed-devnet.lina` (over `e2e/drive.lina`), when `.seeded`
+/// is absent.
+
+use std::Path;
+use std::fs::FileLock;
+use std::http;
+use std::net;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+
+// ── Small pure helpers ────────────────────────────────────────────────────────
+
+fn real_or(p: Path) -> Path {
+    p.resolve() absolve |_| p
+}
+
+fn repeat_str(s: str, n: int) -> str {
+    let parts: [str] = [];
+    for _i in 0 .. n {
+        parts.push(s);
+    }
+    parts.join("")
+}
+
+fn prefix_slice(s: str, n: int) -> str {
+    let cs = s.chars();
+    let out: [str] = [];
+    let limit = if cs.len() < n { cs.len() } else { n };
+    for i in 0 .. limit {
+        out.push(cs[i]);
+    }
+    out.join("")
+}
+
+fn parse_float_or(s: str, fallback: float) -> float {
+    let t = s.trim();
+    if t == "" { return fallback; }
+    let v = parse::from_json(t) absolve |_| Value::Null;
+    v.float_or(fallback)
+}
+
+fn parse_int_or(s: str, fallback: int) -> int {
+    let t = s.trim();
+    if t == "" { return fallback; }
+    let v = parse::from_json(t) absolve |_| Value::Null;
+    v.int_or(fallback)
+}
+
+fn env_int(name: str, fallback: int) -> int {
+    match sys::env(name) {
+        null => fallback,
+        s => parse_int_or(s!, fallback),
+    }
+}
+
+fn env_float(name: str, fallback: float) -> float {
+    match sys::env(name) {
+        null => fallback,
+        s => parse_float_or(s!, fallback),
+    }
+}
+
+fn http_reachable(url: str, timeout_ms: int) -> bool {
+    let res = http::get(url, [], timeout_ms) absolve |_| (-1, "");
+    res.0 >= 0
+}
+
+fn ensure_trailing_slash(url: str) -> str {
+    if url.ends_with("/") { url } else { url + "/" }
+}
+
+fn strip_ansi(line: str) -> str {
+    line.sed("\\x1b\\[[0-9;]*[A-Za-z]", "")
+}
+
+fn with_heap_cap(existing: str, mb: int) -> str {
+    if mb <= 0 || "--max-old-space-size" in existing {
+        return existing;
+    }
+    if existing.trim() == "" {
+        return f"--max-old-space-size={mb}";
+    }
+    f"{existing.trim()} --max-old-space-size={mb}"
+}
+
+// ── Machine admission (subsumes host/web/scripts/machine-admit.mjs) ──────────
+
+struct MachineState {
+    free_pct: float,
+    swap_used_pct: float,
+    pressure: str,
+}
+
+struct AdmitResult {
+    ok: bool,
+    reason: str,
+}
+
+fn probe_machine_state() -> MachineState {
+    match sys::env("LIT_MACHINE_ADMIT_PROBE") {
+        null => {},
+        probe => {
+            let out = (process::run("sh", ["-c", probe!]) absolve |_| "").trim();
+            let fields = regex::split("\\s+", out) absolve |_| [];
+            let free_pct = if fields.len() > 0 { parse_float_or(fields[0], -1.0) } else { -1.0 };
+            let swap_pct = if fields.len() > 1 { parse_float_or(fields[1], -1.0) } else { -1.0 };
+            let pressure = if fields.len() > 2 && fields[2] != "" { fields[2] } else { "unknown" };
+            return MachineState { free_pct = free_pct, swap_used_pct = swap_pct, pressure = pressure };
+        }
+    }
+
+    if sys::os() != "macos" {
+        return MachineState { free_pct = 100.0, swap_used_pct = 0.0, pressure = "unsupported" };
+    }
+
+    let mp = process::run("memory_pressure", []) absolve |_| "";
+    let free_caps = regex::captures("free percentage:\\s*(\\d+(?:\\.\\d+)?)%", mp) absolve |_| [];
+    let free_pct = if free_caps.len() >= 2 { parse_float_or(free_caps[1], 100.0) } else { 100.0 };
+
+    let p_caps = regex::captures("pressure:\\s*(\\w+)", mp) absolve |_| [];
+    let pressure = if p_caps.len() >= 2 { p_caps[1] } else { "" };
+    if pressure == "" {
+        match Path::home() {
+            null => {},
+            h => {
+                let elog = h! / "Library" / "Logs" / "earlyoom.out.log";
+                if elog.is_file() {
+                    let raw = elog.read_text() absolve |_| "";
+                    let lines = raw.trim().split("\n");
+                    if lines.len() > 0 {
+                        let last_line = lines[lines.len() - 1];
+                        let ec = regex::captures("pressure:\\s*(\\w+)", last_line) absolve |_| [];
+                        if ec.len() >= 2 {
+                            pressure = ec[1];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pressure == "" {
+        pressure = "unknown";
+    }
+
+    let sw = process::run("sysctl", ["-n", "vm.swapusage"]) absolve |_| "";
+    let t_caps = regex::captures("total = ([\\d.]+)M", sw) absolve |_| [];
+    let u_caps = regex::captures("used = ([\\d.]+)M", sw) absolve |_| [];
+    let total = if t_caps.len() >= 2 { parse_float_or(t_caps[1], 0.0) } else { 0.0 };
+    let used = if u_caps.len() >= 2 { parse_float_or(u_caps[1], 0.0) } else { 0.0 };
+    let swap_pct = if total > 0.0 { (100.0 * used) / total } else { 0.0 };
+    MachineState { free_pct = free_pct, swap_used_pct = swap_pct, pressure = pressure }
+}
+
+fn fmt_machine_state(s: MachineState) -> str {
+    f"{s.free_pct.format(0)}% memory free, swap {s.swap_used_pct.format(0)}% used, pressure {s.pressure}"
+}
+
+fn admission_reasons(s: MachineState, min_free: float, max_swap: float) -> [str] {
+    let why: [str] = [];
+    if s.free_pct < min_free {
+        why.push(f"{s.free_pct.format(0)}% memory free < {min_free.format(0)}%");
+    }
+    if s.pressure != "normal" && s.pressure != "unknown" && s.pressure != "unsupported" && s.swap_used_pct > max_swap {
+        why.push(f"{s.pressure} pressure with swap {s.swap_used_pct.format(0)}% used > {max_swap.format(0)}%");
+    }
+    why
+}
+
+fn check_admission(species: str, estimated_mb: int) -> AdmitResult {
+    if (sys::env("LIT_MACHINE_ADMIT") ?? "") == "off" {
+        return AdmitResult { ok = true, reason = "admission disabled" };
+    }
+    let min_free = env_float("LIT_MACHINE_ADMIT_MIN_FREE", 30.0);
+    let max_swap = env_float("LIT_MACHINE_ADMIT_MAX_SWAP", 90.0);
+    let wait_ms = env_int("LIT_MACHINE_ADMIT_WAIT_MS", 120000);
+    let poll_ms = env_int("LIT_MACHINE_ADMIT_POLL_MS", 2000);
+
+    let started = time::now_ms();
+    let state = probe_machine_state();
+    let why = admission_reasons(state, min_free, max_swap);
+    if why.len() == 0 {
+        return AdmitResult { ok = true, reason = "" };
+    }
+    if wait_ms <= 0 {
+        return AdmitResult { ok = false, reason = why.join("; ") };
+    }
+    sys::eprint(f"[admit] {species} (~{estimated_mb} MB) waits: {why.join("; ")} ({fmt_machine_state(state)})");
+    while time::now_ms() - started < wait_ms {
+        time::sleep_ms(poll_ms);
+        state = probe_machine_state();
+        why = admission_reasons(state, min_free, max_swap);
+        if why.len() == 0 {
+            let waited_s = (time::now_ms() - started).to_float() / 1000.0;
+            sys::eprint(f"[admit] {species} may start after {waited_s.format(1)}s ({fmt_machine_state(state)})");
+            return AdmitResult { ok = true, reason = "" };
+        }
+    }
+    AdmitResult { ok = false, reason = why.join("; ") }
+}
+
+// ── Orphan-proof owner-reaper (subsumes host/web/e2e/owner-reaper.js) ────────
+
+fn resolve_mimas_bin(root: Path) -> str {
+    let shim = root / "tools" / "mimas";
+    if shim.is_file() { return shim.to_string(); }
+    let p1 = root / "host" / "target" / "debug" / "mimas";
+    if p1.is_file() { return p1.to_string(); }
+    let p2 = root / "mimas" / "target" / "debug" / "mimas";
+    if p2.is_file() { return p2.to_string(); }
+    "mimas"
+}
+
+fn spawn_owner_reaper(owner_pid: int, target_pid: int) -> Child? {
+    if target_pid <= 0 {
+        return null;
+    }
+    let web = Path::here().parent()!;
+    let root = web.parent()!.parent()!;
+    let mimas_bin = resolve_mimas_bin(root);
+    let reaper_script = (web / "e2e" / "owner-reaper.lina").to_string();
+    let opts = SpawnOpts::new()
+        .detached(true)
+        .stdin("ignore")
+        .stdout("ignore")
+        .stderr("ignore");
+    let c = process::spawn(mimas_bin, ["run", reaper_script, "--", f"{owner_pid}", f"{target_pid}", "0"], opts) absolve |_| Child { id = -1 };
+    if c.id < 0 {
+        return null;
+    }
+    c
+}
+
+fn stop_child_opt(c: Child?) {
+    match c {
+        null => {},
+        ch => {
+            ch!.kill("SIGKILL") absolve |_| {};
+        }
+    }
+}
+
+// ── Relay & Keeper spawning (subsumes host/web/e2e/relay.js for devnet) ──────
+
+struct RelayHandle {
+    url: str,
+    public_url: str,
+    proc: Child?,
+    reaper: Child?,
+    tmp_dir: Path?,
+}
+
+struct KeeperHandle {
+    id: str,
+    ticket: str,
+    proc: Child?,
+    reaper: Child?,
+    dir: Path,
+}
+
+fn start_relay(relay_bin: Path, bind: str, advertise: str) -> RelayHandle! {
+    let port = net::free_port()!;
+    let tmp_dir = Path::mkdtemp("lit-relay-")!;
+    let conf = tmp_dir / "relay.toml";
+    conf.write_text(f"http_bind_addr = \"{bind}:{port}\"\nenable_metrics = false\n")!;
+
+    let opts = SpawnOpts::new()
+        .stdin("ignore")
+        .stdout("pipe")
+        .stderr("pipe");
+    let proc = process::spawn(relay_bin.to_string(), ["--dev", "--config-path", conf.to_string()], opts)!;
+    let reaper = spawn_owner_reaper(sys::pid(), proc.pid());
+
+    let t0 = time::now_ms();
+    while !net::tcp_reachable("127.0.0.1", port, 200) {
+        let exited = proc.try_wait();
+        if exited != null {
+            stop_child_opt(reaper);
+            tmp_dir.remove() absolve |_| {};
+            raise f"iroh-relay exited ({exited.code ?? -1}) before listening on :{port}";
+        }
+        if time::now_ms() - t0 > 60000 {
+            stop_child_opt(reaper);
+            proc.kill("SIGKILL") absolve |_| {};
+            tmp_dir.remove() absolve |_| {};
+            raise f"iroh-relay never listened on :{port}";
+        }
+        time::sleep_ms(100);
+    }
+
+    RelayHandle {
+        url = f"http://localhost:{port}",
+        public_url = f"http://{advertise}:{port}",
+        proc = proc,
+        reaper = reaper,
+        tmp_dir = tmp_dir,
+    }
+}
+
+fn start_keeper(
+    keeper_bin: Path,
+    relay_url: str,
+    dir: Path,
+    advertise_relay: str?,
+    http_addr: str?,
+) -> KeeperHandle! {
+    if !keeper_bin.exists() {
+        raise f"no keeper binary at {keeper_bin} — cd host && cargo build -p literate-keeper";
+    }
+    dir.mkdir()!;
+    let args: [str] = [
+        "--dir", dir.to_string(),
+        "--relay", relay_url,
+        "--name", "dev keeper",
+        "--devnet",
+    ];
+    match advertise_relay {
+        null => {},
+        adv => {
+            args.push("--advertise-relay");
+            args.push(adv!);
+        }
+    }
+    match http_addr {
+        null => {},
+        h => {
+            args.push("--http");
+            args.push(h!);
+        }
+    }
+
+    let opts = SpawnOpts::new()
+        .stdin("ignore")
+        .stdout("pipe")
+        .stderr("pipe");
+    let proc = process::spawn(keeper_bin.to_string(), args, opts)!;
+    let reaper = spawn_owner_reaper(sys::pid(), proc.pid());
+
+    let id = "";
+    let ticket = "";
+    let log_tail: [str] = [];
+    let deadline = time::now_ms() + 30000;
+
+    while id == "" || ticket == "" {
+        let now = time::now_ms();
+        if now >= deadline {
+            stop_child_opt(reaper);
+            proc.kill("SIGKILL") absolve |_| {};
+            raise f"keeper printed no id in 30000ms (killed pid {proc.pid()}):\n{log_tail.join("\n")}";
+        }
+        let wait_for = deadline - now;
+        let step = if wait_for < 250 { wait_for } else { 250 };
+        let events = process::poll_events([proc], step);
+        for ev in events {
+            match ev {
+                ProcEvent::Stdout { id: _cid, line } => {
+                    log_tail.push(line);
+                    let m_id = regex::captures("keeper: id\\s+([0-9a-f]{64})", line) absolve |_| [];
+                    if m_id.len() >= 2 { id = m_id[1]; }
+                    let m_t = regex::captures("keeper: ticket\\s+(\\S+)", line) absolve |_| [];
+                    if m_t.len() >= 2 { ticket = m_t[1]; }
+                }
+                ProcEvent::Stderr { id: _cid, line } => {
+                    log_tail.push(line);
+                    let m_id = regex::captures("keeper: id\\s+([0-9a-f]{64})", line) absolve |_| [];
+                    if m_id.len() >= 2 { id = m_id[1]; }
+                    let m_t = regex::captures("keeper: ticket\\s+(\\S+)", line) absolve |_| [];
+                    if m_t.len() >= 2 { ticket = m_t[1]; }
+                }
+                ProcEvent::Exited { id: _cid, code, signal } => {
+                    stop_child_opt(reaper);
+                    raise f"keeper exited ({signal ?? f"{code ?? -1}"}):\n{log_tail.join("\n")}";
+                }
+                ProcEvent::Signal { name } => {
+                    stop_child_opt(reaper);
+                    proc.kill("SIGKILL") absolve |_| {};
+                    raise f"interrupted by {name} while starting keeper";
+                }
+            }
+        }
+    }
+
+    KeeperHandle {
+        id = id,
+        ticket = ticket,
+        proc = proc,
+        reaper = reaper,
+        dir = dir,
+    }
+}
+
+fn stop_relay(r: RelayHandle) {
+    stop_child_opt(r.reaper);
+    stop_child_opt(r.proc);
+    match r.tmp_dir {
+        null => {},
+        d => {
+            d!.remove() absolve |_| {};
+        }
+    }
+}
+
+fn stop_keeper(k: KeeperHandle) {
+    stop_child_opt(k.reaper);
+    stop_child_opt(k.proc);
+}
+
+// ── Hub record ────────────────────────────────────────────────────────────────
+
+struct HubRecord {
+    id: str,
+    ticket: str,
+    relay: str,
+    dir: Path,
+    keeper_dir: Path,
+    keeper_http: str?,
+}
+
+fn try_attach_hub() -> HubRecord? {
+    if (sys::env("LIT_DEVNET_HUB") ?? "") == "off" {
+        return null;
+    }
+    let hub_file = match sys::env("LIT_DEVNET_HUB") {
+        null => {
+            let hub_dir = match sys::env("LIT_HUB_DIR") {
+                null => match Path::home() {
+                    null => return null,
+                    h => h! / ".devnet-hub",
+                },
+                d => Path(d!),
+            };
+            hub_dir / "hub.json"
+        }
+        p => {
+            let cand = Path(p!);
+            if cand.exists() {
+                cand
+            } else {
+                let hub_dir = match sys::env("LIT_HUB_DIR") {
+                    null => match Path::home() {
+                        null => return null,
+                        h => h! / ".devnet-hub",
+                    },
+                    d => Path(d!),
+                };
+                hub_dir / "hub.json"
+            }
+        }
+    };
+    if !hub_file.exists() {
+        return null;
+    }
+    let raw = hub_file.read_text() absolve |err| {
+        sys::eprint(f"[devnet] hub record unreadable ({err}) — a private keeper pair starts instead");
+        ""
+    };
+    if raw == "" {
+        return null;
+    }
+    let v = parse::from_json(raw) absolve |err| {
+        sys::eprint(f"[devnet] hub record unreadable ({err}) — a private keeper pair starts instead");
+        Value::Null
+    };
+    if v.as_dict() == null {
+        return null;
+    }
+    let relay = v.get("relay").str_or("");
+    let id = v.get("id").str_or("");
+    let ticket = v.get("ticket").str_or("");
+    let dir = v.get("dir").str_or("");
+    let keeper_dir = v.get("keeperDir").str_or("");
+    let khttp_raw = v.get("keeperHttp").str_or("");
+    let keeper_http: str? = if khttp_raw != "" { khttp_raw } else { null };
+    if relay == "" || id == "" {
+        sys::eprint(f"[devnet] hub record at {hub_file} missing relay/id — a private keeper pair starts instead");
+        return null;
+    }
+    if http_reachable(relay, 2000) {
+        return HubRecord {
+            id = id,
+            ticket = ticket,
+            relay = relay,
+            dir = Path(dir),
+            keeper_dir = Path(keeper_dir),
+            keeper_http = keeper_http,
+        };
+    }
+    sys::eprint(f"[devnet] hub record at {hub_file} but {relay} is dead — a private keeper pair starts instead");
+    null
+}
+
+// ── Build helper ──────────────────────────────────────────────────────────────
+
+fn build_rust_bin(build_lock: Path, desc: str, cwd: Path, cargo_args: [str]) {
+    print(f"[devnet] building {desc} (first run takes a while)…");
+    let args: [str] = ["cargo"];
+    for a in cargo_args {
+        args.push(a);
+    }
+    let rc = process::run_attached(build_lock.to_string(), args, SpawnOpts::new().cwd(cwd)) absolve |err| {
+        sys::eprint(f"[devnet] {desc} build failed: {err}");
+        sys::exit(1);
+    };
+    if rc != 0 {
+        sys::eprint(f"[devnet] {desc} build failed (exit {rc})");
+        sys::exit(rc);
+    }
+}
+
+// ── Build-health gate (Rolldown /__build-health) ──────────────────────────────
+
+struct HealthVerdict {
+    ok: bool,
+    error: str,
+}
+
+#[scans]
+fn wait_for_build_health(
+    base_url: str,
+    timeout_ms: int,
+    watched: [Child],
+    relay_id: int,
+    keeper_id: int,
+    vite_id: int,
+) -> (HealthVerdict, str?) {
+    let deadline = time::now_ms() + timeout_ms;
+    // Trigger initial client bundle build if lazy.
+    let _ = http::get(base_url, [], 10000) absolve |_| (-1, "");
+
+    let last_err = "timed out waiting for /__build-health";
+    while time::now_ms() < deadline {
+        // Keep forwarding logs and catching signals while waiting on Rolldown.
+        let evs = process::poll_events(watched, 0);
+        for ev in evs {
+            match ev {
+                ProcEvent::Stdout { id, line } => {
+                    if id == vite_id { print(line); }
+                    else if id == relay_id { print(f"[relay] {line}"); }
+                    else if id == keeper_id { print(f"[keeper] {line}"); }
+                }
+                ProcEvent::Stderr { id, line } => {
+                    if id == relay_id { sys::eprint(f"[relay] {line}"); }
+                    else if id == keeper_id { sys::eprint(f"[keeper] {line}"); }
+                }
+                ProcEvent::Signal { name } => {
+                    return (HealthVerdict { ok = false, error = f"interrupted by {name}" }, name);
+                }
+                ProcEvent::Exited { id, code, signal } => {
+                    if id == vite_id {
+                        return (
+                            HealthVerdict { ok = false, error = f"vite exited ({signal ?? f"{code ?? -1}"}) before /__build-health" },
+                            null,
+                        );
+                    }
+                }
+            }
+        }
+
+        let res = http::get(f"{base_url}__build-health", [], 5000) absolve |_| (-1, "");
+        if res.0 >= 200 && res.0 < 300 {
+            let h = parse::from_json(res.1) absolve |_| Value::Null;
+            if h.as_dict() != null {
+                let err_s = h.get("error").str_or("");
+                let ok_b = h.get("ok").bool_or(false);
+                let ready_b = h.get("ready").bool_or(false);
+                if err_s != "" {
+                    return (HealthVerdict { ok = false, error = err_s }, null);
+                }
+                if !h.get("ok").bool_or(true) {
+                    return (HealthVerdict { ok = false, error = "build-health reported ok=false" }, null);
+                }
+                if ready_b && ok_b {
+                    return (HealthVerdict { ok = true, error = "" }, null);
+                }
+                last_err = "waiting for ready=true on /__build-health";
+            }
+        }
+        time::sleep_ms(400);
+    }
+    (HealthVerdict { ok = false, error = last_err }, null)
+}
+
+// ── Holder JSON writer ────────────────────────────────────────────────────────
+
+fn write_holder_json(
+    holder_file: Path,
+    vite_base: str,
+    relay_url: str,
+    advertised: str,
+    keeper_id: str,
+    hub_id: str?,
+) {
+    let d: {Value} = dict::new();
+    d["pid"] = Value::Number(sys::pid().to_float());
+    d["vite"] = Value::String(vite_base);
+    d["relay"] = Value::String(relay_url);
+    d["advertised"] = Value::String(advertised);
+    d["keeper"] = Value::String(keeper_id);
+    d["hub"] = match hub_id {
+        null => Value::Null,
+        h => Value::String(h!),
+    };
+    d["started"] = Value::String(time::utc_iso());
+    let json = parse::to_json(Value::Object(d)) absolve |_| "{}";
+    holder_file.write_text(json + "\n") absolve |_| {};
+}
+
+/// The dev iroh-relay binary: the iroh submodule's own build, else the
+/// one `host/` builds (its workspace also has the `iroh-relay` bin). A
+/// worktree that built only `host/target` used to fail at start_relay
+/// with no such file (classroom dogfood 2026-12-10). When neither
+/// exists, the submodule path is returned and built.
+fn pick_relay_bin(root: Path) -> Path {
+    let deps = root / "deps" / "iroh" / "target" / "debug" / "iroh-relay";
+    let host = root / "host" / "target" / "debug" / "iroh-relay";
+    if deps.exists() {
+        return deps;
+    }
+    if host.exists() {
+        return host;
+    }
+    deps
+}
+
+// ── Main supervisor entrypoint ────────────────────────────────────────────────
+
+fn main() {
+    let scripts_dir = Path::here();
+    let web = scripts_dir.parent()!;
+    let root = web.parent()!.parent()!;
+    let iroh_dir = root / "deps" / "iroh";
+    let relay_bin = pick_relay_bin(root);
+    let keeper_bin = root / "host" / "target" / "debug" / "literate-keeper";
+    let dev_dir = match sys::env("LIT_DEVNET_DIR") {
+        null => web / ".devnet",
+        d => Path(d!),
+    };
+    let keeper_dir = dev_dir / "keeper";
+
+    // r[impl devnet.front-door]
+    let front_door = "5173";
+    let floor_root = Path(sys::env("DSA_DEVNET") ?? "/Users/wow/orca/workspaces/dsa/periwinkle");
+    let is_floor = real_or(root) == real_or(floor_root);
+
+    let raw_args = sys::args();
+    let allow_lkg = (sys::env("NINA_ALLOW_LKG") ?? "") == "1";
+    let skip_dag = (sys::env("LIT_DEV_SKIP_DAG") ?? "") == "1";
+    let vite_args: [str] = [];
+    for a in raw_args {
+        // A bare `--` is a separator, never a vite argument: vite reads
+        // everything after it as positional and ignores `--port`.
+        if a == "--" {
+            continue;
+        }
+        if a == "--allow-lkg" {
+            allow_lkg = true;
+        } else if a == "--skip-dag" {
+            skip_dag = true;
+        } else {
+            vite_args.push(a);
+        }
+    }
+
+    if !is_floor {
+        let asked: str? = null;
+        let i = 0;
+        while i < vite_args.len() {
+            let tok = vite_args[i];
+            if tok == "--port" && i + 1 < vite_args.len() {
+                asked = vite_args[i + 1];
+                break;
+            }
+            if tok.starts_with("--port=") {
+                let parts = tok.split("=");
+                if parts.len() >= 2 {
+                    asked = parts[1];
+                }
+                break;
+            }
+            i += 1;
+        }
+        if (asked ?? "") == front_door {
+            sys::eprint(f"[devnet] :{front_door} is the floor's front door ({floor_root}); pick another port for this checkout ({real_or(root)})");
+            sys::exit(2);
+        }
+        if asked == null {
+            vite_args.push("--port");
+            vite_args.push("5199");
+        }
+    }
+
+    // A dry run for tests: print what vite and the relay would get, start
+    // nothing.
+    if (sys::env("LIT_DEVNET_PRINT_ARGS") ?? "") == "1" {
+        let joined = vite_args.join(" ");
+        let relay_path = relay_bin.to_string();
+        print(f"vite: {joined}");
+        print(f"relay: {relay_path}");
+        sys::exit(0);
+    }
+
+    // Buck-style DAG pre-flight (`tools/nina verify dev-ready`)
+    let lkg_fallback = sys::env("NINA_LKG_FALLBACK") ?? "";
+    if (sys::env("NINA_DAG_VERIFIED") ?? "") != "1" && !skip_dag {
+        let nina_bin = root / "tools" / "nina";
+        if nina_bin.exists() {
+            let dag_rc = process::run_attached(
+                nina_bin.to_string(),
+                ["verify", "dev-ready"],
+                SpawnOpts::new().cwd(root),
+            ) absolve |_| 1;
+            if dag_rc != 0 {
+                if !allow_lkg {
+                    sys::eprint("\n[devnet] REFUSED — DAG pre-flight (dev-ready) failed.\n  Fix the failing target above, or pass --allow-lkg to explicitly roll back to LKG with a warning.\n");
+                    sys::exit(dag_rc);
+                }
+                let rb_rc = process::run_attached(
+                    nina_bin.to_string(),
+                    ["rollback"],
+                    SpawnOpts::new().cwd(root),
+                ) absolve |_| 1;
+                if rb_rc != 0 {
+                    sys::eprint("[devnet] --allow-lkg rollback failed — refusing to start broken devnet");
+                    sys::exit(1);
+                }
+                lkg_fallback = "lkg-restored (via devnet --allow-lkg)";
+                let bar = repeat_str("!", 72);
+                sys::eprint(f"\n{bar}\n[devnet] WARNING: CURRENT BUILD FAILED — RUNNING ON ROLLED-BACK LKG\n{bar}\n");
+            } else {
+                print("[devnet] DAG pre-flight OK (dev-ready verified)");
+            }
+        }
+    } else if (sys::env("NINA_DAG_VERIFIED") ?? "") == "1" {
+        if lkg_fallback != "" {
+            print(f"[devnet] WARNING: starting on rolled-back LKG ({lkg_fallback})");
+        } else {
+            print("[devnet] DAG pre-flight OK (dev-ready verified by tools/nina)");
+        }
+    }
+
+    // One devnet per worktree (r[impl devnet.one]) — RAII flock(2), zero subprocesses!
+    dev_dir.mkdir() absolve |err| {
+        sys::eprint(f"[devnet] failed to create {dev_dir}: {err}");
+        sys::exit(1);
+    };
+    let lock_file = dev_dir / "devnet.lock";
+    let holder_file = dev_dir / "devnet.holder.json";
+    let lock_busy = false;
+    let lock_handle = lock_file.lock_exclusive() absolve |err| {
+        let es = f"{err}";
+        if es.starts_with("busy:") {
+            lock_busy = true;
+        } else {
+            sys::eprint(f"[devnet] worktree lock unavailable ({es}), starting without it");
+        }
+        FileLock { id = -1 }
+    };
+    let _keep_lock = lock_handle;
+    if lock_busy {
+        let raw_h = holder_file.read_text() absolve |_| "";
+        let hv = parse::from_json(raw_h) absolve |_| Value::Null;
+        if hv.as_dict() != null {
+            let h_pid = hv.get("pid").int_or(0);
+            let h_vite = hv.get("vite").str_or("");
+            let h_relay = hv.get("relay").str_or("");
+            let h_adv = hv.get("advertised").str_or(h_relay);
+            let h_keeper = hv.get("keeper").str_or("");
+            let h_started = hv.get("started").str_or("");
+            let adv_note = if h_adv != h_relay { f" (advertised {h_adv})" } else { "" };
+            print(f"[devnet] already running in this worktree: pid {h_pid}, vite {h_vite}, relay {h_relay}{adv_note}, keeper {prefix_slice(h_keeper, 12)}…, since {h_started}. Attach to it; not starting a second devnet.");
+        } else {
+            print("[devnet] another devnet in this worktree holds the lock and is still starting (no holder record yet). Not starting a second one.");
+        }
+        sys::exit(0);
+    }
+
+    // Shared local hub (r[impl devnet.hub])
+    let hub = try_attach_hub();
+
+    // Machine memory admission
+    let adm = check_admission("vite-devnet", 700);
+    if !adm.ok {
+        sys::eprint(f"[devnet] machine admission refused boot: {adm.reason}");
+        sys::exit(75);
+    }
+
+    let build_lock = root / "tools" / "build-lock";
+    if hub == null {
+        if !relay_bin.exists() {
+            build_rust_bin(build_lock, "iroh-relay", iroh_dir, ["build", "--bin", "iroh-relay", "--features", "iroh-relay/server"]);
+        }
+        if !keeper_bin.exists() {
+            build_rust_bin(build_lock, "literate-keeper", root / "host", ["build", "-p", "literate-keeper"]);
+        }
+    }
+
+    let state_dir = match hub {
+        null => dev_dir,
+        h => h!.dir,
+    };
+    let seed_mark_eff = state_dir / ".seeded";
+    let keeper_dir_eff = match hub {
+        null => keeper_dir,
+        h => h!.keeper_dir,
+    };
+    let seeded = seed_mark_eff.exists();
+
+    // r[impl devnet.dial]
+    let pub_ip: str? = match hub {
+        null => sys::env("LIT_DEV_PUBLIC"),
+        _ => null,
+    };
+    let relay = match hub {
+        null => {
+            let bind = if pub_ip != null { "0.0.0.0" } else { "127.0.0.1" };
+            let adv = pub_ip ?? "localhost";
+            start_relay(relay_bin, bind, adv) absolve |err| {
+                sys::eprint(f"[devnet] failed to start relay: {err}");
+                sys::exit(1);
+            }
+        }
+        h => RelayHandle {
+            url = h!.relay,
+            public_url = h!.relay,
+            proc = null,
+            reaper = null,
+            tmp_dir = null,
+        },
+    };
+
+    let advertised = relay.url;
+    if pub_ip != null {
+        if http_reachable(relay.public_url, 2000) {
+            advertised = relay.public_url;
+        } else {
+            let bar = repeat_str("!", 72);
+            sys::eprint(f"\n{bar}\n[devnet] LIT_DEV_PUBLIC={pub_ip} does not answer: {relay.public_url} is unreachable.\n[devnet] Advertising localhost instead. Off-box clients cannot join until\n[devnet] LIT_DEV_PUBLIC names an address this machine owns now (ipconfig getifaddr en0).\n{bar}\n");
+        }
+    }
+
+    let keeper_http: str? = match hub {
+        null => {
+            let p = net::free_port() absolve |err| {
+                stop_relay(relay);
+                sys::eprint(f"[devnet] free_port failed: {err}");
+                sys::exit(1);
+            };
+            f"127.0.0.1:{p}"
+        }
+        h => h!.keeper_http,
+    };
+
+    let keeper = match hub {
+        null => {
+            let adv_opt: str? = if advertised != relay.url { advertised } else { null };
+            start_keeper(keeper_bin, relay.url, keeper_dir_eff, adv_opt, keeper_http) absolve |err| {
+                stop_relay(relay);
+                sys::eprint(f"[devnet] failed to start keeper: {err}");
+                sys::exit(1);
+            }
+        }
+        h => KeeperHandle {
+            id = h!.id,
+            ticket = h!.ticket,
+            proc = null,
+            reaper = null,
+            dir = keeper_dir_eff,
+        },
+    };
+
+    let mode_tag = if hub != null { "attached to hub" } else { "relay" };
+    let adv_str = if advertised != relay.url { f" (advertised {advertised})" } else { "" };
+    print(f"[devnet] {mode_tag} {relay.url}{adv_str} — keeper {prefix_slice(keeper.id, 12)}… (state: {keeper_dir_eff})");
+
+    // Trap SIGINT & SIGTERM for clean coordinated shutdown.
+    sys::trap_signals(["SIGINT", "SIGTERM"]) absolve |err| {
+        sys::eprint(f"[devnet] signal trap warning: {err}");
+    };
+
+    // Build Vite environment
+    let vite_heap_mb = env_int("LIT_VITE_MAX_OLD_SPACE_MB", 1024);
+    let vite_env: {str} = dict::new();
+    vite_env["NODE_OPTIONS"] = with_heap_cap(sys::env("NODE_OPTIONS") ?? "", vite_heap_mb);
+    vite_env["MallocLargeCache"] = "0";
+    vite_env["LIT_DEVNET_RESPAWN"] = "1";
+    vite_env["LIT_DEV_LIBRARY"] = keeper.id;
+    vite_env["LIT_DEV_RELAY"] = advertised;
+    vite_env["LIT_DEV_TICKET"] = keeper.ticket;
+    vite_env["LIT_DEVNET_DIR"] = state_dir.to_string();
+    if lkg_fallback != "" {
+        vite_env["NINA_LKG_FALLBACK"] = lkg_fallback;
+    }
+    match keeper_http {
+        null => {},
+        kh => {
+            vite_env["LIT_DEV_KEEPER_HTTP"] = f"http://{kh!}";
+        }
+    }
+    if seeded {
+        vite_env["LIT_DEV_HOME"] = "welcome";
+    }
+
+    let node_bin = sys::env("LIT_NODE_BIN") ?? "node";
+    let vite_script = (web / "node_modules" / "vite" / "bin" / "vite.js").to_string();
+    let full_vite_args: [str] = [vite_script];
+    for a in vite_args {
+        full_vite_args.push(a);
+    }
+
+    let vite_opts = SpawnOpts::new()
+        .cwd(web)
+        .env(vite_env)
+        .stdin("ignore")
+        .stdout("pipe")
+        .stderr("inherit");
+
+    let vite: Child? = process::spawn(node_bin, full_vite_args, vite_opts) absolve |err| {
+        stop_keeper(keeper);
+        stop_relay(relay);
+        sys::eprint(f"[devnet] failed to spawn vite: {err}");
+        sys::exit(1);
+    };
+    let vite_reaper: Child? = spawn_owner_reaper(sys::pid(), vite!.pid());
+
+    let relay_id = match relay.proc { null => -1, p => p!.id };
+    let keeper_id = match keeper.proc { null => -1, p => p!.id };
+    let hub_id: str? = match hub { null => null, h => h!.id };
+
+    let quitting = false;
+    let first_boot_done = false;
+    let deaths: [int] = [];
+    let respawn_at = 0;
+
+    while true {
+        // Handle scheduled Vite respawn (1.5s after crash/oom exit)
+        let need_respawn = vite == null && !quitting && respawn_at > 0 && time::now_ms() >= respawn_at;
+        if need_respawn {
+            respawn_at = 0;
+            let next_vite = process::spawn(node_bin, full_vite_args, vite_opts) absolve |err| {
+                sys::eprint(f"[devnet] failed to respawn vite: {err}");
+                stop_keeper(keeper);
+                stop_relay(relay);
+                holder_file.remove() absolve |_| {};
+                sys::exit(1);
+            };
+            vite = next_vite;
+            vite_reaper = spawn_owner_reaper(sys::pid(), next_vite.pid());
+        }
+
+        let watched: [Child] = [];
+        match relay.proc { null => {}, p => watched.push(p!) }
+        match keeper.proc { null => {}, p => watched.push(p!) }
+        match vite { null => {}, p => watched.push(p!) }
+
+        let vite_id = match vite { null => -1, p => p!.id };
+        let events = process::poll_events(watched, 250);
+
+        for ev in events {
+            match ev {
+                ProcEvent::Stdout { id, line } => {
+                    if id == vite_id {
+                        print(line);
+                        if !first_boot_done {
+                            let clean = strip_ansi(line);
+                            let m = regex::captures("Local:\\s+(https?://\\S+)", clean) absolve |_| [];
+                            if m.len() >= 2 {
+                                let base = ensure_trailing_slash(m[1]);
+                                let (health, sig_during_health) = wait_for_build_health(
+                                    base,
+                                    90000,
+                                    watched,
+                                    relay_id,
+                                    keeper_id,
+                                    vite_id,
+                                );
+                                if sig_during_health != null {
+                                    quitting = true;
+                                    match vite {
+                                        null => {},
+                                        v => { v!.kill(sig_during_health) absolve |_| {}; }
+                                    }
+                                    continue;
+                                }
+                                if !health.ok {
+                                    let bar = repeat_str("!", 72);
+                                    sys::eprint(f"\n{bar}\n[devnet] REFUSED: Vite/Rolldown client bundle failed to build:\n{health.error}\n[devnet] Stopping server so a broken bundle is never served silently.\n{bar}\n");
+                                    quitting = true;
+                                    stop_child_opt(vite_reaper);
+                                    match vite {
+                                        null => {},
+                                        v => { v!.kill("SIGTERM") absolve |_| {}; }
+                                    }
+                                    stop_keeper(keeper);
+                                    stop_relay(relay);
+                                    holder_file.remove() absolve |_| {};
+                                    sys::exit(1);
+                                }
+                                if lkg_fallback != "" {
+                                    let bar = repeat_str("!", 72);
+                                    sys::eprint(f"\n{bar}\n[devnet] WARNING: serving ROLLED-BACK LKG ({lkg_fallback})\n[devnet] Current workspace build failed; /__build-health reports lkgRollback.\n{bar}\n");
+                                } else {
+                                    print("[devnet] build-health OK (Rolldown client bundle verified clean)");
+                                }
+
+                                write_holder_json(holder_file, base, relay.url, advertised, keeper.id, hub_id);
+                                first_boot_done = true;
+
+                                if seeded {
+                                    print("[devnet] seeded world — bare visits land on welcome");
+                                } else {
+                                    let seed_script = (scripts_dir / "seed-devnet.lina").to_string();
+                                    let lina_bin = (root / "tools" / "lina").to_string();
+                                    let _ = process::run_attached(
+                                        lina_bin,
+                                        ["run", seed_script, "--", base, keeper_bin.to_string(), keeper_dir_eff.to_string(), state_dir.to_string()],
+                                        SpawnOpts::new().cwd(web),
+                                    ) absolve |err| {
+                                        sys::eprint(f"[devnet] seed helper failed: {err}");
+                                        0
+                                    };
+                                }
+                            }
+                        }
+                    } else if id == relay_id {
+                        print(f"[relay] {line}");
+                    } else if id == keeper_id {
+                        print(f"[keeper] {line}");
+                    }
+                }
+                ProcEvent::Stderr { id, line } => {
+                    if id == relay_id {
+                        sys::eprint(f"[relay] {line}");
+                    } else if id == keeper_id {
+                        sys::eprint(f"[keeper] {line}");
+                    }
+                }
+                ProcEvent::Signal { name } => {
+                    quitting = true;
+                    match vite {
+                        null => {
+                            stop_child_opt(vite_reaper);
+                            stop_keeper(keeper);
+                            stop_relay(relay);
+                            holder_file.remove() absolve |_| {};
+                            sys::exit(0);
+                        }
+                        v => {
+                            v!.kill(name) absolve |_| {};
+                        }
+                    }
+                }
+                ProcEvent::Exited { id, code, signal } => {
+                    if id == vite_id {
+                        stop_child_opt(vite_reaper);
+                        vite_reaper = null;
+                        vite = null;
+                        if quitting {
+                            stop_keeper(keeper);
+                            stop_relay(relay);
+                            holder_file.remove() absolve |_| {};
+                            sys::exit(code ?? 0);
+                        }
+                        let now = time::now_ms();
+                        deaths.push(now);
+                        let recent: [int] = [];
+                        for ts in deaths {
+                            if ts >= now - 60000 {
+                                recent.push(ts);
+                            }
+                        }
+                        deaths = recent;
+                        if deaths.len() >= 5 {
+                            sys::eprint("[devnet] vite died 5 times in a minute — giving up");
+                            stop_keeper(keeper);
+                            stop_relay(relay);
+                            holder_file.remove() absolve |_| {};
+                            sys::exit(code ?? 1);
+                        }
+                        let why = signal ?? f"{code ?? -1}";
+                        print(f"[devnet] vite exited ({why}) — respawning; keeper/relay stay up, clients re-dial");
+                        respawn_at = now + 1500;
+                    }
+                }
+            }
+        }
+    }
+}
+
+main();

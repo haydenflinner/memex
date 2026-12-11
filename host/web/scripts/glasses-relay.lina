@@ -1,0 +1,1128 @@
+/// host/web/scripts/glasses-relay.lina — the local relay for the Android
+/// glasses bridge. Replaces glasses-relay.mjs.
+///
+///     npm run glasses-relay          # http://0.0.0.0:5198
+///     GLASSES_RELAY_PORT=5199 npm run glasses-relay
+///     tools/lina run host/web/scripts/glasses-relay.lina -- --self-test
+///
+/// The phone POSTs one Nina contract message per request to /ingest.
+/// Browsers on the LAN subscribe with EventSource (/events for every
+/// message, /frame-events for decoded frames). This is localhost and LAN
+/// plumbing only: once a message reaches Nina's ingestion point, the Nina
+/// mesh is the transport.
+///
+/// HEVC video is decoded on this host by ffmpeg (Annex-B in, MJPEG out); the
+/// newest JPEG is at /latest.jpg. The relay caches the VPS/SPS/PPS parameter
+/// sets and starts ffmpeg only at a keyframe, so a relay that starts mid-GOP
+/// shows no "PPS id out of range" artifacts. When the decoder falls behind it
+/// drops frames until the next keyframe and restarts ffmpeg there.
+///
+/// Env: GLASSES_RELAY_PORT (5198), GLASSES_DECODE_MAX_QUEUE (5),
+/// GLASSES_JPEG_QUALITY (ffmpeg -q:v, 4). The witness page is
+/// glasses-relay.html beside this script.
+///
+/// Two counters differ from the Node relay. A write to ffmpeg blocks until the
+/// pipe takes it, so `decoder.backpressurePosts` counts writes that waited
+/// 20 ms or more and `decoder.writableBytes` is always 0. An event-stream
+/// client that has gone is noticed at the next event sent to it, and
+/// `sseSlowClientsClosed` counts the clients dropped because they had gone
+/// or fell 256 events behind.
+
+use std::bytes;
+use std::bytes::Bytes;
+use std::fs;
+use std::http;
+use std::http::HttpListener;
+use std::http::HttpRequest;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+// ── JSON helpers ────────────────────────────────────────────────────────────
+
+fn jnum(x: float) -> Value { Value::Number(x) }
+fn jint(x: int) -> Value { Value::Number(x.to_float()) }
+fn jstr(s: str) -> Value { Value::String(s) }
+fn jbool(b: bool) -> Value { Value::Bool(b) }
+fn jopt(x: float?) -> Value {
+    match x {
+        null => Value::Null,
+        v => Value::Number(v!),
+    }
+}
+fn json(v: Value) -> str { parse::to_json(v) absolve |_| "null" }
+
+/// A JSON value as a header value: "" for null, the text of a string, else
+/// its JSON (`42` for a number).
+fn header_text(v: Value) -> str {
+    match v {
+        Value::Null => "",
+        Value::String(s) => s,
+        other => json(other),
+    }
+}
+
+check header_text(Value::Null) == ""
+check header_text(jint(42)) == "42"
+check header_text(jstr("a")) == "a"
+
+/// `x` rounded to one decimal.
+fn round1(x: float) -> float { (x * 10.0).round() / 10.0 }
+
+check round1(2.345) == 2.3
+check round1(2.35) == 2.4
+
+// ── state ───────────────────────────────────────────────────────────────────
+
+/// One HEVC access unit written to ffmpeg and not yet out as a JPEG.
+struct DecodeIn {
+    seq: Value,
+    at_us: Value,
+    width: Value,
+    height: Value,
+    relay_at_ms: int,
+    write_at_ms: int,
+    key_frame: bool,
+    bytes: int,
+}
+
+struct LatencyRow { at_ms: int, latency_ms: float, lag_frames: float }
+struct TimingRow { kind: str, at_ms: int, body_bytes: int, read_ms: float }
+struct TrafficRow { kind: str, bytes: int, at_ms: int }
+struct LevelRow { at_ms: int, rms: int, peak: int, zero_crossing_hz: float?, samples: int }
+
+struct Relay {
+    port: int,
+    max_decode_queue: int,
+    jpeg_quality: str,
+    page: str,
+    clients: [HttpRequest],
+    frame_clients: [HttpRequest],
+    received: int,
+    sent: int,
+    frame_events_sent: int,
+    sse_slow_clients_closed: int,
+    video_posts: int,
+    audio_posts: int,
+    last_video: Value,
+    last_audio: Value,
+    last_session: Value,
+    latest_jpeg: Bytes?,
+    latest_frame: Value,
+    jpeg_frames: int,
+    decoder_error: str,
+    last_jpeg_at: int,
+    cached_hevc_config: Bytes,
+    hevc_primed: bool,
+    decoder: Child?,
+    jpeg_pending: Bytes,
+    decode_queue: [DecodeIn],
+    hevc_frames_fed: int,
+    hevc_frames_not_primed: int,
+    hevc_frames_dropped: int,
+    decoder_backpressure_posts: int,
+    decoder_restarts: int,
+    last_decoder_restart: Value,
+    decode_recovery: bool,
+    decode_latency_window: [LatencyRow],
+    post_timing_window: [TimingRow],
+    reply_seq: int,
+    replies: [Value],
+    commands: [Value],
+    acks: [Value],
+    traffic: [TrafficRow],
+    metrics: {Value},
+    metric_history: [Value],
+    telemetry: {Value},
+    telemetry_history: [Value],
+    audio_level_windows: {[LevelRow]},
+}
+
+fn new_relay(port: int, max_decode_queue: int, jpeg_quality: str, page: str) -> Relay {
+    Relay {
+        port, max_decode_queue, jpeg_quality, page,
+        clients: [], frame_clients: [],
+        received: 0, sent: 0, frame_events_sent: 0, sse_slow_clients_closed: 0,
+        video_posts: 0, audio_posts: 0,
+        last_video: Value::Null, last_audio: Value::Null, last_session: Value::Null,
+        latest_jpeg: null, latest_frame: Value::Null, jpeg_frames: 0,
+        decoder_error: "", last_jpeg_at: 0,
+        cached_hevc_config: bytes::zeros(0), hevc_primed: false, decoder: null,
+        jpeg_pending: bytes::zeros(0), decode_queue: [],
+        hevc_frames_fed: 0, hevc_frames_not_primed: 0, hevc_frames_dropped: 0,
+        decoder_backpressure_posts: 0, decoder_restarts: 0, last_decoder_restart: Value::Null,
+        decode_recovery: false, decode_latency_window: [], post_timing_window: [],
+        // Epoch-millis modulo keeps reply ids monotonic across ordinary relay
+        // restarts while staying inside the 32-bit range Android JSON/int
+        // plumbing handles.
+        reply_seq: time::now_ms() % 2000000000,
+        replies: [], commands: [], acks: [], traffic: [],
+        metrics: {:}, metric_history: [], telemetry: {:}, telemetry_history: [],
+        audio_level_windows: {:},
+    }
+}
+
+// ── event streams ───────────────────────────────────────────────────────────
+
+/// Sends `line` as one event to every client in `list`; returns the clients
+/// still there and how many took it.
+fn send_all(r: Relay, list: [HttpRequest], line: str) -> ([HttpRequest], int) {
+    let keep: [HttpRequest] = [];
+    let took = 0;
+    for c in list {
+        if http::send(c, f"data: {line}\n\n") {
+            keep.push(c);
+            took += 1;
+        } else {
+            http::finish(c);
+            r.sse_slow_clients_closed += 1;
+        }
+    }
+    (keep, took)
+}
+
+fn broadcast(r: Relay, line: str) {
+    let (keep, took) = send_all(r, r.clients, line);
+    r.clients = keep;
+    r.sent += took;
+}
+
+fn broadcast_frame(r: Relay, msg: Value) {
+    let (keep, took) = send_all(r, r.frame_clients, json(msg));
+    r.frame_clients = keep;
+    r.frame_events_sent += took;
+}
+
+// ── HEVC ────────────────────────────────────────────────────────────────────
+
+/// One NAL unit of an Annex-B byte stream: where its start code begins,
+/// where its header byte is, its type and where it ends.
+struct Nal { start: int, header: int, kind: int, end: int }
+
+/// The byte at `i`, or 0 past the end.
+fn byte_at(buf: Bytes, i: int) -> int { buf.get(i) absolve |_| 0 }
+
+/// The NAL units of an Annex-B HEVC buffer. Meta can send a doubled start
+/// code before the VPS; the empty unit between the two is skipped.
+fn hevc_units(buf: Bytes) -> [Nal] {
+    let n = buf.len();
+    let sc = bytes::from_list([0, 0, 1])!;
+    let units: [Nal] = [];
+    let i = 0;
+    while i + 4 < n {
+        let q = buf.find(sc, i);
+        if q < 0 { break; }
+        // 00 00 00 01 is a four-byte start code one byte earlier.
+        let start = if q > i && byte_at(buf, q - 1) == 0 { q - 1 } else { q };
+        if start + 4 >= n { break; }
+        let header = q + 3;
+        if header + 2 < n && byte_at(buf, header) == 0 && byte_at(buf, header + 1) == 0 {
+            i = header;
+            continue;
+        }
+        if header < n {
+            units.push(Nal { start, header, kind: (byte_at(buf, header) & 0x7e) >> 1, end: n });
+        }
+        i = header + 1;
+    }
+    for k in 0..units.len() {
+        units[k].end = if k + 1 < units.len() { units[k + 1].start } else { n };
+    }
+    units
+}
+
+// VPS(32) SPS(33) PPS(34) then an IDR slice(19), with a 4-byte start code
+// first and a doubled start code before the VPS.
+check hevc_units(bytes::from_list([0, 0, 0, 1, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1, 9, 9])!).map(|u| u.kind) == [32, 33, 34, 19]
+check hevc_units(bytes::from_list([0, 0, 1, 0x02, 1, 7, 7, 7])!).map(|u| u.kind) == [1]
+check hevc_units(bytes::from_list([1, 2, 3, 4, 5, 6])!).len() == 0
+
+struct HevcInfo { types: [int], key_frame: bool, has_config: bool, config: Bytes }
+
+fn inspect_hevc(buf: Bytes) -> HevcInfo {
+    let units = hevc_units(buf);
+    let config: [Bytes] = [];
+    let key = false;
+    for u in units {
+        if u.kind >= 32 && u.kind <= 34 { config.push(buf.slice(u.start, u.end)); }
+        if u.kind >= 16 && u.kind <= 21 { key = true; }
+    }
+    HevcInfo { types: units.map(|u| u.kind), key_frame: key, has_config: config.len() > 0, config: bytes::join(config) }
+}
+
+check inspect_hevc(bytes::from_list([0, 0, 1, 0x40, 1, 0, 0, 1, 0x26, 1, 9, 9])!).key_frame
+check inspect_hevc(bytes::from_list([0, 0, 1, 0x40, 1, 0, 0, 1, 0x26, 1, 9, 9])!).config.to_hex() == "0000014001"
+check !inspect_hevc(bytes::from_list([0, 0, 1, 0x02, 1, 7, 7, 7])!).has_config
+
+/// Starts ffmpeg when no decoder runs: HEVC on stdin, one JPEG per decodable
+/// frame on stdout.
+fn hevc_pipe(r: Relay) -> Child! {
+    match r.decoder {
+        null => {},
+        c => { return c!; },
+    }
+    let opts = SpawnOpts::new().stdin("pipe").stdout("bytes").stderr("bytes");
+    let child = process::spawn("ffmpeg", [
+        "-hide_banner", "-loglevel", "error",
+        "-probesize", "32", "-analyzeduration", "0", "-threads", "1",
+        "-f", "hevc", "-i", "pipe:0",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", r.jpeg_quality, "-threads", "1", "pipe:1",
+    ], opts)?;
+    r.decoder = child;
+    child
+}
+
+fn kill_decoder(r: Relay) {
+    match r.decoder {
+        null => {},
+        c => { c!.kill("SIGKILL") absolve |_| {}; },
+    }
+    r.decoder = null;
+    r.jpeg_pending = bytes::zeros(0);
+    r.decode_queue = [];
+}
+
+fn restart_decoder_for_lag(r: Relay, reason: str, seq: Value) {
+    r.decoder_restarts += 1;
+    r.last_decoder_restart = Value::Object({
+        atMs: jint(time::now_ms()),
+        reason: jstr(reason),
+        backlogFrames: jint(r.decode_queue.len()),
+        seq,
+    });
+    kill_decoder(r);
+}
+
+/// Feeds one HEVC access unit to the decoder, after the priming, lag and
+/// recovery rules. Returns what the unit holds.
+fn feed_hevc(r: Relay, data: Bytes, meta: DecodeIn) -> HevcInfo {
+    let info = inspect_hevc(data);
+    if info.has_config { r.cached_hevc_config = info.config; }
+    if !r.hevc_primed {
+        if !info.key_frame || (!info.has_config && r.cached_hevc_config.len() == 0) {
+            r.hevc_frames_not_primed += 1;
+            return info;
+        }
+        r.hevc_primed = true;
+    }
+    let startup_stuck = r.jpeg_frames == 0 && r.decode_queue.len() > 12;
+    let live_lagging = r.jpeg_frames > 0 && r.decode_queue.len() > r.max_decode_queue;
+    if r.decode_recovery && !info.key_frame {
+        r.hevc_frames_dropped += 1;
+        return info;
+    }
+    if (startup_stuck || live_lagging) && !info.key_frame && r.jpeg_frames > 0 {
+        r.decode_recovery = true;
+        r.hevc_frames_dropped += 1;
+        return info;
+    }
+    if (startup_stuck || live_lagging || r.decode_recovery) && info.key_frame {
+        restart_decoder_for_lag(r, if startup_stuck { "startup-stuck" } else { "decode-lag" }, meta.seq);
+        r.decode_recovery = false;
+    }
+    let out = if info.key_frame && !info.has_config && r.cached_hevc_config.len() > 0 {
+        r.cached_hevc_config.concat(data)
+    } else {
+        data
+    };
+    let write_at = time::now_ms();
+    let err = "";
+    let child = hevc_pipe(r) absolve |e| { err = f"{e}"; Child { id: -1 } };
+    if err == "" {
+        child.write_stdin_bytes(out) absolve |e| { err = f"{e}"; };
+    }
+    if err != "" {
+        r.decoder_error = err;
+        return info;
+    }
+    if time::now_ms() - write_at >= 20 { r.decoder_backpressure_posts += 1; }
+    meta.write_at_ms = write_at;
+    meta.key_frame = info.key_frame;
+    r.decode_queue.push(meta);
+    r.hevc_frames_fed += 1;
+    info
+}
+
+fn frame_meta(r: Relay) -> Value {
+    r.latest_frame
+}
+
+/// One JPEG out of ffmpeg: it becomes /latest.jpg and goes to both streams.
+#[scans]
+fn complete_jpeg(r: Relay, jpeg: Bytes) {
+    let now = time::now_ms();
+    let input: DecodeIn? = if r.decode_queue.len() > 0 { r.decode_queue[0] } else { null };
+    if r.decode_queue.len() > 0 { r.decode_queue = r.decode_queue.slice(1, r.decode_queue.len()); }
+    r.latest_jpeg = jpeg;
+    r.jpeg_frames += 1;
+    r.last_jpeg_at = now;
+    r.decoder_error = "";
+    let queue_after = r.decode_queue.len();
+    let lv = r.last_video;
+    let (seq, at_us, width, height, relay_at, write_at, latency) = match input {
+        null => (Value::Null, Value::Null, jint(lv.get("width").int_or(360)), jint(lv.get("height").int_or(640)), Value::Null, Value::Null, Value::Null),
+        i => (i!.seq, i!.at_us, i!.width, i!.height, jint(i!.relay_at_ms), jint(i!.write_at_ms), jint(now - i!.write_at_ms)),
+    };
+    r.latest_frame = Value::Object({
+        jpegSeq: jint(r.jpeg_frames),
+        seq, atUs: at_us, width, height,
+        sourceRelayAtMs: relay_at,
+        writeAtMs: write_at,
+        decodeAtMs: jint(now),
+        sentAtMs: jint(now),
+        decodeLatencyMs: latency,
+        decodeQueueAfter: jint(queue_after),
+        jpegBytes: jint(jpeg.len()),
+    });
+    match input {
+        null => {},
+        i => {
+            r.decode_latency_window.push(LatencyRow { at_ms: now, latency_ms: (now - i!.write_at_ms).to_float(), lag_frames: queue_after.to_float() });
+            r.decode_latency_window = r.decode_latency_window.filter(|x| now - x.at_ms <= 10000);
+        },
+    }
+    broadcast(r, json(Value::Object({
+        "type": jstr("video"),
+        frame: Value::Object({
+            deviceId: jstr("meta-glasses"),
+            seq, atUs: at_us,
+            sourceRelayAtMs: relay_at,
+            decodeAtMs: jint(now),
+            relayDecodeLatencyMs: latency,
+            relayDecodeQueueFrames: jint(queue_after),
+            width, height,
+            codec: jstr("jpeg"),
+            compressed: jbool(true),
+            codecConfig: jbool(false),
+            bytes: jstr(jpeg.to_base64()),
+        }),
+    })));
+    broadcast_frame(r, Value::Object({ "type": jstr("frame-ready"), frame: r.latest_frame }));
+}
+
+/// Moves whatever ffmpeg has written into complete JPEGs (SOI FFD8 … EOI
+/// FFD9), and notices a decoder that exited.
+#[scans]
+fn pump_decoder(r: Relay) {
+    let child = match r.decoder {
+        null => { return; },
+        c => c!,
+    };
+    let soi = bytes::from_list([0xff, 0xd8])!;
+    let eoi = bytes::from_list([0xff, 0xd9])!;
+    match child.read_stdout_bytes(0) {
+        null => {},
+        chunk => {
+            if chunk!.len() > 0 {
+                let pending = r.jpeg_pending.concat(chunk!);
+                while true {
+                    let s = pending.find(soi);
+                    if s < 0 { pending = bytes::zeros(0); break; }
+                    let e = pending.find(eoi, s + 2);
+                    if e < 0 { pending = pending.slice(s, pending.len()); break; }
+                    complete_jpeg(r, pending.slice(s, e + 2));
+                    pending = pending.slice(e + 2, pending.len());
+                }
+                r.jpeg_pending = pending;
+            }
+        },
+    }
+    match child.read_stderr_bytes(0) {
+        null => {},
+        err => {
+            if err!.len() > 0 {
+                let text = bytes::to_utf8_lossy(err!);
+                r.decoder_error = if text.len() > 800 { text.slice(text.len() - 800, text.len()) } else { text };
+            }
+        },
+    }
+    match child.try_wait() {
+        null => {},
+        status => {
+            // Still the live decoder: it died on its own (a killed one is gone already).
+            r.decoder_error = f"ffmpeg exited {status!.code ?? -1}; decoding restarts on next frame";
+            r.decoder = null;
+        },
+    }
+}
+
+fn reset_hevc_pipe(r: Relay) {
+    kill_decoder(r);
+    r.cached_hevc_config = bytes::zeros(0);
+    r.hevc_primed = false;
+    r.decode_recovery = false;
+    r.decoder_error = "";
+    r.latest_jpeg = null;
+    r.latest_frame = Value::Null;
+    broadcast_frame(r, Value::Object({ "type": jstr("decoder-reset"), atMs: jint(time::now_ms()) }));
+}
+
+// ── audio ───────────────────────────────────────────────────────────────────
+
+/// RMS, peak and zero-crossing rate of 16-bit little-endian PCM.
+fn pcm_levels(data: Bytes, sample_rate: float, at_ms: int) -> LevelRow {
+    let samples = data.len() ~/ 2;
+    if samples == 0 || sample_rate == 0.0 {
+        return LevelRow { at_ms, rms: 0, peak: 0, zero_crossing_hz: null, samples };
+    }
+    let sum_squares = 0.0;
+    let peak = 0;
+    let crossings = 0;
+    let previous = 0;
+    for i in 0..samples {
+        let u = data.read_u16_le(i * 2) absolve |_| 0;
+        let v = if u >= 32768 { u - 65536 } else { u };
+        let a = v.abs();
+        sum_squares += (v * v).to_float();
+        if a > peak { peak = a; }
+        let sign = if v > 0 { 1 } else if v < 0 { -1 } else { 0 };
+        if sign != 0 && previous != 0 && sign != previous { crossings += 1; }
+        if sign != 0 { previous = sign; }
+    }
+    let duration = samples.to_float() / sample_rate;
+    LevelRow {
+        at_ms,
+        rms: (sum_squares / samples.to_float()).sqrt().round().to_int(),
+        peak,
+        zero_crossing_hz: if duration > 0.0 { (crossings.to_float() / (2.0 * duration)).round() } else { null },
+        samples,
+    }
+}
+
+// 1000 / -1000 alternating: rms 1000, a crossing every sample.
+check pcm_levels(bytes::from_list([0xe8, 0x03, 0x18, 0xfc, 0xe8, 0x03, 0x18, 0xfc])!, 4.0, 0).rms == 1000
+check pcm_levels(bytes::from_list([0xe8, 0x03, 0x18, 0xfc, 0xe8, 0x03, 0x18, 0xfc])!, 4.0, 0).peak == 1000
+check pcm_levels(bytes::from_list([0xe8, 0x03, 0x18, 0xfc, 0xe8, 0x03, 0x18, 0xfc])!, 4.0, 0).zero_crossing_hz == 2.0
+check pcm_levels(bytes::zeros(0), 16000.0, 0).zero_crossing_hz == null
+
+fn level_json(row: LevelRow) -> Value {
+    Value::Object({
+        atMs: jint(row.at_ms),
+        rms: jint(row.rms),
+        peak: jint(row.peak),
+        zeroCrossingHz: jopt(row.zero_crossing_hz),
+        samples: jint(row.samples),
+    })
+}
+
+fn note_audio_level(r: Relay, device: str, data: Bytes, sample_rate: float) -> LevelRow {
+    let now = time::now_ms();
+    let row = pcm_levels(data, sample_rate, now);
+    let key = if device == "" { "unknown" } else { device };
+    let rows = r.audio_level_windows[key] ?? [];
+    rows.push(row);
+    r.audio_level_windows[key] = rows.filter(|x| now - x.at_ms <= 10000);
+    row
+}
+
+fn mean_of(xs: [float]) -> float? {
+    if xs.len() == 0 { return null; }
+    let s = 0.0;
+    for x in xs { s += x; }
+    s / xs.len().to_float()
+}
+
+fn audio_level_stats(r: Relay) -> Value {
+    let now = time::now_ms();
+    let out: {Value} = {:};
+    for device in r.audio_level_windows.keys() {
+        let rows = (r.audio_level_windows[device] ?? []).filter(|x| now - x.at_ms <= 10000);
+        if rows.len() == 0 { continue; }
+        out[device] = Value::Object({
+            posts: jint(rows.len()),
+            windowSec: jnum(((now - rows[0].at_ms).to_float() / 100.0).round() / 10.0),
+            rmsMean: jnum((mean_of(rows.map(|x| x.rms.to_float())) ?? 0.0).round()),
+            rmsMax: jint(rows.map(|x| x.rms).max() ?? 0),
+            peakMean: jnum((mean_of(rows.map(|x| x.peak.to_float())) ?? 0.0).round()),
+            peakMax: jint(rows.map(|x| x.peak).max() ?? 0),
+            zeroCrossingHzMean: jnum((mean_of(rows.map(|x| x.zero_crossing_hz ?? 0.0)) ?? 0.0).round()),
+        });
+    }
+    Value::Object(out)
+}
+
+/// A 16 kHz mono PCM ding: an 880 Hz tone with a short fade in and out.
+fn pcm_ding(sample_rate: int, ms: int, hz: float) -> Bytes {
+    let n = sample_rate * ms ~/ 1000;
+    let rate = sample_rate.to_float();
+    let out: [int] = [];
+    for i in 0..n {
+        let t = i.to_float() / rate;
+        let fade = [1.0, i.to_float() / (rate * 0.015), (n - i).to_float() / (rate * 0.05)].min() ?? 1.0;
+        let v = ((2.0 * 3.141592653589793 * hz * t).sin() * 0.35 * fade * 32767.0).round().to_int();
+        let u = if v < 0 { v + 65536 } else { v };
+        out.push(u % 256);
+        out.push(u ~/ 256);
+    }
+    bytes::from_list(out) absolve |_| bytes::zeros(0)
+}
+
+check pcm_ding(16000, 180, 880.0).len() == 5760
+check pcm_ding(16000, 180, 880.0).slice(0, 2).to_hex() == "0000"
+
+// ── stats ───────────────────────────────────────────────────────────────────
+
+fn note_traffic(r: Relay, kind: str, n: int) {
+    let now = time::now_ms();
+    r.traffic.push(TrafficRow { kind, bytes: n, at_ms: now });
+    r.traffic = r.traffic.filter(|x| now - x.at_ms <= 10000);
+}
+
+fn traffic_rates(r: Relay) -> Value {
+    let now = time::now_ms();
+    let rows = r.traffic.filter(|x| now - x.at_ms <= 10000);
+    let span = if rows.len() > 0 { [1.0, (now - rows[0].at_ms).to_float() / 1000.0].max() ?? 1.0 } else { 1.0 };
+    let sum = |kind: str| rows.filter(|x| x.kind == kind).map(|x| x.bytes.to_float()).sum();
+    let count = |kind: str| rows.filter(|x| x.kind == kind).len().to_float();
+    Value::Object({
+        windowSec: jnum(round1(span)),
+        videoBytesPerSec: jnum((sum("video") / span).round()),
+        audioBytesPerSec: jnum((sum("audio") / span).round()),
+        videoPostsPerSec: jnum(round1(count("video") / span)),
+        audioPostsPerSec: jnum(round1(count("audio") / span)),
+    })
+}
+
+/// The `p` quantile of `xs` the way the Node relay took it: the sorted value
+/// at floor(p * (n - 1)).
+fn percentile(xs: [float], p: float) -> float? {
+    if xs.len() == 0 { return null; }
+    let s = xs.sorted();
+    let k = (p * (s.len() - 1).to_float()).floor().to_int();
+    s[[s.len() - 1, k].min() ?? 0]
+}
+
+check percentile([5.0, 1.0, 3.0, 2.0, 4.0], 0.9) == 4.0
+check percentile([], 0.9) == null
+
+fn opt_round1(x: float?) -> Value {
+    match x {
+        null => Value::Null,
+        v => jnum(round1(v!)),
+    }
+}
+
+fn decode_stats(r: Relay) -> Value {
+    let lat = r.decode_latency_window.map(|x| x.latency_ms);
+    let lag = r.decode_latency_window.map(|x| x.lag_frames);
+    Value::Object({
+        queueFrames: jint(r.decode_queue.len()),
+        maxQueueFrames: jint(r.max_decode_queue),
+        framesFed: jint(r.hevc_frames_fed),
+        framesNotPrimed: jint(r.hevc_frames_not_primed),
+        framesDropped: jint(r.hevc_frames_dropped),
+        backpressurePosts: jint(r.decoder_backpressure_posts),
+        restarts: jint(r.decoder_restarts),
+        lastRestart: r.last_decoder_restart,
+        recoveryActive: jbool(r.decode_recovery),
+        writableBytes: jint(0),
+        latencyMsMean: opt_round1(mean_of(lat)),
+        latencyMsP90: opt_round1(percentile(lat, 0.9)),
+        lagFramesMean: opt_round1(mean_of(lag)),
+        lagFramesP90: opt_round1(percentile(lag, 0.9)),
+    })
+}
+
+fn note_post_timing(r: Relay, kind: str, q: HttpRequest) {
+    let now = time::now_ms();
+    r.post_timing_window.push(TimingRow { kind, at_ms: now, body_bytes: q.body.len(), read_ms: q.read_ms.to_float() });
+    r.post_timing_window = r.post_timing_window.filter(|x| now - x.at_ms <= 10000);
+}
+
+fn post_timing_stats(r: Relay) -> Value {
+    let out: {Value} = {:};
+    for kind in ["video", "audio"] {
+        let rows = r.post_timing_window.filter(|x| x.kind == kind);
+        let read = rows.map(|x| x.read_ms);
+        out[kind] = Value::Object({
+            count: jint(rows.len()),
+            readMsMean: opt_round1(mean_of(read)),
+            readMsP90: opt_round1(percentile(read, 0.9)),
+            // The relay reads a body after its headers in one piece: no first-byte time.
+            firstByteMsMean: Value::Null,
+        });
+    }
+    Value::Object(out)
+}
+
+fn last_of(xs: [Value], n: int) -> [Value] {
+    if xs.len() <= n { xs } else { xs.slice(xs.len() - n, xs.len()) }
+}
+
+fn health(r: Relay) -> Value {
+    Value::Object({
+        ok: jbool(true),
+        clients: jint(r.clients.len()),
+        frameClients: jint(r.frame_clients.len()),
+        received: jint(r.received),
+        sent: jint(r.sent),
+        frameEventsSent: jint(r.frame_events_sent),
+        sseSlowClientsClosed: jint(r.sse_slow_clients_closed),
+        videoPosts: jint(r.video_posts),
+        audioPosts: jint(r.audio_posts),
+        lastVideo: r.last_video,
+        lastAudio: r.last_audio,
+        lastSession: r.last_session,
+        jpegFrames: jint(r.jpeg_frames),
+        jpegBytes: jint(match r.latest_jpeg { null => 0, j => j!.len() }),
+        lastJpegAt: jint(r.last_jpeg_at),
+        latestFrame: r.latest_frame,
+        decoder: decode_stats(r),
+        postTiming: post_timing_stats(r),
+        traffic: traffic_rates(r),
+        audioLevels: audio_level_stats(r),
+        metrics: Value::Object(r.metrics),
+        recentMetrics: Value::Array(last_of(r.metric_history, 30)),
+        telemetry: Value::Object(r.telemetry),
+        recentTelemetry: Value::Array(last_of(r.telemetry_history, 30)),
+        decoderError: jstr(r.decoder_error),
+        repliesQueued: jint(r.replies.len()),
+        acks: Value::Array(last_of(r.acks, 5)),
+        replySeq: jint(r.reply_seq),
+    })
+}
+
+// ── the contract ────────────────────────────────────────────────────────────
+
+fn enqueue_command(r: Relay, action: str) -> Value {
+    r.reply_seq += 1;
+    let msg = Value::Object({ id: jint(r.reply_seq), action: jstr(action), atMs: jint(time::now_ms()) });
+    r.commands.push(msg);
+    r.commands = last_of(r.commands, 40);
+    print(f"command {action} queued");
+    msg
+}
+
+fn enqueue_reply(r: Relay, out: Value) -> int {
+    r.reply_seq += 1;
+    let msg = Value::Object({
+        id: jint(r.reply_seq),
+        "type": jstr("audio-out"),
+        codec: jstr(out.get("codec").str_or("pcm-s16le")),
+        sampleRate: jnum(out.get("sampleRate").float_or(16000.0)),
+        channels: jnum(out.get("channels").float_or(1.0)),
+        kind: jstr(out.get("kind").str_or("voice")),
+        bytes: out.get("bytes"),
+        atMs: jint(time::now_ms()),
+    });
+    r.replies.push(msg);
+    r.replies = last_of(r.replies, 80);
+    r.reply_seq
+}
+
+fn b64decode(v: Value) -> Bytes {
+    bytes::from_base64(v.str_or("")) absolve |_| bytes::zeros(0)
+}
+
+fn number_or_null(v: Value) -> Value {
+    match v.as_float() {
+        null => Value::Null,
+        x => jnum(x!),
+    }
+}
+
+/// Folds one contract message into the relay's state: metrics, telemetry,
+/// session events, video (fed to the decoder), audio levels and audio-out.
+fn remember_contract(r: Relay, msg: Value, q: HttpRequest) {
+    let kind = msg.get("type").str_or("");
+    let now = time::now_ms();
+    if kind == "metric" && msg.get("metric") != Value::Null {
+        let m = msg.get("metric");
+        let name = m.get("name").str_or("unnamed");
+        let metric = Value::Object({
+            name: jstr(name),
+            value: jnum(m.get("value").float_or(0.0)),
+            unit: jstr(m.get("unit").str_or("")),
+            phoneAtMs: number_or_null(m.get("atMs")),
+            relayAtMs: jint(now),
+        });
+        r.metrics[name] = metric;
+        r.metric_history.push(metric);
+        r.metric_history = last_of(r.metric_history, 1000);
+    }
+    if kind == "telemetry" && msg.get("telemetry") != Value::Null {
+        let t = msg.get("telemetry");
+        let name = t.get("name").str_or("unnamed");
+        let fields = t.get("fields");
+        let row = Value::Object({
+            name: jstr(name),
+            phoneAtMs: number_or_null(t.get("atMs")),
+            relayAtMs: jint(now),
+            fields: if fields == Value::Null { Value::Object({:}) } else { fields },
+        });
+        r.telemetry[name] = row;
+        r.telemetry_history.push(row);
+        r.telemetry_history = last_of(r.telemetry_history, 160);
+    }
+    if kind == "session" && msg.get("event") != Value::Null {
+        let ev = msg.get("event");
+        let phone_at = ev.get("atMs").as_float();
+        r.last_session = Value::Object({
+            "type": ev.get("type"),
+            reason: if ev.get("reason") == Value::Null { Value::Null } else { ev.get("reason") },
+            phoneAtMs: number_or_null(ev.get("atMs")),
+            relayAtMs: jint(now),
+            phoneToRelayMs: match phone_at { null => Value::Null, p => jnum(now.to_float() - p!) },
+            postReadMs: jint(q.read_ms),
+        });
+        if ev.get("type").str_or("") == "started" { reset_hevc_pipe(r); }
+    }
+    let frame = msg.get("frame");
+    if kind == "video" && frame != Value::Null {
+        r.video_posts += 1;
+        let data = b64decode(frame.get("bytes"));
+        note_post_timing(r, "video", q);
+        let lv: {Value} = {
+            seq: frame.get("seq"),
+            atUs: frame.get("atUs"),
+            width: frame.get("width"),
+            height: frame.get("height"),
+            codec: frame.get("codec"),
+            compressed: frame.get("compressed"),
+            codecConfig: jbool(frame.get("codecConfig").bool_or(false)),
+            bytes: jint(data.len()),
+            atMs: jint(now),
+            postReadMs: jint(q.read_ms),
+        };
+        note_traffic(r, "video", data.len());
+        if frame.get("codec").str_or("") == "hevc" && data.len() > 0 {
+            let info = feed_hevc(r, data, DecodeIn {
+                seq: frame.get("seq"),
+                at_us: frame.get("atUs"),
+                width: frame.get("width"),
+                height: frame.get("height"),
+                relay_at_ms: now,
+                write_at_ms: now,
+                key_frame: false,
+                bytes: data.len(),
+            });
+            let types = if info.types.len() > 16 { info.types.slice(0, 16) } else { info.types };
+            lv["nalTypes"] = Value::Array(types.map(|t| jint(t)));
+            lv["keyFrame"] = jbool(info.key_frame);
+            lv["hasConfig"] = jbool(info.has_config);
+        }
+        r.last_video = Value::Object(lv);
+    } else if kind == "audio" && frame != Value::Null {
+        r.audio_posts += 1;
+        let data = b64decode(frame.get("bytes"));
+        note_post_timing(r, "audio", q);
+        note_traffic(r, "audio", data.len());
+        let rate = frame.get("sampleRate").float_or(0.0);
+        let levels = note_audio_level(r, frame.get("deviceId").str_or(""), data, if rate == 0.0 { 16000.0 } else { rate });
+        r.last_audio = Value::Object({
+            seq: frame.get("seq"),
+            deviceId: frame.get("deviceId"),
+            atUs: frame.get("atUs"),
+            codec: frame.get("codec"),
+            sampleRate: frame.get("sampleRate"),
+            channels: frame.get("channels"),
+            bytes: jint(data.len()),
+            levels: level_json(levels),
+            atMs: jint(time::now_ms()),
+            postReadMs: jint(q.read_ms),
+        });
+    } else if kind == "audio-out" && msg.get("out") != Value::Null {
+        enqueue_reply(r, msg.get("out"));
+    }
+}
+
+/// `msg` with `frame.relayAtMs` set to `now` (when it has a frame).
+fn stamp_frame(msg: Value, now: int) -> Value {
+    let d = msg.as_dict() ?? {:};
+    match d["frame"] {
+        null => msg,
+        f => {
+            let fd = f!.as_dict() ?? {:};
+            fd["relayAtMs"] = jint(now);
+            d["frame"] = Value::Object(fd);
+            Value::Object(d)
+        },
+    }
+}
+
+check json(stamp_frame(parse::from_json("{\"type\":\"video\",\"frame\":{\"seq\":1}}")!, 7)) == "{\"frame\":{\"relayAtMs\":7,\"seq\":1},\"type\":\"video\"}"
+check json(stamp_frame(parse::from_json("{\"type\":\"metric\"}")!, 7)) == "{\"type\":\"metric\"}"
+
+// ── routes ──────────────────────────────────────────────────────────────────
+
+let CORS = [
+    "Access-Control-Allow-Origin: *",
+    "Access-Control-Allow-Methods: GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers: content-type",
+];
+
+fn reply_json(q: HttpRequest, status: int, body: Value) -> ()! {
+    http::reply(q, status, json(body), "application/json", CORS)?;
+    return;
+}
+
+fn ok_with(pairs: {Value}) -> Value {
+    pairs["ok"] = jbool(true);
+    Value::Object(pairs)
+}
+
+fn bad(msg: str) -> Value {
+    Value::Object({ ok: jbool(false), error: jstr(msg) })
+}
+
+/// Parses a POST body as JSON, or raises with the parser's message.
+fn body_json(q: HttpRequest, cap: int) -> Value! {
+    if q.body.len() > cap { raise t"body over {cap} bytes"; }
+    parse::from_json(q.body)?
+}
+
+fn open_stream(q: HttpRequest, hello: str) -> ()! {
+    http::stream(q, 200, "text/event-stream", ["Cache-Control: no-cache", "Access-Control-Allow-Origin: *"])?;
+    http::send(q, hello);
+    return;
+}
+
+#[scans]
+fn answer(r: Relay, q: HttpRequest) -> ()! {
+    let m = q.method;
+    let target = if q.query == "" { q.path } else { q.path + "?" + q.query };
+    if m == "OPTIONS" {
+        http::reply(q, 204, "", "text/plain", CORS)?;
+    } else if m == "GET" && target == "/" {
+        http::reply(q, 200, r.page, "text/html", CORS)?;
+    } else if m == "GET" && q.path == "/latest.jpg" {
+        match r.latest_jpeg {
+            null => { http::reply(q, 404, "no decoded frame", "text/plain", CORS)?; },
+            jpeg => {
+                let f = r.latest_frame;
+                http::reply(q, 200, jpeg!, "image/jpeg", CORS + [
+                    f"X-Frame-Seq: {header_text(f.get("seq"))}",
+                    f"X-Jpeg-Seq: {header_text(f.get("jpegSeq"))}",
+                    f"X-Decode-Latency-Ms: {header_text(f.get("decodeLatencyMs"))}",
+                ])?;
+            },
+        }
+    } else if m == "GET" && target == "/events" {
+        open_stream(q, ": glasses relay\n\n")?;
+        r.clients.push(q);
+    } else if m == "GET" && target == "/frame-events" {
+        open_stream(q, ": glasses frame relay\n\n")?;
+        if r.latest_frame != Value::Null {
+            http::send(q, f"data: {json(Value::Object({ "type": jstr("frame-ready"), frame: r.latest_frame }))}\n\n");
+        }
+        r.frame_clients.push(q);
+    } else if m == "GET" && target == "/health" {
+        reply_json(q, 200, health(r))?;
+    } else if m == "GET" && q.path == "/replies" {
+        let since = 0.0;
+        for kv in q.query.split("&") {
+            if kv.starts_with("since=") { since = kv.slice(6, kv.len()).to_float() ?? 0.0; }
+        }
+        reply_json(q, 200, Value::Object({
+            ok: jbool(true),
+            now: jint(r.reply_seq),
+            messages: Value::Array(r.replies.filter(|x| x.get("id").float_or(0.0) > since)),
+            commands: Value::Array(r.commands.filter(|x| x.get("id").float_or(0.0) > since)),
+        }))?;
+    } else if m == "POST" && (target == "/look" || target == "/rest") {
+        let msg = enqueue_command(r, target.slice(1, target.len()));
+        reply_json(q, 200, ok_with({ command: msg }))?;
+    } else if m == "POST" && target == "/ding" {
+        let id = enqueue_reply(r, Value::Object({
+            codec: jstr("pcm-s16le"), sampleRate: jint(16000), channels: jint(1), kind: jstr("ding"),
+            bytes: jstr(pcm_ding(16000, 180, 880.0).to_base64()),
+        }));
+        reply_json(q, 200, ok_with({ queued: jint(id) }))?;
+    } else if m == "POST" && target == "/reply" {
+        let err = "";
+        let raw = body_json(q, 2000000) absolve |e| { err = f"{e}"; Value::Null };
+        let out = if raw.get("type").str_or("") == "audio-out" { raw.get("out") } else { raw };
+        if err == "" && out.get("bytes").str_or("") == "" { err = "missing audio bytes"; }
+        if err != "" {
+            reply_json(q, 400, bad(err))?;
+        } else {
+            reply_json(q, 200, ok_with({ queued: jint(enqueue_reply(r, out)) }))?;
+        }
+    } else if m == "POST" && target == "/ack" {
+        let parsed = (if q.body == "" { Value::Null } else { body_json(q, 100000) absolve |_| Value::Null });
+        let ack = Value::Object({
+            "type": jstr("ack"),
+            source: jstr(parsed.get("source").str_or("unknown")),
+            atMs: jint(time::now_ms()),
+            at: jstr(time::utc_iso()),
+        });
+        r.acks.push(ack);
+        r.acks = last_of(r.acks, 20);
+        print(f"user ack from {ack.get("source").str_or("unknown")}");
+        broadcast(r, json(ack));
+        reply_json(q, 200, ok_with({ "ack": ack }))?;
+    } else if m == "POST" && target == "/ingest" {
+        let err = "";
+        let msg = body_json(q, 2000000) absolve |e| { err = f"{e}"; Value::Null };
+        if err == "" && msg.get("type").as_str() == null { err = "missing type"; }
+        if err != "" {
+            reply_json(q, 400, bad(err))?;
+        } else {
+            let stamped = stamp_frame(msg, time::now_ms());
+            r.received += 1;
+            remember_contract(r, stamped, q);
+            broadcast(r, json(stamped));
+            reply_json(q, 200, ok_with({ received: jint(r.received) }))?;
+        }
+    } else {
+        http::reply(q, 404, "not found", "text/plain", CORS)?;
+    }
+    return;
+}
+
+fn serve(r: Relay, l: HttpListener, until_ms: int) {
+    while until_ms == 0 || time::now_ms() < until_ms {
+        match http::accept(l, 5) {
+            null => {},
+            q => {
+                answer(r, q!) absolve |e| { sys::eprint(f"[glasses-relay] {q!.method} {q!.path}: {e}"); };
+            },
+        }
+        pump_decoder(r);
+    }
+}
+
+// ── self-test ───────────────────────────────────────────────────────────────
+
+fn dir_of(path: str) -> str {
+    let parts = path.split("/");
+    parts.slice(0, parts.len() - 1).join("/")
+}
+
+fn drain(c: Child) -> str {
+    let out = bytes::zeros(0);
+    while true {
+        let chunk = c.read_stdout_bytes(3000);
+        if chunk == null { break; }
+        out = out.concat(chunk!);
+    }
+    bytes::to_utf8_lossy(out)
+}
+
+/// Runs the relay on a free LAN port and drives every route with curl: the
+/// page, an event stream, metric/session/audio/video ingest, the commands,
+/// the replies queue, an ack, and a bad body. Video is HEVC only when ffmpeg
+/// can encode it here; then the test also waits for a decoded /latest.jpg.
+fn self_test(page: str) -> ()! {
+    let r = new_relay(0, 5, "4", page);
+    let l = http::listen(0, "0.0.0.0")?;
+    let u = l.url;
+    let tmp = fs::mkdtemp("glasses-relay-")?;
+    let hevc_ok = (process::run("sh", ["-c", f"ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=size=64x64:rate=10 -frames:v 20 -c:v libx265 -x265-params log-level=error -f hevc {tmp}/clip.hevc && echo yes"]) absolve |_| "").trim() == "yes";
+    let video = if hevc_ok {
+        let clip = fs::read_bytes(tmp + "/clip.hevc")?;
+        fs::write(tmp + "/video.json", json(Value::Object({
+            "type": jstr("video"),
+            frame: Value::Object({ seq: jint(1), atUs: jint(5), width: jint(64), height: jint(64), codec: jstr("hevc"), compressed: jbool(true), bytes: jstr(clip.to_base64()) }),
+        })))?;
+        "video.json"
+    } else {
+        fs::write(tmp + "/video.json", "{\"type\":\"video\",\"frame\":{\"seq\":1,\"codec\":\"raw\",\"bytes\":\"AAEC\"}}")?;
+        "video.json"
+    };
+    fs::write(tmp + "/audio.json", f"{{\"type\":\"audio\",\"frame\":{{\"seq\":2,\"deviceId\":\"mic\",\"sampleRate\":4,\"bytes\":\"{bytes::from_list([0xe8, 0x03, 0x18, 0xfc])!.to_base64()}\"}}}}")?;
+    let post = "curl -s -H 'Content-Type: application/json'";
+    let script = [
+        f"curl -s -N --max-time 4 {u}/events > {tmp}/events.txt &",
+        "sleep 0.3",
+        f"curl -s {u}/ | head -c 15",
+        f"{post} -d '{{\"type\":\"metric\",\"metric\":{{\"name\":\"fps\",\"value\":30,\"unit\":\"Hz\"}}}}' {u}/ingest",
+        f"{post} -d '{{\"type\":\"session\",\"event\":{{\"type\":\"started\",\"atMs\":1}}}}' {u}/ingest",
+        f"{post} --data-binary @{tmp}/audio.json {u}/ingest",
+        f"{post} --data-binary @{tmp}/{video} {u}/ingest",
+        f"{post} -d 'nope' {u}/ingest",
+        f"curl -s -X POST {u}/look",
+        f"curl -s -X POST {u}/ding",
+        f"curl -s '{u}/replies?since=0' | head -c 13",
+        f"curl -s -X POST -d '{{\"source\":\"test\"}}' {u}/ack | head -c 30",
+        f"curl -s -o /dev/null -w '%{{http_code}}' -X OPTIONS {u}/ingest",
+        "sleep 1.5",
+        f"curl -s -o {tmp}/latest.jpg -w '%{{http_code}}' {u}/latest.jpg",
+        f"curl -s {u}/health > {tmp}/health.json",
+        "wait",
+    ].join("\n");
+    let child = process::spawn("sh", ["-c", script], SpawnOpts::new().stdout("bytes"))?;
+    serve(r, l, time::now_ms() + 5500);
+    http::unlisten(l)?;
+    kill_decoder(r);
+    let lines = drain(child).split("\n").filter(|x| x != "");
+    // Each curl prints with no newline; split the run by the known answers.
+    let out = lines.join("|");
+    let want = [
+        "<!doctype html>",
+        "{\"ok\":true,\"received\":1}",
+        "{\"ok\":true,\"received\":2}",
+        "{\"ok\":true,\"received\":3}",
+        "{\"ok\":true,\"received\":4}",
+        "{\"error\":",
+        "{\"command\":{\"action\":\"look\"",
+        "{\"ok\":true,\"queued\":",
+        "{\"commands\":[",
+        "{\"ack\":{\"at\":",
+        "204",
+    ];
+    let rest = out;
+    for w in want {
+        match rest.split_once(w) {
+            null => { raise t"no {w} in what is left of {out}: {rest}"; },
+            parts => { rest = parts!.1; },
+        }
+    }
+    let h = parse::from_json(fs::read(tmp + "/health.json")?)?;
+    let checks = [
+        ("received", h.get("received").int_or(0) == 4),
+        ("metric", h.get("metrics").get("fps").get("value").float_or(0.0) == 30.0),
+        ("session", h.get("lastSession").get("type").str_or("") == "started"),
+        ("audio rms", h.get("lastAudio").get("levels").get("rms").int_or(0) == 1000),
+        ("video posts", h.get("videoPosts").int_or(0) == 1),
+        ("acks", (h.get("acks").as_array() ?? []).len() == 1),
+        ("replies", h.get("repliesQueued").int_or(0) == 1),
+    ];
+    for c in checks {
+        if !c.1 { raise t"health {c.0} wrong: {json(h)}"; }
+    }
+    let events = fs::read(tmp + "/events.txt")?;
+    if !events.starts_with(": glasses relay\n\ndata: {") || !events.contains("\"name\":\"fps\"") || !events.contains("\"type\":\"ack\"") {
+        raise t"events stream: {events}";
+    }
+    if hevc_ok {
+        if h.get("jpegFrames").int_or(0) < 1 { raise t"ffmpeg decoded no frame: {json(h.get("decoder"))} {h.get("decoderError").str_or("")}"; }
+        let jpg = fs::read_bytes(tmp + "/latest.jpg")?;
+        if !jpg.starts_with(bytes::from_list([0xff, 0xd8])!) { raise t"latest.jpg is not a JPEG"; }
+        if !events.contains("\"codec\":\"jpeg\"") { raise t"no decoded frame on /events"; }
+    }
+    fs::remove_dir(tmp) absolve |_| {};
+    print(f"glasses-relay self-test: ok ({if hevc_ok { "with ffmpeg HEVC decode" } else { "no libx265 here: video decode not driven" }})");
+    return;
+}
+
+fn run(port: int, max_queue: int, quality: str, page: str) -> ()! {
+    let l = http::listen(port, "0.0.0.0")?;
+    print(f"glasses relay listening on http://0.0.0.0:{l.port}");
+    serve(new_relay(l.port, max_queue, quality, page), l, 0);
+    return;
+}
+
+fn main() {
+    let page = fs::read(dir_of(sys::file()) + "/glasses-relay.html") absolve |_| "<!doctype html><title>Nina glasses relay</title><p>glasses-relay.html is missing.";
+    if sys::args().contains("--self-test") {
+        self_test(page) absolve |e| {
+            sys::eprint(f"glasses-relay self-test failed: {e}");
+            sys::exit(1);
+        };
+        return;
+    }
+    let port = (sys::env("GLASSES_RELAY_PORT") ?? "5198").to_int() ?? 5198;
+    let max_queue = (sys::env("GLASSES_DECODE_MAX_QUEUE") ?? "5").to_int() ?? 5;
+    let quality = sys::env("GLASSES_JPEG_QUALITY") ?? "4";
+    run(port, max_queue, quality, page) absolve |e| {
+        sys::eprint(f"[glasses-relay] {e}");
+        sys::exit(1);
+    };
+}
+
+main();

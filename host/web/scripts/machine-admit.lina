@@ -1,0 +1,269 @@
+/// host/web/scripts/machine-admit.lina — Pure-Mimas machine admission governor.
+///
+/// Probes macOS `memory_pressure`, `earlyoom.out.log`, and `vm.swapusage`
+/// (or deterministic `LIT_MACHINE_ADMIT_PROBE`) before admitting memory-hungry
+/// local processes.
+///
+/// Usage:
+///   mimas run host/web/scripts/machine-admit.lina -- state [--json]
+///   mimas run host/web/scripts/machine-admit.lina -- admit [--species S] [--mb N] [--min-free F] [--max-swap S] [--wait-ms W] [--poll-ms P] [--json]
+///   mimas run host/web/scripts/machine-admit.lina -- test
+
+use std::Path;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+use std::sys;
+use std::time;
+use "../../../tools/lib/cli" as cli;
+
+struct MachineState {
+    free_pct: float,
+    swap_used_pct: float,
+    pressure: str,
+}
+
+struct AdmitResult {
+    ok: bool,
+    state: MachineState,
+    waited_ms: int,
+    reason: str,
+}
+
+fn parse_float_or(s: str, fallback: float) -> float {
+    let t = s.trim();
+    if t == "" { return fallback; }
+    let v = parse::from_json(t) absolve |_| Value::Null;
+    v.float_or(fallback)
+}
+
+fn parse_int_or(s: str, fallback: int) -> int {
+    let t = s.trim();
+    if t == "" { return fallback; }
+    let v = parse::from_json(t) absolve |_| Value::Null;
+    v.int_or(fallback)
+}
+
+fn env_float(name: str, fallback: float) -> float {
+    match sys::env(name) {
+        null => fallback,
+        s => parse_float_or(s!, fallback),
+    }
+}
+
+fn env_int(name: str, fallback: int) -> int {
+    match sys::env(name) {
+        null => fallback,
+        s => parse_int_or(s!, fallback),
+    }
+}
+
+fn probe_machine_state() -> MachineState {
+    match sys::env("LIT_MACHINE_ADMIT_PROBE") {
+        null => {},
+        probe => {
+            let out = (process::run("sh", ["-c", probe!]) absolve |_| "").trim();
+            let fields = regex::split("\\s+", out) absolve |_| [];
+            let free_pct = if fields.len() > 0 { parse_float_or(fields[0], -1.0) } else { -1.0 };
+            let swap_pct = if fields.len() > 1 { parse_float_or(fields[1], -1.0) } else { -1.0 };
+            let pressure = if fields.len() > 2 && fields[2] != "" { fields[2] } else { "unknown" };
+            return MachineState { free_pct = free_pct, swap_used_pct = swap_pct, pressure = pressure };
+        }
+    }
+
+    if sys::os() != "macos" {
+        return MachineState { free_pct = 100.0, swap_used_pct = 0.0, pressure = "unsupported" };
+    }
+
+    let mp = process::run("memory_pressure", []) absolve |_| "";
+    let free_caps = regex::captures("free percentage:\\s*(\\d+(?:\\.\\d+)?)%", mp) absolve |_| [];
+    let free_pct = if free_caps.len() >= 2 { parse_float_or(free_caps[1], 100.0) } else { 100.0 };
+
+    let p_caps = regex::captures("pressure:\\s*(\\w+)", mp) absolve |_| [];
+    let pressure = if p_caps.len() >= 2 { p_caps[1] } else { "" };
+    if pressure == "" {
+        match Path::home() {
+            null => {},
+            h => {
+                let elog = h! / "Library" / "Logs" / "earlyoom.out.log";
+                if elog.is_file() {
+                    let raw = elog.read_text() absolve |_| "";
+                    let lines = raw.trim().split("\n");
+                    if lines.len() > 0 {
+                        let last_line = lines[lines.len() - 1];
+                        let ec = regex::captures("pressure:\\s*(\\w+)", last_line) absolve |_| [];
+                        if ec.len() >= 2 {
+                            pressure = ec[1];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pressure == "" {
+        pressure = "unknown";
+    }
+
+    let sw = process::run("sysctl", ["-n", "vm.swapusage"]) absolve |_| "";
+    let t_caps = regex::captures("total = ([\\d.]+)M", sw) absolve |_| [];
+    let u_caps = regex::captures("used = ([\\d.]+)M", sw) absolve |_| [];
+    let total = if t_caps.len() >= 2 { parse_float_or(t_caps[1], 0.0) } else { 0.0 };
+    let used = if u_caps.len() >= 2 { parse_float_or(u_caps[1], 0.0) } else { 0.0 };
+    let swap_pct = if total > 0.0 { (100.0 * used) / total } else { 0.0 };
+    MachineState { free_pct = free_pct, swap_used_pct = swap_pct, pressure = pressure }
+}
+
+fn fmt_state(s: MachineState) -> str {
+    f"{s.free_pct.format(0)}% memory free, swap {s.swap_used_pct.format(0)}% used, pressure {s.pressure}"
+}
+
+fn blocked_reasons(s: MachineState, min_free: float, max_swap: float) -> [str] {
+    let why: [str] = [];
+    if s.free_pct < min_free {
+        why.push(f"{s.free_pct.format(0)}% memory free < {min_free.format(0)}%");
+    }
+    if s.pressure != "normal" && s.pressure != "unknown" && s.pressure != "unsupported" && s.swap_used_pct > max_swap {
+        why.push(f"{s.pressure} pressure with swap {s.swap_used_pct.format(0)}% used > {max_swap.format(0)}%");
+    }
+    why
+}
+
+fn evaluate_admission(
+    species: str,
+    estimated_mb: int,
+    min_free: float,
+    max_swap: float,
+    wait_ms: int,
+    poll_ms: int,
+    quiet: bool,
+) -> AdmitResult {
+    let started = time::now_ms();
+    if (sys::env("LIT_MACHINE_ADMIT") ?? "") == "off" {
+        return AdmitResult { ok = true, state = probe_machine_state(), waited_ms = 0, reason = "admission disabled" };
+    }
+    let state = probe_machine_state();
+    let why = blocked_reasons(state, min_free, max_swap);
+    if why.len() == 0 {
+        return AdmitResult { ok = true, state = state, waited_ms = 0, reason = "" };
+    }
+    if wait_ms <= 0 {
+        return AdmitResult { ok = false, state = state, waited_ms = 0, reason = why.join("; ") };
+    }
+    if !quiet {
+        sys::eprint(f"[admit] {species} (~{estimated_mb} MB) waits: {why.join("; ")} ({fmt_state(state)})");
+    }
+    while time::now_ms() - started < wait_ms {
+        time::sleep_ms(poll_ms);
+        state = probe_machine_state();
+        why = blocked_reasons(state, min_free, max_swap);
+        if why.len() == 0 {
+            let waited = time::now_ms() - started;
+            if !quiet {
+                let waited_s = waited / 1000.0;
+                sys::eprint(f"[admit] {species} may start after {waited_s.format(1)}s ({fmt_state(state)})");
+            }
+            return AdmitResult { ok = true, state = state, waited_ms = waited, reason = "" };
+        }
+    }
+    AdmitResult { ok = false, state = state, waited_ms = time::now_ms() - started, reason = why.join("; ") }
+}
+
+fn state_to_value(s: MachineState) -> Value {
+    let d: {Value} = dict::new();
+    d["freePercent"] = Value::Number(s.free_pct);
+    d["swapUsedPercent"] = Value::Number(s.swap_used_pct);
+    d["pressure"] = Value::String(s.pressure);
+    Value::Object(d)
+}
+
+fn admit_to_value(r: AdmitResult) -> Value {
+    let d: {Value} = dict::new();
+    d["ok"] = Value::Bool(r.ok);
+    d["state"] = state_to_value(r.state);
+    d["waitedMs"] = Value::Number(r.waited_ms.to_float());
+    d["reason"] = Value::String(r.reason);
+    Value::Object(d)
+}
+
+fn run_tests() {
+    let healthy = MachineState { free_pct = 60.0, swap_used_pct = 20.0, pressure = "normal" };
+    check blocked_reasons(healthy, 30.0, 90.0).len() == 0;
+
+    let low_mem = MachineState { free_pct = 20.0, swap_used_pct = 95.0, pressure = "warn" };
+    let r_low = blocked_reasons(low_mem, 30.0, 90.0);
+    check r_low.len() == 2;
+    check "memory free" in r_low[0];
+
+    let active_swap = MachineState { free_pct = 60.0, swap_used_pct = 95.0, pressure = "warn" };
+    check blocked_reasons(active_swap, 30.0, 90.0).len() == 1;
+
+    let stale_swap = MachineState { free_pct = 60.0, swap_used_pct = 95.0, pressure = "normal" };
+    check blocked_reasons(stale_swap, 30.0, 90.0).len() == 0;
+
+    print("machine-admit.lina: self-tests ok");
+}
+
+fn main() {
+    let args = sys::args();
+    let p = cli::parse_or_exit(cli::spec("machine-admit", "Report machine memory state, or wait until a job may start", [
+        cli::flag("json", "", "Emit JSON"),
+        cli::opt("species", "", "process", "admit: the kind of job"),
+        cli::opt("mb", "", "500", "admit: memory the job needs, in MB"),
+        cli::opt("min-free", "", "", "admit: least free memory, percent (default $LIT_MACHINE_ADMIT_MIN_FREE or 30)"),
+        cli::opt("max-swap", "", "", "admit: most swap in use, percent (default $LIT_MACHINE_ADMIT_MAX_SWAP or 90)"),
+        cli::opt("wait-ms", "", "", "admit: how long to wait (default $LIT_MACHINE_ADMIT_WAIT_MS or 120000)"),
+        cli::opt("poll-ms", "", "", "admit: poll interval (default $LIT_MACHINE_ADMIT_POLL_MS or 2000)"),
+        cli::flag("quiet", "", "admit: print nothing while waiting"),
+    ]), args);
+    let verb = p.pos(0, "state");
+
+    if verb == "test" {
+        run_tests();
+        return;
+    }
+    if verb == "state" {
+        let s = probe_machine_state();
+        if p.bool("json") {
+            print(parse::to_json(state_to_value(s))!);
+        } else {
+            print(fmt_state(s));
+        }
+        return;
+    }
+    if verb == "admit" {
+        let species = p.str("species");
+        let mb = parse_int_or(p.str("mb"), 500);
+        let min_free = parse_float_or(
+            p.str("min-free"),
+            env_float("LIT_MACHINE_ADMIT_MIN_FREE", 30.0),
+        );
+        let max_swap = parse_float_or(
+            p.str("max-swap"),
+            env_float("LIT_MACHINE_ADMIT_MAX_SWAP", 90.0),
+        );
+        let wait_ms = parse_int_or(
+            p.str("wait-ms"),
+            env_int("LIT_MACHINE_ADMIT_WAIT_MS", 120000),
+        );
+        let poll_ms = parse_int_or(
+            p.str("poll-ms"),
+            env_int("LIT_MACHINE_ADMIT_POLL_MS", 2000),
+        );
+        let quiet = p.bool("quiet");
+        let r = evaluate_admission(species, mb, min_free, max_swap, wait_ms, poll_ms, quiet);
+        if p.bool("json") {
+            print(parse::to_json(admit_to_value(r))!);
+        } else if r.ok {
+            print(f"[admit] ok ({fmt_state(r.state)})");
+        } else {
+            sys::eprint(f"[admit] refused {species}: {r.reason}");
+            sys::exit(75);
+        }
+        return;
+    }
+    sys::eprint("usage: machine-admit.lina <state|admit|test> [flags]");
+    sys::exit(2);
+}
+
+main();

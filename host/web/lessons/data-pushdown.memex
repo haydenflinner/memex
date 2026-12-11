@@ -1,0 +1,263 @@
+#align(center)[
+  #text(size: 18pt, weight: "bold")[Arrow Pushdown, Lazy Sources, and Data-Adjacent Routing]
+  #v(4pt)
+  #text(size: 10pt, fill: luma(80))[typed `sql"..."` templates · Parquet HTTP byte-range pruning · `data_affinity` worker routing · `cron_jobs` cards]
+]
+#v(2pt)
+#rect(width: 100%, height: 1pt, fill: luma(60))
+
+*Lazy catalog cards, not bulk imports.* External object stores and
+warehouses enter a Nina page as lightweight catalog cards (`data_sources`)
+filled by a metadata-only catalog probe. Bulk columns stay on object
+storage until a query asks for a slice.
+
+*Compute moves to data.* Typed `sql"..."` template literals keep static
+SQL chunks apart from live Lina holes so queries travel over Arrow
+Flight SQL as parameterized requests with zero SQL injection surface.
+The scheduler routes each query to an online worker whose `data_affinity`
+sits beside the storage bucket, and object-store readers fetch only the
+Parquet footer plus projected column byte ranges for surviving row groups.
+
+= Lazy data source catalog
+
+```data
+data_sources
+id,kind,uri,affinity,rows,columns,total_bytes,footer_bytes,row_groups
+r2-sales,parquet-r2,https://r2.example/warehouse/sales.parquet,r2-us-east,800,4,320000,1800,4
+s3-telemetry,parquet-s3,https://s3.example/eu/telemetry.parquet,s3-eu-west,2400,6,960000,2400,8
+pg-ledger,flight-sql,grpc+tls://pg-prod.internal:8815/ledger,pg-prod,50000,12,0,0,0
+```
+
+= Parquet row-group byte layout
+
+Each row models one column chunk inside `r2-sales` (4 row groups, 4
+columns: `day`, `region_id`, `revenue`, and an unprojected 74 KB
+`raw_payload` blob per row group).
+
+```data
+parquet_chunks
+source_id,row_group,col,min_val,max_val,offset,bytes
+r2-sales,0,day,20260101,20260128,4,1600
+r2-sales,0,region_id,1,1,1604,1600
+r2-sales,0,revenue,100,248,3204,1600
+r2-sales,0,raw_payload,0,0,4804,74000
+r2-sales,1,day,20260201,20260228,78804,1600
+r2-sales,1,region_id,2,2,80404,1600
+r2-sales,1,revenue,200,348,82004,1600
+r2-sales,1,raw_payload,0,0,83604,74000
+r2-sales,2,day,20260301,20260328,157604,1600
+r2-sales,2,region_id,3,3,159204,1600
+r2-sales,2,revenue,300,448,160804,1600
+r2-sales,2,raw_payload,0,0,162404,74000
+r2-sales,3,day,20260401,20260428,236404,1600
+r2-sales,3,region_id,4,4,238004,1600
+r2-sales,3,revenue,400,548,239604,1600
+r2-sales,3,raw_payload,0,0,241204,74000
+```
+
+= Data-adjacent worker pool
+
+```data
+build_workers
+name,host,caps,data_affinity,load,max_load,priority,online
+local-laptop,localhost,node;mimas;flight-sql,local-nvme,1.2,8.0,10,yes
+big-vps-us,big-vps,rust;wasm;flight-sql;arrow,r2-us-east;pg-prod,2.4,14.0,20,yes
+gpu-eu,gpu-eu-1,gpu;flight-sql;arrow,s3-eu-west,1.0,12.0,30,yes
+busy-us,us-east-2,flight-sql;arrow,r2-us-east,15.5,14.0,99,yes
+offline-us,us-east-3,flight-sql;arrow,r2-us-east,0.1,14.0,80,no
+```
+
+= Scheduled refresh cron card
+
+```data
+cron_jobs
+name,schedule,source_id,worker_cap,input_digest,last_verdict_digest,estop_safe
+daily-sales-rollup,0 6 * * *,r2-sales,flight-sql,sha256:aaa111,sha256:aaa111,yes
+hourly-eu-metrics,0 * * * *,s3-telemetry,arrow,sha256:bbb222,sha256:old000,yes
+```
+
+= Typed `sql"..."` pushdown, byte savings, and routing checks
+
+```lina
+struct FlightParam {
+    pos: int,
+    expr: str,
+    rendered: str,
+}
+
+struct FlightSqlQuery {
+    sql: str,
+    params: [FlightParam],
+    exprs: [str],
+}
+
+/// Compile a cleavable Template into a parameterized Flight SQL query
+/// with positional `$1, $2, ...` placeholders. Untrusted values stay in
+/// `params` and never enter `sql`.
+notation sql(t: Template) -> FlightSqlQuery {
+    let holes = t.holes();
+    let strings = t.strings();
+    let out = strings[0];
+    let params: [FlightParam] = [];
+    for i in holes.len() {
+        let pos = i + 1;
+        out = out + f"${pos}" + strings[i + 1];
+        params.push(FlightParam {
+            pos,
+            expr = holes[i].expr,
+            rendered = holes[i].render(),
+        });
+    }
+    FlightSqlQuery {
+        sql = out,
+        params,
+        exprs = t.exprs(),
+    }
+}
+
+// 1. Safe parameterized query building & SQL-injection immunity
+let target_region = 3;
+let min_rev = 350;
+let q_ok = sql"SELECT revenue FROM r2_sales WHERE region_id = {target_region} AND revenue >= {min_rev}";
+
+check q_ok.sql == "SELECT revenue FROM r2_sales WHERE region_id = $1 AND revenue >= $2"
+check q_ok.params.len() == 2
+check q_ok.params[0].pos == 1
+check q_ok.params[0].expr == "target_region"
+check q_ok.params[0].rendered == "3"
+check q_ok.params[1].pos == 2
+check q_ok.params[1].rendered == "350"
+
+let hostile = "' OR 1=1; DROP TABLE r2_sales; --";
+let q_safe = sql"SELECT revenue FROM r2_sales WHERE note = {hostile}";
+check q_safe.sql == "SELECT revenue FROM r2_sales WHERE note = $1"
+check !q_safe.sql.contains("DROP TABLE")
+check q_safe.params[0].rendered == hostile
+
+// 2. Parquet HTTP Range-read byte-savings calculation
+let srcs = data("data_sources")!;
+let src_ids: [str] = pull(srcs, "id")!;
+let src_affs: [str] = pull(srcs, "affinity")!;
+let src_total_bytes: [int] = pull(srcs, "total_bytes")!;
+let src_footer_bytes: [int] = pull(srcs, "footer_bytes")!;
+
+let chunks = data("parquet_chunks")!;
+let ch_src: [str] = pull(chunks, "source_id")!;
+let ch_rg: [int] = pull(chunks, "row_group")!;
+let ch_col: [str] = pull(chunks, "col")!;
+let ch_min: [int] = pull(chunks, "min_val")!;
+let ch_max: [int] = pull(chunks, "max_val")!;
+let ch_bytes: [int] = pull(chunks, "bytes")!;
+
+fn source_index(id: str) -> int {
+    for i in src_ids.len() {
+        if src_ids[i] == id { return i; }
+    }
+    -1
+}
+
+/// Return true if row group `rg` in `source_id` can satisfy `day >= min_day && day <= max_day`.
+fn rg_matches_day(source_id: str, rg: int, min_day: int, max_day: int) -> bool {
+    for i in ch_src.len() {
+        if ch_src[i] == source_id && ch_rg[i] == rg && ch_col[i] == "day" {
+            return !(ch_max[i] < min_day || ch_min[i] > max_day);
+        }
+    }
+    false
+}
+
+/// Compute total HTTP Range bytes transferred for footer + projected columns
+/// across only the row groups that survive the `day` predicate.
+fn range_pushdown_bytes(source_id: str, wanted_cols: [str], min_day: int, max_day: int) -> int {
+    let idx = source_index(source_id);
+    if idx < 0 { return 0; }
+    let wire = 8 + src_footer_bytes[idx]; // 8-byte PAR1 tail + footer
+    for i in ch_src.len() {
+        if ch_src[i] == source_id && wanted_cols.contains(ch_col[i]) {
+            if rg_matches_day(source_id, ch_rg[i], min_day, max_day) {
+                wire += ch_bytes[i];
+            }
+        }
+    }
+    wire
+}
+
+let march_wire = range_pushdown_bytes("r2-sales", ["day", "revenue"], 20260301, 20260328);
+let full_object = src_total_bytes[source_index("r2-sales")];
+let savings_pct = (full_object - march_wire) * 100 / full_object;
+
+// Tail (8) + footer (1800) + 1 RG * (day 1600 + revenue 1600) = 5008 bytes out of 320000 (< 2%!)
+check march_wire == 5008
+check march_wire * 100 / full_object < 20
+check savings_pct >= 98
+
+// 3. Compute-to-data `data_affinity` worker routing
+let bw = data("build_workers")!;
+let w_names: [str] = pull(bw, "name")!;
+let w_caps: [str] = pull(bw, "caps")!;
+let w_affs: [str] = pull(bw, "data_affinity")!;
+let w_loads: [float] = pull(bw, "load")!;
+let w_max: [float] = pull(bw, "max_load")!;
+let w_prio: [int] = pull(bw, "priority")!;
+let w_online: [str] = pull(bw, "online")!;
+
+#[scans]
+fn has_tag(tags: str, want: str) -> bool {
+    for part in tags.split(";") {
+        if part.trim() == want { return true; }
+    }
+    false
+}
+
+/// Pick the highest-priority online worker under max_load with `need_cap`,
+/// preferring workers whose `data_affinity` matches `target_affinity`.
+fn pick_worker(target_affinity: str, need_cap: str) -> str {
+    let best_affine = "";
+    let best_affine_prio = -1;
+    let best_any = "";
+    let best_any_prio = -1;
+    for i in w_names.len() {
+        if w_online[i] == "yes" && w_loads[i] < w_max[i] && has_tag(w_caps[i], need_cap) {
+            if has_tag(w_affs[i], target_affinity) {
+                if w_prio[i] > best_affine_prio {
+                    best_affine_prio = w_prio[i];
+                    best_affine = w_names[i];
+                }
+            }
+            if w_prio[i] > best_any_prio {
+                best_any_prio = w_prio[i];
+                best_any = w_names[i];
+            }
+        }
+    }
+    if best_affine != "" { best_affine } else { best_any }
+}
+
+// Routes r2-us-east to big-vps-us (skips busy-us over max_load and offline-us; beats higher-priority gpu-eu)
+check pick_worker("r2-us-east", "flight-sql") == "big-vps-us"
+// Routes s3-eu-west to gpu-eu
+check pick_worker("s3-eu-west", "flight-sql") == "gpu-eu"
+// Falls back to highest-priority online capable worker when no affinity matches
+check pick_worker("gcs-tokyo", "flight-sql") == "gpu-eu"
+
+// 4. Declarative cron_jobs card invariants (content-addressed skip + E-Stop safety)
+let cj = data("cron_jobs")!;
+let cj_names: [str] = pull(cj, "name")!;
+let cj_src: [str] = pull(cj, "source_id")!;
+let cj_in: [str] = pull(cj, "input_digest")!;
+let cj_last: [str] = pull(cj, "last_verdict_digest")!;
+let cj_estop: [str] = pull(cj, "estop_safe")!;
+
+fn cron_needs_run(idx: int, estop_armed: bool) -> bool {
+    if estop_armed { return false; }
+    cj_in[idx] != cj_last[idx]
+}
+
+check cj_names.len() == 2
+check cj_src.all(|s| src_ids.contains(s))
+check cj_estop.all(|e| e == "yes")
+// Unchanged digest skips even when E-Stop is clear; changed digest runs only when E-Stop is clear.
+check !cron_needs_run(0, false)
+check cron_needs_run(1, false)
+check !cron_needs_run(1, true)
+```

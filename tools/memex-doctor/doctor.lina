@@ -1,0 +1,600 @@
+/// tools/memex-doctor/doctor.lina — Pure-Mimas checkout and machine health check.
+/// Replaces `tools/doctor.mjs` and is invoked via `tools/nina doctor` (and `tools/doctor`).
+///
+///   tools/nina doctor            check; exit 1 when something must be fixed
+///   tools/nina doctor --fix      also run cheap fixes (submodules, npm ci, stale wasm via nina verify)
+///   tools/nina doctor --json     one JSON object, for scripts (showcase-nightly)
+///   tools/nina doctor --self-test  run inline unit tests
+
+use std::fs;
+use std::json;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+
+struct CheckNote {
+    area: str,
+    level: str,
+    what: str,
+    fix: str,
+}
+
+struct SidePkgSpec {
+    spec: str,
+    glue: str,
+    script: str,
+    keyring: [str],
+}
+
+// Declarative side-package contract (matches host/web/vite.config.ts aliases).
+const SIDE_PKGS: [SidePkgSpec] = [
+    SidePkgSpec {
+        spec = "literate-mls-wasm",
+        glue = "../mls-wasm/pkg/literate_mls_wasm.js",
+        script = "wasm:mls",
+        keyring = [],
+    },
+    SidePkgSpec {
+        spec = "literate-seal-wasm",
+        glue = "../seal-wasm/pkg/literate_seal_wasm.js",
+        script = "wasm:seal",
+        keyring = [
+            "seal_batch",
+            "set_signature_mode",
+            "signature_mode",
+            "migration_box_rotation_needed",
+            "crypto_op",
+            "crypto_op_keycard",
+            "crypto_ready",
+            "crypto_keys",
+        ],
+    },
+    SidePkgSpec {
+        spec = "literate-net",
+        glue = "../net/pkg/literate_net.js",
+        script = "wasm:net",
+        keyring = [],
+    },
+];
+
+fn env_float(name: str, fallback: float) -> float {
+    let raw = (sys::env(name) ?? "").trim();
+    if raw == "" { return fallback; }
+    if !re"^-?[0-9]+(\.[0-9]+)?$".is_match(raw) { return fallback; }
+    let v = parse::from_json(raw) absolve |_| parse::from_json("null")!;
+    v.float_or(fallback)
+}
+
+fn parse_float_str(raw: str, fallback: float) -> float {
+    let t = raw.trim();
+    if t == "" || !re"^-?[0-9]+(\.[0-9]+)?$".is_match(t) { return fallback; }
+    let v = parse::from_json(t) absolve |_| parse::from_json("null")!;
+    v.float_or(fallback)
+}
+
+fn parse_int_str(raw: str, fallback: int) -> int {
+    let t = raw.trim();
+    if t == "" || !re"^-?[0-9]+$".is_match(t) { return fallback; }
+    let v = parse::from_json(t) absolve |_| parse::from_json("null")!;
+    v.int_or(fallback)
+}
+
+fn pad_right(s: str, width: int) -> str {
+    let out = s;
+    while out.len() < width { out = out + " "; }
+    out
+}
+
+fn level_mark(level: str) -> str {
+    if level == "ok" { "  ok  " }
+    else if level == "warn" { "  warn" }
+    else { "  FAIL" }
+}
+
+fn split_glue_bg_import(glue: str) -> str {
+    let caps = re"from\s+['\"]\./([\w-]+_bg\.js)['\"]".captures(glue);
+    if caps.len() >= 2 { caps[1] } else { "" }
+}
+
+fn extract_wanted_imports(src_text: str, wanted: { [str] }) {
+    let matches = re"import\s+(?:[\w$]+\s*,\s*)?\{[^}]*\}\s*from\s*['\"][^'\"]+['\"]".find_all(src_text);
+    for m in matches {
+        let caps = re"\{([^}]*)\}\s*from\s*['\"]([^'\"]+)['\"]".captures(m);
+        if caps.len() < 3 { continue; }
+        let spec = caps[2];
+        let cur = wanted[spec];
+        if cur == null { continue; }
+        let list: [str] = cur!;
+        for part in caps[1].split(",") {
+            let trimmed = part.trim();
+            if trimmed == "" || trimmed.starts_with("type ") { continue; }
+            let base = trimmed.split(" as ")[0].trim();
+            if base != "" && !list.contains(base) {
+                list.push(base);
+            }
+        }
+        wanted[spec] = list;
+    }
+}
+
+fn extract_exported_names(glue: str) -> {bool} {
+    let have: {bool} = dict::new();
+    let decls = re"export\s+(?:async\s+)?(?:function\*?|class|const|let|var)\s+[\w$]+".find_all(glue);
+    for d in decls {
+        let caps = re"(?:function\*?|class|const|let|var)\s+([\w$]+)".captures(d);
+        if caps.len() >= 2 { have[caps[1]] = true; }
+    }
+    let blocks = re"export\s*\{[^}]*\}".find_all(glue);
+    for b in blocks {
+        let caps = re"\{([^}]*)\}".captures(b);
+        if caps.len() < 2 { continue; }
+        for part in caps[1].split(",") {
+            let trimmed = part.trim();
+            if trimmed == "" { continue; }
+            let segs = trimmed.split(" as ");
+            let nm = segs[segs.len() - 1].trim();
+            if nm != "" { have[nm] = true; }
+        }
+    }
+    have
+}
+
+fn check_submodules(root: str, notes: [CheckNote]) {
+    let raw = process::run("git", ["-C", root, "submodule", "status"]) absolve |e| {
+        notes.push(CheckNote { area = "checkout", level = "warn", what = f"git submodule status failed: {e}", fix = "" });
+        "__SUBMOD_ERR__"
+    };
+    if raw == "__SUBMOD_ERR__" { return; }
+    let bad_count = 0;
+    for line in raw.split("\n") {
+        if line == "" { continue; }
+        let flag = line.slice(0, 1);
+        let rest = line.slice(1, line.len()).trim();
+        let toks = re"\s+".split(rest);
+        if toks.len() < 2 { continue; }
+        let spath = toks[1];
+        let on_demand = (process::run("git", ["-C", root, "config", "-f", ".gitmodules", "--get", f"submodule.{spath}.update"]) absolve |_| "").trim() == "none";
+        if flag == "-" && on_demand { continue; }
+        if flag == "-" {
+            notes.push(CheckNote { area = "checkout", level = "fail", what = f"submodule {spath} not checked out", fix = f"git submodule update --init {spath}" });
+            bad_count += 1;
+        } else if flag == "+" {
+            notes.push(CheckNote { area = "checkout", level = "fail", what = f"submodule {spath} at a different commit than this checkout pins", fix = f"git submodule update --init {spath}" });
+            bad_count += 1;
+        } else if flag == "U" {
+            notes.push(CheckNote { area = "checkout", level = "fail", what = f"submodule {spath} has merge conflicts", fix = f"git submodule update --init {spath}" });
+            bad_count += 1;
+        }
+    }
+    if bad_count == 0 {
+        notes.push(CheckNote { area = "checkout", level = "ok", what = "every submodule is at its pinned commit", fix = "" });
+    }
+}
+
+fn check_node_modules(root: str, notes: [CheckNote]) {
+    let web = root + "/host/web";
+    if !fs::is_dir(web + "/node_modules") {
+        notes.push(CheckNote { area = "checkout", level = "fail", what = "host/web/node_modules is missing", fix = "(cd host/web && npm ci)" });
+        return;
+    }
+    let want_raw = fs::read(web + "/package-lock.json") absolve |_| "";
+    let have_raw = fs::read(web + "/node_modules/.package-lock.json") absolve |_| "";
+    if want_raw == "" || have_raw == "" {
+        notes.push(CheckNote { area = "checkout", level = "warn", what = "cannot compare node_modules with package-lock.json", fix = "" });
+        return;
+    }
+    let want_v = parse::from_json(want_raw) absolve |_| parse::from_json("null")!;
+    let have_v = parse::from_json(have_raw) absolve |_| parse::from_json("null")!;
+    let want_pkgs = want_v.get("packages").as_dict();
+    let have_pkgs = have_v.get("packages");
+    if want_pkgs == null {
+        notes.push(CheckNote { area = "checkout", level = "warn", what = "cannot compare node_modules with package-lock.json", fix = "" });
+        return;
+    }
+    let keys = want_pkgs.keys();
+    if keys.len() == 0 {
+        notes.push(CheckNote { area = "checkout", level = "warn", what = "cannot compare node_modules with package-lock.json", fix = "" });
+        return;
+    }
+    let drift_count = 0;
+    let first_drift = "";
+    for k in keys {
+        if k == "" { continue; }
+        let entry = want_pkgs[k]!;
+        let ver = entry.get("version").str_or("");
+        if ver == "" { continue; }
+        if entry.get("optional").bool_or(false) || entry.get("link").bool_or(false) { continue; }
+        let got_ver = have_pkgs.get(k).get("version").str_or("");
+        if got_ver != ver {
+            if first_drift == "" {
+                first_drift = if k.starts_with("node_modules/") { k.slice(13, k.len()) } else { k };
+            }
+            drift_count += 1;
+        }
+    }
+    if drift_count > 0 {
+        notes.push(CheckNote {
+            area = "checkout",
+            level = "fail",
+            what = f"host/web/node_modules differs from package-lock.json ({drift_count} packages, e.g. {first_drift})",
+            fix = "(cd host/web && npm ci)",
+        });
+    } else {
+        notes.push(CheckNote { area = "checkout", level = "ok", what = "node_modules matches package-lock.json", fix = "" });
+    }
+}
+
+fn check_tsgen_outputs(root: str, notes: [CheckNote]) -> [str] {
+    let ls = process::output("git", ["-C", root, "ls-files", "*.gen.ts", "*.gen.svelte.ts", "*.gen.svelte", "*.gen.test.ts"]) absolve |why| process::Output { code = -1, stdout = "", stderr = f"{why}" };
+    if ls.code != 0 {
+        notes.push(CheckNote {
+            area = "checkout",
+            level = "fail",
+            what = f"git ls-files failed (exit {ls.code}): {ls.stderr.trim()}",
+            fix = "run tools/doctor inside a git checkout",
+        });
+    }
+    let tracked = ls.stdout.trim();
+    if tracked != "" {
+        let rows = tracked.split("\n");
+        notes.push(CheckNote {
+            area = "checkout",
+            level = "fail",
+            what = f"{rows.len()} ejected .gen.* file(s) are tracked in git (e.g. {rows[0]})",
+            fix = "git rm --cached <files>",
+        });
+    }
+    let web = root + "/host/web";
+    if !fs::is_file(web + "/.tsgen-outputs.ARTIFACT.json") || !fs::is_file(web + "/src/lina.gen.ts") {
+        notes.push(CheckNote {
+            area = "tsgen",
+            level = "fail",
+            what = "ejected .gen.* files are not materialized (run tools/nina verify tsgen-eject)",
+            fix = "tools/nina verify tsgen-eject",
+        });
+        return ["tsgen-eject"];
+    }
+    notes.push(CheckNote { area = "tsgen", level = "ok", what = "ejected .gen.* files materialized (0 tracked in git)", fix = "" });
+    []
+}
+
+fn check_side_pkg_gaps(root: str, notes: [CheckNote]) -> [str] {
+    let web = root + "/host/web";
+    let wanted: { [str] } = dict::new();
+    for p in SIDE_PKGS { wanted[p.spec] = []; }
+    let src_files = fs::walk(web + "/src") absolve |_| [];
+    for f in src_files {
+        if !(f.ends_with(".ts") || f.ends_with(".svelte")) { continue; }
+        let text = fs::read(f) absolve |_| "";
+        if text != "" { extract_wanted_imports(text, wanted); }
+    }
+    let stale: [str] = [];
+    let gap_count = 0;
+    for p in SIDE_PKGS {
+        let glue_path = web + "/" + p.glue;
+        if !fs::is_file(glue_path) { continue; }
+        let glue = fs::read(glue_path) absolve |_| "";
+        if glue == "" { continue; }
+        let missing: [str] = [];
+        let split_bg = split_glue_bg_import(glue);
+        if split_bg != "" {
+            let gparts = glue_path.split("/");
+            let glue_dir = if gparts.len() > 1 { gparts.slice(0, gparts.len() - 1).join("/") } else { web };
+            if !fs::is_file(glue_dir + "/" + split_bg) {
+                missing.push(f"split glue {split_bg}");
+            }
+        }
+        let have = extract_exported_names(glue);
+        let reqs: [str] = wanted[p.spec] ?? [];
+        for nm in reqs {
+            if !(have[nm] ?? false) { missing.push(nm); }
+        }
+        if p.keyring.len() > 0 {
+            let dts_path = glue_path.slice(0, glue_path.len() - 3) + ".d.ts";
+            let dts = fs::read(dts_path) absolve |_| "";
+            for nm in p.keyring {
+                let pat = f"\\n\\s*{nm}\\s*\\(";
+                let in_glue = regex::is_match(pat, glue) absolve |_| false;
+                let in_dts = regex::is_match(pat, dts) absolve |_| false;
+                if !in_glue || !in_dts {
+                    let suffix = if !in_glue { "" } else { " types" };
+                    missing.push(f"Keyring.{nm}{suffix}");
+                }
+            }
+        }
+        if missing.len() > 0 {
+            let joined = missing.join(", ");
+            notes.push(CheckNote {
+                area = "wasm",
+                level = "fail",
+                what = f"{p.spec} does not export {joined}, which src/ imports: the app will not build",
+                fix = "tools/nina verify dev-ready",
+            });
+            stale.push("dev-ready");
+            gap_count += 1;
+        }
+    }
+    if gap_count == 0 {
+        notes.push(CheckNote { area = "wasm", level = "ok", what = "side packages (mls, seal, net) export what src/ imports", fix = "" });
+    }
+    stale
+}
+
+fn check_wasm_packages(root: str, notes: [CheckNote]) -> [str] {
+    let stale: [str] = [];
+    let raw = (process::run(root + "/tools/nina", ["bg", "doctor-wasm", "--json"]) absolve |_| "").trim();
+    if raw == "" {
+        notes.push(CheckNote { area = "wasm", level = "fail", what = "tools/nina bg doctor-wasm failed: empty output", fix = "tools/nina self-check" });
+        return ["dev-ready"];
+    }
+    let items_v = parse::from_json(raw) absolve |_| parse::from_json("null")!;
+    let items = items_v.as_array() ?? [];
+    for it in items {
+        let name = it.get("name").str_or("");
+        let reason = it.get("reason").str_or("");
+        let digest = it.get("digest").str_or("");
+        let short_dig = if digest.len() > 12 { digest.slice(0, 12) } else { digest };
+        let fresh = it.get("fresh").bool_or(false);
+        let core = it.get("core").bool_or(false);
+        if fresh {
+            notes.push(CheckNote { area = "wasm", level = "ok", what = f"{name}: {reason} ({short_dig})", fix = "" });
+        } else {
+            let lvl = if core { "fail" } else { "warn" };
+            notes.push(CheckNote { area = "wasm", level = lvl, what = f"{name}: {reason}", fix = f"tools/nina verify {name}" });
+            if core { stale.push(name); }
+        }
+    }
+    let profile = (fs::read(root + "/host/wasm/pkg-lite/PROFILE") absolve |_| "").trim();
+    if profile == "dev" {
+        notes.push(CheckNote {
+            area = "wasm",
+            level = "warn",
+            what = "host/wasm/pkg-lite is a debug build: page and live eval run ~20x slower, and e2e timings are not to be trusted",
+            fix = "tools/nina verify wasm-lite",
+        });
+        stale.push("wasm-lite");
+    } else if profile == "fastwasm" {
+        notes.push(CheckNote {
+            area = "wasm",
+            level = "ok",
+            what = "host/wasm/pkg-lite is a fastwasm build (opt-level=2, no LTO; tools/nina verify wasm-lite for shipping)",
+            fix = "",
+        });
+    }
+    for s in check_side_pkg_gaps(root, notes) { stale.push(s); }
+    stale
+}
+
+fn check_disk(root: str, notes: [CheckNote]) {
+    let fail_gb = env_float("DSA_DOCTOR_DISK_FAIL_GB", 15.0);
+    let warn_gb = env_float("DSA_DOCTOR_DISK_WARN_GB", 40.0);
+    let target_warn_gb = env_float("DSA_DOCTOR_TARGET_WARN_GB", 40.0);
+    let df_out = (process::run("df", ["-k", root]) absolve |_| "").trim();
+    let lines = df_out.split("\n");
+    if lines.len() == 0 {
+        notes.push(CheckNote { area = "machine", level = "warn", what = "cannot read free disk space", fix = "" });
+        return;
+    }
+    let last = lines[lines.len() - 1].trim();
+    let cols = re"\s+".split(last);
+    if cols.len() < 4 {
+        notes.push(CheckNote { area = "machine", level = "warn", what = "cannot read free disk space", fix = "" });
+        return;
+    }
+    let avail_kb = parse_float_str(cols[3], -1.0);
+    if avail_kb < 0.0 {
+        notes.push(CheckNote { area = "machine", level = "warn", what = "cannot read free disk space", fix = "" });
+        return;
+    }
+    let free_gb = avail_kb / 1048576.0;
+    let gb_txt = free_gb.format(0);
+    let what = f"{gb_txt} GB free on the disk";
+    if free_gb < fail_gb {
+        notes.push(CheckNote {
+            area = "machine",
+            level = "fail",
+            what = f"{what}: builds and vite fail with ENOSPC below ~{fail_gb.format(0)} GB",
+            fix = "tools/disk-pressure-prune.sh, and delete the target dirs of finished lanes",
+        });
+    } else if free_gb < warn_gb {
+        notes.push(CheckNote {
+            area = "machine",
+            level = "warn",
+            what = what,
+            fix = "tools/build-lock tools/target-prune --keep 1 host/target lina/target",
+        });
+    } else {
+        notes.push(CheckNote { area = "machine", level = "ok", what = what, fix = "" });
+    }
+    for t in ["host/target", "lina/target"] {
+        let abs_t = root + "/" + t;
+        if !fs::is_dir(abs_t) { continue; }
+        let du = (process::run("du", ["-sk", abs_t]) absolve |_| "").trim();
+        let dcols = re"\s+".split(du);
+        if dcols.len() == 0 { continue; }
+        let kb = parse_float_str(dcols[0], -1.0);
+        let gb = kb / 1048576.0;
+        if kb >= 0.0 && gb > target_warn_gb {
+            notes.push(CheckNote {
+                area = "machine",
+                level = "warn",
+                what = f"{t} holds {gb.format(0)} GB",
+                fix = f"tools/build-lock tools/target-prune --keep 1 {t}",
+            });
+        }
+    }
+}
+
+fn top_memory_procs() -> str {
+    let raw = (process::run("sh", ["-c", "ps -axo rss,comm | sort -rn | head -3"]) absolve |_| "").trim();
+    let out: [str] = [];
+    for line in raw.split("\n") {
+        let t = line.trim();
+        if t == "" { continue; }
+        let cols = re"\s+".split(t);
+        if cols.len() < 2 { continue; }
+        let gb = parse_float_str(cols[0], 0.0) / 1048576.0;
+        let cmd_parts = cols.slice(1, cols.len()).join(" ");
+        let segs = cmd_parts.split("/");
+        let base = segs[segs.len() - 1];
+        out.push(f"{gb.format(1)} GB {base}");
+    }
+    out.join(", ")
+}
+
+fn check_memory(notes: [CheckNote]) {
+    let uname = (process::run("uname", ["-s"]) absolve |_| "").trim();
+    if uname != "Darwin" { return; }
+    let mem_fail = env_float("DSA_DOCTOR_MEM_FAIL", 15.0);
+    let mem_warn = env_float("DSA_DOCTOR_MEM_WARN", 30.0);
+    let swap_warn = env_float("DSA_DOCTOR_SWAP_WARN", 85.0);
+    let mp = process::run("memory_pressure", []) absolve |_| "";
+    let fcaps = re"free percentage:\s*(\d+)%".captures(mp);
+    let free = if fcaps.len() >= 2 { parse_float_str(fcaps[1], 100.0) } else { 100.0 };
+    let sw = process::run("sysctl", ["-n", "vm.swapusage"]) absolve |_| "";
+    let tcaps = re"total = ([\d.]+)M".captures(sw);
+    let ucaps = re"used = ([\d.]+)M".captures(sw);
+    let total = if tcaps.len() >= 2 { parse_float_str(tcaps[1], 0.0) } else { 0.0 };
+    let used = if ucaps.len() >= 2 { parse_float_str(ucaps[1], 0.0) } else { 0.0 };
+    let swap_pct = if total > 0.0 { 100.0 * used / total } else { 0.0 };
+    let what = f"{free.format(0)}% memory free, swap {swap_pct.format(0)}% used";
+    if free < mem_fail {
+        let top = top_memory_procs();
+        notes.push(CheckNote {
+            area = "machine",
+            level = "fail",
+            what = f"{what}: earlyoom kills the e2e Chrome and builds here (largest: {top})",
+            fix = "wait, or stop an idle session or browser",
+        });
+    } else if free < mem_warn || swap_pct > swap_warn {
+        let top = top_memory_procs();
+        notes.push(CheckNote {
+            area = "machine",
+            level = "warn",
+            what = f"{what}: build-lock waits below {mem_warn.format(0)}% free, and a full swap makes earlyoom fire (largest: {top})",
+            fix = "",
+        });
+    } else {
+        notes.push(CheckNote { area = "machine", level = "ok", what = what, fix = "" });
+    }
+}
+
+fn check_lock(root: str, notes: [CheckNote]) {
+    let status = (process::run(root + "/tools/build-lock", ["--status"]) absolve |_| "").trim();
+    let msg = if status != "" { status } else { "unknown" };
+    notes.push(CheckNote { area = "machine", level = "ok", what = f"build lock: {msg}", fix = "" });
+}
+
+fn notes_to_json(ok: bool, fixed: bool, notes: [CheckNote]) -> str {
+    let ok_s = if ok { "true" } else { "false" };
+    let fix_s = if fixed { "true" } else { "false" };
+    let rows: [str] = [];
+    for n in notes {
+        let fix_val = if n.fix == "" { "null" } else { f"{json::quote(n.fix)}" };
+        rows.push(f"  \{\n   \"area\": {json::quote(n.area)},\n   \"level\": {json::quote(n.level)},\n   \"what\": {json::quote(n.what)},\n   \"fix\": {fix_val}\n  \}");
+    }
+    let body = rows.join(",\n");
+    f"\{\n \"ok\": {ok_s},\n \"fixed\": {fix_s},\n \"results\": [\n{body}\n ]\n\}"
+}
+
+fn run_self_test() {
+    check split_glue_bg_import("import * as wasm from './foo_bg.js';") == "foo_bg.js"
+    check split_glue_bg_import("const imports = { './foo_bg.js': {} };") == ""
+    check json::quote("a\"b\\c\nd\u{1}") == "\"a\\\"b\\\\c\\nd\\u0001\""
+    check level_mark("ok") == "  ok  "
+    check level_mark("warn") == "  warn"
+    check level_mark("fail") == "  FAIL"
+    let wanted: { [str] } = dict::new();
+    wanted["literate-mls-wasm"] = [];
+    extract_wanted_imports("import { foo, type Bar, baz as qux } from 'literate-mls-wasm';", wanted);
+    let got: [str] = wanted["literate-mls-wasm"] ?? [];
+    check got.len() == 2
+    check got.contains("foo")
+    check got.contains("baz")
+    let exp = extract_exported_names("export function foo() {}\nexport { internal as baz };");
+    check (exp["foo"] ?? false) == true
+    check (exp["baz"] ?? false) == true
+    print("doctor.lina self-test: all checks ok");
+}
+
+fn main() {
+    let args = sys::args();
+    if args.contains("--self-test") {
+        run_self_test();
+        return;
+    }
+    let do_fix = args.contains("--fix");
+    let json_out = args.contains("--json");
+    let root = sys::env("NINA_REPO_ROOT") ?? fs::cwd()!;
+
+    let notes: [CheckNote] = [];
+    check_submodules(root, notes);
+    check_node_modules(root, notes);
+    let stale_builds: [str] = [];
+    for s in check_tsgen_outputs(root, notes) { stale_builds.push(s); }
+    for s in check_wasm_packages(root, notes) { stale_builds.push(s); }
+    check_disk(root, notes);
+    check_memory(notes);
+    check_lock(root, notes);
+
+    if do_fix {
+        let opts = SpawnOpts::new();
+        for n in notes {
+            if n.level == "fail" && n.area == "checkout" {
+                if n.fix.starts_with("git submodule") || n.fix.contains("npm ci") {
+                    let rc = process::run_attached("sh", ["-c", n.fix], opts) absolve |_| 1;
+                    if rc != 0 {
+                        print(f"doctor --fix: {n.fix} failed (exit {rc})");
+                    }
+                }
+            }
+        }
+        let uniq: [str] = [];
+        for t in stale_builds {
+            if !uniq.contains(t) { uniq.push(t); }
+        }
+        if uniq.len() > 0 {
+            let joined = uniq.join(" ");
+            print(f"doctor --fix: tools/nina verify {joined}");
+            let vargs: [str] = ["verify"];
+            for u in uniq { vargs.push(u); }
+            let rc = process::run_attached(root + "/tools/nina", vargs, opts) absolve |_| 1;
+            if rc != 0 {
+                let why = if rc == 75 {
+                    "exit 75: build-lock refused it for low memory or disk; free some and run it again"
+                } else {
+                    f"exit {rc}"
+                };
+                print(f"doctor --fix: tools/nina verify failed ({why})");
+            }
+        }
+    }
+
+    let fail_count = 0;
+    for n in notes { if n.level == "fail" { fail_count += 1; } }
+
+    if json_out {
+        print(notes_to_json(fail_count == 0, do_fix, notes));
+    } else {
+        for n in notes {
+            print(f"{level_mark(n.level)}  {pad_right(n.area, 8)} {n.what}");
+            if n.fix != "" && n.level != "ok" {
+                print(f"                  fix: {n.fix}");
+            }
+        }
+        if fail_count > 0 {
+            let tail = if do_fix { " (after --fix; run tools/doctor again to see what is left)" } else { "" };
+            print(f"doctor: {fail_count} to fix{tail}");
+        } else {
+            print("doctor: ready");
+        }
+    }
+    if fail_count > 0 {
+        sys::exit(1);
+    }
+}
+
+main();

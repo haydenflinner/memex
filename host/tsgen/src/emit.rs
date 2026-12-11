@@ -1,0 +1,4077 @@
+//! The emitter: items, statements and expressions.
+//!
+//! A Nina block is an expression, and TypeScript's is not. So the
+//! emitter knows two positions. In *tail* position the value of an
+//! expression is what the function returns: an `if` becomes early
+//! returns and a `match` becomes a `switch` whose cases return. In
+//! *value* position an `if` becomes `a ? b : c`, and a pure-arm `match`
+//! becomes a chained ternary.
+
+use crate::{
+    Decls, LineIndex, Refusal, names, string_union_style, ts_has_flag,
+    ty::{Ty, is_same_test, is_value_literal, yielded},
+};
+use parse::{
+    Access, AccessKind, Argument, AssignmentOp, Call, Closure, Const, Enum, EqualityOp, EvaluationOp, Expr, ExprKind,
+    FStringPart, FieldKey, FnRole, Function, Ident, If, Impl, Item, ItemKind, Let, Literal, LogicalOp, Match, Member,
+    Stmt, StmtKind, Struct, TypeAlias, UnaryOp, Use,
+    components::{Pat, PatKind, TypeParam},
+};
+use shared::Located;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// What an emitted line holds where a construct was refused. No file
+/// with a refusal is written, so this text is never seen.
+const REFUSED: &str = "/* refused */";
+
+// TypeScript operator precedence, lowest first. An operand is put in
+// parentheses when its own level is below the level its place needs.
+pub(crate) const P_TERNARY: u8 = 1;
+pub(crate) const P_COALESCE: u8 = 2;
+pub(crate) const P_OR: u8 = 3;
+pub(crate) const P_AND: u8 = 4;
+pub(crate) const P_EQUALITY: u8 = 8;
+pub(crate) const P_RELATIONAL: u8 = 9;
+pub(crate) const P_ADDITIVE: u8 = 11;
+pub(crate) const P_MULTIPLICATIVE: u8 = 12;
+pub(crate) const P_UNARY: u8 = 14;
+pub(crate) const P_POSTFIX: u8 = 17;
+pub(crate) const P_PRIMARY: u8 = 20;
+
+#[derive(Default)]
+struct Scope {
+    /// Nina name to what the prover knows of it.
+    vars: HashMap<String, Ty>,
+    /// TypeScript name to the Nina name that took it.
+    taken: HashMap<String, String>,
+}
+
+#[derive(Default, Clone)]
+struct ImportBucket {
+    default_name: Option<String>,
+    namespace_name: Option<String>,
+    types: BTreeSet<String>,
+    vals: BTreeSet<String>,
+}
+
+fn import_lines(map: &BTreeMap<String, ImportBucket>, respec: impl Fn(&str) -> String) -> Vec<String> {
+    let mut out = Vec::new();
+    for (spec, bucket) in map {
+        let json_attr = if spec.ends_with(".json") { " with { type: 'json' }" } else { "" };
+        let spec = respec(spec);
+        if let Some(ns) = &bucket.namespace_name {
+            out.push(format!("import * as {ns} from {}{json_attr};", names::quote(&spec)));
+        }
+        let mut named: Vec<String> = Vec::new();
+        for v in &bucket.vals {
+            named.push(v.clone());
+        }
+        for t in &bucket.types {
+            if !bucket.vals.contains(t) {
+                if bucket.vals.is_empty() && bucket.default_name.is_none() {
+                    named.push(t.clone());
+                } else {
+                    named.push(format!("type {t}"));
+                }
+            }
+        }
+        match (&bucket.default_name, named.is_empty()) {
+            (Some(def), true) => {
+                out.push(format!("import {def} from {}{json_attr};", names::quote(&spec)));
+            }
+            (Some(def), false) => {
+                out.push(format!("import {def}, {{ {} }} from {}{json_attr};", named.join(", "), names::quote(&spec)));
+            }
+            (None, false) => {
+                let kw = if bucket.vals.is_empty() { "import type" } else { "import" };
+                out.push(format!("{kw} {{ {} }} from {}{json_attr};", named.join(", "), names::quote(&spec)));
+            }
+            (None, true) => {}
+        }
+    }
+    out
+}
+
+pub struct Gen<'a> {
+    pub src: &'a str,
+    pub lines: &'a LineIndex<'a>,
+    pub decls: &'a Decls,
+    scopes: Vec<Scope>,
+    type_param_stack: Vec<BTreeSet<String>>,
+    /// Locals reassigned in the current function body -> emit `let` instead of `const`.
+    pub(crate) mutated: BTreeSet<String>,
+    refusals: Vec<Refusal>,
+    /// The file's functions and consts that the checks call: the tests' imports.
+    pub used_fns: BTreeSet<String>,
+    /// Imported modules -> default / type-only / value names actually referenced.
+    used_imports: BTreeMap<String, ImportBucket>,
+    /// The same, for names that only checks and fixtures reference: the
+    /// tests file imports them, so a check may call an imported function.
+    check_imports: BTreeMap<String, ImportBucket>,
+    /// True while a check or fixture is emitted. A check may index a list.
+    pub in_check: bool,
+    /// Loop nesting depth (allows `continue`/`break` inside `for`/`while`/`loop`).
+    loop_depth: usize,
+    /// Emit `export` before top-level declarations (`true` for `.gen.ts`, `false` inside Svelte `<script>`).
+    pub exported_items: bool,
+    /// Current class name when emitting methods of a `#[ts(class)]` or `#[svelte(store)]`.
+    current_class: Option<String>,
+    /// Nesting depth inside closures (closures may capture `let`s declared later in an enclosing block).
+    closure_depth: usize,
+    /// Pre-scanned `let` names in enclosing blocks (for forward captures from closures).
+    enclosing_lets: Vec<BTreeSet<String>>,
+    /// The type each emitted IIFE block yields, by the block's start
+    /// offset: proved while the block's own scope was alive, so a `let`
+    /// bound to the block keeps its annotation after that scope is gone.
+    pub(crate) block_tys: BTreeMap<usize, Ty>,
+}
+
+impl<'a> Gen<'a> {
+    pub fn new(src: &'a str, lines: &'a LineIndex<'a>, decls: &'a Decls) -> Self {
+        Gen {
+            src,
+            lines,
+            decls,
+            scopes: Vec::new(),
+            type_param_stack: Vec::new(),
+            mutated: BTreeSet::new(),
+            refusals: Vec::new(),
+            used_fns: BTreeSet::new(),
+            used_imports: BTreeMap::new(),
+            check_imports: BTreeMap::new(),
+            block_tys: BTreeMap::new(),
+            in_check: false,
+            loop_depth: 0,
+            exported_items: true,
+            current_class: None,
+            closure_depth: 0,
+            enclosing_lets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn in_closure(&self) -> bool {
+        self.closure_depth > 0
+    }
+
+    pub(crate) fn has_enclosing_let(&self, name: &str) -> bool {
+        self.enclosing_lets.iter().any(|s| s.contains(name))
+    }
+
+    pub fn current_class(&self) -> Option<&str> {
+        self.current_class.as_deref()
+    }
+
+    pub fn push_type_params(&mut self, params: &[TypeParam]) -> String {
+        let mut set = BTreeSet::new();
+        let mut names_vec = Vec::new();
+        for p in params {
+            set.insert(p.name.lexeme.clone());
+            names_vec.push(p.name.lexeme.clone());
+        }
+        self.type_param_stack.push(set);
+        if names_vec.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", names_vec.join(", "))
+        }
+    }
+
+    pub fn pop_type_params(&mut self) {
+        self.type_param_stack.pop();
+    }
+
+    pub fn has_type_param(&self, name: &str) -> bool {
+        self.type_param_stack.iter().rev().any(|s| s.contains(name))
+    }
+
+    /// Record a refusal at byte `at`. The text it returns stands in for
+    /// the construct so the walk can go on and find the next one.
+    pub fn refuse(&mut self, at: usize, construct: impl Into<String>, why: &str) -> String {
+        let (line, col) = self.lines.at(at);
+        self.refusals.push(Refusal { line, col, construct: construct.into(), why: why.into() });
+        REFUSED.into()
+    }
+
+    pub fn into_refusals(mut self) -> Vec<Refusal> {
+        self.refusals.sort_by_key(|r| (r.line, r.col));
+        self.refusals.dedup();
+        self.refusals
+    }
+
+    /// `k::name` from `use "kit" as k;` needs `import * as k`.
+    pub fn note_namespace_use(&mut self, name: &str) {
+        let alias = name.split_once("::").map_or(name, |(k, _)| k);
+        if let Some(spec) = self.decls.namespaces.get(alias) {
+            self.used_imports.entry(spec.clone()).or_default().namespace_name = Some(alias.to_string());
+        }
+    }
+
+    pub fn note_type_use(&mut self, name: &str) {
+        self.note_namespace_use(name);
+        if let Some(imp) = self.decls.imported.get(name) {
+            let map = if self.in_check { &mut self.check_imports } else { &mut self.used_imports };
+            let entry = map.entry(imp.module.clone()).or_default();
+            let spec_name = if imp.ts_name != imp.local_name {
+                format!("{} as {}", imp.ts_name, imp.local_name)
+            } else {
+                imp.ts_name.clone()
+            };
+            if imp.is_namespace {
+                entry.namespace_name = Some(imp.local_name.clone());
+            } else if imp.is_default {
+                entry.default_name = Some(imp.local_name.clone());
+            } else {
+                entry.types.insert(spec_name);
+            }
+        }
+    }
+
+    pub fn note_value_use(&mut self, name: &str) {
+        self.note_namespace_use(name);
+        if let Some(imp) = self.decls.imported.get(name) {
+            let map = if self.in_check { &mut self.check_imports } else { &mut self.used_imports };
+            let entry = map.entry(imp.module.clone()).or_default();
+            let spec_name = if imp.ts_name != imp.local_name {
+                format!("{} as {}", imp.ts_name, imp.local_name)
+            } else {
+                imp.ts_name.clone()
+            };
+            if imp.is_namespace {
+                entry.namespace_name = Some(imp.local_name.clone());
+            } else if imp.is_default {
+                entry.default_name = Some(imp.local_name.clone());
+            } else if imp.is_type {
+                entry.types.insert(spec_name);
+            } else {
+                entry.vals.insert(spec_name);
+            }
+        }
+    }
+
+    /// Emit ES `import` lines for all referenced sibling and `#[ts(import, ...)]` symbols.
+    pub fn emit_imports(&self) -> Vec<String> {
+        import_lines(&self.used_imports, |spec| spec.to_string())
+    }
+
+    /// Every import in one list: a tests-only file has no module to split them over.
+    pub fn emit_all_imports(&self) -> Vec<String> {
+        let mut all = self.used_imports.clone();
+        for (spec, b) in &self.check_imports {
+            let e = all.entry(spec.clone()).or_default();
+            if e.default_name.is_none() {
+                e.default_name = b.default_name.clone();
+            }
+            if e.namespace_name.is_none() {
+                e.namespace_name = b.namespace_name.clone();
+            }
+            e.types.extend(b.types.iter().cloned());
+            e.vals.extend(b.vals.iter().cloned());
+        }
+        import_lines(&all, |spec| spec.to_string())
+    }
+
+    /// The import lines of the tests file: the names only checks and
+    /// fixtures use. `respec` moves a relative specifier from the module's
+    /// folder to the tests file's folder.
+    pub fn emit_check_imports(&self, respec: impl Fn(&str) -> String) -> Vec<String> {
+        import_lines(&self.check_imports, respec)
+    }
+
+    pub fn push_scope(&mut self) {
+        self.scopes.push(Scope::default());
+    }
+
+    pub fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    pub fn lookup(&self, name: &str) -> Option<&Ty> {
+        self.scopes.iter().rev().find_map(|s| s.vars.get(name))
+    }
+
+    pub fn declare_var(&mut self, name: &Ident, ty: Ty) -> String {
+        self.declare(name, ty)
+    }
+
+    /// Bind `name` in the innermost scope and give its TypeScript name.
+    fn declare(&mut self, name: &Ident, ty: Ty) -> String {
+        let at = name.span().start();
+        let ts = self.value_name(&name.lexeme, at);
+        let scope = self.scopes.last_mut().expect("a binding sits inside a function or a check");
+        match scope.taken.insert(ts.clone(), name.lexeme.clone()) {
+            Some(prior) if prior == name.lexeme => {
+                self.refuse(at, format!("second `let {}` in one block", name.lexeme), "a TypeScript const cannot be declared twice; give it a new name");
+            }
+            Some(prior) => {
+                let why = format!("`{prior}` in the same block has the same TypeScript name `{ts}`");
+                self.refuse(at, format!("name `{}`", name.lexeme), &why);
+            }
+            None => {}
+        }
+        self.scopes.last_mut().unwrap().vars.insert(name.lexeme.clone(), ty);
+        ts
+    }
+
+    /// The TypeScript name of a function, parameter or local.
+    pub fn value_name(&mut self, name: &str, at: usize) -> String {
+        let ts = names::camel(name);
+        if !names::is_ident(name) {
+            return self.refuse(at, format!("name `{name}`"), "only ASCII letters, digits and `_` make a TypeScript name here");
+        }
+        if names::is_reserved(&ts) {
+            return self.refuse(at, format!("name `{name}`"), "it is a reserved word in TypeScript");
+        }
+        ts
+    }
+
+    /// Two of the file's local names in the same namespace (types vs values) must not share one TypeScript name.
+    pub fn check_module_names(&mut self) {
+        let mut taken_types: BTreeMap<String, &str> = BTreeMap::new();
+        let mut taken_vals: BTreeMap<String, &str> = BTreeMap::new();
+        let decls = self.decls;
+        let structs = decls.structs.iter().filter(|(n, _)| decls.local_names.contains(*n)).map(|(n, s)| (n, s.name.span().start(), false));
+        let enums = decls.enums.iter().filter(|(n, _)| decls.local_names.contains(*n)).map(|(n, e)| (n, e.head.span().start(), false));
+        let aliases = decls.type_aliases.iter().filter(|(n, _)| decls.local_names.contains(*n)).map(|(n, a)| (n, a.name.span().start(), false));
+        let fns = decls.fns.iter().filter(|(n, _)| decls.local_names.contains(*n)).map(|(n, f)| (n, f.name.span().start(), true));
+        let consts = decls.consts.iter().filter(|(n, _)| decls.local_names.contains(*n)).map(|(n, c)| (n, c.left.span().start(), true));
+        for (name, at, is_val) in structs.chain(enums).chain(aliases).chain(fns).chain(consts) {
+            let ts = if is_val { names::camel(name) } else { name.clone() };
+            if !names::is_ident(name) {
+                self.refuse(at, format!("name `{name}`"), "only ASCII letters, digits and `_` make a TypeScript name here");
+            }
+            let taken = if is_val { &mut taken_vals } else { &mut taken_types };
+            if let Some(prior) = taken.insert(ts.clone(), name.as_str()) {
+                let why = format!("`{prior}` has the same TypeScript name `{ts}`");
+                self.refuse(at, format!("name `{name}`"), &why);
+            }
+        }
+    }
+
+    fn export_prefix(&self, name: &str) -> &'static str {
+        if self.exported_items && !self.decls.private_names.contains(name) {
+            "export "
+        } else {
+            ""
+        }
+    }
+
+    // ------------------------------------------------------------ items
+
+    pub fn item(&mut self, item: &Item) -> String {
+        let at = item.span().start();
+        for attr in item.attrs() {
+            // `#[scans]` is a hint for Lina's loop-call lint (a fn that resumes a
+            // scan from a cursor); it has no runtime meaning, so it ejects to nothing.
+            if !matches!(attr.name.lexeme.as_str(), "ts" | "svelte" | "effects" | "scans") {
+                return self.refuse(
+                    at,
+                    format!("attribute `#[{}]`", attr.name.lexeme),
+                    "write a `check` line for a test; other attributes are outside the subset",
+                );
+            }
+        }
+        let body = match item.kind() {
+            ItemKind::Struct(s) => {
+                if self.decls.classes.contains(&s.name.lexeme) {
+                    self.class_item(s, at, false)
+                } else {
+                    self.struct_item(s, at)
+                }
+            }
+            ItemKind::Enum(e) => self.enum_item(e, item.attrs(), at),
+            ItemKind::TypeAlias(ta) => self.type_alias_item(ta, at),
+            ItemKind::Function(f) => {
+                if ts_has_flag(item.attrs(), "init") {
+                    let prev_mut = std::mem::take(&mut self.mutated);
+                    collect_mutated(&f.body, &mut self.mutated);
+                    let stmts = self.stmt_block(&f.body);
+                    self.mutated = prev_mut;
+                    stmts.join("\n")
+                } else {
+                    let is_async = ts_has_flag(item.attrs(), "async");
+                    let exported = self.exported_items && !self.decls.private_names.contains(&f.name.lexeme);
+                    self.function_full(f, at, exported, is_async)
+                }
+            }
+            ItemKind::Const(c) => self.const_item(c, at),
+            ItemKind::Impl(imp) => {
+                if (self.decls.classes.contains(&imp.target.lexeme)
+                    || self.decls.imported.contains_key(&imp.target.lexeme)
+                    || self.decls.globals.contains_key(&imp.target.lexeme))
+                    && imp.pact.is_none()
+                    && imp.shape.is_none()
+                {
+                    return String::new(); // emitted inside class_item or FFI-only
+                }
+                self.impl_refusal(imp, at)
+            }
+            ItemKind::Use(Use::Host(_)) => return String::new(),
+            ItemKind::Use(_) => self.refuse(at, "use", "only sibling `use \"name\";` files are supported"),
+            ItemKind::Pact(_) => self.refuse(at, "pact", "pacts are outside the subset"),
+            ItemKind::Tests(_) => self.refuse(at, "`#[tests]` list", "write `check` lines"),
+            ItemKind::Poison(_) => self.refuse(at, "item", "it did not parse"),
+        };
+        if body.is_empty() {
+            return body;
+        }
+        [self.lines.comments_above(at), vec![body]].concat().join("\n")
+    }
+
+    fn impl_refusal(&mut self, _imp: &Impl, at: usize) -> String {
+        self.refuse(at, "impl block", "add `#[ts(class)]` on the struct to emit a class, or write a top-level fn")
+    }
+
+    fn type_alias_item(&mut self, ta: &TypeAlias, at: usize) -> String {
+        let tparams = self.push_type_params(&ta.type_params);
+        let rhs = if let Some(raw) = self.decls.raw_types.get(&ta.name.lexeme) {
+            for tok in raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if !tok.is_empty() && !self.has_type_param(tok) {
+                    if self.decls.imported.get(tok).is_some_and(|imp| !imp.is_type) {
+                        self.note_value_use(tok);
+                    } else {
+                        self.note_type_use(tok);
+                    }
+                }
+            }
+            raw.clone()
+        } else {
+            self.ts_type(&ta.annotation, at)
+        };
+        self.pop_type_params();
+        let exp = self.export_prefix(&ta.name.lexeme);
+        format!("{exp}type {}{tparams} = {rhs};", ta.name.lexeme)
+    }
+
+    fn const_item(&mut self, c: &Const, at: usize) -> String {
+        let Some(ident) = c.left.as_ident() else {
+            return self.refuse(at, "destructuring const", "bind one name per const");
+        };
+        let name = self.value_name(&ident.lexeme, ident.span().start());
+        let ty_note = c
+            .annotation
+            .as_ref()
+            .map(|a| format!(": {}", self.ts_type(a, at)))
+            .unwrap_or_default();
+        let prev_mut = std::mem::take(&mut self.mutated);
+        collect_mutated(&c.right, &mut self.mutated);
+        // A block initializer binds its own names: give them a scope.
+        self.push_scope();
+        let val = self.expr(&c.right);
+        self.pop_scope();
+        self.mutated = prev_mut;
+        let exp = self.export_prefix(&ident.lexeme);
+        let kw = if self.decls.mutable_consts.contains(&ident.lexeme) { "let" } else { "const" };
+        if matches!(c.right.kind(), ExprKind::Call(call) if call.left.as_ident().is_some_and(|i| i.lexeme == "js_uninit") && call.arguments.is_empty()) {
+            return format!("{exp}{kw} {name}{ty_note};");
+        }
+        format!("{exp}{kw} {name}{ty_note} = {val};")
+    }
+
+    fn struct_item(&mut self, s: &Struct, at: usize) -> String {
+        let _ = at;
+        let tparams = self.push_type_params(&s.type_params);
+        let opt_fields = self.decls.optional_fields.get(&s.name.lexeme);
+        let exp = self.export_prefix(&s.name.lexeme);
+        let ext = self
+            .decls
+            .class_extends
+            .get(&s.name.lexeme)
+            .map(|b| {
+                for tok in b.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    if !tok.is_empty() {
+                        self.note_type_use(tok);
+                    }
+                }
+                format!(" extends {b}")
+            })
+            .unwrap_or_default();
+        let mut out = vec![format!("{exp}interface {}{tparams}{ext} {{", s.name.lexeme)];
+        for field in &s.fields {
+            let field_at = field.location.span().start();
+            let FieldKey::Ident(name) = &field.name else {
+                self.pop_type_params();
+                return self.refuse(field_at, "tuple struct", "name the fields");
+            };
+            if !names::is_ident(&name.lexeme) {
+                self.refuse(field_at, format!("field `{}`", name.lexeme), "only ASCII letters, digits and `_` make a field name here");
+            }
+            out.extend(indent(self.lines.comments_above(field_at)));
+            let is_opt = opt_fields.is_some_and(|set| set.contains(&name.lexeme));
+            let (q, ty_str) = if is_opt {
+                if let parse::components::Annotation::Option(inner) = &field.annotation {
+                    ("?", self.ts_type(inner, field_at))
+                } else {
+                    ("?", self.ts_type(&field.annotation, field_at))
+                }
+            } else {
+                ("", self.ts_type(&field.annotation, field_at))
+            };
+            let ts_field = self
+                .decls
+                .renamed_fields
+                .get(&s.name.lexeme)
+                .and_then(|m| m.get(&name.lexeme))
+                .map(String::as_str)
+                .unwrap_or(&name.lexeme);
+            out.push(format!("    {ts_field}{q}: {ty_str};"));
+        }
+        out.push("}".into());
+        self.pop_type_params();
+        out.join("\n")
+    }
+
+    /// Emit a `#[ts(class)]` or `#[svelte(store)]` struct + its `impl` methods as a TypeScript class.
+    pub fn class_item(&mut self, s: &Struct, at: usize, is_svelte_store: bool) -> String {
+        let _ = at;
+        let tparams = self.push_type_params(&s.type_params);
+        let opt_fields = self.decls.optional_fields.get(&s.name.lexeme);
+        let exp = self.export_prefix(&s.name.lexeme);
+        let ext = self
+            .decls
+            .class_extends
+            .get(&s.name.lexeme)
+            .map(|b| {
+                for tok in b.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    if !tok.is_empty() {
+                        self.note_value_use(tok);
+                    }
+                }
+                format!(" extends {b}")
+            })
+            .unwrap_or_default();
+        let mut out = vec![format!("{exp}class {}{tparams}{ext} {{", s.name.lexeme)];
+
+        // Collect field initializers and static markers from `#[ts(field_init, "name")]` impl methods.
+        let mut field_inits: BTreeMap<String, String> = BTreeMap::new();
+        let mut static_fields: BTreeSet<String> = BTreeSet::new();
+        if let Some(methods) = self.decls.impls.get(&s.name.lexeme) {
+            let methods_owned = methods.clone();
+            let prev_cls = self.current_class.replace(s.name.lexeme.clone());
+            for (m, flags) in &methods_owned {
+                if let Some(fname) = flags.iter().find_map(|f| f.strip_prefix("field_init:")) {
+                    if flags.contains("static") {
+                        static_fields.insert(fname.to_string());
+                    }
+                    let prev_mut = std::mem::take(&mut self.mutated);
+                    collect_mutated(&m.body, &mut self.mutated);
+                    if let Some(y) = yielded(&m.body) {
+                        let is_uninit = matches!(y.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_uninit") && c.arguments.is_empty());
+                        if !is_uninit {
+                            field_inits.insert(fname.to_string(), self.expr(y));
+                        }
+                    } else {
+                        let body = self.tail(&m.body);
+                        field_inits.insert(fname.to_string(), format!("(() => {{\n{}\n}})()", indent(body).join("\n")));
+                    }
+                    self.mutated = prev_mut;
+                }
+            }
+            self.current_class = prev_cls;
+        }
+
+        let has_explicit_ctor = self.decls.impls.get(&s.name.lexeme).is_some_and(|ms| {
+            ms.iter().any(|(m, fl)| m.name.lexeme == "constructor" || fl.contains("constructor"))
+        });
+
+        let mut ctor_params = Vec::new();
+        let mut ctor_assigns = Vec::new();
+        for field in &s.fields {
+            let field_at = field.location.span().start();
+            let FieldKey::Ident(name) = &field.name else {
+                self.pop_type_params();
+                return self.refuse(field_at, "tuple class", "name the fields");
+            };
+            out.extend(indent(self.lines.comments_above(field_at)));
+            let is_opt = opt_fields.is_some_and(|set| set.contains(&name.lexeme));
+            let (q, ty_str) = if is_opt {
+                if let parse::components::Annotation::Option(inner) = &field.annotation {
+                    ("?", self.ts_type(inner, field_at))
+                } else {
+                    ("?", self.ts_type(&field.annotation, field_at))
+                }
+            } else {
+                ("", self.ts_type(&field.annotation, field_at))
+            };
+            let ts_field = self
+                .decls
+                .renamed_fields
+                .get(&s.name.lexeme)
+                .and_then(|m| m.get(&name.lexeme))
+                .map(String::as_str)
+                .unwrap_or(&name.lexeme);
+            let is_static = static_fields.contains(&name.lexeme) || static_fields.contains(ts_field);
+            let st_kw = if is_static { "static " } else { "" };
+            if let Some(init_expr) = field_inits.get(&name.lexeme).or_else(|| field_inits.get(ts_field)) {
+                if ty_str == "any"
+                    || ty_str == "any | null"
+                    || ty_str == "any | undefined"
+                    || init_expr.starts_with("$state<")
+                    || init_expr.starts_with("$state.raw<")
+                {
+                    out.push(format!("    {st_kw}{ts_field}{q} = {init_expr};"));
+                } else {
+                    out.push(format!("    {st_kw}{ts_field}{q}: {ty_str} = {init_expr};"));
+                }
+            } else if is_svelte_store {
+                out.push(format!("    {st_kw}{ts_field}{q}: {ty_str} = $state() as {ty_str};"));
+            } else if has_explicit_ctor && !is_opt && !is_static {
+                out.push(format!("    {ts_field}!: {ty_str};"));
+            } else {
+                out.push(format!("    {st_kw}{ts_field}{q}: {ty_str};"));
+            }
+            if !is_static && !field_inits.contains_key(&name.lexeme) && !field_inits.contains_key(ts_field) {
+                ctor_params.push(format!("{ts_field}{q}: {ty_str}"));
+                ctor_assigns.push(format!("        this.{ts_field} = init.{ts_field};"));
+            }
+        }
+        if !ctor_params.is_empty() && !has_explicit_ctor && field_inits.is_empty() {
+            out.push(format!("    constructor(init: {{ {} }}) {{", ctor_params.join("; ")));
+            out.extend(ctor_assigns);
+            out.push("    }".into());
+        }
+
+        if let Some(methods) = self.decls.impls.get(&s.name.lexeme) {
+            let methods_owned = methods.clone();
+            let prev_cls = self.current_class.replace(s.name.lexeme.clone());
+            for (m, flags) in &methods_owned {
+                if flags.iter().any(|f| f.starts_with("field_init:")) {
+                    continue;
+                }
+                let m_at = m.name.span().start();
+                let is_async = flags.contains("async");
+                let m_text = self.class_method(m, m_at, is_async, flags);
+                out.push(String::new());
+                out.extend(indent(vec![m_text]));
+            }
+            self.current_class = prev_cls;
+        }
+        out.push("}".into());
+        self.pop_type_params();
+        out.join("\n")
+    }
+
+    fn class_method(&mut self, f: &Function, at: usize, is_async: bool, flags: &BTreeSet<String>) -> String {
+        let is_ctor = f.name.lexeme == "constructor" || flags.contains("constructor");
+        let name = if is_ctor {
+            "constructor".to_string()
+        } else if let Some(rn) = flags.iter().find_map(|fl| fl.strip_prefix("rename:")) {
+            rn.to_string()
+        } else {
+            names::camel(&f.name.lexeme)
+        };
+        let tparams = self.push_type_params(&f.type_params);
+        let prev_mut = std::mem::take(&mut self.mutated);
+        collect_mutated(&f.body, &mut self.mutated);
+        self.push_scope();
+        let mut params = Vec::new();
+        for p in &f.parameters {
+            let p_at = p.left.span().start();
+            let Some(ident) = p.left.as_ident() else {
+                self.refuse(p_at, "parameter without a name", "name every parameter");
+                continue;
+            };
+            if ident.is_receiver() {
+                continue;
+            }
+            let Some(annotation) = &p.annotation else {
+                self.refuse(p_at, "parameter without a name and a type", "an exported signature needs both");
+                continue;
+            };
+            let ty = self.ts_type(annotation, p_at);
+            let ts = self.declare(ident, self.decls.ty(annotation));
+            let is_rest = p.rest || p.right.as_ref().is_some_and(|d| {
+                matches!(d.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_rest") && c.arguments.is_empty())
+            });
+            let is_opt_undef = !is_rest && (p.optional || p.right.as_ref().is_some_and(|d| {
+                matches!(d.kind(), ExprKind::Ident(i) if i.lexeme == "undefined")
+                    || matches!(d.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_undef") && c.arguments.is_empty())
+            }));
+            if is_rest {
+                params.push(format!("...{ts}: {ty}"));
+            } else if is_opt_undef {
+                params.push(format!("{ts}?: {ty}"));
+            } else {
+                let def = p.right.as_ref().map(|d| format!(" = {}", self.expr(d))).unwrap_or_default();
+                params.push(format!("{ts}: {ty}{def}"));
+            }
+        }
+        let is_void = is_ctor || matches!(&f.return_type, Some(parse::components::Annotation::Unit) | None);
+        let ret = match &f.return_type {
+            Some(parse::components::Annotation::Unit) | None => {
+                if is_async { "Promise<void>".to_string() } else { "void".to_string() }
+            }
+            Some(a) => {
+                let r = self.ts_type(a, at);
+                if is_async { format!("Promise<{r}>") } else { r }
+            }
+        };
+        let body = if is_void { self.stmt_block(&f.body) } else { self.tail(&f.body) };
+        self.pop_scope();
+        self.mutated = prev_mut;
+        self.pop_type_params();
+        let priv_kw = if flags.contains("private") { "private " } else { "" };
+        let static_kw = if flags.contains("static") { "static " } else { "" };
+        let async_kw = if is_async { "async " } else { "" };
+        let acc_kw = if flags.contains("get") {
+            "get "
+        } else if flags.contains("set") {
+            "set "
+        } else {
+            ""
+        };
+        let head = if is_ctor || flags.contains("set") {
+            format!("{priv_kw}{static_kw}{acc_kw}{name}{tparams}({}) {{", params.join(", "))
+        } else {
+            format!("{priv_kw}{static_kw}{async_kw}{acc_kw}{name}{tparams}({}): {ret} {{", params.join(", "))
+        };
+        [vec![head], indent(body), vec!["}".into()]].concat().join("\n")
+    }
+
+    /// An enum is either a string union (when marked `#[ts(string_union, ...)]`
+    /// and payload-free) or a union of tagged objects `{ tag: 'Variant', ... }`.
+    fn enum_item(&mut self, e: &Enum, attrs: &[parse::Attribute], at: usize) -> String {
+        let tparams = self.push_type_params(&e.type_params);
+        let exp = self.export_prefix(&e.head.lexeme);
+        if let Some(style) = string_union_style(attrs) {
+            let mut lits = Vec::new();
+            for (name, member) in &e.members {
+                let name_at = name.span().start();
+                let is_empty = match member {
+                    Member::Struct(fs) => fs.is_empty(),
+                    Member::Tuple(ps) => ps.is_empty(),
+                };
+                if !is_empty {
+                    self.pop_type_params();
+                    return self.refuse(name_at, "string_union variant with payload", "string_union enums must be payload-free");
+                }
+                let formatted = names::format_variant(&name.lexeme, style);
+                lits.push(names::quote(&formatted));
+            }
+            self.pop_type_params();
+            if lits.is_empty() {
+                return self.refuse(at, "enum with no variants", "TypeScript has no value of type never to tag");
+            }
+            return format!("{exp}type {}{tparams} = {};", e.head.lexeme, lits.join(" | "));
+        }
+        let tag_field = self.decls.enum_tag_field(&e.head.lexeme).to_string();
+        let mut variants = Vec::new();
+        for (name, member) in &e.members {
+            let name_at = name.span().start();
+            let tag_val = self.decls.enum_tag_value(&e.head.lexeme, &name.lexeme);
+            let mut parts = vec![format!("{tag_field}: {}", names::quote(&tag_val))];
+            match member {
+                Member::Tuple(payload) => {
+                    for (i, a) in payload.iter().enumerate() {
+                        parts.push(format!("_{i}: {}", self.ts_type(a, name_at)));
+                    }
+                }
+                Member::Struct(fields) => {
+                    for field in fields {
+                        let field_at = field.location.span().start();
+                        match &field.name {
+                            FieldKey::Ident(f) if f.lexeme == tag_field => {
+                                self.refuse(field_at, format!("variant field `{tag_field}`"), &format!("`{tag_field}` holds the variant's name in the ejected object"));
+                            }
+                            FieldKey::Ident(f) => parts.push(format!("{}: {}", f.lexeme, self.ts_type(&field.annotation, field_at))),
+                            FieldKey::Int(_) => drop(self.refuse(field_at, "numbered variant field", "name the fields")),
+                        }
+                    }
+                }
+            }
+            variants.push(format!("{{ {} }}", parts.join("; ")));
+        }
+        self.pop_type_params();
+        if variants.is_empty() {
+            return self.refuse(at, "enum with no variants", "TypeScript has no value of type never to tag");
+        }
+        let one_line = format!("{exp}type {}{tparams} = {};", e.head.lexeme, variants.join(" | "));
+        if one_line.len() <= 120 {
+            return one_line;
+        }
+        format!("{exp}type {}{tparams} =\n    | {};", e.head.lexeme, variants.join("\n    | "))
+    }
+
+    pub fn function_full(&mut self, f: &Function, at: usize, exported: bool, is_async: bool) -> String {
+        if f.name.lexeme.starts_with("__") {
+            return self.refuse(at, "struct field default", "state every field where the struct is made");
+        }
+        if f.role != FnRole::Fn {
+            return self.refuse(at, "multi fn or method arm", "dispatch is outside the subset");
+        }
+        if let Some(pred) = f.wheres.first() {
+            return self.refuse(pred.span().start(), "where clause", "TypeScript has no call-site predicate");
+        }
+        let name = self.value_name(&f.name.lexeme, f.name.span().start());
+        let tparams = self.push_type_params(&f.type_params);
+        let prev_mut = std::mem::take(&mut self.mutated);
+        collect_mutated(&f.body, &mut self.mutated);
+        self.push_scope();
+        let mut params = Vec::new();
+        for p in &f.parameters {
+            let p_at = p.left.span().start();
+            let (Some(ident), Some(annotation)) = (p.left.as_ident(), &p.annotation) else {
+                self.refuse(p_at, "parameter without a name and a type", "an exported signature needs both");
+                continue;
+            };
+            if ident.is_receiver() {
+                self.refuse(p_at, "method", "write a fn that takes the value as a named parameter");
+                continue;
+            }
+            let ty = self.ts_type(annotation, p_at);
+            let ts = self.declare(ident, self.decls.ty(annotation));
+            let is_rest = p.rest || p.right.as_ref().is_some_and(|d| {
+                matches!(d.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_rest") && c.arguments.is_empty())
+            });
+            let is_opt_undef = !is_rest && (p.optional || p.right.as_ref().is_some_and(|d| {
+                matches!(d.kind(), ExprKind::Ident(i) if i.lexeme == "undefined")
+                    || matches!(d.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_undef") && c.arguments.is_empty())
+            }));
+            if is_rest {
+                params.push(format!("...{ts}: {ty}"));
+            } else if is_opt_undef {
+                params.push(format!("{ts}?: {ty}"));
+            } else {
+                let def = p.right.as_ref().map(|d| format!(" = {}", self.expr(d))).unwrap_or_default();
+                params.push(format!("{ts}: {ty}{def}"));
+            }
+        }
+        let is_void = matches!(&f.return_type, Some(parse::components::Annotation::Unit))
+            && !self.decls.raw_returns.contains_key(&f.name.lexeme);
+        let ret = if let Some(raw_ret) = self.decls.raw_returns.get(&f.name.lexeme) {
+            for tok in raw_ret.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if !tok.is_empty() {
+                    self.note_type_use(tok);
+                }
+            }
+            raw_ret.clone()
+        } else {
+            match &f.return_type {
+                Some(parse::components::Annotation::Unit) => {
+                    if is_async { "Promise<void>".to_string() } else { "void".to_string() }
+                }
+                Some(a) => {
+                    let r = self.ts_type(a, f.name.span().start());
+                    if is_async { format!("Promise<{r}>") } else { r }
+                }
+                None => self.refuse(f.name.span().start(), "function without a return type", "an exported signature states what it returns"),
+            }
+        };
+        let body = if is_void { self.stmt_block(&f.body) } else { self.tail(&f.body) };
+        self.pop_scope();
+        self.mutated = prev_mut;
+        self.pop_type_params();
+        let exp = if exported { "export " } else { "" };
+        let async_kw = if is_async { "async " } else { "" };
+        [vec![format!("{exp}{async_kw}function {name}{tparams}({}): {ret} {{", params.join(", "))], indent(body), vec!["}".into()]]
+            .concat()
+            .join("\n")
+    }
+
+    /// Emit a top-level `let` as a `const` test fixture in `.gen.test.ts`.
+    pub fn emit_let_fixture(&mut self, l: &Let, at: usize) -> Vec<String> {
+        // A block fixture reassigns its own `let`s like a function body
+        // does: those become `let`, not `const`.
+        let prev_mut = self.mutated.clone();
+        collect_mutated(&l.right, &mut self.mutated);
+        let out = self.emit_let(l, at);
+        self.mutated = prev_mut;
+        out
+    }
+
+    // ------------------------------------------------------- statements
+
+    /// The lines that return the value of `e`.
+    pub fn tail(&mut self, e: &Expr) -> Vec<String> {
+        let at = e.span().start();
+        match e.kind() {
+            ExprKind::Block(b) => {
+                let mut lets_here = BTreeSet::new();
+                for s in &b.body {
+                    if let StmtKind::Let(l) = s.kind() {
+                        collect_pat_names(&l.left, &mut lets_here);
+                    }
+                }
+                self.enclosing_lets.push(lets_here);
+                let mut out: Vec<String> = b.body.iter().flat_map(|s| self.stmt(s)).collect();
+                match &b.yielded_expr {
+                    Some(y) => out.extend(self.tail(y)),
+                    None if b.body.is_empty() => out.push(self.refuse(at, "block with no value", "end it with the value it gives")),
+                    None => {}
+                }
+                self.enclosing_lets.pop();
+                out
+            }
+            ExprKind::If(i) => self.tail_if(i, at),
+            ExprKind::Match(m) => self.tail_match(m, at),
+            ExprKind::For(f) => self.stmt_for(f, at),
+            ExprKind::While(w) => self.stmt_while(w, at),
+            ExprKind::Loop(l) => self.stmt_loop(l, at),
+            ExprKind::Absolve(a) => self.stmt_absolve(a),
+            ExprKind::Return(r) => match &r.value {
+                Some(v) => self.tail(v),
+                None => vec!["return;".into()],
+            },
+            ExprKind::Raise(r) => vec![self.emit_raise(r)],
+            _ => vec![format!("return {};", self.expr(e))],
+        }
+    }
+
+    fn emit_raise(&mut self, r: &parse::Raise) -> String {
+        let ty = self.prove(&r.value);
+        let val = self.expr(&r.value);
+        if ty == Ty::Str {
+            format!("throw new Error({val});")
+        } else {
+            format!("throw {val};")
+        }
+    }
+
+    /// `if c { a } else { b }` as an early return and what follows it.
+    fn tail_if(&mut self, i: &If, at: usize) -> Vec<String> {
+        if i.binding.is_some() {
+            return vec![self.refuse(at, "if let", "match on the option: `null => ..`, `x? => ..`")];
+        }
+        let Some(else_expr) = &i.else_expr else {
+            return self.stmt_if(i, at);
+        };
+        let cond = self.expr(&i.condition);
+        self.push_scope();
+        let then = self.tail(&i.main_body);
+        self.pop_scope();
+        let always_exits = then.last().is_some_and(|l| {
+            let t = l.trim();
+            t.starts_with("return ") || t == "return;" || t.starts_with("throw ")
+        });
+        if always_exits {
+            let mut out = branch(format!("if ({cond})"), then);
+            out.extend(self.tail(else_expr));
+            return out;
+        }
+        let mut out = [vec![format!("if ({cond}) {{")], indent(then)].concat();
+        match else_expr.kind() {
+            ExprKind::If(nested) => {
+                let rest = self.tail_if(nested, else_expr.span().start());
+                out.push(format!("}} else {}", rest[0]));
+                out.extend(rest[1..].iter().cloned());
+            }
+            _ => {
+                self.push_scope();
+                let el = self.tail(else_expr);
+                self.pop_scope();
+                out.push("} else {".into());
+                out.extend(indent(el));
+                out.push("}".into());
+            }
+        }
+        out
+    }
+
+    fn tail_match(&mut self, m: &Match, at: usize) -> Vec<String> {
+        if m.panic_terminator {
+            return vec![self.refuse(at, "match with a `!` arm", "cover every case, or end with `_`")];
+        }
+        if !is_path(&m.identity) {
+            return vec![self.refuse(m.identity.span().start(), "match on a computed value", "bind it with let, then match on the name")];
+        }
+        if let Some(guard) = m.cases.iter().find_map(|c| c.guard()) {
+            return vec![self.refuse(guard.span().start(), "match guard", "use if and else inside the arm")];
+        }
+        let subject = self.expr(&m.identity);
+        let subject_ty = self.prove(&m.identity);
+        let is_null = |p: &PatKind| matches!(p, PatKind::Literal(Literal::Null));
+        if m.cases.iter().any(|c| is_null(c.pat().kind()) || matches!(c.pat().kind(), PatKind::NullBind(_))) {
+            return self.option_match(m, &subject, subject_ty, at);
+        }
+
+        let mut out = Vec::new();
+        let on_tag = m.cases.iter().any(|c| matches!(c.pat().kind(), PatKind::Variant(_) | PatKind::TupleVariant(..) | PatKind::Struct(..)));
+        let enum_name = match (&subject_ty, on_tag) {
+            (Ty::Enum(name), true) => Some(name.clone()),
+            (_, true) => return vec![self.refuse(m.identity.span().start(), "match on variants", "the declared types do not prove which enum this value is")],
+            (Ty::Str | Ty::Int | Ty::Bool, false) => None,
+            (_, false) => return vec![self.refuse(m.identity.span().start(), "match on literals", "the value is not proven to be a str, an int or a bool")],
+        };
+        let is_str_enum = enum_name.as_deref().is_some_and(|n| self.decls.string_enums.contains_key(n));
+        let tag_field = enum_name.as_deref().map_or("tag", |n| self.decls.enum_tag_field(n));
+        out.push(if on_tag && !is_str_enum {
+            format!("switch ({subject}.{tag_field}) {{")
+        } else {
+            format!("switch ({subject}) {{")
+        });
+        for case in &m.cases {
+            let pat_at = case.pat().span().start();
+            self.push_scope();
+            let mut binds = Vec::new();
+            let label = match case.pat().kind() {
+                PatKind::Ident(i) if i.lexeme == "_" => "default:".to_string(),
+                PatKind::Literal(Literal::String(s)) if !on_tag => format!("case {}:", names::quote(s)),
+                PatKind::Literal(Literal::Int(n)) if !on_tag => format!("case {n}:"),
+                PatKind::Literal(Literal::True) if !on_tag => "case true:".into(),
+                PatKind::Literal(Literal::False) if !on_tag => "case false:".into(),
+                PatKind::Variant(path) | PatKind::TupleVariant(path, _) | PatKind::Struct(path, _) => {
+                    let enum_name = enum_name.as_deref().unwrap_or_default();
+                    match self.variant_of(path, enum_name) {
+                        Some((variant, member)) => {
+                            if is_str_enum {
+                                let formatted = self.decls.variant_str(enum_name, variant).unwrap_or_else(|| variant.to_string());
+                                format!("case {}:", names::quote(&formatted))
+                            } else {
+                                binds = self.payload_binds(case.pat().kind(), member, &subject, pat_at);
+                                let tag_val = self.decls.enum_tag_value(enum_name, variant);
+                                format!("case {}:", names::quote(&tag_val))
+                            }
+                        }
+                        None => self.refuse(pat_at, "variant pattern", &format!("it does not name a variant of `{enum_name}` as `{enum_name}::Variant`")),
+                    }
+                }
+                PatKind::Ident(i) => self.refuse(pat_at, format!("pattern `{}`", i.lexeme), "a bare name binds or names a variant; write `Enum::Variant`, a literal or `_`"),
+                _ => self.refuse(pat_at, "pattern", "the subset matches `Enum::Variant`, a str, int or bool literal, `null`, `x?` and `_`"),
+            };
+            let body = [binds, self.tail(case.body())].concat();
+            self.pop_scope();
+            let braces = body.iter().any(|l| l.starts_with("const ") || l.starts_with("let "));
+            out.push(format!("    {label}{}", if braces { " {" } else { "" }));
+            out.extend(indent(indent(body)));
+            if braces {
+                out.push("    }".into());
+            }
+        }
+        out.push("}".into());
+        out
+    }
+
+    /// A match on an option: one `null` arm and one `x?` arm.
+    fn option_match(&mut self, m: &Match, subject: &str, subject_ty: Ty, at: usize) -> Vec<String> {
+        let Ty::Opt(inner) = subject_ty else {
+            return vec![self.refuse(at, "match on null", "the value is not declared as an option")];
+        };
+        let null_arm = m.cases.iter().find(|c| matches!(c.pat().kind(), PatKind::Literal(Literal::Null)));
+        let bind_arm = m.cases.iter().find_map(|c| match c.pat().kind() {
+            PatKind::NullBind(inner) => inner.as_ident().map(|i| (i, c)),
+            _ => None,
+        });
+        let (Some(null_arm), Some((binder, bind_arm)), 2) = (null_arm, bind_arm, m.cases.len()) else {
+            return vec![self.refuse(at, "match on an option", "write exactly two arms: `null => ..` and `name? => ..`")];
+        };
+        self.push_scope();
+        let on_null = self.tail(null_arm.body());
+        self.pop_scope();
+        let mut out = branch(format!("if ({subject} == null)"), on_null);
+        let same_name = m.identity.as_ident().is_some_and(|i| i.lexeme == binder.lexeme);
+        if same_name {
+            self.scopes.last_mut().unwrap().vars.insert(binder.lexeme.clone(), *inner);
+        } else {
+            let ts = self.declare(binder, *inner);
+            out.push(format!("const {ts} = {subject};"));
+        }
+        out.extend(self.tail(bind_arm.body()));
+        out
+    }
+
+    /// Value-position match on a path when every arm yields a simple value.
+    fn value_match(&mut self, m: &Match, at: usize) -> Option<String> {
+        if m.panic_terminator || !is_path(&m.identity) || m.cases.iter().any(|c| c.guard().is_some()) {
+            return None;
+        }
+        let subject_ty = self.prove(&m.identity);
+        let is_null = |p: &PatKind| matches!(p, PatKind::Literal(Literal::Null));
+        if m.cases.iter().any(|c| is_null(c.pat().kind()) || matches!(c.pat().kind(), PatKind::NullBind(_))) {
+            let Ty::Opt(inner) = subject_ty else { return None };
+            let null_arm = m.cases.iter().find(|c| is_null(c.pat().kind()))?;
+            let (binder, bind_arm) = m.cases.iter().find_map(|c| match c.pat().kind() {
+                PatKind::NullBind(p) => p.as_ident().map(|i| (i, c)),
+                _ => None,
+            })?;
+            if m.cases.len() != 2 {
+                return None;
+            }
+            let same_name = m.identity.as_ident().is_some_and(|i| i.lexeme == binder.lexeme);
+            let a = yielded(null_arm.body())?;
+            let b = yielded(bind_arm.body())?;
+            let subj = self.expr(&m.identity);
+            let a_ts = self.wrap(a, P_COALESCE);
+            self.push_scope();
+            let b_ts = if same_name {
+                self.scopes.last_mut().unwrap().vars.insert(binder.lexeme.clone(), *inner);
+                self.wrap(b, P_TERNARY)
+            } else {
+                let ts_b = self.declare(binder, *inner);
+                let inner_expr = self.wrap(b, P_TERNARY);
+                let body = if inner_expr.starts_with('{') { format!("({inner_expr})") } else { inner_expr };
+                format!("(({ts_b}) => {body})({subj})")
+            };
+            self.pop_scope();
+            return Some(format!("{subj} == null ? {a_ts} : {b_ts}"));
+        }
+
+        let is_str_enum = matches!(&subject_ty, Ty::Enum(n) if self.decls.string_enums.contains_key(n));
+        if !is_str_enum && !matches!(subject_ty, Ty::Str | Ty::Int | Ty::Bool) {
+            return None;
+        }
+        let enum_name = match &subject_ty {
+            Ty::Enum(n) => Some(n.clone()),
+            _ => None,
+        };
+        let subj = self.expr(&m.identity);
+        let mut pairs: Vec<(Option<String>, String)> = Vec::new();
+        for case in &m.cases {
+            let body = yielded(case.body())?;
+            let cond = match case.pat().kind() {
+                PatKind::Ident(i) if i.lexeme == "_" => None,
+                PatKind::Literal(Literal::String(s)) if !is_str_enum => Some(format!("{subj} === {}", names::quote(s))),
+                PatKind::Literal(Literal::Int(n)) if !is_str_enum => Some(format!("{subj} === {n}")),
+                PatKind::Literal(Literal::True) if !is_str_enum => Some(format!("{subj} === true")),
+                PatKind::Literal(Literal::False) if !is_str_enum => Some(format!("{subj} === false")),
+                PatKind::Variant(path) if is_str_enum => {
+                    let en = enum_name.as_deref()?;
+                    let (v, _) = self.variant_of(path, en)?;
+                    let formatted = self.decls.variant_str(en, v)?;
+                    Some(format!("{subj} === {}", names::quote(&formatted)))
+                }
+                _ => return None,
+            };
+            pairs.push((cond, self.wrap(body, P_COALESCE)));
+        }
+        if pairs.is_empty() {
+            let _ = at;
+            return None;
+        }
+        let mut iter = pairs.into_iter().rev();
+        let (_, mut acc) = iter.next()?;
+        for (cond, val) in iter {
+            let cond = cond?;
+            acc = format!("{cond} ? {val} : {acc}");
+        }
+        Some(acc)
+    }
+
+    fn variant_of(&self, path: &Expr, enum_name: &str) -> Option<(&'a str, &'a Member)> {
+        let ExprKind::Access(Access::DoubleColon { left, right }) = path.kind() else { return None };
+        if self.decls.path_name(left)? != enum_name {
+            return None;
+        }
+        let (name, member) = self.decls.enums.get(enum_name)?.members.iter().find(|(v, _)| v.lexeme == right.lexeme)?;
+        Some((name.lexeme.as_str(), member))
+    }
+
+    fn payload_binds(&mut self, pat: &PatKind, member: &Member, subject: &str, at: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        match (pat, member) {
+            (PatKind::Variant(_), _) => {}
+            (PatKind::TupleVariant(_, pats), Member::Tuple(payload)) if pats.len() == payload.len() => {
+                for (i, (p, a)) in pats.iter().zip(payload).enumerate() {
+                    match p.as_ident() {
+                        Some(name) if name.lexeme == "_" => {}
+                        Some(name) => {
+                            let ts = self.declare(name, self.decls.ty(a));
+                            out.push(format!("const {ts} = {subject}._{i};"));
+                        }
+                        None => drop(self.refuse(p.span().start(), "nested pattern", "bind the payload to a name, then match on the name")),
+                    }
+                }
+            }
+            (PatKind::Struct(_, pats), Member::Struct(fields)) => {
+                for (field, p) in pats {
+                    let declared = fields.iter().find(|f| matches!(&f.name, FieldKey::Ident(i) if i.lexeme == *field));
+                    match (p.as_ident(), declared) {
+                        (Some(name), Some(_)) if name.lexeme == "_" => {}
+                        (Some(name), Some(declared)) => {
+                            let ts = self.declare(name, self.decls.ty(&declared.annotation));
+                            out.push(format!("const {ts} = {subject}.{field};"));
+                        }
+                        (None, _) => drop(self.refuse(p.span().start(), "nested pattern", "bind the field to a name, then match on the name")),
+                        (_, None) => drop(self.refuse(p.span().start(), format!("field `{field}`"), "the variant does not declare it")),
+                    }
+                }
+            }
+            _ => drop(self.refuse(at, "variant pattern", "its shape is not the shape the enum declares")),
+        }
+        out
+    }
+
+    pub fn stmt(&mut self, s: &Stmt) -> Vec<String> {
+        let at = s.span().start();
+        match s.kind() {
+            StmtKind::Let(l) => self.emit_let(l, at),
+            StmtKind::Assignment(a) => self.stmt_assign(a, at),
+            StmtKind::Expr(e) => match e.kind() {
+                ExprKind::If(i) => self.stmt_if(i, at),
+                ExprKind::Return(_) => self.tail(e),
+                ExprKind::Raise(r) => vec![self.emit_raise(r)],
+                ExprKind::Absolve(a) => self.stmt_absolve(a),
+                ExprKind::For(f) => self.stmt_for(f, at),
+                ExprKind::While(w) => self.stmt_while(w, at),
+                ExprKind::Loop(l) => self.stmt_loop(l, at),
+                ExprKind::Continue(_) if self.loop_depth > 0 => vec!["continue;".into()],
+                ExprKind::Break(_) if self.loop_depth > 0 => vec!["break;".into()],
+                ExprKind::Block(_) => {
+                    [vec!["{".into()], indent(self.stmt_block(e)), vec!["}".into()]].concat()
+                }
+                ExprKind::Call(c) if matches!(c.left.as_ident().map(|i| i.lexeme.as_str()), Some("js_finally")) && c.arguments.len() == 2 => {
+                    self.stmt_js_finally(&c.arguments[0].value, &c.arguments[1].value)
+                }
+                ExprKind::Call(_) => vec![format!("{};", self.expr(e))],
+                ExprKind::Grouping(g) => vec![format!("{};", self.expr(&g.inner))],
+                other => vec![self.refuse(at, format!("{} as a statement", kind_name(other)), "nothing in the subset has an effect, so its value would be lost")],
+            },
+            other => vec![self.refuse(at, format!("{} inside a function", stmt_name(other)), "outside the subset")],
+        }
+    }
+
+    fn emit_let(&mut self, l: &Let, at: usize) -> Vec<String> {
+        if l.else_branch.is_some() {
+            return vec![self.refuse(at, "let else", "match on the option")];
+        }
+        let is_rec_closure = matches!(l.right.kind(), ExprKind::Closure(_))
+            || matches!(
+                l.right.kind(),
+                ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_async")
+            );
+        if is_rec_closure {
+            if let Some(name) = l.left.as_ident() {
+                if name.lexeme != "_" {
+                    let (ty, note) = match &l.annotation {
+                        Some(a) => (self.decls.ty(a), format!(": {}", self.ts_type(a, at))),
+                        None => (Ty::Any, String::new()),
+                    };
+                    let kw = if self.mutated.contains(&name.lexeme) { "let" } else { "const" };
+                    let ts_name = self.declare(name, ty);
+                    let value = self.expr(&l.right);
+                    return vec![format!("{kw} {ts_name}{note} = {value};")];
+                }
+            }
+        }
+        let value = self.expr(&l.right);
+        // Tuple destructuring: `let (a, b) = expr;`
+        if let PatKind::Tuple(pats) = l.left.kind() {
+            let rhs_ty = l.annotation.as_ref().map_or_else(|| self.prove(&l.right), |a| self.decls.ty(a));
+            let elem_tys = match rhs_ty {
+                Ty::Tuple(ts) => ts,
+                _ => vec![],
+            };
+            let mut names_out = Vec::new();
+            let mut any_mut = false;
+            for (i, p) in pats.iter().enumerate() {
+                let Some(id) = p.as_ident() else {
+                    return vec![self.refuse(p.span().start(), "nested tuple pattern", "bind flat names in tuple destructuring")];
+                };
+                if id.lexeme == "_" {
+                    names_out.push(String::new());
+                } else {
+                    if self.mutated.contains(&id.lexeme) {
+                        any_mut = true;
+                    }
+                    let ety = elem_tys.get(i).cloned().unwrap_or(Ty::Unknown);
+                    names_out.push(self.declare(id, ety));
+                }
+            }
+            let kw = if any_mut { "let" } else { "const" };
+            return vec![format!("{kw} [{}] = {value};", names_out.join(", "))];
+        }
+        let Some(name) = l.left.as_ident() else {
+            return vec![self.refuse(at, "destructuring let", "bind one name or a flat tuple per let")];
+        };
+        if name.lexeme == "_" {
+            return vec![format!("void ({value});")];
+        }
+        let (ty, note) = match &l.annotation {
+            Some(a) => (self.decls.ty(a), format!(": {}", self.ts_type(a, at))),
+            None => {
+                let ty = self.prove(&l.right);
+                let skip_annot = matches!(&ty, Ty::Opt(_) | Ty::Union(_))
+                    || matches!(&ty, Ty::Struct(s) if s == "Promise" || self.decls.structs.get(s).is_some_and(|st| !st.type_params.is_empty()));
+                let note = if skip_annot {
+                    String::new()
+                } else {
+                    let t = ty.ts().filter(|_| ty.names_a_type());
+                    // An inferred annotation can name an imported type the
+                    // source never spells (`let s = frStats(r)` gives
+                    // `const s: FrStats`), so its names count as type uses.
+                    if let Some(t) = &t {
+                        for word in t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')) {
+                            if !word.is_empty() {
+                                self.note_type_use(word);
+                            }
+                        }
+                    }
+                    t.map_or(String::new(), |t| format!(": {t}"))
+                };
+                (ty, note)
+            }
+        };
+        let is_mut = self.mutated.contains(&name.lexeme);
+        let ts = self.declare(name, ty);
+        let kw = if is_mut { "let" } else { "const" };
+        vec![format!("{kw} {ts}{note} = {value};")]
+    }
+
+    #[allow(dead_code)]
+    fn is_effect_call(&self, call: &Call) -> bool {
+        match call.left.kind() {
+            ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Direct }) => {
+                let Some(m) = right.as_ident() else { return false };
+                let recv = self.prove(left);
+                match (m.lexeme.as_str(), &recv) {
+                    ("push" | "pop" | "shift" | "unshift" | "splice" | "extend" | "reverse" | "sort_in_place", Ty::List(_)) => return true,
+                    ("insert" | "remove", Ty::Dict(_)) => return true,
+                    ("set" | "delete" | "clear", Ty::Map(..)) => return true,
+                    ("add" | "delete" | "clear", Ty::Set(_)) => return true,
+                    ("set", Ty::Bytes | Ty::TypedArray(_)) => return true,
+                    _ => {}
+                }
+                if let Ty::Struct(s) = &recv {
+                    if let Some(ann) = self.decls.field(s, &m.lexeme) {
+                        return matches!(self.decls.ty(ann), Ty::Fn(_, _));
+                    }
+                    if let Some(meth) = self.decls.impl_method(s, &m.lexeme) {
+                        return matches!(meth.return_type, Some(parse::components::Annotation::Unit) | None);
+                    }
+                    if self.decls.extern_structs.contains(s) {
+                        return true;
+                    }
+                }
+                if matches!(&recv, Ty::Any) {
+                    return true;
+                }
+                if matches!(m.lexeme.as_str(), "for_each" | "fill" | "copy_within") {
+                    return true;
+                }
+                false
+            }
+            ExprKind::Access(Access::DoubleColon { left, right }) => {
+                if let Some(cls) = left.as_ident() {
+                    return self.decls.globals.contains_key(&cls.lexeme)
+                        || self.decls.imported.contains_key(&cls.lexeme)
+                        || self.decls.impl_method(&cls.lexeme, &right.lexeme).is_some();
+                }
+                false
+            }
+            ExprKind::Access(Access::Dot { kind: AccessKind::Option, .. }) => true,
+            ExprKind::Ident(i) => {
+                if matches!(i.lexeme.as_str(), "await_js" | "__await" | "__opt_call" | "js_delete" | "js_opt_call" | "js_finally" | "obj_assign" | "js_method" | "js_method_typed" | "js_call_typed") {
+                    return true;
+                }
+                if self.decls.imported.contains_key(&i.lexeme) || self.decls.globals.contains_key(&i.lexeme) {
+                    return true;
+                }
+                if let Some(f) = self.decls.fns.get(&i.lexeme) {
+                    return matches!(f.return_type, Some(parse::components::Annotation::Unit));
+                }
+                matches!(self.lookup(&i.lexeme), Some(Ty::Fn(_, _) | Ty::Any))
+            }
+            _ => false,
+        }
+    }
+
+    fn stmt_assign(&mut self, a: &parse::Assignment, at: usize) -> Vec<String> {
+        let lhs = match a.left.kind() {
+            ExprKind::Ident(id) => {
+                if self.lookup(&id.lexeme).is_none()
+                    && !self.decls.mutable_consts.contains(&id.lexeme)
+                    && !(self.closure_depth > 0 && self.has_enclosing_let(&id.lexeme))
+                {
+                    return vec![self.refuse(at, format!("assignment to `{}`", id.lexeme), "only local variables or `#[ts(mutable)]` consts can be reassigned")];
+                }
+                names::camel(&id.lexeme)
+            }
+            ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Direct }) => {
+                let Some(field) = right.as_ident() else {
+                    return vec![self.refuse(at, "assignment target", "assign to a named field")];
+                };
+                format!("{}.{}", self.wrap(left, P_POSTFIX), field.lexeme)
+            }
+            ExprKind::Access(Access::Square { left, key, kind: AccessKind::Direct }) => {
+                match self.prove(left) {
+                    Ty::Dict(_) | Ty::List(_) | Ty::Bytes | Ty::TypedArray(_) | Ty::Struct(_) | Ty::Any | Ty::Json | Ty::Unknown | Ty::Opt(_) => {
+                        format!("{}[{}]", self.wrap(left, P_POSTFIX), self.expr(key))
+                    }
+                    _ => return vec![self.refuse(at, "index assignment", "target must be a list, dict, Bytes, or typed array")],
+                }
+            }
+            _ => return vec![self.refuse(at, "assignment target", "assign to a local variable, field, or index")],
+        };
+        let rhs = self.expr(&a.right);
+        let op = match a.op {
+            AssignmentOp::Identity => "=",
+            AssignmentOp::PlusEqual => "+=",
+            AssignmentOp::MinusEqual => "-=",
+            AssignmentOp::StarEqual => "*=",
+            AssignmentOp::SlashEqual => "/=",
+            AssignmentOp::ModEqual => "%=",
+            AssignmentOp::AndEqual => "&=",
+            AssignmentOp::OrEqual => "|=",
+            AssignmentOp::XorEqual => "^=",
+            AssignmentOp::NullCoalescenceEqual => "??=",
+            _ => return vec![self.refuse(at, format!("assignment `{}`", a.op), "unsupported compound assignment")],
+        };
+        vec![format!("{lhs} {op} {rhs};")]
+    }
+
+    fn stmt_js_finally(&mut self, try_arg: &Expr, fin_arg: &Expr) -> Vec<String> {
+        let try_body = match try_arg.kind() {
+            ExprKind::Closure(c) => self.stmt_block(&c.body),
+            ExprKind::Block(_) => self.stmt_block(try_arg),
+            _ => vec![format!("{};", self.expr(try_arg))],
+        };
+        let fin_body = match fin_arg.kind() {
+            ExprKind::Closure(c) => self.stmt_block(&c.body),
+            ExprKind::Block(_) => self.stmt_block(fin_arg),
+            _ => vec![format!("{};", self.expr(fin_arg))],
+        };
+        let mut out = vec!["try {".into()];
+        out.extend(indent(try_body));
+        out.push("} finally {".into());
+        out.extend(indent(fin_body));
+        out.push("}".into());
+        out
+    }
+
+    fn stmt_absolve(&mut self, a: &parse::Absolve) -> Vec<String> {
+        let left = match a.left.kind() {
+            ExprKind::Grouping(g) => &g.inner,
+            _ => &a.left,
+        };
+        let try_body = self.stmt_block(left);
+        let (catch_head, catch_body) = match a.handler.kind() {
+            ExprKind::Closure(c) => {
+                self.push_scope();
+                let bind = c.parameters.first().and_then(|p| p.left.as_ident()).map(|id| self.declare(id, Ty::Json));
+                let body = self.stmt_block(&c.body);
+                self.pop_scope();
+                let head = match bind {
+                    Some(b) if b != "_" => format!("}} catch ({b}) {{"),
+                    _ => "} catch {".into(),
+                };
+                (head, body)
+            }
+            ExprKind::Block(_) => ("} catch {".into(), self.stmt_block(&a.handler)),
+            _ => ("} catch {".into(), vec![format!("void {};", self.expr(&a.handler))]),
+        };
+        let mut out = vec!["try {".into()];
+        out.extend(indent(try_body));
+        out.push(catch_head);
+        out.extend(indent(catch_body));
+        out.push("}".into());
+        out
+    }
+
+    fn stmt_while(&mut self, w: &parse::While, at: usize) -> Vec<String> {
+        if w.binding.is_some() {
+            return vec![self.refuse(at, "while let", "bind with `let` inside `loop` and `break` on null")];
+        }
+        let cond = self.expr(&w.header);
+        self.loop_depth += 1;
+        let body = self.stmt_block(&w.body);
+        self.loop_depth -= 1;
+        [vec![format!("while ({cond}) {{")], indent(body), vec!["}".into()]].concat()
+    }
+
+    fn stmt_loop(&mut self, l: &parse::Loop, _at: usize) -> Vec<String> {
+        self.loop_depth += 1;
+        let body = self.stmt_block(&l.body);
+        self.loop_depth -= 1;
+        [vec!["while (true) {".into()], indent(body), vec!["}".into()]].concat()
+    }
+
+    fn stmt_for(&mut self, f: &parse::For, at: usize) -> Vec<String> {
+        // Range loop: `for i in a..b` or `for i in a..=b`
+        if let ExprKind::Range(r) = f.iterator.kind() {
+            let Some(var) = f.binding.as_ident() else {
+                return vec![self.refuse(at, "for range pattern", "bind one int name per range loop")];
+            };
+            let start = self.expr(&r.start);
+            let end = self.wrap(&r.end, P_RELATIONAL + 1);
+            let op = if r.inclusive { "<=" } else { "<" };
+            self.push_scope();
+            let var_ts = self.declare(var, Ty::Int);
+            self.loop_depth += 1;
+            let body = self.stmt_block(&f.body);
+            self.loop_depth -= 1;
+            self.pop_scope();
+            return [vec![format!("for (let {var_ts} = {start}; {var_ts} {op} {end}; {var_ts}++) {{")], indent(body), vec!["}".into()]].concat();
+        }
+
+        let iter_ty = self.prove(&f.iterator).unwrap_nullish();
+        let elem_ty = match iter_ty {
+            Ty::List(inner) | Ty::Set(inner) => *inner,
+            Ty::Str => Ty::Str,
+            Ty::Bytes => Ty::Int,
+            Ty::TypedArray(ref t) => if t.starts_with("Float") { Ty::Float } else { Ty::Int },
+            Ty::Map(k, v) => Ty::Tuple(vec![*k, *v]),
+            Ty::Struct(ref s) if self.decls.extern_structs.contains(s) || self.decls.classes.contains(s) => Ty::Any,
+            Ty::Any | Ty::Unknown => Ty::Any,
+            _ => {
+                return vec![self.refuse(f.iterator.span().start(), "for loop", "iterator must be proven to be a list, set, typed array or range")];
+            }
+        };
+        let iter_ts = self.expr(&f.iterator);
+        self.push_scope();
+        let bind_ts = self.declare_for_pat(&f.binding, elem_ty, at);
+        self.loop_depth += 1;
+        let body = self.stmt_block(&f.body);
+        self.loop_depth -= 1;
+        self.pop_scope();
+        [vec![format!("for (const {bind_ts} of {iter_ts}) {{")], indent(body), vec!["}".into()]].concat()
+    }
+
+    fn declare_for_pat(&mut self, pat: &Pat, elem_ty: Ty, at: usize) -> String {
+        match pat.kind() {
+            PatKind::Ident(id) => self.declare(id, elem_ty),
+            PatKind::Tuple(pats) => {
+                let elem_tys = match elem_ty {
+                    Ty::Tuple(ts) => ts,
+                    _ => vec![],
+                };
+                let mut names_out = Vec::new();
+                for (i, p) in pats.iter().enumerate() {
+                    if let Some(id) = p.as_ident() {
+                        if id.lexeme == "_" {
+                            names_out.push(String::new());
+                        } else {
+                            let ty = elem_tys.get(i).cloned().unwrap_or(Ty::Unknown);
+                            names_out.push(self.declare(id, ty));
+                        }
+                    } else {
+                        self.refuse(p.span().start(), "nested for pattern", "use flat tuple names in for loops");
+                    }
+                }
+                format!("[{}]", names_out.join(", "))
+            }
+            _ => self.refuse(at, "for loop pattern", "bind one name or a flat tuple per for loop"),
+        }
+    }
+
+    fn stmt_if(&mut self, i: &If, at: usize) -> Vec<String> {
+        if i.binding.is_some() {
+            return vec![self.refuse(at, "if let", "match on the option: `null => ..`, `x? => ..`")];
+        }
+        let cond = self.expr(&i.condition);
+        let then = self.stmt_block(&i.main_body);
+        let Some(else_expr) = &i.else_expr else {
+            return branch(format!("if ({cond})"), then);
+        };
+        let mut out = [vec![format!("if ({cond}) {{")], indent(then)].concat();
+        match else_expr.kind() {
+            ExprKind::If(nested) => {
+                let rest = self.stmt_if(nested, else_expr.span().start());
+                out.push(format!("}} else {}", rest[0]));
+                out.extend(rest[1..].iter().cloned());
+            }
+            _ => {
+                out.push("} else {".into());
+                out.extend(indent(self.stmt_block(else_expr)));
+                out.push("}".into());
+            }
+        }
+        out
+    }
+
+    pub fn stmt_block(&mut self, e: &Expr) -> Vec<String> {
+        let ExprKind::Block(b) = e.kind() else {
+            return vec![self.refuse(e.span().start(), "branch without braces", "write a block")];
+        };
+        let mut lets_here = BTreeSet::new();
+        for s in &b.body {
+            if let StmtKind::Let(l) = s.kind() {
+                collect_pat_names(&l.left, &mut lets_here);
+            }
+        }
+        self.enclosing_lets.push(lets_here);
+        self.push_scope();
+        let mut out: Vec<String> = b.body.iter().flat_map(|s| self.stmt(s)).collect();
+        if let Some(y) = &b.yielded_expr {
+            let y_at = y.span().start();
+            out.extend(match y.kind() {
+                ExprKind::Return(_) => self.tail(y),
+                ExprKind::Raise(r) => vec![self.emit_raise(r)],
+                ExprKind::If(i) => self.stmt_if(i, y_at),
+                ExprKind::For(f) => self.stmt_for(f, y_at),
+                ExprKind::While(w) => self.stmt_while(w, y_at),
+                ExprKind::Loop(l) => self.stmt_loop(l, y_at),
+                ExprKind::Continue(_) if self.loop_depth > 0 => vec!["continue;".into()],
+                ExprKind::Break(_) if self.loop_depth > 0 => vec!["break;".into()],
+                ExprKind::Absolve(a) => self.stmt_absolve(a),
+                ExprKind::Block(_) => [vec!["{".into()], indent(self.stmt_block(y)), vec!["}".into()]].concat(),
+                ExprKind::Call(c) if matches!(c.left.as_ident().map(|i| i.lexeme.as_str()), Some("js_finally")) && c.arguments.len() == 2 => {
+                    self.stmt_js_finally(&c.arguments[0].value, &c.arguments[1].value)
+                }
+                ExprKind::Call(_) => vec![format!("{};", self.expr(y))],
+                ExprKind::Grouping(g) => vec![format!("{};", self.expr(&g.inner))],
+                other => vec![self.refuse(y_at, format!("{} as a statement", kind_name(other)), "this branch gives a value that nothing reads")],
+            });
+        }
+        self.pop_scope();
+        self.enclosing_lets.pop();
+        out
+    }
+
+    // ------------------------------------------------------ expressions
+
+    pub fn expr(&mut self, e: &Expr) -> String {
+        self.ex(e).0
+    }
+
+    fn expr_arg(&mut self, e: &Expr) -> String {
+        if let ExprKind::Call(c) = e.kind() {
+            if c.left.as_ident().is_some_and(|i| matches!(i.lexeme.as_str(), "js_spread" | "__spread")) && c.arguments.len() == 1 {
+                return format!("...{}", self.expr(&c.arguments[0].value));
+            }
+        }
+        self.expr(e)
+    }
+
+    pub fn wrap(&mut self, e: &Expr, level: u8) -> String {
+        let (text, own) = self.ex(e);
+        if own < level { format!("({text})") } else { text }
+    }
+
+    fn ex(&mut self, e: &Expr) -> (String, u8) {
+        let at = e.span().start();
+        match e.kind() {
+            ExprKind::Grouping(g) => self.ex(&g.inner),
+            ExprKind::Unwrap(u) => {
+                if self.decls.imported.is_empty()
+                    && self.decls.globals.is_empty()
+                    && self.decls.classes.is_empty()
+                    && self.decls.raw_types.is_empty()
+                    && self.decls.private_names.is_empty()
+                {
+                    // the rules subset runs its checks in both languages, so
+                    // `x!` throws on a missing value the way the VM raises;
+                    // a value already proven present needs nothing
+                    // (r[impl lina.union.narrow.path], r[impl lina.eject.twins])
+                    match self.prove(&u.expr) {
+                        Ty::Opt(_) | Ty::Null | Ty::Unknown | Ty::Any | Ty::Json | Ty::Union(_) => {
+                            let what = self.src[u.expr.span().start()..u.expr.span().end()].replace('\\', "\\\\").replace('`', "'");
+                            let inner = self.wrap(&u.expr, P_COALESCE + 1);
+                            (format!("({inner} ?? (() => {{ throw new Error({}); }})())", names::quote(&format!("unwrapped null: `{what}` was null"))), P_PRIMARY)
+                        }
+                        _ => self.ex(&u.expr),
+                    }
+                } else {
+                    (format!("{}!", self.wrap(&u.expr, P_POSTFIX)), P_POSTFIX)
+                }
+            }
+            ExprKind::Literal(lit) => self.literal(lit, at),
+            ExprKind::Propagate(p) => self.ex(&p.expr),
+            ExprKind::Absolve(a) => {
+                let left = self.expr(&a.left);
+                let handler = self.expr(&a.handler);
+                (format!("(() => {{ try {{ return {left}; }} catch {{ return {handler}; }} }})()"), P_POSTFIX)
+            }
+            ExprKind::FString(f) => {
+                let mut text = String::new();
+                let mut has_hole = false;
+                for part in &f.parts {
+                    match part {
+                        FStringPart::Literal(s) => text.push_str(s),
+                        FStringPart::Expr(hole) => {
+                            has_hole = true;
+                            let t = self.prove(hole);
+                            let is_str_enum = matches!(&t, Ty::Enum(n) if self.decls.string_enums.contains_key(n));
+                            if !matches!(t, Ty::Str | Ty::Int) && !is_str_enum {
+                                self.refuse(hole.span().start(), "f-string hole", "only a value proven to be a str or an int prints the same in both languages");
+                            }
+                        }
+                    }
+                }
+                if !has_hole {
+                    return (names::quote(&text), P_PRIMARY);
+                }
+                let mut out = String::from("`");
+                for part in &f.parts {
+                    match part {
+                        FStringPart::Literal(s) => out.push_str(&names::template_text(s)),
+                        FStringPart::Expr(hole) => out.push_str(&format!("${{{}}}", self.expr(hole))),
+                    }
+                }
+                out.push('`');
+                (out, P_PRIMARY)
+            }
+            ExprKind::Ident(i) => {
+                if i.lexeme == "undefined" {
+                    return ("undefined".into(), P_PRIMARY);
+                }
+                if i.lexeme == "self" && self.current_class.is_some() {
+                    return ("this".into(), P_PRIMARY);
+                }
+                if i.lexeme == "super_val" && self.current_class.is_some() {
+                    return ("super".into(), P_PRIMARY);
+                }
+                if self.lookup(&i.lexeme).is_some() {
+                    return (names::camel(&i.lexeme), P_PRIMARY);
+                }
+                if let Some(js_name) = self.decls.globals.get(&i.lexeme) {
+                    return (js_name.clone(), P_PRIMARY);
+                }
+                if let Some(imp) = self.decls.imported.get(&i.lexeme) {
+                    let local_name = imp.local_name.clone();
+                    self.note_value_use(&i.lexeme);
+                    return (local_name, P_PRIMARY);
+                }
+                if self.decls.classes.contains(&i.lexeme) {
+                    return (i.lexeme.clone(), P_PRIMARY);
+                }
+                if self.decls.fns.contains_key(&i.lexeme) || self.decls.consts.contains_key(&i.lexeme) {
+                    let ts = names::camel(&i.lexeme);
+                    if self.in_check {
+                        self.used_fns.insert(ts.clone());
+                    }
+                    return (ts, P_PRIMARY);
+                }
+                if self.closure_depth > 0 && self.has_enclosing_let(&i.lexeme) {
+                    return (names::camel(&i.lexeme), P_PRIMARY);
+                }
+                (self.refuse(at, format!("name `{}`", i.lexeme), "it is not a parameter, a local or a function of this file"), P_PRIMARY)
+            }
+            ExprKind::Unary(u) => match u.op {
+                UnaryOp::Not => (format!("!{}", self.wrap(&u.right, P_UNARY)), P_UNARY),
+                UnaryOp::Negative if {
+                    let rt = self.prove(&u.right).unwrap_nullish();
+                    rt.is_number() || matches!(rt, Ty::Any | Ty::Json | Ty::Unknown | Ty::Union(_))
+                } => {
+                    let inner = self.wrap(&u.right, P_UNARY);
+                    (if inner.starts_with('-') { format!("-({inner})") } else { format!("-{inner}") }, P_UNARY)
+                }
+                UnaryOp::Negative => (self.refuse(at, "unary `-`", "its operand is not proven to be a number"), P_UNARY),
+                UnaryOp::Positive => (self.refuse(at, "unary `+`", "outside the subset"), P_UNARY),
+                UnaryOp::BitwiseNot if {
+                    let rt = self.prove(&u.right).unwrap_nullish();
+                    rt.is_number() || matches!(rt, Ty::Any | Ty::Json | Ty::Unknown | Ty::Union(_))
+                } => (format!("~{}", self.wrap(&u.right, P_UNARY)), P_UNARY),
+                UnaryOp::BitwiseNot => (self.refuse(at, "`~`", "operand must be proven to be a number"), P_UNARY),
+            },
+            ExprKind::Logical(l) => match l.op {
+                LogicalOp::And => (format!("{} && {}", self.wrap(&l.left, P_AND), self.wrap(&l.right, P_AND + 1)), P_AND),
+                LogicalOp::Or => (format!("{} || {}", self.wrap(&l.left, P_OR), self.wrap(&l.right, P_OR + 1)), P_OR),
+            },
+            ExprKind::Coalescence(c) => {
+                let left = match self.bare_lookup(&c.left) {
+                    Some(bare) => bare,
+                    None if matches!(c.left.kind(), ExprKind::Coalescence(_)) => self.expr(&c.left),
+                    None => self.wrap(&c.left, P_AND + 1),
+                };
+                let right = if matches!(c.right.kind(), ExprKind::Coalescence(_)) { self.expr(&c.right) } else { self.wrap(&c.right, P_AND + 1) };
+                (format!("{left} ?? {right}"), P_COALESCE)
+            }
+            ExprKind::Equality(eq) if is_same_test(eq.op) => {
+                let (lt, rt) = (self.prove(&eq.left), self.prove(&eq.right));
+                let is_ref_eq = |t: &Ty| match t.clone().unwrap_nullish() {
+                    Ty::Struct(s) => self.decls.extern_structs.contains(&s) || self.decls.classes.contains(&s),
+                    Ty::Any | Ty::Unknown | Ty::Json => true,
+                    other => other.is_scalar(self.decls),
+                };
+                let ok = lt.is_scalar(self.decls)
+                    || rt.is_scalar(self.decls)
+                    || is_ref_eq(&lt)
+                    || is_ref_eq(&rt);
+                if !ok {
+                    let why = "neither side is proven to be a number, a str, a bool or null, and TypeScript `===` compares objects by identity";
+                    return (self.refuse(at, format!("`{}`", eq.op), why), P_EQUALITY);
+                }
+                // Trap A: a nullish value may be `undefined` (an omitted `#[ts(optional)]` field,
+                // a missing key), and `undefined === null` is false. Against `null`, or between two
+                // nullish values, the loose test treats both alike, as Lina's `null` does.
+                // r[impl lina.eq.null]
+                let nullish = |t: &Ty| matches!(t, Ty::Null | Ty::Opt(_)) || matches!(t, Ty::Union(ps) if ps.contains(&Ty::Null));
+                // A test against the JS `undefined` itself asks which absent value it is
+                // (a table that maps a key to null, against no key at all): keep it strict.
+                let is_undef = |e: &Expr| matches!(e.kind(), ExprKind::Ident(i) if i.lexeme == "undefined");
+                let loose = !(is_undef(&eq.left) || is_undef(&eq.right))
+                    && (matches!(lt, Ty::Null) || matches!(rt, Ty::Null) || (nullish(&lt) && nullish(&rt)));
+                let op = match (eq.op == EqualityOp::Equal, loose) {
+                    (true, false) => "===",
+                    (false, false) => "!==",
+                    (true, true) => "==",
+                    (false, true) => "!=",
+                };
+                let left = self.same_side(&eq.left, &eq.right);
+                let right = self.same_side(&eq.right, &eq.left);
+                (format!("{left} {op} {right}"), P_EQUALITY)
+            }
+            ExprKind::Equality(eq) => {
+                let (lt, rt) = (self.prove(&eq.left).unwrap_nullish(), self.prove(&eq.right).unwrap_nullish());
+                let ok = (lt.is_number() || matches!(lt, Ty::Any | Ty::Unknown | Ty::Union(_)))
+                    && (rt.is_number() || matches!(rt, Ty::Any | Ty::Unknown | Ty::Union(_)));
+                if !ok {
+                    return (self.refuse(at, format!("`{}`", eq.op), "both sides must be proven numbers; strings order differently in the two languages"), P_RELATIONAL);
+                }
+                (format!("{} {} {}", self.wrap(&eq.left, P_RELATIONAL + 1), eq.op, self.wrap(&eq.right, P_RELATIONAL + 1)), P_RELATIONAL)
+            }
+            ExprKind::Evaluation(ev) => {
+                let (l, r) = (self.prove(&ev.left).unwrap_nullish(), self.prove(&ev.right).unwrap_nullish());
+                let numbers = (l.is_number() || matches!(l, Ty::Any | Ty::Json | Ty::Unknown | Ty::Union(_)))
+                    && (r.is_number() || matches!(r, Ty::Any | Ty::Json | Ty::Unknown | Ty::Union(_)));
+                let strings = (l.is_str(self.decls) || matches!(l, Ty::Any | Ty::Json | Ty::Unknown | Ty::Union(_)))
+                    && (r.is_str(self.decls) || matches!(r, Ty::Any | Ty::Json | Ty::Unknown | Ty::Union(_)))
+                    && (l.is_str(self.decls) || r.is_str(self.decls));
+                let ints = l == Ty::Int && r == Ty::Int;
+                let (op, level, proven) = match ev.op {
+                    EvaluationOp::Plus => ("+", P_ADDITIVE, numbers || strings),
+                    EvaluationOp::Minus => ("-", P_ADDITIVE, numbers),
+                    EvaluationOp::Multiply => ("*", P_MULTIPLICATIVE, numbers),
+                    EvaluationOp::Divide => ("/", P_MULTIPLICATIVE, numbers),
+                    EvaluationOp::Modulo => ("%", P_MULTIPLICATIVE, numbers),
+                    EvaluationOp::Div | EvaluationOp::Obelus => ("/", P_MULTIPLICATIVE, ints),
+                    EvaluationOp::Pow => ("**", P_UNARY, numbers),
+                    EvaluationOp::And => ("&", P_EQUALITY - 1, numbers),
+                    EvaluationOp::Xor => ("^", P_EQUALITY - 2, numbers),
+                    EvaluationOp::Or => ("|", P_EQUALITY - 3, numbers),
+                    EvaluationOp::BitShiftLeft => ("<<", P_RELATIONAL + 1, numbers),
+                    EvaluationOp::BitShiftRight => (">>", P_RELATIONAL + 1, numbers),
+                    other => return (self.refuse(at, format!("operator `{other}`"), "outside the subset"), P_PRIMARY),
+                };
+                if !proven {
+                    let why = match ev.op {
+                        EvaluationOp::Modulo | EvaluationOp::Div | EvaluationOp::Obelus => "both sides must be proven ints",
+                        EvaluationOp::Plus => "both sides must be proven numbers, or both proven strs; `+` on a list means something else in each language",
+                        _ => "both sides must be proven numbers",
+                    };
+                    return (self.refuse(at, format!("operator `{}`", ev.op), why), level);
+                }
+                let text = format!("{} {op} {}", self.wrap(&ev.left, level), self.wrap(&ev.right, level + 1));
+                if matches!(ev.op, EvaluationOp::Div | EvaluationOp::Obelus) { (format!("Math.trunc({text})"), P_POSTFIX) } else { (text, level) }
+            }
+            ExprKind::If(i) => {
+                if i.binding.is_some() {
+                    return (self.refuse(at, "if let", "match on the option: `null => ..`, `x? => ..`"), P_TERNARY);
+                }
+                if let (Some(a), Some(b)) = (yielded(&i.main_body), i.else_expr.as_ref().and_then(yielded)) {
+                    let cond = self.wrap(&i.condition, P_OR);
+                    return (format!("{cond} ? {} : {}", self.wrap(a, P_COALESCE), self.wrap(b, P_TERNARY)), P_TERNARY);
+                }
+                let body = self.tail(e);
+                if expr_has_await(e) {
+                    (format!("(await (async () => {{\n{}\n}})())", indent(body).join("\n")), P_PRIMARY)
+                } else {
+                    (format!("(() => {{\n{}\n}})()", indent(body).join("\n")), P_POSTFIX)
+                }
+            }
+            ExprKind::Block(b) if b.body.is_empty() && b.yielded_expr.is_some() => self.ex(b.yielded_expr.as_ref().unwrap()),
+            ExprKind::Block(_) => {
+                // The IIFE body is a JavaScript scope of its own: its lets
+                // may reuse names a sibling block used.
+                self.push_scope();
+                let body = self.tail(e);
+                if let ExprKind::Block(b) = e.kind() {
+                    if let Some(y) = &b.yielded_expr {
+                        let ty = self.prove(y);
+                        self.block_tys.insert(e.span().start(), ty);
+                    }
+                }
+                self.pop_scope();
+                if expr_has_await(e) {
+                    (format!("(await (async () => {{\n{}\n}})())", indent(body).join("\n")), P_PRIMARY)
+                } else {
+                    (format!("(() => {{\n{}\n}})()", indent(body).join("\n")), P_POSTFIX)
+                }
+            }
+            ExprKind::Match(m) => match self.value_match(m, at) {
+                Some(ts) => (ts, P_TERNARY),
+                None => (self.refuse(at, "match where a value is needed", "make it the last expression of a fn"), P_PRIMARY),
+            },
+            ExprKind::Closure(c) => (self.closure(c, None), P_TERNARY),
+            ExprKind::Call(call) => self.call(call, at),
+            ExprKind::Access(access) => self.access(access, at),
+            other => (self.refuse(at, kind_name(other), "outside the subset"), P_PRIMARY),
+        }
+    }
+
+    fn same_side(&mut self, side: &Expr, other: &Expr) -> String {
+        match self.bare_lookup(side).filter(|_| is_value_literal(other)) {
+            Some(bare) => bare,
+            None => self.wrap(side, P_RELATIONAL),
+        }
+    }
+
+    fn bare_lookup(&mut self, e: &Expr) -> Option<String> {
+        match e.kind() {
+            ExprKind::Access(Access::Square { left, key, kind: AccessKind::Direct }) if matches!(self.prove(left), Ty::Dict(_)) => {
+                Some(self.dict_get(left, key))
+            }
+            ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Direct }) => {
+                let field = right.as_ident()?;
+                if let Ty::Struct(s) = self.prove(left) {
+                    if self.decls.optional_fields.get(&s).is_some_and(|set| set.contains(&field.lexeme)) {
+                        return Some(format!("{}.{}", self.wrap(left, P_POSTFIX), field.lexeme));
+                    }
+                }
+                None
+            }
+            ExprKind::Call(c) => {
+                let ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Direct }) = c.left.kind() else {
+                    return None;
+                };
+                if right.as_ident().is_some_and(|i| i.lexeme == "get")
+                    && matches!(self.prove(left), Ty::List(_) | Ty::Bytes)
+                    && c.arguments.len() == 1
+                {
+                    let r = self.wrap(left, P_POSTFIX);
+                    let idx = self.expr(&c.arguments[0].value);
+                    return Some(format!("{r}[{idx}]"));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn dict_get(&mut self, left: &Expr, key: &Expr) -> String {
+        const EVERY_OBJECT_HAS: &[&str] = &[
+            "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__", "__proto__", "constructor",
+            "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf",
+        ];
+        let dict = self.wrap(left, P_POSTFIX);
+        match key.kind() {
+            ExprKind::Literal(Literal::String(k)) if EVERY_OBJECT_HAS.contains(&k.as_str()) => {
+                self.refuse(key.span().start(), format!("dict key `{k}`"), "every TypeScript object has a member of that name, so a missing key would not read as missing")
+            }
+            ExprKind::Literal(Literal::String(k)) if names::is_ident(k) => format!("{dict}.{k}"),
+            ExprKind::Literal(Literal::String(k)) => format!("{dict}[{}]", names::quote(k)),
+            _ => self.refuse(key.span().start(), "computed dict key", "it could name a member every TypeScript object has (`constructor`); look up a string literal or use `.get(key)`"),
+        }
+    }
+
+    fn literal(&mut self, lit: &Literal, at: usize) -> (String, u8) {
+        let text = match lit {
+            Literal::True => "true".into(),
+            Literal::False => "false".into(),
+            Literal::Null => "null".into(),
+            Literal::String(s) => names::quote(s),
+            Literal::Int(n) if n.unsigned_abs() <= (1 << 53) => n.to_string(),
+            Literal::Int(_) => self.refuse(at, "int literal past 2^53", "a TypeScript number cannot hold it exactly"),
+            Literal::Float(f) if f.is_finite() => f.to_string(),
+            Literal::Float(_) => self.refuse(at, "float literal that is not finite", "outside the subset"),
+            Literal::Array(items) => {
+                let rendered: Vec<String> = items.iter().map(|i| self.expr_arg(i)).collect();
+                let one_line = format!("[{}]", rendered.join(", "));
+                if rendered.len() > 6 && one_line.len() > 140 && !self.in_check {
+                    format!("[\n    {},\n]", rendered.join(",\n    "))
+                } else {
+                    one_line
+                }
+            }
+            Literal::Tuple(items) => format!("[{}]", items.iter().map(|i| self.expr(i)).collect::<Vec<_>>().join(", ")),
+            Literal::Record(fields) => {
+                let fields: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| {
+                        if let ExprKind::Call(c) = v.kind()
+                            && c.left.as_ident().is_some_and(|i| matches!(i.lexeme.as_str(), "__spread" | "js_spread"))
+                            && c.arguments.len() == 1
+                        {
+                            format!("...{}", self.expr(&c.arguments[0].value))
+                        } else {
+                            self.field(&k.lexeme, v)
+                        }
+                    })
+                    .collect();
+                braces(fields)
+            }
+            Literal::Struct(s) => {
+                let mut fields = Vec::new();
+                if let Some(base) = &s.base {
+                    fields.push(format!("...{}", self.expr(base)));
+                }
+                let mut is_class_ctor: Option<String> = None;
+                let struct_name = self.path_name(&s.name).filter(|n| self.decls.structs.contains_key(n));
+                let declared: Vec<String> = match s.name.kind() {
+                    _ if struct_name.is_some() => {
+                        let n = struct_name.clone().unwrap_or_default();
+                        self.note_type_use(&n);
+                        if self.decls.classes.contains(&n) && s.base.is_none() {
+                            self.note_value_use(&n);
+                            is_class_ctor = Some(n.clone());
+                        }
+                        self.decls.structs[&n].fields.iter().filter_map(field_name).map(str::to_string).collect()
+                    }
+                    ExprKind::Access(Access::DoubleColon { left, right }) => {
+                        let enum_path = self.path_name(left);
+                        let member = enum_path.as_deref().and_then(|e| self.decls.member(e, &right.lexeme));
+                        let Some(Member::Struct(members)) = member else {
+                            return (self.refuse(at, "struct literal", "its name is not a record variant of an enum in this file"), P_PRIMARY);
+                        };
+                        let (tag_field, tag_val) = if let Some(e) = enum_path.as_deref() {
+                            self.note_type_use(e);
+                            (self.decls.enum_tag_field(e).to_string(), self.decls.enum_tag_value(e, &right.lexeme))
+                        } else {
+                            ("tag".to_string(), right.lexeme.clone())
+                        };
+                        fields.push(format!("{tag_field}: {}", names::quote(&tag_val)));
+                        members.iter().filter_map(field_name).map(str::to_string).collect()
+                    }
+                    _ => return (self.refuse(at, "struct literal", "its name is not a struct of this file"), P_PRIMARY),
+                };
+                let struct_name_opt = struct_name.as_deref();
+                for (key, value) in &s.fields {
+                    match key {
+                        FieldKey::Ident(k) if declared.iter().any(|d| d == &k.lexeme) => {
+                            let omit = struct_name_opt
+                                .and_then(|sn| self.decls.optional_fields.get(sn))
+                                .is_some_and(|set| set.contains(&k.lexeme))
+                                && matches!(value.kind(), ExprKind::Literal(Literal::Null));
+                            if !omit {
+                                let ts_k = struct_name_opt
+                                    .and_then(|sn| self.decls.renamed_fields.get(sn))
+                                    .and_then(|m| m.get(&k.lexeme))
+                                    .map(String::as_str)
+                                    .unwrap_or(&k.lexeme);
+                                fields.push(self.field(ts_k, value));
+                            }
+                        }
+                        FieldKey::Ident(k) => drop(self.refuse(k.span().start(), format!("field `{}`", k.lexeme), "the type does not declare it")),
+                        FieldKey::Int(_) => drop(self.refuse(value.span().start(), "numbered field", "name the fields")),
+                    }
+                }
+                let obj = braces(fields);
+                if let Some(cls) = is_class_ctor {
+                    if self.in_check {
+                        self.used_fns.insert(cls.clone());
+                    }
+                    format!("new {}({obj})", crate::ty::ts_path(&cls, false))
+                } else {
+                    obj
+                }
+            }
+            Literal::Hex(h) => format!("0x{h}"),
+            Literal::Unit => "undefined".into(),
+        };
+        (text, P_PRIMARY)
+    }
+
+    fn field(&mut self, key: &str, value: &Expr) -> String {
+        if key == "__proto__" {
+            return self.refuse(value.span().start(), "key `__proto__`", "in a TypeScript object literal it sets the prototype and makes no key");
+        }
+        if let ExprKind::Call(c) = value.kind() {
+            if let Some(id) = c.left.as_ident() {
+                if id.lexeme == "js_computed" && c.arguments.len() == 2 {
+                    return format!("[{}]: {}", self.expr(&c.arguments[0].value), self.expr(&c.arguments[1].value));
+                }
+                if id.lexeme == "js_getter" && c.arguments.len() == 1 {
+                    if let ExprKind::Closure(cl) = c.arguments[0].value.kind() {
+                        let body = self.tail(&cl.body);
+                        return format!("get {}() {{\n{}\n}}", names::key(key), indent(body).join("\n"));
+                    }
+                }
+                if id.lexeme == "js_setter" && c.arguments.len() == 1 {
+                    if let ExprKind::Closure(cl) = c.arguments[0].value.kind() {
+                        self.push_scope();
+                        let p_ts = cl.parameters.first().and_then(|p| p.left.as_ident()).map(|id| {
+                            let ty = cl.parameters[0].annotation.as_ref().map_or(Ty::Any, |a| self.decls.ty(a));
+                            let note = cl.parameters[0].annotation.as_ref().map(|a| format!(": {}", self.ts_type(a, id.span().start()))).unwrap_or_default();
+                            format!("{}{note}", self.declare(id, ty))
+                        }).unwrap_or_else(|| "v".into());
+                        let body = self.stmt_block(&cl.body);
+                        self.pop_scope();
+                        return format!("set {}({p_ts}) {{\n{}\n}}", names::key(key), indent(body).join("\n"));
+                    }
+                }
+            }
+        }
+        let text = self.expr(value);
+        let bare = matches!(value.kind(), ExprKind::Ident(_)) && text == key;
+        if bare { text } else { format!("{}: {text}", names::key(key)) }
+    }
+
+    fn closure(&mut self, c: &Closure, first: Option<Ty>) -> String {
+        self.closure_with_ret(c, first, None)
+    }
+
+    fn closure_with_ret(&mut self, c: &Closure, first: Option<Ty>, ret_override: Option<&str>) -> String {
+        let prev_mut = std::mem::take(&mut self.mutated);
+        collect_mutated(&c.body, &mut self.mutated);
+        self.push_scope();
+        self.closure_depth += 1;
+        let mut params = Vec::new();
+        for (i, p) in c.parameters.iter().enumerate() {
+            let p_at = p.left.span().start();
+            let Some(name) = p.left.as_ident() else {
+                self.refuse(p_at, "closure parameter pattern", "bind one name per parameter");
+                continue;
+            };
+            let (ty, note) = match &p.annotation {
+                Some(a) => (self.decls.ty(a), format!(": {}", self.ts_type(a, p_at))),
+                None => (first.clone().filter(|_| i == 0).unwrap_or(Ty::Unknown), String::new()),
+            };
+            let (is_rest_name, is_opt_name, stripped) = if let Some(s) = name.lexeme.strip_prefix("__rest_") {
+                (true, false, Some(s.to_string()))
+            } else if let Some(s) = name.lexeme.strip_prefix("__opt_") {
+                (false, true, Some(s.to_string()))
+            } else {
+                (false, false, None)
+            };
+            let is_rest = p.rest || is_rest_name || p.right.as_ref().is_some_and(|d| {
+                matches!(d.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_rest") && c.arguments.is_empty())
+            });
+            let is_opt_undef = !is_rest && (p.optional || is_opt_name || p.right.as_ref().is_some_and(|d| {
+                matches!(d.kind(), ExprKind::Ident(i) if i.lexeme == "undefined")
+                    || matches!(d.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_undef") && c.arguments.is_empty())
+            }));
+            let ts = if let Some(s) = stripped {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.vars.insert(s.clone(), ty.clone());
+                }
+                self.declare(name, ty);
+                names::camel(&s)
+            } else {
+                self.declare(name, ty)
+            };
+            if is_rest {
+                params.push(format!("...{ts}{note}"));
+            } else if is_opt_undef {
+                params.push(format!("{ts}?{note}"));
+            } else {
+                let def = p.right.as_ref().map(|d| format!(" = {}", self.expr(d))).unwrap_or_default();
+                params.push(format!("{ts}{note}{def}"));
+            }
+        }
+        let ret = if let Some(ro) = ret_override {
+            for tok in ro.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
+                if !tok.is_empty() {
+                    self.note_type_use(tok);
+                }
+            }
+            format!(": {ro}")
+        } else {
+            c.return_type.as_ref().map_or(String::new(), |a| format!(": {}", self.ts_type(a, c.body.span().start())))
+        };
+        let head = format!("({}){ret} =>", params.join(", "));
+        let out = match yielded(&c.body) {
+            Some(value)
+                if !matches!(
+                    value.kind(),
+                    ExprKind::Match(_)
+                        | ExprKind::For(_)
+                        | ExprKind::While(_)
+                        | ExprKind::Loop(_)
+                        | ExprKind::If(_)
+                        | ExprKind::Absolve(_)
+                        | ExprKind::Raise(_)
+                        | ExprKind::Return(_)
+                ) =>
+            {
+                if let ExprKind::Call(call) = value.kind() {
+                    if let ExprKind::Ident(i) = call.left.kind() {
+                        if self.decls.local_names.contains(&i.lexeme)
+                            && !self.decls.async_fns.contains(&i.lexeme)
+                            && self.decls.fns.get(&i.lexeme).is_some_and(|f| matches!(f.return_type, Some(parse::components::Annotation::Unit)))
+                        {
+                            let text = self.expr(value);
+                            self.closure_depth -= 1;
+                            self.pop_scope();
+                            self.mutated = prev_mut;
+                            return format!("{head} void {text}");
+                        }
+                    }
+                }
+                let text = self.wrap(value, P_TERNARY);
+                if text.starts_with('{') { format!("{head} ({text})") } else { format!("{head} {text}") }
+            }
+            _ => match c.body.kind() {
+                ExprKind::Block(b) if b.yielded_expr.is_none() => {
+                    [vec![format!("{head} {{")], indent(self.stmt_block(&c.body)), vec!["}".into()]].concat().join("\n")
+                }
+                _ => [vec![format!("{head} {{")], indent(self.tail(&c.body)), vec!["}".into()]].concat().join("\n"),
+            },
+        };
+        self.closure_depth -= 1;
+        self.pop_scope();
+        self.mutated = prev_mut;
+        out
+    }
+
+    /// `f"{v:spec}"`, lowered by the parser to `__fmt_spec(v, "spec")`, as one JS expression
+    /// that writes what Lina's `fmt::spec` writes. The spec grammar is
+    /// `[[fill]align][+][0][width][,][.precision][type]`; a float without a precision (or `e`,
+    /// `f`, `%`) prints differently in the two languages and is refused.
+    // r[impl lina.fstring.spec]
+    fn fmt_spec(&mut self, at: usize, v: &Expr, spec: &str) -> (String, u8) {
+        let Some(sp) = FmtSpec::parse(spec) else {
+            return (self.refuse(at, format!("format spec `{spec}`"), "it does not read as `[[fill]align][+][0][width][,][.precision][type]`"), P_PRIMARY);
+        };
+        let ty = self.prove(v);
+        let vw = self.wrap(v, P_POSTFIX);
+        let numeric = ty.is_number();
+        let text = match (&ty, sp.kind, sp.precision) {
+            (Ty::Str, None, None) => self.expr(v),
+            (Ty::Str, None, Some(p)) => format!("{vw}.slice(0, {p})"),
+            (Ty::Int, Some(k @ ('x' | 'X' | 'b' | 'o')), None) => {
+                let radix = match k {
+                    'b' => 2,
+                    'o' => 8,
+                    _ => 16,
+                };
+                if k == 'X' { format!("{vw}.toString(16).toUpperCase()") } else { format!("{vw}.toString({radix})") }
+            }
+            (_, Some('%'), p) if numeric => format!("({} * 100).toFixed({}) + '%'", self.wrap(v, P_MULTIPLICATIVE), p.unwrap_or(0)),
+            (_, Some('e'), p) if numeric => format!("{vw}.toExponential({}).replace('e+', 'e')", p.unwrap_or(6)),
+            (_, Some('f'), p) if numeric => format!("{vw}.toFixed({})", p.unwrap_or(6)),
+            (_, None, Some(p)) if numeric => format!("{vw}.toFixed({p})"),
+            (Ty::Int, None, None) => format!("String({})", self.expr(v)),
+            _ => {
+                let why = "only a str, an int, or a number with a precision prints the same in both languages";
+                return (self.refuse(v.span().start(), format!("format spec `{spec}`"), why), P_PRIMARY);
+            }
+        };
+        let text = if sp.group && numeric { format!("{text}.replace(/^(-?)(\\d+)/, (_, s, d) => s + d.replace(/\\B(?=(\\d{{3}})+$)/g, ','))") } else { text };
+        let text = if sp.plus && numeric { format!("((__t) => __t.startsWith('-') ? __t : '+' + __t)({text})") } else { text };
+        if sp.width == 0 {
+            return (text, P_POSTFIX);
+        }
+        let w = sp.width;
+        let fill = names::quote(&sp.fill.unwrap_or(' ').to_string());
+        let out = if sp.zero && numeric && sp.align.is_none() {
+            format!("{text}.replace(/^([+-]?)(.*)$/, (_, s, d) => s + d.padStart({w} - s.length, '0'))")
+        } else {
+            match sp.align.unwrap_or(if numeric { '>' } else { '<' }) {
+                '<' => format!("{text}.padEnd({w}, {fill})"),
+                '^' => format!("((__t, __g = Math.max(0, {w} - __t.length)) => {fill}.repeat(__g >> 1) + __t + {fill}.repeat(__g - (__g >> 1)))({text})"),
+                _ => format!("{text}.padStart({w}, {fill})"),
+            }
+        };
+        (out, P_POSTFIX)
+    }
+
+    fn call(&mut self, call: &Call, at: usize) -> (String, u8) {
+        if let Some(named) = call.arguments.iter().find_map(|a| a.name.as_ref()) {
+            return (self.refuse(named.span().start(), "named argument", "pass arguments in order"), P_POSTFIX);
+        }
+        match call.left.kind() {
+            ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Direct }) if right.as_ident().is_some() => {
+                self.method(left, right.as_ident().unwrap(), &call.arguments)
+            }
+            ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Option }) if right.as_ident().is_some() => {
+                if matches!(self.prove(left), Ty::Opt(ref inner) if matches!(**inner, Ty::Int | Ty::Float | Ty::Bool)) {
+                    return (self.refuse(at, "option chain `?.`", "a missing value is undefined in TypeScript and null in Nina; match on the option"), P_POSTFIX);
+                }
+                let m = right.as_ident().unwrap();
+                let recv = self.wrap(left, P_POSTFIX);
+                let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
+                let ts_m = match m.lexeme.as_str() {
+                    "starts_with" => "startsWith",
+                    "ends_with" => "endsWith",
+                    "slice_from" => "slice",
+                    "to_lower" => "toLowerCase",
+                    "to_upper" => "toUpperCase",
+                    other => other,
+                };
+                (format!("{recv}?.{ts_m}({})", args.join(", ")), P_POSTFIX)
+            }
+            ExprKind::Access(Access::DoubleColon { left, right }) => {
+                if left.as_ident().is_some_and(|i| i.lexeme == "dict") && right.lexeme == "new" && call.arguments.is_empty() {
+                    return ("{}".into(), P_PRIMARY);
+                }
+                // `k::f(x)` from `use "kit" as k;` (r[impl lina.use.page.as])
+                if let Some(q) = self.path_name(&call.left).filter(|q| q.contains("::") && self.decls.fns.contains_key(q)) {
+                    self.note_value_use(&q);
+                    let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
+                    let callee = crate::ty::ts_path(&q, true);
+                    return (format!("{callee}({})", args.join(", ")), P_POSTFIX);
+                }
+                if let Some(cls) = left.as_ident() {
+                    if right.lexeme == "new" {
+                        let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
+                        if self.decls.classes.contains(&cls.lexeme) {
+                            self.note_value_use(&cls.lexeme);
+                            if self.in_check {
+                                self.used_fns.insert(cls.lexeme.clone());
+                            }
+                            return (format!("new {}({})", cls.lexeme, args.join(", ")), P_POSTFIX);
+                        }
+                        if let Some(js_cls) = self.decls.globals.get(&cls.lexeme) {
+                            return (format!("new {js_cls}({})", args.join(", ")), P_POSTFIX);
+                        }
+                        if is_builtin_js_class(&cls.lexeme) {
+                            return (format!("new {}({})", cls.lexeme, args.join(", ")), P_POSTFIX);
+                        }
+                        if let Some(imp) = self.decls.imported.get(&cls.lexeme) {
+                            let local_name = imp.local_name.clone();
+                            self.note_value_use(&cls.lexeme);
+                            return (format!("new {local_name}({})", args.join(", ")), P_POSTFIX);
+                        }
+                        if self.lookup(&cls.lexeme).is_some() || self.decls.consts.contains_key(&cls.lexeme) || self.decls.fns.contains_key(&cls.lexeme) {
+                            return (format!("new {}({})", names::camel(&cls.lexeme), args.join(", ")), P_POSTFIX);
+                        }
+                    } else if self.decls.classes.contains(&cls.lexeme)
+                        || self.decls.globals.contains_key(&cls.lexeme)
+                        || self.decls.imported.contains_key(&cls.lexeme)
+                    {
+                        let receiver = if let Some(js_cls) = self.decls.globals.get(&cls.lexeme) {
+                            js_cls.clone()
+                        } else if let Some(imp) = self.decls.imported.get(&cls.lexeme) {
+                            let n = imp.ts_name.clone();
+                            self.note_value_use(&cls.lexeme);
+                            n
+                        } else {
+                            cls.lexeme.clone()
+                        };
+                        let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
+                        let meth = if self.decls.globals.contains_key(&cls.lexeme) {
+                            right.lexeme.clone()
+                        } else {
+                            names::camel(&right.lexeme)
+                        };
+                        return (format!("{receiver}.{meth}({})", args.join(", ")), P_POSTFIX);
+                    }
+                }
+                // `E::parse(s)` on a data-free enum (r[impl lina.enum.text], r[impl lina.eject.twins])
+                if right.lexeme == "parse" && call.arguments.len() == 1 {
+                    if let Some(en) = self.path_name(left) {
+                        if let Some(out) = self.enum_parse(&en, &call.arguments[0].value) {
+                            return (out, P_POSTFIX);
+                        }
+                    }
+                }
+                let enum_path = self.path_name(left);
+                let member = enum_path.as_deref().and_then(|e| self.decls.member(e, &right.lexeme));
+                let keys: Vec<String> = match member {
+                    Some(Member::Tuple(payload)) => (0..payload.len()).map(|i| format!("_{i}")).collect(),
+                    Some(Member::Struct(fields)) => fields.iter().filter_map(field_name).map(str::to_string).collect(),
+                    None => return (self.refuse(at, "call through `::`", "it does not name a variant of an enum in this file"), P_POSTFIX),
+                };
+                let (tag_field, tag_val) = if let Some(e) = enum_path.as_deref() {
+                    self.note_type_use(e);
+                    (self.decls.enum_tag_field(e).to_string(), self.decls.enum_tag_value(e, &right.lexeme))
+                } else {
+                    ("tag".to_string(), right.lexeme.clone())
+                };
+                let tag = format!("{tag_field}: {}", names::quote(&tag_val));
+                (self.positional(Some(tag), &keys, &call.arguments, at), P_PRIMARY)
+            }
+            ExprKind::Ident(i)
+                if self.lookup(&i.lexeme).is_none()
+                    && self.decls.structs.contains_key(&i.lexeme)
+                    && !self.decls.extern_structs.contains(&i.lexeme) =>
+            {
+                self.note_type_use(&i.lexeme);
+                let keys: Vec<String> = self.decls.structs[&i.lexeme].fields.iter().filter_map(field_name).map(str::to_string).collect();
+                let obj = self.positional(None, &keys, &call.arguments, at);
+                if self.decls.classes.contains(&i.lexeme) {
+                    self.note_value_use(&i.lexeme);
+                    if self.in_check {
+                        self.used_fns.insert(i.lexeme.clone());
+                    }
+                    (format!("new {}({obj})", i.lexeme), P_PRIMARY)
+                } else {
+                    (obj, P_PRIMARY)
+                }
+            }
+            ExprKind::Ident(i) => {
+                // Builtin bridge helpers
+                match i.lexeme.as_str() {
+                    "await_js" | "__await" if call.arguments.len() == 1 => {
+                        return (format!("(await {})", self.wrap(&call.arguments[0].value, P_UNARY)), P_PRIMARY);
+                    }
+                    "__opt_call" if !call.arguments.is_empty() => {
+                        let callee = self.wrap(&call.arguments[0].value, P_POSTFIX);
+                        let rest: Vec<String> = call.arguments[1..].iter().map(|a| self.expr_arg(&a.value)).collect();
+                        return (format!("{callee}?.({})", rest.join(", ")), P_POSTFIX);
+                    }
+                    "__op_quot_rem" | "quot_rem" if call.arguments.len() == 2 => {
+                        let a = self.wrap(&call.arguments[0].value, P_MULTIPLICATIVE);
+                        let b = self.wrap(&call.arguments[1].value, P_MULTIPLICATIVE + 1);
+                        return (format!("[Math.trunc({a} / {b}), {a} % {b}]"), P_PRIMARY);
+                    }
+                    "__lit_re" if call.arguments.len() == 1 => {
+                        if let ExprKind::Literal(Literal::String(raw)) = call.arguments[0].value.kind() {
+                            if let Some(rest) = raw.strip_prefix('/')
+                                && let Some(slash) = rest.rfind('/')
+                            {
+                                let pat = &rest[..slash];
+                                let flags = &rest[slash + 1..];
+                                if flags.chars().all(|c| matches!(c, 'g' | 'i' | 'm' | 's' | 'u' | 'y' | 'd' | 'v')) {
+                                    if flags.is_empty() {
+                                        return (format!("new RegExp({})", names::quote(pat)), P_POSTFIX);
+                                    }
+                                    return (format!("new RegExp({}, {})", names::quote(pat), names::quote(flags)), P_POSTFIX);
+                                }
+                            }
+                            return (format!("new RegExp({})", names::quote(raw)), P_POSTFIX);
+                        }
+                        return (format!("new RegExp({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "__fmt_spec" if call.arguments.len() == 2 => {
+                        let ExprKind::Literal(Literal::String(spec)) = call.arguments[1].value.kind() else {
+                            return (self.refuse(at, "`fmt::spec`", "the spec must be written in the f-string"), P_PRIMARY);
+                        };
+                        let spec = spec.clone();
+                        return self.fmt_spec(at, &call.arguments[0].value, &spec);
+                    }
+                    "json_parse" if call.arguments.len() == 1 => {
+                        return (format!("JSON.parse({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "json_stringify" if call.arguments.len() == 1 => {
+                        return (format!("JSON.stringify({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "json_is_arr" if call.arguments.len() == 1 => {
+                        return (format!("Array.isArray({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "json_is_obj" if call.arguments.len() == 1 => {
+                        let v = self.expr(&call.arguments[0].value);
+                        return (format!("(typeof {v} === 'object' && {v} !== null && !Array.isArray({v}))"), P_PRIMARY);
+                    }
+                    "json_is_str" if call.arguments.len() == 1 => {
+                        return (format!("(typeof {} === 'string')", self.expr(&call.arguments[0].value)), P_PRIMARY);
+                    }
+                    "json_is_num" if call.arguments.len() == 1 => {
+                        return (format!("(typeof {} === 'number')", self.expr(&call.arguments[0].value)), P_PRIMARY);
+                    }
+                    "json_is_bool" if call.arguments.len() == 1 => {
+                        return (format!("(typeof {} === 'boolean')", self.expr(&call.arguments[0].value)), P_PRIMARY);
+                    }
+                    "json_as_str" if call.arguments.len() == 1 => {
+                        let v = self.expr(&call.arguments[0].value);
+                        return (format!("(typeof {v} === 'string' ? {v} : null)"), P_PRIMARY);
+                    }
+                    "json_as_num" if call.arguments.len() == 1 => {
+                        let v = self.expr(&call.arguments[0].value);
+                        return (format!("(typeof {v} === 'number' ? {v} : null)"), P_PRIMARY);
+                    }
+                    "json_as_bool" if call.arguments.len() == 1 => {
+                        let v = self.expr(&call.arguments[0].value);
+                        return (format!("(typeof {v} === 'boolean' ? {v} : null)"), P_PRIMARY);
+                    }
+                    "json_as_arr" if call.arguments.len() == 1 => {
+                        let v = self.expr(&call.arguments[0].value);
+                        return (format!("(Array.isArray({v}) ? {v} : null)"), P_PRIMARY);
+                    }
+                    "json_as_obj" if call.arguments.len() == 1 => {
+                        let v = self.expr(&call.arguments[0].value);
+                        return (format!("(typeof {v} === 'object' && {v} !== null && !Array.isArray({v}) ? ({v} as Record<string, unknown>) : null)"), P_PRIMARY);
+                    }
+                    "json_field" if call.arguments.len() == 2 => {
+                        let v = self.expr(&call.arguments[0].value);
+                        let k = self.expr(&call.arguments[1].value);
+                        return (format!("(typeof {v} === 'object' && {v} !== null && Object.hasOwn({v}, {k}) ? ({v} as Record<string, unknown>)[{k}] : null)"), P_PRIMARY);
+                    }
+                    "re_new" if (1..=2).contains(&call.arguments.len()) => {
+                        let pat = self.expr(&call.arguments[0].value);
+                        if let Some(flags) = call.arguments.get(1) {
+                            return (format!("new RegExp({pat}, {})", self.expr(&flags.value)), P_POSTFIX);
+                        }
+                        return (format!("new RegExp({pat})"), P_POSTFIX);
+                    }
+                    "re_test" if call.arguments.len() == 2 => {
+                        let pat = self.expr(&call.arguments[0].value);
+                        let s = self.expr(&call.arguments[1].value);
+                        return (format!("new RegExp({pat}).test({s})"), P_POSTFIX);
+                    }
+                    "re_exec" if call.arguments.len() == 2 => {
+                        let pat = self.expr(&call.arguments[0].value);
+                        let s = self.expr(&call.arguments[1].value);
+                        return (format!("((__m) => __m ? Array.from(__m, (x) => x ?? '') : null)(new RegExp({pat}).exec({s}))"), P_POSTFIX);
+                    }
+                    "re_replace" if call.arguments.len() == 3 => {
+                        let s = self.wrap(&call.arguments[0].value, P_POSTFIX);
+                        let pat = self.expr(&call.arguments[1].value);
+                        let repl = self.expr(&call.arguments[2].value);
+                        return (format!("{s}.replace(new RegExp({pat}, 'g'), {repl})"), P_POSTFIX);
+                    }
+                    "encode_uri_component" if call.arguments.len() == 1 => {
+                        return (format!("encodeURIComponent({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "decode_uri_component" if call.arguments.len() == 1 => {
+                        return (format!("decodeURIComponent({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "date_now" if call.arguments.is_empty() => {
+                        return ("Date.now()".into(), P_POSTFIX);
+                    }
+                    "map_new" if call.arguments.is_empty() => {
+                        return ("new Map()".into(), P_POSTFIX);
+                    }
+                    "map_of" if call.arguments.len() == 1 => {
+                        return (format!("new Map({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "error_new" if call.arguments.len() == 1 => {
+                        return (format!("new Error({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "ushr" if call.arguments.len() == 2 => {
+                        return (format!("({} >>> {})", self.wrap(&call.arguments[0].value, P_RELATIONAL + 1), self.wrap(&call.arguments[1].value, P_RELATIONAL + 1)), P_PRIMARY);
+                    }
+                    "js_typeof" if call.arguments.len() == 1 => {
+                        return (format!("typeof {}", self.wrap(&call.arguments[0].value, P_UNARY)), P_UNARY);
+                    }
+                    "is_error" if call.arguments.len() == 1 => {
+                        return (format!("({} instanceof Error)", self.wrap(&call.arguments[0].value, P_RELATIONAL)), P_PRIMARY);
+                    }
+                    "str_of" if call.arguments.len() == 1 => {
+                        return (format!("String({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "num_of" if call.arguments.len() == 1 => {
+                        return (format!("Number({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "bool_of" if call.arguments.len() == 1 => {
+                        return (format!("Boolean({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "arr_from" if call.arguments.len() == 1 => {
+                        return (format!("Array.from({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "obj_merge" if call.arguments.len() == 2 => {
+                        return (format!("({{ ...{}, ...{} }})", self.expr(&call.arguments[0].value), self.expr(&call.arguments[1].value)), P_PRIMARY);
+                    }
+                    "data_view" if call.arguments.len() == 1 => {
+                        return (format!("new DataView({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "import_meta_url" if call.arguments.is_empty() => {
+                        return ("import.meta.url".into(), P_POSTFIX);
+                    }
+                    "import_meta" if call.arguments.is_empty() => {
+                        return ("import.meta".into(), P_POSTFIX);
+                    }
+                    "import_meta_env" if call.arguments.is_empty() => {
+                        return ("import.meta.env".into(), P_POSTFIX);
+                    }
+                    "js_in" if call.arguments.len() == 2 => {
+                        return (format!("({} in {})", self.wrap(&call.arguments[0].value, P_RELATIONAL), self.wrap(&call.arguments[1].value, P_RELATIONAL)), P_PRIMARY);
+                    }
+                    "js_instanceof" if call.arguments.len() == 2 => {
+                        return (format!("({} instanceof {})", self.wrap(&call.arguments[0].value, P_RELATIONAL), self.wrap(&call.arguments[1].value, P_RELATIONAL)), P_PRIMARY);
+                    }
+                    "js_delete" if call.arguments.len() == 2 => {
+                        return (format!("delete {}[{}]", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_UNARY);
+                    }
+                    "js_import" if call.arguments.len() == 1 => {
+                        return (format!("import({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "js_spread" | "__spread" if call.arguments.len() == 1 => {
+                        return (format!("...{}", self.expr(&call.arguments[0].value)), P_PRIMARY);
+                    }
+                    "js_new" if !call.arguments.is_empty() => {
+                        let ctor = self.wrap(&call.arguments[0].value, P_POSTFIX);
+                        let rest: Vec<String> = call.arguments[1..].iter().map(|a| self.expr_arg(&a.value)).collect();
+                        return (format!("new {ctor}({})", rest.join(", ")), P_POSTFIX);
+                    }
+                    "js_new_typed" if call.arguments.len() >= 2 => {
+                        let ctor = match call.arguments[0].value.kind() {
+                            ExprKind::Literal(Literal::String(s)) => {
+                                self.note_value_use(s);
+                                s.clone()
+                            }
+                            _ => self.wrap(&call.arguments[0].value, P_POSTFIX),
+                        };
+                        let targs = match call.arguments[1].value.kind() {
+                            ExprKind::Literal(Literal::String(s)) => {
+                                for tok in s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                                    if !tok.is_empty() {
+                                        self.note_type_use(tok);
+                                    }
+                                }
+                                s.clone()
+                            }
+                            _ => String::new(),
+                        };
+                        let rest: Vec<String> = call.arguments[2..].iter().map(|a| self.expr_arg(&a.value)).collect();
+                        return (format!("new {ctor}<{targs}>({})", rest.join(", ")), P_POSTFIX);
+                    }
+                    "js_bigint" if call.arguments.len() == 1 => {
+                        if let ExprKind::Literal(Literal::String(s)) = call.arguments[0].value.kind() {
+                            return (format!("{s}n"), P_PRIMARY);
+                        }
+                        return (format!("BigInt({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "js_omit" if call.arguments.len() == 2 => {
+                        let obj = self.expr(&call.arguments[0].value);
+                        let mut drops = Vec::new();
+                        if let ExprKind::Literal(Literal::Array(items)) = call.arguments[1].value.kind() {
+                            for (i, item) in items.iter().enumerate() {
+                                if let ExprKind::Literal(Literal::String(k)) = item.kind() {
+                                    drops.push(format!("{}: _o{i}", names::key(k)));
+                                }
+                            }
+                        }
+                        let pat = if drops.is_empty() { "...__r".into() } else { format!("{}, ...__r", drops.join(", ")) };
+                        return (format!("((__o) => {{ const {{ {pat} }} = __o; return __r; }})({obj})"), P_POSTFIX);
+                    }
+                    "js_opt_field" if call.arguments.len() == 2 => {
+                        if let ExprKind::Literal(Literal::String(prop)) = call.arguments[1].value.kind() {
+                            return (format!("{}?.{prop}", self.wrap(&call.arguments[0].value, P_POSTFIX)), P_POSTFIX);
+                        }
+                        return (format!("{}?.[{}]", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_opt_index" if call.arguments.len() == 2 => {
+                        return (format!("{}?.[{}]", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_opt_call" if call.arguments.len() >= 2 => {
+                        let obj = self.wrap(&call.arguments[0].value, P_POSTFIX);
+                        let rest: Vec<String> = call.arguments[2..].iter().map(|a| self.expr_arg(&a.value)).collect();
+                        if let ExprKind::Literal(Literal::String(meth)) = call.arguments[1].value.kind() {
+                            if meth.is_empty() {
+                                return (format!("{obj}?.({})", rest.join(", ")), P_POSTFIX);
+                            }
+                            return (format!("{obj}?.{meth}({})", rest.join(", ")), P_POSTFIX);
+                        }
+                        return (format!("{obj}?.[{}]?.({})", self.expr(&call.arguments[1].value), rest.join(", ")), P_POSTFIX);
+                    }
+                    "str_from_char_code" => {
+                        let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
+                        return (format!("String.fromCharCode({})", args.join(", ")), P_POSTFIX);
+                    }
+                    "str_from_code_point" => {
+                        let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
+                        return (format!("String.fromCodePoint({})", args.join(", ")), P_POSTFIX);
+                    }
+                    "obj_keys" if call.arguments.len() == 1 => {
+                        return (format!("Object.keys({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "obj_values" if call.arguments.len() == 1 => {
+                        return (format!("Object.values({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "obj_entries" if call.arguments.len() == 1 => {
+                        return (format!("Object.entries({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "obj_from_entries" if call.arguments.len() == 1 => {
+                        return (format!("Object.fromEntries({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "obj_assign" => {
+                        let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
+                        return (format!("Object.assign({})", args.join(", ")), P_POSTFIX);
+                    }
+                    "obj_has_own" if call.arguments.len() == 2 => {
+                        return (format!("Object.hasOwn({}, {})", self.expr(&call.arguments[0].value), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_prop" if call.arguments.len() == 2 => {
+                        if let ExprKind::Literal(Literal::String(prop)) = call.arguments[1].value.kind() {
+                            return (format!("{}.{prop}", self.wrap(&call.arguments[0].value, P_POSTFIX)), P_POSTFIX);
+                        }
+                        return (format!("{}[{}]", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_set_prop" if call.arguments.len() == 3 => {
+                        let obj = self.wrap(&call.arguments[0].value, P_POSTFIX);
+                        let val = self.expr(&call.arguments[2].value);
+                        if let ExprKind::Literal(Literal::String(prop)) = call.arguments[1].value.kind() {
+                            return (format!("({obj}.{prop} = {val})"), P_PRIMARY);
+                        }
+                        return (format!("({obj}[{}] = {val})", self.expr(&call.arguments[1].value)), P_PRIMARY);
+                    }
+                    "js_undef" if call.arguments.is_empty() => {
+                        return ("undefined".into(), P_PRIMARY);
+                    }
+                    "js_uninit" if call.arguments.is_empty() => {
+                        return ("undefined".into(), P_PRIMARY);
+                    }
+                    "js_void" if call.arguments.len() == 1 => {
+                        return (format!("void ({})", self.expr(&call.arguments[0].value)), P_UNARY);
+                    }
+                    "js_is_nullish" if call.arguments.len() == 1 => {
+                        return (format!("({} == null)", self.wrap(&call.arguments[0].value, P_EQUALITY)), P_PRIMARY);
+                    }
+                    "js_not_nullish" if call.arguments.len() == 1 => {
+                        return (format!("({} != null)", self.wrap(&call.arguments[0].value, P_EQUALITY)), P_PRIMARY);
+                    }
+                    "js_pred" if call.arguments.len() == 2 => {
+                        if let (ExprKind::Closure(c), ExprKind::Literal(Literal::String(pred))) =
+                            (call.arguments[0].value.kind(), call.arguments[1].value.kind())
+                        {
+                            return (self.closure_with_ret(c, None, Some(pred)), P_TERNARY);
+                        }
+                        return self.ex(&call.arguments[0].value);
+                    }
+                    "js_non_null" if call.arguments.len() == 1 => {
+                        return (format!("{}!", self.wrap(&call.arguments[0].value, P_POSTFIX)), P_POSTFIX);
+                    }
+                    "js_at" if call.arguments.len() == 2 => {
+                        return (format!("{}[{}]", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_get" if call.arguments.len() == 2 => {
+                        return (format!("{}.get({})", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_find" if call.arguments.len() == 2 => {
+                        return (format!("{}.find({})", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_pop" if call.arguments.len() == 1 => {
+                        return (format!("{}.pop()", self.wrap(&call.arguments[0].value, P_POSTFIX)), P_POSTFIX);
+                    }
+                    "js_shift" if call.arguments.len() == 1 => {
+                        return (format!("{}.shift()", self.wrap(&call.arguments[0].value, P_POSTFIX)), P_POSTFIX);
+                    }
+                    "js_exec" if call.arguments.len() == 2 => {
+                        return (format!("{}.exec({})", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_match" if call.arguments.len() == 2 => {
+                        return (format!("{}.match({})", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_match_all" if call.arguments.len() == 2 => {
+                        return (format!("{}.matchAll({})", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
+                    }
+                    "js_coalesce_assign" if call.arguments.len() == 2 => {
+                        return (format!("({} ??= {})", self.expr(&call.arguments[0].value), self.expr(&call.arguments[1].value)), P_PRIMARY);
+                    }
+                    "js_tagged" if call.arguments.len() >= 2 => {
+                        let tag = self.wrap(&call.arguments[0].value, P_POSTFIX);
+                        if let ExprKind::Literal(Literal::Array(parts)) = call.arguments[1].value.kind() {
+                            let mut out = format!("{tag}`");
+                            for (i, part) in parts.iter().enumerate() {
+                                if let ExprKind::Literal(Literal::String(raw)) = part.kind() {
+                                    out.push_str(raw);
+                                }
+                                if let Some(val) = call.arguments.get(2 + i) {
+                                    out.push_str(&format!("${{{}}}", self.expr(&val.value)));
+                                }
+                            }
+                            out.push('`');
+                            return (out, P_POSTFIX);
+                        }
+                        let rest: Vec<String> = call.arguments[1..].iter().map(|a| self.expr_arg(&a.value)).collect();
+                        return (format!("{tag}({})", rest.join(", ")), P_POSTFIX);
+                    }
+                    "js_as" if call.arguments.len() == 2 => {
+                        if let ExprKind::Literal(Literal::String(ty_str)) = call.arguments[1].value.kind() {
+                            for tok in ty_str.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                                if !tok.is_empty() {
+                                    self.note_type_use(tok);
+                                }
+                            }
+                            return (format!("({} as {ty_str})", self.wrap(&call.arguments[0].value, P_PRIMARY)), P_PRIMARY);
+                        }
+                        return self.ex(&call.arguments[0].value);
+                    }
+                    "js_async" | "__async" if call.arguments.len() == 1 => {
+                        if let ExprKind::Closure(c) = call.arguments[0].value.kind() {
+                            return (format!("async {}", self.closure(c, None)), P_TERNARY);
+                        }
+                        return (format!("async {}", self.expr(&call.arguments[0].value)), P_TERNARY);
+                    }
+                    "sv_state" if call.arguments.len() == 1 => {
+                        let is_undef = matches!(call.arguments[0].value.kind(), ExprKind::Ident(i) if i.lexeme == "undefined")
+                            || matches!(call.arguments[0].value.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_undef") && c.arguments.is_empty());
+                        if is_undef {
+                            return ("$state()".into(), P_POSTFIX);
+                        }
+                        return (format!("$state({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "sv_state" if call.arguments.len() == 2 => {
+                        if let ExprKind::Literal(Literal::String(targs)) = call.arguments[0].value.kind() {
+                            for tok in targs.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                                if !tok.is_empty() {
+                                    self.note_type_use(tok);
+                                }
+                            }
+                            let is_undef = matches!(call.arguments[1].value.kind(), ExprKind::Ident(i) if i.lexeme == "undefined")
+                                || matches!(call.arguments[1].value.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_undef") && c.arguments.is_empty());
+                            if is_undef {
+                                return (format!("$state<{targs}>()"), P_POSTFIX);
+                            }
+                            return (format!("$state<{targs}>({})", self.expr(&call.arguments[1].value)), P_POSTFIX);
+                        }
+                        return (format!("$state({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "sv_state_raw" if call.arguments.len() == 1 => {
+                        let is_undef = matches!(call.arguments[0].value.kind(), ExprKind::Ident(i) if i.lexeme == "undefined")
+                            || matches!(call.arguments[0].value.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_undef") && c.arguments.is_empty());
+                        if is_undef {
+                            return ("$state.raw()".into(), P_POSTFIX);
+                        }
+                        return (format!("$state.raw({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "sv_state_raw" if call.arguments.len() == 2 => {
+                        if let ExprKind::Literal(Literal::String(targs)) = call.arguments[0].value.kind() {
+                            for tok in targs.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                                if !tok.is_empty() {
+                                    self.note_type_use(tok);
+                                }
+                            }
+                            let is_undef = matches!(call.arguments[1].value.kind(), ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_undef") && c.arguments.is_empty());
+                            if is_undef {
+                                return (format!("$state.raw<{targs}>()"), P_POSTFIX);
+                            }
+                            return (format!("$state.raw<{targs}>({})", self.expr(&call.arguments[1].value)), P_POSTFIX);
+                        }
+                        return (format!("$state.raw({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "sv_derived" if call.arguments.len() == 1 => {
+                        return (format!("$derived({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "sv_derived_by" if call.arguments.len() == 1 => {
+                        return (format!("$derived.by({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "sv_effect" if call.arguments.len() == 1 => {
+                        return (format!("$effect({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "sv_effect_root" if call.arguments.len() == 1 => {
+                        return (format!("$effect.root({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "js_method" if call.arguments.len() >= 2 => {
+                        let obj = self.wrap(&call.arguments[0].value, P_POSTFIX);
+                        let rest: Vec<String> = call.arguments[2..].iter().map(|a| self.expr_arg(&a.value)).collect();
+                        if let ExprKind::Literal(Literal::String(meth)) = call.arguments[1].value.kind() {
+                            return (format!("{obj}.{meth}({})", rest.join(", ")), P_POSTFIX);
+                        }
+                        return (format!("{obj}[{}]({})", self.expr(&call.arguments[1].value), rest.join(", ")), P_POSTFIX);
+                    }
+                    "js_method_typed" if call.arguments.len() >= 3 => {
+                        let obj = self.wrap(&call.arguments[0].value, P_POSTFIX);
+                        let rest: Vec<String> = call.arguments[3..].iter().map(|a| self.expr_arg(&a.value)).collect();
+                        if let (ExprKind::Literal(Literal::String(meth)), ExprKind::Literal(Literal::String(targs))) =
+                            (call.arguments[1].value.kind(), call.arguments[2].value.kind())
+                        {
+                            for tok in targs.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                                if !tok.is_empty() {
+                                    self.note_type_use(tok);
+                                }
+                            }
+                            return (format!("{obj}.{meth}<{targs}>({})", rest.join(", ")), P_POSTFIX);
+                        }
+                        return (format!("{obj}[{}]({})", self.expr(&call.arguments[1].value), rest.join(", ")), P_POSTFIX);
+                    }
+                    "js_call_typed" if call.arguments.len() >= 2 => {
+                        let callee = self.wrap(&call.arguments[0].value, P_POSTFIX);
+                        let rest: Vec<String> = call.arguments[2..].iter().map(|a| self.expr_arg(&a.value)).collect();
+                        if let ExprKind::Literal(Literal::String(targs)) = call.arguments[1].value.kind() {
+                            for tok in targs.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                                if !tok.is_empty() {
+                                    self.note_type_use(tok);
+                                }
+                            }
+                            return (format!("{callee}<{targs}>({})", rest.join(", ")), P_POSTFIX);
+                        }
+                        return (format!("{callee}({})", rest.join(", ")), P_POSTFIX);
+                    }
+                    "set_new" if call.arguments.is_empty() => {
+                        return ("new Set()".into(), P_POSTFIX);
+                    }
+                    "set_of" if call.arguments.len() == 1 => {
+                        return (format!("new Set({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "bytes_new" if call.arguments.len() == 1 => {
+                        return (format!("new Uint8Array({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "f32_array" if call.arguments.len() == 1 => {
+                        return (format!("new Float32Array({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "f64_array" if call.arguments.len() == 1 => {
+                        return (format!("new Float64Array({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "i32_array" if call.arguments.len() == 1 => {
+                        return (format!("new Int32Array({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "u32_array" if call.arguments.len() == 1 => {
+                        return (format!("new Uint32Array({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "u16_array" if call.arguments.len() == 1 => {
+                        return (format!("new Uint16Array({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "utf8_encode" if call.arguments.len() == 1 => {
+                        return (format!("new TextEncoder().encode({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    "utf8_decode" if call.arguments.len() == 1 => {
+                        return (format!("new TextDecoder().decode({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
+                    _ => {}
+                }
+                let callee = self.expr(&call.left);
+                let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
+                (format!("{callee}({})", args.join(", ")), P_POSTFIX)
+            }
+            ExprKind::Access(access @ Access::Dot { .. }) => self.access(access, at),
+            _ => {
+                let callee = self.wrap(&call.left, P_POSTFIX);
+                let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
+                (format!("{callee}({})", args.join(", ")), P_POSTFIX)
+            }
+        }
+    }
+
+    fn positional(&mut self, tag: Option<String>, keys: &[String], args: &[Argument], at: usize) -> String {
+        if keys.len() != args.len() {
+            return self.refuse(at, "positional construction", "the number of arguments is not the number of declared fields");
+        }
+        let fields: Vec<String> = keys.iter().zip(args).map(|(k, a)| self.field(k, &a.value)).collect();
+        braces(tag.into_iter().chain(fields).collect())
+    }
+
+    fn method(&mut self, recv: &Expr, name: &Ident, args: &[Argument]) -> (String, u8) {
+        let at = name.span().start();
+        let recv_ty = self.prove(recv).unwrap_nullish();
+        let m = name.lexeme.as_str();
+
+        // `e.name()` on a data-free enum (r[impl lina.enum.text])
+        if m == "name" && args.is_empty() {
+            if let Ty::Enum(en) = &recv_ty {
+                if let Some(out) = self.enum_name(en, recv) {
+                    return out;
+                }
+            }
+        }
+        // `x.wrap(n)`: the floored remainder, in `0..n` for `n > 0` (r[impl lina.op.wrap], r[impl lina.eject.twins])
+        if m == "wrap" && args.len() == 1 && recv_ty.is_number() && self.prove(&args[0].value).unwrap_nullish().is_number() {
+            let x = self.wrap(recv, P_MULTIPLICATIVE);
+            let n = self.wrap(&args[0].value, P_MULTIPLICATIVE);
+            let simple = |t: &str| t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+            if simple(&x) && simple(&n) {
+                return (format!("((({x} % {n}) + {n}) % {n})"), P_PRIMARY);
+            }
+            return (format!("((x: number, n: number) => ((x % n) + n) % n)({}, {})", self.expr_arg(recv), self.expr_arg(&args[0].value)), P_POSTFIX);
+        }
+
+        // Closure held in a struct field (`ctx.blocked(a.from)`, `a.label(id)`) or class impl method.
+        if let Ty::Struct(s) = &recv_ty {
+            if let Some(ann) = self.decls.field(s, m) {
+                let ft = self.decls.ty(ann).unwrap_nullish();
+                let callable_field = matches!(ft, Ty::Fn(_, _) | Ty::Any | Ty::Unknown | Ty::Json)
+                    || matches!(&ft, Ty::Struct(fn_s) if self.decls.raw_types.contains_key(fn_s));
+                if callable_field {
+                    let recv_ts = self.wrap(recv, P_POSTFIX);
+                    let args_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+                    return (format!("{recv_ts}.{m}({})", args_ts.join(", ")), P_POSTFIX);
+                }
+            }
+            if self.decls.impl_method(s, m).is_some() {
+                let recv_ts = self.wrap(recv, P_POSTFIX);
+                let ts_m = names::camel(m);
+                let args_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+                return (format!("{recv_ts}.{ts_m}({})", args_ts.join(", ")), P_POSTFIX);
+            }
+            if self.decls.extern_structs.contains(s)
+                || self.decls.class_extends.contains_key(s)
+                || self.decls.raw_types.contains_key(s)
+            {
+                let recv_ts = self.wrap(recv, P_POSTFIX);
+                let args_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+                return (format!("{recv_ts}.{m}({})", args_ts.join(", ")), P_POSTFIX);
+            }
+        }
+        if matches!(&recv_ty, Ty::Any | Ty::Json | Ty::Unknown | Ty::Union(_)) {
+            let recv_ts = self.wrap(recv, P_POSTFIX);
+            let args_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+            return match m {
+                "utf16_len" if args.is_empty() => (format!("{recv_ts}.length"), P_POSTFIX),
+                "len" if args.is_empty() => (format!("{recv_ts}.length"), P_POSTFIX),
+                "is_finite" if args.is_empty() => (format!("Number.isFinite({recv_ts})"), P_POSTFIX),
+                "is_nan" if args.is_empty() => (format!("Number.isNaN({recv_ts})"), P_POSTFIX),
+                "is_integer" if args.is_empty() => (format!("Number.isInteger({recv_ts})"), P_POSTFIX),
+                "to_fixed" if args.len() == 1 => (format!("{recv_ts}.toFixed({})", args_ts[0]), P_POSTFIX),
+                "to_radix" if args.len() == 1 => (format!("{recv_ts}.toString({})", args_ts[0]), P_POSTFIX),
+                "to_str" if args.is_empty() => (format!("String({recv_ts})"), P_POSTFIX),
+                "to_int" if args.is_empty() => (format!("Math.trunc({recv_ts})"), P_POSTFIX),
+                "floor" | "ceil" | "round" | "abs" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "trunc" | "exp" | "log2" | "log10" | "cbrt" | "fround" | "clz32" if args.is_empty() => {
+                    (format!("Math.{m}({recv_ts})"), P_POSTFIX)
+                }
+                "ln" if args.is_empty() => (format!("Math.log({recv_ts})"), P_POSTFIX),
+                "signum" if args.is_empty() => (format!("Math.sign({recv_ts})"), P_POSTFIX),
+                "min" if args.is_empty() => (format!("Math.min(...{recv_ts})"), P_POSTFIX),
+                "max" if args.is_empty() => (format!("Math.max(...{recv_ts})"), P_POSTFIX),
+                "min" | "max" | "pow" | "hypot" | "atan2" | "imul" if args.len() == 1 && recv_ts != "Math" => {
+                    (format!("Math.{m}({recv_ts}, {})", args_ts[0]), P_POSTFIX)
+                }
+                "contains" if args.len() == 1 => (format!("{recv_ts}.includes({})", args_ts[0]), P_POSTFIX),
+                "to_lower" if args.is_empty() => (format!("{recv_ts}.toLowerCase()"), P_POSTFIX),
+                "to_upper" if args.is_empty() => (format!("{recv_ts}.toUpperCase()"), P_POSTFIX),
+                "trim_start" if args.is_empty() => (format!("{recv_ts}.trimStart()"), P_POSTFIX),
+                "trim_end" if args.is_empty() => (format!("{recv_ts}.trimEnd()"), P_POSTFIX),
+                "starts_with" if (1..=2).contains(&args.len()) => (format!("{recv_ts}.startsWith({})", args_ts.join(", ")), P_POSTFIX),
+                "ends_with" if (1..=2).contains(&args.len()) => (format!("{recv_ts}.endsWith({})", args_ts.join(", ")), P_POSTFIX),
+                "pad_start" => (format!("{recv_ts}.padStart({})", args_ts.join(", ")), P_POSTFIX),
+                "pad_end" => (format!("{recv_ts}.padEnd({})", args_ts.join(", ")), P_POSTFIX),
+                "index_of" => (format!("{recv_ts}.indexOf({})", args_ts.join(", ")), P_POSTFIX),
+                "last_index_of" => (format!("{recv_ts}.lastIndexOf({})", args_ts.join(", ")), P_POSTFIX),
+                "char_code_at" if args.len() == 1 => (format!("{recv_ts}.charCodeAt({})", args_ts[0]), P_POSTFIX),
+                "code_point_at" if args.len() == 1 => (format!("({recv_ts}.codePointAt({}) ?? 0)", args_ts[0]), P_PRIMARY),
+                "char_at" if args.len() == 1 => (format!("{recv_ts}.charAt({})", args_ts[0]), P_POSTFIX),
+                "locale_compare" if args.len() == 1 => (format!("{recv_ts}.localeCompare({})", args_ts[0]), P_POSTFIX),
+                "match_all" if args.len() == 1 => (format!("Array.from({recv_ts}.matchAll({}), (__m) => Array.from(__m, (x) => x ?? ''))", args_ts[0]), P_POSTFIX),
+                "slice_from" if args.len() == 1 => (format!("{recv_ts}.slice({})", args_ts[0]), P_POSTFIX),
+                "for_each" if args.len() == 1 => (format!("{recv_ts}.forEach({})", args_ts[0]), P_POSTFIX),
+                "find_index" if args.len() == 1 => (format!("{recv_ts}.findIndex({})", args_ts[0]), P_POSTFIX),
+                "flat_map" if args.len() == 1 => (format!("{recv_ts}.flatMap({})", args_ts[0]), P_POSTFIX),
+                "flatten" if args.is_empty() => (format!("{recv_ts}.flat()"), P_POSTFIX),
+                "any" if args.len() == 1 && !matches!(recv_ts.as_str(), "Promise" | "AbortSignal") => (format!("{recv_ts}.some({})", args_ts[0]), P_POSTFIX),
+                "all" if args.len() == 1 && recv_ts != "Promise" => (format!("{recv_ts}.every({})", args_ts[0]), P_POSTFIX),
+                "sort_in_place" if args.len() == 1 => (format!("{recv_ts}.sort({})", args_ts[0]), P_POSTFIX),
+                "sorted" if args.is_empty() => (format!("{recv_ts}.toSorted()"), P_POSTFIX),
+                "extend" if args.len() == 1 => (format!("{recv_ts}.push(...{})", args_ts[0]), P_POSTFIX),
+                "replace_once" if args.len() == 2 => (format!("{recv_ts}.replace({}, {})", args_ts[0], args_ts[1]), P_POSTFIX),
+                "replace" if args.len() == 2 => {
+                    let is_re = self.prove(&args[0].value) == Ty::Regex;
+                    let meth = if is_re { "replace" } else { "replaceAll" };
+                    (format!("{recv_ts}.{meth}({}, {})", args_ts[0], args_ts[1]), P_POSTFIX)
+                }
+                _ => (format!("{recv_ts}.{m}({})", args_ts.join(", ")), P_POSTFIX),
+            };
+        }
+
+        // Number methods (`int` / `float`)
+        if recv_ty.is_number() {
+            let r = self.expr(recv);
+            let r_wrap = self.wrap(recv, P_POSTFIX);
+            let mut a0 = || args.first().map(|a| self.expr(&a.value));
+            match (m, args.len()) {
+                ("abs", 0) => return (format!("Math.abs({r})"), P_POSTFIX),
+                ("floor", 0) => return (format!("Math.floor({r})"), P_POSTFIX),
+                ("ceil", 0) => return (format!("Math.ceil({r})"), P_POSTFIX),
+                ("round", 0) => return (format!("Math.round({r})"), P_POSTFIX),
+                ("sqrt", 0) => return (format!("Math.sqrt({r})"), P_POSTFIX),
+                ("sin", 0) => return (format!("Math.sin({r})"), P_POSTFIX),
+                ("cos", 0) => return (format!("Math.cos({r})"), P_POSTFIX),
+                ("tan", 0) => return (format!("Math.tan({r})"), P_POSTFIX),
+                ("asin", 0) => return (format!("Math.asin({r})"), P_POSTFIX),
+                ("acos", 0) => return (format!("Math.acos({r})"), P_POSTFIX),
+                ("atan", 0) => return (format!("Math.atan({r})"), P_POSTFIX),
+                ("sinh", 0) => return (format!("Math.sinh({r})"), P_POSTFIX),
+                ("cosh", 0) => return (format!("Math.cosh({r})"), P_POSTFIX),
+                ("tanh", 0) => return (format!("Math.tanh({r})"), P_POSTFIX),
+                ("exp", 0) => return (format!("Math.exp({r})"), P_POSTFIX),
+                ("ln", 0) => return (format!("Math.log({r})"), P_POSTFIX),
+                ("signum", 0) => return (format!("Math.sign({r})"), P_POSTFIX),
+                ("is_nan", 0) => return (format!("Number.isNaN({r})"), P_POSTFIX),
+                ("is_finite", 0) => return (format!("Number.isFinite({r})"), P_POSTFIX),
+                ("is_integer", 0) => return (format!("Number.isInteger({r})"), P_POSTFIX),
+                ("is_infinite", 0) => return (format!("(!Number.isFinite({r}) && !Number.isNaN({r}))"), P_PRIMARY),
+                ("to_int", 0) => return (format!("Math.trunc({r})"), P_POSTFIX),
+                ("trunc", 0) => return (format!("Math.trunc({r})"), P_POSTFIX),
+                ("log2", 0) => return (format!("Math.log2({r})"), P_POSTFIX),
+                ("log10", 0) => return (format!("Math.log10({r})"), P_POSTFIX),
+                ("cbrt", 0) => return (format!("Math.cbrt({r})"), P_POSTFIX),
+                ("fround", 0) => return (format!("Math.fround({r})"), P_POSTFIX),
+                ("clz32", 0) => return (format!("Math.clz32({r})"), P_POSTFIX),
+                ("imul", 1) => return (format!("Math.imul({r}, {})", a0().unwrap()), P_POSTFIX),
+                ("to_float", 0) => return (r, P_PRIMARY),
+                ("to_str", 0) => return (format!("String({r})"), P_POSTFIX),
+                ("to_fixed", 1) => return (format!("{r_wrap}.toFixed({})", a0().unwrap()), P_POSTFIX),
+                ("to_radix", 1) => return (format!("{r_wrap}.toString({})", a0().unwrap()), P_POSTFIX),
+                ("toPrecision", 1) => return (format!("{r_wrap}.toPrecision({})", a0().unwrap()), P_POSTFIX),
+                ("toExponential", 0) => return (format!("{r_wrap}.toExponential()"), P_POSTFIX),
+                ("toExponential", 1) => return (format!("{r_wrap}.toExponential({})", a0().unwrap()), P_POSTFIX),
+                ("toLocaleString" | "to_locale_string", 0) => return (format!("{r_wrap}.toLocaleString()"), P_POSTFIX),
+                ("toLocaleString" | "to_locale_string", 1) => return (format!("{r_wrap}.toLocaleString({})", a0().unwrap()), P_POSTFIX),
+                ("toLocaleString" | "to_locale_string", 2) => return (format!("{r_wrap}.toLocaleString({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("format", 1) => return (format!("{r_wrap}.toFixed({})", a0().unwrap()), P_POSTFIX),
+                ("min", 1) => return (format!("Math.min({r}, {})", a0().unwrap()), P_POSTFIX),
+                ("max", 1) => return (format!("Math.max({r}, {})", a0().unwrap()), P_POSTFIX),
+                ("pow", 1) => return (format!("Math.pow({r}, {})", a0().unwrap()), P_POSTFIX),
+                ("hypot", 1) => return (format!("Math.hypot({r}, {})", a0().unwrap()), P_POSTFIX),
+                ("atan2", 1) => return (format!("Math.atan2({r}, {})", a0().unwrap()), P_POSTFIX),
+                ("clamp", 2) => {
+                    let lo = self.expr(&args[0].value);
+                    let hi = self.expr(&args[1].value);
+                    return (format!("Math.min(Math.max({r}, {lo}), {hi})"), P_POSTFIX);
+                }
+                _ => {}
+            }
+        }
+
+        // Dict methods
+        if matches!(recv_ty, Ty::Dict(_)) {
+            let r = self.expr(recv);
+            let rw = self.wrap(recv, P_POSTFIX);
+            match (m, args.len()) {
+                ("len", 0) => return (format!("Object.keys({r}).length"), P_POSTFIX),
+                ("is_empty", 0) => return (format!("(Object.keys({r}).length === 0)"), P_PRIMARY),
+                ("keys", 0) => return (format!("Object.keys({r})"), P_POSTFIX),
+                ("values", 0) => return (format!("Object.values({r})"), P_POSTFIX),
+                ("pairs", 0) => return (format!("Object.entries({r})"), P_POSTFIX),
+                ("contains_key", 1) => {
+                    let k = self.expr(&args[0].value);
+                    return (format!("Object.hasOwn({r}, {k})"), P_POSTFIX);
+                }
+                ("get", 1) => {
+                    let k = self.expr(&args[0].value);
+                    return (format!("(Object.hasOwn({r}, {k}) ? {rw}[{k}] : null)"), P_PRIMARY);
+                }
+                ("insert", 2) => {
+                    let k = self.expr(&args[0].value);
+                    let v = self.expr(&args[1].value);
+                    return (format!("({rw}[{k}] = {v})"), P_PRIMARY);
+                }
+                ("remove", 1) => {
+                    let k = self.expr(&args[0].value);
+                    return (format!("delete {rw}[{k}]"), P_UNARY);
+                }
+                _ => {
+                    let args_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+                    return (format!("{rw}.{m}({})", args_ts.join(", ")), P_POSTFIX);
+                }
+            }
+        }
+
+        // Map<K, V> methods
+        if matches!(recv_ty, Ty::Map(..)) {
+            let rw = self.wrap(recv, P_POSTFIX);
+            match (m, args.len()) {
+                ("len" | "size", 0) => return (format!("{rw}.size"), P_POSTFIX),
+                ("get", 1) => return (format!("({rw}.get({}) ?? null)", self.expr(&args[0].value)), P_PRIMARY),
+                ("has", 1) => return (format!("{rw}.has({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("set", 2) => return (format!("{rw}.set({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("delete", 1) => return (format!("{rw}.delete({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("clear", 0) => return (format!("{rw}.clear()"), P_POSTFIX),
+                ("keys", 0) => return (format!("Array.from({rw}.keys())"), P_POSTFIX),
+                ("values", 0) => return (format!("Array.from({rw}.values())"), P_POSTFIX),
+                ("entries", 0) => return (format!("Array.from({rw}.entries())"), P_POSTFIX),
+                ("forEach" | "for_each", 1) => return (format!("{rw}.forEach({})", self.expr(&args[0].value)), P_POSTFIX),
+                _ => {}
+            }
+        }
+
+        // Set<T> methods
+        if matches!(recv_ty, Ty::Set(_)) {
+            let rw = self.wrap(recv, P_POSTFIX);
+            match (m, args.len()) {
+                ("len" | "size", 0) => return (format!("{rw}.size"), P_POSTFIX),
+                ("has", 1) => return (format!("{rw}.has({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("add", 1) => return (format!("{rw}.add({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("delete", 1) => return (format!("{rw}.delete({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("clear", 0) => return (format!("{rw}.clear()"), P_POSTFIX),
+                ("values", 0) => return (format!("Array.from({rw}.values())"), P_POSTFIX),
+                ("keys", 0) => return (format!("Array.from({rw}.keys())"), P_POSTFIX),
+                ("entries", 0) => return (format!("Array.from({rw}.entries())"), P_POSTFIX),
+                ("forEach" | "for_each", 1) => return (format!("{rw}.forEach({})", self.expr(&args[0].value)), P_POSTFIX),
+                _ => {}
+            }
+        }
+
+        // Regex methods
+        if recv_ty == Ty::Regex {
+            let rw = self.wrap(recv, P_POSTFIX);
+            match (m, args.len()) {
+                ("test", 1) => return (format!("{rw}.test({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("exec", 1) => {
+                    let s = self.expr(&args[0].value);
+                    return (format!("((__m) => __m ? Array.from(__m, (x) => x ?? '') : null)({rw}.exec({s}))"), P_POSTFIX);
+                }
+                // r[impl lina.str.re]
+                // Lina's `Regex` methods. A `g` flag makes a JS RegExp keep `lastIndex` between
+                // calls, so each one-match method copies the pattern without it and each
+                // all-matches method copies it with it: no call depends on an earlier one.
+                _ => {
+                    let (one, all) = match lit_re(recv) {
+                        Some((pat, flags)) => {
+                            let flags: String = flags.chars().filter(|&c| c != 'g').collect();
+                            let one = if flags.is_empty() { format!("new RegExp({})", names::quote(&pat)) } else { format!("new RegExp({}, {})", names::quote(&pat), names::quote(&flags)) };
+                            (one, format!("new RegExp({}, {})", names::quote(&pat), names::quote(&format!("{flags}g"))))
+                        }
+                        None => (
+                            format!("new RegExp({rw}.source, {rw}.flags.replace('g', ''))"),
+                            format!("new RegExp({rw}.source, {rw}.flags.replace('g', '') + 'g')"),
+                        ),
+                    };
+                    let rw = if lit_re(recv).is_some() { one.clone() } else { rw };
+                    let arg = |me: &mut Self, i: usize| me.wrap(&args[i].value, P_POSTFIX);
+                    match (m, args.len()) {
+                        ("is_match", 1) => return (format!("({}.search({rw}) >= 0)", arg(self, 0)), P_PRIMARY),
+                        ("find", 1) => return (format!("({}.match({one})?.[0] ?? null)", arg(self, 0)), P_PRIMARY),
+                        ("find_all", 1) => return (format!("Array.from({}.matchAll({all}), (__m) => __m[0])", arg(self, 0)), P_POSTFIX),
+                        ("captures", 1) => {
+                            return (format!("((__m) => __m ? Array.from(__m, (x) => x ?? '') : [])({}.match({one}))", arg(self, 0)), P_POSTFIX);
+                        }
+                        ("captures_all", 1) => {
+                            return (format!("Array.from({}.matchAll({all}), (__m) => Array.from(__m, (x) => x ?? ''))", arg(self, 0)), P_POSTFIX);
+                        }
+                        ("replace", 2) => {
+                            let (s, r) = (arg(self, 0), self.expr(&args[1].value));
+                            return (format!("{s}.replace({one}, {r})"), P_POSTFIX);
+                        }
+                        ("replace_all", 2) => {
+                            let (s, r) = (arg(self, 0), self.expr(&args[1].value));
+                            return (format!("{s}.replace({all}, {r})"), P_POSTFIX);
+                        }
+                        ("split", 1) => return (format!("{}.split({rw})", arg(self, 0)), P_POSTFIX),
+                        ("source", 0) => return (format!("{rw}.source"), P_POSTFIX),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Bytes (`Uint8Array`) & TypedArray methods
+        if recv_ty == Ty::Bytes || matches!(recv_ty, Ty::TypedArray(_)) {
+            let rw = self.wrap(recv, P_POSTFIX);
+            match (m, args.len()) {
+                ("len", 0) => return (format!("{rw}.length"), P_POSTFIX),
+                ("get", 1) => {
+                    let i = self.expr(&args[0].value);
+                    return (format!("({rw}[{i}] ?? null)"), P_PRIMARY);
+                }
+                ("set", 1) => {
+                    return (format!("{rw}.set({})", self.expr(&args[0].value)), P_POSTFIX);
+                }
+                ("set", 2) => {
+                    let a = self.expr(&args[0].value);
+                    let b = self.expr(&args[1].value);
+                    return (format!("{rw}.set({a}, {b})"), P_POSTFIX);
+                }
+                ("slice", 0) => return (format!("{rw}.slice()"), P_POSTFIX),
+                ("slice", 1) => return (format!("{rw}.slice({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("slice", 2) => {
+                    let a = self.expr(&args[0].value);
+                    let b = self.expr(&args[1].value);
+                    return (format!("{rw}.subarray({a}, {b})"), P_POSTFIX);
+                }
+                ("subarray", 0) => return (format!("{rw}.subarray()"), P_POSTFIX),
+                ("subarray", 1) => return (format!("{rw}.subarray({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("subarray", 2) => return (format!("{rw}.subarray({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("slice_from", 1) => {
+                    let a = self.expr(&args[0].value);
+                    return (format!("{rw}.subarray(Math.max(0, {a}))"), P_POSTFIX);
+                }
+                ("fill", 1) => return (format!("{rw}.fill({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("fill", 2) => return (format!("{rw}.fill({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("fill", 3) => return (format!("{rw}.fill({}, {}, {})", self.expr(&args[0].value), self.expr(&args[1].value), self.expr(&args[2].value)), P_POSTFIX),
+                ("copy_within", 2) => return (format!("{rw}.copyWithin({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("copy_within", 3) => return (format!("{rw}.copyWithin({}, {}, {})", self.expr(&args[0].value), self.expr(&args[1].value), self.expr(&args[2].value)), P_POSTFIX),
+                ("reduce" | "every" | "some" | "map" | "filter" | "forEach" | "find" | "findIndex" | "includes" | "indexOf" | "join" | "sort" | "reverse" | "at", _) => {
+                    let a_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+                    return (format!("{rw}.{m}({})", a_ts.join(", ")), P_POSTFIX);
+                }
+                ("for_each", 1) => return (format!("{rw}.forEach({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("all", 1) => return (format!("{rw}.every({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("any", 1) => return (format!("{rw}.some({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("contains", 1) => return (format!("{rw}.includes({})", self.expr(&args[0].value)), P_POSTFIX),
+                _ if matches!(&recv_ty, Ty::TypedArray(t) if t == "DataView") => {
+                    let args_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+                    return (format!("{rw}.{m}({})", args_ts.join(", ")), P_POSTFIX);
+                }
+                _ => {}
+            }
+        }
+
+        // Promise combinators (`then`, `catch`, `finally`) on any value
+        if matches!(m, "then" | "catch" | "finally") {
+            let rw = self.wrap(recv, P_POSTFIX);
+            let args_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+            return (format!("{rw}.{m}({})", args_ts.join(", ")), P_POSTFIX);
+        }
+
+        let is_list = matches!(recv_ty, Ty::List(_))
+            || matches!(&recv_ty, Ty::Union(ps) if ps.iter().any(|p| matches!(p, Ty::List(_))));
+        let is_str = recv_ty.is_str(self.decls)
+            || matches!(&recv_ty, Ty::Union(ps) if ps.iter().any(|p| p.is_str(self.decls)));
+
+        // Special-cased multi-expression lowerings for Str & List
+        if is_str {
+            let r = self.wrap(recv, P_POSTFIX);
+            let r_bare = self.expr(recv);
+            match (m, args.len()) {
+                ("strip_prefix", 1) => {
+                    let p = self.expr(&args[0].value);
+                    return (format!("({r}.startsWith({p}) ? {r}.slice(({p}).length) : null)"), P_PRIMARY);
+                }
+                ("strip_suffix", 1) => {
+                    let p = self.expr(&args[0].value);
+                    return (format!("({r}.endsWith({p}) ? {r}.slice(0, {r}.length - ({p}).length) : null)"), P_PRIMARY);
+                }
+                ("chars", 0) => return (format!("Array.from({r_bare})"), P_POSTFIX),
+                ("reversed", 0) => return (format!("Array.from({r_bare}).reverse().join('')"), P_POSTFIX),
+                ("capitalize", 0) => {
+                    return (format!("({r}.length === 0 ? '' : {r}.slice(0, 1).toUpperCase() + {r}.slice(1))"), P_PRIMARY);
+                }
+                ("lines", 0) => {
+                    return (format!("({r}.length === 0 ? [] : {r}.replace(/\\r\\n/g, '\\n').replace(/\\n$/, '').split('\\n'))"), P_PRIMARY);
+                }
+                ("ord", 0) => {
+                    return (format!("({r}.length === 0 ? null : ({r}.codePointAt(0) ?? null))"), P_PRIMARY);
+                }
+                ("to_int", 0) => {
+                    return (format!("(/^[+-]?\\d+$/.test({r}.trim()) ? Number.parseInt({r}.trim(), 10) : null)"), P_PRIMARY);
+                }
+                ("to_float", 0) => {
+                    return (format!("({r}.trim() !== '' && Number.isFinite(Number({r}.trim())) ? Number({r}.trim()) : null)"), P_PRIMARY);
+                }
+                ("split_once", 1) => {
+                    let d = self.expr(&args[0].value);
+                    return (format!("((__s, __d) => {{ const __i = __s.indexOf(__d); return __i < 0 ? null : [__s.slice(0, __i), __s.slice(__i + __d.length)] as [string, string]; }})({r_bare}, {d})"), P_POSTFIX);
+                }
+                ("rsplit_once", 1) => {
+                    let d = self.expr(&args[0].value);
+                    return (format!("((__s, __d) => {{ const __i = __s.lastIndexOf(__d); return __i < 0 ? null : [__s.slice(0, __i), __s.slice(__i + __d.length)] as [string, string]; }})({r_bare}, {d})"), P_POSTFIX);
+                }
+                ("find", 1) => {
+                    let pat = self.expr(&args[0].value);
+                    return (format!("((__m) => __m ? Array.from(__m, (x) => x ?? '') : null)({r}.match(new RegExp({pat})))"), P_POSTFIX);
+                }
+                ("find_all", 1) => {
+                    let pat = self.expr(&args[0].value);
+                    return (format!("((__ms) => __ms.length ? __ms : null)(Array.from({r}.matchAll(new RegExp({pat}, 'g')), (__m) => Array.from(__m, (x) => x ?? '')))"), P_POSTFIX);
+                }
+                ("index_of", 1) => return (format!("{r}.indexOf({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("index_of", 2) => return (format!("{r}.indexOf({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("last_index_of", 1) => return (format!("{r}.lastIndexOf({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("last_index_of", 2) => return (format!("{r}.lastIndexOf({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("char_code_at", 1) => return (format!("{r}.charCodeAt({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("code_point_at", 1) => return (format!("({r}.codePointAt({}) ?? 0)", self.expr(&args[0].value)), P_PRIMARY),
+                ("locale_compare", 1) => return (format!("{r}.localeCompare({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("trim_start", 0) => return (format!("{r}.trimStart()"), P_POSTFIX),
+                ("trim_end", 0) => return (format!("{r}.trimEnd()"), P_POSTFIX),
+                ("utf16_len", 0) => return (format!("{r}.length"), P_POSTFIX),
+                ("pad_start", 1) => return (format!("{r}.padStart({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("pad_start", 2) => return (format!("{r}.padStart({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("pad_end", 1) => return (format!("{r}.padEnd({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("pad_end", 2) => return (format!("{r}.padEnd({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("starts_with", 2) => return (format!("{r}.startsWith({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("ends_with", 2) => return (format!("{r}.endsWith({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("split", 2) => return (format!("{r}.split({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("normalize", 0) => return (format!("{r}.normalize()"), P_POSTFIX),
+                ("normalize", 1) => return (format!("{r}.normalize({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("replace_once", 2) => return (format!("{r}.replace({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("replace", 2) if self.prove(&args[0].value) == Ty::Regex => {
+                    return (format!("{r}.replace({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX);
+                }
+                ("char_at", 1) => return (format!("{r}.charAt({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("match_all", 1) => {
+                    let pat = self.expr(&args[0].value);
+                    return (format!("Array.from({r}.matchAll({pat}), (__m) => Array.from(__m, (x) => x ?? ''))"), P_POSTFIX);
+                }
+                _ => {}
+            }
+        }
+
+        if (is_list || is_str) && m == "is_empty" && args.is_empty() {
+            let r = self.wrap(recv, P_POSTFIX);
+            return (format!("({r}.length === 0)"), P_PRIMARY);
+        }
+        if is_list {
+            let r = self.wrap(recv, P_POSTFIX);
+            let elem = match &recv_ty {
+                Ty::List(inner) => Some((**inner).clone()),
+                _ => None,
+            };
+            match (m, args.len()) {
+                ("get", 1) => {
+                    let idx = self.expr(&args[0].value);
+                    return (format!("({r}[{idx}] ?? null)"), P_PRIMARY);
+                }
+                ("pop", 0) => return (format!("({r}.pop() ?? null)"), P_PRIMARY),
+                ("shift", 0) => return (format!("({r}.shift() ?? null)"), P_PRIMARY),
+                ("unshift", 1) => return (format!("{r}.unshift({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("index_of", 1) => return (format!("{r}.indexOf({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("sort_by", 1) => return (format!("{r}.slice().sort({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("sort_in_place", 1) => return (format!("{r}.sort({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("splice", _) => {
+                    let a_ts: Vec<String> = args.iter().map(|a| self.expr(&a.value)).collect();
+                    return (format!("{r}.splice({})", a_ts.join(", ")), P_POSTFIX);
+                }
+                ("extend", 1) => {
+                    let ys = self.expr(&args[0].value);
+                    return (format!("{r}.push(...{ys})"), P_POSTFIX);
+                }
+                ("reversed", 0) => return (format!("{r}.slice().reverse()"), P_POSTFIX),
+                ("reverse", 0) => return (format!("{r}.reverse()"), P_POSTFIX),
+                ("sorted", 0) => {
+                    let cmp = if elem.as_ref().is_some_and(Ty::is_number) {
+                        "(a, b) => a - b"
+                    } else {
+                        ""
+                    };
+                    return (format!("{r}.slice().sort({cmp})"), P_POSTFIX);
+                }
+                ("enumerate", 0) => {
+                    return (format!("{r}.map((__v, __i) => [__i, __v] as [number, typeof __v])"), P_POSTFIX);
+                }
+                ("entries", 0) => return (format!("{r}.entries()"), P_POSTFIX),
+                ("sum", 0) => return (format!("{r}.reduce((a, b) => a + b, 0)"), P_POSTFIX),
+                ("min", 0) => return (format!("({r}.length === 0 ? null : Math.min(...{r}))"), P_PRIMARY),
+                ("max", 0) => return (format!("({r}.length === 0 ? null : Math.max(...{r}))"), P_PRIMARY),
+                ("find", 1) => {
+                    let f = match args[0].value.kind() {
+                        ExprKind::Closure(c) => self.closure(c, elem),
+                        _ => self.expr(&args[0].value),
+                    };
+                    return (format!("({r}.find({f}) ?? null)"), P_PRIMARY);
+                }
+                ("find_index", 1) => {
+                    let f = match args[0].value.kind() {
+                        ExprKind::Closure(c) => self.closure(c, elem),
+                        _ => self.expr(&args[0].value),
+                    };
+                    return (format!("{r}.findIndex({f})"), P_POSTFIX);
+                }
+                ("for_each", 1) => {
+                    let f = match args[0].value.kind() {
+                        ExprKind::Closure(c) => self.closure(c, elem),
+                        _ => self.expr(&args[0].value),
+                    };
+                    return (format!("{r}.forEach({f})"), P_POSTFIX);
+                }
+                ("at", 1) => return (format!("({r}.at({}) ?? null)", self.expr(&args[0].value)), P_PRIMARY),
+                ("fill", 1) => return (format!("{r}.fill({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("fill", 2) => return (format!("{r}.fill({}, {})", self.expr(&args[0].value), self.expr(&args[1].value)), P_POSTFIX),
+                ("fill", 3) => return (format!("{r}.fill({}, {}, {})", self.expr(&args[0].value), self.expr(&args[1].value), self.expr(&args[2].value)), P_POSTFIX),
+                ("push", n) if n >= 2 => {
+                    let a_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+                    return (format!("{r}.push({})", a_ts.join(", ")), P_POSTFIX);
+                }
+                ("unshift", n) if n >= 1 => {
+                    let a_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+                    return (format!("{r}.unshift({})", a_ts.join(", ")), P_POSTFIX);
+                }
+                ("concat", n) if n != 1 => {
+                    let a_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+                    return (format!("{r}.concat({})", a_ts.join(", ")), P_POSTFIX);
+                }
+                ("fold", 2) => {
+                    let init = self.expr(&args[0].value);
+                    let f = self.expr(&args[1].value);
+                    return (format!("{r}.reduce({f}, {init})"), P_POSTFIX);
+                }
+                ("reduce", 1) => {
+                    let f = match args[0].value.kind() {
+                        ExprKind::Closure(c) => self.closure(c, None),
+                        _ => self.expr(&args[0].value),
+                    };
+                    return (format!("{r}.reduce({f})"), P_POSTFIX);
+                }
+                ("reduce", 2) => {
+                    let f = match args[0].value.kind() {
+                        ExprKind::Closure(c) => self.closure(c, None),
+                        _ => self.expr(&args[0].value),
+                    };
+                    let init = self.expr(&args[1].value);
+                    return (format!("{r}.reduce({f}, {init})"), P_POSTFIX);
+                }
+                ("includes", 1) => return (format!("{r}.includes({})", self.expr(&args[0].value)), P_POSTFIX),
+                ("every", 1) => {
+                    let f = match args[0].value.kind() {
+                        ExprKind::Closure(c) => self.closure(c, elem),
+                        _ => self.expr(&args[0].value),
+                    };
+                    return (format!("{r}.every({f})"), P_POSTFIX);
+                }
+                ("some", 1) => {
+                    let f = match args[0].value.kind() {
+                        ExprKind::Closure(c) => self.closure(c, elem),
+                        _ => self.expr(&args[0].value),
+                    };
+                    return (format!("{r}.some({f})"), P_POSTFIX);
+                }
+                ("forEach", 1) => {
+                    let f = match args[0].value.kind() {
+                        ExprKind::Closure(c) => self.closure(c, elem),
+                        _ => self.expr(&args[0].value),
+                    };
+                    return (format!("{r}.forEach({f})"), P_POSTFIX);
+                }
+                _ => {}
+            }
+        }
+        if (is_list || is_str) && m == "slice_from" {
+            if args.len() != 1 {
+                return (self.refuse(at, "method `slice_from`", "expects 1 start argument"), P_POSTFIX);
+            }
+            let r = self.wrap(recv, P_POSTFIX);
+            let a = self.expr(&args[0].value);
+            return (format!("{r}.slice(Math.max(0, {a}))"), P_POSTFIX);
+        }
+        if (is_list || is_str) && m == "slice" {
+            if args.len() > 2 {
+                return (self.refuse(at, "method `slice`", "expects 0, 1 or 2 arguments"), P_POSTFIX);
+            }
+            let r = self.wrap(recv, P_POSTFIX);
+            let a_ts: Vec<String> = args.iter().map(|a| self.expr(&a.value)).collect();
+            return (format!("{r}.slice({})", a_ts.join(", ")), P_POSTFIX);
+        }
+
+        let (ts, arity, proven, why) = match m {
+            "len" => ("length", 0, is_list, "the receiver is not proven to be a list; a string's length counts differently in the two languages"),
+            "map" => ("map", 1, is_list, "the receiver is not proven to be a list"),
+            "flat_map" => ("flatMap", 1, is_list, "the receiver is not proven to be a list"),
+            "filter" => ("filter", 1, is_list, "the receiver is not proven to be a list"),
+            "any" => ("some", 1, is_list, "the receiver is not proven to be a list"),
+            "all" => ("every", 1, is_list, "the receiver is not proven to be a list"),
+            "join" => ("join", 1, is_list, "the receiver is not proven to be a list"),
+            "push" => ("push", 1, is_list, "the receiver is not proven to be a list"),
+            "concat" => ("concat", 1, is_list, "the receiver is not proven to be a list"),
+            "flatten" => ("flat", 0, matches!(&recv_ty, Ty::List(inner) if matches!(**inner, Ty::List(_))), "the receiver is not proven to be a list of lists"),
+            "starts_with" => ("startsWith", 1, is_str, "the receiver is not proven to be a str"),
+            "ends_with" => ("endsWith", 1, is_str, "the receiver is not proven to be a str"),
+            "trim" => ("trim", 0, is_str, "the receiver is not proven to be a str"),
+            "to_upper" => ("toUpperCase", 0, is_str, "the receiver is not proven to be a str"),
+            "to_lower" => ("toLowerCase", 0, is_str, "the receiver is not proven to be a str"),
+            "split" => ("split", 1, is_str, "the receiver is not proven to be a str"),
+            "replace" => ("replaceAll", 2, is_str, "the receiver is not proven to be a str"),
+            "search" => ("search", 1, is_str, "the receiver is not proven to be a str"),
+            "repeat" => ("repeat", 1, is_str, "the receiver is not proven to be a str"),
+            "contains" => {
+                let scalar = args.first().is_some_and(|a| {
+                    let aty = self.prove(&a.value).unwrap_nullish();
+                    aty.is_scalar(self.decls) || matches!(aty, Ty::Any | Ty::Unknown)
+                });
+                let why = "the receiver must be proven a str or a list, and the argument a scalar: `includes` compares objects by identity";
+                ("includes", 1, (is_list || is_str) && scalar, why)
+            }
+            other => return (self.refuse(at, format!("method `{other}`"), "it is not in the method table"), P_POSTFIX),
+        };
+        if !proven {
+            return (self.refuse(at, format!("method `{m}`"), why), P_POSTFIX);
+        }
+        if args.len() != arity {
+            return (self.refuse(at, format!("method `{m}`"), "the table gives it another number of arguments"), P_POSTFIX);
+        }
+        let recv_ts = self.wrap(recv, P_POSTFIX);
+        if m == "len" {
+            return (format!("{recv_ts}.length"), P_POSTFIX);
+        }
+        let element = match recv_ty {
+            Ty::List(inner) => Some(*inner),
+            _ => None,
+        };
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| match a.value.kind() {
+                ExprKind::Closure(c) => self.closure(c, element.clone()),
+                _ => self.expr(&a.value),
+            })
+            .collect();
+        (format!("{recv_ts}.{ts}({})", args.join(", ")), P_POSTFIX)
+    }
+
+    /// The variants of a data-free enum this file knows, unless it defines
+    /// its own `fn` named `method` (`E::parse`, `e.name()` stay the user's).
+    /// The declared name a path expression spells: `S` for `S`, and
+    /// `k::Op` for `k::Op` when `k` is a `use "kit" as k;` alias.
+    pub fn path_name(&self, e: &Expr) -> Option<String> {
+        self.decls.path_name(e)
+    }
+
+    fn unit_variants(&self, en: &str, method: &str) -> Option<Vec<String>> {
+        if self.decls.impl_method(en, method).is_some() {
+            return None;
+        }
+        let e = self.decls.enums.get(en)?;
+        let mut out = Vec::new();
+        for (name, member) in &e.members {
+            let empty = match member {
+                Member::Struct(fs) => fs.is_empty(),
+                Member::Tuple(ps) => ps.is_empty(),
+            };
+            if !empty {
+                return None;
+            }
+            out.push(name.lexeme.clone());
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// `E::parse(s)`: the variant whose text is `s`, else `null`. A
+    /// string-union enum's text is its value (`#[ts(string_union, style)]`);
+    /// a tagged enum's is the variant's name as written, as in the VM.
+    fn enum_parse(&mut self, en: &str, arg: &Expr) -> Option<String> {
+        let variants = self.unit_variants(en, "parse")?;
+        self.note_type_use(en);
+        let s = self.expr_arg(arg);
+        if let Some(style) = self.decls.string_enums.get(en).copied() {
+            let lits: Vec<String> = variants.iter().map(|v| names::quote(&names::format_variant(v, style))).collect();
+            let t = crate::ty::ts_path(en, false);
+            return Some(format!("((s: string): {t} | null => ([{}] as string[]).includes(s) ? (s as {t}) : null)({s})", lits.join(", ")));
+        }
+        let tf = self.decls.enum_tag_field(en).to_string();
+        let cases: Vec<String> = variants
+            .iter()
+            .map(|v| format!("case {}: return {{ {tf}: {} }};", names::quote(v), names::quote(&self.decls.enum_tag_value(en, v))))
+            .collect();
+        let t = crate::ty::ts_path(en, false);
+        Some(format!("((s: string): {t} | null => {{ switch (s) {{ {} default: return null; }} }})({s})", cases.join(" ")))
+    }
+
+    /// `e.name()`: the variant's text, the one `E::parse` reads back.
+    fn enum_name(&mut self, en: &str, recv: &Expr) -> Option<(String, u8)> {
+        let variants = self.unit_variants(en, "name")?;
+        if self.decls.string_enums.contains_key(en) {
+            return Some(self.ex(recv));
+        }
+        let tf = self.decls.enum_tag_field(en).to_string();
+        let r = self.wrap(recv, P_POSTFIX);
+        if variants.iter().all(|v| self.decls.enum_tag_value(en, v) == *v) {
+            return Some((format!("{r}.{tf}"), P_POSTFIX));
+        }
+        let cases: Vec<String> = variants
+            .iter()
+            .map(|v| format!("case {}: return {};", names::quote(&self.decls.enum_tag_value(en, v)), names::quote(v)))
+            .collect();
+        Some((format!("((t: string): string => {{ switch (t) {{ {} default: return t; }} }})({r}.{tf})", cases.join(" ")), P_POSTFIX))
+    }
+
+    fn access(&mut self, access: &Access, at: usize) -> (String, u8) {
+        match access {
+            Access::Dot { left, right, kind: AccessKind::Direct } => {
+                let unwrapped_left = self.prove(left).unwrap_nullish();
+                if let ExprKind::Literal(Literal::Int(idx)) = right.kind() {
+                    if matches!(unwrapped_left, Ty::Tuple(_) | Ty::Any | Ty::Unknown) {
+                        return (format!("{}[{idx}]", self.wrap(left, P_POSTFIX)), P_POSTFIX);
+                    }
+                    return (self.refuse(at, "numbered field", "only tuples support `.0`, `.1` indexing"), P_POSTFIX);
+                }
+                let Some(field) = right.as_ident() else {
+                    return (self.refuse(at, "numbered field", "only tuples support `.0`, `.1` indexing"), P_POSTFIX);
+                };
+                match unwrapped_left {
+                    Ty::Struct(ref s)
+                        if self.decls.extern_structs.contains(s)
+                            || self.decls.class_extends.contains_key(s)
+                            || self.decls.raw_types.contains_key(s)
+                            || self.decls.impl_method(s, &field.lexeme).is_some() =>
+                    {
+                        (format!("{}.{}", self.wrap(left, P_POSTFIX), field.lexeme), P_POSTFIX)
+                    }
+                    Ty::Struct(s)
+                        if self.decls.field(&s, &field.lexeme).is_none()
+                            && !self.decls.renamed_fields.get(&s).is_some_and(|m| m.values().any(|v| v == &field.lexeme)) =>
+                    {
+                        (self.refuse(field.span().start(), format!("field `{}`", field.lexeme), &format!("struct `{s}` does not declare it")), P_POSTFIX)
+                    }
+                    Ty::Struct(ref s) => {
+                        let ts_f = self
+                            .decls
+                            .renamed_fields
+                            .get(s)
+                            .and_then(|m| m.get(&field.lexeme))
+                            .map(String::as_str)
+                            .unwrap_or(&field.lexeme);
+                        (format!("{}.{ts_f}", self.wrap(left, P_POSTFIX)), P_POSTFIX)
+                    }
+                    Ty::Bytes | Ty::TypedArray(_) if matches!(field.lexeme.as_str(), "byteLength" | "byteOffset" | "buffer" | "length") => {
+                        (format!("{}.{}", self.wrap(left, P_POSTFIX), field.lexeme), P_POSTFIX)
+                    }
+                    Ty::Regex if matches!(field.lexeme.as_str(), "lastIndex" | "source" | "flags") => {
+                        (format!("{}.{}", self.wrap(left, P_POSTFIX), field.lexeme), P_POSTFIX)
+                    }
+                    Ty::List(_) if matches!(field.lexeme.as_str(), "length" | "index" | "input" | "groups") => {
+                        (format!("{}.{}", self.wrap(left, P_POSTFIX), field.lexeme), P_POSTFIX)
+                    }
+                    Ty::Map(..) | Ty::Set(_) if field.lexeme == "size" => {
+                        (format!("{}.size", self.wrap(left, P_POSTFIX)), P_POSTFIX)
+                    }
+                    Ty::Dict(_) | Ty::Union(_) | Ty::Any | Ty::Json | Ty::Unknown => (format!("{}.{}", self.wrap(left, P_POSTFIX), field.lexeme), P_POSTFIX),
+                    _ => (self.refuse(field.span().start(), format!("field `{}`", field.lexeme), "the value is not a struct"), P_POSTFIX),
+                }
+            }
+            Access::Square { left, key, kind: AccessKind::Direct } => match self.prove(left) {
+                Ty::Dict(_) => (format!("({} ?? null)", self.dict_get(left, key)), P_PRIMARY),
+                Ty::Any => (format!("{}[{}]", self.wrap(left, P_POSTFIX), self.expr(key)), P_POSTFIX),
+                Ty::List(_) if self.in_check && self.prove(key) == Ty::Int => {
+                    (format!("{}[{}]", self.wrap(left, P_POSTFIX), self.expr(key)), P_POSTFIX)
+                }
+                Ty::List(_) => (self.refuse(at, "list index", "out of range it faults in Nina and reads undefined in TypeScript; use `.get(i)` or index in a check only"), P_POSTFIX),
+                _ => (self.refuse(at, "index", "the declared types do not prove whether this is a list or a dict"), P_POSTFIX),
+            },
+            Access::DoubleColon { left, right } => {
+                // `k::NAME`, a kit const or fn value (r[impl lina.use.page.as])
+                let kit_item = left
+                    .as_ident()
+                    .filter(|k| self.decls.namespaces.contains_key(&k.lexeme))
+                    .map(|k| format!("{}::{}", k.lexeme, right.lexeme))
+                    .filter(|q| self.decls.consts.contains_key(q) || self.decls.fns.contains_key(q));
+                if let Some(q) = kit_item {
+                    self.note_value_use(&q);
+                    return (crate::ty::ts_path(&q, true), P_POSTFIX);
+                }
+                let Some(enum_name) = self.path_name(left) else {
+                    return (self.refuse(at, "`::` path", "it does not name a variant of an enum in this file"), P_PRIMARY);
+                };
+                let enum_ident = Ident::new(enum_name, left.location());
+                match self.decls.member(&enum_ident.lexeme, &right.lexeme) {
+                    Some(Member::Struct(fields)) if fields.is_empty() => {
+                        self.note_type_use(&enum_ident.lexeme);
+                        if let Some(formatted) = self.decls.variant_str(&enum_ident.lexeme, &right.lexeme) {
+                            (names::quote(&formatted), P_PRIMARY)
+                        } else {
+                            let tf = self.decls.enum_tag_field(&enum_ident.lexeme);
+                            let tv = self.decls.enum_tag_value(&enum_ident.lexeme, &right.lexeme);
+                            (format!("{{ {tf}: {} }}", names::quote(&tv)), P_PRIMARY)
+                        }
+                    }
+                    Some(Member::Tuple(ps)) if ps.is_empty() => {
+                        self.note_type_use(&enum_ident.lexeme);
+                        if let Some(formatted) = self.decls.variant_str(&enum_ident.lexeme, &right.lexeme) {
+                            (names::quote(&formatted), P_PRIMARY)
+                        } else {
+                            let tf = self.decls.enum_tag_field(&enum_ident.lexeme);
+                            let tv = self.decls.enum_tag_value(&enum_ident.lexeme, &right.lexeme);
+                            (format!("{{ {tf}: {} }}", names::quote(&tv)), P_PRIMARY)
+                        }
+                    }
+                    Some(_) => (self.refuse(at, "variant without its payload", "give the payload"), P_PRIMARY),
+                    None => (self.refuse(at, "`::` path", "it does not name a variant of an enum in this file"), P_PRIMARY),
+                }
+            }
+            Access::Dot { left, right, kind: AccessKind::Option } => {
+                if matches!(self.prove(left), Ty::Opt(ref inner) if matches!(**inner, Ty::Int | Ty::Float | Ty::Bool)) {
+                    return (self.refuse(at, "option chain `?.`", "a missing value is undefined in TypeScript and null in Nina; match on the option"), P_POSTFIX);
+                }
+                if let ExprKind::Literal(Literal::Int(idx)) = right.kind() {
+                    return (format!("{}?.[{idx}]", self.wrap(left, P_POSTFIX)), P_POSTFIX);
+                }
+                let Some(field) = right.as_ident() else {
+                    return (self.refuse(at, "option chain `?.`", "expected a field name after `?.`"), P_POSTFIX);
+                };
+                (format!("{}?.{}", self.wrap(left, P_POSTFIX), field.lexeme), P_POSTFIX)
+            }
+            Access::Square { left, key, kind: AccessKind::Option } => {
+                (format!("{}?.[{}]", self.wrap(left, P_POSTFIX), self.expr(key)), P_POSTFIX)
+            }
+            Access::Dot { .. } | Access::Square { .. } => {
+                (self.refuse(at, "option chain `?.`", "a missing value is undefined in TypeScript and null in Nina; match on the option"), P_POSTFIX)
+            }
+            Access::Identity { .. } => {
+                if self.current_class.is_some() {
+                    ("this".into(), P_PRIMARY)
+                } else {
+                    (self.refuse(at, "self", "methods require a `#[ts(class)]` or `#[svelte(store)]` struct"), P_PRIMARY)
+                }
+            }
+        }
+    }
+}
+
+/// Collect local variable names that are assigned to anywhere inside `e`.
+pub(crate) fn collect_mutated(e: &Expr, out: &mut BTreeSet<String>) {
+    match e.kind() {
+        ExprKind::Block(b) => {
+            for s in &b.body {
+                collect_mutated_stmt(s, out);
+            }
+            if let Some(y) = &b.yielded_expr {
+                collect_mutated(y, out);
+            }
+        }
+        ExprKind::If(i) => {
+            collect_mutated(&i.condition, out);
+            collect_mutated(&i.main_body, out);
+            if let Some(el) = &i.else_expr {
+                collect_mutated(el, out);
+            }
+        }
+        ExprKind::Match(m) => {
+            collect_mutated(&m.identity, out);
+            for c in &m.cases {
+                collect_mutated(c.body(), out);
+            }
+        }
+        ExprKind::For(f) => {
+            collect_mutated(&f.iterator, out);
+            collect_mutated(&f.body, out);
+        }
+        ExprKind::While(w) => {
+            collect_mutated(&w.header, out);
+            collect_mutated(&w.body, out);
+        }
+        ExprKind::Loop(l) => collect_mutated(&l.body, out),
+        ExprKind::Return(r) => {
+            if let Some(v) = &r.value {
+                collect_mutated(v, out);
+            }
+        }
+        ExprKind::Grouping(g) => collect_mutated(&g.inner, out),
+        ExprKind::Absolve(a) => {
+            collect_mutated(&a.left, out);
+            collect_mutated(&a.handler, out);
+        }
+        ExprKind::Closure(c) => collect_mutated(&c.body, out),
+        ExprKind::Call(c) => {
+            if c.left.as_ident().is_some_and(|i| i.lexeme == "js_coalesce_assign") {
+                if let Some(id) = c.arguments.first().and_then(|a| a.value.as_ident()) {
+                    out.insert(id.lexeme.clone());
+                }
+            }
+            collect_mutated(&c.left, out);
+            for a in &c.arguments {
+                collect_mutated(&a.value, out);
+            }
+        }
+        ExprKind::Evaluation(ev) => {
+            collect_mutated(&ev.left, out);
+            collect_mutated(&ev.right, out);
+        }
+        ExprKind::Equality(eq) => {
+            collect_mutated(&eq.left, out);
+            collect_mutated(&eq.right, out);
+        }
+        ExprKind::Logical(l) => {
+            collect_mutated(&l.left, out);
+            collect_mutated(&l.right, out);
+        }
+        ExprKind::Coalescence(c) => {
+            collect_mutated(&c.left, out);
+            collect_mutated(&c.right, out);
+        }
+        ExprKind::Unary(u) => collect_mutated(&u.right, out),
+        ExprKind::Literal(Literal::Array(xs) | Literal::Tuple(xs)) => {
+            for x in xs {
+                collect_mutated(x, out);
+            }
+        }
+        ExprKind::Literal(Literal::Record(fs)) => {
+            for (_, v) in fs {
+                collect_mutated(v, out);
+            }
+        }
+        ExprKind::Literal(Literal::Struct(s)) => {
+            if let Some(b) = &s.base {
+                collect_mutated(b, out);
+            }
+            for (_, v) in &s.fields {
+                collect_mutated(v, out);
+            }
+        }
+        ExprKind::Range(r) => {
+            collect_mutated(&r.start, out);
+            collect_mutated(&r.end, out);
+        }
+        ExprKind::Access(Access::Dot { left, .. }) => collect_mutated(left, out),
+        ExprKind::Access(Access::Square { left, key, .. }) => {
+            collect_mutated(left, out);
+            collect_mutated(key, out);
+        }
+        ExprKind::Propagate(p) => collect_mutated(&p.expr, out),
+        _ => {}
+    }
+}
+
+fn is_builtin_js_class(name: &str) -> bool {
+    matches!(
+        name,
+        "TextEncoder" | "TextDecoder" | "URL" | "URLSearchParams" | "Date" | "Promise" | "RegExp"
+            | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "URIError" | "DOMException"
+            | "Blob" | "File" | "ArrayBuffer" | "SharedArrayBuffer" | "DataView"
+            | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array"
+            | "Float32Array" | "Float64Array" | "Uint8ClampedArray" | "BigInt64Array" | "BigUint64Array"
+            | "Map" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry"
+            | "AbortController" | "EventTarget" | "ReadableStream" | "WritableStream" | "TransformStream"
+            | "Response" | "Request" | "Headers" | "FormData" | "Worker" | "BroadcastChannel"
+            | "MessageChannel" | "CustomEvent" | "Event" | "Proxy" | "CompressionStream"
+            | "DecompressionStream" | "AudioContext" | "WebSocket" | "EventSource" | "FileReader"
+    )
+}
+
+fn collect_mutated_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
+    match s.kind() {
+        StmtKind::Assignment(a) => {
+            if let Some(id) = a.left.as_ident() {
+                out.insert(id.lexeme.clone());
+            }
+            collect_mutated(&a.right, out);
+        }
+        StmtKind::Let(l) => collect_mutated(&l.right, out),
+        StmtKind::Expr(e) => collect_mutated(e, out),
+        _ => {}
+    }
+}
+
+fn branch(head: String, body: Vec<String>) -> Vec<String> {
+    match body.as_slice() {
+        [one] if !one.contains('\n') => vec![format!("{head} {one}")],
+        _ => [vec![format!("{head} {{")], indent(body), vec!["}".into()]].concat(),
+    }
+}
+
+pub fn indent(lines: Vec<String>) -> Vec<String> {
+    lines.into_iter().map(|l| l.split('\n').map(|part| format!("    {part}")).collect::<Vec<_>>().join("\n")).collect()
+}
+
+fn braces(fields: Vec<String>) -> String {
+    if fields.is_empty() { "{}".into() } else { format!("{{ {} }}", fields.join(", ")) }
+}
+
+fn field_name(field: &parse::StructField) -> Option<&str> {
+    match &field.name {
+        FieldKey::Ident(i) => Some(i.lexeme.as_str()),
+        FieldKey::Int(_) => None,
+    }
+}
+
+fn is_path(e: &Expr) -> bool {
+    match e.kind() {
+        ExprKind::Ident(_) => true,
+        ExprKind::Grouping(g) => is_path(&g.inner),
+        ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Direct }) => right.as_ident().is_some() && is_path(left),
+        ExprKind::Access(Access::Identity { .. }) => true,
+        _ => false,
+    }
+}
+
+pub fn kind_name(kind: &ExprKind) -> &'static str {
+    match kind {
+        ExprKind::Absolve(_) => "absolve",
+        ExprKind::Access(_) => "access",
+        ExprKind::Atom(_) => "atom",
+        ExprKind::Block(_) => "block",
+        ExprKind::Break(_) => "break",
+        ExprKind::Call(_) => "call",
+        ExprKind::Closure(_) => "closure",
+        ExprKind::Collect(_) => "collect",
+        ExprKind::Continue(_) => "continue",
+        ExprKind::Equality(_) => "comparison",
+        ExprKind::Evaluation(_) => "arithmetic",
+        ExprKind::For(_) => "for loop",
+        ExprKind::FString(_) => "f-string",
+        ExprKind::Grouping(_) => "parentheses",
+        ExprKind::Ident(_) => "name",
+        ExprKind::If(_) => "if",
+        ExprKind::In(_) => "`in` test",
+        ExprKind::Is(_) => "`is` test",
+        ExprKind::Literal(_) => "literal",
+        ExprKind::Logical(_) => "`and` / `or`",
+        ExprKind::Loop(_) => "loop",
+        ExprKind::Match(_) => "match",
+        ExprKind::Coalescence(_) => "`??`",
+        ExprKind::Propagate(_) => "`?` propagation",
+        ExprKind::Raise(_) => "raise",
+        ExprKind::Range(_) => "range",
+        ExprKind::Return(_) => "return",
+        ExprKind::Unary(_) => "unary operator",
+        ExprKind::Unwrap(_) => "`!` unwrap",
+        ExprKind::While(_) => "while loop",
+        ExprKind::Poison(_) => "expression that did not parse",
+    }
+}
+
+pub fn stmt_name(kind: &StmtKind) -> &'static str {
+    match kind {
+        StmtKind::Let(_) => "let",
+        StmtKind::Module(_) => "module declaration",
+        StmtKind::Assignment(_) => "assignment",
+        StmtKind::Expr(_) => "expression statement",
+        StmtKind::Item(_) => "item",
+        StmtKind::Unit(_) => "unit declaration",
+        StmtKind::Needs(_) => "needs declaration",
+    }
+}
+
+fn collect_pat_names(pat: &Pat, out: &mut BTreeSet<String>) {
+    match pat.kind() {
+        PatKind::Ident(id) => {
+            if id.lexeme != "_" {
+                out.insert(id.lexeme.clone());
+            }
+        }
+        PatKind::Tuple(ps) => {
+            for p in ps {
+                collect_pat_names(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_has_await(e: &Expr) -> bool {
+    match e.kind() {
+        ExprKind::Call(c) => {
+            if c.left.as_ident().is_some_and(|i| matches!(i.lexeme.as_str(), "await_js" | "__await")) {
+                return true;
+            }
+            expr_has_await(&c.left) || c.arguments.iter().any(|a| expr_has_await(&a.value))
+        }
+        ExprKind::Block(b) => {
+            b.body.iter().any(stmt_has_await) || b.yielded_expr.as_ref().is_some_and(|y| expr_has_await(y))
+        }
+        ExprKind::If(i) => {
+            expr_has_await(&i.condition)
+                || expr_has_await(&i.main_body)
+                || i.else_expr.as_ref().is_some_and(|el| expr_has_await(el))
+        }
+        ExprKind::Grouping(g) => expr_has_await(&g.inner),
+        ExprKind::Unwrap(u) => expr_has_await(&u.expr),
+        ExprKind::Unary(u) => expr_has_await(&u.right),
+        ExprKind::Evaluation(ev) => expr_has_await(&ev.left) || expr_has_await(&ev.right),
+        ExprKind::Logical(l) => expr_has_await(&l.left) || expr_has_await(&l.right),
+        ExprKind::Coalescence(c) => expr_has_await(&c.left) || expr_has_await(&c.right),
+        ExprKind::Equality(eq) => expr_has_await(&eq.left) || expr_has_await(&eq.right),
+        ExprKind::Return(r) => r.value.as_ref().is_some_and(|v| expr_has_await(v)),
+        ExprKind::For(f) => expr_has_await(&f.iterator) || expr_has_await(&f.body),
+        ExprKind::While(w) => expr_has_await(&w.header) || expr_has_await(&w.body),
+        ExprKind::Loop(l) => expr_has_await(&l.body),
+        ExprKind::Absolve(a) => expr_has_await(&a.left) || expr_has_await(&a.handler),
+        // `(await x).ok`, `[await a, b]`, `{ v: await x }`: an await under
+        // a member, an index or a literal still makes the block async.
+        ExprKind::Access(access) => match access {
+            Access::Identity { .. } => false,
+            Access::Dot { left, right, .. } => expr_has_await(left) || expr_has_await(right),
+            Access::DoubleColon { left, .. } => expr_has_await(left),
+            Access::Square { left, key, .. } => expr_has_await(left) || expr_has_await(key),
+        },
+        ExprKind::Literal(literal) => match literal {
+            Literal::Array(xs) | Literal::Tuple(xs) => xs.iter().any(expr_has_await),
+            Literal::Record(fields) => fields.iter().any(|(_, v)| expr_has_await(v)),
+            Literal::Struct(st) => st.fields.iter().any(|(_, v)| expr_has_await(v)) || st.base.as_ref().is_some_and(|b| expr_has_await(b)),
+            _ => false,
+        },
+        ExprKind::FString(f) => f.parts.iter().any(|p| matches!(p, FStringPart::Expr(x) if expr_has_await(x))),
+        ExprKind::Match(m) => {
+            expr_has_await(&m.identity) || m.cases.iter().any(|c| c.guard().is_some_and(expr_has_await) || expr_has_await(c.body()))
+        }
+        ExprKind::Raise(r) => expr_has_await(&r.value),
+        ExprKind::Range(r) => expr_has_await(&r.start) || expr_has_await(&r.end),
+        ExprKind::Propagate(p) => expr_has_await(&p.expr),
+        ExprKind::Closure(_) => false,
+        _ => false,
+    }
+}
+
+fn stmt_has_await(s: &Stmt) -> bool {
+    match s.kind() {
+        StmtKind::Let(l) => expr_has_await(&l.right),
+        StmtKind::Assignment(a) => expr_has_await(&a.left) || expr_has_await(&a.right),
+        StmtKind::Expr(e) => expr_has_await(e),
+        _ => false,
+    }
+}
+
+/// A format spec, parsed the way `lina-library`'s `std::fmt` parses it.
+#[derive(Default)]
+struct FmtSpec {
+    fill: Option<char>,
+    align: Option<char>,
+    plus: bool,
+    zero: bool,
+    width: usize,
+    group: bool,
+    precision: Option<usize>,
+    kind: Option<char>,
+}
+
+impl FmtSpec {
+    fn parse(text: &str) -> Option<FmtSpec> {
+        let cs: Vec<char> = text.chars().collect();
+        let mut s = FmtSpec::default();
+        let mut i = 0;
+        let is_align = |c: char| matches!(c, '<' | '>' | '^');
+        if cs.len() >= 2 && is_align(cs[1]) {
+            (s.fill, s.align, i) = (Some(cs[0]), Some(cs[1]), 2);
+        } else if cs.first().copied().is_some_and(is_align) {
+            (s.align, i) = (Some(cs[0]), 1);
+        }
+        if cs.get(i) == Some(&'+') {
+            (s.plus, i) = (true, i + 1);
+        }
+        if cs.get(i) == Some(&'0') {
+            (s.zero, i) = (true, i + 1);
+        }
+        let digits = |i: &mut usize| -> Option<usize> {
+            let start = *i;
+            while cs.get(*i).is_some_and(char::is_ascii_digit) {
+                *i += 1;
+            }
+            (*i > start).then(|| cs[start..*i].iter().collect::<String>().parse().ok()).flatten()
+        };
+        s.width = digits(&mut i).unwrap_or(0);
+        if cs.get(i) == Some(&',') {
+            (s.group, i) = (true, i + 1);
+        }
+        if cs.get(i) == Some(&'.') {
+            i += 1;
+            s.precision = Some(digits(&mut i)?);
+        }
+        if let Some(&c) = cs.get(i)
+            && matches!(c, 'x' | 'X' | 'b' | 'o' | 'e' | 'f' | '%')
+        {
+            (s.kind, i) = (Some(c), i + 1);
+        }
+        (i == cs.len()).then_some(s)
+    }
+}
+
+/// The pattern and flags of a `re"…"` literal: `re"/a+/gi"` is `("a+", "gi")`, `re"a+"` is
+/// `("a+", "")`.
+fn lit_re(e: &Expr) -> Option<(String, String)> {
+    let ExprKind::Call(call) = e.kind() else { return None };
+    let ExprKind::Ident(i) = call.left.kind() else { return None };
+    if i.lexeme != "__lit_re" || call.arguments.len() != 1 {
+        return None;
+    }
+    let ExprKind::Literal(Literal::String(raw)) = call.arguments[0].value.kind() else { return None };
+    if let Some(rest) = raw.strip_prefix('/')
+        && let Some(slash) = rest.rfind('/')
+        && rest[slash + 1..].chars().all(|c| matches!(c, 'g' | 'i' | 'm' | 's' | 'u' | 'y' | 'd' | 'v'))
+    {
+        return Some((rest[..slash].to_string(), rest[slash + 1..].to_string()));
+    }
+    Some((raw.clone(), String::new()))
+}

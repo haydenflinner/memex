@@ -1,0 +1,160 @@
+= Build-lock fairness: bounded bypass in both directions
+<build-lock-fairness-bounded-bypass-in-both-directions>
+Date: 2026-12-02.
+
+== Cause
+<cause>
+Twice in three hours, verification-only lanes waited 20 to 25 minutes behind back-to-back compile-only holds. The wasmshim lane names one case in `docs/devlog/wasmshim-2026-12-02.md`. Its browser e2e needed about two minutes. The inviteagent lane hit the same shape.
+
+`lockf -k` keeps first-come lock order. That property removed stale locks, but it also made a convoy. Once two compile jobs waited in the kernel queue, a later test job had to wait behind both. A compile job can hold the lock for 20 minutes. A test or e2e job has a 5 minute ceiling, and many finish in two minutes.
+
+== First pass and the inversion
+<first-pass-and-the-inversion>
+The first pass put a ticket queue in front of the kernel execution lock. Compile-only jobs are class B. Tests, benchmarks, `cargo run`, e2e and other jobs are class S. A class-S ticket could pass a waiting class-B ticket. A compile became urgent after two class-S selections, counted from the later of its enqueue or the most recent compile selection.
+
+The reset rule was the defect. A compile selection reset the base for every compile ticket still waiting, even tickets that did not run. The macnative lane met the inversion while it waited for a GPUI compile. Its older compile ticket 12 still waited while short ticket 14 ran. Tickets 13 and 15 waited behind them. Compile selections between those short selections erased ticket 12's memory of earlier bypasses.
+
+The first pass still protected memory correctly. It only failed at ordering.
+
+== Second-pass rule
+<second-pass-rule>
+The current queue keeps two independent bounds.
+
+The first bound is the rotation cap. `DSA_LOCK_COMPILE_BYPASS`, default 2, counts consecutive class-S selections since the most recent class-B selection. When both classes wait and the count reaches the cap, the oldest waiting compile runs. Compile tickets are FIFO. A younger compile never takes an older compile's place.
+
+The second bound is bypass age. Every ticket records the short-selection counter at its enqueue. The oldest waiting compile ages by one for every short selection after that point. Compile selections do not reset this age. At `DSA_LOCK_COMPILE_AGE`, default 4, the compile reaches its aging horizon. A short ticket that arrives after the horizon cannot pass it.
+
+The horizon is precise. If the compile ticket's birth count is `b` and the age cap is 4, the horizon is `b + 4`. A short ticket whose birth count is at least `b + 4` arrived after the compile aged. A short ticket with a smaller birth count was already inside the queue. It may still pass, but the two-consecutive rotation cap still applies.
+
+This closes the reset hop without making one urgent compile batch. Already queued short jobs can drain through the normal rotation. Late short jobs cannot keep moving behind the next compile and then claim that they were only passing an unstarted compile.
+
+== Why this shape
+<why-this-shape>
+I kept the ticket queue because the kernel execution lock must remain the only execution permit. A parallel test slot would admit more memory pressure. Compile yielding has no safe boundary inside one `cargo build` or release link.
+
+I did not use wall-time aging. Time spent behind another compile is not a short-job bypass. If it counted, every compile behind a 20 minute link would become old, and short jobs would meet the original convoy again.
+
+I also did not make total bypass age an unconditional priority. Every compile waiting through the same short jobs reaches the same age. A drain of all of them before the next short job would be another convoy. The horizon rule is narrower. It closes the boundary only to short jobs that arrive after the compile reaches its age cap.
+
+The starvation bounds are queue-order bounds:
+
+- A compile waits behind at most `DSA_LOCK_COMPILE_BYPASS` consecutive short selections. Its lifetime age also cannot be reset by another compile.
+- A short job can be age-blocked only by compile tickets that were already in an earlier short-count generation. Compiles that arrive after it have a later aging horizon. That older compile backlog is finite.
+- Within each class, tickets stay FIFO. There is no starvation hop inside the compile class.
+
+== Race and crash behavior
+<race-and-crash-behavior>
+Ticket creation and selection run under a second kernel-held lock, `$LOCK.queue/.lock`. The queue lock covers only one metadata operation. No code holds it while it takes the execution lock. The two locks have no ordering cycle.
+
+This gives a linearizable handoff. If a short job's enqueue finishes before the selection pass, the scan sees it. If the selection pass finishes first, the compile job becomes active and the short job arrives too late to pass it. Only one ticket can become active, because the scan and the waiting-to-active rename happen in the same critical section. The owner can still unlink that ticket between the scan and the rename. A failed rename then means "turn still open", not an error, and the next poll scans again.
+
+A ticket names its owner pid. Queue passes remove tickets whose owner is dead or a zombie. An active ticket can also use the live inner holder in `$LOCK.holder` as a witness when the outer wrapper died after acquisition. The holder metadata writes are atomic, so a scan cannot read half a record. If a kill still leaves an uncertain state, the worst case is a degraded order or one extra waiter in the kernel lock. The execution lock still prevents concurrent heavy jobs.
+
+`DSA_LOCK_QUEUE_POLL` sets the poll interval, default 1 s. `DSA_LOCK_COMPILE_BYPASS` sets the consecutive rotation cap, default 2. `DSA_LOCK_COMPILE_AGE` sets the lifetime aging horizon, default 4.
+
+== Measurements
+<measurements>
+`tools/build-lock-fairness.test.sh` uses a private lock and sleeping stand-in jobs. The command lines carry `cargo build` or `cargo test` tokens only so the existing classifier puts them in the intended class. No cargo build runs.
+
+=== The original compile convoy
+<the-original-compile-convoy>
+Before the first fix, with one 2.8 s holder, two 0.7 s compile jobs queued before one 0.12 s short job:
+
+```text
+start order: C0 C1 C2 T
+T delay after C0 end: 1.881s
+ordering: fifo=true fair=false
+overlap in execution intervals: false
+```
+
+After the second pass, the same contest gave:
+
+```text
+start order: C0 T C1 C2
+T delay after C0 end: 0.377s
+ordering: fifo=false fair=true
+overlap in execution intervals: false
+```
+
+The delay is queue handoff and process startup on a loaded machine. Other lanes ran on the machine during the measurement.
+
+=== The inversion
+<the-inversion>
+The inversion scenario gives the victim compile `CV` two older compile tickets and two batches of short jobs. Three more short jobs arrive near the end of the second older compile.
+
+With the first-pass script copied from commit `06523ee2`, the order was:
+
+```text
+start order: C0 T1 T2 C1 T3 T4 C2 T5 T6 CV T7
+ordering: fifo=true fair=false
+overlap in execution intervals: false
+```
+
+`T5` and `T6` arrived after earlier rotations had already passed `CV`. They still passed it because `C1` and `C2` had reset its bypass base.
+
+With the second-pass script, the same scenario gave:
+
+```text
+start order: C0 T1 T2 C1 T3 T4 C2 CV T5 T6 T7
+ordering: fifo=false fair=true
+overlap in execution intervals: false
+```
+
+The late short jobs stayed FIFO behind themselves. They did not pass the aged compile.
+
+=== Steady load and close arrivals
+<steady-load-and-close-arrivals>
+The steady-load scenario kept the short-job relief order:
+
+```text
+C0 T1 T2 C1 T3 T4 C2
+overlap in execution intervals: false
+```
+
+The close-arrival scenario launched four compile jobs and six short jobs within about 250 ms. The class order was:
+
+```text
+C S S C S S C S S C C
+overlap in execution intervals: false
+```
+
+The last two compile jobs sit adjacent because no short job remains.
+
+To reproduce the two baselines and the fixed ordering:
+
+```sh
+git show 32bdd923:tools/build-lock > /tmp/build-lock-fifo
+chmod +x /tmp/build-lock-fifo
+tools/build-lock-fairness.test.sh --script /tmp/build-lock-fifo --expect fifo --scenario convoy
+
+git show 06523ee2:tools/build-lock > /tmp/build-lock-firstpass
+chmod +x /tmp/build-lock-firstpass
+tools/build-lock-fairness.test.sh --script /tmp/build-lock-firstpass --expect fifo --scenario inversion
+
+tools/build-lock-fairness.test.sh --expect fair --scenario convoy
+tools/build-lock-fairness.test.sh --expect fair --scenario inversion
+tools/build-lock-fairness.test.sh --expect fair --scenario steady
+tools/build-lock-fairness.test.sh --expect fair --scenario race
+```
+
+The queue costs time on each acquisition. Eight uncontended `true` runs on the loaded machine had a median of 0.477 s with the first-pass queue and 0.238 s before it. The medians moved with system load, but the added cost stayed in the 0.2 to 0.3 s range. That cost is small beside the minute-scale jobs the lock exists to serialize.
+
+== Verification
+<verification>
+`tools/build-lock.test.sh` passes. Its relevant cases are:
+
+- `--try` refuses at once while the lock is held.
+- A waiter prints the holder line.
+- After `kill -9` of the holder, the next caller acquires in under 1 s.
+- The queue sweeps a killed waiting ticket, and the stale ticket cannot deadlock the queue.
+- The hold limit still kills the job process group and exits 124.
+- Compile-only commands keep the 1200 s ceiling. Tests and chained build plus e2e commands keep 300 s.
+- A build-lock inside a held job runs re-entrantly. This is the deploy-web and deploy-thin shape.
+- The memory gate waits below the threshold, starts only after memory frees, does not count the wait against the hold, gives up with 75, and keeps `--try` nonblocking.
+- The disk gate still prunes first and refuses with 75 when disk space stays low.
+
+The fairness stress script passes all four scenarios. Every scenario also checked execution intervals and found no overlap.
+
+== Left
+<left>
+A lane keeps its old copy of `tools/build-lock` until it rebases. During that transition an old caller can use the first-pass ordering rules against the same ticket files. This can weaken ordering, but it cannot weaken memory safety. No production e2e or cargo command ran in this lane. The evidence here is the shell acceptance suite and the private-lock stress script.

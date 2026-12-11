@@ -1,0 +1,1031 @@
+// tools/witness.lina — Pure-Mimas replacement for tools/witness.mjs,
+// tools/witness.test.mjs, and tools/witness-concept.test.mjs.
+//
+// Reads a bounded tail of a JSONL telemetry source, computes a dated
+// observation with histogram and slowest-span exemplar, journals rule
+// transitions before publishing, and updates a marked card on a Nina
+// witness page through the agent bridge.
+//
+// Usage:
+//   mimas run tools/witness.lina -- --source FILE --state DIR --bridge PORT --nina-revision SHA40 [opts]
+//   mimas run tools/witness.lina -- --test
+
+use std::fs;
+use std::http;
+use std::json;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+use std::sys;
+use "lib/bridge" as bridge;
+use "lib/cli" as cli;
+
+const READER_VERSION = "witness-1";
+const MAX_BYTES = 262144;
+
+struct WitnessConfig {
+    source: str,
+    state: str,
+    bridge: int,
+    nina_revision: str,
+    witness: str,
+    budget_ms: int,
+    stale_ms: int,
+    interval_ms: int,
+    watch: bool,
+}
+
+struct TailResult {
+    ok: bool,
+    err_code: str,
+    text: str,
+    generation: str,
+    start: int,
+    end: int,
+    size: int,
+    omitted_bytes: int,
+    pending_bytes: int,
+}
+
+struct Bucket {
+    le: str,
+    count: int,
+}
+
+struct Exemplar {
+    present: bool,
+    trace_id: str,
+    name: str,
+    duration_ms: float,
+    service: str,
+    service_version: str,
+    time_unix_ms: int,
+    synthetic: bool,
+}
+
+struct Observation {
+    reader: str,
+    witness: str,
+    nina_revision: str,
+    pin_verified: bool,
+    observed_at: int,
+    expires_at: int,
+    source: str,
+    budget_ms: int,
+    stale_ms: int,
+    samples: int,
+    rejected: int,
+    has_latest_at: bool,
+    latest_at: int,
+    exemplar: Exemplar,
+    buckets: [Bucket],
+    sum_ms: float,
+    active: [str],
+    has_source_error: bool,
+    source_error: str,
+    has_generation: bool,
+    generation: str,
+    start: int,
+    end: int,
+    size: int,
+    omitted_bytes: int,
+    pending_bytes: int,
+}
+
+// ── Utilities ────────────────────────────────────────────────────────
+
+fn json_str_array(items: [str]) -> str {
+    let parts: [str] = [];
+    for s in items { parts.push(json::quote(s)); }
+    "[" + parts.join(",") + "]"
+}
+
+fn pad2(n: int) -> str {
+    if n < 10 { f"0{n}" } else { f"{n}" }
+}
+
+fn pad3(n: int) -> str {
+    if n < 10 { f"00{n}" } else if n < 100 { f"0{n}" } else { f"{n}" }
+}
+
+fn pad4(n: int) -> str {
+    if n < 10 { f"000{n}" } else if n < 100 { f"00{n}" } else if n < 1000 { f"0{n}" } else { f"{n}" }
+}
+
+/// Convert epoch milliseconds to ISO-8601 UTC string (YYYY-MM-DDTHH:MM:SS.mmmZ).
+fn iso_utc(ms: int) -> str {
+    let secs = ms div 1000;
+    let rem_ms = ms - secs * 1000;
+    if rem_ms < 0 {
+        secs -= 1;
+        rem_ms += 1000;
+    }
+    let days = secs div 86400;
+    let sod = secs - days * 86400;
+    if sod < 0 {
+        days -= 1;
+        sod += 86400;
+    }
+    let hh = sod div 3600;
+    let mm = (sod - hh * 3600) div 60;
+    let ss = sod - hh * 3600 - mm * 60;
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719468;
+    let era = if z >= 0 { z div 146097 } else { (z - 146096) div 146097 };
+    let doe = z - era * 146097;
+    let yoe = (doe - doe div 1460 + doe div 36524 - doe div 146096) div 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe div 4 - yoe div 100);
+    let mp = (5 * doy + 2) div 153;
+    let d = doy - (153 * mp + 2) div 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 { y += 1; }
+    f"{pad4(y)}-{pad2(m)}-{pad2(d)}T{pad2(hh)}:{pad2(mm)}:{pad2(ss)}.{pad3(rem_ms)}Z"
+}
+
+fn stamp_opt(has: bool, ms: int) -> str {
+    if !has { "none" } else { iso_utc(ms) }
+}
+
+fn format_num(x: float) -> str {
+    let i = x.round().to_int();
+    if (x - i.to_float()).abs() < 0.0000001 { f"{i}" } else { f"{x}" }
+}
+
+fn parse_int_strict(s: str) -> (bool, int) {
+    let t = s.trim();
+    if !re"^-?[0-9]+$".is_match(t) { return (false, 0); }
+    let failed = false;
+    let v = parse::from_json(t) absolve |_| { failed = true; parse::from_json("0")! };
+    if failed { return (false, 0); }
+    (true, v.int_or(0))
+}
+
+fn now_ms() -> int {
+    let raw = process::run("python3", ["-c", "import time; print(int(time.time()*1000))"]) absolve |_| "";
+    let (ok, v) = parse_int_strict(raw);
+    if ok { v } else { 0 }
+}
+
+fn resolve_path(p: str) -> str {
+    if p.starts_with("/") { return normalize_path(p); }
+    let cwd = fs::cwd() absolve |_| ".";
+    normalize_path(cwd + "/" + p)
+}
+
+fn normalize_path(p: str) -> str {
+    let parts = p.split("/");
+    let stack: [str] = [];
+    for seg in parts {
+        if seg == "" || seg == "." { continue; }
+        if seg == ".." {
+            if stack.len() > 0 { let _ = stack.pop(); }
+        } else {
+            stack.push(seg);
+        }
+    }
+    "/" + stack.join("/")
+}
+
+fn last_index_of(s: str, ch: str) -> int {
+    if !s.contains(ch) { return -1; }
+    let parts = s.split(ch);
+    s.len() - parts[parts.len() - 1].len() - ch.len()
+}
+
+fn first_index_of(s: str, ch: str) -> int {
+    if !s.contains(ch) { return -1; }
+    s.split(ch)[0].len()
+}
+
+fn literal(value: str) -> str {
+    let cleaned = re"[\\r\\n`<>*_\[\]\\\|#]".replace_all(value, " ");
+    if cleaned.len() > 512 { cleaned.slice(0, 512) } else { cleaned }
+}
+
+#[scans]
+fn str_list_contains(xs: [str], target: str) -> bool {
+    for x in xs { if x == target { return true; } }
+    false
+}
+
+fn str_lists_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false; }
+    let i = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// ── Bridge auth ──────────────────────────────────────────────────────
+
+fn bridge_issue(port: int, op: str, args_json: str) -> (bool, str, Value) {
+    let url = f"http://127.0.0.1:{port}/agent/issue";
+    let body = f"\{\"op\":{json::quote(op)},\"args\":{args_json},\"ms\":10000\}";
+    let http_err = "";
+    let (status, resp) = http::post(url, body, bridge::headers(port)) absolve |e| {
+        http_err = f"{e}";
+        (0, "")
+    };
+    if http_err != "" {
+        return (false, f"witness bridge: {op}: {http_err}", parse::from_json("null")!);
+    }
+    let parse_err = "";
+    let parsed = parse::from_json(resp) absolve |e| {
+        parse_err = f"{e}";
+        parse::from_json("null")!
+    };
+    if parse_err != "" {
+        return (false, f"witness bridge: {op}: invalid json ({parse_err})", parse::from_json("null")!);
+    }
+    if status < 200 || status >= 300 || !parsed.get("ok").bool_or(false) {
+        let err = parsed.get("error").str_or(f"{status}");
+        return (false, f"witness bridge: {op}: {err}", parse::from_json("null")!);
+    }
+    (true, "", parsed.get("result"))
+}
+
+// ── Bounded Tail Read ────────────────────────────────────────────────
+
+fn file_stat_info(path: str) -> (bool, str, str, int) {
+    if !fs::exists(path) {
+        return (false, "ENOENT", "", 0);
+    }
+    if !fs::is_file(path) {
+        return (false, "source-not-file", "", 0);
+    }
+    // macOS stat first, GNU stat fallback
+    let out = process::run("stat", ["-f", "%d:%i %z", path]) absolve |_| {
+        process::run("stat", ["-c", "%d:%i %s", path]) absolve |_| ""
+    };
+    let parts = out.trim().split(" ");
+    if parts.len() < 2 {
+        let content = fs::read(path) absolve |_| "";
+        return (true, "", "0:0", content.len());
+    }
+    let gen = parts[0];
+    let (ok, sz) = parse_int_strict(parts[1]);
+    if !ok { return (true, "", gen, 0); }
+    (true, "", gen, sz)
+}
+
+fn tail_file(path: str, cap: int) -> TailResult {
+    let (ok, err_code, gen, size) = file_stat_info(path);
+    if !ok {
+        return TailResult {
+            ok = false, err_code, text = "", generation = "",
+            start = 0, end = 0, size = 0, omitted_bytes = 0, pending_bytes = 0,
+        };
+    }
+    let start = if size > cap { size - cap } else { 0 };
+    let read_err = "";
+    let chunk = if start == 0 {
+        fs::read(path) absolve |e| { read_err = f"{e}"; "" }
+    } else {
+        process::run("tail", ["-c", f"{cap}", path]) absolve |e| { read_err = f"{e}"; "" }
+    };
+    if read_err != "" {
+        return TailResult {
+            ok = false, err_code = read_err, text = "", generation = "",
+            start = 0, end = 0, size = 0, omitted_bytes = 0, pending_bytes = 0,
+        };
+    }
+    let bytes_read = chunk.len();
+    let first = if start > 0 { first_index_of(chunk, "\n") + 1 } else { 0 };
+    let end = last_index_of(chunk, "\n") + 1;
+    let text = if end > first { chunk.slice(first, end) } else { "" };
+    TailResult {
+        ok = true,
+        err_code = "",
+        text,
+        generation = gen,
+        start = start + first,
+        end = start + end,
+        size,
+        omitted_bytes = start + first,
+        pending_bytes = bytes_read - end,
+    }
+}
+
+// ── Observe ──────────────────────────────────────────────────────────
+
+fn empty_buckets() -> [Bucket] {
+    [
+        Bucket { le = "10", count = 0 },
+        Bucket { le = "50", count = 0 },
+        Bucket { le = "100", count = 0 },
+        Bucket { le = "250", count = 0 },
+        Bucket { le = "500", count = 0 },
+        Bucket { le = "1000", count = 0 },
+        Bucket { le = "5000", count = 0 },
+        Bucket { le = "overflow", count = 0 },
+    ]
+}
+
+fn empty_exemplar() -> Exemplar {
+    Exemplar {
+        present = false, trace_id = "", name = "", duration_ms = 0.0,
+        service = "", service_version = "unknown", time_unix_ms = 0, synthetic = false,
+    }
+}
+
+fn bucket_index(dur: float) -> int {
+    if dur <= 10.0 { return 0; }
+    if dur <= 50.0 { return 1; }
+    if dur <= 100.0 { return 2; }
+    if dur <= 250.0 { return 3; }
+    if dur <= 500.0 { return 4; }
+    if dur <= 1000.0 { return 5; }
+    if dur <= 5000.0 { return 6; }
+    7
+}
+
+fn is_safe_int_value(v: Value) -> (bool, int) {
+    let f = v.as_float();
+    if f == null { return (false, 0); }
+    let i = f.round().to_int();
+    if (f - i.to_float()).abs() > 0.0000001 { return (false, 0); }
+    (true, i)
+}
+
+fn observe(config: WitnessConfig, now: int) -> Observation {
+    let buckets = empty_buckets();
+    let exemplar = empty_exemplar();
+    let active: [str] = [];
+    let resolved_src = resolve_path(config.source);
+
+    let input = tail_file(config.source, MAX_BYTES);
+    if !input.ok {
+        active.push("source-unavailable");
+        return Observation {
+            reader = READER_VERSION,
+            witness = config.witness,
+            nina_revision = config.nina_revision,
+            pin_verified = false,
+            observed_at = now,
+            expires_at = now + config.stale_ms,
+            source = resolved_src,
+            budget_ms = config.budget_ms,
+            stale_ms = config.stale_ms,
+            samples = 0,
+            rejected = 0,
+            has_latest_at = false,
+            latest_at = 0,
+            exemplar,
+            buckets,
+            sum_ms = 0.0,
+            active,
+            has_source_error = true,
+            source_error = input.err_code,
+            has_generation = false,
+            generation = "",
+            start = 0,
+            end = 0,
+            size = 0,
+            omitted_bytes = 0,
+            pending_bytes = 0,
+        };
+    }
+
+    let samples = 0;
+    let rejected = 0;
+    let has_latest_at = false;
+    let latest_at = 0;
+    let sum_ms = 0.0;
+
+    let lines = input.text.split("\n");
+    for line in lines {
+        if line.trim() == "" { continue; }
+        let bad_json = false;
+        let row = parse::from_json(line) absolve |_| { bad_json = true; parse::from_json("null")! };
+        if bad_json || row.as_dict() == null {
+            rejected += 1;
+            continue;
+        }
+        let (sc_ok, schema_val) = is_safe_int_value(row.get("schema"));
+        let (ts_ok, time_ms) = is_safe_int_value(row.get("timeUnixMs"));
+        let svc_opt = row.get("service").as_str();
+        let name_opt = row.get("name").as_str();
+
+        let valid = sc_ok && schema_val == 1
+            && ts_ok && time_ms >= 0 && time_ms <= now
+            && svc_opt != null && svc_opt.len() > 0 && svc_opt.len() <= 128
+            && name_opt != null && name_opt.len() > 0 && name_opt.len() <= 128;
+
+        if !valid {
+            rejected += 1;
+            continue;
+        }
+        let svc = svc_opt ?? "";
+        let name = name_opt ?? "";
+        let is_span = name != "heartbeat";
+
+        let dur = 0.0;
+        let tid = "";
+        if is_span {
+            let tid_opt = row.get("traceId").as_str();
+            let dur_opt = row.get("durationMs").as_float();
+            if tid_opt == null || dur_opt == null {
+                rejected += 1;
+                continue;
+            }
+            tid = tid_opt!;
+            dur = dur_opt!;
+            let hex_ok = re"^[0-9a-fA-F]{32}$".is_match(tid);
+            let all_zero = re"^0+$".is_match(tid);
+            if !hex_ok || all_zero || dur < 0.0 || dur > 9007199254740991.0 {
+                rejected += 1;
+                continue;
+            }
+        }
+
+        if !has_latest_at || time_ms > latest_at {
+            has_latest_at = true;
+            latest_at = time_ms;
+        }
+        if !is_span || (now - time_ms) > config.stale_ms {
+            continue;
+        }
+        samples += 1;
+        sum_ms += dur;
+        let bi = bucket_index(dur);
+        buckets[bi] = Bucket { le = buckets[bi].le, count = buckets[bi].count + 1 };
+        if !exemplar.present || dur > exemplar.duration_ms {
+            let sv = row.get("serviceVersion").str_or("unknown");
+            if sv.len() > 128 { sv = sv.slice(0, 128); }
+            exemplar = Exemplar {
+                present = true,
+                trace_id = tid,
+                name,
+                duration_ms = dur,
+                service = svc,
+                service_version = sv,
+                time_unix_ms = time_ms,
+                synthetic = row.get("synthetic").bool_or(false),
+            };
+        }
+    }
+
+    if rejected > 0 { active.push("evidence-invalid"); }
+    if !has_latest_at || (now - latest_at) > config.stale_ms { active.push("bridge-stale"); }
+    if exemplar.present && exemplar.duration_ms > config.budget_ms.to_float() { active.push("latency-over-budget"); }
+
+    Observation {
+        reader = READER_VERSION,
+        witness = config.witness,
+        nina_revision = config.nina_revision,
+        pin_verified = false,
+        observed_at = now,
+        expires_at = now + config.stale_ms,
+        source = resolved_src,
+        budget_ms = config.budget_ms,
+        stale_ms = config.stale_ms,
+        samples,
+        rejected,
+        has_latest_at,
+        latest_at,
+        exemplar,
+        buckets,
+        sum_ms,
+        active,
+        has_source_error = false,
+        source_error = "",
+        has_generation = true,
+        generation = input.generation,
+        start = input.start,
+        end = input.end,
+        size = input.size,
+        omitted_bytes = input.omitted_bytes,
+        pending_bytes = input.pending_bytes,
+    }
+}
+
+// ── Serialization & Page Text ────────────────────────────────────────
+
+fn observation_to_json(o: Observation) -> str {
+    let b_parts: [str] = [];
+    for b in o.buckets {
+        let le_json = if b.le == "overflow" { "\"overflow\"" } else { b.le };
+        b_parts.push(f"\{\"le\":{le_json},\"count\":{b.count}\}");
+    }
+    let ex_json = if o.exemplar.present {
+        let syn = if o.exemplar.synthetic { "true" } else { "false" };
+        f"\{\"traceId\":{json::quote(o.exemplar.trace_id)},\"name\":{json::quote(o.exemplar.name)},\"durationMs\":{format_num(o.exemplar.duration_ms)},\"service\":{json::quote(o.exemplar.service)},\"serviceVersion\":{json::quote(o.exemplar.service_version)},\"timeUnixMs\":{o.exemplar.time_unix_ms},\"synthetic\":{syn}\}"
+    } else {
+        "null"
+    };
+    let lat_json = if o.has_latest_at { f"{o.latest_at}" } else { "null" };
+    let extra = if o.has_source_error {
+        f",\"sourceError\":{json::quote(o.source_error)}"
+    } else {
+        f",\"generation\":{json::quote(o.generation)},\"start\":{o.start},\"end\":{o.end},\"size\":{o.size},\"omittedBytes\":{o.omitted_bytes},\"pendingBytes\":{o.pending_bytes}"
+    };
+    f"\{\"reader\":{json::quote(o.reader)},\"witness\":{json::quote(o.witness)},\"ninaRevision\":{json::quote(o.nina_revision)},\"pinVerified\":false,\"observedAt\":{o.observed_at},\"expiresAt\":{o.expires_at},\"source\":{json::quote(o.source)},\"budgetMs\":{o.budget_ms},\"staleMs\":{o.stale_ms},\"samples\":{o.samples},\"rejected\":{o.rejected},\"latestAt\":{lat_json},\"exemplar\":{ex_json},\"buckets\":[{b_parts.join(",")}],\"sumMs\":{format_num(o.sum_ms)},\"active\":{json_str_array(o.active)}{extra}\}"
+}
+
+fn page_text(o: Observation, has_prev_latest: bool, prev_latest_at: int) -> str {
+    let lines: [str] = [
+        "# Witness",
+        "",
+        f"Active rules: {if o.active.len() > 0 { o.active.join(", ") } else { "none" }}.",
+        "This is a dated observation. Silence does not certify health.",
+        f"Observed: {iso_utc(o.observed_at)}. Reader freshness expires: {iso_utc(o.expires_at)}.",
+        f"Latest source event: {stamp_opt(o.has_latest_at, o.latest_at)}. Freshness bound: {o.stale_ms} ms.",
+        "",
+        f"Witness: {literal(o.witness)}. Reader: {o.reader}.",
+        f"Nina pin: {literal(o.nina_revision)} (running revision unverified).",
+        f"Source: {literal(o.source)}.",
+        f"Generation: {literal(if o.has_generation { o.generation } else { "unavailable" })}. Bytes: {o.start}..{o.end}.",
+        f"Omitted bytes: {o.omitted_bytes}. Pending bytes: {o.pending_bytes}. Rejected records: {o.rejected}.",
+    ];
+    if o.has_source_error {
+        lines.push(f"Source error: {literal(o.source_error)}. Last valid source event: {stamp_opt(has_prev_latest, prev_latest_at)}.");
+    }
+    lines.push("");
+    lines.push(f"Window: last {o.stale_ms} ms within bounded tail. Samples: {o.samples}. Sum: {format_num(o.sum_ms)} ms. Budget: {o.budget_ms} ms.");
+    lines.push("Histogram (disjoint buckets, upper bound in ms):");
+    for b in o.buckets {
+        lines.push(f"- {b.le}: {b.count}");
+    }
+    lines.push("");
+    if o.exemplar.present {
+        lines.push(f"Slowest trace: {literal(o.exemplar.trace_id)}.");
+        lines.push(f"Stage: {literal(o.exemplar.name)}. Duration: {format_num(o.exemplar.duration_ms)} ms.");
+        lines.push(f"Service: {literal(o.exemplar.service)} @ {literal(o.exemplar.service_version)}.");
+        lines.push(f"Synthetic: {if o.exemplar.synthetic { "yes" } else { "no" }}.");
+    } else {
+        lines.push("No fresh span exemplar.");
+    }
+    lines.join("\n")
+}
+
+// ── Publish & Poll ───────────────────────────────────────────────────
+
+fn publish_live(port: int, page: str, text: str) -> (bool, str) {
+    let (ok1, err1, _r1) = bridge_issue(port, "create", f"\{\"page\":{json::quote(page)},\"__by\":\"witness\"\}");
+    if !ok1 { return (false, err1); }
+    let (ok2, err2, read) = bridge_issue(port, "readpage", f"\{\"page\":{json::quote(page)},\"limit\":100,\"mode\":\"full\",\"__by\":\"witness\"\}");
+    if !ok2 { return (false, err2); }
+    let cards_opt = read.get("cards").as_array();
+    if cards_opt == null { return (false, "witness bridge: readpage returned no cards"); }
+    let own_id = "";
+    for c in cards_opt {
+        if c.get("props").get("witness.observation").str_or("") == "1" {
+            own_id = c.get("id").str_or("");
+            break;
+        }
+    }
+    if own_id != "" {
+        let (ok3, err3, _r3) = bridge_issue(port, "write", f"\{\"page\":{json::quote(page)},\"card\":{json::quote(own_id)},\"text\":{json::quote(text)},\"__by\":\"witness\"\}");
+        return (ok3, err3);
+    }
+    let ops = f"[\{\"op\":\"insert\",\"id\":\"new:1\",\"kind\":\"md\",\"text\":{json::quote(text)},\"x\":40,\"y\":40,\"w\":620\},\{\"op\":\"prop\",\"card\":\"new:1\",\"key\":\"witness.observation\",\"value\":\"1\"\}]";
+    let (ok4, err4, _r4) = bridge_issue(port, "batch", f"\{\"page\":{json::quote(page)},\"ops\":{ops},\"__by\":\"witness\"\}");
+    (ok4, err4)
+}
+
+fn load_prev_latest(path: str) -> (bool, int) {
+    if !fs::is_file(path) { return (false, 0); }
+    let failed = false;
+    let raw = fs::read(path) absolve |_| { failed = true; "" };
+    if failed { return (false, 0); }
+    let v = parse::from_json(raw) absolve |_| { failed = true; parse::from_json("null")! };
+    if failed { return (false, 0); }
+    let lat = v.get("latestAt").as_float();
+    if lat == null { (false, 0) } else { (true, lat.round().to_int()) }
+}
+
+fn append_line(path: str, line: str) -> bool {
+    let cur = if fs::is_file(path) { fs::read(path) absolve |_| "" } else { "" };
+    let ok = true;
+    fs::write(path, cur + line) absolve |_| { ok = false; };
+    ok
+}
+
+fn acquire_lock(lock_dir: str) -> (bool, str) {
+    // Atomic mkdir without -p fails with EEXIST if another reader holds it
+    let rc = process::run_attached("mkdir", [lock_dir]) absolve |_| 1;
+    if rc != 0 { return (false, "EEXIST"); }
+    (true, "")
+}
+
+fn release_lock(lock_dir: str) {
+    let _ = fs::remove_dir(lock_dir) absolve |_best_effort| {};
+}
+
+/// Core poll step. `mode`: "live" calls HTTP bridge; "sink" skips HTTP and returns rendered page text;
+/// "fail" simulates a bridge error after journaling.
+#[scans]
+fn poll_once(config: WitnessConfig, now: int, mode: str) -> (bool, str, Observation, [str], str) {
+    let _ = fs::make_dir(config.state) absolve |_best_effort| {};
+    let lock = config.state + "/poll.lock";
+    let (locked, lerr) = acquire_lock(lock);
+    if !locked {
+        return (false, lerr, observe(config, now), [], "");
+    }
+
+    let journal = config.state + "/interrupts.jsonl";
+    let old_keys: [str] = [];
+    if fs::exists(journal) {
+        let history = tail_file(journal, 65536);
+        if !history.ok {
+            release_lock(lock);
+            return (false, history.err_code, observe(config, now), [], "");
+        }
+        if history.pending_bytes > 0 {
+            release_lock(lock);
+            return (false, "interrupt journal has an incomplete record; preserve and repair it before restarting", observe(config, now), [], "");
+        }
+        let trimmed = history.text.trim();
+        if trimmed != "" {
+            let jlines = trimmed.split("\n");
+            let last_line = jlines[jlines.len() - 1];
+            let jerr = "";
+            let last_v = parse::from_json(last_line) absolve |e| { jerr = f"{e}"; parse::from_json("null")! };
+            if jerr != "" {
+                release_lock(lock);
+                return (false, f"invalid journal json: {jerr}", observe(config, now), [], "");
+            }
+            let ks_opt = last_v.get("keys").as_array();
+            if ks_opt != null {
+                for kv in ks_opt {
+                    old_keys.push(kv.str_or(""));
+                }
+            }
+        }
+    }
+
+    let o = observe(config, now);
+    let (has_prev, prev_latest) = load_prev_latest(config.state + "/last-observation.json");
+    let gen_key = if o.has_generation { o.generation } else { "missing" };
+    let keys: [str] = [];
+    for rule in o.active {
+        keys.push(f"{READER_VERSION}:{config.witness}:{config.nina_revision}:{config.source}:{gen_key}:{config.budget_ms}:{config.stale_ms}:{rule}");
+    }
+    let barks: [str] = [];
+    let i = 0;
+    while i < o.active.len() {
+        if !str_list_contains(old_keys, keys[i]) {
+            barks.push(o.active[i]);
+        }
+        i += 1;
+    }
+
+    if !str_lists_equal(old_keys, keys) {
+        let obs_json = observation_to_json(o);
+        let rec = f"\{\"type\":\"witness-transition\",\"keys\":{json_str_array(keys)},\"barks\":{json_str_array(barks)},\"observation\":{obs_json}\}\n";
+        let _ = append_line(journal, rec);
+        if mode == "live" {
+            for rule in barks {
+                print(f"\{\"type\":\"bark\",\"rule\":{json::quote(rule)},\"observation\":{obs_json}\}");
+            }
+        }
+    }
+
+    if o.has_latest_at {
+        let tmp = config.state + "/last-observation.json.tmp";
+        let _ = fs::write(tmp, observation_to_json(o)) absolve |_best_effort| {};
+        let _ = process::run("mv", [tmp, config.state + "/last-observation.json"]) absolve |_| "";
+    }
+
+    let rendered = page_text(o, has_prev, prev_latest);
+    if mode == "fail" {
+        release_lock(lock);
+        return (false, "bridge down", o, barks, rendered);
+    }
+    if mode == "live" {
+        let (pok, perr) = publish_live(config.bridge, f"witness-{config.witness}", rendered);
+        release_lock(lock);
+        if !pok { return (false, perr, o, barks, rendered); }
+        return (true, "", o, barks, rendered);
+    }
+    release_lock(lock);
+    (true, "", o, barks, rendered)
+}
+
+// ── CLI Configuration ────────────────────────────────────────────────
+
+fn parse_configuration(args: [str]) -> (bool, str, WitnessConfig) {
+    let empty = WitnessConfig {
+        source = "", state = "", bridge = 0, nina_revision = "",
+        witness = "local", budget_ms = 1000, stale_ms = 60000, interval_ms = 5000, watch = false,
+    };
+    let names = ["source", "state", "bridge", "nina-revision", "witness", "budget-ms", "stale-ms", "interval-ms"];
+    let cl = cli::parse(cli::spec("witness", "", [cli::flag("watch", "", ""), ...names.map(|n| cli::opt(n, "", "", ""))]), args);
+    if !cl.ok { return (false, cl.error, empty); }
+    if cl.positionals.len() > 0 { return (false, f"unknown option: {cl.positionals[0]}", empty); }
+    let watch = cl.bool("watch");
+    let opts: {str} = dict::new();
+    for n in names {
+        match cl.maybe(n) { null => {}, v => { opts[n] = v!; } }
+    }
+    for req in ["source", "state", "bridge", "nina-revision"] {
+        if !(req in opts) { return (false, f"missing --{req}", empty); }
+    }
+    let source = resolve_path(opts["source"]!);
+    let state = resolve_path(opts["state"]!);
+    let (b_ok, bridge) = parse_int_strict(opts["bridge"]!);
+    let rev = opts["nina-revision"]!;
+    let witness = if "witness" in opts { opts["witness"]! } else { "local" };
+    let (bu_ok, budget_ms) = parse_int_strict(if "budget-ms" in opts { opts["budget-ms"]! } else { "1000" });
+    let (st_ok, stale_ms) = parse_int_strict(if "stale-ms" in opts { opts["stale-ms"]! } else { "60000" });
+    let (iv_ok, interval_ms) = parse_int_strict(if "interval-ms" in opts { opts["interval-ms"]! } else { "5000" });
+
+    if !re"^[a-z0-9-]{1,40}$".is_match(witness) {
+        return (false, "witness must use 1..40 lowercase letters, digits or hyphens", empty);
+    }
+    if !re"^[a-f0-9]{40}$".is_match(rev) {
+        return (false, "--nina-revision must be an exact 40-character commit, not a branch", empty);
+    }
+    if !b_ok || bridge < 1024 || bridge > 65535 {
+        return (false, "invalid bridge port", empty);
+    }
+    if !bu_ok || budget_ms < 1 { return (false, "invalid budgetMs", empty); }
+    if !st_ok || stale_ms < 1 { return (false, "invalid staleMs", empty); }
+    if !iv_ok || interval_ms < 1 { return (false, "invalid intervalMs", empty); }
+    if source == state || source.starts_with(state + "/") {
+        return (false, "source must live outside witness state", empty);
+    }
+    (true, "", WitnessConfig {
+        source, state, bridge, nina_revision = rev,
+        witness, budget_ms, stale_ms, interval_ms, watch,
+    })
+}
+
+// ── Self-Tests (witness.test + witness-concept.test parity) ──────────
+
+fn must(cond: bool, msg: str) {
+    if !cond {
+        print(f"FAIL: {msg}");
+        sys::exit(1);
+    }
+}
+
+fn make_span(t: int, dur: int, tid: str) -> str {
+    f"\{\"schema\":1,\"timeUnixMs\":{t},\"service\":\"quick-synthetic\",\"name\":\"capture.queue\",\"traceId\":\"{tid}\",\"durationMs\":{dur},\"synthetic\":true\}\n"
+}
+
+fn make_beat(t: int) -> str {
+    f"\{\"schema\":1,\"timeUnixMs\":{t},\"service\":\"quick-synthetic\",\"name\":\"heartbeat\"\}\n"
+}
+
+fn mktemp_dir(prefix: str) -> str {
+    process::run("mktemp", ["-d", f"/tmp/{prefix}XXXXXX"])!.trim()
+}
+
+fn rm_rf(path: str) {
+    let _ = process::run("rm", ["-rf", path]) absolve |_| "";
+}
+
+fn run_concept_feed(feed: [str], stale_ms: int) -> ([str], [[str]]) {
+    let dir = mktemp_dir("witness-concept-");
+    let src = dir + "/source.jsonl";
+    let state = dir + "/state";
+    let rev = "cccccccccccccccccccccccccccccccccccccccc";
+    let tid = "019a0000000070008000000000000001";
+    let cfg = WitnessConfig {
+        source = src, state, bridge = 4339, nina_revision = rev,
+        witness = "concept", budget_ms = 1000, stale_ms, interval_ms = 5000, watch = false,
+    };
+    fs::write(src, "")!;
+    let base = 1800000000000;
+    let barks: [str] = [];
+    let actives: [[str]] = [];
+    let i = 0;
+    while i < feed.len() {
+        let tok = feed[i];
+        let now = base + 5000 * i;
+        if tok == "ok" { let _ = append_line(src, make_span(now, 50, tid)); }
+        else if tok == "slow" { let _ = append_line(src, make_span(now, 1500, tid)); }
+        else if tok == "beat" { let _ = append_line(src, make_beat(now)); }
+        else if tok == "junk" { let _ = append_line(src, "not json\n"); }
+        else if tok == "future" { let _ = append_line(src, make_span(now + 60000, 50, tid)); }
+        else if tok == "rotate" {
+            let _ = process::run("mv", [src, f"{src}.{now}"])!;
+            fs::write(src, "")!;
+        } else if tok == "kill" {
+            let _ = fs::remove(src) absolve |_best_effort| {};
+        } else if tok == "." {
+            // silence
+        } else {
+            must(false, f"unknown concept token {tok}");
+        }
+        let (ok, err, obs, pb, _txt) = poll_once(cfg, now, "sink");
+        must(ok, f"concept poll {i} failed: {err}");
+        for b in pb { barks.push(f"{i}:{b}"); }
+        actives.push(obs.active);
+        i += 1;
+    }
+    rm_rf(dir);
+    (barks, actives)
+}
+
+fn extract_page_list(src: str, name: str) -> [str] {
+    let caps = regex::captures(f"const {name} = (\\[[^\\]]*\\])", src)!;
+    must(caps.len() >= 2, f"page defines const {name}");
+    let v = parse::from_json(caps[1])!;
+    let out: [str] = [];
+    for item in v.as_array() ?? [] { out.push(item.str_or("")); }
+    out
+}
+
+fn run_tests() {
+    let now = 1800000000000;
+    let tid = "019a0000000070008000000000000001";
+    let rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // 1. fresh spans are silent, bucketed and carry provenance
+    let d1 = mktemp_dir("witness-t1-");
+    let c1 = WitnessConfig { source = d1 + "/source.jsonl", state = d1 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    fs::write(c1.source, make_span(now, 50, tid))!;
+    let o1 = observe(c1, now);
+    must(o1.active.len() == 0, "t1 active empty");
+    must(o1.samples == 1, "t1 samples == 1");
+    must(o1.buckets[1].count == 1, "t1 bucket[1] == 1");
+    must(o1.exemplar.present && o1.exemplar.trace_id == tid && o1.exemplar.synthetic, "t1 exemplar");
+    must(o1.start == 0 && o1.omitted_bytes == 0 && !o1.pin_verified, "t1 provenance");
+    rm_rf(d1);
+
+    // 2. latency bark is persisted before failed page delivery and deduplicates across polls
+    let d2 = mktemp_dir("witness-t2-");
+    let c2 = WitnessConfig { source = d2 + "/source.jsonl", state = d2 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    fs::write(c2.source, make_span(now, 501, tid))!;
+    let (ok2a, err2a, _o2a, b2a, _txt2a) = poll_once(c2, now, "fail");
+    must(!ok2a && err2a.contains("bridge down"), "t2 bridge down rejected");
+    let j2 = fs::read(c2.state + "/interrupts.jsonl")!;
+    let j2v = parse::from_json(j2.trim())!;
+    must(j2v.get("barks").at(0).str_or("") == "latency-over-budget", "t2 journal persisted bark");
+    must(b2a.len() == 1 && b2a[0] == "latency-over-budget", "t2 first bark");
+    let (ok2b, _e2b, _o2b, b2b, _t2b) = poll_once(c2, now + 1, "sink");
+    must(ok2b && b2b.len() == 0, "t2 dedup across poll");
+    fs::write(c2.source, make_span(now + 2, 50, tid))!;
+    let (ok2c, _e2c, _o2c, b2c, _t2c) = poll_once(c2, now + 2, "sink");
+    must(ok2c && b2c.len() == 0, "t2 recovery silent");
+    fs::write(c2.source, make_span(now + 3, 501, tid))!;
+    let (ok2d, _e2d, _o2d, b2d, _t2d) = poll_once(c2, now + 3, "sink");
+    must(ok2d && b2d.len() == 1 && b2d[0] == "latency-over-budget", "t2 re-bark after recovery");
+    rm_rf(d2);
+
+    // 3. staleness excludes stale latency samples
+    let d3 = mktemp_dir("witness-t3-");
+    let c3 = WitnessConfig { source = d3 + "/source.jsonl", state = d3 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    fs::write(c3.source, make_span(now, 501, tid))!;
+    let o3 = observe(c3, now + 1001);
+    must(str_lists_equal(o3.active, ["bridge-stale"]) && o3.samples == 0, "t3 stale");
+    rm_rf(d3);
+
+    // 4. heartbeat distinguishes quiet work from lost evidence
+    let d4 = mktemp_dir("witness-t4-");
+    let c4 = WitnessConfig { source = d4 + "/source.jsonl", state = d4 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    fs::write(c4.source, make_beat(now))!;
+    let o4 = observe(c4, now);
+    must(o4.active.len() == 0 && o4.samples == 0, "t4 heartbeat");
+    rm_rf(d4);
+
+    // 5. missing input is unavailable
+    let d5 = mktemp_dir("witness-t5-");
+    let c5 = WitnessConfig { source = d5 + "/source.jsonl.missing", state = d5 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    let o5 = observe(c5, now);
+    must(str_lists_equal(o5.active, ["source-unavailable"]) && o5.source_error == "ENOENT" && !o5.has_latest_at, "t5 missing");
+    rm_rf(d5);
+
+    // 6. invalid schema, JSON, zero trace and future dates
+    let d6 = mktemp_dir("witness-t6-");
+    let c6 = WitnessConfig { source = d6 + "/source.jsonl", state = d6 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    let bad_lines = f"\{\"schema\":2,\"timeUnixMs\":{now},\"service\":\"s\",\"name\":\"n\",\"traceId\":\"{tid}\",\"durationMs\":50\}\n"
+        + make_span(now, 50, "00000000000000000000000000000000")
+        + make_span(now + 1, 50, tid)
+        + "broken\n";
+    fs::write(c6.source, bad_lines)!;
+    let o6 = observe(c6, now);
+    must(o6.rejected == 4 && str_lists_equal(o6.active, ["evidence-invalid", "bridge-stale"]), "t6 invalid records");
+    rm_rf(d6);
+
+    // 7. partial final lines wait for completion
+    let d7 = mktemp_dir("witness-t7-");
+    let c7 = WitnessConfig { source = d7 + "/source.jsonl", state = d7 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    fs::write(c7.source, make_span(now, 50, tid) + "{\"schema\":")!;
+    let o7 = observe(c7, now);
+    must(o7.rejected == 0 && o7.pending_bytes == 10 && o7.active.len() == 0, "t7 partial line");
+    rm_rf(d7);
+
+    // 8. large files have bounded reads and disclosed omission
+    let d8 = mktemp_dir("witness-t8-");
+    let c8 = WitnessConfig { source = d8 + "/source.jsonl", state = d8 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    let _ = process::run("python3", ["-c", f"open({json::quote(c8.source)}, 'w').write('x'*{MAX_BYTES} + '\\n' + {json::quote(make_span(now, 50, tid))})"])!;
+    let t8 = tail_file(c8.source, MAX_BYTES);
+    must(t8.omitted_bytes > 0 && (t8.end - t8.start) <= MAX_BYTES, "t8 bounded tail");
+    must(observe(c8, now).samples == 1, "t8 observe sample");
+    rm_rf(d8);
+
+    // 9. concurrent lock refusal (EEXIST)
+    let d9 = mktemp_dir("witness-t9-");
+    let c9 = WitnessConfig { source = d9 + "/source.jsonl", state = d9 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    fs::write(c9.source, make_span(now, 50, tid))!;
+    fs::make_dir(c9.state + "/poll.lock")!;
+    let (ok9, err9, _o9, _b9, _t9) = poll_once(c9, now, "sink");
+    must(!ok9 && err9 == "EEXIST", "t9 concurrent lock EEXIST");
+    rm_rf(d9);
+
+    // 10. incomplete journal stops before page write
+    let d10 = mktemp_dir("witness-t10-");
+    let c10 = WitnessConfig { source = d10 + "/source.jsonl", state = d10 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    fs::write(c10.source, make_span(now, 501, tid))!;
+    let _ = poll_once(c10, now, "sink");
+    let _ = append_line(c10.state + "/interrupts.jsonl", "{\"partial\":");
+    let before10 = fs::read(c10.state + "/interrupts.jsonl")!;
+    let (ok10, err10, _o10, _b10, _t10) = poll_once(c10, now, "sink");
+    must(!ok10 && err10.contains("incomplete record"), "t10 incomplete journal");
+    must(fs::read(c10.state + "/interrupts.jsonl")! == before10, "t10 journal preserved");
+    rm_rf(d10);
+
+    // 11. source outage preserves last known event in rendered Nina observation
+    let d11 = mktemp_dir("witness-t11-");
+    let c11 = WitnessConfig { source = d11 + "/source.jsonl", state = d11 + "/observer", bridge = 4339, nina_revision = rev, witness = "test", budget_ms = 100, stale_ms = 1000, interval_ms = 5000, watch = false };
+    fs::write(c11.source, make_span(now, 50, tid))!;
+    let (ok11a, _e11a, _o11a, _b11a, txt11a) = poll_once(c11, now, "sink");
+    must(ok11a && txt11a.contains("Slowest trace:"), "t11 initial render");
+    fs::remove(c11.source)!;
+    let (ok11b, _e11b, _o11b, b11b, txt11b) = poll_once(c11, now + 1, "sink");
+    must(ok11b && b11b.len() == 1 && b11b[0] == "source-unavailable", "t11 outage bark");
+    must(txt11b.contains("Last valid source event: 2027-"), f"t11 preserved last event: {txt11b}");
+    rm_rf(d11);
+
+    // 12. configuration validation
+    let base_args = ["--source", "/tmp/source", "--state", "/tmp/state", "--bridge", "4339", "--nina-revision"];
+    let bad_rev: [str] = [];
+    for x in base_args { bad_rev.push(x); }
+    bad_rev.push("master");
+    let (cfg_ok1, cfg_err1, _) = parse_configuration(bad_rev);
+    must(!cfg_ok1 && cfg_err1.contains("exact"), "t12 reject branch");
+
+    let good_args: [str] = [];
+    for x in base_args { good_args.push(x); }
+    good_args.push(rev);
+    let (cfg_ok2, _cfg_err2, cfg2) = parse_configuration(good_args);
+    must(cfg_ok2 && cfg2.bridge == 4339, "t12 valid config");
+
+    let inside_args: [str] = [];
+    for x in good_args { inside_args.push(x); }
+    inside_args.push("--state");
+    inside_args.push("/tmp");
+    let (cfg_ok3, cfg_err3, _) = parse_configuration(inside_args);
+    must(!cfg_ok3 && cfg_err3.contains("outside"), "t12 reject source inside state");
+
+    // 13-17. concept-witness.memex parity tests (from witness-concept.test.mjs)
+    let root = sys::env("NINA_REPO_ROOT") ?? fs::cwd()!;
+    let concept_path = root + "/host/web/lessons/concept-witness.memex";
+    let concept_src = fs::read(concept_path)!;
+    let story = extract_page_list(concept_src, "STORY");
+    let want_barks = extract_page_list(concept_src, "STORY_BARKS");
+    let (got_barks, _ga) = run_concept_feed(story, 15000);
+    must(str_lists_equal(got_barks, want_barks), f"concept STORY parity: got {got_barks.join(",")} want {want_barks.join(",")}");
+
+    let (_qb, qa) = run_concept_feed(["ok", "beat", "beat", "beat", "beat"], 15000);
+    for a in qa { must(a.len() == 0, "concept quiet active empty"); }
+    let (_gb, ga2) = run_concept_feed(["ok", ".", ".", ".", "."], 15000);
+    must(str_lists_equal(ga2[4], ["bridge-stale"]), "concept gone stale");
+
+    let (rb, _ra) = run_concept_feed(["slow", "slow", "slow", "ok", "ok", "ok", "ok", "slow"], 10000);
+    must(str_lists_equal(rb, ["0:latency-over-budget", "7:latency-over-budget"]), "concept repeat-recover-rebark");
+
+    let (_kb, ka) = run_concept_feed(["ok", "kill"], 15000);
+    must(str_lists_equal(ka[1], ["source-unavailable"]), "concept kill unavailable");
+
+    let (jb, ja) = run_concept_feed(["ok", "junk", "ok", "ok", "rotate", "ok"], 15000);
+    must(str_lists_equal(ja[3], ["evidence-invalid"]), "concept junk holds");
+    must(str_lists_equal(jb, ["1:evidence-invalid", "4:bridge-stale"]), "concept junk+rotate barks");
+
+    print("witness.lina: 17/17 unit + concept-witness.memex parity tests ok");
+}
+
+fn main() {
+    let args = sys::args();
+    for a in args {
+        if a == "--test" || a == "test" {
+            run_tests();
+            return;
+        }
+    }
+    let (ok, err, config) = parse_configuration(args);
+    if !ok {
+        print(err);
+        sys::exit(1);
+    }
+    while true {
+        let (pok, perr, _o, _b, _txt) = poll_once(config, now_ms(), "live");
+        if !pok {
+            print(f"witness: {perr}");
+            if !config.watch { sys::exit(1); }
+        }
+        if !config.watch { break; }
+        let sec = (config.interval_ms / 1000.0).format(3);
+        let _ = process::run("sleep", [sec]) absolve |_| "";
+    }
+}
+
+main();

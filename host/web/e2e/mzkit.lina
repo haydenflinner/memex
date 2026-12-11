@@ -1,0 +1,250 @@
+/// host/web/e2e/mzkit.lina — extra driver helpers for the M–Z e2e ports.
+///
+/// `drive.lina` covers boot/click/type/wait_for; the JS Driver verbs the
+/// M–Z `*_try.js` suites also used live here, so a ported suite stays a
+/// straight transliteration: `d.settle(e, w)` → `mz_settle`, `d.holds(e)`
+/// → `mz_holds`, `d.stroke(pts)` → `mz_stroke`, `d.send(m, p)` →
+/// `cdp_send(d.cdp, m, p)`, `d.consoleErrors` → `mz_console_errors(d)`.
+/// Same rule as drive.lina: real CDP input only, no synthetic DOM events.
+///
+///     use "mzkit";
+
+use "drive";
+use std::parse;
+use std::parse::Value;
+use std::regex;
+use std::sys;
+use std::time;
+
+/// Poll `expr` (awaited) until it is truthy; resolves false on timeout
+/// instead of raising (`driver.holds` in drive.js).
+fn mz_holds(d: Drive, expr: str, timeout_ms: int) -> bool {
+    let js = "(async () => { const v = await (" + expr + "); return v ? { ok: 1 } : false; })()";
+    let r = d.wait_for(js, timeout_ms, expr) absolve |_| Value::Null;
+    return r.get("ok").int_or(0) == 1;
+}
+
+/// Poll `expr` (awaited) until the JS predicate `pred` over `v` holds;
+/// resolves the last value either way, so `Checks::expect` reports what
+/// the app actually settled on (`driver.settle` in drive.js). `pred` is a
+/// JS expression over `v`, e.g. `mz_settle(d, "__lit.zoom", "v === 2", 5000)`.
+fn mz_settle(d: Drive, expr: str, pred: str, timeout_ms: int) -> Value {
+    let js = "(async () => { const v = await (" + expr + "); return (" + pred + ") ? { ok: true, v } : { ok: false, v }; })()";
+    let t0 = time::now_ms();
+    let last = Value::Null;
+    loop {
+        let left = timeout_ms - (time::now_ms() - t0);
+        let budget = if left < 1000 { 1000 } else if left > 30000 { 30000 } else { left };
+        let r = cdp_eval_timeout(d.cdp, js, budget) absolve |_| Value::Null;
+        if r.get("ok").bool_or(false) { return r.get("v"); }
+        if r.as_dict() != null { last = r.get("v"); }
+        if time::now_ms() - t0 >= timeout_ms { return last; }
+        cdp_pump(d.cdp, 50);
+    }
+}
+
+/// `mz_settle` with an `===` (deep-equal for JSON values) predicate,
+/// given as a JS literal: `mz_settle_eq(d, "__lit.zoom", "2", 5000)`.
+fn mz_settle_eq(d: Drive, expr: str, want: str, timeout_ms: int) -> Value {
+    mz_settle(d, expr, "v === " + want + " || JSON.stringify(v) === JSON.stringify(" + want + ")", timeout_ms)
+}
+
+/// No save in flight: the open doc's 400ms debounce fired and every
+/// issued save reached IndexedDB (`driver.waitForIdle` in drive.js).
+fn mz_wait_idle(d: Drive, timeout_ms: int) -> ()! {
+    d.wait_for(
+        "(() => { const d = window.__lit?.doc; if (!d) return true;"
+            + " if (typeof __lit.idle === 'function') return __lit.idle();"
+            + " return d.saveTimer == null && !(d.constructor.pendingSaves?.size); })()",
+        timeout_ms,
+        "doc saves drained",
+    )?;
+    return;
+}
+
+/// `__lit.status` matches the JS regex source `re_src`
+/// (`driver.waitForStatus` in drive.js).
+fn mz_wait_status(d: Drive, re_src: str, timeout_ms: int) -> Value! {
+    d.wait_for(
+        "(() => { const s = window.__lit?.status ?? ''; return new RegExp(" + js_str(re_src) + ").test(s) ? (s || true) : false; })()",
+        timeout_ms,
+        f"status ~ {re_src}",
+    )
+}
+
+/// Drag a polyline as one stroke: press, a move per point, release —
+/// canvas listens for pointer events, which Chromium synthesizes from
+/// dispatched mouse input (`driver.stroke` in drive.js).
+fn mz_stroke(d: Drive, pts: [[float]], step_ms: int) -> ()! {
+    let p0 = pts[0];
+    cdp_mouse(d.cdp, "mousePressed", p0[0], p0[1], "left", 1, 0)?;
+    for p in pts.slice(1, pts.len()) {
+        cdp_mouse(d.cdp, "mouseMoved", p[0], p[1], "none", 1, 0)?;
+        cdp_pump(d.cdp, step_ms);
+    }
+    let last = pts[pts.len() - 1];
+    cdp_mouse(d.cdp, "mouseReleased", last[0], last[1], "left", 0, 0)?;
+    return;
+}
+
+/// A `fingers`-finger tap at (x, y): staggered touchStarts 26px apart,
+/// a hold, one touchEnd (`driver.fingerTap` in drive.js).
+fn mz_finger_tap(d: Drive, x: float, y: float, fingers: int) -> ()! {
+    let pts = [];
+    for i in 0..fingers {
+        let tp = cdp_obj();
+        tp["x"] = Value::Number(x + (i * 26).to_float());
+        tp["y"] = Value::Number(y + (i * 6).to_float());
+        tp["id"] = Value::Number(i.to_float());
+        pts.push(Value::Object(tp));
+        let p = cdp_obj();
+        p["type"] = Value::String("touchStart");
+        p["touchPoints"] = Value::Array(pts);
+        cdp_send(d.cdp, "Input.dispatchTouchEvent", p)?;
+        cdp_pump(d.cdp, 15);
+    }
+    cdp_pump(d.cdp, 60);
+    let p = cdp_obj();
+    p["type"] = Value::String("touchEnd");
+    p["touchPoints"] = Value::Array([]);
+    cdp_send(d.cdp, "Input.dispatchTouchEvent", p)?;
+    return;
+}
+
+/// Console errors so far, minus the environmental noise `CONSOLE_ENV`
+/// (e2e/corpus_probe.js) whitelists: a stale wasm pkg notice, a missing
+/// health endpoint on :7347 or /__diff/health, a missing racer build.
+fn mz_console_errors(d: Drive) -> [str] {
+    let env = [
+        "^\\[wasm\\] pkg(-lite)? is stale: ",
+        "^Failed to load resource: .*127\\.0\\.0\\.1:7347/health",
+        "^Failed to load resource: .*/__diff/health",
+        "racer is not built here \\(npm run wasm:racer",
+    ];
+    d.cdp.console_errors.filter(|e| {
+        !env.any(|re| regex::is_match(re, e) absolve |_| false)
+    })
+}
+
+/// Console errors minus `mz_console_errors`'s noise AND the caller's own
+/// extra whitelist regexes.
+fn mz_console_errors_except(d: Drive, extra: [str]) -> [str] {
+    mz_console_errors(d).filter(|e| {
+        !extra.any(|re| regex::is_match(re, e) absolve |_| false)
+    })
+}
+
+/// The bundle pages are all listed (`driver.waitForBundle` in drive.js).
+/// In vite dev the boot mints them in the background; against a built
+/// bundle (`LIT_E2E_DIST`) they are simply already there. `names` empty
+/// waits for the whole mint; with names, just those pages. A shipped page
+/// answers to its unowned name and to its old leaf (`nina/games/pong` ↔
+/// `games/pong` ↔ `pong`).
+fn mz_wait_bundle(d: Drive, names: [str], timeout_ms: int) -> ()! {
+    let want = if names.len() == 0 { "null" } else { "[" + names.map(|n| js_str(n)).join(",") + "]" };
+    d.wait_for(
+        "(async () => { if (!window.__lit?.pages) return false;"
+            + " let want = " + want + ";"
+            + " if (!want) { try { want = (await __lit.mod('bundle')).bundleSpecs().map((s) => s.name); } catch { return __lit.pages.length > 10; } }"
+            + " const have = new Set(__lit.pages.flatMap((p) => [p.name, p.name.replace(/^nina\\//i, ''), p.name.slice(p.name.lastIndexOf('/') + 1)]));"
+            + " want = want.map((n) => n.replace(/^nina\\//i, ''));"
+            + " const missing = want.filter((n) => !have.has(n));"
+            + " return missing.length ? (window.__e2eBundleMissing = missing, false) : true; })()",
+        timeout_ms,
+        if names.len() == 0 { "dev bundle mint landed" } else { f"pages listed: {names.join(", ")}" },
+    )?;
+    return;
+}
+
+/// `driver.boot(url, { bundle, nomint })` in drive.js: navigate, wait for
+/// the app, then the bundle wait. `bundle` null = no wait, `[]` (when the
+/// caller passes `bundle_all = true`) = whole mint, `[names]` = the
+/// `?bundle=a,b` dev hint plus waiting on those pages.
+fn mz_boot(d: Drive, url: str, bundle_names: [str]?, bundle_all: bool, nomint: bool, timeout_ms: int) -> ()! {
+    let target = url;
+    if nomint && !target.contains("nomint") {
+        target = target + (if target.contains("?") { "&" } else { "?" }) + "nomint=1";
+    }
+    match bundle_names {
+        null => {},
+        names? => {
+            if names.len() > 0 && !target.contains("bundle=") {
+                target = target + (if target.contains("?") { "&" } else { "?" }) + "bundle=" + names.join(",");
+            }
+        },
+    }
+    let paint = sys::env("LIT_PAINT") ?? "";
+    if paint != "" && !target.contains("paint=") {
+        target = target + (if target.contains("?") { "&" } else { "?" }) + "paint=" + paint;
+    }
+    d.open(target)?;
+    d.wait_for_app(timeout_ms)?;
+    match bundle_names {
+        null => { if bundle_all { mz_wait_bundle(d, [], 120000)?; } },
+        names? => { if names.len() > 0 { mz_wait_bundle(d, names, 120000)?; } },
+    }
+    return;
+}
+
+/// `driver.openPage(name, { listed: true })`: the page's bundle name must
+/// be listed first (opening one before the mint lands mints a blank page
+/// under its name), then the normal open.
+fn mz_open_page_listed(d: Drive, name: str, timeout_ms: int) -> ()! {
+    mz_wait_bundle(d, [name], 120000)?;
+    d.open_page(name, timeout_ms)?;
+    return;
+}
+
+/// First element matching `sel` exists and has a box
+/// (`driver.waitForEl(sel, { visible: true })` in drive.js).
+fn mz_wait_el_visible(d: Drive, sel: str, timeout_ms: int) -> ()! {
+    d.wait_for(
+        "(() => { const e = document.querySelector(" + js_str(sel) + "); if (!e) return false;"
+            + " const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()",
+        timeout_ms,
+        f"element {sel} visible",
+    )?;
+    return;
+}
+
+/// One `Input.dispatchMouseEvent` with the pen/touch extras the JS
+/// driver's `mouse()` passed through (`pointerType`, `force`, `tiltX`,
+/// `tiltY`, `twist`). `extra` is a {Value} dict merged over the base.
+fn mz_mouse(d: Drive, kind: str, x: float, y: float, extra: {Value}) -> ()! {
+    let p = cdp_obj();
+    p["type"] = vstr(kind);
+    p["x"] = Value::Number(x);
+    p["y"] = Value::Number(y);
+    p["button"] = vstr(if kind == "mouseMoved" { "none" } else { "left" });
+    p["buttons"] = vnum(if kind == "mouseMoved" { 1 } else if kind == "mouseReleased" { 0 } else { 1 });
+    p["clickCount"] = vnum(1);
+    for k in extra.keys() { p[k] = extra[k]!; }
+    cdp_send(d.cdp, "Input.dispatchMouseEvent", p)?;
+    return;
+}
+
+/// Elapsed-time wait (`elapse` in drive.js): pump CDP for `ms`. Only for
+/// conditions that are themselves about elapsed time — a debounce
+/// window, a cooldown — never a stand-in for a real condition.
+fn mz_elapse(d: Drive, ms: int) {
+    cdp_pump(d.cdp, ms);
+}
+
+/// Raw `Runtime.evaluate` with an explicit CDP deadline
+/// (`driver.eval(expr, true, timeout)` in drive.js).
+fn mz_eval_timeout(d: Drive, expr: str, timeout_ms: int) -> Value! {
+    cdp_eval_timeout(d.cdp, expr, timeout_ms)
+}
+
+/// The legacy rail mounts only while deskmode.legacyRail is on (the
+/// ribbon is the default chrome now); flip it through the settings
+/// sheet like a user would. Needed by suites that exercise the rail:
+/// chrome_try, brushlist_try.
+fn mz_legacy_rail(d: Drive, on: bool) -> ()! {
+    d.eval_js("__lit.deskUi.openSettings('tools')")?;
+    d.wait_for("!!document.querySelector('button[aria-label=\"Show classic tool rail\"]')", 5000, "rail switch")?;
+    let want = if on { "true" } else { "false" };
+    d.eval_js("(() => { const b = document.querySelector('button[aria-label=\"Show classic tool rail\"]'); if (b && b.getAttribute('aria-checked') !== '" + want + "') b.click(); })()")?;
+    d.eval_js("__lit.deskUi.closeOverlays()")?;
+    return;
+}

@@ -1,0 +1,2684 @@
+```
+sheets.lina. A spreadsheet formula engine, in lina.
+
+A portable, hackable port of host/web/src/sheetfx.ts (the TS engine
+that backs SheetGrid). Same model: a sheet's text is the sparse
+`ADDR<TAB>raw` format (first line is the sheet name), values are
+numbers/text/bools/errors/matrices, formulas are Excel's.
+
+  eval_book([sheet_text, ...]) -> {"Sheet!A1" -> V}
+  show(vals, "Sheet", r1, r2, c1, c2) -> str   (0-based window)
+
+The interesting part for students: a spreadsheet is just
+  parse(addr->formula) -> memoized cell eval -> addr->value map.
+That's the whole file: lexer -> Pratt parser -> eval_n -> call().
+
+Function coverage (~110): aggregates (SUM/AVERAGE(A)/COUNT*/MIN/MAX/
+MEDIAN/STDEV/VAR/LARGE/SMALL/PRODUCT/SUMSQ/SUMPRODUCT/RANK), math
+(ROUND/INT/MOD/POWER/LOG/SQRT/FLOOR/CEILING/GCD/LCM/COMBIN/FACT/
+PERMUT/MROUND/QUOTIENT/RAND/RANDBETWEEN/...), logic (IF/IFERROR/IFNA/
+IFS/AND/OR/NOT/XOR), IS* family + ISFORMULA, criteria aggregates
+(SUMIF(S)/COUNTIF(S)/AVERAGEIF(S)/MINIFS/MAXIFS. ">5", "<>x",
+wildcards), lookups (VLOOKUP/HLOOKUP/XLOOKUP/XMATCH/LOOKUP/INDEX/
+MATCH/CHOOSE), text (LEN/LEFT/RIGHT/MID/TRIM/UPPER/LOWER/PROPER/
+CONCAT/TEXTJOIN/TEXTSPLIT/TEXTBEFORE/TEXTAFTER/FIND/SEARCH/REPLACE/
+SUBSTITUTE/REPT/CHAR/CODE/VALUE/NUMBERVALUE/CLEAN/ARRAYTOTEXT/
+EXACT/TEXT), matrix verbs (TRANSPOSE/SEQUENCE/ROWS/COLUMNS/ROW/
+COLUMN/OFFSET/INDIRECT/HSTACK/VSTACK/FLATTEN/TAKE/DROP/UNIQUE/
+FILTER/SORT/SORTBY), dates (DATE/YEAR/MONTH/DAY/WEEKDAY/EDATE/
+EOMONTH/DAYS/DATEVALUE/DATEDIF/TIME/HOUR/MINUTE/SECOND/NETWORKDAYS/
+WORKDAY/WEEKNUM on Excel's serial epoch), EWC's FILL(addr) color
+verb, and GROUPBY/PIVOTBY with headers/totals/sort/filter_array
+plus |total_depth|>=2 prefix subtotals. Whole-column/row refs
+(F:F, A:B, 3:3) clamp to the used rect. Binary *and* unary ops
+broadcast elementwise (scalar x col-vec, col-vec x row-vec outer
+product; --(range) and % map per-cell); real spill semantics.
+#SPILL! on blockage, #CYCLE! on circular refs, #DIV/0!
+propagation. No volatile clock fns (no TODAY/NOW, lina has no
+wall clock). Verified end-to-end: the EVE Online EWC case (31k
+cells, self-scoring via Answers! cross-refs) evals in ~0.3s and
+scores full points when the E column is spliced with answers.
+
+Deliberately simple: cellv() resolves refs recursively with a busy-set
+cycle guard rather than topo-sorting a dependency graph. Readable
+first, fast later.
+```
+
+/// ---------------------------------------------------------------- values
+enum V {
+    Blank,
+    Num { n: float },
+    Txt { s: str },
+    Bul { b: bool },
+    Err { e: str },
+    Mtx { m: [[V]] },
+}
+
+#[scans]
+fn substr(s: str, i: int, j: int) -> str {
+    let o = "";
+    let k = i;
+    while k < j && k < s.len() { o += s[k]; k += 1; }
+    o
+}
+
+/// "[+-]ddd[.ddd]" → float
+fn mantissa(s: str) -> float? {
+    let neg = s.starts_with("-");
+    let t = if neg || s.starts_with("+") { substr(s, 1, s.len()) } else { s };
+    let parts = t.split(".");
+    if parts.len() > 2 { return null; }
+    let w = if parts[0].is_empty() { 0 } else {
+        match parts[0].to_int() { n? => n, _ => { return null; } }
+    };
+    let f = w.to_float();
+    if parts.len() == 2 && !parts[1].is_empty() {
+        match parts[1].to_int() {
+            n? => { f += n / 10.0.pow(parts[1].len().to_float()); },
+            _ => { return null; },
+        }
+    }
+    if neg { -f } else { f }
+}
+
+/// hand-rolled float parse, str.to_float isn't a builtin
+fn parse_num(s: str) -> float? {
+    let t = s.trim();
+    if t.is_empty() { return null; }
+    match t.to_int() { n? => { return n.to_float(); }, _ => {} }
+    let parts = t.to_lower().split("e");
+    if parts.len() > 2 { return null; }
+    let m = mantissa(parts[0]);
+    if m == null { return null; }
+    let v = m;
+    if parts.len() == 2 {
+        match parts[1].to_int() {
+            e? => { return v * 10.0.pow(e.to_float()); },
+            _ => { return null; },
+        }
+    }
+    v
+}
+
+/// ---------------------------------------------------------------- address
+const ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+fn col_name(c: int) -> str {
+    let s = "";
+    let n = c + 1;
+    while n > 0 {
+        let rem = (n - 1) mod 26;
+        s = ALPHA[rem] + s;
+        n = ((n - 1) / 26).to_int();
+    }
+    s
+}
+fn addr_of(c: int, r: int) -> str { f"{col_name(c)}{r + 1}" }
+
+fn col_of_name(s: str) -> int {
+    let col = 0;
+    for i in 0 .. s.len() { col = col * 26 + ((s[i].ord() ?? 64) - 64); }
+    col - 1
+}
+
+/// "A1" → (col,row) 0-based, else null
+fn addr_parse(s: str) -> (int, int)? {
+    let i = 0;
+    let col = 0;
+    let ncol = 0;
+    while i < s.len() {
+        let o = s[i].ord() ?? -1;
+        let u = if o >= 97 && o <= 122 { o - 32 } else { o };
+        if u < 65 || u > 90 { break; }
+        col = col * 26 + (u - 64);
+        ncol += 1;
+        i += 1;
+    }
+    if ncol == 0 || col > 18278 { return null; }
+    let rest = substr(s, ncol, s.len()).replace("$", "");
+    match rest.to_int() { r? => if r >= 1 { (col - 1, r - 1) } else { null }, _ => null }
+}
+
+/// ---------------------------------------------------------------- tokens
+enum T {
+    Num { n: float },
+    Str { s: str },
+    Ref { sheet: str?, col: int, row: int },
+    Ident { s: str },
+    Op { o: str },
+    End,
+}
+
+fn is_namech(ch: str) -> bool {
+    let o = ch.ord() ?? -1;
+    (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || (o >= 48 && o <= 57) || ch == "_" || ch == "."
+}
+fn is_digit(ch: str) -> bool {
+    let o = ch.ord() ?? -1;
+    o >= 48 && o <= 57
+}
+fn is_alpha(ch: str) -> bool {
+    let o = ch.ord() ?? -1;
+    (o >= 65 && o <= 90) || (o >= 97 && o <= 122)
+}
+
+fn lex(f: str) -> [T] {
+    let ts: [T] = [];
+    let i = 0;
+    let n = f.len();
+    while i < n {
+        let ch = f[i];
+        if ch == " " || ch == "\t" || ch == "\n" { i += 1; continue; }
+        if ch == "\"" {
+            let s = "";
+            i += 1;
+            while i < n {
+                if f[i] == "\"" {
+                    if i + 1 < n && f[i + 1] == "\"" { s += "\""; i += 2; continue; }
+                    break;
+                }
+                s += f[i]; i += 1;
+            }
+            ts.push(T::Str { s });
+            i += 1;
+            continue;
+        }
+        if ch == "'" {
+            // 'Sheet Name'!, quoted sheet prefix; mark ident with @
+            let s = "";
+            i += 1;
+            while i < n && f[i] != "'" { s += f[i]; i += 1; }
+            i += 1;
+            if i < n && f[i] == "!" { i += 1; }
+            ts.push(T::Ident(f"@{s}"));
+            continue;
+        }
+        if is_digit(ch) || (ch == "." && i + 1 < n && is_digit(f[i + 1])) {
+            let j = i;
+            let seen_dot = false;
+            while j < n && (is_digit(f[j]) || (f[j] == "." && !seen_dot)) {
+                if f[j] == "." { seen_dot = true; }
+                j += 1;
+            }
+            if j < n && (f[j] == "e" || f[j] == "E") {
+                let k = j + 1;
+                if k < n && (f[k] == "+" || f[k] == "-") { k += 1; }
+                if k < n && is_digit(f[k]) {
+                    j = k;
+                    while j < n && is_digit(f[j]) { j += 1; }
+                }
+            }
+            ts.push(T::Num(mantissa(substr(f, i, j)) ?? 0.0));
+            i = j;
+            continue;
+        }
+        if is_namech(ch) || ch == "$" {
+            // ref? $?COL$?ROW, scan the pieces first
+            let j = i;
+            if f[j] == "$" { j += 1; }
+            let c0 = j;
+            while j < n && is_alpha(f[j]) { j += 1; }
+            let j2 = j;
+            if j2 < n && f[j2] == "$" { j2 += 1; }
+            let d0 = j2;
+            while d0 < n && is_digit(f[d0]) { d0 += 1; }
+            if d0 > j2 && j > c0 {
+                let col = col_of_name(substr(f, c0, j).to_upper());
+                let row = substr(f, j2, d0).to_int() ?? 0;
+                ts.push(T::Ref { sheet = null, col, row = row - 1 });
+                i = d0;
+                continue;
+            }
+            let k = i;
+            while k < n && is_namech(f[k]) { k += 1; }
+            // Sheet!, bare sheet prefix; mark ident with @
+            if k < n && f[k] == "!" { k += 1;
+                ts.push(T::Ident(f"@{substr(f, i, k - 1)}"));
+            } else {
+                ts.push(T::Ident(substr(f, i, k)));
+            }
+            i = k;
+            continue;
+        }
+        if ch == "<" && i + 1 < n && (f[i + 1] == ">" || f[i + 1] == "=") {
+            ts.push(T::Op(substr(f, i, i + 2)));
+            i += 2;
+            continue;
+        }
+        if ch == ">" && i + 1 < n && f[i + 1] == "=" {
+            ts.push(T::Op(">="));
+            i += 2;
+            continue;
+        }
+        ts.push(T::Op(ch));
+        i += 1;
+    }
+    ts.push(T::End);
+    ts
+}
+
+/// ---------------------------------------------------------------- AST
+enum N {
+    Num { n: float },
+    Str { s: str },
+    Bul { b: bool },
+    Ref { sheet: str?, col: int, row: int },
+    Range { sheet: str?, c1: int, r1: int, c2: int, r2: int },
+    Call { name: str, args: [N] },
+    Un { op: str, x: N },
+    Bin { op: str, l: N, r: N },
+    Err,
+}
+
+struct P { ts: [T], i: int, sheet: str? }
+
+fn peek(p: P) -> T { p.ts[p.i] }
+fn next_t(p: P) -> T { let t = p.ts[p.i]; p.i += 1; t }
+
+fn is_op(t: T, op: str) -> bool {
+    match t { T::Op { o } => o == op, _ => false }
+}
+
+/// sheet-prefix marker: an Ident "@Name" followed by a Ref/Range
+/// consumes the marked ident and returns the sheet name
+fn sheet_mark(p: P) -> str? {
+    match p.ts[p.i] {
+        T::Ident { s } => {
+            if s.starts_with("@") {
+                p.i += 1;
+                return substr(s, 1, s.len());
+            }
+            null
+        },
+        _ => null,
+    }
+}
+
+/// precedence table, returns 0 for non-binary
+fn binprec(o: str) -> int {
+    match o {
+        ":" => 8,
+        "=" | "<>" | "<" | ">" | "<=" | ">=" => 1,
+        "&" => 2,
+        "+" | "-" => 3,
+        "*" | "/" => 4,
+        "^" => 6,
+        _ => 0,
+    }
+}
+
+fn p_atom(p: P) -> N {
+    // sheet prefix: 'X'! before a ref, appears as a marked Ident
+    let mark = sheet_mark(p);
+    let t = next_t(p);
+    match t {
+        T::Num { n } => {
+            // 'S'!3, a whole-row ref (col = -1) carries its sheet mark
+            if mark != null { return N::Ref { sheet = mark, col = -1, row = n.to_int() - 1 }; }
+            N::Num { n }
+        },
+        T::Str { s } => N::Str { s },
+        T::Ident { s } => {
+            let u = s.to_upper();
+            if u == "TRUE" { return N::Bul(true); }
+            if u == "FALSE" { return N::Bul(false); }
+            // function call?
+            if is_op(peek(p), "(") {
+                p.i += 1;
+                let args: [N] = [];
+                if !is_op(peek(p), ")") {
+                    loop {
+                        args.push(p_expr(p, 0));
+                        if is_op(peek(p), ",") { p.i += 1; continue; }
+                        break;
+                    }
+                }
+                if is_op(peek(p), ")") { p.i += 1; }
+                return N::Call { name = u, args };
+            }
+            // bare column name (A..XFD): a whole-column ref, row = -1
+            let all_alpha = s.len() <= 3;
+            for i in 0 .. s.len() { if !is_alpha(s[i]) { all_alpha = false; } }
+            if all_alpha { return N::Ref { sheet = mark, col = col_of_name(u), row = -1 }; }
+            N::Err
+        },
+        T::Ref { sheet, col, row } => {
+            let sh = if mark == null { sheet } else { mark };
+            N::Ref { sheet = sh, col, row }
+        },
+        T::Op { o } => {
+            if o == "(" {
+                let x = p_expr(p, 0);
+                if is_op(peek(p), ")") { p.i += 1; }
+                return x;
+            }
+            if o == "-" { return N::Un { op = "-", x = p_atom(p) }; }
+            if o == "+" { return p_atom(p); }
+            N::Err
+        },
+        _ => N::Err,
+    }
+}
+
+/// Excel's real bounds; a sparse book clamps to the used rect at eval
+const XLS_MAXROW = 1048575;
+const XLS_MAXCOL = 16383;
+
+/// build a Range node from ':' operands. Plain refs, whole-col refs
+/// (row = -1), whole-row refs (col = -1), or bare "3:3" numbers
+fn range_of(l: N, r: N) -> N? {
+    match l {
+        N::Ref { sheet, col, row } => {
+            let (sl, cl, rl) = (sheet, col, row);
+            if cl < 0 {
+                // whole row on the left; right must be another row ref
+                match r {
+                    N::Ref { sheet, col, row } => {
+                        if col < 0 {
+                            return N::Range { sheet = if sl == null { sheet } else { sl }, c1 = 0, r1 = rl.min(row), c2 = XLS_MAXCOL, r2 = rl.max(row) };
+                        }
+                        null
+                    },
+                    N::Num { n } => {
+                        let rr = n.to_int() - 1;
+                        N::Range { sheet = sl, c1 = 0, r1 = rl.min(rr), c2 = XLS_MAXCOL, r2 = rl.max(rr) }
+                    },
+                    _ => null,
+                }
+            } else if rl < 0 {
+                // whole column on the left; right must be a col ref
+                match r {
+                    N::Ref { sheet, col, row } => {
+                        if row < 0 {
+                            return N::Range { sheet = if sl == null { sheet } else { sl }, c1 = cl.min(col), r1 = 0, c2 = cl.max(col), r2 = XLS_MAXROW };
+                        }
+                        null
+                    },
+                    _ => null,
+                }
+            } else {
+                match r {
+                    N::Ref { sheet, col, row } => {
+                        if col >= 0 && row >= 0 {
+                            N::Range {
+                                sheet = if sl == null { sheet } else { sl },
+                                c1 = cl.min(col), r1 = rl.min(row),
+                                c2 = cl.max(col), r2 = rl.max(row),
+                            }
+                        } else { null }
+                    },
+                    _ => null,
+                }
+            }
+        },
+        N::Num { n } => {
+            let a = n.to_int() - 1;
+            match r {
+                N::Num { n } => {
+                    let b = n.to_int() - 1;
+                    return N::Range { sheet = null, c1 = 0, r1 = a.min(b), c2 = XLS_MAXCOL, r2 = a.max(b) };
+                },
+                N::Ref { sheet, col, row } => {
+                    if col < 0 {
+                        return N::Range { sheet, c1 = 0, r1 = a.min(row), c2 = XLS_MAXCOL, r2 = a.max(row) };
+                    }
+                },
+                _ => {},
+            }
+            null
+        },
+        _ => null,
+    }
+}
+
+fn p_expr(p: P, minprec: int) -> N {
+    let l = p_atom(p);
+    // postfix %
+    loop {
+        if is_op(peek(p), "%") { p.i += 1; l = N::Un { op = "%", x = l }; continue; }
+        match peek(p) {
+            T::Op { o } => {
+                let prec = binprec(o);
+                if prec < minprec || prec == 0 { break; }
+                p.i += 1;
+                let r = p_expr(p, prec + 1);
+                // ':' builds a Range from two refs, or whole-col/row
+                if o == ":" {
+                    match range_of(l, r) {
+                        x? => { l = x; continue; },
+                        _ => { l = N::Err; continue; },
+                    }
+                }
+                l = N::Bin { op = o, l, r };
+            },
+            _ => break,
+        }
+    }
+    l
+}
+
+fn parse_formula(src: str) -> N {
+    let p = P { ts = lex(src), i = 0, sheet = null };
+    p_expr(p, 0)
+}
+
+/// ---------------------------------------------------------------- eval
+struct XE {
+    raws: {{str}},      // sheet name → addr→raw
+    fills: {{str}},     // sheet name → addr→fill hex (sparse field 2)
+    vals: {V},           // "Sheet!A1" → computed value
+    busy: {bool},        // cycle guard
+    dims: {[int]},       // sheet name → [maxrow, maxcol] (lazy)
+    sheet: str,           // current sheet (for unqualified refs)
+    cur_c: int,           // current cell's col (for ROW()/COLUMN())
+    cur_r: int,           // current cell's row
+}
+
+fn literal_v(raw: str) -> V {
+    if raw == "TRUE" { return V::Bul(true); }
+    if raw == "FALSE" { return V::Bul(false); }
+    match parse_num(raw) {
+        n? => V::Num { n },
+        _ => V::Txt(raw),
+    }
+}
+
+#[scans]
+fn cellv(e: XE, sheet: str, c: int, r: int) -> V {
+    let key = f"{sheet}!{addr_of(c, r)}";
+    match e.vals[key] { v? => { return v; }, _ => {} }
+    if e.busy.contains_key(key) {
+        let v = V::Err("#CYCLE!");
+        e.vals.insert(key, v);
+        return v;
+    }
+    let rawm = e.raws[sheet];
+    let raw = if rawm == null { "" } else { rawm[addr_of(c, r)] ?? "" };
+    if raw.is_empty() {
+        e.vals.insert(key, V::Blank);
+        return V::Blank;
+    }
+    e.busy.insert(key, true);
+    // nested cellv calls clobber the caller's context, restore it
+    let (osheet, oc, orr) = (e.sheet, e.cur_c, e.cur_r);
+    e.sheet = sheet;
+    e.cur_c = c;
+    e.cur_r = r;
+    let v = if raw.starts_with("=") {
+        eval_n(e, parse_formula(substr(raw, 1, raw.len())))
+    } else {
+        literal_v(raw)
+    };
+    e.sheet = osheet;
+    e.cur_c = oc;
+    e.cur_r = orr;
+    // spill: a Mtx result fills the rectangle below-right of the anchor.
+    // The match narrows `v`, so a blocked spill writes its error to `out`.
+    let out = v;
+    match v {
+        V::Mtx { m } => {
+            let blocked = false;
+            for r2 in 0 .. m.len() {
+                for c2 in 0 .. m[r2].len() {
+                    if r2 == 0 && c2 == 0 { continue; }
+                    let rm = e.raws[sheet];
+                    if rm != null {
+                        let rw = rm[addr_of(c + c2, r + r2)];
+                        if rw != null && !rw.is_empty() { blocked = true; }
+                    }
+                }
+            }
+            if blocked {
+                out = V::Err("#SPILL!");
+            } else {
+                for r2 in 0 .. m.len() {
+                    for c2 in 0 .. m[r2].len() {
+                        if r2 == 0 && c2 == 0 { continue; }
+                        e.vals.insert(f"{sheet}!{addr_of(c + c2, r + r2)}", m[r2][c2]);
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    e.busy.remove(key);
+    e.vals.insert(key, out);
+    out
+}
+
+/// lazily cached used-bounds per sheet → (maxrow, maxcol)
+fn used_max(e: XE, sheet: str) -> (int, int) {
+    match e.dims[sheet] {
+        d? => (d[0], d[1]),
+        _ => {
+            let mr = 0;
+            let mc = 0;
+            let rm = e.raws[sheet];
+            if rm != null {
+                for p in rm.pairs() {
+                    match addr_parse(p.0) {
+                        a? => { if a.1 > mr { mr = a.1; } if a.0 > mc { mc = a.0; } },
+                        _ => {},
+                    }
+                }
+            }
+            e.dims.insert(sheet, [mr, mc]);
+            (mr, mc)
+        },
+    }
+}
+
+/// a range node materializes to a Mtx (clamped to the used rect, so
+/// whole-col/row refs like F:F / 3:3 only cover live cells)
+fn range_v(e: XE, sheet: str, c1: int, r1: int, c2: int, r2: int) -> V {
+    let (mr, mc) = used_max(e, sheet);
+    let r2 = r2.min(mr).max(r1);
+    let c2 = c2.min(mc).max(c1);
+    let m: [[V]] = [];
+    for r in r1 .. r2 + 1 {
+        let row: [V] = [cellv(e, sheet, c, r) for c in c1 .. c2 + 1]
+        m.push(row);
+    }
+    V::Mtx { m }
+}
+
+/// Excel's total order for comparisons: num < text < FALSE < TRUE < err
+fn cmp_rank(v: V) -> int {
+    match scalar(v) {
+        V::Num { n = _n } => 0,
+        V::Txt { s = _s } => 1,
+        V::Bul { b = _b } => 2,
+        V::Err { e = _e } => 4,
+        _ => -1,    // blank sorts under numbers
+    }
+}
+fn cmp_v(av: V, bv: V) -> int {
+    let (ra, rb) = (cmp_rank(av), cmp_rank(bv));
+    if ra != rb { return ra - rb; }
+    match scalar(av) {
+        V::Num { n } => {
+            let x = n;
+            match scalar(bv) {
+                V::Num { n } => if x < n { -1 } else if x > n { 1 } else { 0 },
+                _ => 0,
+            }
+        },
+        V::Txt { s } => {
+            let lx = s.to_lower();
+            match scalar(bv) {
+                V::Txt { s } => {
+                    let ly = s.to_lower();
+                    if lx < ly { -1 } else if lx > ly { 1 } else { 0 }
+                },
+                _ => 0,
+            }
+        },
+        V::Bul { b } => {
+            let x = b;
+            match scalar(bv) {
+                V::Bul { b } => if x == b { 0 } else if x { 1 } else { -1 },
+                _ => 0,
+            }
+        },
+        _ => 0,
+    }
+}
+
+/// propagate the first error among two values
+fn err_either(a: V, b: V) -> V? {
+    match scalar(a) { V::Err { e } => { return V::Err { e }; }, _ => {} }
+    match scalar(b) { V::Err { e } => { return V::Err { e }; }, _ => {} }
+    null
+}
+
+#[scans]
+fn eval_n(e: XE, n: N) -> V {
+    match n {
+        N::Num { n } => V::Num { n },
+        N::Str { s } => V::Txt { s },
+        N::Bul { b } => V::Bul { b },
+        N::Err => V::Err("#ERROR!"),
+        N::Ref { sheet, col, row } => {
+            if col < 0 || row < 0 { return V::Err("#REF!"); }
+            cellv(e, sheet ?? e.sheet, col, row)
+        },
+        N::Range { sheet, c1, r1, c2, r2 } => range_v(e, sheet ?? e.sheet, c1, r1, c2, r2),
+        N::Un { op, x } => {
+            match eval_n(e, x) {
+                V::Mtx { m } => {
+                    # (range) and % map elementwise, like bin broadcast
+                    let out: [[V]] = [];
+                    for row in m {
+                        let orow: [V] = [un_scalar(op, x) for x in row]
+                        out.push(orow);
+                    }
+                    V::Mtx(out)
+                },
+                v => un_scalar(op, v),
+            }
+        },
+        N::Bin { op, l, r } => eval_bin(e, op, eval_n(e, l), eval_n(e, r)),
+        N::Call { name, args } => call(e, name, args),
+    }
+}
+
+fn eval_bin(e: XE, op: str, lv: V, rv: V) -> V {
+    // broadcasting: a matrix operand maps the op elementwise; a 1-wide
+    // dim repeats (scalar × col-vec gives a col-vec; col-vec × row-vec
+    // gives the outer grid, Excel-style).
+    let (lw, lh) = mtx_dims(lv);
+    let (rw, rh) = mtx_dims(rv);
+    if lw + lh + rw + rh > 4 {
+        let (w, h) = (lw.max(rw), lh.max(rh));
+        let out: [[V]] = [];
+        for r in 0 .. h {
+            let row: [V] = [];
+            for c in 0 .. w {
+                let a = mtx_at(lv, if lh > 1 { r } else { 0 }, if lw > 1 { c } else { 0 });
+                let b = mtx_at(rv, if rh > 1 { r } else { 0 }, if rw > 1 { c } else { 0 });
+                row.push(bin_scalar(e, op, a, b));
+            }
+            out.push(row);
+        }
+        return V::Mtx(out);
+    }
+    bin_scalar(e, op, lv, rv)
+}
+
+fn bin_scalar(_e: XE, op: str, lv: V, rv: V) -> V {
+    match err_either(lv, rv) {
+        x? => { return x; },
+        _ => {},
+    }
+    v_pair(op, scalar(lv), scalar(rv))
+}
+
+/// the scalar pair table: `method` arms specialize the (V, V) pair, and the
+/// `multi fn` body is the coercing fallback every other pair shares
+/// (mimas.multi). A matched arm owns its whole pair -- nothing falls through
+/// to the fallback once the keys hit.
+multi fn v_pair(op: str, a: V, b: V) -> V {
+    coerce_pair(op, a, b)
+}
+
+/// Num x Num answers arithmetic straight off the fields -- no `num_v` coercion
+/// on this pair. The arm owns every op for it, comparisons included.
+method v_pair(op: str, a: V::Num, b: V::Num) -> V {
+    if op == "+" { V::Num(a.n + b.n) }
+    else if op == "-" { V::Num(a.n - b.n) }
+    else if op == "*" { V::Num(a.n * b.n) }
+    else if op == "/" {
+        if b.n == 0.0 { V::Err("#DIV/0!") } else { V::Num(a.n / b.n) }
+    }
+    else if op == "^" { V::Num(a.n.pow(b.n)) }
+    else if op == "&" { V::Txt(str_v(a) + str_v(b)) }
+    else if op == "=" { V::Bul(a.n == b.n) }
+    else if op == "<>" { V::Bul(a.n != b.n) }
+    else if op == "<" { V::Bul(a.n < b.n) }
+    else if op == ">" { V::Bul(a.n > b.n) }
+    else if op == "<=" { V::Bul(a.n <= b.n) }
+    else if op == ">=" { V::Bul(a.n >= b.n) }
+    else { V::Err("#VALUE!") }
+}
+
+/// Txt x Txt: `&` concatenates without the `str_v` round-trip; every other op
+/// still wants Excel's text-to-number coercion, so it defers to the shared
+/// fallback path rather than replicating it.
+method v_pair(op: str, a: V::Txt, b: V::Txt) -> V {
+    if op == "&" { V::Txt(a.s + b.s) }
+    else { coerce_pair(op, a, b) }
+}
+
+/// the coercing path every unmatched pair takes: `&` stringifies both sides,
+/// comparisons ride the total order, and the arithmetic ops read each side as
+/// a number (`"3"` counts; non-numeric text coerces to 0 like blank).
+fn coerce_pair(op: str, a: V, b: V) -> V {
+    if op == "&" {
+        return V::Txt(str_v(a) + str_v(b));
+    }
+    if op == "=" { return V::Bul(cmp_v(a, b) == 0); }
+    if op == "<>" { return V::Bul(cmp_v(a, b) != 0); }
+    if op == "<" { return V::Bul(cmp_v(a, b) < 0); }
+    if op == ">" { return V::Bul(cmp_v(a, b) > 0); }
+    if op == "<=" { return V::Bul(cmp_v(a, b) <= 0); }
+    if op == ">=" { return V::Bul(cmp_v(a, b) >= 0); }
+    let (x, y) = (num_v(a), num_v(b));
+    if op == "+" { V::Num(x + y) }
+    else if op == "-" { V::Num(x - y) }
+    else if op == "*" { V::Num(x * y) }
+    else if op == "/" {
+        if y == 0.0 { V::Err("#DIV/0!") } else { V::Num(x / y) }
+    }
+    else if op == "^" { V::Num(x.pow(y)) }
+    else { V::Err("#VALUE!") }
+}
+
+# coercions
+/// unary op on a single value
+fn un_scalar(op: str, v: V) -> V {
+    match scalar(v) {
+        V::Err { e } => V::Err { e },
+        _ => {
+            let num = num_v(v);
+            if op == "-" { V::Num(-num) }
+            else if op == "%" { V::Num(num / 100.0) }
+            else { v }
+        },
+    }
+}
+
+fn scalar(v: V) -> V {
+    match v {
+        V::Mtx { m } => {
+            if m.len() == 0 || m[0].len() == 0 { return V::Blank; }
+            m[0][0]
+        },
+        _ => v,
+    }
+}
+
+fn num_v(v: V) -> float {
+    match scalar(v) {
+        V::Num { n } => n,
+        V::Txt { s } => {
+            let t = s.trim();
+            if t.is_empty() { 0.0 } else { parse_num(t) ?? 0.0 }
+        },
+        V::Bul { b } => if b { 1.0 } else { 0.0 },
+        _ => 0.0,
+    }
+}
+
+fn str_v(v: V) -> str {
+    match scalar(v) {
+        V::Txt { s } => s,
+        V::Num { n } => num_str(n),
+        V::Bul { b } => if b { "TRUE" } else { "FALSE" },
+        V::Err { e } => e,
+        _ => "",
+    }
+}
+
+fn num_str(n: float) -> str {
+    if n != n { return "#NUM!"; }
+    if n == n.floor() && n.abs() < 1000000000000000.0 {
+        return f"{n.to_int()}";
+    }
+    f"{n}"
+}
+
+fn bool_v(v: V) -> bool {
+    match scalar(v) {
+        V::Bul { b } => b,
+        V::Num { n } => n != 0.0,
+        V::Txt { s } => s.to_lower() == "true",
+        _ => false,
+    }
+}
+
+/// flatten any V to a row-major scalar list
+#[scans]
+fn flat_v(v: V) -> [V] {
+    match v {
+        V::Mtx { m } => {
+            let out: [V] = [x for row in m for x in row]
+            out
+        },
+        _ => [v],
+    }
+}
+
+/// numeric scalars only (skips blanks, text, bools like Excel aggregates)
+fn nums_v(v: V) -> [float] {
+    let out: [float] = [];
+    for x in flat_v(v) {
+        match x { V::Num { n } => { out.push(n); }, _ => {} }
+    }
+    out
+}
+
+fn agg(e: XE, args: [N]) -> [V] {
+    let out: [V] = [x for a in args for x in flat_v(eval_n(e, a))]
+    out
+}
+
+/// ---------------------------------------------------------------- fn args
+#[scans]
+fn arg_v(e: XE, args: [N], i: int) -> V {
+    if i >= args.len() { return V::Blank; }
+    eval_n(e, args[i])
+}
+#[scans]
+fn arg_n(e: XE, args: [N], i: int) -> float { num_v(arg_v(e, args, i)) }
+#[scans]
+fn arg_s(e: XE, args: [N], i: int) -> str { str_v(arg_v(e, args, i)) }
+
+fn mtx_dims(v: V) -> (int, int) {
+    match v {
+        V::Mtx { m } => (if m.len() > 0 { m[0].len() } else { 0 }, m.len()),
+        _ => (1, 1),
+    }
+}
+fn mtx_at(v: V, r: int, c: int) -> V {
+    match v {
+        V::Mtx { m } => {
+            if r < 0 || r >= m.len() { return V::Err("#REF!"); }
+            if c < 0 || c >= m[r].len() { return V::Err("#REF!"); }
+            m[r][c]
+        },
+        _ => if r == 0 && c == 0 { v } else { V::Err("#REF!") },
+    }
+}
+
+/// wildcard match: * = any run, ? = one char, ~ escapes (case-insensitive)
+fn wild_match(sv: str, pv: str) -> bool {
+    let (s, p) = (sv.to_lower(), pv.to_lower());
+    let (sl, pl) = (s.len(), p.len());
+    // two pointers with star backtracking
+    let (si, pi) = (0, 0);
+    let (star, star_s) = (-1, 0);
+    while si < sl {
+        let pc = if pi < pl { p[pi] } else { "\\0" };
+        if pi < pl && (pc == "?" || pc == s[si] || (pc == "~" && pi + 1 < pl && p[pi+1] == s[si])) {
+            if pc == "~" { pi += 1; }
+            si += 1; pi += 1;
+        } else if pc == "*" {
+            star = pi; star_s = si; pi += 1;
+        } else if star >= 0 {
+            pi = star + 1; star_s += 1; si = star_s;
+        } else {
+            return false;
+        }
+    }
+    while pi < pl && p[pi] == "*" { pi += 1; }
+    pi == pl
+}
+
+/// Excel criteria: ">5", "<=x", "<>0", "=7", wildcards, or plain value
+#[scans]
+fn crit_match(v: V, crit: str) -> bool {
+    let sv = scalar(v);
+    let ops = ["<=", ">=", "<>", "=", "<", ">"];
+    for o in ops {
+        if crit.starts_with(o) {
+            let rest = substr(crit, o.len(), crit.len());
+            let cmp = cmp_v(sv, V::Txt(rest));
+            let ncmp = match parse_num(rest) {
+                x? => {
+                    let av = match sv { V::Num { n } => n, _ => 0.0 };
+                    if av < x { -1 } else if av > x { 1 } else { 0 }
+                },
+                _ => cmp,
+            };
+            if o == "=" { return ncmp == 0; }
+            if o == "<>" { return ncmp != 0; }
+            if o == "<" { return ncmp < 0; }
+            if o == ">" { return ncmp > 0; }
+            if o == "<=" { return ncmp <= 0; }
+            if o == ">=" { return ncmp >= 0; }
+        }
+    }
+    // plain value: numeric equality or wildcard text
+    match parse_num(crit) {
+        x? => {
+            let av = match sv { V::Num { n } => n, V::Bul { b } => if b {1.0} else {0.0}, _ => 0.0 };
+            match sv { V::Num { n } => { return x == n; }, _ => {} }
+            return x == av && (match sv { V::Num { n = _n } => true, _ => false });
+        },
+        _ => {},
+    }
+    match sv {
+        V::Txt { s } => wild_match(s, crit),
+        V::Bul { b } => (crit.to_upper() == "TRUE") == b,
+        _ => false,
+    }
+}
+
+/// ---------------------------------------------------------------- functions
+fn fsort(ns: [float]) -> [float] {
+    let i = 0;
+    while i < ns.len() {
+        let j = i + 1;
+        while j < ns.len() {
+            if ns[j] < ns[i] { let t = ns[i]; ns[i] = ns[j]; ns[j] = t; }
+            j += 1;
+        }
+        i += 1;
+    }
+    ns
+}
+
+fn sum_v(vs: [V]) -> float {
+    let t = 0.0;
+    for x in vs { match x { V::Num { n } => { t += n; }, _ => {} } }
+    t
+}
+
+fn is_errv(v: V) -> bool {
+    match scalar(v) { V::Err { e = _e } => true, _ => false }
+}
+fn err_code(v: V) -> str {
+    match scalar(v) { V::Err { e } => e, _ => "" }
+}
+
+fn call(e: XE, name: str, args: [N]) -> V {
+    // strip storage prefixes, _xlfn.SEQUENCE, _xlfn._xlws.FILTER
+    while name.starts_with("_XLFN.") { name = substr(name, 6, name.len()); }
+    if name.starts_with("_XLWS.") { name = substr(name, 6, name.len()); }
+    // lazy special forms first
+    if name == "IF" {
+        let cond = bool_v(arg_v(e, args, 0));
+        if cond { return arg_v(e, args, 1); }
+        if args.len() > 2 { return arg_v(e, args, 2); }
+        return V::Bul(false);
+    }
+    if name == "IFERROR" {
+        let v = arg_v(e, args, 0);
+        if is_errv(v) { return arg_v(e, args, 1); }
+        return v;
+    }
+    if name == "IFNA" {
+        let v = arg_v(e, args, 0);
+        if err_code(v) == "#N/A" { return arg_v(e, args, 1); }
+        return v;
+    }
+    if name == "IFS" {
+        let i = 0;
+        while i < args.len() {
+            if bool_v(arg_v(e, args, i)) { return arg_v(e, args, i + 1); }
+            i += 2;
+        }
+        return V::Err("#N/A");
+    }
+    match name {
+        # aggregates over arg lists
+        "SUM" => V::Num(sum_v(agg(e, args))),
+        "PRODUCT" => {
+            let t = 1.0;
+            for x in agg(e, args) { match x { V::Num { n } => { t *= n; }, _ => {} } }
+            V::Num(t)
+        },
+        "AVERAGE" => {
+            let vs = agg(e, args);
+            let (t, k) = (0.0, 0);
+            for x in vs { match x { V::Num { n } => { t += n; k += 1; }, _ => {} } }
+            if k == 0 { V::Err("#DIV/0!") } else { V::Num(t / k) }
+        },
+        "COUNT" => {
+            let k = 0;
+            for x in agg(e, args) { match x { V::Num { n = _n } => { k += 1; }, _ => {} } }
+            V::Num(k.to_float())
+        },
+        "COUNTA" => {
+            let k = 0;
+            for x in agg(e, args) {
+                match x { V::Blank => {}, _ => { k += 1; } }
+            }
+            V::Num(k.to_float())
+        },
+        "COUNTBLANK" => {
+            let k = 0;
+            for x in agg(e, args) {
+                match x { V::Blank => { k += 1; }, V::Txt { s } => { if s.is_empty() { k += 1; } }, _ => {} }
+            }
+            V::Num(k.to_float())
+        },
+        "MIN" | "MAX" => {
+            let acc: float? = null;
+            for x in agg(e, args) {
+                match x {
+                    V::Num { n } => {
+                        // no write inside a null test: the checker
+                        // keeps `acc` narrowed there
+                        let cur = acc ?? n;
+                        acc = if name == "MIN" { cur.min(n) } else { cur.max(n) };
+                    },
+                    V::Err { e } => { return V::Err { e }; },
+                    _ => {},
+                }
+            }
+            V::Num(acc ?? 0.0)
+        },
+        "MEDIAN" => {
+            let ns = nums_v(V::Mtx([agg(e, args)]));
+            if ns.len() == 0 { return V::Err("#DIV/0!"); }
+            ns = fsort(ns);
+            let mid = idiv(ns.len(), 2);
+            if ns.len() mod 2 == 1 { V::Num(ns[mid]) }
+            else { V::Num((ns[mid - 1] + ns[mid]) / 2.0) }
+        },
+        "LARGE" | "SMALL" => {
+            let ns = nums_v(V::Mtx([agg(e, args)]));
+            ns = fsort(ns);
+            let k = arg_n(e, args, args.len() - 1).to_int();
+            let i = if name == "LARGE" { ns.len() - k } else { k - 1 };
+            if i < 0 || i >= ns.len() { V::Err("#NUM!") } else { V::Num(ns[i]) }
+        },
+        "STDEV" | "STDEV.S" | "VAR" | "VAR.S" => {
+            let ns = nums_v(V::Mtx([agg(e, args)]));
+            if ns.len() < 2 { return V::Err("#DIV/0!"); }
+            let mu = ns.sum() / ns.len();
+            let ss = 0.0;
+            for x in ns { ss += (x - mu) * (x - mu); }
+            let var = ss / (ns.len() - 1).to_float();
+            if name.starts_with("VAR") { V::Num(var) } else { V::Num(var.sqrt()) }
+        },
+        "SUMSQ" => {
+            let t = 0.0;
+            for x in agg(e, args) { match x { V::Num { n } => { t += n * n; }, _ => {} } }
+            V::Num(t)
+        },
+        "SUMPRODUCT" => {
+            if args.len() < 1 { return V::Err("#VALUE!"); }
+            let a0 = eval_n(e, args[0]);
+            let (w, h) = mtx_dims(a0);
+            let rest: [V] = [eval_n(e, args[i]) for i in 1 .. args.len()]
+            let t = 0.0;
+            for r in 0 .. h {
+                for c in 0 .. w {
+                    let p = num_v(mtx_at(a0, r, c));
+                    for m in rest { p *= num_v(mtx_at(m, r, c)); }
+                    t += p;
+                }
+            }
+            V::Num(t)
+        },
+        _ => call2(e, name, args),
+    }
+}
+
+fn call2(e: XE, name: str, args: [N]) -> V {
+    match name {
+        # scalar math
+        "ABS" => V::Num(arg_n(e, args, 0).abs()),
+        "SIGN" => {
+            let n = arg_n(e, args, 0);
+            V::Num(if n > 0.0 { 1.0 } else if n < 0.0 { -1.0 } else { 0.0 })
+        },
+        "SQRT" => {
+            let n = arg_n(e, args, 0);
+            if n < 0.0 { V::Err("#NUM!") } else { V::Num(n.sqrt()) }
+        },
+        "POWER" => V::Num(arg_n(e, args, 0).pow(arg_n(e, args, 1))),
+        "EXP" => V::Num(arg_n(e, args, 0).exp()),
+        "LN" => {
+            let n = arg_n(e, args, 0);
+            if n <= 0.0 { V::Err("#NUM!") } else { V::Num(n.ln()) }
+        },
+        "LOG10" => {
+            let n = arg_n(e, args, 0);
+            if n <= 0.0 { V::Err("#NUM!") } else { V::Num(n.ln() / 10.0.ln()) }
+        },
+        "LOG" => {
+            let n = arg_n(e, args, 0);
+            let b = if args.len() > 1 { arg_n(e, args, 1) } else { 10.0 };
+            if n <= 0.0 { V::Err("#NUM!") } else { V::Num(n.ln() / b.ln()) }
+        },
+        "MOD" => {
+            let (a, b) = (arg_n(e, args, 0), arg_n(e, args, 1));
+            if b == 0.0 { V::Err("#DIV/0!") }
+            else { V::Num(a - b * (a / b).floor()) }
+        },
+        "INT" => V::Num(arg_n(e, args, 0).floor()),
+        "TRUNC" => {
+            let n = arg_n(e, args, 0);
+            V::Num(if n >= 0.0 { n.floor() } else { n.ceil() })
+        },
+        "ROUND" => {
+            let (n, d) = (arg_n(e, args, 0), arg_n(e, args, 1));
+            let p = 10.0.pow(d);
+            let adj = if n >= 0.0 { 0.5 } else { -0.5 };
+            V::Num((n * p + adj).floor() / p)
+        },
+        "ROUNDUP" => {
+            let (n, d) = (arg_n(e, args, 0), arg_n(e, args, 1));
+            let p = 10.0.pow(d);
+            V::Num(if n >= 0.0 { (n * p).ceil() / p } else { (n * p).floor() / p })
+        },
+        "ROUNDDOWN" => {
+            let (n, d) = (arg_n(e, args, 0), arg_n(e, args, 1));
+            let p = 10.0.pow(d);
+            V::Num(if n >= 0.0 { (n * p).floor() / p } else { (n * p).ceil() / p })
+        },
+        "FLOOR" | "FLOOR.MATH" => {
+            let (n, s) = (arg_n(e, args, 0), arg_n(e, args, 1));
+            let sig = if s == 0.0 { 1.0 } else { s.abs() };
+            V::Num((n / sig).floor() * sig)
+        },
+        "CEILING" | "CEILING.MATH" => {
+            let (n, s) = (arg_n(e, args, 0), arg_n(e, args, 1));
+            let sig = if s == 0.0 { 1.0 } else { s.abs() };
+            V::Num((n / sig).ceil() * sig)
+        },
+        "EVEN" => V::Num((arg_n(e, args, 0).abs() / 2.0).ceil() * 2.0),
+        "ODD" => V::Num(((arg_n(e, args, 0).abs() - 1.0) / 2.0).ceil() * 2.0 + 1.0),
+        "PI" => V::Num(3.141592653589793),
+        "GCD" | "LCM" => {
+            let g = arg_n(e, args, 0).to_int();
+            for i in 1 .. args.len() {
+                let b = arg_n(e, args, i).to_int();
+                let (x, y) = (g.abs(), b.abs());
+                if name == "GCD" {
+                    while y != 0 { let t = x mod y; x = y; y = t; }
+                    g = x;
+                } else {
+                    let (a2, b2) = (x, y);
+                    let gg = a2;
+                    while b2 != 0 { let t = gg mod b2; gg = b2; b2 = t; }
+                    g = if gg == 0 { 0 } else { ((x / gg) * y.to_float()).to_int() };
+                }
+            }
+            V::Num(g.to_float())
+        },
+        # logic
+        "TRUE" => V::Bul(true),
+        "FALSE" => V::Bul(false),
+        "NOT" => V::Bul(!bool_v(arg_v(e, args, 0))),
+        "AND" | "OR" => {
+            let acc = name == "AND";
+            let seen = false;
+            for x in agg(e, args) {
+                match x {
+                    V::Bul { b } => {
+                        seen = true;
+                        if name == "AND" { acc = acc && b; } else { acc = acc || b; }
+                    },
+                    V::Num { n } => {
+                        seen = true;
+                        if name == "AND" { acc = acc && n != 0.0; } else { acc = acc || n != 0.0; }
+                    },
+                    _ => {},
+                }
+            }
+            if !seen { V::Err("#VALUE!") } else { V::Bul(acc) }
+        },
+        # type checks
+        "ISNUMBER" => V::Bul(match scalar(arg_v(e, args, 0)) { V::Num { n = _n } => true, _ => false }),
+        "ISTEXT" => V::Bul(match scalar(arg_v(e, args, 0)) { V::Txt { s = _s } => true, _ => false }),
+        "ISNONTEXT" => V::Bul(match scalar(arg_v(e, args, 0)) { V::Txt { s = _s } => false, _ => true }),
+        "ISBLANK" => V::Bul(match scalar(arg_v(e, args, 0)) { V::Blank => true, _ => false }),
+        "ISLOGICAL" => V::Bul(match scalar(arg_v(e, args, 0)) { V::Bul { b = _b } => true, _ => false }),
+        "ISERROR" => V::Bul(is_errv(arg_v(e, args, 0))),
+        "ISERR" => V::Bul(is_errv(arg_v(e, args, 0)) && err_code(arg_v(e, args, 0)) != "#N/A"),
+        "ISNA" => V::Bul(err_code(arg_v(e, args, 0)) == "#N/A"),
+        "ISEVEN" => V::Bul(arg_n(e, args, 0).to_int() mod 2 == 0),
+        "ISODD" => V::Bul(arg_n(e, args, 0).to_int() mod 2 != 0),
+        "NA" => V::Err("#N/A"),
+        "N" => {
+            match scalar(arg_v(e, args, 0)) {
+                V::Num { n } => V::Num { n },
+                V::Bul { b } => V::Num(if b { 1.0 } else { 0.0 }),
+                _ => V::Num(0.0),
+            }
+        },
+        "T" => {
+            match scalar(arg_v(e, args, 0)) {
+                V::Txt { s } => V::Txt { s },
+                _ => V::Txt(""),
+            }
+        },
+        "TYPE" => {
+            let k = match scalar(arg_v(e, args, 0)) {
+                V::Num { n = _n } => 1, V::Txt { s = _s } => 2, V::Bul { b = _b } => 4,
+                V::Err { e = _e } => 16, _ => 1,
+            };
+            V::Num(k.to_float())
+        },
+        _ => call3(e, name, args),
+    }
+}
+
+/// pairwise criteria over equal-shaped ranges: returns bool list
+fn ifs_hits(_e: XE, pairs: [(V, str)]) -> [bool] {
+    let (w, h) = mtx_dims(pairs[0].0);
+    let hits: [bool] = [];
+    for r in 0 .. h {
+        for c in 0 .. w {
+            let ok = true;
+            for p in pairs {
+                if !crit_match(mtx_at(p.0, r, c), p.1) { ok = false; }
+            }
+            hits.push(ok);
+        }
+    }
+    hits
+}
+
+fn call3(e: XE, name: str, args: [N]) -> V {
+    match name {
+        # criteria aggregates
+        "COUNTIF" => {
+            let (range, crit) = (arg_v(e, args, 0), arg_s(e, args, 1));
+            let k = 0;
+            for x in flat_v(range) { if crit_match(x, crit) { k += 1; } }
+            V::Num(k.to_float())
+        },
+        "SUMIF" => {
+            let (range, crit) = (arg_v(e, args, 0), arg_s(e, args, 1));
+            let sr = if args.len() > 2 { arg_v(e, args, 2) } else { range };
+            let cells = flat_v(sr);
+            let t = 0.0;
+            let i = 0;
+            for x in flat_v(range) {
+                if crit_match(x, crit) && i < cells.len() {
+                    match cells[i] { V::Num { n } => { t += n; }, _ => {} }
+                }
+                i += 1;
+            }
+            V::Num(t)
+        },
+        "AVERAGEIF" => {
+            let (range, crit) = (arg_v(e, args, 0), arg_s(e, args, 1));
+            let sr = if args.len() > 2 { arg_v(e, args, 2) } else { range };
+            let cells = flat_v(sr);
+            let (t, k) = (0.0, 0);
+            let i = 0;
+            for x in flat_v(range) {
+                if crit_match(x, crit) && i < cells.len() {
+                    match cells[i] { V::Num { n } => { t += n; k += 1; }, _ => {} }
+                }
+                i += 1;
+            }
+            if k == 0 { V::Err("#DIV/0!") } else { V::Num(t / k) }
+        },
+        "COUNTIFS" => {
+            let pairs: [(V, str)] = [];
+            let i = 0;
+            while i + 1 < args.len() {
+                pairs.push((arg_v(e, args, i), arg_s(e, args, i + 1)));
+                i += 2;
+            }
+            let k = 0;
+            for ok in ifs_hits(e, pairs) { if ok { k += 1; } }
+            V::Num(k.to_float())
+        },
+        "SUMIFS" | "AVERAGEIFS" | "MINIFS" | "MAXIFS" => {
+            let target = arg_v(e, args, 0);
+            let pairs: [(V, str)] = [];
+            let i = 1;
+            while i + 1 < args.len() {
+                pairs.push((arg_v(e, args, i), arg_s(e, args, i + 1)));
+                i += 2;
+            }
+            let cells = flat_v(target);
+            let hits = ifs_hits(e, pairs);
+            let (t, k) = (0.0, 0);
+            let acc: float? = null;
+            for j in 0 .. cells.len().min(hits.len()) {
+                if hits[j] {
+                    match cells[j] {
+                        V::Num { n } => {
+                            t += n; k += 1;
+                            let cur = acc ?? n;
+                            if name == "MINIFS" { acc = cur.min(n); }
+                            else if name == "MAXIFS" { acc = cur.max(n); }
+                            else { acc = cur; }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            if name == "SUMIFS" { return V::Num(t); }
+            if name == "AVERAGEIFS" {
+                return if k == 0 { V::Err("#DIV/0!") } else { V::Num(t / k) };
+            }
+            V::Num(acc ?? 0.0)
+        },
+        # lookups
+        "CHOOSE" => {
+            let i = arg_n(e, args, 0).to_int();
+            if i < 1 || i >= args.len() { V::Err("#VALUE!") }
+            else { arg_v(e, args, i) }
+        },
+        "INDEX" => {
+            let m = arg_v(e, args, 0);
+            let (w, h) = mtx_dims(m);
+            if args.len() > 2 {
+                let r = arg_n(e, args, 1).to_int();
+                let c = arg_n(e, args, 2).to_int();
+                if r < 1 || c < 1 { return V::Err("#REF!"); }
+                return mtx_at(m, r - 1, c - 1);
+            }
+            // one index: along a 1-row or 1-col range; on 2D the
+            // n-th row as an array (Excel's INDEX(ref,n) row rule)
+            let n = if args.len() > 1 { arg_n(e, args, 1).to_int() } else { 1 };
+            if n < 1 { return V::Err("#REF!"); }
+            if h == 1 { return mtx_at(m, 0, n - 1); }
+            if w == 1 { return mtx_at(m, n - 1, 0); }
+            match m {
+                V::Mtx { m } => {
+                    if n > m.len() { V::Err("#REF!") } else { V::Mtx([m[n - 1]]) }
+                },
+                _ => m,
+            }
+        },
+        "MATCH" => {
+            let needle = arg_v(e, args, 0);
+            let cells = flat_v(arg_v(e, args, 1));
+            let ty = if args.len() > 2 { arg_n(e, args, 2).to_int() } else { 1 };
+            if ty == 0 {
+                for i in 0 .. cells.len() {
+                    let hit = match scalar(cells[i]) {
+                        V::Txt { s } => wild_match(s, str_v(needle)),
+                        _ => cmp_v(cells[i], needle) == 0,
+                    };
+                    if hit { return V::Num((i + 1).to_float()); }
+                }
+                V::Err("#N/A")
+            } else if ty == 1 {
+                let best = -1;
+                for i in 0 .. cells.len() {
+                    if cmp_v(cells[i], needle) <= 0 { best = i; } else { break; }
+                }
+                if best < 0 { V::Err("#N/A") } else { V::Num((best + 1).to_float()) }
+            } else {
+                let best = -1;
+                for i in 0 .. cells.len() {
+                    if cmp_v(cells[i], needle) >= 0 { best = i; } else { break; }
+                }
+                if best < 0 { V::Err("#N/A") } else { V::Num((best + 1).to_float()) }
+            }
+        },
+        "VLOOKUP" | "HLOOKUP" => {
+            let needle = arg_v(e, args, 0);
+            let m = arg_v(e, args, 1);
+            let (w, h) = mtx_dims(m);
+            let idx = arg_n(e, args, 2).to_int();
+            let exact = if args.len() > 3 { bool_v(arg_v(e, args, 3)) } else { true };
+            if idx < 1 { return V::Err("#VALUE!"); }
+            if name == "VLOOKUP" {
+                if idx > w { return V::Err("#REF!"); }
+                let best = -1;
+                for r in 0 .. h {
+                    let c0 = mtx_at(m, r, 0);
+                    if exact {
+                        if cmp_v(c0, needle) == 0 { return mtx_at(m, r, idx - 1); }
+                    } else {
+                        if cmp_v(c0, needle) <= 0 { best = r; } else { break; }
+                    }
+                }
+                if exact || best < 0 { V::Err("#N/A") } else { mtx_at(m, best, idx - 1) }
+            } else {
+                if idx > h { return V::Err("#REF!"); }
+                let best = -1;
+                for c in 0 .. w {
+                    let c0 = mtx_at(m, 0, c);
+                    if exact {
+                        if cmp_v(c0, needle) == 0 { return mtx_at(m, idx - 1, c); }
+                    } else {
+                        if cmp_v(c0, needle) <= 0 { best = c; } else { break; }
+                    }
+                }
+                if exact || best < 0 { V::Err("#N/A") } else { mtx_at(m, idx - 1, best) }
+            }
+        },
+        _ => call4(e, name, args),
+    }
+}
+
+fn idiv(a: int, b: int) -> int { (a / b).floor().to_int() }
+
+/// Excel serial date helpers: days since 1899-12-30 (Hinnant's civil<->days)
+fn days_from_ymd(y: int, m: int, d: int) -> int {
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = idiv(yy, 400);
+    let yoe = yy - era * 400;
+    let mp = (m + 9) mod 12;
+    let doy = idiv(153 * mp + 2, 5) + d - 1;
+    let doe = yoe * 365 + idiv(yoe, 4) - idiv(yoe, 100) + doy;
+    era * 146097 + doe - 719468 + 25569
+}
+fn ymd_from_days(z0: int) -> (int, int, int) {
+    let z = z0 - 25569 + 719468;
+    let era = idiv(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = idiv(doe - idiv(doe, 1460) + idiv(doe, 36524) - idiv(doe, 146096), 365);
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + idiv(yoe, 4) - idiv(yoe, 100));
+    let mp = idiv(5 * doy + 2, 153);
+    let d = doy - idiv(153 * mp + 2, 5) + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn call4(e: XE, name: str, args: [N]) -> V {
+    match name {
+        # text
+        "LEN" => V::Num(arg_s(e, args, 0).len().to_float()),
+        "LEFT" => {
+            let (s, n) = (arg_s(e, args, 0), if args.len() > 1 { arg_n(e, args, 1).to_int() } else { 1 });
+            V::Txt(substr(s, 0, n.min(s.len()).max(0)))
+        },
+        "RIGHT" => {
+            let (s, n) = (arg_s(e, args, 0), if args.len() > 1 { arg_n(e, args, 1).to_int() } else { 1 });
+            V::Txt(substr(s, (s.len() - n).max(0), s.len()))
+        },
+        "MID" => {
+            let (s, st, n) = (arg_s(e, args, 0), arg_n(e, args, 1).to_int(), arg_n(e, args, 2).to_int());
+            V::Txt(substr(s, (st - 1).max(0).min(s.len()), ((st - 1) + n).max(0).min(s.len())))
+        },
+        "UPPER" => V::Txt(arg_s(e, args, 0).to_upper()),
+        "LOWER" => V::Txt(arg_s(e, args, 0).to_lower()),
+        "TRIM" => {
+            let s = arg_s(e, args, 0).trim();
+            let out = "";
+            let was_sp = false;
+            for i in 0 .. s.len() {
+                let ch = s[i];
+                if ch == " " {
+                    if !was_sp { out += " "; }
+                    was_sp = true;
+                } else { out += ch; was_sp = false; }
+            }
+            V::Txt(out)
+        },
+        "PROPER" => {
+            let s = arg_s(e, args, 0).to_lower();
+            let out = "";
+            let cap = true;
+            for i in 0 .. s.len() {
+                let ch = s[i];
+                if cap { out += ch.to_upper(); } else { out += ch; }
+                cap = !(ch >= "a" && ch <= "z") && !(ch >= "0" && ch <= "9");
+            }
+            V::Txt(out)
+        },
+        "CONCAT" | "CONCATENATE" => {
+            let s = "";
+            for x in agg(e, args) { s += str_v(x); }
+            V::Txt { s }
+        },
+        "TEXTJOIN" => {
+            let (delim, skip) = (arg_s(e, args, 0), bool_v(arg_v(e, args, 1)));
+            let s = "";
+            let first = true;
+            for i in 2 .. args.len() {
+                for x in flat_v(arg_v(e, args, i)) {
+                    let p = str_v(x);
+                    if skip && p.is_empty() { continue; }
+                    if !first { s += delim; }
+                    s += p; first = false;
+                }
+            }
+            V::Txt { s }
+        },
+        "REPT" => {
+            let (s, n) = (arg_s(e, args, 0), arg_n(e, args, 1).to_int());
+            let out = "";
+            for _i in 0 .. n.max(0) { out += s; }
+            V::Txt(out)
+        },
+        "EXACT" => V::Bul(arg_s(e, args, 0) == arg_s(e, args, 1)),
+        "FIND" | "SEARCH" => {
+            let (needle, hay) = (arg_s(e, args, 0), arg_s(e, args, 1));
+            let start = if args.len() > 2 { arg_n(e, args, 2).to_int() - 1 } else { 0 };
+            let h = if name == "FIND" { hay } else { hay.to_lower() };
+            let nd = if name == "FIND" { needle } else { needle.to_lower() };
+            let i = start.max(0);
+            let found = -1;
+            while i + nd.len() <= h.len() {
+                if substr(h, i, i + nd.len()) == nd { found = i; break; }
+                i += 1;
+            }
+            if found < 0 { V::Err("#VALUE!") } else { V::Num((found + 1).to_float()) }
+        },
+        "REPLACE" => {
+            let (s, st, n, nw) = (arg_s(e, args, 0), arg_n(e, args, 1).to_int(), arg_n(e, args, 2).to_int(), arg_s(e, args, 3));
+            let a = (st - 1).max(0).min(s.len());
+            V::Txt(substr(s, 0, a) + nw + substr(s, (a + n).min(s.len()), s.len()))
+        },
+        "SUBSTITUTE" => {
+            let (s, old, nw) = (arg_s(e, args, 0), arg_s(e, args, 1), arg_s(e, args, 2));
+            if args.len() > 3 {
+                let want = arg_n(e, args, 3).to_int();
+                let (out, k, i) = ("", 0, 0);
+                while i < s.len() {
+                    if i + old.len() <= s.len() && substr(s, i, i + old.len()) == old {
+                        k += 1;
+                        if k == want { out += nw; i += old.len(); continue; }
+                    }
+                    out += s[i]; i += 1;
+                }
+                V::Txt(out)
+            } else {
+                V::Txt(s.replace(old, nw))
+            }
+        },
+        "VALUE" => {
+            match parse_num(arg_s(e, args, 0).trim()) {
+                n? => V::Num { n },
+                _ => V::Err("#VALUE!"),
+            }
+        },
+        "CHAR" => {
+            let n = arg_n(e, args, 0).to_int();
+            // ASCII subset sufficient for spreadsheet use
+            if n >= 32 && n <= 126 {
+                let tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+                V::Txt(tbl[n - 32])
+            } else { V::Err("#VALUE!") }
+        },
+        "CODE" => {
+            let s = arg_s(e, args, 0);
+            if s.is_empty() { return V::Err("#VALUE!"); }
+            let tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+            let ch = s[0];
+            let code = -1;
+            for i in 0 .. tbl.len() { if tbl[i] == ch { code = i + 32; break; } }
+            if code < 0 { V::Err("#VALUE!") } else { V::Num(code.to_float()) }
+        },
+        # matrix shape
+        "ROWS" => V::Num(mtx_dims(arg_v(e, args, 0)).1.to_float()),
+        "COLUMNS" => V::Num(mtx_dims(arg_v(e, args, 0)).0.to_float()),
+        "TRANSPOSE" => {
+            let m = arg_v(e, args, 0);
+            let (w, h) = mtx_dims(m);
+            let out: [[V]] = [];
+            for c in 0 .. w {
+                let row: [V] = [mtx_at(m, r, c) for r in 0 .. h]
+                out.push(row);
+            }
+            V::Mtx(out)
+        },
+        "SEQUENCE" => {
+            let (rows, cols, st, step) = (
+                arg_n(e, args, 0).to_int(),
+                if args.len() > 1 { arg_n(e, args, 1).to_int() } else { 1 },
+                if args.len() > 2 { arg_n(e, args, 2) } else { 1.0 },
+                if args.len() > 3 { arg_n(e, args, 3) } else { 1.0 },
+            );
+            let out: [[V]] = [];
+            for r in 0 .. rows {
+                let row: [V] = [V::Num(st + (r * cols + c).to_float() * step) for c in 0 .. cols]
+                out.push(row);
+            }
+            if rows == 1 && cols == 1 { return mtx_at(V::Mtx(out), 0, 0); }
+            V::Mtx(out)
+        },
+        "ROW" | "COLUMN" => {
+            match args.len() {
+                // no arg: the calling cell's own position (1-based)
+                0 => V::Num(if name == "ROW" { (e.cur_r + 1).to_float() } else { (e.cur_c + 1).to_float() }),
+                _ => {
+                    match args[0] {
+                        N::Ref { sheet = _sheet, col, row } => {
+                            V::Num(if name == "ROW" { (row + 1).to_float() } else { (col + 1).to_float() })
+                        },
+                        N::Range { sheet = _sheet, c1, r1, c2, r2 } => {
+                            let out: [V] = [];
+                            if name == "ROW" {
+                                out.extend([V::Num((r + 1).to_float()) for r in r1 .. r2 + 1])
+                            } else {
+                                out.extend([V::Num((c + 1).to_float()) for c in c1 .. c2 + 1])
+                            }
+                            let m: [[V]] = [[x] for x in out]
+                            V::Mtx { m }
+                        },
+                        _ => V::Err("#VALUE!"),
+                    }
+                },
+            }
+        },
+        "OFFSET" => {
+            match args[0] {
+                N::Ref { sheet, col, row } => {
+                    let (ro, co) = (arg_n(e, args, 1).to_int(), arg_n(e, args, 2).to_int());
+                    let (h, w) = (
+                        if args.len() > 3 { arg_n(e, args, 3).to_int() } else { 1 },
+                        if args.len() > 4 { arg_n(e, args, 4).to_int() } else { 1 },
+                    );
+                    let sh = sheet ?? e.sheet;
+                    range_v(e, sh, col + co, row + ro, col + co + w - 1, row + ro + h - 1)
+                },
+                _ => V::Err("#VALUE!"),
+            }
+        },
+        "INDIRECT" => {
+            let s = arg_s(e, args, 0);
+            let n = parse_formula(s);
+            eval_n(e, n)
+        },
+        # dates
+        "DATE" => {
+            let (y, m, d) = (arg_n(e, args, 0).to_int(), arg_n(e, args, 1).to_int(), arg_n(e, args, 2).to_int());
+            // Excel normalizes out-of-range m/d by overflow
+            let yy = y + idiv(m - 1, 12);
+            let mm = ((m - 1) mod 12) + 1;
+            V::Num((days_from_ymd(yy, mm, 1) + d - 1).to_float())
+        },
+        "YEAR" | "MONTH" | "DAY" => {
+            let (y, m, d) = ymd_from_days(arg_n(e, args, 0).to_int());
+            let v = if name == "YEAR" { y } else if name == "MONTH" { m } else { d };
+            V::Num(v.to_float())
+        },
+        "WEEKDAY" => {
+            let serial = arg_n(e, args, 0).to_int();
+            let ty = if args.len() > 1 { arg_n(e, args, 1).to_int() } else { 1 };
+            // 1899-12-30 was a Saturday; serial mod 7: 0=Sat
+            let wd = ((serial mod 7) + 7) mod 7;
+            let v = if ty == 1 { (wd + 6) mod 7 + 1 }  // 1=Sun..7=Sat
+                    else if ty == 2 { (wd + 5) mod 7 + 1 }  // 1=Mon..7=Sun
+                    else { (wd + 5) mod 7 };  // 0=Mon..6=Sun
+            V::Num(v.to_float())
+        },
+        "DAYS" => V::Num(arg_n(e, args, 0) - arg_n(e, args, 1)),
+        "EDATE" => {
+            let (serial, mo) = (arg_n(e, args, 0).to_int(), arg_n(e, args, 1).to_int());
+            let (y, m, d) = ymd_from_days(serial);
+            let tm = (y * 12 + m - 1) + mo;
+            let (ny, nm) = (idiv(tm, 12), tm mod 12 + 1);
+            V::Num(days_from_ymd(ny, nm, d.min(28)).to_float())
+        },
+        "EOMONTH" => {
+            let (serial, mo) = (arg_n(e, args, 0).to_int(), arg_n(e, args, 1).to_int());
+            let (y, m, _d) = ymd_from_days(serial);
+            let tm = (y * 12 + m - 1) + mo + 1;
+            let (ny, nm) = (idiv(tm, 12), tm mod 12 + 1);
+            V::Num((days_from_ymd(ny, nm, 1) - 1).to_float())
+        },
+        _ => call5(e, name, args),
+    }
+}
+
+/// a multi-col range → list of columns (each a [V])
+fn cols_of(v: V) -> [[V]] {
+    match v { V::Blank => { return []; }, _ => {} }
+    let (w, h) = mtx_dims(v);
+    let out: [[V]] = [];
+    for c in 0 .. w {
+        let col: [V] = [mtx_at(v, r, c) for r in 0 .. h]
+        out.push(col);
+    }
+    out
+}
+
+#[scans]
+fn vslice(vs: [V], lo: int, hi: int) -> [V] {
+    let out: [V] = [vs[i] for i in lo .. hi.min(vs.len())]
+    out
+}
+
+fn key_join(vs: [V]) -> str {
+    let s = "";
+    let first = true;
+    for v in vs {
+        if !first { s += "\x01"; }
+        s += str_v(v); first = false;
+    }
+    s
+}
+
+fn aggregate(agg_name: str, vs: [V]) -> V {
+    let ns: [float] = [];
+    for x in vs {
+        match x {
+            V::Num { n } => { ns.push(n); },
+            V::Err { e } => { return V::Err { e }; },
+            _ => {},
+        }
+    }
+    if agg_name == "SUM" { return V::Num(ns.sum()); }
+    if agg_name == "PRODUCT" {
+        let t = 1.0;
+        for n in ns { t *= n; }
+        return V::Num(t);
+    }
+    if agg_name == "COUNT" { return V::Num(ns.len().to_float()); }
+    if agg_name == "COUNTA" { return V::Num(vs.len().to_float()); }
+    if agg_name == "MIN" { return V::Num(ns.min() ?? 0.0); }
+    if agg_name == "MAX" { return V::Num(ns.max() ?? 0.0); }
+    if agg_name == "AVERAGE" {
+        if ns.len() == 0 { return V::Err("#DIV/0!"); }
+        return V::Num(ns.sum() / ns.len());
+    }
+    if agg_name == "MEDIAN" {
+        if ns.len() == 0 { return V::Err("#DIV/0!"); }
+        ns = fsort(ns);
+        let mid = idiv(ns.len(), 2);
+        return if ns.len() mod 2 == 1 { V::Num(ns[mid]) }
+               else { V::Num((ns[mid - 1] + ns[mid]) / 2.0) };
+    }
+    if agg_name == "STDEV" {
+        if ns.len() < 2 { return V::Err("#DIV/0!"); }
+        let mu = ns.sum() / ns.len();
+        let ss = 0.0;
+        for x in ns { ss += (x - mu) * (x - mu); }
+        return V::Num((ss / (ns.len() - 1).to_float()).sqrt());
+    }
+    V::Err("#VALUE!")
+}
+
+/// PIVOTBY/GROUPBY. Mirrors sheetfx.ts groupPivot (grand totals only for now)
+fn group_pivot(e: XE, args: [N], pivot: bool) -> V {
+    let rn = if pivot { arg_v(e, args, 0) } else { arg_v(e, args, 0) };
+    let cn = if pivot { arg_v(e, args, 1) } else { V::Blank };
+    let vn = if pivot { arg_v(e, args, 2) } else { arg_v(e, args, 1) };
+    let fn_i = if pivot { 3 } else { 2 };
+    // aggregator name, bare ident call arg
+    let agg_name = match args[fn_i] {
+        N::Call { name, args = _args } => name,
+        _ => "SUM",
+    };
+    let o = fn_i + 1;
+    let fh = if args.len() > o { arg_n(e, args, o).to_int() } else { 1 };
+    let td = if args.len() > o + 1 { arg_n(e, args, o + 1).to_int() } else { 1 };
+    let so = if args.len() > o + 2 { arg_n(e, args, o + 2).to_int() } else { 1 };
+    let filt = if args.len() > o + 3 { arg_v(e, args, o + 3) } else { V::Blank };
+    let rowcols = cols_of(rn);
+    let colcols = cols_of(cn);
+    let valcols = cols_of(vn);
+    let fcols = match filt { V::Blank => [], _ => flat_v(filt) };
+    let n = if rowcols.len() > 0 { rowcols[0].len() } else { 0 };
+    // header detection (Excel: fh=1 auto)
+    let has_hdr = fh == 3 || (fh == 1 && n > 0 && (
+        match rowcols[0][0] { V::Txt { s = _s } => true, _ => false }));
+    let lo = if has_hdr { 1 } else { 0 };
+    // group rows: key string → row index in order of first appearance
+    let keys: [str] = [];
+    let gmap: {[int]} = dict::new();
+    // per-prefix member lists for |td|>=2 subtotals (row-key cols only)
+    let pgs: [{[int]}] = [];
+    pgs.extend([dict::new() for _L in 1 .. rowcols.len()])
+    for i in lo .. n {
+        if fcols.len() > i && !bool_v(fcols[i]) { continue; }
+        let kvs: [V] = [col[i] for col in rowcols]
+        kvs.extend([col[i] for col in colcols])
+        let k = key_join(kvs);
+        match gmap[k] {
+            _ix? => { gmap[k]!.push(i); },
+            _ => { keys.push(k); gmap.insert(k, [i]); },
+        }
+        for L in 1 .. rowcols.len() {
+            let pk = key_join(vslice(kvs, 0, L));
+            match pgs[L - 1][pk] {
+                _ix? => { pgs[L - 1][pk]!.push(i); },
+                _ => { pgs[L - 1].insert(pk, [i]); },
+            }
+        }
+    }
+    // sort groups by first key col
+    let sorted = keys;
+    let i = 0;
+    while i < sorted.len() {
+        let j = i + 1;
+        while j < sorted.len() {
+            let a = sorted[j]; let b = sorted[i];
+            if (so >= 0 && a < b) || (so < 0 && a > b) { sorted[i] = a; sorted[j] = b; }
+            j += 1;
+        }
+        i += 1;
+    }
+    if !pivot {
+        // GROUPBY emit: [key cols..., agg cols...] + optional header/total
+        let out: [[V]] = [];
+        if has_hdr {
+            let hdr: [V] = [col[0] for col in rowcols]
+            hdr.extend([V::Txt(f"{agg_name} {str_v(col[0])}") for col in valcols])
+            out.push(hdr);
+        }
+        let subs = td != 0 && td.abs() >= 2 && rowcols.len() > 1;
+        let prefix = |parts: [str], L: int| -> str {
+            let s = "";
+            for i in 0 .. L.min(parts.len()) {
+                if i > 0 { s += "\x01"; }
+                s += parts[i];
+            }
+            s
+        };
+        let sub_row = |parts: [str], L: int| -> [V] {
+            let row: [V] = [];
+            for i in 0 .. rowcols.len() {
+                if i < L { row.push(V::Txt(parts[i])); }
+                else if i == L { row.push(V::Txt("Total")); }
+                else { row.push(V::Blank); }
+            }
+            let ixs = pgs[L - 1][prefix(parts, L)] ?? [];
+            for vc in 0 .. valcols.len() {
+                let vs: [V] = [valcols[vc][ix] for ix in ixs]
+                row.push(aggregate(agg_name, vs));
+            }
+            row
+        };
+        let tot_row: [V] = [];
+        for gi in 0 .. sorted.len() {
+            let gkey = sorted[gi];
+            let ixs = gmap[gkey]!;
+            let parts = gkey.split("\x01");
+            if subs && td < 0 {
+                for L in 1 .. rowcols.len() {
+                    let same = gi > 0 && prefix(sorted[gi - 1].split("\x01"), L) == prefix(parts, L);
+                    if !same { out.push(sub_row(parts, L)); }
+                }
+            }
+            let row: [V] = [V::Txt(if ki < parts.len() { parts[ki] } else { "" }) for ki in 0 .. rowcols.len()]
+            for vc in 0 .. valcols.len() {
+                let vs: [V] = [valcols[vc][ix] for ix in ixs]
+                row.push(aggregate(agg_name, vs));
+            }
+            out.push(row);
+            if subs && td > 0 {
+                let L = rowcols.len() - 1;
+                while L >= 1 {
+                    let same = gi + 1 < sorted.len() &&
+                        prefix(sorted[gi + 1].split("\x01"), L) == prefix(parts, L);
+                    if !same { out.push(sub_row(parts, L)); }
+                    L -= 1;
+                }
+            }
+            while tot_row.len() < row.len() { tot_row.push(V::Blank); }
+            for ci in rowcols.len() .. row.len() {
+                tot_row[ci] = V::Num(num_v(tot_row[ci]) + num_v(row[ci]));
+            }
+        }
+        if td != 0 && sorted.len() > 0 {
+            let tr: [V] = [];
+            for ci in 0 .. out[0↑].len() {
+                if ci < rowcols.len() {
+                    tr.push(V::Txt(if ci == 0 { "Total" } else { "" }));
+                } else {
+                    tr.push(tot_row[ci]);
+                }
+            }
+            out.push(tr);
+        }
+        return V::Mtx(out);
+    }
+    // PIVOTBY emit: rowkeys x colkeys grid, one block per value col
+    let (nr, _nc) = (rowcols.len(), colcols.len());
+    let rkeys: [str] = [];
+    let ckeys: [str] = [];
+    let cell: {[int]} = dict::new();   // "rk|ck" -> flat member list into rows
+    for gkey in sorted {
+        let parts = gkey.split("\x01");
+        let rk = ""; let ck = "";
+        for pi in 0 .. parts.len() {
+            if pi < nr { if rk.len() > 0 { rk += "\x01"; } rk += parts[pi]; }
+            else { if ck.len() > 0 { ck += "\x01"; } ck += parts[pi]; }
+        }
+        if !rkeys.contains(rk) { rkeys.push(rk); }
+        if !ckeys.contains(ck) { ckeys.push(ck); }
+        let gk = f"{rk}|{ck}";
+        match cell[gk] {
+            _? => {},
+            _ => { cell.insert(gk, []); },
+        }
+        for ix in gmap[gkey]! { cell[gk]!.push(ix); }
+    }
+    let out: [[V]] = [];
+    // value-name header row (like Excel's "SUM Amt" row)
+    if has_hdr {
+        let hr: [V] = [V::Blank for _i in 0 .. nr]
+        hr.extend([V::Txt(f"{agg_name} {str_v(valcols[vc][0])}") for _ck in ckeys for vc in 0 .. valcols.len()])
+        if td != 0 { hr.extend([V::Blank for _vc in 0 .. valcols.len()]) }
+        out.push(hr);
+    }
+    // colkey label row
+    let kh: [V] = [if has_hdr { col[0] } else { V::Blank } for col in rowcols]
+    for ck in ckeys {
+        let parts = ck.split("\x01");
+        kh.extend([V::Txt(if parts.len() > 0 { parts[0] } else { "" }) for _vc in 0 .. valcols.len()])
+    }
+    if td != 0 {
+        kh.extend([V::Txt(if vc == 0 { "Total" } else { "" }) for vc in 0 .. valcols.len()])
+    }
+    out.push(kh);
+    // body rows, with |td|>=2 per-prefix subtotal rows (row axis)
+    let psubs = td != 0 && td.abs() >= 2 && nr > 1;
+    let row_pgs: [{[int]}] = pgs;   // reuse: pgs already keyed by row prefixes
+    let coltot: [V] = [];
+    for rki in 0 .. rkeys.len() {
+        let rk = rkeys[rki];
+        if psubs {
+            let parts0 = rk.split("\x01");
+            for L in 1 .. nr {
+                let prev_same = rki > 0 && {
+                    let pp = rkeys[rki - 1].split("\x01");
+                    let s = true;
+                    for i in 0 .. L { if pp[i] != parts0[i] { s = false; } }
+                    s
+                };
+                if !prev_same {
+                    let sub: [V] = [];
+                    for i in 0 .. nr {
+                        if i < L { sub.push(V::Txt(parts0[i])); }
+                        else if i == L { sub.push(V::Txt("Total")); }
+                        else { sub.push(V::Blank); }
+                    }
+                    let pkey = "";
+                    for i in 0 .. L { if i > 0 { pkey += "\x01"; } pkey += parts0[i]; }
+                    for ck in ckeys {
+                        // prefix members ∩ this colkey's members
+                        let pm = row_pgs[L - 1][pkey] ?? [];
+                        // members of this prefix that fall in colkey ck
+                        let cm: [int] = [];
+                        for ix in pm {
+                            let kk = "";
+                            let fi = true;
+                            for col in colcols {
+                                if !fi { kk += "\x01"; }
+                                kk += str_v(col[ix]); fi = false;
+                            }
+                            if kk == ck { cm.push(ix); }
+                        }
+                        for vc in 0 .. valcols.len() {
+                            let vs: [V] = [valcols[vc][ix] for ix in cm]
+                            sub.push(if cm.len() == 0 { V::Blank } else { aggregate(agg_name, vs) });
+                        }
+                    }
+                    if td != 0 {
+                        // row subtotal's total col
+                        let pm = row_pgs[L - 1][pkey] ?? [];
+                        for vc in 0 .. valcols.len() {
+                            let vs: [V] = [valcols[vc][ix] for ix in pm]
+                            sub.push(aggregate(agg_name, vs));
+                        }
+                    }
+                    out.push(sub);
+                }
+            }
+        }
+        let row: [V] = [];
+        let parts = rk.split("\x01");
+        row.extend([V::Txt(if pi < parts.len() { parts[pi] } else { "" }) for pi in 0 .. nr])
+        let rtot: [V] = [];
+        for ck in ckeys {
+            let gk = f"{rk}|{ck}";
+            let ixs = match cell[gk] { x? => x, _ => [] };
+            for vc in 0 .. valcols.len() {
+                let vs: [V] = [valcols[vc][ix] for ix in ixs]
+                let av = if ixs.len() == 0 { V::Blank } else { aggregate(agg_name, vs) };
+                row.push(av);
+                while rtot.len() <= vc { rtot.push(V::Num(0.0)); }
+                rtot[vc] = V::Num(num_v(rtot[vc]) + num_v(av));
+                while coltot.len() <= row.len() - 1 { coltot.push(V::Num(0.0)); }
+                coltot[row.len() - 1] = V::Num(num_v(coltot[row.len() - 1]) + num_v(av));
+            }
+        }
+        if td != 0 { row.extend(rtot) }
+        out.push(row);
+    }
+    if td != 0 {
+        let tr: [V] = [V::Txt(if pi == 0 { "Total" } else { "" }) for pi in 0 .. nr]
+        tr.extend([coltot[i] for i in nr .. coltot.len()])
+        // row of grand totals per value col
+        let gsum: [float] = [0.0 for _i in 0 .. valcols.len()]
+        for i in nr .. coltot.len() {
+            gsum[(i - nr).wrap(valcols.len())] += num_v(coltot[i]);
+        }
+        tr.extend([V::Num(s) for s in gsum])
+        out.push(tr);
+    }
+    V::Mtx(out)
+}
+
+fn call5(e: XE, name: str, args: [N]) -> V {
+    match name {
+        "GROUPBY" => group_pivot(e, args, false),
+        "PIVOTBY" => group_pivot(e, args, true),
+        _ => call6(e, name, args),
+    }
+}
+
+/// ---------------------------------------------------------------- workbook
+struct Sheet { name: str, raws: {str}, fills: {str} }
+
+/// sparse format: first line is the sheet name; `ADDR\traw` rows;
+/// `@`-prefixed pseudo-lines (styles/merges/cf) are skipped
+fn sheet_parse(text: str) -> Sheet {
+    let ls = text.split("\n");
+    let name = ls[0].trim();
+    let raws: {str} = dict::new();
+    let fills: {str} = dict::new();
+    for i in 1 .. ls.len() {
+        let ln = ls[i];
+        if ln.starts_with("@") || ln.len() == 0 { continue; }
+        let f = ln.split("\t");
+        if f.len() >= 2 && !f[0].is_empty() { raws.insert(f[0], f[1]); }
+        if f.len() >= 3 && !f[0].is_empty() && !f[2].is_empty() {
+            fills.insert(f[0], f[2]);
+        }
+    }
+    Sheet { name, raws, fills }
+}
+
+/// evaluate every cell of every sheet; returns "Sheet!A1" → V
+fn eval_book(texts: [str]) -> {V} {
+    let e = XE { raws = dict::new(), fills = dict::new(), vals = dict::new(), busy = dict::new(), dims = dict::new(), sheet = "", cur_c = 0, cur_r = 0 };
+    for t in texts {
+        let s = sheet_parse(t);
+        e.raws.insert(s.name, s.raws);
+        e.fills.insert(s.name, s.fills);
+    }
+    for p in e.raws.pairs() {
+        e.sheet = p.0;
+        for cp in p.1.pairs() {
+            match addr_parse(cp.0) {
+                a? => { cellv(e, p.0, a.0, a.1); },
+                _ => {},
+            }
+        }
+    }
+    e.vals
+}
+
+/// display a rectangular window of a sheet's evaluated values
+fn show(vals: {V}, sheet: str, r1: int, r2: int, c1: int, c2: int) -> str {
+    let out = "";
+    for r in r1 .. r2 + 1 {
+        for c in c1 .. c2 + 1 {
+            let v = vals[f"{sheet}!{addr_of(c, r)}"];
+            match v {
+                x? => { out += str_v(x); },
+                _ => { out += "·"; },
+            }
+            out += "\t";
+        }
+        out += "\n";
+    }
+    out
+}
+
+# parity 2
+/// A spreadsheet `sort_order` argument (1 ascending, -1 descending) as
+/// the built-in opp.
+fn order_of(n: int) -> AscDesc { if n >= 0 { AscDesc::Asc } else { AscDesc::Desc } }
+
+/// `c` compares a later item against an earlier one: is the pair out of
+/// `o`'s order?
+fn misplaced(c: int, o: AscDesc) -> bool { if o == AscDesc::Asc { c < 0 } else { c > 0 } }
+
+/// row-sort a [[V]] matrix by one column's cmp_v, in place
+fn sort_rows(m: [[V]], col: int, order: AscDesc) -> [[V]] {
+    let i = 0;
+    while i < m.len() {
+        let j = i + 1;
+        while j < m.len() {
+            let c = cmp_v(
+                if col < m[j].len() { m[j][col] } else { V::Blank },
+                if col < m[i].len() { m[i][col] } else { V::Blank },
+            );
+            if misplaced(c, order) { let t = m[i]; m[i] = m[j]; m[j] = t; }
+            j += 1;
+        }
+        i += 1;
+    }
+    m
+}
+
+/// n choose k (multiplicative, exact for int-sized results)
+#[scans]
+fn combin(n: int, k: int) -> float {
+    if k < 0 || k > n { return 0.0; }
+    let kk = k.min(n - k);
+    let r = 1.0;
+    for i in 0 .. kk {
+        r *= (n - i).to_float() / (i + 1).to_float();
+    }
+    r
+}
+fn fact(n: int) -> float {
+    let r = 1.0;
+    for i in 2 .. n + 1 { r *= i.to_float(); }
+    r
+}
+
+/// tiny number-format renderer. The everyday Excel codes
+fn fmt_text(nv: float, fmt: str) -> str {
+    let f = fmt.to_lower();
+    if f == "general" || f.is_empty() { return num_str(nv); }
+    if f.contains("yy") || f.contains("dd") {
+        let (y, m, d) = ymd_from_days(nv.floor().to_int());
+        let mm = if m < 10 { f"0{m}" } else { f"{m}" };
+        let dd = if d < 10 { f"0{d}" } else { f"{d}" };
+        let out = f;
+        out = out.replace("yyyy", f"{y}").replace("yy", substr(f"{y}", 2, 4));
+        out = out.replace("mm", mm).replace("dd", dd);
+        return out;
+    }
+    if f.ends_with("%") {
+        let body = substr(f, 0, f.len() - 1);
+        return fmt_text(nv * 100.0, body) + "%";
+    }
+    // decimals from the pattern after '.'
+    let places = 0;
+    {
+        let i = 0;
+        while i < f.len() && f[i] != "." { i += 1; }
+        if i < f.len() {
+            let j = i + 1;
+            while j < f.len() && (f[j] == "0" || f[j] == "#") { places += 1; j += 1; }
+        }
+    }
+    let p10 = 10.0.pow(places.to_float());
+    let v = if nv >= 0.0 { (nv * p10 + 0.5).floor() / p10 }
+            else { -((-nv * p10 + 0.5).floor() / p10) };
+    let body = num_str(v);
+    // thousands separators when the pattern has a comma
+    if f.contains(",") {
+        let parts = body.split(".");
+        let ip = parts[0];
+        let neg = ip.starts_with("-");
+        let digs = if neg { substr(ip, 1, ip.len()) } else { ip };
+        let grouped = "";
+        for i in 0 .. digs.len() {
+            let ch = digs[i←];
+            if i > 0 && i mod 3 == 0 { grouped = "," + grouped; }
+            grouped = ch + grouped;
+        }
+        return (if neg { "-" } else { "" }) + grouped + (if parts.len() > 1 { "." + parts[1] } else { "" });
+    }
+    body
+}
+
+fn call6(e: XE, name: str, args: [N]) -> V {
+    match name {
+        # dynamic arrays
+        "HSTACK" => {
+            let rows = 0;
+            for a in args { rows = rows.max(mtx_dims(eval_n(e, a)).1); }
+            let out: [[V]] = [];
+            for r in 0 .. rows {
+                let row: [V] = [];
+                for a in args {
+                    let m = eval_n(e, a);
+                    let (w, h) = mtx_dims(m);
+                    row.extend([if r < h { mtx_at(m, r, c) } else { V::Err("#N/A") } for c in 0 .. w])
+                }
+                out.push(row);
+            }
+            V::Mtx(out)
+        },
+        "VSTACK" => {
+            let out: [[V]] = [];
+            let cols = 0;
+            for a in args { cols = cols.max(mtx_dims(eval_n(e, a)).0); }
+            for a in args {
+                let m = eval_n(e, a);
+                let (w, h) = mtx_dims(m);
+                for r in 0 .. h {
+                    let row: [V] = [if c < w { mtx_at(m, r, c) } else { V::Err("#N/A") } for c in 0 .. cols]
+                    out.push(row);
+                }
+            }
+            V::Mtx(out)
+        },
+        "FLATTEN" => V::Mtx([flat_v(arg_v(e, args, 0))]),
+        "TAKE" | "DROP" => {
+            let m = arg_v(e, args, 0);
+            let (w, h) = mtx_dims(m);
+            let _take = name == "TAKE";
+            let pick = |n: int, len: int| -> (int, int) {
+                if n >= 0 { (0, n.min(len)) } else { ((len + n).max(0), len) }
+            };
+            let (r0, r1) = pick(arg_n(e, args, 1).to_int(), h);
+            let (c0, c1) = if args.len() > 2 { pick(arg_n(e, args, 2).to_int(), w) } else { (0, w) };
+            let out: [[V]] = [];
+            for r in r0 .. r1 {
+                let row: [V] = [mtx_at(m, r, c) for c in c0 .. c1]
+                out.push(row);
+            }
+            V::Mtx(out)
+        },
+        "UNIQUE" => {
+            let m = arg_v(e, args, 0);
+            let (w, h) = mtx_dims(m);
+            let seen: {bool} = dict::new();
+            let out: [[V]] = [];
+            for r in 0 .. h {
+                let row: [V] = [];
+                let key = "";
+                for c in 0 .. w {
+                    let v = mtx_at(m, r, c);
+                    row.push(v); key += str_v(v) + "\x02";
+                }
+                if !seen.contains_key(key) { seen.insert(key, true); out.push(row); }
+            }
+            V::Mtx(out)
+        },
+        "FILTER" => {
+            let m = arg_v(e, args, 0);
+            let (w, h) = mtx_dims(m);
+            let inc = flat_v(arg_v(e, args, 1));
+            let out: [[V]] = [];
+            for r in 0 .. h.min(inc.len()) {
+                if bool_v(inc[r]) {
+                    let row: [V] = [mtx_at(m, r, c) for c in 0 .. w]
+                    out.push(row);
+                }
+            }
+            if out.len() == 0 { V::Err("#CALC!") } else { V::Mtx(out) }
+        },
+        "SORT" => {
+            let m = arg_v(e, args, 0);
+            let (w, h) = mtx_dims(m);
+            let ci = if args.len() > 1 { arg_n(e, args, 1).to_int() - 1 } else { 0 };
+            let order = if args.len() > 2 { order_of(arg_n(e, args, 2).to_int()) } else { AscDesc::Asc };
+            let rows: [[V]] = [];
+            for r in 0 .. h {
+                let row: [V] = [mtx_at(m, r, c) for c in 0 .. w]
+                rows.push(row);
+            }
+            V::Mtx(sort_rows(rows, ci.max(0), order))
+        },
+        "SORTBY" => {
+            let m = arg_v(e, args, 0);
+            let (w, h) = mtx_dims(m);
+            let rows: [[V]] = [];
+            for r in 0 .. h {
+                let row: [V] = [mtx_at(m, r, c) for c in 0 .. w]
+                rows.push(row);
+            }
+            // stable insertion sort per (key,dir) pair, last key first
+            let i = args.len() - 1;
+            while i >= 1 {
+                let key = arg_v(e, args, i - 1);
+                let order = order_of(arg_n(e, args, i).to_int());
+                let kv = flat_v(key);
+                // decorate-sort-undecorate
+                let a = 0;
+                while a < rows.len() {
+                    let b = a + 1;
+                    while b < rows.len() {
+                        let c = cmp_v(kv[a], kv[b]);
+                        if misplaced(-c, order) { let t = rows[a]; rows[a] = rows[b]; rows[b] = t; }
+                        b += 1;
+                    }
+                    a += 1;
+                }
+                i -= 2;
+            }
+            V::Mtx(rows)
+        },
+        "TEXTSPLIT" => {
+            let parts = arg_s(e, args, 0).split(arg_s(e, args, 1));
+            let row: [V] = [V::Txt(p) for p in parts]
+            V::Mtx([row])
+        },
+        _ => call7(e, name, args),
+    }
+}
+
+fn call7(e: XE, name: str, args: [N]) -> V {
+    match name {
+        # lookups
+        "XLOOKUP" => {
+            let key = arg_v(e, args, 0);
+            if is_errv(key) { return key; }
+            let look = flat_v(arg_v(e, args, 1));
+            let ret = arg_v(e, args, 2);
+            let mode = if args.len() > 4 { arg_n(e, args, 4).to_int() } else { 0 };
+            let found = -1;
+            for i in 0 .. look.len() {
+                if is_errv(look[i]) { continue; }
+                let hit = match mode {
+                    0 => match scalar(look[i]) {
+                        V::Txt { s = _s } => cmp_v(look[i], key) == 0,
+                        _ => cmp_v(look[i], key) == 0,
+                    },
+                    2 => wild_match(str_v(scalar(look[i])), str_v(scalar(key))),
+                    _ => false,
+                };
+                if mode == -1 && cmp_v(look[i], key) >= 0 { found = i; break; }
+                if mode == 1 && cmp_v(look[i], key) <= 0 { found = i; }
+                else if hit { found = i; break; }
+            }
+            if found < 0 {
+                if args.len() > 3 { return arg_v(e, args, 3); }
+                return V::Err("#N/A");
+            }
+            let (w, h) = mtx_dims(ret);
+            if h == look.len() { return V::Mtx([match ret {
+                V::Mtx { m } => m[found],
+                _ => [ret],
+            }]); }
+            if w == look.len() { return mtx_at(ret, 0, found); }
+            mtx_at(ret, found.min(h - 1), 0)
+        },
+        "XMATCH" => {
+            let key = arg_v(e, args, 0);
+            let look = flat_v(arg_v(e, args, 1));
+            let mode = if args.len() > 2 { arg_n(e, args, 2).to_int() } else { 0 };
+            let found = -1;
+            for i in 0 .. look.len() {
+                if is_errv(look[i]) { continue; }
+                let c = cmp_v(look[i], key);
+                if mode == 0 && c == 0 { found = i; break; }
+                if mode == 2 && wild_match(str_v(scalar(look[i])), str_v(scalar(key))) { found = i; break; }
+                if mode == 1 && c <= 0 { found = i; }
+                if mode == -1 && c >= 0 { found = i; break; }
+            }
+            if found < 0 { V::Err("#N/A") } else { V::Num((found + 1).to_float()) }
+        },
+        "LOOKUP" => {
+            let key = arg_v(e, args, 0);
+            let look = flat_v(arg_v(e, args, 1));
+            let ret = if args.len() > 2 { flat_v(arg_v(e, args, 2)) } else { look };
+            // last position whose value <= key (correct on sorted data;
+            // Excel's unsorted behavior is undefined anyway)
+            let best = -1;
+            for i in 0 .. look.len() {
+                if cmp_v(look[i], key) <= 0 { best = i; }
+            }
+            if best < 0 { V::Err("#N/A") } else { ret[best.min(ret.len() - 1)] }
+        },
+        "RANK" => {
+            let x = arg_n(e, args, 0);
+            let ns = nums_v(arg_v(e, args, 1));
+            let desc = args.len() > 2 && arg_n(e, args, 2) == 0.0;
+            let k = 1;
+            for n in ns { if (desc && n > x) || (!desc && n < x) { k += 1; } }
+            V::Num(k.to_float())
+        },
+        # text
+        "TEXT" => V::Txt(fmt_text(arg_n(e, args, 0), arg_s(e, args, 1))),
+        "TEXTBEFORE" => {
+            let (s, d) = (arg_s(e, args, 0), arg_s(e, args, 1));
+            let i = 0;
+            let found = -1;
+            while i + d.len() <= s.len() {
+                if substr(s, i, i + d.len()) == d { found = i; break; }
+                i += 1;
+            }
+            if found < 0 { V::Err("#N/A") }
+            else { V::Txt(substr(s, 0, found)) }
+        },
+        "TEXTAFTER" => {
+            let (s, d) = (arg_s(e, args, 0), arg_s(e, args, 1));
+            let i = 0;
+            let found = -1;
+            while i + d.len() <= s.len() {
+                if substr(s, i, i + d.len()) == d { found = i; break; }
+                i += 1;
+            }
+            if found < 0 { V::Err("#N/A") }
+            else { V::Txt(substr(s, found + d.len(), s.len())) }
+        },
+        "ARRAYTOTEXT" => {
+            let s = "";
+            let first = true;
+            for x in flat_v(arg_v(e, args, 0)) {
+                if !first { s += ", "; }
+                s += str_v(x); first = false;
+            }
+            V::Txt { s }
+        },
+        "CLEAN" => {
+            let s = arg_s(e, args, 0);
+            let out = "";
+            for i in 0 .. s.len() {
+                let o = s[i].ord() ?? 0;
+                if o >= 32 || s[i] == "\t" || s[i] == "\n" { out += s[i]; }
+            }
+            V::Txt(out)
+        },
+        "NUMBERVALUE" => {
+            match parse_num(arg_s(e, args, 0).trim()) {
+                n? => V::Num { n },
+                _ => V::Err("#VALUE!"),
+            }
+        },
+        # math
+        "COMBIN" => {
+            let (n, k) = (arg_n(e, args, 0).to_int(), arg_n(e, args, 1).to_int());
+            if k < 0 || k > n { V::Err("#NUM!") } else { V::Num(combin(n, k)) }
+        },
+        "BINOM.DIST" => {
+            // BINOM.DIST(successes, trials, p, cumulative)
+            let k = arg_n(e, args, 0).to_int();
+            let tr = arg_n(e, args, 1).to_int();
+            let p = arg_n(e, args, 2);
+            if p < 0.0 || p > 1.0 || k < 0 || k > tr { return V::Err("#NUM!"); }
+            let cum = bool_v(arg_v(e, args, 3));
+            let s = 0.0;
+            let lo = if cum { 0 } else { k };
+            for i in lo .. k + 1 {
+                s += combin(tr, i) * p.pow(i.to_float()) * (1.0 - p).pow((tr - i).to_float());
+            }
+            V::Num(s)
+        },
+        "RSQ" => {
+            // square of the Pearson correlation over paired ranges
+            let av = flat_v(arg_v(e, args, 0));
+            let bv = flat_v(arg_v(e, args, 1));
+            let lim = av.len().min(bv.len());
+            let xs: [float] = [];
+            let ys: [float] = [];
+            for i in 0 .. lim {
+                match av[i] {
+                    V::Num { n } => {
+                        let x = n;
+                        match bv[i] { V::Num { n } => { xs.push(x); ys.push(n); }, _ => {} }
+                    },
+                    _ => {},
+                }
+            }
+            let k = xs.len();
+            if k < 2 { return V::Err("#DIV/0!"); }
+            let mx = 0.0; for x in xs { mx += x; } mx /= k.to_float();
+            let my = 0.0; for y in ys { my += y; } my /= k.to_float();
+            let sxy = 0.0; let sxx = 0.0; let syy = 0.0;
+            for i in 0 .. k {
+                let dx = xs[i] - mx;
+                let dy = ys[i] - my;
+                sxy += dx * dy;
+                sxx += dx * dx;
+                syy += dy * dy;
+            }
+            let den = (sxx * syy).sqrt();
+            if den == 0.0 { V::Err("#DIV/0!") } else { V::Num((sxy / den).pow(2.0)) }
+        },
+        "FACT" => {
+            let n = arg_n(e, args, 0).to_int();
+            if n < 0 { V::Err("#NUM!") } else { V::Num(fact(n)) }
+        },
+        "PERMUT" => {
+            let (n, k) = (arg_n(e, args, 0).to_int(), arg_n(e, args, 1).to_int());
+            if k < 0 || k > n { V::Err("#NUM!") }
+            else { V::Num(combin(n, k) * fact(k)) }
+        },
+        "MROUND" => {
+            let (n, m) = (arg_n(e, args, 0), arg_n(e, args, 1));
+            if m == 0.0 { V::Num(0.0) }
+            else {
+                let adj = if n >= 0.0 { 0.5 } else { -0.5 };
+                V::Num(((n / m) + adj).floor() * m)
+            }
+        },
+        "QUOTIENT" => {
+            let (a, b) = (arg_n(e, args, 0), arg_n(e, args, 1));
+            if b == 0.0 { V::Err("#DIV/0!") }
+            else {
+                let sgn = if a * b < 0.0 { -1.0 } else { 1.0 };
+                V::Num((a / b).floor().abs() * sgn)
+            }
+        },
+        "RAND" => V::Num(float::random(1.0)),
+        "RANDBETWEEN" => {
+            let (lo, hi) = (arg_n(e, args, 0).to_int(), arg_n(e, args, 1).to_int());
+            if hi < lo { V::Err("#NUM!") }
+            else { V::Num((lo + int::random(hi - lo + 1)).to_float()) }
+        },
+        # logic/inspection
+        "XOR" => {
+            let k = 0;
+            for x in agg(e, args) { if bool_v(x) { k += 1; } }
+            V::Bul(k mod 2 == 1)
+        },
+        "AVERAGEA" => {
+            let vs = agg(e, args);
+            let (t, k) = (0.0, 0);
+            for x in vs {
+                match x {
+                    V::Blank => {},
+                    V::Num { n } => { t += n; k += 1; },
+                    V::Bul { b } => { t += if b { 1.0 } else { 0.0 }; k += 1; },
+                    _ => { k += 1; },   // text counts as 0
+                }
+            }
+            if k == 0 { V::Err("#DIV/0!") } else { V::Num(t / k) }
+        },
+        "ISFORMULA" => {
+            match args.len() {
+                0 => V::Bul(false),
+                _ => match args[0] {
+                    N::Ref { sheet, col, row } => {
+                        let rm = e.raws[sheet ?? e.sheet];
+                        let raw = if rm == null { "" } else { rm[addr_of(col, row)] ?? "" };
+                        V::Bul(raw.starts_with("="))
+                    },
+                    _ => V::Bul(false),
+                },
+            }
+        },
+        "FILL" => {
+            // EWC's color-encoding verb: a ref spills its cell's fill hex
+            let fget = |sh: str, c: int, r: int| -> str {
+                let fm = e.fills[sh];
+                if fm == null { return ""; }
+                fm[addr_of(c, r)] ?? ""
+            };
+            match args[0] {
+                N::Ref { sheet, col, row } =>
+                    V::Txt(fget(sheet ?? e.sheet, col, row)),
+                N::Range { sheet, c1, r1, c2, r2 } => {
+                    let sh = sheet ?? e.sheet;
+                    let m: [[V]] = [];
+                    for r in r1 .. r2 + 1 {
+                        let row: [V] = [V::Txt(fget(sh, c, r)) for c in c1 .. c2 + 1]
+                        m.push(row);
+                    }
+                    V::Mtx { m }
+                },
+                N::Call { name, args } => {
+                    if name == "INDIRECT" && args.len() > 0 {
+                        // resolve the addr string INDIRECT would use
+                        let s = arg_s(e, args, 0);
+                        let parts = s.split("!");
+                        let (sh, a) = if parts.len() > 1 {
+                            (parts[0].replace("'", ""), parts[1])
+                        } else { (e.sheet, s) };
+                        match addr_parse(a.replace("$", "")) {
+                            p? => V::Txt(fget(sh, p.0, p.1)),
+                            _ => V::Err("#REF!"),
+                        }
+                    } else {
+                        V::Err("#REF!")
+                    }
+                },
+                _ => V::Err("#REF!"),
+            }
+        },
+        _ => call8(e, name, args),
+    }
+}
+
+fn call8(e: XE, name: str, args: [N]) -> V {
+    match name {
+        # dates
+        "TIME" => {
+            let (h, m, s) = (arg_n(e, args, 0), arg_n(e, args, 1), arg_n(e, args, 2));
+            V::Num((h * 3600.0 + m * 60.0 + s) / 86400.0)
+        },
+        "HOUR" | "MINUTE" | "SECOND" => {
+            let frac = arg_n(e, args, 0) - arg_n(e, args, 0).floor();
+            let secs = (frac * 86400.0 + 0.5).floor().to_int();
+            let v = if name == "HOUR" { idiv(secs, 3600) }
+                    else if name == "MINUTE" { idiv(secs mod 3600, 60) }
+                    else { secs mod 60 };
+            V::Num(v.to_float())
+        },
+        "DATEVALUE" => {
+            let s = arg_s(e, args, 0).trim();
+            // "yyyy-mm-dd", "m/d/yyyy", "d-mmm-yy", common cases
+            let sep = if s.contains("-") { "-" } else { "/" };
+            let p = s.split(sep);
+            if p.len() != 3 { return V::Err("#VALUE!"); }
+            let months = "janfebmaraprmayjunjulaugsepoctnovdec";
+            let tonum = |t: str| -> int {
+                match t.to_int() {
+                    n? => n,
+                    _ => {
+                        let low = t.to_lower();
+                        let i = 0;
+                        let idx = -1;
+                        while i + 3 <= months.len() {
+                            if substr(months, i, i + 3) == substr(low, 0, 3.min(low.len())) { idx = (i / 3 + 1).to_int(); break; }
+                            i += 3;
+                        }
+                        idx
+                    },
+                }
+            };
+            let (a, b, c) = (tonum(p[0]), tonum(p[1]), tonum(p[2]));
+            if a <= 0 || b <= 0 || c <= 0 { return V::Err("#VALUE!"); }
+            let (y, m, d) = if p[0].len() == 4 { (a, b, c) } else { (c, a, b) };
+            let yy = if y < 100 { y + 2000 } else { y };
+            V::Num(days_from_ymd(yy, m, d).to_float())
+        },
+        "DATEDIF" => {
+            let (s1, s2) = (arg_n(e, args, 0).to_int(), arg_n(e, args, 1).to_int());
+            let u = arg_s(e, args, 2).to_lower();
+            if s2 < s1 { return V::Err("#NUM!"); }
+            let (y1, m1, d1) = ymd_from_days(s1);
+            let (y2, m2, d2) = ymd_from_days(s2);
+            if u == "d" { return V::Num((s2 - s1).to_float()); }
+            let adj = if d2 < d1 { 1 } else { 0 };
+            let full_m = (y2 - y1) * 12 + (m2 - m1) - adj;
+            if u == "m" { return V::Num(full_m.to_float()); }
+            if u == "y" { return V::Num(idiv(full_m, 12).to_float()); }
+            if u == "md" {
+                let anchor = days_from_ymd(y2, m2, d1);
+                return V::Num((s2 - anchor).to_float());
+            }
+            if u == "ym" { return V::Num((full_m mod 12).to_float()); }
+            if u == "yd" {
+                let anchor = days_from_ymd(y2, m1, d1);
+                let a2 = if s2 >= anchor { anchor } else { days_from_ymd(y2 - 1, m1, d1) };
+                return V::Num((s2 - a2).to_float());
+            }
+            V::Err("#VALUE!")
+        },
+        "NETWORKDAYS" => {
+            let (s, en) = (arg_n(e, args, 0).to_int(), arg_n(e, args, 1).to_int());
+            let hol = flat_v(if args.len() > 2 { arg_v(e, args, 2) } else { V::Blank });
+            let (lo, hi) = if s <= en { (s, en) } else { (en, s) };
+            let k = 0;
+            for d in lo .. hi + 1 {
+                // serial mod 7: 0 = Saturday (1899-12-30 was a Saturday)
+                let wd = ((d mod 7) + 7) mod 7;
+                if wd == 0 || wd == 6 { continue; }   // Sat/Sun
+                let is_hol = false;
+                for hv in hol { if num_v(hv).to_int() == d { is_hol = true; } }
+                if !is_hol { k += 1; }
+            }
+            V::Num((if s <= en { k } else { -k }).to_float())
+        },
+        "WORKDAY" => {
+            let start = arg_n(e, args, 0).to_int();
+            let mut_days = arg_n(e, args, 1).to_int();
+            let hol = flat_v(if args.len() > 2 { arg_v(e, args, 2) } else { V::Blank });
+            let (d, step) = (start, if mut_days >= 0 { 1 } else { -1 });
+            let left = mut_days.abs();
+            while left > 0 {
+                d += step;
+                let wd = ((d mod 7) + 7) mod 7;
+                if wd == 0 || wd == 6 { continue; }
+                let is_hol = false;
+                for hv in hol { if num_v(hv).to_int() == d { is_hol = true; } }
+                if !is_hol { left -= 1; }
+            }
+            V::Num(d.to_float())
+        },
+        "WEEKNUM" => {
+            let serial = arg_n(e, args, 0).to_int();
+            // Excel: week 1 = week containing Jan 1, weeks start Sunday
+            let (y, _m, _d) = ymd_from_days(serial);
+            let jan1 = days_from_ymd(y, 1, 1);
+            let jwd = ((jan1 mod 7) + 7) mod 7;   // 0=Sat … 1=Sun
+            let _week_start_offset = if jwd == 1 { 0 } else { (8 - jwd).wrap(7) };
+            let first_full = jan1 + ((7 - jwd + 1) mod 7);
+            if serial < first_full { return V::Num(1.0); }
+            V::Num((1 + idiv(serial - first_full, 7) + 1).to_float())
+        },
+        _ => V::Err(f"#NAME? {name}"),
+    }
+}

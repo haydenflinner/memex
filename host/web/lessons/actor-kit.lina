@@ -1,0 +1,531 @@
+```
+actor-kit. The actor model, sans IO — a DbgOS-shaped kernel in a
+hundred lines. Each actor is a record: a name, a `kind`, a private
+state dict `st`, and a private `inbox`. The world owns every
+mailbox. The only way state moves is `deliver`: pop the earliest
+envelope across all inboxes, run the actor's handler to completion,
+charge its jiffies, and enqueue its sends. Handlers never see
+another actor's state, never block, and never run twice at once —
+there is no suspended handler to re-enter.
+
+Time has two honest dimensions here. `w.t` counts activations —
+the scheduler's ticks, the order in which messages were handled.
+`w.j` counts jiffies — the bounded units of work the handlers were
+charged. Neither is wall-clock time and neither is money; the page
+[[parts/actor-model|an OS with no threads, in Nina]] says why the
+difference matters.
+```
+
+/// An activation must finish inside this many jiffies. The
+/// watchdog kills any activation that asks for more, and the
+/// actor's state stays at its pre-message value.
+const QUANTUM = 4
+/// A bound on the demo itself: run() stops after this many
+/// activations so a buggy actor set cannot spin the page.
+const CAP = 200
+
+// actor kinds
+const COUNTER = 0
+const QUIK = 1
+const ORCA = 2
+const WORKER = 3
+const FETCHER = 4
+const HEART = 5
+const HOG = 6
+const DESK = 7
+const TOOL = 8
+const FRAME = 9
+
+// The office's priced edges: starting a shared tool costs SETUP
+// jiffies, winding it down TEARDOWN, and the mainframe bills PRICE
+// per work order it takes. Attention is priced in context switches,
+// one unit per job change at a desk or a retool inside a tool.
+const SETUP = 3
+const TEARDOWN = 2
+const PRICE = 5
+
+// The kernel's own `from` address for messages it plants: boot
+// input and timers.
+const KERNEL = -1
+
+```
+Every message is one variant of `Msg`. That is the whole contract
+between actors: a key press, an agent command, an arithmetic
+request, a reply carrying a request id, a timer tick, and one
+chunk of a cooperative job. `reply` ids are the reply slots: the
+sender mints the id, the answer carries it back, and the sender
+matches it to the request it still holds.
+```
+
+enum Msg {
+    Key { ch: str },
+    Agent { line: str },
+    Add { n: int },
+    Get { reply: int },
+    Reply { id: int, v: int },
+    Tick,
+    Work { i: int, n: int, reply: int, ask: int },
+    // the office: a Job is a work order (a page), Open/Use/Close are
+    // a desk's verbs on a shared tool, Ship drops the order at the
+    // mainframe's counter
+    Job { job: int },
+    Open { job: int },
+    Use { job: int },
+    Close,
+    Ship { job: int },
+}
+
+struct Env { seq: int, at: int, from: int, to: int, m: Msg }
+struct Actor { name: str, kind: int, st: {int}, inbox: [Env], handled: int }
+struct W {
+    actors: [Actor],
+    /// scheduler ticks: activations delivered so far
+    t: int,
+    /// jiffies charged: bounded units of handler work
+    j: int,
+    /// next envelope sequence number — the deterministic tie-break
+    seq: int,
+    /// the actor inside a handler right now, -1 at rest
+    handling: int,
+    /// data movement: state entries copied in and out of handlers —
+    /// a footprint, not yet a judgment
+    moved: int,
+    /// waste: the avoidable part of `moved` — entries copied back
+    /// unchanged, and copies whose activation was then killed
+    waste: int,
+    /// money: units a mainframe billed; attention: context-switch
+    /// units desks and tools stamped — read off state deltas below
+    money: int, attn: int,
+    /// space: resident-capacity·time — one unit per activation (and
+    /// per idle tick skipped) that a TOOL sits open. Reserve kept hot
+    /// is inventory, not waste; this meter prices the keeping.
+    space: int,
+    log: [str], depth: [str], viol: [str],
+}
+
+fn actor(name: str, kind: int, st: {int}) -> Actor {
+    Actor { name, kind, st, inbox = [], handled = 0 }
+}
+
+fn mname(m: Msg) -> str {
+    match m {
+        Msg::Key { ch } => f"key {ch}",
+        Msg::Agent { line } => f"agent {line}",
+        Msg::Add { n } => f"add {n}",
+        Msg::Get { reply } => f"get →r{reply}",
+        Msg::Reply { id, v } => f"reply r{id} = {v}",
+        Msg::Tick => "tick",
+        Msg::Work { i, n, .. } => f"work {i + 1}/{n}",
+        Msg::Job { job } => f"job {job}",
+        Msg::Open { job } => f"open j{job}",
+        Msg::Use { job } => f"use j{job}",
+        Msg::Close => "close",
+        Msg::Ship { job } => f"ship j{job}",
+    }
+}
+
+/// Enqueue `m` in `to`'s mailbox, due at tick `at`. The kernel
+/// stamps the envelope; senders cannot order the queue themselves.
+fn send(w: W, at: int, from: int, to: int, m: Msg) -> W {
+    w.actors[to].inbox.push(Env { seq = w.seq, at, from, to, m });
+    w.seq += 1;
+    w
+}
+
+/// The `(actor, inbox slot)` of the earliest due envelope — due
+/// means `at <= w.t`, lowest `at` then lowest `seq`. That is the
+/// whole scheduler: deterministic by construction.
+#[scans]
+fn earliest(w: W) -> (int, int) {
+    let bi = -1; let bj = -1;
+    for i in 0 .. w.actors.len() {
+        for j in 0 .. w.actors[i].inbox.len() {
+            let e = w.actors[i].inbox[j];
+            if e.at > w.t { continue; }
+            if bi < 0 {
+                bi = i; bj = j
+            } else {
+                let b = w.actors[bi].inbox[bj];
+                if e.at < b.at || (e.at == b.at && e.seq < b.seq) { bi = i; bj = j }
+            }
+        }
+    }
+    (bi, bj)
+}
+
+/// The lowest `at` still pending, for the idle skip.
+#[scans]
+fn next_at(w: W) -> int {
+    let m = CAP * 2;
+    for a in w.actors { for e in a.inbox { if e.at < m { m = e.at } } }
+    m
+}
+
+fn without(q: [Env], i: int) -> [Env] { [q[j] for j in 0 .. q.len() if j != i] }
+
+/// Every mailbox empty and no handler running. "Rest" — the state
+/// a hot-swap waits for, the state a snapshot is safe at.
+fn quiescent(w: W) -> bool {
+    w.handling == -1 && w.actors.all(|a| a.inbox.len() == 0)
+}
+
+/// Staring is free. An observer reads `counter` between steps
+/// without being an actor and without touching a mailbox. Reads
+/// do not serialize; mutations do.
+fn observe(w: W) -> int { w.actors[0].st["count"] ?? 0 }
+
+/// One handler activation. Returns the actor's next state, its
+/// sends as `(to, msg, delay)`, and the jiffies it charged. A
+/// handler is a pure step: it gets a private copy of `st`, not the
+/// world — and the copy is what lets the watchdog restore state,
+/// the way DbgOS's no-writable-segments rule keeps a killed
+/// activation from leaving half-written state behind.
+fn handle(a: Actor, e: Env) -> ({int}, [(int, Msg, int)], int) {
+    let st: {int} = dict::new();
+    for (k, v) in a.st { st[k] = v }
+    let outs: [(int, Msg, int)] = [];
+    let cost = 1;
+    if a.kind == COUNTER {
+        match e.m {
+            Msg::Add { n } => { st["count"] = (st["count"] ?? 0) + n },
+            Msg::Get { reply } => { outs.push((e.from, Msg::Reply { id = reply, v = st["count"] ?? 0 }, 0)) },
+            Msg::Tick => { st["ticked"] = (st["ticked"] ?? 0) + 1 },
+            _ => { st["dropped"] = (st["dropped"] ?? 0) + 1 },
+        }
+    } else if a.kind == QUIK {
+        // The keyboard path: one key, one message. A digit key is an
+        // Add on the counter; anything else is ignored where it lands.
+        match e.m {
+            Msg::Key { ch } => {
+                let n = ch.to_int() ?? 0;
+                if n > 0 { outs.push((0, Msg::Add { n }, 0)) }
+            },
+            _ => { st["dropped"] = (st["dropped"] ?? 0) + 1 },
+        }
+    } else if a.kind == ORCA {
+        // The agent path: the same additions arrive as command lines.
+        // A different pathway, the same mailbox discipline — the
+        // counter cannot tell a key from a command, only an `Add`.
+        match e.m {
+            Msg::Agent { line } => {
+                let words = line.split(" ");
+                let n = (if words.len() > 1 { words[1] } else { "0" }).to_int() ?? 0;
+                if words[0] == "add" && n > 0 { outs.push((0, Msg::Add { n }, 0)) }
+                if words[0] == "work" && n > 0 {
+                    st["pend9"] = 1;
+                    outs.push((3, Msg::Work { i = 0, n, reply = 9, ask = 2 }, 0))
+                }
+            },
+            Msg::Reply { id, v } => {
+                st[f"pend{id}"] = 0;
+                st["done"] = id;
+                st["last"] = v;
+            },
+            _ => { st["dropped"] = (st["dropped"] ?? 0) + 1 },
+        }
+    } else if a.kind == WORKER {
+        // A cpu-heavy job, hand-chunked: each Work message is one
+        // step of the loop and costs one jiffy, so nine units of
+        // work take nine cooperative activations that other mail
+        // can interleave with. DbgOS calls this stack ripping.
+        match e.m {
+            Msg::Work { i, n, reply, ask } => {
+                st["acc"] = (st["acc"] ?? 0) + 1;
+                if i + 1 < n {
+                    outs.push((3, Msg::Work { i = i + 1, n, reply, ask }, 0))
+                } else {
+                    let acc = st["acc"] ?? 0;
+                    st["jobs"] = (st["jobs"] ?? 0) + 1;
+                    st["acc"] = 0;
+                    outs.push((ask, Msg::Reply { id = reply, v = acc }, 0))
+                }
+            },
+            _ => { st["dropped"] = (st["dropped"] ?? 0) + 1 },
+        }
+    } else if a.kind == FETCHER {
+        // Reply slots: a Get forwarded here becomes a question the
+        // fetcher sends the counter on slot 7. It holds the id until
+        // the answer lands — the pending slot is the request state a
+        // suspended thread would carry, without the suspended thread.
+        match e.m {
+            Msg::Get { reply } => {
+                st[f"pend{reply}"] = 1;
+                outs.push((0, Msg::Get { reply }, 0))
+            },
+            Msg::Reply { id, v } => {
+                st[f"pend{id}"] = 0;
+                st["done"] = id;
+                st["last"] = v;
+            },
+            _ => { st["dropped"] = (st["dropped"] ?? 0) + 1 },
+        }
+    } else if a.kind == HEART {
+        // A heartbeat: every Tick re-arms until `n` runs out, and
+        // kicks the counter. Quiescence waits for the last tick.
+        match e.m {
+            Msg::Tick => {
+                let left = (st["n"] ?? 0) - 1;
+                st["n"] = left;
+                outs.push((0, Msg::Tick, 0));
+                if left > 0 { outs.push((5, Msg::Tick, 3)) }
+            },
+            _ => { st["dropped"] = (st["dropped"] ?? 0) + 1 },
+        }
+    } else if a.kind == DESK {
+        // A desk owns its working set. On a work order it pays one
+        // attention unit when the job tag isn't the one it holds —
+        // the context-switch/confusion cost — then applies its mode:
+        // mode 0 shares the tool (Open, Use, Close per order), mode 1
+        // is the dedicated operator (open once, keep it, stack the
+        // orders), mode 2 ships the order to the mainframe instead.
+        match e.m {
+            Msg::Job { job } => {
+                if (st["cur"] ?? -1) != job { st["ctx"] = (st["ctx"] ?? 0) + 1; st["cur"] = job }
+                let mode = st["mode"] ?? 0;
+                let tool = st["tool"] ?? 0;
+                if mode == 2 {
+                    outs.push((st["frame"] ?? 0, Msg::Ship { job }, 0))
+                } else if mode == 0 {
+                    outs.push((tool, Msg::Open { job }, 0));
+                    outs.push((tool, Msg::Use { job }, 0));
+                    outs.push((tool, Msg::Close, 0));
+                } else {
+                    if (st["open"] ?? 0) == 0 { outs.push((tool, Msg::Open { job }, 0)); st["open"] = 1 }
+                    outs.push((tool, Msg::Use { job }, 0))
+                }
+            },
+            Msg::Close => { outs.push((st["tool"] ?? 0, Msg::Close, 0)); st["open"] = 0 },
+            _ => { st["dropped"] = (st["dropped"] ?? 0) + 1 },
+        }
+    } else if a.kind == TOOL {
+        // A shared tool: setup and teardown are real work (jiffies),
+        // and a Use on a different job than the one it holds stamps a
+        // retool — confusion on the shared surface, which the world
+        // reads as attention.
+        match e.m {
+            Msg::Open { job } => { st["open"] = 1; st["job"] = job; cost = SETUP },
+            Msg::Use { job } => { if (st["job"] ?? -1) != job { st["re"] = (st["re"] ?? 0) + 1; st["job"] = job } },
+            Msg::Close => { st["open"] = 0; cost = TEARDOWN },
+            _ => { st["dropped"] = (st["dropped"] ?? 0) + 1 },
+        }
+    } else if a.kind == FRAME {
+        // The external domain: work dropped off comes back priced.
+        // `billed` is money; the world reads the stamp as money, not
+        // as jiffies or movement — your desks stay yours.
+        match e.m {
+            Msg::Ship { .. } => { st["billed"] = (st["billed"] ?? 0) + PRICE; st["jobs"] = (st["jobs"] ?? 0) + 1 },
+            _ => { st["dropped"] = (st["dropped"] ?? 0) + 1 },
+        }
+    } else if a.kind == HOG {
+        // The hog asks for more jiffies than an activation may hold.
+        // The watchdog answers below: the activation never happened.
+        st["ran"] = (st["ran"] ?? 0) + 1;
+        cost = QUANTUM + 5
+    }
+    (st, outs, cost)
+}
+
+/// Deliver the earliest pending envelope. This is the kernel's one
+/// move, and everything the model enforces lives here:
+/// - `handling` names the running actor; a second activation for
+///   the same actor cannot start because this function is not
+///   re-entrant — if it ever were, the check below names it.
+/// - the handler's jiffies are charged; over QUANTUM the watchdog
+///   kills the activation and the actor keeps its old state.
+/// - sends the handler returned are enqueued, due after this tick.
+#[scans]
+fn deliver(w: W) -> W {
+    let (ai, ei) = earliest(w);
+    let e = w.actors[ai].inbox[ei];
+    let name = w.actors[ai].name;
+    if w.handling != -1 { w.viol.push(f"re-entry: {name} started while {w.actors[w.handling].name} ran") }
+    if e.at > w.t { w.viol.push(f"early: #{e.seq} due at {e.at} ran at {w.t}") }
+    w.handling = ai;
+    w.actors[ai].inbox = without(w.actors[ai].inbox, ei);
+    w.t += 1;
+    let (st, outs, cost) = handle(w.actors[ai], e);
+    if cost > QUANTUM {
+        // The kill is not free: `st` was already copied in, and that
+        // movement is waste in the strict sense — spent, discarded.
+        w.moved += w.actors[ai].st.len();
+        w.waste += w.actors[ai].st.len();
+        w.log.push(f"{w.t},{name},KILLED {mname(e.m)} — {cost}j over {QUANTUM}j quantum, state restored")
+    } else {
+        w.j += cost;
+        // Data movement is charged here, not in the handler's
+        // jiffies: handing `st` in and back costs one copy per entry.
+        // A message that touches local state is nearly free; a job
+        // that re-enters a big state every chunk pays it each time.
+        // The copy back is footprint; every entry that comes back
+        // unchanged is waste — a better ownership split would not
+        // have moved it at all.
+        w.moved += w.actors[ai].st.len() + st.len();
+        for (k, v) in st {
+            if w.actors[ai].st.contains_key(k) && w.actors[ai].st[k]! == v { w.waste += 1 }
+        }
+        // Meters a handler may stamp: `billed` is money spent at an
+        // external domain, `ctx` and `re` are context switches —
+        // attention. Each is its own axis, read as a delta.
+        w.money += (st["billed"] ?? 0) - (w.actors[ai].st["billed"] ?? 0);
+        w.attn += ((st["ctx"] ?? 0) + (st["re"] ?? 0)) - ((w.actors[ai].st["ctx"] ?? 0) + (w.actors[ai].st["re"] ?? 0));
+        w.actors[ai].st = st;
+        w.actors[ai].handled += 1;
+        let from = if e.from == KERNEL { "kernel" } else { w.actors[e.from].name };
+        w.log.push(f"{w.t},{name},{from}→{name} {mname(e.m)} ({cost}j)");
+        for o in outs { w = send(w, w.t + o.2, ai, o.0, o.1) }
+    }
+    w.handling = -1;
+    w.space += open_tools(w);
+    for i in 0 .. w.actors.len() {
+        w.depth.push(f"{w.t},{w.actors[i].name},{w.actors[i].inbox.len()}")
+    }
+    w
+}
+
+/// How many shared tools sit open right now — resident capacity.
+#[scans]
+fn open_tools(w: W) -> int {
+    let n = 0;
+    for a in w.actors { if a.kind == TOOL && (a.st["open"] ?? 0) == 1 { n += 1 } }
+    n
+}
+
+/// Run to quiescence. If nothing is due, the world is idle and the
+/// tick skips forward to the next timer — the kernel has no work,
+/// which is exactly what "rest" looks like before the mailbox is
+/// actually empty. Idle ticks still charge space: a tool kept open
+/// through the gap is reserve held, not work done.
+fn run(w: W) -> W {
+    let n = 0;
+    while !quiescent(w) && n < CAP {
+        if earliest(w).0 < 0 {
+            let nxt = next_at(w);
+            w.space += (nxt - w.t) * open_tools(w);
+            w.t = nxt
+        } else { w = deliver(w) }
+        n += 1
+    }
+    w
+}
+
+/// The demo cast. counter is the shared datum. quik and orca are
+/// the two redundant input pathways — the user typing, and the
+/// agent commanding. worker does a chunked job, fetcher owns the
+/// reply slots, heart proves timers delay quiescence, hog exists
+/// only to be killed.
+fn world() -> W {
+    let w = W {
+        actors = [
+            actor("counter", COUNTER, { count: 0, ticked: 0 }),
+            actor("quik", QUIK, { keys: 0 }),
+            actor("orca", ORCA, { lines: 0 }),
+            actor("worker", WORKER, { acc: 0, jobs: 0 }),
+            actor("fetcher", FETCHER, { done: -1, last: -1 }),
+            actor("heart", HEART, { n: 3 }),
+            actor("hog", HOG, { ran: 0 }),
+        ],
+        t = 0, j = 0, seq = 0, handling = -1, moved = 0, waste = 0, money = 0, attn = 0,
+        space = 0,
+        log = [], depth = [], viol = [],
+    };
+    // Boot: the kernel plants the world's input as messages. Three
+    // key presses, two agent commands, a count question on reply
+    // slot 7, a nine-step job on slot 9, a heartbeat due at t=3,
+    // and one greedy handler.
+    w = send(w, 0, KERNEL, 1, Msg::Key { ch = "3" });
+    w = send(w, 0, KERNEL, 1, Msg::Key { ch = "1" });
+    w = send(w, 0, KERNEL, 2, Msg::Agent { line = "add 5" });
+    w = send(w, 0, KERNEL, 4, Msg::Get { reply = 7 });
+    w = send(w, 0, KERNEL, 2, Msg::Agent { line = "work 9" });
+    w = send(w, 3, KERNEL, 5, Msg::Tick);
+    w = send(w, 0, KERNEL, 1, Msg::Key { ch = "4" });
+    w
+}
+
+/// The watchdog demo: same world plus one message to the hog.
+fn hog_world() -> W {
+    send(world(), 0, KERNEL, 6, Msg::Tick)
+}
+
+// ---------- the office: owned desks, a shared tool, a mainframe ----------
+
+fn office_base(mode: int, jobs: [int]) -> W {
+    let w = W {
+        actors = [
+            actor("clerk", DESK, { mode, tool: 1, frame: 2 }),
+            actor("browser", TOOL, { open: 0, job: -1 }),
+            actor("mainframe", FRAME, { billed: 0, jobs: 0 }),
+        ],
+        t = 0, j = 0, seq = 0, handling = -1, moved = 0, waste = 0, money = 0, attn = 0,
+        space = 0,
+        log = [], depth = [], viol = [],
+    };
+    for j in jobs { w = send(w, 0, KERNEL, 0, Msg::Job { job = j }) }
+    w
+}
+
+/// No queue owner: the same six orders arrive interleaved, and each
+/// one pays the tool's setup and teardown again. Every desk pays a
+/// context switch on every order.
+fn office_shared() -> W { office_base(0, [1, 2, 1, 2, 1, 2]) }
+
+/// A dedicated operator: the same work stacked by job tag behind one
+/// desk that keeps the tool open. One setup, one teardown, one
+/// context switch.
+fn office_dedicated() -> W {
+    let w = office_base(1, [1, 1, 1, 2, 2, 2]);
+    send(w, 0, KERNEL, 0, Msg::Close)
+}
+
+/// The same orders dropped at the mainframe's counter: the tool is
+/// never opened, the desks keep nothing but the question, and the
+/// bill lands on the money axis instead of the jiffy axis.
+fn office_remote() -> W { office_base(2, [1, 2, 1, 2, 1, 2]) }
+
+/// No reserve: the dedicated stack, but cold-started per order —
+/// space is released between uses and setup is paid every time.
+fn office_cold() -> W { office_base(0, [1, 1, 1, 2, 2, 2]) }
+
+/// Reserve held through a quiet stretch: two orders now, two more
+/// due at t=15, the tool kept open the whole gap. The space meter
+/// prices the idle browser the way memory prices a resident tab —
+/// option value paid in capacity, not in jiffies.
+fn office_idle() -> W {
+    let w = W {
+        actors = [
+            actor("clerk", DESK, { mode: 1, tool: 1, frame: 2 }),
+            actor("browser", TOOL, { open: 0, job: -1 }),
+            actor("mainframe", FRAME, { billed: 0, jobs: 0 }),
+        ],
+        t = 0, j = 0, seq = 0, handling = -1, moved = 0, waste = 0, money = 0, attn = 0,
+        space = 0,
+        log = [], depth = [], viol = [],
+    };
+    w = send(w, 0, KERNEL, 0, Msg::Job { job = 1 });
+    w = send(w, 0, KERNEL, 0, Msg::Job { job = 1 });
+    w = send(w, 15, KERNEL, 0, Msg::Job { job = 2 });
+    w = send(w, 15, KERNEL, 0, Msg::Job { job = 2 });
+    w = send(w, 20, KERNEL, 0, Msg::Close);
+    w
+}
+
+/// The same spread with no reserve: the tool is closed between
+/// orders, so the gap costs no space — and each cold order repays
+/// setup and teardown.
+fn office_idle_cold() -> W {
+    let w = W {
+        actors = [
+            actor("clerk", DESK, { mode: 0, tool: 1, frame: 2 }),
+            actor("browser", TOOL, { open: 0, job: -1 }),
+            actor("mainframe", FRAME, { billed: 0, jobs: 0 }),
+        ],
+        t = 0, j = 0, seq = 0, handling = -1, moved = 0, waste = 0, money = 0, attn = 0,
+        space = 0,
+        log = [], depth = [], viol = [],
+    };
+    w = send(w, 0, KERNEL, 0, Msg::Job { job = 1 });
+    w = send(w, 0, KERNEL, 0, Msg::Job { job = 1 });
+    w = send(w, 15, KERNEL, 0, Msg::Job { job = 2 });
+    w = send(w, 15, KERNEL, 0, Msg::Job { job = 2 });
+    w
+}

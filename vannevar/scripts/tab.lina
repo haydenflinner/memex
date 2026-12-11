@@ -1,0 +1,248 @@
+/// vannevar/scripts/tab.lina — one Nina tab for the loop: the app's dev
+/// server and one headless Chrome on a kept profile, attached to the agent
+/// bridge. `sync.lina` talks to the tab through the bridge. `pass.sh` and
+/// `loop.sh` also use this script's small HTTP API to reload the tab and read
+/// its memory.
+///
+///   host/target/debug/literate-agent-mcp --port 4471 </dev/null &
+///   LIT_WASM_REBUILD=0 ../tools/lina run scripts/tab.lina -- --agent 4471 --port 7471 --profile ~/.hb-nina-profile &
+///
+///   --agent PORT   the bridge's port
+///   --port PORT    this script's HTTP API (default 7471)
+///   --profile DIR  the Chrome profile to keep between sessions
+///   --web DIR      host/web of a full checkout (default: this repo's)
+///
+/// With `LIT_BASE` set it uses that app server; otherwise it starts vite in
+/// `--web` (`node node_modules/vite/bin/vite.js --port N --strictPort`) on
+/// the port the profile used before, and stops it on exit.
+///
+/// The tab opens with `?demo`. That boot flag skips the dev mint, and the
+/// app keeps its pages in a store of their own (the `literate-demo`
+/// IndexedDB databases). On a new bundle the mint walked every shipped page
+/// again, the tab grew to 6.8 GB at boot, and earlyoom stopped it. A
+/// built-in page is made the first time `sync.lina` asks for it.
+///
+/// The API (`std::http::listen`; one request at a time): POST /eval (a JS
+/// expression, or a function body with `await`), POST /cdp ({method,
+/// params}), GET /mem (the largest renderer footprint in MB, as earlyoom
+/// counts it), GET /fresh (open the app again in a new renderer process, so
+/// the old one's memory goes back; a plain reload keeps the process and its
+/// footprint), GET /errors, GET /quit. A boot that fails stops Chrome and
+/// the dev server too.
+
+use "../../host/web/e2e/drive";
+use "../../tools/lib/json";
+use std::Path;
+use std::fs;
+use std::http;
+use std::http::HttpRequest;
+use std::net;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+
+fn reply(req: HttpRequest, status: int, v: Value) {
+    http::reply(req, status, json_line(v, ["value", "error", "mb", "before", "after", "ok"]) + "\n") absolve |_| {};
+}
+
+fn obj1(k: str, v: Value) -> Value {
+    let o = cdp_obj();
+    o[k] = v;
+    Value::Object(o)
+}
+
+/// The largest footprint of this Chrome's renderers, in MB. RSS leaves out
+/// compressed pages: one kill came at a footprint of 8.6 GB while RSS read
+/// 1.9 GB. `footprint` is macOS's; elsewhere RSS stands in.
+fn renderer_mb(chrome_pid: int) -> int {
+    let rows = (process::run("ps", ["-eo", "pid,ppid,rss,command"]) absolve |_| "").lines();
+    let best = 0;
+    for row in rows {
+        let m = regex::captures("^\\s*(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(.*)$", row) absolve |_| [];
+        if m.len() < 5 || (m[2].to_int() ?? -1) != chrome_pid || !m[4].contains("--type=renderer") { continue; }
+        let v = (m[3].to_int() ?? 0).to_float() / 1024.0;
+        let f = process::run("footprint", [m[1]]) absolve |_| "";
+        let fm = regex::captures("Footprint: ([\\d.]+) ([KMG])B", f) absolve |_| [];
+        if fm.len() > 2 {
+            let n = fm[1].to_float() ?? 0.0;
+            v = if fm[2] == "K" { n / 1024.0 } else if fm[2] == "G" { n * 1024.0 } else { n };
+        }
+        let mbv = v.round().to_int();
+        if mbv > best { best = mbv; }
+    }
+    best
+}
+
+fn main() -> ()! {
+    let here = Path::here().to_string();
+    let args = sys::args();
+    let arg = |name: str, dflt: str| -> str {
+        for (i, a) in args.enumerate() {
+            if a == name && i + 1 < args.len() { return args[i + 1]; }
+        }
+        dflt
+    };
+    let agent = arg("--agent", "4471");
+    let port = arg("--port", "7471").to_int() ?? 7471;
+    let profile = arg("--profile", "");
+    let web = arg("--web", here + "/../../host/web");
+    if profile == "" {
+        sys::eprint("usage: tab.lina -- --agent PORT --port PORT --profile DIR [--web HOST_WEB_DIR]");
+        sys::exit(2);
+    }
+    fs::make_dir(profile) absolve |_| {};
+
+    // The app: LIT_BASE, else vite on the port this profile used before (the
+    // profile's pages live at that origin).
+    let vite: Child? = null;
+    let base = sys::env("LIT_BASE") ?? "";
+    if base == "" {
+        if !fs::is_file(web + "/node_modules/vite/bin/vite.js") {
+            raise t"tab: {web} is not the host/web of a full checkout with node_modules. Pass --web /path/to/dsa/host/web, or set LIT_BASE";
+        }
+        let port_file = profile + "/lit-vite-port";
+        let vite_port = (fs::read(port_file) absolve |_| "").trim().to_int() ?? 0;
+        if vite_port == 0 || net::tcp_reachable("127.0.0.1", vite_port, 200) {
+            if vite_port != 0 { sys::eprint(f"[tab] vite port {vite_port} is taken: a new origin, so the pages this profile made before are not visible"); }
+            vite_port = net::free_port()?;
+        }
+        fs::write(port_file, f"{vite_port}")?;
+        let v = process::spawn("node", ["node_modules/vite/bin/vite.js", "--port", f"{vite_port}", "--strictPort"],
+            SpawnOpts::new().cwd(web).detached(true).stdin("ignore").stdout("pipe").stderr("pipe"))?;
+        vite = v;
+        let t0 = time::now_ms();
+        while !net::tcp_reachable("127.0.0.1", vite_port, 200) {
+            if v.try_wait() != null { raise t"tab: vite exited before it listened on :{vite_port}"; }
+            if time::now_ms() - t0 > 120000 { raise t"tab: vite never listened on :{vite_port}"; }
+            process::poll_events([v], 200);
+        }
+        base = f"http://localhost:{vite_port}/";
+    }
+    let stop_vite = || {
+        match vite {
+            null => {},
+            v => {
+                process::kill_pid(-v!.pid(), "SIGTERM") absolve |_| false;
+                v!.kill("SIGTERM") absolve |_| {};
+            },
+        }
+    };
+
+    let opts = DriveOpts::bare();
+    opts.profile = profile;
+    opts.args = ["--window-size=1600,1200"];
+    let d = Drive::launch(opts) absolve |e| {
+        stop_vite();
+        sys::eprint(f"[tab] browser launch failed: {e}");
+        sys::exit(1);
+    };
+    let quit = |code: int| {
+        d.close();
+        stop_vite();
+        sys::exit(code);
+    };
+    sys::trap_signals(["SIGINT", "SIGTERM", "SIGHUP"]) absolve |_| {};
+
+    let app = base + (if base.contains("?") { "&" } else { "?" }) + f"agent={agent}&demo";
+    /// Opens the app and waits until it has booted and attached to the bridge.
+    let boot = || -> ()! {
+        d.open(app)?;
+        d.wait_for("window.__lit && __lit.cards !== undefined", 240000, "app booted")?;
+        d.wait_for("window.__lit?.agent === 'live'", 60000, "agent bridge attached")?;
+        return;
+    };
+    d.metrics(1600, 1000, 1.0, false) absolve |_| {};
+    boot() absolve |e| {
+        sys::eprint(f"[tab] boot failed: {e}");
+        quit(1);
+    };
+
+    let evaluate = |src: str| -> Value {
+        let wrapped = if regex::is_match("\\bawait\\b|\\breturn\\b", src) absolve |_| false { "(async () => { " + src + " })()" } else { src };
+        let p = cdp_obj();
+        p["expression"] = vstr(wrapped);
+        p["awaitPromise"] = vbool(true);
+        p["returnByValue"] = vbool(true);
+        let err = "";
+        let r = cdp_send_timeout(d.cdp, "Runtime.evaluate", p, 120000) absolve |e| { err = f"{e}"; Value::Null };
+        if err != "" { return obj1("error", vstr(err)); }
+        let det = r.get("exceptionDetails");
+        if det.as_dict() != null {
+            return obj1("error", vstr(det.get("exception").get("description").str_or(det.get("text").str_or("exception"))));
+        }
+        obj1("value", r.get("result").get("value"))
+    };
+
+    let l = http::listen(port) absolve |e| {
+        sys::eprint(f"[tab] API port {port}: {e}");
+        quit(1);
+        http::listen() absolve |_| { sys::exit(1); }
+    };
+    print(f"tab on {l.url}: app at {app}, profile {profile}");
+    let procs: [Child] = match vite { null => [], v => [v!] };
+    while true {
+        for ev in process::poll_events(procs, 0) {
+            match ev {
+                ProcEvent::Signal { name: _ } => { quit(0); },
+                ProcEvent::Exited { id: _, code, signal: _ } => {
+                    sys::eprint(f"[tab] vite exited ({code ?? -1})");
+                    quit(1);
+                },
+                _ => {},
+            }
+        }
+        // Keep the CDP queue moving between requests.
+        cdp_pump(d.cdp, 0);
+        let got = http::accept(l, 250);
+        let req = match got { null => { continue; }, r => r! };
+        let failed = "";
+        let handle = || -> ()! {
+            if req.path == "/eval" {
+                reply(req, 200, evaluate(req.body));
+            } else if req.path == "/cdp" {
+                let body = parse::from_json(req.body)?;
+                let params = body.get("params").as_dict() ?? cdp_obj();
+                let v = cdp_send(d.cdp, body.get("method").str_or(""), params)?;
+                reply(req, 200, obj1("value", v));
+            } else if req.path == "/mem" {
+                reply(req, 200, obj1("mb", vnum(renderer_mb(d.cdp.pid))));
+            } else if req.path == "/fresh" {
+                // about:blank first: the app then opens in a new renderer
+                // process (a reload keeps the old process and its memory)
+                let before = renderer_mb(d.cdp.pid);
+                d.open("about:blank")?;
+                d.wait_for("location.href === 'about:blank'", 15000, "about:blank")?;
+                boot()?;
+                let o = cdp_obj();
+                o["before"] = vnum(before);
+                o["after"] = vnum(renderer_mb(d.cdp.pid));
+                reply(req, 200, Value::Object(o));
+            } else if req.path == "/errors" {
+                cdp_pump(d.cdp, 0);
+                let errs = d.cdp.console_errors;
+                d.cdp.console_errors = [];
+                reply(req, 200, obj1("value", Value::Array(errs.map(|e| vstr(e)))));
+            } else if req.path == "/quit" {
+                reply(req, 200, obj1("ok", vbool(true)));
+                quit(0);
+            } else {
+                reply(req, 404, obj1("error", vstr("not found")));
+            }
+            return;
+        };
+        handle() absolve |e| { failed = f"{e}"; };
+        if failed != "" { reply(req, 500, obj1("error", vstr(failed))); }
+    }
+    return;
+}
+
+main() absolve |e| {
+    sys::eprint(f"{e}");
+    sys::exit(1);
+};

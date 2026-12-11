@@ -1,0 +1,173 @@
+= Smudge parity: Nina/darkly vs wetpaint --- 2026-11-15
+<smudge-parity-ninadarkly-vs-wetpaint-2026-11-15>
+Scope: how Nina's Krita colorsmudge import (`host/web/src/kritaplan.ts` → darkly node graph) compares mechanically against wetpaint's natural-media engine (the `darkly/wetpaint` clone --- crates `wet-fluid`, `wet-fluid-gpu`, `wet-brush`, `wet-pigment`, `wet-paper`, `wet-doc`). Read-only analysis; no builds run.
+
+== TL;DR
+<tldr>
+darkly's smudge is a faithful port of Krita's smear model: a per-fragment sample of the stroke's appearance one dab behind, lerped over the ground by a tip-shaped coverage, with ColorRate pouring foreground in. What it cannot express is the thing that makes wetpaint's smudge feel like wet paint: a conserved, depletable reservoir with separate pickup and deposit rates, sitting on top of a persistent two-phase (suspended/settled) pigment field that keeps simulating after the dab lands. The colour path is a straight-RGBA lerp everywhere; subtractive mixing needs one new compute node, which is cheap. The wet-layer sim itself is a document-model change, not a node, and should not be grafted onto the per-dab model.
+
+== 1. What wetpaint's smudge does mechanically
+<what-wetpaints-smudge-does-mechanically>
+=== The transfer model
+<the-transfer-model>
+`Tool::Smudge` in `crates/brush/src/lib.rs:1206-1266` is a conservative transfer through a single reservoir, `Brush.carry: Option<CellPaint>` (lib.rs:546):
+
+- Per dab, the brush first deposits `give = min(calib.smudge_deposit · params.spacing, 1)` of the carried amount, spread over the dab cells weighted by `dm` (the per-cell stroke-mask increment): `deposit_a = carry.dens_a * give; add = deposit_a * dm / wsum` (lib.rs:1215-1228).
+- Then it picks up `k = min(calib.smudge_pick · gentle · opacity · dm, 1)` of the paint that was there #emph[before this stroke] --- `lift = (cur.dens_a - self.own[c]).max(0)`, where `own[]` is the per-stroke deposit ledger (lib.rs:533, 1229-1240) --- from #strong[both] pigment layers: `dens` (suspended) and `mid` (settled). Settled paint lifts at the same rate and folds into the carry as suspended.
+- The carry updates conservatively: `carry.dens_a -= deposit_a`, then `picked` merges in amount-weighted (lib.rs:1256-1265).
+- Defaults: `smudge_deposit = 0.55`, `smudge_pick = 3.0`, `blend = 10.0`, `erase = 1.4` (`Calibration`, lib.rs:422-426). `gentle = 0.5` when the tool is a paint brush in BLEND paint mode rather than the dedicated smudge tool (lib.rs:1232).
+
+Two rate constants doing different work: pickup is aggressive (3.0) and deposit is deliberately spacing-scaled (0.55·spacing), so the brush can load faster than it sheds and dump the surplus downstream --- a real smudge carries a finite bead.
+
+A second mechanism rides beside it: `reservoir` (lib.rs:547-548, populated at 1087-1101, released at 1119-1123). In PAINT\_MIX mode the brush picks up wet paint while painting (`medium.pick = 0.29` for watercolor/ink, `tool.rs:83-85`), mixes it amount-weighted into a persistent reservoir, and releases `calib.release = 0.05` per unit mask on paper that had no wet paint --- the dirty-brush tinting of fresh strokes. `params.dirty` keeps the reservoir across presses (lib.rs:156, 643-645).
+
+`Tool::Blend` (lib.rs:1194-1205) is different: no transport at all --- every dab cell lerps toward the dab-weighted average `dab_average()` (lib.rs:1028-1040) by `min(blend·opacity·dm, 1)`. Softening, not carrying. The test `smudge_carries_paint_along_the_stroke` (`crates/brush/tests/stamp.rs:157-173`) proves the carry semantics: a smudge through a blob onto clean paper leaves deposited pigment 50 px downstream.
+
+=== The layer the dab lands in
+<the-layer-the-dab-lands-in>
+The dab does not write pixels; it injects into `WetLayer` field state (`crates/fluid/src/layer.rs:67-91`): velocity `(u, v)`, `water`, `dens` (suspended pigment: rgb + amount + thickness), `mid` (settled pigment, same layout), plus maps --- active `M`, wetted/obstacle `open` (`K`), damping `F`, absorbency `G`, paper height `H`, granulation tile `T`, stencil (`Maps`, layer.rs:40-58). Every wall-clock tick `WetLayer::step()` (layer.rs:173-240) runs:
+
++ `dry_density` (every `n_dry` = 2--4 steps, `kernels/dry.rs:54`): evaporation `w2 = rate·wat − offset` with absorbency-weighted edge acceleration (:90-100); proportional deposition `lost = 1 − w2/wat` dens→mid (:102-115); #strong[edge darkening] --- nearly-dry cells at the wet-mask boundary pool `mid` amount toward the boundary mean (:117-136); #strong[granulation] --- pigment is lifted into `mid` at the tile's valleys inside a narrow water window (:138-151); #strong[re-wetting] --- `mid` lifts back into `dens` where water remains (:153-170).
++ Velocity diffusion into scratch (`kernels/diffuse.rs`): `diffuse_fast` = neighbour-averaged damped; `diffuse_complete` (every 4th step) adds thickness-pressure force when relief ≥ `pthr`, else paper-height-gradient force scaled by water, water-gradient force, gravity `g·wat`, and drop spawning (:136-169).
++ Semi-Lagrangian velocity self-advection (`kernels/advect.rs:16`).
++ Pressure projection every 3rd step (`kernels/project.rs:20`) --- divergence, one relaxation pass, gradient subtraction.
++ Mass-conserving transport of water + suspended pigment (`kernels/transport.rs`): scatter bilinear weights by the back-traced step length (:48-84), gather amount/thickness, and #strong[amount-weighted colour gather] --- `ΣwᵢAᵢCᵢ / ΣwᵢAᵢ`, not a scalar gather (:154-168).
++ Wet-mask update: `open` clears where water is gone (layer.rs:243-251).
+
+The schedule is wall-clock: `App::tick` accumulates a step debt at `STEPS_PER_SECOND` (`crates/app/src/app.rs:407-429`), so paint keeps flowing, drying, and edge-darkening #emph[while the pen is down] and after it lifts. Drips (`fluid/src/drip.rs`) spawn drops on tilted canvases that run downhill leaving wet trails the sim follows.
+
+Amounts are nonlinear: an opacity LUT `L(x) = 1 − 0.998^x` (`fluid/src/lut.rs`) maps pigment amount → coverage, so a smudge through a thick deposit lifts proportionally more mass. Colour mixing in deposits, drying and render goes through `mix(c1, a1, c2, a2, pigment)` (`fluid/src/mix.rs:14-28`) --- coverage-weighted, optionally via a pluggable `PigmentMixer`.
+
+=== darkly's model
+<darklys-model>
+`planSmudge` (`host/web/src/kritaplan.ts:793-844`) emits:
+
+- `clone_source` with `source = 1` (Live): a per-fragment straight-alpha bilinear sample of the #strong[stroke appearance mirror] at `target_pos − motion` --- "the stroke as it is being painted, one dab behind" (`nodes/clone_source.rs:13-19`, `compile_live` :417-468). The `AppearanceSnapshotPipeline` re-renders the grounds through the commit law under each dab's read region before that dab's dispatch (`nodes/paint.rs:36-42`), so reads are ordered across dispatches. The `coverage` output is 0 when `|motion| < STATIONARY_MOTION_PX = 0.5` (Krita's first-dab rule, `paint_info.rs:13`, `clone_source.rs:435`) or off-layer, and 1 otherwise --- distinguishing "nothing under the finger" from "bare paper under the finger" (:149-153, :425-427).
+- `coverage = tip_mask · sampler.coverage · smudgeRate` → `paint.coverage` (`kritaplan.ts:805-808`).
+- `dab colour = mix_color(sampled, fg, colorRate² · opacity·flow)` → `stamp.color` (:810-822), matching Krita's `colorRateOpacity = colorRate² · opacity`.
+- `paint` terminal `mode = 1` (Move): `accumulate_move` (`shaders/brush/paint_accumulate.wgsl:29-35`) writes `premul(src) + premul(dst)·(1−cov)` on a #strong[straight-alpha] ground, and a coverage channel accumulates `1 − Π(1−covᵢ)` so the commit lays the moved pigment over `1−cov` of the pre-stroke layer (`paint.rs:44-53`, `COVERAGE_CHANNEL` :119-125). Straight storage because a dark colour × small coverage rounds to black in premultiplied RGBA8 (:23-28).
+
+This is Krita's smear model, executed carefully. Per `stroke_replay_matrix.rs:242`: "smudge = the live canvas sampler on `paint` (a snapshot dispatch per dab)".
+
+=== The contrast --- what each captures
+<the-contrast-what-each-captures>
+Captured by both:
+
+- #strong[Directional drag.] Sample-behind (darkly) ≈ carry-deposited-forward (wetpaint). Both smear along the stroke proportional to tip weighting (`tip · coverage` vs `dm` --- equivalent roles).
+- #strong[Per-stroke accumulation cap.] darkly's coverage channel `1−Π(1−covᵢ)` ≈ wetpaint's mask increment `Δm=(1−m)·r`: repeated dabs on the same texel saturate rather than compound.
+- #strong[Pickup gating.] `sampler.coverage` (nothing under the finger → 0) ≈ `lift = cur − own` (the stroke's own just-laid paint is not re-picked).
+- #strong[Colour contamination.] `mix_color` pouring the foreground into the sampled colour ≈ the reservoir tinting later deposits. Under Move the appearance chain also feeds moved pigment back into the pool, so progressive mixing does happen along the stroke.
+
+Captured by wetpaint only:
+
+- #strong[A finite, conserved bead.] The carry holds only what it picked up and loses `give` of it each dab --- a smudge starves, thins, and dies unless it keeps crossing paint. darkly re-reads fresh appearance every dab: the smear is self-renewing forever. And pickup rate (3.0) vs deposit rate (0.55·spacing) are #emph[independent];; darkly has one `coverage` scalar for both directions.
+- #strong[Pickup from dry paint.] `take` lifts `mid` (settled) at the same rate as `dens` --- a dry stroke re-wets into the carry and then #emph[flows];. darkly's appearance mirror is a flat composite; wet and dry are indistinguishable and moved pigment never re-liquefies.
+- #strong[Amount ≠ alpha.] Pigment amount through the LUT is a different quantity than coverage in \[0,1\]; thick paint carries visible weight.
+- #strong[Post-dab life.] The deposited carry enters `dens` and is then #emph[simulated];: it bleeds into wet neighbours (transport), pools at wet-boundary edges (edge darkening), settles into `mid` (drying), granulates, and drips on tilt. A wetpaint smear edge is a wet edge that keeps working after the dab leaves.
+- #strong[Thickness transport.] Smudge moves relief too (deposit flattens underlying relief, lib.rs:1148-1157; transport carries `dens.thickness`) --- impasto ridges drag.
+
+Captured by darkly only:
+
+- #strong[Sub-dab directional smear.] `target_pos − motion` bilinear inside the dab means the #emph[trailing] edge of a dab reads what the #emph[leading] edge just crossed --- within-dab smear direction. wetpaint's pickup is uniform over the dab footprint; direction enters only via dab ordering.
+- #strong[Coverage-vs-transparency distinction.] A finger over bare paper inside the layer (`coverage=1`, colour transparent) moves #emph[bareness] forward --- thinning and eroding a mark's edge --- while outside the layer (`coverage=0`) nothing happens. wetpaint's no-paint pickup deposits nothing and does not thin what's under the dab (it only lifts `k` of it forward).
+- #strong[Deterministic per-dab mirror.] Each dab sees exactly the pre-dab appearance (dispatch-ordered), which is what makes it Krita-faithful; wetpaint's CPU model just mutates cells in dab order.
+
+== 2. Colour mixing
+<colour-mixing>
+- #strong[wetpaint];: `mix()` (`fluid/src/mix.rs:14-28`) is coverage-weighted RGB by default; with `wet_pigment::KmMixer` plugged into `WetLayer.pigment`, interpolation runs in Kubelka--Munk K/S space over a 16-band upsampled spectrum (`pigment/src/lib.rs:47-139`): RGB→spectrum via three overlapping basis bumps, `K/S = (1−R)²/2R` linear in concentration, a tint-strength bias `exp(3.3·luminance)` on the weight (`mix2`, :128-139), back through narrower sensor curves plus an inverse round-trip matrix. Tests prove blue+yellow→green and red+blue darker than additive (:184-197). An RYB alternative exists (`pigment/src/ryb.rs`, `RybMixer`). Caveat worth noting: `wet-fluid-gpu` does #strong[not] port the pigment mixer --- "Not yet ported: the pluggable pigment mixer (normal mixing only)" (`fluid-gpu/src/lib.rs:14`), so even wetpaint's GPU path falls back to RGB mixing.
+- #strong[darkly];: `mix_color` is `mix(a, b, t)` on straight RGBA, identical on the CPU and WGSL paths (`nodes/mix_color.rs:22-29`, :73-83). `hsv` is a single-colour adjust (`nodes/hsv.rs`), not a mixer. No pigment/spectral node exists.
+
+#strong[Reachable today?] Not in the graph: the colour wire domain is straight RGBA vec4 and no node changes the interpolation space. But it is a #emph[small] addition, not an engine change: a `pigment_mix` compute node (`Vec4 a, Vec4 b, Scalar t → Vec4`) with the K-M tables baked as constants --- `KmMixer::tables()` already exports basis+sensor+correction as 105 f32s (`pigment/src/lib.rs:87-91`) for exactly this kind of GPU port. \~16 bands × a few ops per fragment is trivially affordable in the per-dab compute shader. The subtlety is semantic, not computational: K-M weights want #emph[concentration];, not alpha, so `mix.t` should carry a concentration share; the h/s/v colour-dynamics path should stay in its current additive space (Krita's own h option runs through lcms, likewise additive-ish --- see `kritaplan.ts:688`).
+
+== 3. wetpaint features with no darkly analogue
+<wetpaint-features-with-no-darkly-analogue>
+#figure(
+  align(center)[#table(
+    columns: (33.33%, 33.33%, 33.33%),
+    align: (auto,auto,auto,),
+    table.header([Feature], [wetpaint locus], [What kind of change for darkly],),
+    table.hline(),
+    [Wet-layer sim (water, velocity, dens/mid, drying, flow, edge darkening, re-wet, granulation, drips, blow/water/dry tools)], [`fluid/src/layer.rs` + `kernels/*`], [#strong[Document model] --- a layer must carry \~16 persistent planes of f16/f32 plus a wall-clock scheduler. Not a node, not a port param.],
+    [Two-phase pigment amount + opacity LUT], [`fluid/src/lut.rs`, `layer.rs` dens/mid], [Document model (amount channel ≠ alpha).],
+    [Paint thickness / impasto + gloss], [`tool.rs` `deposit_settled`, `render.rs` `impasto_shade`/`gloss_highlight`], [Document model + display compositor.],
+    [Bristle brushes], [`brush/src/bristle.rs` --- `BristleSet` drags per-bristle discs along the stroke; staggered starts, wave jitter, edge bristles, ribbon], [#strong[Engine/stroke feature] (per-bristle stroke-time state). A raster rake tip fakes the stripes statically; pressure-fanning bristles cannot be a per-fragment node.],
+    [Dual brush], [`brush/src/lib.rs:61-101` --- secondary stamps in a union layer `D`, composited `E = M + w·D·(1−M)`], [#strong[Mostly a node-graph construct];: a second tip branch, offset-sampled and `max`-unioned into the mask, gets the visual; the weighted dual-layer semantics live inside the dab expression and are expressible. Medium effort, no engine change.],
+    [Multi-colour loaded brush], [`lib.rs:541-544`, `color_at` :1012-1025 --- tip-banded colours blending over stroke distance], [Node-graph --- split colour by dab-space coordinate using `drawing_angle` and `distance` (the pieces exist).],
+    [Papers (height + absorbency maps)], [`paper/src/lib.rs`], [Canvas-anchored #emph[deposit gating] (tooth) is node-level: sample a tiled texture at `target_pos`, multiply into coverage. darkly's `pattern` node already has a Canvas-anchored field mode (`nodes/pattern.rs:10-16`), and `image` tips exist --- but Krita texture dynamics are `unsupported:` in the importer (`kritaplan.ts:859`). The sim-feeding paper (absorbency→drying, height→flow) is moot without the sim.],
+    [Dirty brush (reservoir across strokes)], [`lib.rs:156,643-645`], [Engine/session state --- a colour+amount carried between strokes. Small.],
+    [Liquify], [`tool.rs` `Liquify`], [#strong[Exists] --- `nodes/liquify.rs` warp-field is arguably better than wetpaint's resample (lossless field composition). Not a gap.],
+    [Blend/neighbourhood averaging], [`Tool::Blend`], [`nodes/blur.rs` read-mirror terminal exists --- partial analogue (blur compounds on the stroke mirror; Blend averages the layer).],
+  )]
+  , kind: table
+  )
+
+== 4. Ranked gap list
+<ranked-gap-list>
+Ordered by artist-visible impact on smudge feel specifically.
+
++ #strong[Separate pickup/deposit rates + a finite reservoir] --- #emph[terminal-level, medium-deep];. The single biggest feel gap. Give `paint`'s Move mode a `pickup` port distinct from `coverage`, plus a per-stroke reservoir. The honest shape is a `carry` storage channel accumulating lifted pigment per texel and a deposit that drains it (a #emph[spatial] reservoir --- more physical than Krita's anyway); the lite version is just the `pickup` port scaling `sampler.coverage` independently of deposit `coverage`, which is a port param and gets most of the feel (a light touch picks little but still smears what it has).
++ #strong[Dulling vs smearing] --- #emph[port/variant on `clone_source` Live];. Krita's `SmudgeRateMode=1` (dulling = one averaged colour per dab) is folded into the same smear today (`kritaplan.ts:824-826`). darkly already owns the machinery: the watercolor terminal's #strong[pickup atlas] does an 8×8 alpha-weighted box average of the snapshot per dab into a 128×128 atlas cell (`nodes/watercolor.rs:7-15`). Reuse that pass shape against the live mirror; a `dulling` bool selects per-fragment vs per-dab-average sampling.
++ #strong[Smudge radius/length (`SmudgeRadius`)] --- #emph[port on `clone_source`];. Currently unsupported (`kritaplan.ts:831-833`). A `radius`/`stretch` scalar scaling the read offset (or a wider gather kernel) is a port param plus a wider `read_reach` --- the reach is already computed from `|motion|` (`clone_source.rs:276-282`).
++ #strong[Subtractive mixing] --- #emph[new compute node] (`pigment_mix`), per §2. Big colour-feel win on smudges: real pigment dragging goes muddy in the specific way an RGB lerp cannot (darkly smudges toward grey-purple where K-M goes green-brown). Cheap; the tables export cleanly.
++ #strong[Bristle/rake smudge] --- #emph[partially free, deeper to finish];. A raster rake tip already produces striped pickup through `coverage = tip · sampled`. The missing half is bristles fanning/separating under pressure and load (`bristle.rs` wave/edge/ribbon behaviour) --- stroke-level state, not a node.
++ #strong[MergedPaint / cross-layer live sampling] --- #emph[engine feature];. Imported smudges with `MergedPaint` read "the stroke appearance, not a composited snapshot" (`kritaplan.ts:841-843`). A merged-source variant of the appearance mirror is composite-cache plumbing --- medium work, high fidelity win when smudging across layer boundaries.
++ #strong[Tilt-aware smudge geometry] --- #emph[new small node];. `pen_input` already exposes `tilt_direction`/`tilt_magnitude` (`nodes/pen_input.rs:40-51`); skewing the Live sample offset by tilt needs a vec2 rotate/compose node --- the scalar node set has no vec2 math today. Small, niche.
++ #strong[Dirty reservoir across strokes] --- #emph[engine state];. A `reservoir` surviving press (wetpaint `params.dirty`) makes consecutive strokes tint. Small engine feature, moderate payoff.
++ #strong[Drying/persistence] --- #emph[document model];. Moved paint that keeps settling after the stroke is the doorway to the whole wet-media feel; not worth approximating per-dab (see §5).
++ #strong[Edge darkening, granulation, thickness relief, drips] --- #emph[document model + display];. Signature watercolour marks, but sim-dependent; do not fake them in the dab path --- a per-dab "edge-darken" produces banding that tracks dab borders, not wet borders.
+
+== 5. Kernel structure vs the per-dab model
+<kernel-structure-vs-the-per-dab-model>
+#strong[Fundamentally different sim loops; they do not map.]
+
+- wetpaint's unit of work is a #strong[persistent whole-layer field stepped on wall clock];. `WetLayer` owns \~32 channel planes + 6 maps (`fluid-gpu/src/lib.rs:30-31`, `fluid.wgsl:37-48`); `step()` runs the fixed stage pipeline over `active_rect()` --- the dirty bounding box of the entire live region (water, suspended pigment, motion), which grows as paint flows beyond where any dab landed. `App::tick` pumps it at `STEPS_PER_SECOND` independent of pen events (`app.rs:407-429`). A dab is an #emph[injection] into `dens`/`water` (`layer.rs:389-439`); it renders nothing of its own.
+- darkly's unit of work is a #strong[per-dab compute dispatch over the dab's footprint];. The graph compiles once to WGSL; each dab is one `dispatch_workgroups` over its layer-clamped bbox, one thread per pixel, against a per-stroke scratch (ground + channels). The only cross-dab state is that scratch plus the appearance-mirror refreshes; everything commits once at stroke end. There is no persistent per-layer field, no scheduler ticking without input, and no stencil-op kernels.
+
+The nearest correspondences:
+
+- `accumulate_move` ≈ a #emph[one-step, footprint-local] semi-Lagrangian transport: it back-traces by `motion` (like `transport.rs:69`'s `px = x − s·u`) and lerps by a coverage weight --- but with no conservation gather, no velocity field, and no continuation past the dab.
+- `Tool::Blend`'s `dab_average` ≈ one Jacobi relaxation of diffusion inside the dab (≈ `diffuse.rs`'s `avg5`, confined to the dab).
+- The `Blur`/`Liquify` read-mirror terminals (`read_mirror_terminal.rs:1-27`) share the same #emph[mechanical] shape as wetpaint's kernel dispatch --- serialized passes over a persistent scratch with explicit copy barriers --- but the scratch is stroke-scoped RGBA, not layer-scoped field state.
+
+#strong[On CPU/GPU parity.] wetpaint's parity claim is #emph[internal] --- a CPU reference kernel set vs a WGSL port tested by `fluid-gpu/tests/parity.rs`, with the deliberate trick of quantising f32 stores to f16 in WGSL (`sth()`, `fluid.wgsl:55`) so the backends track. darkly has a different risk profile: each node maintains `evaluate_cpu` #emph[and] `compile_wgsl` as separate implementations that can already drift --- e.g.~`clone_source`'s CPU evaluator returns neutral grey regardless of input (`clone_source.rs:249-253`), so a CPU-path stroke literally cannot smudge; the compiled WGSL is the real path. Acceptable while the CPU path is preview/test scaffolding, but it is the same drift trap wetpaint's parity test exists to catch --- and darkly's `stroke_replay_matrix` binary is the right place to police it.
+
+#strong[Verdict.] wetpaint's kernels do not decompose into darkly's per-dab node model. If a wet layer ever lands in Nina, the honest shape is wetpaint's own: persistent planes on the layer, a stage scheduler, whole-active-rect dispatches --- i.e.~port `wet-fluid-gpu`'s stage structure (already wgpu/WGSL, MIT OR Apache-2.0) as a #emph[layer type];, not as brush nodes. The per-dab graph keeps owning deposit/reservoir decisions at the dab.
+
+== 6. What is not worth porting
+<what-is-not-worth-porting>
+- #strong[The fluid sim onto the dab path] --- wrong shape entirely (§5). If wet media is wanted, port `wet-fluid-gpu` as a layer type wholesale; it is the same stack.
+- #strong[Per-dab edge darkening / granulation approximations] --- they read as dab-shaped artifacts, not paper-shaped ones.
+- #strong[Projection, drips, blow for smudge] --- invisible in a smudge stroke's feel; they belong to the wet-layer decision.
+- #strong[Chasing Krita's new-engine params] (`SmudgeRateUseNewEngine`, `PaintThickness`, `OverlayMode`, `LightnessStrength`) beyond item 3's cheap port --- already honestly marked `unsupported:` (`kritaplan.ts:830-839`); most are either dulling-mode details (item 2) or wet-engine features that only make sense once a reservoir exists (item 1).
+- #strong[Exact CPU↔WGSL parity for live-sampling nodes] --- the CPU evaluator is a placeholder by design; spend the parity budget on stroke replay (`stroke_replay_matrix.rs`, built for exactly this) rather than making `evaluate_cpu` simulate a mirror.
+
+== Appendix: file/symbol index
+<appendix-filesymbol-index>
+wetpaint (`darkly/wetpaint/crates/`):
+
+- `brush/src/lib.rs` --- `Brush` (:496), `Calibration` (:381, defaults :419-442), `stamp` (:780), `apply` (:1043), Paint pickup/reservoir (:1087-1123), `Tool::Blend` (:1194), `Tool::Smudge` (:1206-1266), `Tool::Liquify` (:1280), `dab_average` (:1028), `color_at` (:1012), `bristle_segment` (:732), `DualBrush` (:61), `reach_bounds` (:705).
+- `brush/src/tool.rs` --- `Tool` (:100), `MediumModel`/`Medium::model` (:24, :71), `CellPaint`/`read_cell`/`write_cell`/`lerp_paint` (:183-223), `deposit_settled` (:226).
+- `brush/src/bristle.rs` --- `BristleParams` (:19), `BristleSet::segment` (:154).
+- `fluid/src/layer.rs` --- `WetLayer` (:67), `Maps` (:40), `step`/`fluid_step` (:173, :179), `deposit`/`dab` (:413, :389), `dry_all`/`wet_all` (:472, :444).
+- `fluid/src/kernels/dry.rs` --- `dry_density` (:54); evaporation :90-100; deposition :102-115; edge darkening :117-136; granulation :138-151; re-wet :153-170.
+- `fluid/src/kernels/diffuse.rs` --- `diffuse_fast` (:66), `diffuse_complete` (:109), lookahead :33, force terms :136-149.
+- `fluid/src/kernels/{advect.rs, project.rs, transport.rs}` --- `calculate_velocity`, `velocity_spread`, `transport_weights`/`transport_gather` (:48, :87); amount-weighted colour gather :154-168.
+- `fluid/src/{mix.rs, lut.rs, drip.rs, render.rs, params.rs}` --- `mix`/`PigmentMixer`, `OpacityLut`, `Drip`/`TRAIL_*`, `impasto_shade`/`gloss_highlight`, `FluidParams`/`Timing`.
+- `pigment/src/lib.rs` --- `KmMixer` (:35), `mix2` (:128), `tables` (:87), `mix_many` (:110); tests :172-197.
+- `paper/src/lib.rs` --- `Paper::generate` (:86), `Surface` (:11).
+- `fluid-gpu/src/{lib.rs, fluid.wgsl}` --- `GpuLayer`; stage entry points `k_dry`/`k_diffuse*`/`k_advect`/`k_project`/`k_transport`; `sth` f16 quantisation (:55); "Not yet ported: pigment mixer" (`lib.rs:14`).
+- `fluid-gpu/tests/parity.rs`; `brush/tests/stamp.rs` (:157 smudge test).
+- `app/src/app.rs` --- `tick`/`step_sim` (:407-448), `STEPS_PER_SECOND` debt pump.
+- `doc/src/lib.rs` --- `PaintLayer { wet: WetLayer, pigments, metallic, masking_fluid, … }` (:38-63).
+
+darkly/Nina (`darkly/crates/darkly/` + `host/web/`):
+
+- `host/web/src/kritaplan.ts` --- `planPreset` (:617), `planSmudge` (:793-844), `readOption` (:468), `SENSOR_ROLES` (:299), `sizeLike`/`rotationLike` (:572, :583), unsupported/approximated notes (:824-843, :847-868).
+- `src/brush/nodes/clone_source.rs` --- Live/Snapshot arms (:168-171), `compile_live` (:417-468), coverage semantics (:149-153, :425-427), `read_reach` (:276-282), stationary-motion gate (:435).
+- `src/brush/nodes/paint.rs` --- `PaintLaw` (:132-186), `mode`/`coverage` ports (:597-618), `COVERAGE_CHANNEL` (:119-125), appearance-mirror refresh (:36-42), `MODE_MOVE` (:128).
+- `shaders/brush/paint_accumulate.wgsl` --- `accumulate_move` (:29-35), `accumulate_build` (:12), `accumulate_wash` (:44).
+- `src/brush/nodes/{mix_color.rs, hsv.rs, watercolor.rs, pen_input.rs, pattern.rs, liquify.rs, blur.rs, stamp.rs}` --- lerp, HSV adjust, pickup atlas + deposit channel (:7-15, :95-127), 14 sensor outputs, canvas-anchored pattern, warp-field liquify, read-mirror blur, stamp.
+- `src/brush/read_mirror_terminal.rs` --- serialized mirror terminals (:1-27).
+- `src/brush/stroke_engine.rs` --- per-dab `motion` fill (:645-646).
+- `src/brush/paint_info.rs:13` --- `STATIONARY_MOTION_PX`.
+- `src/bin/stroke_replay_matrix.rs:242` --- smudge topology = live sampler on `paint`.

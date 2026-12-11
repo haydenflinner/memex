@@ -1,0 +1,395 @@
+/// tools/devnet-hub.lina — Pure-Mimas shared local hub supervisor.
+///
+/// One `iroh-relay` + one `literate-keeper` that every worktree's devnet
+/// attaches to instead of spawning a private pair (`r[impl devnet.hub]`).
+///
+/// Usage:
+///   tools/devnet-hub start     run the hub in the foreground (default)
+///   tools/devnet-hub status    print hub.json + reachability
+///   tools/devnet-hub stop      kill the recorded pids
+///   tools/devnet-hub install   launchd agent: keep it running (macOS)
+///   tools/devnet-hub uninstall
+///   tools/devnet-hub binaries
+
+use std::Path;
+use std::net;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+fn prefix_slice(s: str, n: int) -> str {
+    let cs = s.chars();
+    let out: [str] = [];
+    let limit = if cs.len() < n { cs.len() } else { n };
+    for i in 0 .. limit {
+        out.push(cs[i]);
+    }
+    out.join("")
+}
+
+fn env_int(name: str, fallback: int) -> int {
+    match sys::env(name) {
+        null => fallback,
+        s => {
+            let v = parse::from_json(s!.trim()) absolve |_| Value::Null;
+            v.int_or(fallback)
+        }
+    }
+}
+
+fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+fn resolve_mimas_bin(root: Path) -> str {
+    let shim = root / "tools" / "mimas";
+    if shim.is_file() { return shim.to_string(); }
+    let p1 = root / "host" / "target" / "debug" / "mimas";
+    if p1.is_file() { return p1.to_string(); }
+    let p2 = root / "mimas" / "target" / "debug" / "mimas";
+    if p2.is_file() { return p2.to_string(); }
+    let p3 = Path::home()! / ".cargo" / "bin" / "mimas";
+    if p3.is_file() { return p3.to_string(); }
+    "mimas"
+}
+
+fn pick_binary(override_env: str, name: str, built: Path) -> Path {
+    match sys::env(override_env) {
+        null => {},
+        ov => {
+            if ov! != "" {
+                let p = Path(ov!);
+                if !p.exists() {
+                    sys::eprint(f"[hub] configured binary is missing: {p}");
+                    sys::exit(1);
+                }
+                return p;
+            }
+        }
+    }
+    let installed = match Path::home() {
+        null => built,
+        h => h! / ".nina" / "bin" / name,
+    };
+    let inst_ok = installed.exists();
+    let built_ok = built.exists();
+    if inst_ok && built_ok {
+        let m_inst = installed.mtime_ms() absolve |_| 0;
+        let m_built = built.mtime_ms() absolve |_| 0;
+        return if m_inst >= m_built { installed } else { built };
+    }
+    if inst_ok { return installed; }
+    built
+}
+
+fn build_if_missing(root: Path, desc: str, bin: Path, cwd: Path, cargo_args: [str]) {
+    if bin.exists() {
+        return;
+    }
+    print(f"[hub] building {desc}…");
+    let build_lock = root / "tools" / "build-lock";
+    let args: [str] = ["cargo"];
+    for a in cargo_args {
+        args.push(a);
+    }
+    let rc = process::run_attached(build_lock.to_string(), args, SpawnOpts::new().cwd(cwd)) absolve |err| {
+        sys::eprint(f"[hub] {desc} build failed: {err}");
+        sys::exit(1);
+    };
+    if rc != 0 {
+        sys::eprint(f"[hub] {desc} build failed (exit {rc})");
+        sys::exit(rc);
+    }
+}
+
+fn write_hub_json(
+    hub_file: Path,
+    id: str,
+    ticket: str,
+    port: int,
+    http_port: int,
+    hub_dir: Path,
+    keeper_dir: Path,
+    keeper_pid: int,
+    relay_pid: int,
+) {
+    let d: {Value} = dict::new();
+    d["id"] = Value::String(id);
+    d["ticket"] = Value::String(ticket);
+    d["relay"] = Value::String(f"http://localhost:{port}");
+    d["port"] = Value::Number(port.to_float());
+    d["keeperHttp"] = Value::String(f"127.0.0.1:{http_port}");
+    d["dir"] = Value::String(hub_dir.to_string());
+    d["keeperDir"] = Value::String(keeper_dir.to_string());
+    d["keeperPid"] = Value::Number(keeper_pid.to_float());
+    d["relayPid"] = Value::Number(relay_pid.to_float());
+    d["started"] = Value::String(time::utc_iso());
+    let json = parse::to_json(Value::Object(d)) absolve |_| "{}";
+    hub_file.write_text(json + "\n") absolve |_| {};
+}
+
+fn main() {
+    let tools_dir = Path::here();
+    let default_root = tools_dir.parent()!;
+    let root = match sys::env("LIT_HUB_REPO_ROOT") {
+        null => default_root,
+        r => if r! != "" { Path(r!) } else { default_root },
+    };
+    let home = Path::home() ?? Path("/tmp");
+    let hub_dir = match sys::env("LIT_HUB_DIR") {
+        null => home / ".devnet-hub",
+        d => if d! != "" { Path(d!) } else { home / ".devnet-hub" },
+    };
+    let port = env_int("LIT_HUB_PORT", 3340);
+    let http_port = env_int("LIT_HUB_HTTP_PORT", 3341);
+
+    let relay_bin = pick_binary("LIT_HUB_RELAY_BIN", "iroh-relay", root / "deps" / "iroh" / "target" / "debug" / "iroh-relay");
+    let keeper_bin = pick_binary("LIT_HUB_KEEPER_BIN", "literate-keeper", root / "host" / "target" / "debug" / "literate-keeper");
+    let hub_file = hub_dir / "hub.json";
+    let keeper_dir = hub_dir / "keeper";
+
+    let args = sys::args();
+    let cmd = if args.len() > 0 { args[0] } else { "start" };
+
+    if cmd == "binaries" {
+        let d: {Value} = dict::new();
+        d["keeper"] = Value::String(keeper_bin.to_string());
+        d["relay"] = Value::String(relay_bin.to_string());
+        d["root"] = Value::String(root.to_string());
+        print(parse::to_json(Value::Object(d))!);
+        return;
+    }
+
+    if cmd == "status" {
+        if !hub_file.exists() {
+            print(f"no hub record at {hub_file}");
+            return;
+        }
+        let raw = hub_file.read_text() absolve |err| {
+            sys::eprint(f"[hub] failed to read {hub_file}: {err}");
+            sys::exit(1);
+        };
+        let h = parse::from_json(raw) absolve |err| {
+            sys::eprint(f"[hub] invalid JSON in {hub_file}: {err}");
+            sys::exit(1);
+        };
+        let h_port = h.get("port").int_or(port);
+        let h_relay = h.get("relay").str_or("");
+        let h_id = h.get("id").str_or("");
+        let h_started = h.get("started").str_or("");
+        let up = net::tcp_reachable("127.0.0.1", h_port, 1000);
+        let state_word = if up { "up" } else { "DOWN" };
+        print(f"{state_word} {h_relay} keeper {prefix_slice(h_id, 16)}… dir {hub_dir} since {h_started}");
+        sys::exit(if up { 0 } else { 1 });
+    }
+
+    if cmd == "stop" {
+        if !hub_file.exists() {
+            print("no hub record — nothing to stop");
+            return;
+        }
+        let raw = hub_file.read_text() absolve |_| "{}";
+        let h = parse::from_json(raw) absolve |_| Value::Null;
+        let pids = [h.get("keeperPid").int_or(0), h.get("relayPid").int_or(0)];
+        for p in pids {
+            if p <= 0 { continue; }
+            let killed = process::kill_pid(p, "SIGTERM") absolve |_| false;
+            if killed {
+                print(f"stopped pid {p}");
+            } else {
+                print(f"pid {p} already gone");
+            }
+        }
+        hub_file.remove() absolve |_| {};
+        return;
+    }
+
+    let label = "com.dsa.devnet-hub";
+    let plist_path = home / "Library" / "LaunchAgents" / f"{label}.plist";
+
+    if cmd == "uninstall" {
+        let _ = process::run_attached("launchctl", ["unload", plist_path.to_string()]) absolve |_| 0;
+        plist_path.remove() absolve |_| {};
+        print(f"removed {plist_path}");
+        return;
+    }
+
+    if cmd == "install" {
+        hub_dir.mkdir()!;
+        let self_path = Path(sys::file());
+        let launcher = hub_dir / "devnet-hub.lina";
+        if self_path.is_file() && self_path != launcher {
+            self_path.copy_to(launcher)!;
+        }
+        let mimas_bin = resolve_mimas_bin(root);
+        let env_lines: [str] = [
+            f"    <key>LIT_HUB_REPO_ROOT</key><string>{xml_escape(root.to_string())}</string>",
+            f"    <key>LIT_HUB_DIR</key><string>{xml_escape(hub_dir.to_string())}</string>",
+        ];
+        for key in ["LIT_HUB_KEEPER_BIN", "LIT_HUB_RELAY_BIN", "LIT_HUB_PORT", "LIT_HUB_HTTP_PORT"] {
+            match sys::env(key) {
+                null => {},
+                val => {
+                    if val! != "" {
+                        env_lines.push(f"    <key>{xml_escape(key)}</key><string>{xml_escape(val!)}</string>");
+                    }
+                }
+            }
+        }
+        let plist = f"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n  <key>Label</key><string>{label}</string>\n  <key>ProgramArguments</key><array>\n    <string>{xml_escape(mimas_bin)}</string>\n    <string>run</string>\n    <string>{xml_escape(launcher.to_string())}</string>\n    <string>--</string>\n    <string>start</string>\n  </array>\n  <key>EnvironmentVariables</key><dict>\n{env_lines.join("\n")}\n  </dict>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>StandardOutPath</key><string>{xml_escape((hub_dir / "hub.log").to_string())}</string>\n  <key>StandardErrorPath</key><string>{xml_escape((hub_dir / "hub.log").to_string())}</string>\n</dict></plist>\n";
+        plist_path.parent()!.mkdir()!;
+        plist_path.write_text(plist)!;
+        let _ = process::run("launchctl", ["unload", plist_path.to_string()]) absolve |_| "";
+        let rc = process::run_attached("launchctl", ["load", plist_path.to_string()]) absolve |_| 1;
+        if rc == 0 {
+            print(f"installed — the hub starts now and at login (log: {hub_dir / "hub.log"})");
+        } else {
+            print("launchctl load failed");
+        }
+        sys::exit(rc);
+    }
+
+    if cmd != "start" {
+        sys::eprint(f"unknown command {cmd} — start|status|stop|install|uninstall|binaries");
+        sys::exit(64);
+    }
+
+    // ── start ───────────────────────────────────────────────────────────────
+    if hub_file.exists() {
+        let raw = hub_file.read_text() absolve |_| "";
+        let h = parse::from_json(raw) absolve |_| Value::Null;
+        if h.as_dict() != null {
+            let h_port = h.get("port").int_or(port);
+            if net::tcp_reachable("127.0.0.1", h_port, 1000) {
+                let h_relay = h.get("relay").str_or("");
+                let h_id = h.get("id").str_or("");
+                print(f"[hub] already running: {h_relay} keeper {prefix_slice(h_id, 16)}… — attach with LIT_DEVNET_HUB or just npm run dev");
+                return;
+            }
+            sys::eprint("[hub] stale hub.json (relay dead) — starting fresh");
+        }
+    }
+
+    build_if_missing(root, "iroh-relay", relay_bin, root / "deps" / "iroh", ["build", "--bin", "iroh-relay", "--features", "iroh-relay/server"]);
+    build_if_missing(root, "literate-keeper", keeper_bin, root / "host", ["build", "-p", "literate-keeper"]);
+
+    keeper_dir.mkdir()!;
+    let conf = hub_dir / "relay.toml";
+    conf.write_text(f"http_bind_addr = \"127.0.0.1:{port}\"\nenable_metrics = false\n")!;
+
+    let pipe_opts = SpawnOpts::new().stdin("ignore").stdout("pipe").stderr("pipe");
+    let relay = process::spawn(relay_bin.to_string(), ["--dev", "--config-path", conf.to_string()], pipe_opts)!;
+    let t0 = time::now_ms();
+    while !net::tcp_reachable("127.0.0.1", port, 200) {
+        let exited = relay.try_wait();
+        if exited != null {
+            sys::eprint(f"[hub] iroh-relay exited ({exited.code ?? -1}) — is :{port} taken by something else?");
+            sys::exit(1);
+        }
+        if time::now_ms() - t0 > 60000 {
+            relay.kill("SIGKILL") absolve |_| {};
+            sys::eprint("[hub] iroh-relay never listened");
+            sys::exit(1);
+        }
+        time::sleep_ms(100);
+    }
+
+    let keeper = process::spawn(
+        keeper_bin.to_string(),
+        [
+            "--dir", keeper_dir.to_string(),
+            "--relay", f"http://localhost:{port}",
+            "--name", "local hub",
+            "--devnet",
+            "--http", f"127.0.0.1:{http_port}",
+        ],
+        pipe_opts,
+    )!;
+
+    sys::trap_signals(["SIGINT", "SIGTERM"]) absolve |_| {};
+
+    let id = "";
+    let ticket = "";
+    let log_tail: [str] = [];
+    let deadline = time::now_ms() + 30000;
+    while id == "" || ticket == "" {
+        let now = time::now_ms();
+        if now >= deadline {
+            keeper.kill("SIGKILL") absolve |_| {};
+            relay.kill("SIGKILL") absolve |_| {};
+            sys::eprint(f"[hub] keeper printed no id:\n{log_tail.join("\n")}");
+            sys::exit(1);
+        }
+        let step = if deadline - now < 250 { deadline - now } else { 250 };
+        for ev in process::poll_events([keeper], step) {
+            match ev {
+                ProcEvent::Stdout { id: _cid, line } => {
+                    print(f"[keeper] {line}");
+                    log_tail.push(line);
+                    let m_id = re"keeper: id\s+([0-9a-f]{64})".captures(line);
+                    if m_id.len() >= 2 { id = m_id[1]; }
+                    let m_t = re"keeper: ticket\s+(\S+)".captures(line);
+                    if m_t.len() >= 2 { ticket = m_t[1]; }
+                }
+                ProcEvent::Stderr { id: _cid, line } => {
+                    print(f"[keeper] {line}");
+                    log_tail.push(line);
+                    let m_id = re"keeper: id\s+([0-9a-f]{64})".captures(line);
+                    if m_id.len() >= 2 { id = m_id[1]; }
+                    let m_t = re"keeper: ticket\s+(\S+)".captures(line);
+                    if m_t.len() >= 2 { ticket = m_t[1]; }
+                }
+                ProcEvent::Exited { id: _cid, code, signal } => {
+                    relay.kill("SIGKILL") absolve |_| {};
+                    sys::eprint(f"[hub] keeper exited ({signal ?? f"{code ?? -1}"}):\n{log_tail.join("\n")}");
+                    sys::exit(1);
+                }
+                ProcEvent::Signal { name: _ } => {
+                    keeper.kill("SIGTERM") absolve |_| {};
+                    relay.kill("SIGTERM") absolve |_| {};
+                    sys::exit(0);
+                }
+            }
+        }
+    }
+
+    write_hub_json(hub_file, id, ticket, port, http_port, hub_dir, keeper_dir, keeper.pid(), relay.pid());
+    print(f"[hub] up — keeper {prefix_slice(id, 16)}… on http://localhost:{port} (state: {hub_dir})");
+    print("[hub] worktree `npm run dev` attaches automatically; LIT_DEVNET_HUB=off opts out");
+
+    while true {
+        for ev in process::poll_events([relay, keeper], 250) {
+            match ev {
+                ProcEvent::Stdout { id: cid, line } => {
+                    if cid == keeper.id { print(f"[keeper] {line}"); }
+                    else if cid == relay.id { print(f"[relay] {line}"); }
+                }
+                ProcEvent::Stderr { id: cid, line } => {
+                    if cid == keeper.id { print(f"[keeper] {line}"); }
+                    else if cid == relay.id { print(f"[relay] {line}"); }
+                }
+                ProcEvent::Exited { id: cid, code, signal } => {
+                    if cid == keeper.id {
+                        sys::eprint(f"[hub] keeper exited ({signal ?? f"{code ?? -1}"}) — hub down");
+                        relay.kill("SIGTERM") absolve |_| {};
+                        hub_file.remove() absolve |_| {};
+                        sys::exit(0);
+                    }
+                }
+                ProcEvent::Signal { name: _ } => {
+                    keeper.kill("SIGTERM") absolve |_| {};
+                    relay.kill("SIGTERM") absolve |_| {};
+                    hub_file.remove() absolve |_| {};
+                    sys::exit(0);
+                }
+            }
+        }
+    }
+}
+
+main();

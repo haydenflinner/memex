@@ -1,0 +1,989 @@
+<script lang="ts">
+    // DeskBar — unified calm top header bar over `host/web/memex/ui/deskbar.svelte.lina`.
+    // Replaces duplicate Read/Edit headers with a single persistent bar:
+    // Top-left: Vannevar Home mark + Inline editable Page Title + Shelf pill + Saved status.
+    // Top-right: Desk switcher + unified Read | Edit segmented pill + Share/QR + Settings.
+    import { APP_NAME } from './brand.ts';
+    import { app } from './app/state/app.svelte';
+    import { ui } from './app/state/ui.svelte';
+    import { play } from './app/state/play.svelte';
+    import { deskmode, DESKS } from './app/state/deskmode.gen.svelte';
+    import { pageTrail } from './app/navigate.svelte';
+    import { runCommand } from './app/commands';
+    import { enterEdit, enterRead } from './app/readmode';
+    import { enterPresent } from './app/presentmode';
+    import { doUndo, doRedo } from './app/undo';
+    import QuickdialDock from './QuickdialDock.gen.svelte';
+    import { DeskBarModel } from './ui/deskbar.gen.svelte';
+
+    const m = new DeskBarModel();
+</script>
+
+<header
+    class="deskbar"
+    class:studio-dark={deskmode.desk === 'studio' && deskmode.studioIsDark}
+    class:lounge={deskmode.desk === 'lounge'}
+    class:compact={m.compactBar}
+    aria-label="Workspace header"
+    bind:clientWidth={m.barW}
+>
+    <div class="db-left">
+        <!-- Vannevar trail mark: opens the Drive-style Page & Shelf Picker -->
+        <button
+            class="db-home"
+            data-testid="home-picker-btn"
+            title="{APP_NAME} pages and shelves"
+            aria-label="{APP_NAME} pages and shelves"
+            onclick={() => deskmode.openDrive('recent')}
+        >
+            <svg viewBox="0 0 32 32" aria-hidden="true">
+                <path d="M6.5 8.5 L16 24 L25.5 8.5" />
+                <circle cx="6.5" cy="8.5" r="3.5" />
+                <circle cx="16" cy="24" r="3.5" />
+                <circle cx="25.5" cy="8.5" r="3.5" />
+            </svg>
+        </button>
+
+        {#if pageTrail.length}
+            <button
+                class="db-icon"
+                title="Back to previous page"
+                aria-label="Back"
+                onclick={() => runCommand('page.back')}
+            >
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 3.2 L5 8 L9.8 12.8" /></svg>
+            </button>
+        {/if}
+
+        <div class="db-identity">
+            {#if m.canEdit && !ui.editLocked}
+                <input
+                    class="db-title"
+                    type="text"
+                    aria-label="Page title"
+                    value={m.titleValue}
+                    title="Click to rename page"
+                    onfocus={() => m.beginTitle()}
+                    oninput={(e) => m.inputTitle((e.currentTarget as HTMLInputElement).value)}
+                    onblur={() => m.commitTitle()}
+                    onkeydown={(e) => { e.stopPropagation(); m.titleKey(e); }}
+                />
+            {:else}
+                <span class="db-title-static" title={m.titleValue}>{m.titleValue}</span>
+            {/if}
+
+            <button
+                class="pgbtn db-shelf"
+                data-testid="shelf-picker-btn"
+                title="Browse shelves and pages"
+                aria-label="Shelf: {m.shelfLabel}"
+                onclick={() => deskmode.openDrive('shelves', m.shelfKey)}
+            >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M2 4.5 A1.3 1.3 0 0 1 3.3 3.2 H6.2 L7.6 4.8 H12.7 A1.3 1.3 0 0 1 14 6.1 V11.7 A1.3 1.3 0 0 1 12.7 13 H3.3 A1.3 1.3 0 0 1 2 11.7 Z" />
+                </svg>
+                <span class="db-shelf-name">{m.shelfLabel}</span>
+                <svg class="db-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.3 L8 9.8 L11.5 6.3" /></svg>
+            </button>
+
+            <span
+                class="db-status"
+                role="status"
+                title={m.statusLine || m.syncText}
+            >
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 L6.4 11.6 L12.8 4.8" /></svg>
+                <span class="db-status-text">{m.syncText}</span>
+            </span>
+
+            <button
+                class="db-privacy pagewho"
+                class:synced={m.syncEncrypted}
+                class:public={m.privacyRing === 'world'}
+                data-testid="privacy-status-pill"
+                data-ring={m.privacyRing}
+                data-copy-first={m.copyFirst ? '1' : undefined}
+                title={m.copyFirst ? 'This page belongs to someone else. Click to make a copy that is yours.' : m.privacyTitle}
+                aria-label={m.copyFirst ? 'Make a copy that is yours' : `Privacy and sharing: ${m.privacyLabel}`}
+                onclick={() => m.openPrivacy()}
+            >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                    {#if m.privacyRing === 'world'}
+                        <circle cx="8" cy="8" r="5.6" />
+                        <path d="M2.6 8 H13.4 M8 2.4 C9.9 4.2 9.9 11.8 8 13.6 M8 2.4 C6.1 4.2 6.1 11.8 8 13.6" />
+                    {:else}
+                        <rect x="3.5" y="7.2" width="9" height="6.4" rx="1.5" />
+                        <path d="M5.5 7.2 V5.1 A2.5 2.5 0 0 1 10.5 5.1 V7.2" />
+                    {/if}
+                </svg>
+                <span>{m.copyFirst ? 'Make a copy that is yours' : m.privacyLabel}</span>
+            </button>
+            <button
+                class="db-icon db-agentkey"
+                data-testid="connect-agent-btn"
+                title="Connect an agent: mint a scoped key"
+                aria-label="Connect an agent"
+                onclick={() => deskmode.openKeycards()}
+            >
+                <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.4" cy="8" r="2.9" /><path d="M8.3 8 H14 M12 8 V10.4 M10 8 V9.8" /></svg>
+            </button>
+
+            {#if deskmode.desk === 'studio' && !ui.readMode}
+                <div class="db-undo" role="group" aria-label="History">
+                    <button
+                        class="db-icon"
+                        disabled={!app.undoDepth}
+                        title="Undo (Z)"
+                        aria-label="Undo"
+                        onclick={() => void doUndo()}
+                    >
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4.2 L2.5 7.2 L5.5 10.2" /><path d="M3 7.2 H9.5 C12 7.2 13.5 8.8 13.5 11 C13.5 12.4 12.6 13.4 11 13.4" /></svg>
+                    </button>
+                    <button
+                        class="db-icon"
+                        disabled={!app.redoDepth}
+                        title="Redo (Y)"
+                        aria-label="Redo"
+                        onclick={() => void doRedo()}
+                    >
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 4.2 L13.5 7.2 L10.5 10.2" /><path d="M13 7.2 H6.5 C4 7.2 2.5 8.8 2.5 11 C2.5 12.4 3.4 13.4 5 13.4" /></svg>
+                    </button>
+                </div>
+            {/if}
+        </div>
+    </div>
+
+    <div class="db-right">
+        {#if m.viewSwitch && ui.readMode}
+            <div class="db-seg db-flowseg" role="radiogroup" aria-label="Page layout">
+                <button
+                    class="db-seg-btn"
+                    role="radio"
+                    data-view="column"
+                    aria-checked={!m.sheet}
+                    onclick={() => m.setFlow('column')}
+                >Column</button>
+                <button
+                    class="db-seg-btn"
+                    role="radio"
+                    data-view="sheet"
+                    aria-checked={m.sheet}
+                    onclick={() => m.setFlow('sheet')}
+                >Sheet</button>
+            </div>
+        {/if}
+
+        {#if play.replay}
+            <button
+                class="db-icon"
+                aria-pressed={play.tapeMuted}
+                aria-label="Mute"
+                title={play.tapeMuted ? 'Unmute audio' : 'Mute audio'}
+                onclick={() => runCommand('tape.mute')}
+            >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M2.5 6 H5.4 L9.4 2.6 V13.4 L5.4 10 H2.5 Z" />
+                    {#if play.tapeMuted}
+                        <path d="M11.4 6.2 L14.4 9.8 M14.4 6.2 L11.4 9.8" />
+                    {:else}
+                        <path d="M11.6 6 C12.6 7 12.6 9 11.6 10 M13.2 4.4 C14.8 6 14.8 10 13.2 11.6" />
+                    {/if}
+                </svg>
+            </button>
+        {/if}
+
+        {#if m.hasSlides}
+            <button
+                class="db-pill"
+                title="Present deck fullscreen (F5)"
+                aria-label="Present"
+                onclick={() => void enterPresent(0)}
+            >
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 3.4 L12.6 8 L4.5 12.6 Z" /></svg>
+                <span class="db-btn-label">Present</span>
+            </button>
+        {/if}
+
+        <!-- Runtime Desk switcher: 4 clean Desks on desktop, compact menu on narrow/mobile -->
+        <div class="db-desk-wrap">
+            <div
+                class="db-seg db-desk-seg"
+                role="radiogroup"
+                aria-label="Desk"
+                tabindex="-1"
+                onkeydown={(e) => m.deskKey(e)}
+            >
+                {#each DESKS as d (d.id)}
+                    <button
+                        class="db-seg-btn"
+                        role="radio"
+                        data-desk-tab={d.id}
+                        aria-checked={deskmode.desk === d.id}
+                        tabindex={deskmode.desk === d.id ? 0 : -1}
+                        title={d.hint}
+                        onclick={() => deskmode.setDesk(d.id)}
+                    >{d.label}</button>
+                {/each}
+            </div>
+
+            <div class="db-desk-mobile">
+                <button
+                    class="db-pill"
+                    data-testid="mobile-desk-trigger"
+                    aria-haspopup="menu"
+                    aria-expanded={deskmode.deskMenuOpen}
+                    title="Switch desk"
+                    onclick={() => (deskmode.deskMenuOpen = !deskmode.deskMenuOpen)}
+                >
+                    <span>{m.activeDeskLabel}</span>
+                    <svg class="db-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.3 L8 9.8 L11.5 6.3" /></svg>
+                </button>
+                {#if deskmode.deskMenuOpen}
+                    <div class="db-scrim" role="presentation" onclick={() => (deskmode.deskMenuOpen = false)}></div>
+                    <div class="db-desk-pop" role="menu" aria-label="Choose desk">
+                        {#each DESKS as d (d.id)}
+                            <button
+                                class="db-pop-item"
+                                class:active={deskmode.desk === d.id}
+                                role="menuitemradio"
+                                aria-checked={deskmode.desk === d.id}
+                                onclick={() => deskmode.setDesk(d.id)}
+                            >
+                                <span class="db-pop-title">{d.label}</span>
+                                <span class="db-pop-desc">{d.hint}</span>
+                            </button>
+                        {/each}
+                    </div>
+                {/if}
+            </div>
+        </div>
+
+        <span class="db-div" aria-hidden="true"></span>
+
+        <!-- ONE unified Read | Edit segmented pill (eliminates duplicate Eye + Read button) -->
+        <div
+            class="db-seg db-mode-seg"
+            role="radiogroup"
+            aria-label="Mode"
+            tabindex="-1"
+            onkeydown={(e) => m.modeKey(e)}
+        >
+            <button
+                class="db-seg-btn readbtn"
+                role="radio"
+                data-mode="read"
+                aria-checked={ui.readMode}
+                tabindex={ui.readMode ? 0 : -1}
+                title="Read mode"
+                onclick={() => enterRead()}
+            >Read</button>
+            {#if m.canEdit}
+                <button
+                    class="db-seg-btn rb edit"
+                    role="radio"
+                    data-mode="edit"
+                    aria-checked={!ui.readMode}
+                    tabindex={!ui.readMode ? 0 : -1}
+                    aria-label="Edit"
+                    title="Edit mode"
+                    onclick={() => enterEdit()}
+                >Edit</button>
+            {/if}
+        </div>
+
+        <!-- Clean Beam QR / Share button -->
+        <button
+            class="db-pill db-share-btn"
+            data-testid="share-qr-btn"
+            title="Share link or beam QR code"
+            aria-label="Share"
+            onclick={() => deskmode.openShare()}
+        >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+                <rect x="2.2" y="2.2" width="4.4" height="4.4" rx="0.8" />
+                <rect x="9.4" y="2.2" width="4.4" height="4.4" rx="0.8" />
+                <rect x="2.2" y="9.4" width="4.4" height="4.4" rx="0.8" />
+                <path d="M9.6 9.6 H11.4 V11.4 H9.6 Z M12.2 12.2 H13.8 V13.8 H12.2 Z M12.2 9.6 H13.8 M9.6 13.2 H11.2" />
+            </svg>
+            <span class="db-btn-label">Share</span>
+        </button>
+
+        <!-- Settings drawer trigger -->
+        <button
+            class="db-icon db-settings-btn"
+            class:active={deskmode.settingsOpen}
+            data-testid="settings-btn"
+            title="Settings and preferences"
+            aria-label="Settings"
+            aria-expanded={deskmode.settingsOpen}
+            onclick={() => (deskmode.settingsOpen ? deskmode.closeSettings() : deskmode.openSettings())}
+        >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+                <circle cx="8" cy="8" r="2.3" />
+                <path d="M8 1.8 V3.4 M8 12.6 V14.2 M1.8 8 H3.4 M12.6 8 H14.2 M3.6 3.6 L4.8 4.8 M11.2 11.2 L12.4 12.4 M12.4 3.6 L11.2 4.8 M4.8 11.2 L3.6 12.4" />
+            </svg>
+        </button>
+
+        <div class="db-qd">
+            <QuickdialDock inline={true} />
+        </div>
+    </div>
+</header>
+
+<style>
+    .deskbar {
+        order: -1;
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        height: 52px;
+        min-height: 52px;
+        padding: env(safe-area-inset-top, 0px) 12px 0;
+        background: var(--panel2, #ffffff);
+        border-bottom: 1px solid var(--border2);
+        box-shadow: inset 0 2.5px 0 var(--band);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif;
+        font-size: 13.5px;
+        line-height: 1.25;
+        font-variant-numeric: tabular-nums;
+        z-index: 32;
+        box-sizing: border-box;
+    }
+
+    .deskbar.studio-dark {
+        --text: #eef1f6;
+        --dim: #9da6b8;
+        --panel: rgba(255, 255, 255, 0.08);
+        --panel2: #222630;
+        --border: rgba(255, 255, 255, 0.16);
+        --border2: rgba(255, 255, 255, 0.12);
+        background: #1a1d24;
+        border-bottom-color: rgba(255, 255, 255, 0.09);
+        box-shadow: inset 0 2.5px 0 var(--bloom, #f385d1);
+        color: #eef1f6;
+    }
+
+    .deskbar.lounge {
+        background: color-mix(in srgb, var(--panel2, #ffffff) 82%, transparent);
+        backdrop-filter: blur(12px);
+        border-bottom-color: color-mix(in srgb, var(--border2) 55%, transparent);
+        box-shadow: none;
+    }
+
+    .db-left,
+    .db-right {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+    }
+
+    .db-left {
+        flex: 1 1 0;
+        overflow: hidden;
+    }
+
+    .db-right {
+        flex: 0 0 auto;
+    }
+
+    .db-identity {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1 1 auto;
+    }
+
+    .db-home {
+        width: 34px;
+        height: 34px;
+        border: 0;
+        border-radius: 9px;
+        background: transparent;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        flex: none;
+        transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .db-home:hover {
+        background: var(--accent-soft);
+    }
+
+    .deskbar.studio-dark .db-home:hover {
+        background: rgba(255, 255, 255, 0.1);
+    }
+
+    .db-home svg {
+        width: 23px;
+        height: 23px;
+    }
+
+    .db-home svg path {
+        fill: none;
+        stroke: var(--accent);
+        stroke-width: 3;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+    }
+
+    .db-home svg circle {
+        fill: var(--accent);
+        stroke: none;
+    }
+
+    .deskbar.studio-dark .db-home svg path {
+        stroke: var(--bloom, #f385d1);
+    }
+
+    .deskbar.studio-dark .db-home svg circle {
+        fill: var(--bloom, #f385d1);
+    }
+
+    .db-title,
+    .db-title-static {
+        font-family: inherit;
+        font-size: 14.5px;
+        font-weight: 600;
+        letter-spacing: -0.015em;
+        color: inherit;
+        min-width: 72px;
+        max-width: 240px;
+        text-overflow: ellipsis;
+        overflow: hidden;
+        white-space: nowrap;
+    }
+
+    .db-title {
+        width: clamp(110px, 18vw, 220px);
+        height: 30px;
+        padding: 0 8px;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        background: transparent;
+        box-sizing: border-box;
+        transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .db-title:hover {
+        background: var(--input);
+    }
+
+    .db-title:focus {
+        outline: none;
+        background: var(--panel2);
+        border-color: var(--accent);
+    }
+
+    .deskbar.studio-dark .db-title:hover {
+        background: rgba(255, 255, 255, 0.08);
+    }
+
+    .deskbar.studio-dark .db-title:focus {
+        background: #242834;
+        border-color: var(--bloom, #f385d1);
+    }
+
+    .db-shelf {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 28px;
+        padding: 0 9px;
+        border: 1px solid var(--border2);
+        border-radius: 999px;
+        background: var(--panel);
+        color: var(--dim);
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 500;
+        white-space: nowrap;
+        cursor: pointer;
+        flex: none;
+        transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .db-shelf:hover {
+        background: var(--input);
+        border-color: var(--border);
+        color: var(--text);
+    }
+
+    .deskbar.studio-dark .db-shelf {
+        background: rgba(255, 255, 255, 0.08);
+        border-color: rgba(255, 255, 255, 0.14);
+        color: #d0d6e2;
+    }
+
+    .deskbar.studio-dark .db-shelf:hover {
+        background: rgba(255, 255, 255, 0.14);
+        color: #ffffff;
+    }
+
+    .db-shelf svg {
+        width: 13px;
+        height: 13px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex: none;
+    }
+
+    .db-chev {
+        width: 12px;
+        height: 12px;
+        opacity: 0.72;
+    }
+
+    .db-status {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 12.5px;
+        color: var(--dim);
+        white-space: nowrap;
+        flex: none;
+        padding: 0 4px;
+    }
+
+    .db-status svg {
+        width: 13px;
+        height: 13px;
+        fill: none;
+        stroke: var(--ok);
+        stroke-width: 2.2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+    }
+
+    .deskbar.studio-dark .db-status {
+        color: #9da6b8;
+    }
+
+    .deskbar.studio-dark .db-status svg {
+        stroke: #6ee7b7;
+    }
+
+    .db-privacy {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 26px;
+        padding: 0 9px;
+        border: 1px solid var(--border2);
+        border-radius: 999px;
+        background: var(--panel);
+        color: var(--dim);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        white-space: nowrap;
+        cursor: pointer;
+        flex: none;
+        transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .db-privacy:hover {
+        background: var(--input);
+        border-color: var(--border);
+        color: var(--text);
+    }
+
+    .db-privacy.synced {
+        color: var(--ok);
+        border-color: color-mix(in srgb, var(--ok) 32%, var(--border2));
+    }
+
+    .db-privacy.public {
+        color: var(--accent);
+        border-color: color-mix(in srgb, var(--accent) 32%, var(--border2));
+    }
+
+    .db-privacy svg {
+        width: 12.5px;
+        height: 12.5px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.75;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex: none;
+    }
+
+    .deskbar.studio-dark .db-privacy {
+        background: rgba(255, 255, 255, 0.07);
+        border-color: rgba(255, 255, 255, 0.13);
+        color: #c5ccd9;
+    }
+
+    .deskbar.studio-dark .db-privacy:hover {
+        background: rgba(255, 255, 255, 0.13);
+        color: #ffffff;
+    }
+
+    .deskbar.studio-dark .db-privacy.synced {
+        color: #6ee7b7;
+        border-color: rgba(110, 231, 183, 0.3);
+    }
+
+    .db-undo {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        padding-left: 8px;
+        margin-left: 2px;
+        border-left: 1px solid var(--border2);
+    }
+
+    .deskbar.studio-dark .db-undo {
+        border-left-color: rgba(255, 255, 255, 0.12);
+    }
+
+    .db-seg {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px;
+        gap: 2px;
+        border-radius: 9px;
+        background: var(--panel);
+        border: 1px solid var(--border2);
+    }
+
+    .deskbar.studio-dark .db-seg {
+        background: rgba(255, 255, 255, 0.07);
+        border-color: rgba(255, 255, 255, 0.12);
+    }
+
+    .db-seg-btn {
+        height: 28px;
+        padding: 0 10px;
+        border: 0;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--dim);
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .db-seg-btn:hover {
+        color: var(--text);
+    }
+
+    .db-seg-btn[aria-checked='true'] {
+        background: var(--panel2);
+        color: var(--text);
+        font-weight: 600;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+    }
+
+    .db-mode-seg .db-seg-btn.edit[aria-checked='true'] {
+        background: var(--accent-fill, var(--accent));
+        color: var(--on-accent, #ffffff);
+        box-shadow: none;
+    }
+
+    .deskbar.studio-dark .db-seg-btn {
+        color: #a9b2c3;
+    }
+
+    .deskbar.studio-dark .db-seg-btn:hover {
+        color: #ffffff;
+    }
+
+    .deskbar.studio-dark .db-seg-btn[aria-checked='true'] {
+        background: rgba(255, 255, 255, 0.16);
+        color: #ffffff;
+        box-shadow: none;
+    }
+
+    .deskbar.studio-dark .db-mode-seg .db-seg-btn.edit[aria-checked='true'] {
+        background: var(--bloom, #f385d1);
+        color: #170712;
+    }
+
+    .db-div {
+        width: 1px;
+        height: 20px;
+        background: var(--border2);
+        flex: none;
+    }
+
+    .deskbar.studio-dark .db-div {
+        background: rgba(255, 255, 255, 0.12);
+    }
+
+    .db-pill {
+        height: 32px;
+        padding: 0 11px;
+        border: 1px solid var(--border2);
+        border-radius: 8px;
+        background: var(--panel2);
+        color: var(--text);
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .db-pill:hover {
+        background: var(--panel);
+        border-color: var(--border);
+    }
+
+    .deskbar.studio-dark .db-pill {
+        background: rgba(255, 255, 255, 0.08);
+        border-color: rgba(255, 255, 255, 0.14);
+        color: #eef1f6;
+    }
+
+    .deskbar.studio-dark .db-pill:hover {
+        background: rgba(255, 255, 255, 0.14);
+    }
+
+    .db-pill svg,
+    .db-icon svg {
+        width: 16px;
+        height: 16px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.75;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex: none;
+    }
+
+    .db-icon {
+        width: 32px;
+        height: 32px;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--dim);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        flex: none;
+        transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .db-icon:hover {
+        background: var(--panel);
+        color: var(--text);
+    }
+
+    .db-icon.active {
+        background: var(--accent-soft);
+        color: var(--accent);
+    }
+
+    .db-icon:disabled {
+        opacity: 0.35;
+        cursor: default;
+    }
+
+    .deskbar.studio-dark .db-icon {
+        color: #b7c0d0;
+    }
+
+    .deskbar.studio-dark .db-icon:hover {
+        background: rgba(255, 255, 255, 0.1);
+        color: #ffffff;
+    }
+
+    .deskbar.studio-dark .db-icon.active {
+        background: rgba(243, 133, 209, 0.18);
+        color: var(--bloom, #f385d1);
+    }
+
+    .db-desk-wrap {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+    }
+
+    .db-desk-mobile {
+        display: none;
+        position: relative;
+    }
+
+    .db-scrim {
+        position: fixed;
+        inset: 0;
+        z-index: 48;
+    }
+
+    .db-desk-pop {
+        position: absolute;
+        right: 0;
+        top: calc(100% + 6px);
+        z-index: 50;
+        width: 248px;
+        padding: 6px;
+        border-radius: 12px;
+        border: 1px solid var(--border2);
+        background: var(--panel2);
+        color: var(--text);
+        box-shadow: 0 14px 36px rgba(15, 23, 42, 0.2);
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+
+    .deskbar.studio-dark .db-desk-pop {
+        background: #222630;
+        border-color: rgba(255, 255, 255, 0.14);
+        color: #eef1f6;
+    }
+
+    .db-pop-item {
+        width: 100%;
+        text-align: left;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: inherit;
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        cursor: pointer;
+        transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .db-pop-item:hover {
+        background: var(--panel);
+    }
+
+    .deskbar.studio-dark .db-pop-item:hover {
+        background: rgba(255, 255, 255, 0.08);
+    }
+
+    .db-pop-item.active {
+        background: var(--accent-soft);
+    }
+
+    .deskbar.studio-dark .db-pop-item.active {
+        background: rgba(243, 133, 209, 0.16);
+    }
+
+    .db-pop-title {
+        font-size: 13px;
+        font-weight: 600;
+    }
+
+    .db-pop-desc {
+        font-size: 11.5px;
+        color: var(--dim);
+    }
+
+    .deskbar.studio-dark .db-pop-desc {
+        color: #9da6b8;
+    }
+
+    /* Responsive compaction */
+    .deskbar.compact .db-desk-seg,
+    .deskbar.compact .db-status,
+    .deskbar.compact .db-privacy,
+    .deskbar.compact .db-div {
+        display: none;
+    }
+
+    .deskbar.compact .db-desk-mobile {
+        display: inline-flex;
+    }
+
+    @media (max-width: 1120px) {
+        .db-status {
+            display: none;
+        }
+    }
+
+    @media (max-width: 980px) {
+        .db-privacy {
+            display: none;
+        }
+    }
+
+    @media (max-width: 880px) {
+        .db-desk-seg,
+        .db-div {
+            display: none;
+        }
+        .db-desk-mobile {
+            display: inline-flex;
+        }
+        .db-btn-label {
+            display: none;
+        }
+        .db-share-btn {
+            padding: 0 8px;
+        }
+    }
+
+    @media (max-width: 640px) {
+        .db-desk-pop {
+            position: fixed;
+            top: calc(env(safe-area-inset-top, 0px) + 56px);
+            left: 10px;
+            right: 10px;
+            width: auto;
+            max-width: 370px;
+            margin: 0 auto;
+        }
+    }
+
+    @media (max-width: 600px) {
+        .deskbar {
+            padding: env(safe-area-inset-top, 0px) 8px 0;
+            gap: 4px;
+        }
+        .db-left {
+            flex: 0 0 auto;
+        }
+        .db-identity,
+        .db-shelf,
+        .db-title,
+        .db-title-static,
+        .db-qd,
+        .db-flowseg {
+            display: none;
+        }
+        .db-seg-btn {
+            padding: 0 8px;
+            font-size: 12.5px;
+        }
+        .db-pill {
+            padding: 0 8px;
+            font-size: 12.5px;
+        }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        .db-home,
+        .db-title,
+        .db-shelf,
+        .db-seg-btn,
+        .db-pill,
+        .db-icon,
+        .db-pop-item {
+            transition: none;
+        }
+    }
+</style>

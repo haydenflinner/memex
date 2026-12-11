@@ -1,0 +1,1162 @@
+/// tools/lib/dice_cluster.lina — the cluster's core state, with no IO.
+///
+/// One value, `Cluster`, holds every fact the scheduler decides from: the
+/// nodes and their leases, the task rules and their traces, the inputs and
+/// their hashes, the services and where they run. One function changes it:
+///
+///     step(cluster, event) -> (cluster, [effect])
+///
+/// `step` reads no clock, no file and no socket. Time arrives in `Tick` and
+/// `Heartbeat` events. Everything the world must do leaves as an `Effect`
+/// (`Run`, `Stop`, `Fetch`, `Start`, `Halt`, `Route`, ...), and a shell
+/// performs it: `tools/memex-cluster/spread.lina` for a build or test plan,
+/// `tools/memex-cluster/cluster-node.lina` for the node daemon. The same
+/// event log always gives the same state (`digest`), so a run can be
+/// replayed, and `tools/lib/dice_cluster_test.lina` tests the scheduler in
+/// virtual time.
+///
+/// The names follow two sources. "Build Systems à la Carte" (Mokhov,
+/// Mitchell, Peyton Jones, ICFP 2018) gives the rebuilder: a verifying trace
+/// for each key, a constructive trace for each action digest, early cutoff.
+/// The four points the owner took from Buck2's DICE give the rest: one
+/// single-threaded core (this file), dependencies recorded as a series of
+/// parallel groups and checked in depth order, a version range on every
+/// trace, and in-flight work shared by reference count with a cooperative
+/// stop. docs/dice-cluster-architecture.memex is the specification.
+// r[impl cluster.core.step]
+// r[impl cluster.core.trace]
+// r[impl cluster.core.lease]
+// r[impl cluster.core.service]
+
+use std::crypto;
+
+/// A key a task read, and the hash of the value it saw.
+struct Dep { key: str, hash: str }
+
+/// What a finished key read and what it made. `groups` is a series of
+/// parallel groups: the task asked for every key of group i at once, and for
+/// group i+1 only after it had group i. `[v_computed, v_verified]` is the
+/// range of versions at which `result` is known to be the key's value.
+struct Trace { key: str, groups: [[Dep]], result: str, v_computed: int, v_verified: int }
+
+/// A machine in the cluster. `state` is joined, draining, lost or left.
+/// `stopping` holds the keys it was told to stop and has not yet confirmed:
+/// they still fill a slot.
+struct Node {
+    id: str, caps: [str], slots: int, state: str, lease_until: int,
+    foreground: bool, running: [str], stopping: [str], joined_at: int,
+    /// runs that ended here, and the ms they took together: the node's
+    /// measured speed
+    done_n: int, done_ms: int,
+}
+
+/// A rule and its run state. `state` is idle, ready, leased, done or failed.
+/// `deps` are the declared keys; `dyn` are groups a run asked for later.
+/// `class` is background or interactive. `waiters` are the callers that
+/// still want the value: the reference count of the in-flight work.
+struct Task {
+    key: str, cmd: str, deps: [str], dyn: [[str]], needs: [str], class: str,
+    state: str, waiters: [str], node: str, lease_until: int, leased_version: int, leased_at: int,
+    snap: [[Dep]], attempt: int, result: str, changed_at: int, verified_at: int,
+    via: str, failed_fp: str, why: str, runs: int,
+}
+
+/// A long-lived workload: `replicas` copies of `cmd`, each on a node whose
+/// caps hold every need. `on` is where a copy is assigned, `ready` where it
+/// answered, `routed` the last ready set sent out as a `Route`.
+struct Service {
+    name: str, cmd: str, needs: [str], replicas: int, port: int,
+    generation: int, on: [str], ready: [str], routed: [str],
+}
+
+struct Cluster {
+    id: str, secret: str, now: int, version: int,
+    lease_ms: int, max_attempts: int,
+    nodes: {Node}, tasks: {Task}, services: {Service},
+    /// leaf key -> hash, and the version at which that hash last changed
+    inputs: {str}, input_changed: {int},
+    traces: {Trace},
+    /// action digest -> result hash (constructive traces), and the result
+    /// hashes whose bytes the content store still holds
+    constructive: {str}, cas: {bool},
+    /// callers that joined a run in flight; times a task passed over a free
+    /// node to wait for a faster one
+    attached: int, log: [str],
+}
+
+enum Event {
+    /// The only source of time besides `Heartbeat`.
+    Tick { now: int },
+    Join { node: str, caps: [str], slots: int, ticket: str },
+    Heartbeat { node: str, now: int, foreground: bool },
+    Drain { node: str },
+    Leave { node: str },
+    /// A leaf value. A new hash starts a new version.
+    Input { key: str, hash: str },
+    Declare { key: str, cmd: str, deps: [str], needs: [str], class: str },
+    Want { waiter: str, key: str },
+    Cancel { waiter: str, key: str },
+    /// A run found it needs more keys. It ends; the task starts again when
+    /// they are up to date (a restarting scheduler).
+    Blocked { key: str, node: str, needs: [str] },
+    /// `read` holds the groups the run read beyond the declared ones.
+    Done { key: str, node: str, ok: bool, result: str, read: [[Dep]] },
+    Stopped { key: str, node: str },
+    /// The content store dropped a result's bytes.
+    Evict { hash: str },
+    Apply { name: str, cmd: str, needs: [str], replicas: int, port: int },
+    Remove { name: str },
+    SvcUp { name: str, node: str },
+    SvcDown { name: str, node: str },
+}
+
+enum Effect {
+    Admit { node: str, until: int },
+    Reject { node: str, reason: str },
+    /// Run `cmd` for `key` on `node`. The lease ends at `until` unless the
+    /// node's heartbeats extend it. `version` names the snapshot it runs at.
+    Run { key: str, node: str, cmd: str, until: int, version: int, attempt: int },
+    Stop { key: str, node: str, reason: str },
+    /// A second caller joined work that already runs.
+    Attach { waiter: str, key: str, node: str },
+    /// Copy a stored result into place in place of a run.
+    Fetch { key: str, hash: str },
+    Notify { waiter: str, key: str, state: str, result: str, via: str },
+    Start { service: str, node: str, cmd: str, port: int, generation: int },
+    Halt { service: str, node: str, reason: str },
+    Route { service: str, nodes: [str] },
+    /// A drained node holds nothing more and may exit.
+    Gone { node: str },
+}
+
+fn new_cluster(id: str, secret: str) -> Cluster {
+    Cluster {
+        id, secret, now: 0, version: 0, lease_ms: 15000, max_attempts: 3,
+        nodes: dict::new(), tasks: dict::new(), services: dict::new(),
+        inputs: dict::new(), input_changed: dict::new(), traces: dict::new(),
+        constructive: dict::new(), cas: dict::new(), attached: 0, log: [],
+    }
+}
+
+// ── join tickets ──────────────────────────────────────────────────────
+
+/// The ticket that lets `node` join until `expires` (ms). The cluster's
+/// owner makes it from the cluster secret; a node cannot make its own.
+fn join_ticket(secret: str, cluster: str, node: str, expires: int) -> str {
+    let mac = crypto::hmac_sha256(secret, f"{cluster}|{node}|{expires}");
+    f"{expires}.{mac}"
+}
+
+/// "" when `ticket` admits `node` now, or the reason it does not.
+fn ticket_problem(st: Cluster, node: str, ticket: str) -> str {
+    let parts = ticket.split(".");
+    if parts.len() != 2 { return "the ticket is not a join ticket"; }
+    let expires = parts[0].to_int() ?? -1;
+    if expires < 0 { return "the ticket is not a join ticket"; }
+    let want = crypto::hmac_sha256(st.secret, f"{st.id}|{node}|{expires}");
+    if !crypto::constant_time_eq(want, parts[1]) { return "the ticket is for another node or another cluster"; }
+    if expires <= st.now { return "the ticket has expired"; }
+    ""
+}
+
+// ── small helpers ─────────────────────────────────────────────────────
+
+#[scans]
+fn has_all(have: [str], need: [str]) -> bool {
+    for n in need { if !have.contains(n) { return false; } }
+    true
+}
+
+#[scans]
+fn without(xs: [str], x: str) -> [str] {
+    let out: [str] = [];
+    for y in xs { if y != x { out.push(y); } }
+    out
+}
+
+fn note(st: Cluster, line: str) {
+    st.log.push(f"{st.now} v{st.version} {line}");
+}
+
+fn rule_key(key: str) -> str { "rule:" + key }
+
+/// A key is fresh when its value is known at the current version.
+fn fresh(st: Cluster, key: str) -> bool {
+    if st.inputs.contains_key(key) { return true; }
+    match st.tasks.get(key) {
+        null => false,
+        t? => t.state == "done" && t.verified_at == st.version,
+    }
+}
+
+fn failed_now(st: Cluster, key: str) -> bool {
+    match st.tasks.get(key) {
+        null => false,
+        t? => t.state == "failed" && t.verified_at == st.version,
+    }
+}
+
+fn known(st: Cluster, key: str) -> bool {
+    st.inputs.contains_key(key) || st.tasks.contains_key(key)
+}
+
+/// The hash of a key's value, "" when it has none yet.
+fn hash_of(st: Cluster, key: str) -> str {
+    match st.inputs.get(key) {
+        h? => h,
+        null => match st.tasks.get(key) {
+            null => "",
+            t? => if t.state == "done" { t.result } else { "" },
+        },
+    }
+}
+
+fn changed_at(st: Cluster, key: str) -> int {
+    match st.input_changed.get(key) {
+        v? => v,
+        null => match st.tasks.get(key) {
+            null => st.version,
+            t? => t.changed_at,
+        },
+    }
+}
+
+/// Every key a task must have before it runs: its rule, its declared keys,
+/// and the groups an earlier run asked for, in that order.
+fn dep_groups(t: Task) -> [[str]] {
+    let first = [rule_key(t.key)];
+    for d in t.deps { first.push(d); }
+    let out = [first];
+    for g in t.dyn { out.push(g); }
+    out
+}
+
+fn all_deps(t: Task) -> [str] { dep_groups(t).flatten() }
+
+/// The dependency groups with the hashes they have now.
+fn snapshot(st: Cluster, t: Task) -> [[Dep]] {
+    let out: [[Dep]] = [];
+    for g in dep_groups(t) {
+        let row: [Dep] = [];
+        for k in g { row.push(Dep { key: k, hash: hash_of(st, k) }); }
+        out.push(row);
+    }
+    out
+}
+
+/// The action digest of a snapshot: the key and every dependency hash. Two
+/// runs with one digest do the same work.
+fn fingerprint(key: str, snap: [[Dep]]) -> str {
+    let parts: [str] = [];
+    for g in snap { for d in g { parts.push(f"{d.key}={d.hash}"); } }
+    crypto::sha256(key + "|" + parts.join(","))
+}
+
+/// A trace holds at the current version when every key it recorded has the
+/// hash it recorded. The version range gives a short path: a key that last
+/// changed inside the range the trace already covers cannot have a new hash.
+fn trace_holds(st: Cluster, tr: Trace) -> bool {
+    for g in tr.groups {
+        for d in g {
+            if !fresh(st, d.key) { return false; }
+            if changed_at(st, d.key) <= tr.v_verified { continue; }
+            if hash_of(st, d.key) != d.hash { return false; }
+        }
+    }
+    true
+}
+
+/// A result made at version `v` may be used where the trace's range holds
+/// `v`: the check a page runs before it merges the output of an old job.
+fn in_range(tr: Trace, v: int) -> bool { tr.v_computed <= v && v <= tr.v_verified }
+
+// ── demand and depth ──────────────────────────────────────────────────
+
+/// The keys a task needs looked at now. A task with a trace also needs the
+/// trace's keys, one group at a time: group i+1 counts only when group i is
+/// fresh and unchanged, because a changed group means the next run may ask
+/// for other keys.
+fn wanted_deps(st: Cluster, t: Task) -> [str] {
+    let out = all_deps(t);
+    if t.state == "leased" { return out; }
+    match st.traces.get(t.key) {
+        null => {},
+        tr? => {
+            for g in tr.groups {
+                let settled = true;
+                for d in g {
+                    out.push(d.key);
+                    if !fresh(st, d.key) || hash_of(st, d.key) != d.hash { settled = false; }
+                }
+                if !settled { break; }
+            }
+        },
+    }
+    out
+}
+
+/// The tasks some waiter still needs, directly or through a dependant.
+#[scans]
+fn demanded(st: Cluster) -> {bool} {
+    let seen: {bool} = dict::new();
+    let stack: [str] = [];
+    for k in st.tasks.keys().sorted() {
+        if st.tasks[k]!.waiters.len() > 0 { stack.push(k); }
+    }
+    while stack.len() > 0 {
+        let k = stack.pop()!;
+        if seen.contains_key(k) { continue; }
+        match st.tasks.get(k) {
+            null => {},
+            t? => {
+                seen[k] = true;
+                for d in wanted_deps(st, t) { if !seen.contains_key(d) { stack.push(d); } }
+            },
+        }
+    }
+    seen
+}
+
+/// How many callers hold a key up: its waiters and the demanded tasks that
+/// depend on it. The work stops when this reaches zero.
+fn refs(st: Cluster, key: str) -> int {
+    let n = match st.tasks.get(key) { null => 0, t? => t.waiters.len() };
+    let live = demanded(st);
+    for k in live.keys() {
+        if k != key && all_deps(st.tasks[k]!).contains(key) { n += 1; }
+    }
+    n
+}
+
+/// The length of the longest path from a key down to an input. An input has
+/// depth 0. -1 names a cycle.
+fn depth_of(st: Cluster, key: str, memo: {int}, path: [str]) -> int {
+    match memo.get(key) { d? => { return d; }, null => {} }
+    match st.tasks.get(key) {
+        null => { memo[key] = 0; 0 },
+        t? => {
+            if path.contains(key) { return -1; }
+            path.push(key);
+            let deepest = 0;
+            for d in all_deps(t) {
+                let dd = depth_of(st, d, memo, path);
+                if dd < 0 { path.pop(); return -1; }
+                if dd + 1 > deepest { deepest = dd + 1; }
+            }
+            path.pop();
+            memo[key] = deepest;
+            deepest
+        },
+    }
+}
+
+/// The demanded keys in check order: by depth, then by name. Keys of one
+/// depth do not depend on each other, so each depth is an antichain: the
+/// scheduler may check or run all of it at once.
+#[scans]
+fn check_order(st: Cluster) -> [str] {
+    let live = demanded(st);
+    let memo: {int} = dict::new();
+    let rows: [str] = [];
+    for k in live.keys() {
+        let d = depth_of(st, k, memo, []);
+        let dd = if d < 0 { 0 } else { d };
+        rows.push(f"{100000 + dd}|{k}");
+    }
+    let out: [str] = [];
+    for r in rows.sorted() { out.push(r.split_once("|")!.1); }
+    out
+}
+
+/// The demanded keys grouped by depth: the antichains, lowest first.
+fn antichains(st: Cluster) -> [[str]] {
+    let memo: {int} = dict::new();
+    let out: [[str]] = [];
+    let at = -1;
+    for k in check_order(st) {
+        let d = depth_of(st, k, memo, []);
+        if d != at { out.push([]); at = d; }
+        out[out.len() - 1].push(k);
+    }
+    out
+}
+
+// ── nodes ─────────────────────────────────────────────────────────────
+
+fn free_slots(n: Node) -> int { n.slots - n.running.len() - n.stopping.len() }
+
+#[scans]
+fn takes(n: Node, needs: [str], class: str) -> bool {
+    n.state == "joined" && has_all(n.caps, needs) && (class == "interactive" || !n.foreground)
+}
+
+/// The ms a run takes on a node, from the runs that ended there. 0 when
+/// none has: the scheduler then tries the node to find out.
+fn est_ms(n: Node) -> int {
+    if n.done_n == 0 { 0 } else { n.done_ms ~/ n.done_n }
+}
+
+fn release_slot(st: Cluster, node: str, key: str) {
+    match st.nodes.get(node) {
+        null => {},
+        n? => { n.running = without(n.running, key); n.stopping = without(n.stopping, key); },
+    }
+}
+
+/// Take a leased task back. The old holder is told to stop, and the key
+/// fills its slot until it confirms.
+fn unlease(st: Cluster, t: Task, reason: str, fx: [Effect]) {
+    fx.push(Effect::Stop { key: t.key, node: t.node, reason });
+    match st.nodes.get(t.node) {
+        null => {},
+        n? => {
+            n.running = without(n.running, t.key);
+            if n.state == "joined" || n.state == "draining" { n.stopping.push(t.key); }
+        },
+    }
+    note(st, f"stop {t.key} on {t.node}: {reason}");
+    t.state = "idle";
+    t.node = "";
+}
+
+// ── tasks ─────────────────────────────────────────────────────────────
+
+fn notify(t: Task, state: str, fx: [Effect]) {
+    for w in t.waiters {
+        fx.push(Effect::Notify { waiter: w, key: t.key, state, result: t.result, via: t.via });
+    }
+    t.waiters = [];
+}
+
+#[scans]
+fn fail(st: Cluster, t: Task, why: str) {
+    t.state = "failed";
+    t.failed_fp = fingerprint(t.key, snapshot(st, t));
+    t.verified_at = st.version;
+    t.why = why;
+    t.via = "failed";
+    note(st, f"fail {t.key}: {why}");
+}
+
+/// Bring one demanded task as far as it goes without a run. True when it
+/// changed.
+#[scans]
+fn settle(st: Cluster, t: Task, fx: [Effect]) -> bool {
+    if t.state == "leased" {
+        // a run on an old snapshot is stale once a key it read is fresh
+        // again with another hash
+        for g in t.snap {
+            for d in g {
+                if fresh(st, d.key) && hash_of(st, d.key) != d.hash {
+                    unlease(st, t, f"{d.key} changed", fx);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if t.state == "done" && t.verified_at == st.version {
+        if t.waiters.len() > 0 { notify(t, "done", fx); return true; }
+        return false;
+    }
+    if t.state == "failed" && t.verified_at == st.version {
+        if t.waiters.len() > 0 { notify(t, "failed", fx); return true; }
+        return false;
+    }
+    for d in all_deps(t) {
+        if !known(st, d) { fail(st, t, f"no input and no rule is named {d}"); return true; }
+        if failed_now(st, d) { fail(st, t, f"{d} failed"); return true; }
+    }
+    // the recorded trace first: it may hold with no declared key fresh yet
+    // looked at, because `fresh` is part of `trace_holds`
+    match st.traces.get(t.key) {
+        null => {},
+        tr? => {
+            if trace_holds(st, tr) {
+                t.state = "done";
+                t.result = tr.result;
+                t.verified_at = st.version;
+                tr.v_verified = st.version;
+                t.via = "verified";
+                note(st, f"verified {t.key} for v{tr.v_computed}..v{tr.v_verified}");
+                return true;
+            }
+        },
+    }
+    for d in all_deps(t) {
+        if !fresh(st, d) {
+            if t.state == "ready" { t.state = "idle"; return true; }
+            return false;
+        }
+    }
+    let snap = snapshot(st, t);
+    let fp = fingerprint(t.key, snap);
+    if t.state == "failed" {
+        if t.failed_fp == fp { t.verified_at = st.version; return true; }
+        t.state = "idle";
+        t.attempt = 0;
+    }
+    // a constructive trace: another run already made this action's result
+    match st.constructive.get(fp) {
+        null => {},
+        h? => {
+            if st.cas.contains_key(h) {
+                if t.result != h { t.changed_at = st.version; }
+                t.result = h;
+                t.state = "done";
+                t.verified_at = st.version;
+                t.via = "constructed";
+                st.traces[t.key] = Trace { key: t.key, groups: snap, result: h, v_computed: st.version, v_verified: st.version };
+                fx.push(Effect::Fetch { key: t.key, hash: h });
+                note(st, f"constructed {t.key} from {h}");
+                return true;
+            }
+        },
+    }
+    if t.state != "ready" { t.state = "ready"; return true; }
+    false
+}
+
+/// Give each ready task a node with a free slot. Interactive work goes
+/// first. Among the free nodes that have what the task needs, the one
+/// whose runs end soonest wins (`est_ms`), then the emptier one, then the
+/// name. A node with no finished run counts as instant, so it is tried.
+///
+/// The rule never leaves a free node idle while a task it could take is
+/// ready. A first version let a task wait for a busy node that looked
+/// faster. That is only right when all tasks take about the same time:
+/// on a cluster with one 0.5 s run on node A and four 45 s runs on node B,
+/// A looked ninety times faster, and two tasks waited for A while B stood
+/// free.
+#[scans]
+fn place(st: Cluster, order: [str], fx: [Effect]) -> bool {
+    let changed = false;
+    for pass in ["interactive", "background"] {
+        for k in order {
+            let t = st.tasks[k]!;
+            if t.state != "ready" || t.class != pass { continue; }
+            let best = "";
+            let best_est = 0;
+            let best_load = 0;
+            for id in st.nodes.keys().sorted() {
+                let n = st.nodes[id]!;
+                if !takes(n, t.needs, t.class) || n.slots <= 0 { continue; }
+                let busy = n.running.len() + n.stopping.len();
+                if busy >= n.slots { continue; }
+                let est = est_ms(n);
+                let load = busy * 1000 ~/ n.slots;
+                if best == "" || est < best_est || (est == best_est && load < best_load) {
+                    best = id;
+                    best_est = est;
+                    best_load = load;
+                }
+            }
+            if best == "" { continue; }
+            let n = st.nodes[best]!;
+            n.running.push(k);
+            t.state = "leased";
+            t.node = best;
+            t.lease_until = st.now + st.lease_ms;
+            t.leased_version = st.version;
+            t.leased_at = st.now;
+            t.snap = snapshot(st, t);
+            t.runs += 1;
+            fx.push(Effect::Run { key: k, node: best, cmd: t.cmd, until: t.lease_until, version: st.version, attempt: t.attempt });
+            note(st, f"run {k} on {best}");
+            changed = true;
+        }
+    }
+    changed
+}
+
+// ── services ──────────────────────────────────────────────────────────
+
+#[scans]
+fn hosted(st: Cluster, node: str) -> int {
+    let n = 0;
+    for name in st.services.keys() { if st.services[name]!.on.contains(node) { n += 1; } }
+    n
+}
+
+/// The node for one more copy of a service: one that does not hold a copy
+/// yet, with the fewest services, by name on a tie.
+#[scans]
+fn pick_host(st: Cluster, s: Service) -> str {
+    let best = "";
+    let best_n = 0;
+    for id in st.nodes.keys().sorted() {
+        let n = st.nodes[id]!;
+        if n.state != "joined" || !has_all(n.caps, s.needs) || s.on.contains(id) { continue; }
+        let h = hosted(st, id);
+        if best == "" || h < best_n { best = id; best_n = h; }
+    }
+    best
+}
+
+fn node_state(st: Cluster, id: str) -> str {
+    match st.nodes.get(id) { null => "left", n? => n.state }
+}
+
+/// Move one service toward its declared shape.
+#[scans]
+fn reconcile(st: Cluster, s: Service, fx: [Effect]) -> bool {
+    let changed = false;
+    // a copy on a lost node is gone; fence it in case the node comes back
+    for id in s.on {
+        let state = node_state(st, id);
+        if state == "lost" || state == "left" {
+            s.on = without(s.on, id);
+            s.ready = without(s.ready, id);
+            fx.push(Effect::Halt { service: s.name, node: id, reason: f"node {state}" });
+            note(st, f"service {s.name} lost its copy on {id}");
+            changed = true;
+        }
+    }
+    let staying: [str] = [];
+    let leaving: [str] = [];
+    for id in s.on {
+        if node_state(st, id) == "joined" { staying.push(id); } else { leaving.push(id); }
+    }
+    // start what is missing, counting only the copies that stay
+    let have = staying.len();
+    while have < s.replicas {
+        let id = pick_host(st, s);
+        if id == "" { break; }
+        s.on.push(id);
+        have += 1;
+        fx.push(Effect::Start { service: s.name, node: id, cmd: s.cmd, port: s.port, generation: s.generation });
+        note(st, f"start {s.name} on {id}");
+        changed = true;
+    }
+    // a copy on a draining node goes once enough others answer
+    let ready_staying = 0;
+    for id in staying { if s.ready.contains(id) { ready_staying += 1; } }
+    for id in leaving {
+        if ready_staying >= s.replicas {
+            s.on = without(s.on, id);
+            s.ready = without(s.ready, id);
+            fx.push(Effect::Halt { service: s.name, node: id, reason: "node draining" });
+            note(st, f"halt {s.name} on {id}: drained");
+            changed = true;
+        }
+    }
+    // too many: the last by name goes first
+    let extra = staying.sorted();
+    while extra.len() > s.replicas {
+        let id = extra.pop()!;
+        s.on = without(s.on, id);
+        s.ready = without(s.ready, id);
+        fx.push(Effect::Halt { service: s.name, node: id, reason: "scaled down" });
+        changed = true;
+    }
+    let ready = s.ready.sorted();
+    if ready.join(",") != s.routed.join(",") {
+        s.routed = ready;
+        fx.push(Effect::Route { service: s.name, nodes: ready });
+        changed = true;
+    }
+    changed
+}
+
+// ── the scheduler ─────────────────────────────────────────────────────
+
+/// Run the rules until nothing more follows from the state. Every event
+/// ends here.
+fn schedule(st: Cluster, fx: [Effect]) {
+    let rounds = 0;
+    while rounds < 10000 {
+        rounds += 1;
+        let changed = false;
+        let live = demanded(st);
+        // work nobody waits for stops: the count reached zero
+        for k in st.tasks.keys().sorted() {
+            let t = st.tasks[k]!;
+            if t.state == "leased" && !live.contains_key(k) {
+                unlease(st, t, "no caller wants it", fx);
+                changed = true;
+            }
+            if t.state == "ready" && !live.contains_key(k) { t.state = "idle"; changed = true; }
+        }
+        // background work leaves a node whose person is at the keyboard
+        for id in st.nodes.keys().sorted() {
+            let n = st.nodes[id]!;
+            if !n.foreground { continue; }
+            for k in n.running {
+                let t = st.tasks[k]!;
+                if t.class == "background" && t.state == "leased" {
+                    unlease(st, t, "the node is in interactive use", fx);
+                    changed = true;
+                }
+            }
+        }
+        let order = check_order(st);
+        let memo: {int} = dict::new();
+        for k in order {
+            let t = st.tasks[k]!;
+            if depth_of(st, k, memo, []) < 0 && t.state != "failed" {
+                fail(st, t, "the rule depends on itself");
+                changed = true;
+                continue;
+            }
+            if settle(st, t, fx) { changed = true; }
+        }
+        // a settle may end a caller's wait and so the demand for other
+        // keys: place only from a demand that is still true
+        if changed { continue; }
+        if place(st, order, fx) { changed = true; }
+        for name in st.services.keys().sorted() {
+            if reconcile(st, st.services[name]!, fx) { changed = true; }
+        }
+        // a draining node that holds nothing may go
+        for id in st.nodes.keys().sorted() {
+            let n = st.nodes[id]!;
+            if n.state == "draining" && n.running.len() == 0 && n.stopping.len() == 0 && hosted(st, id) == 0 {
+                n.state = "left";
+                fx.push(Effect::Gone { node: id });
+                note(st, f"node {id} drained");
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+}
+
+/// A node went silent or left: its tasks go back in the queue and its lease
+/// ends. `penalty` counts the loss as a failed attempt.
+#[scans]
+fn drop_node(st: Cluster, n: Node, state: str, penalty: bool, fx: [Effect]) {
+    for k in n.running {
+        let t = st.tasks[k]!;
+        if t.state != "leased" || t.node != n.id { continue; }
+        fx.push(Effect::Stop { key: k, node: n.id, reason: f"node {state}" });
+        t.node = "";
+        if penalty { t.attempt += 1; }
+        if t.attempt >= st.max_attempts {
+            fail(st, t, f"{t.attempt} runs lost their node");
+        } else {
+            t.state = "idle";
+        }
+    }
+    n.running = [];
+    n.stopping = [];
+    n.state = state;
+    n.foreground = false;
+    note(st, f"node {n.id} {state}");
+}
+
+fn set_input(st: Cluster, key: str, hash: str) {
+    let old = st.inputs.get(key) ?? "";
+    if old == hash && st.inputs.contains_key(key) { return; }
+    st.version += 1;
+    st.inputs[key] = hash;
+    st.input_changed[key] = st.version;
+}
+
+fn new_task(key: str, cmd: str, deps: [str], needs: [str], class: str) -> Task {
+    Task {
+        key, cmd, deps, dyn: [], needs, class, state: "idle", waiters: [], node: "",
+        lease_until: 0, leased_version: 0, leased_at: 0, snap: [], attempt: 0, result: "",
+        changed_at: 0, verified_at: -1, via: "", failed_fp: "", why: "", runs: 0,
+    }
+}
+
+/// The whole transition function. It changes `st` in place and returns it
+/// with the effects, so a caller may write `let (st, fx) = step(st, ev)`.
+#[scans]
+fn step(st: Cluster, ev: Event) -> (Cluster, [Effect]) {
+    let fx: [Effect] = [];
+    match ev {
+        Event::Tick { now } => {
+            if now > st.now { st.now = now; }
+            for id in st.nodes.keys().sorted() {
+                let n = st.nodes[id]!;
+                if (n.state == "joined" || n.state == "draining") && n.lease_until < st.now {
+                    drop_node(st, n, "lost", true, fx);
+                }
+            }
+        },
+        Event::Join { node, caps, slots, ticket } => {
+            let problem = ticket_problem(st, node, ticket);
+            if problem != "" {
+                fx.push(Effect::Reject { node, reason: problem });
+                note(st, f"reject {node}: {problem}");
+            } else {
+                let until = st.now + st.lease_ms;
+                match st.nodes.get(node) {
+                    null => {
+                        st.nodes[node] = Node { id: node, caps, slots, state: "joined", lease_until: until, foreground: false, running: [], stopping: [], joined_at: st.now, done_n: 0, done_ms: 0 };
+                    },
+                    n? => {
+                        // a node that was away comes back empty: the Reject
+                        // it got told it to stop everything first
+                        if n.state != "joined" { n.running = []; n.stopping = []; n.joined_at = st.now; }
+                        n.caps = caps;
+                        n.slots = slots;
+                        n.state = "joined";
+                        n.lease_until = until;
+                    },
+                }
+                fx.push(Effect::Admit { node, until });
+                note(st, f"join {node} [{caps.join(" ")}] x{slots}");
+            }
+        },
+        Event::Heartbeat { node, now, foreground } => {
+            if now > st.now { st.now = now; }
+            let state = node_state(st, node);
+            if state != "joined" && state != "draining" {
+                fx.push(Effect::Reject { node, reason: "the lease ended: stop your work and join again" });
+            } else {
+                let n = st.nodes[node]!;
+                n.lease_until = st.now + st.lease_ms;
+                if n.foreground != foreground {
+                    n.foreground = foreground;
+                    note(st, f"node {node} foreground={foreground}");
+                }
+                for k in n.running {
+                    let t = st.tasks[k]!;
+                    if t.state == "leased" && t.node == node { t.lease_until = n.lease_until; }
+                }
+            }
+        },
+        Event::Drain { node } => {
+            match st.nodes.get(node) {
+                null => {},
+                n? => { if n.state == "joined" { n.state = "draining"; note(st, f"drain {node}"); } },
+            }
+        },
+        Event::Leave { node } => {
+            match st.nodes.get(node) {
+                null => {},
+                n? => { if n.state != "left" { drop_node(st, n, "left", false, fx); } },
+            }
+        },
+        Event::Input { key, hash } => { set_input(st, key, hash); },
+        Event::Declare { key, cmd, deps, needs, class } => {
+            // the rule text is an input of its own key, so a changed rule
+            // rebuilds the key (self-tracking)
+            set_input(st, rule_key(key), crypto::sha256(cmd));
+            match st.tasks.get(key) {
+                null => { st.tasks[key] = new_task(key, cmd, deps, needs, class); },
+                t? => {
+                    t.cmd = cmd;
+                    if t.deps.join("\n") != deps.join("\n") { t.dyn = []; }
+                    t.deps = deps;
+                    t.needs = needs;
+                    t.class = class;
+                },
+            }
+        },
+        Event::Want { waiter, key } => {
+            match st.tasks.get(key) {
+                null => {
+                    fx.push(Effect::Notify { waiter, key, state: "failed", result: "", via: "no rule" });
+                },
+                t? => {
+                    if !t.waiters.contains(waiter) { t.waiters.push(waiter); }
+                    if t.state == "leased" {
+                        st.attached += 1;
+                        fx.push(Effect::Attach { waiter, key, node: t.node });
+                        note(st, f"attach {waiter} to {key} on {t.node}");
+                    }
+                },
+            }
+        },
+        Event::Cancel { waiter, key } => {
+            match st.tasks.get(key) {
+                null => {},
+                t? => {
+                    if t.waiters.contains(waiter) {
+                        t.waiters = without(t.waiters, waiter);
+                        fx.push(Effect::Notify { waiter, key, state: "cancelled", result: "", via: "" });
+                        note(st, f"cancel {waiter} on {key}");
+                    }
+                },
+            }
+        },
+        Event::Blocked { key, node, needs } => {
+            release_slot(st, node, key);
+            match st.tasks.get(key) {
+                null => {},
+                t? => {
+                    if t.state == "leased" && t.node == node {
+                        t.dyn.push(needs);
+                        t.state = "idle";
+                        t.node = "";
+                        note(st, f"{key} needs {needs.join(" ")}: it starts again after them");
+                    }
+                },
+            }
+        },
+        Event::Done { key, node, ok, result, read } => {
+            release_slot(st, node, key);
+            match st.tasks.get(key) {
+                null => {},
+                t? => {
+                    if t.state == "leased" && t.node == node {
+                        // every run that ends tells how fast its node is
+                        match st.nodes.get(node) {
+                            null => {},
+                            n? => { n.done_n += 1; n.done_ms += st.now - t.leased_at; },
+                        }
+                    }
+                    if t.state != "leased" || t.node != node {
+                        note(st, f"late result for {key} from {node}: dropped");
+                    } else if !ok {
+                        t.state = "failed";
+                        t.failed_fp = fingerprint(key, t.snap);
+                        t.verified_at = t.leased_version;
+                        t.why = if result != "" { result } else { "the run failed" };
+                        t.via = "failed";
+                        t.node = "";
+                        note(st, f"failed {key} on {node}");
+                    } else {
+                        let groups = t.snap;
+                        for g in read {
+                            // a key the run read and nobody declared becomes
+                            // a tracked input at the hash the run saw
+                            for d in g { if !known(st, d.key) { st.inputs[d.key] = d.hash; st.input_changed[d.key] = t.leased_version; } }
+                            groups.push(g);
+                        }
+                        // early cutoff: an equal result is no change for
+                        // the keys above
+                        if t.result != result { t.changed_at = st.version; }
+                        t.result = result;
+                        t.state = "done";
+                        t.verified_at = t.leased_version;
+                        t.via = "ran";
+                        t.node = "";
+                        t.attempt = 0;
+                        st.traces[key] = Trace { key, groups, result, v_computed: t.leased_version, v_verified: t.leased_version };
+                        st.constructive[fingerprint(key, t.snap)] = result;
+                        st.cas[result] = true;
+                        note(st, f"done {key} on {node} = {result}");
+                    }
+                },
+            }
+        },
+        Event::Stopped { key, node } => { release_slot(st, node, key); },
+        Event::Evict { hash } => { st.cas.remove(hash); },
+        Event::Apply { name, cmd, needs, replicas, port } => {
+            match st.services.get(name) {
+                null => {
+                    st.services[name] = Service { name, cmd, needs, replicas, port, generation: 1, on: [], ready: [], routed: [] };
+                },
+                s? => {
+                    if s.cmd != cmd || s.port != port {
+                        // a new program: every copy starts again
+                        s.generation += 1;
+                        for id in s.on { fx.push(Effect::Halt { service: name, node: id, reason: "new generation" }); }
+                        s.on = [];
+                        s.ready = [];
+                    }
+                    s.cmd = cmd;
+                    s.port = port;
+                    s.needs = needs;
+                    s.replicas = replicas;
+                },
+            }
+        },
+        Event::Remove { name } => {
+            match st.services.get(name) {
+                null => {},
+                s? => {
+                    for id in s.on { fx.push(Effect::Halt { service: name, node: id, reason: "removed" }); }
+                    fx.push(Effect::Route { service: name, nodes: [] });
+                    st.services.remove(name);
+                },
+            }
+        },
+        Event::SvcUp { name, node } => {
+            match st.services.get(name) {
+                null => {},
+                s? => { if s.on.contains(node) && !s.ready.contains(node) { s.ready.push(node); } },
+            }
+        },
+        Event::SvcDown { name, node } => {
+            match st.services.get(name) {
+                null => {},
+                s? => {
+                    // the copy died on a live node: forget it, and the
+                    // reconciler starts one again
+                    s.on = without(s.on, node);
+                    s.ready = without(s.ready, node);
+                },
+            }
+        },
+    }
+    schedule(st, fx);
+    (st, fx)
+}
+
+// ── reading the state ─────────────────────────────────────────────────
+
+fn fx_line(e: Effect) -> str {
+    match e {
+        Effect::Admit { node, .. } => f"admit {node}",
+        Effect::Reject { node, reason } => f"reject {node}: {reason}",
+        Effect::Run { key, node, attempt, .. } => f"run {key} on {node} #{attempt}",
+        Effect::Stop { key, node, reason } => f"stop {key} on {node}: {reason}",
+        Effect::Attach { waiter, key, node } => f"attach {waiter} to {key} on {node}",
+        Effect::Fetch { key, hash } => f"fetch {key} = {hash}",
+        Effect::Notify { waiter, key, state, via, .. } => f"notify {waiter}: {key} {state} {via}".trim(),
+        Effect::Start { service, node, generation, .. } => f"start {service} on {node} g{generation}",
+        Effect::Halt { service, node, reason } => f"halt {service} on {node}: {reason}",
+        Effect::Route { service, nodes } => f"route {service} -> {nodes.join(",")}",
+        Effect::Gone { node } => f"gone {node}",
+    }
+}
+
+fn fx_lines(fx: [Effect]) -> [str] {
+    let out: [str] = [];
+    for e in fx { out.push(fx_line(e)); }
+    out
+}
+
+/// One line for each node, task and service, in name order.
+fn status(st: Cluster) -> [str] {
+    let out = [f"cluster {st.id} at {st.now} ms, version {st.version}"];
+    for id in st.nodes.keys().sorted() {
+        let n = st.nodes[id]!;
+        let fg = if n.foreground { " foreground" } else { "" };
+        out.push(f"node {id} {n.state}{fg} [{n.caps.join(" ")}] {n.running.len()}/{n.slots} busy, lease to {n.lease_until}");
+    }
+    for k in st.tasks.keys().sorted() {
+        let t = st.tasks[k]!;
+        let on = if t.node != "" { f" on {t.node}" } else { "" };
+        let why = if t.why != "" && t.state == "failed" { f": {t.why}" } else { "" };
+        out.push(f"task {k} {t.state}{on} via={t.via} runs={t.runs} waiters={t.waiters.len()}{why}");
+    }
+    for name in st.services.keys().sorted() {
+        let s = st.services[name]!;
+        out.push(f"service {name} g{s.generation} {s.ready.len()}/{s.replicas} ready on [{s.on.sorted().join(" ")}]");
+    }
+    out
+}
+
+/// A hash of everything the scheduler decides from. Two cores fed the same
+/// events have the same digest.
+fn digest(st: Cluster) -> str {
+    let parts = status(st);
+    for k in st.inputs.keys().sorted() { parts.push(f"in {k}={st.inputs[k]!}@{st.input_changed[k] ?? 0}"); }
+    for k in st.traces.keys().sorted() {
+        let tr = st.traces[k]!;
+        parts.push(f"trace {k}={tr.result} v{tr.v_computed}..v{tr.v_verified} {fingerprint(k, tr.groups)}");
+    }
+    for k in st.tasks.keys().sorted() {
+        let t = st.tasks[k]!;
+        parts.push(f"t {k} {t.result} c{t.changed_at} v{t.verified_at} a{t.attempt} [{t.waiters.join(",")}]");
+    }
+    for k in st.constructive.keys().sorted() { parts.push(f"ct {k}={st.constructive[k]!}"); }
+    crypto::sha256(parts.join("\n"))
+}
+
+// ── a world in virtual time ───────────────────────────────────────────
+//
+// `World` performs the effects of a core with no process and no clock: a
+// `Run` ends `cost` ms later with a result that depends only on what the
+// task read, so two runs of one action agree. The tests and the pages use
+// it; the shells replace it with real processes.
+
+struct Pending { at: int, key: str, node: str }
+
+struct World {
+    st: Cluster,
+    pending: [Pending],
+    /// ms a run of a key takes (100 when the key has no entry)
+    costs: {int},
+    /// a fixed result for a key, to show early cutoff
+    outs: {str},
+    /// keys whose run fails
+    broken: {bool},
+    /// nodes that still send heartbeats
+    alive: {bool},
+    /// how slow a node is, in percent of the cost (100 when it has no entry)
+    slow: {int},
+    trail: [str],
+    peak: int,
+    by_node: {int},
+}
+
+fn new_world(st: Cluster) -> World {
+    World { st, pending: [], costs: dict::new(), outs: dict::new(), broken: dict::new(), alive: dict::new(), slow: dict::new(), trail: [], peak: 0, by_node: dict::new() }
+}
+
+fn absorb(w: World, fx: [Effect]) {
+    for e in fx {
+        w.trail.push(f"{w.st.now} {fx_line(e)}");
+        match e {
+            Effect::Run { key, node, .. } => {
+                w.pending.push(Pending { at: w.st.now + (w.costs.get(key) ?? 100) * (w.slow.get(node) ?? 100) ~/ 100, key, node });
+                w.by_node[node] = (w.by_node.get(node) ?? 0) + 1;
+                if w.pending.len() > w.peak { w.peak = w.pending.len(); }
+            },
+            Effect::Stop { key, node, .. } => {
+                let keep: [Pending] = [];
+                let was = false;
+                for p in w.pending { if p.key == key && p.node == node { was = true; } else { keep.push(p); } }
+                w.pending = keep;
+                if was && (w.alive.get(node) ?? false) { feed(w, Event::Stopped { key, node }); }
+            },
+            Effect::Admit { node, .. } => { w.alive[node] = true; },
+            Effect::Start { service, node, .. } => {
+                if w.alive.get(node) ?? false { feed(w, Event::SvcUp { name: service, node }); }
+            },
+            _ => {},
+        }
+    }
+}
+
+#[scans]
+fn feed(w: World, ev: Event) {
+    let (_st, fx) = step(w.st, ev);
+    absorb(w, fx);
+}
+
+/// Move time to `now`: live nodes send a heartbeat, then the core ticks.
+fn advance(w: World, now: int) {
+    for id in w.alive.keys().sorted() {
+        if w.alive[id]! { feed(w, Event::Heartbeat { node: id, now, foreground: w.st.nodes[id]!.foreground }); }
+    }
+    feed(w, Event::Tick { now });
+}
+
+/// Finish the earliest pending run. False when none is pending.
+#[scans]
+fn finish_next(w: World) -> bool {
+    if w.pending.len() == 0 { return false; }
+    let best = 0;
+    for i in 0..w.pending.len() {
+        let p = w.pending[i];
+        let b = w.pending[best];
+        if p.at < b.at || (p.at == b.at && p.key < b.key) { best = i; }
+    }
+    let p = w.pending[best];
+    w.pending.remove(best);
+    if !(w.alive.get(p.node) ?? false) {
+        // the node died with the run: nothing reports. Time passes until
+        // its lease ends, and the core takes the task back.
+        let until = w.st.nodes[p.node]!.lease_until + 1;
+        if until > w.st.now { advance(w, until); }
+        return true;
+    }
+    if p.at > w.st.now { advance(w, p.at); }
+    let t = w.st.tasks[p.key]!;
+    if t.state != "leased" || t.node != p.node { return true; }
+    let result = w.outs.get(p.key) ?? crypto::sha256("out|" + fingerprint(p.key, t.snap)).slice(0, 12);
+    feed(w, Event::Done { key: p.key, node: p.node, ok: !(w.broken.get(p.key) ?? false), result, read: [] });
+    true
+}
+
+/// Run until no run is pending. Returns the time it took.
+fn settle_world(w: World) -> int {
+    let start = w.st.now;
+    let guard = 0;
+    while finish_next(w) && guard < 100000 { guard += 1; }
+    w.st.now - start
+}
+
+fn count_lines(lines: [str], part: str) -> int {
+    let n = 0;
+    for l in lines { if l.contains(part) { n += 1; } }
+    n
+}

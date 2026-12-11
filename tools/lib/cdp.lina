@@ -1,0 +1,722 @@
+/// tools/lib/cdp.lina — a Chrome DevTools Protocol client in pure Lina.
+///
+/// It launches headless Chrome (or attaches to one already running), opens
+/// the page target's WebSocket with `std::ws`, and sends CDP commands one at
+/// a time. Each call blocks until Chrome answers. Events that arrive while a
+/// call waits are handled on the way: uncaught exceptions, console errors and
+/// `Log` errors are kept on the `Cdp` value, a JavaScript dialog is accepted,
+/// and a screencast frame is acknowledged.
+///
+/// Include it with a path relative to your script (`lina run` resolves it):
+///
+///     use "../../../tools/lib/cdp";   // from host/web/e2e/
+///
+///     let c = cdp_launch(CdpOpts::default())?;
+///     cdp_navigate(c, "http://127.0.0.1:5199/")?;
+///     let title = (cdp_eval(c, "document.title")?).str_or("");
+///     cdp_close(c);
+///
+/// The app-level driver (`boot`, `open_page`, `click_query`, ...) is
+/// `host/web/e2e/drive.lina`, which includes this file.
+///
+/// Environment, as `host/web/e2e/drive.js` reads it:
+///   LITERATE_E2E_CHROME     the full Chrome binary
+///   LITERATE_E2E_SHELL_BIN  the chrome-headless-shell binary
+///   LITERATE_E2E_SHELL      `1` selects the shell, `0` forces full Chrome
+///   LIT_E2E_CDP_LOG         `1` prints every CDP command to stderr
+
+use std::fs;
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+use std::ws;
+use std::ws::WsConn;
+
+/// How to start Chrome. `CdpOpts::default()` is a fresh headless full Chrome.
+struct CdpOpts {
+    /// chrome-headless-shell instead of full Chrome: one ~75 MB process, no WebGPU.
+    shell: bool,
+    headless: bool,
+    /// Extra Chrome command-line flags.
+    args: [str],
+    /// A profile dir to keep between runs; "" makes a temp one, deleted on close.
+    profile: str,
+    /// Attach to a Chrome already listening on this debugging port instead of
+    /// launching one (0: launch).
+    attach_port: int,
+    /// A Chrome binary to launch instead of the one `cdp_find_chrome` picks ("").
+    chrome: str,
+}
+
+impl CdpOpts {
+    fn default() -> CdpOpts {
+        CdpOpts { shell: false, headless: true, args: [], profile: "", attach_port: 0, chrome: "" }
+    }
+}
+
+/// One CDP session on one page target.
+struct Cdp {
+    conn: WsConn,
+    /// The browser's debugging port.
+    port: int,
+    /// Chrome's pid when this session launched it, else 0.
+    pid: int,
+    /// The temp profile dir to delete on close ("" when kept or attached).
+    profile: str,
+    next_id: int,
+    /// Every uncaught exception, console.error and Log error, in order.
+    console_errors: [str],
+    /// Uncaught exceptions only, with the time each arrived (`time::now_ms`).
+    exceptions: [str],
+    exception_at: [int],
+    /// Main-frame navigations seen (a reload nobody asked for shows here).
+    main_navs: int,
+    /// Recent events nobody claimed yet, for `cdp_wait_event` and
+    /// `cdp_take_events` (the oldest go past `events_cap`).
+    events: [Value],
+    /// How many unclaimed events to keep (256). A script that reads every
+    /// `Network.*` event raises it and drains with `cdp_take_events`.
+    events_cap: int,
+    log: bool,
+}
+
+// ── Small helpers ─────────────────────────────────────────────────────────────
+
+/// `s` as a JavaScript (and JSON) string literal, quotes included.
+fn js_str(s: str) -> str {
+    parse::to_json(Value::String(s)) absolve |_| "\"\""
+}
+
+/// The first `n` characters of `s`.
+fn cdp_short(s: str, n: int) -> str {
+    if s.len() <= n { s } else { s.slice(0, n) + "…" }
+}
+
+fn cdp_obj() -> {Value} {
+    let d: {Value} = dict::new();
+    d
+}
+
+fn vnum(n: int) -> Value { Value::Number(n.to_float()) }
+fn vstr(s: str) -> Value { Value::String(s) }
+fn vbool(b: bool) -> Value { Value::Bool(b) }
+
+/// The newest `prefix*` entry name in `dir`, by the number after the prefix.
+fn cdp_newest(dir: str, prefix: str) -> str {
+    let names = fs::list_dir(dir) absolve |_| [];
+    let best = "";
+    let best_n = -1;
+    for full in names {
+        let parts = full.split("/");
+        let name = parts[parts.len() - 1];
+        if !name.starts_with(prefix) { continue; }
+        let n = name.slice_from(prefix.len()).to_int() ?? -1;
+        if n > best_n {
+            best_n = n;
+            best = name;
+        }
+    }
+    best
+}
+
+fn cdp_home() -> str {
+    sys::env("HOME") ?? "/tmp"
+}
+
+fn cdp_playwright_cache() -> str {
+    match sys::env("PLAYWRIGHT_BROWSERS_PATH") {
+        null => {
+            if sys::os() == "macos" {
+                cdp_home() + "/Library/Caches/ms-playwright"
+            } else {
+                cdp_home() + "/.cache/ms-playwright"
+            }
+        }
+        p => p!,
+    }
+}
+
+/// The full Chrome binary: `LITERATE_E2E_CHROME`, else the newest Chrome for
+/// Testing in Playwright's cache, else the system Chrome.
+fn cdp_find_chrome() -> str! {
+    let env = sys::env("LITERATE_E2E_CHROME") ?? "";
+    if env != "" && fs::is_file(env) { return env; }
+    let cache = cdp_playwright_cache();
+    let d = cdp_newest(cache, "chromium-");
+    if d != "" {
+        let candidates = [
+            cache + "/" + d + "/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            cache + "/" + d + "/chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+            cache + "/" + d + "/chrome-linux64/chrome",
+            cache + "/" + d + "/chrome-linux/chrome",
+        ];
+        for c in candidates {
+            if fs::is_file(c) { return c; }
+        }
+    }
+    let system = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    if fs::is_file(system) {
+        sys::eprint(f"[cdp] no Chrome for Testing in {cache}: using {system}");
+        return system;
+    }
+    for c in ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"] {
+        if fs::is_file(c) { return c; }
+    }
+    raise t"cdp: no Chrome found; set LITERATE_E2E_CHROME";
+}
+
+/// chrome-headless-shell: `LITERATE_E2E_SHELL_BIN`, else the newest in Playwright's cache.
+fn cdp_find_shell() -> str! {
+    let env = sys::env("LITERATE_E2E_SHELL_BIN") ?? "";
+    if env != "" && fs::is_file(env) { return env; }
+    let cache = cdp_playwright_cache();
+    let d = cdp_newest(cache, "chromium_headless_shell-");
+    if d != "" {
+        let candidates = [
+            cache + "/" + d + "/chrome-headless-shell-mac-arm64/chrome-headless-shell",
+            cache + "/" + d + "/chrome-headless-shell-mac-x64/chrome-headless-shell",
+            cache + "/" + d + "/chrome-headless-shell-linux64/chrome-headless-shell",
+            cache + "/" + d + "/chrome-linux/headless_shell",
+        ];
+        for c in candidates {
+            if fs::is_file(c) { return c; }
+        }
+    }
+    raise t"cdp: no chrome-headless-shell found; set LITERATE_E2E_SHELL_BIN";
+}
+
+/// The `webSocketDebuggerUrl` of the first page target on `port`, or "".
+#[scans]
+fn cdp_page_ws_url(port: int) -> str {
+    let body = http::get_text(f"http://127.0.0.1:{port}/json/list", [], 2000) absolve |_| "";
+    if body == "" { return ""; }
+    let list = parse::from_json(body) absolve |_| Value::Null;
+    for t in list.as_array() ?? [] {
+        if t.get("type").str_or("") == "page" {
+            return t.get("webSocketDebuggerUrl").str_or("");
+        }
+    }
+    ""
+}
+
+// ── Launch, attach, close ─────────────────────────────────────────────────────
+
+/// Starts Chrome as `opts` says (or attaches to `opts.attach_port`), connects to
+/// its page target, and enables the Runtime, Page and Log domains.
+fn cdp_launch(opts: CdpOpts) -> Cdp! {
+    let port = opts.attach_port;
+    let pid = 0;
+    let profile = "";
+    if port == 0 {
+        let env_shell = sys::env("LITERATE_E2E_SHELL") ?? "";
+        let shell = if env_shell == "0" { false } else if env_shell != "" { true } else { opts.shell };
+        let chrome = if opts.chrome != "" { opts.chrome } else if shell { cdp_find_shell()? } else { cdp_find_chrome()? };
+        let dir = opts.profile;
+        if dir == "" {
+            dir = fs::mkdtemp("literate-e2e-lina-")?;
+            profile = dir;
+        } else {
+            fs::make_dir(dir) absolve |_| {};
+            // A kept profile still holds the last run's port file.
+            fs::remove(dir + "/DevToolsActivePort") absolve |_| {};
+        }
+        let args: [str] = [];
+        if opts.headless {
+            args.push(if shell { "--headless" } else { "--headless=new" });
+        }
+        for a in [
+            "--no-first-run",
+            "--no-default-browser-check",
+            f"--user-data-dir={dir}",
+            "--remote-debugging-port=0",
+            // Throttled background timers kill relay keepalives (drive.js says why).
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--mute-audio",
+        ] {
+            args.push(a);
+        }
+        for a in opts.args { args.push(a); }
+        args.push("about:blank");
+        // Detached: Chrome runs as its own process group, which close() kills whole.
+        let spawn_opts = SpawnOpts::new().detached(true).stdin("ignore").stdout("ignore").stderr("ignore");
+        let ch = process::spawn(chrome, args, spawn_opts)?;
+        pid = ch.pid();
+        let port_file = dir + "/DevToolsActivePort";
+        // 30 s: a warm start takes 0.3 s, but a cold one on a box busy with
+        // a cargo build took more than 10 s (big-vps, load 30).
+        let tries = 0;
+        while port == 0 && tries < 600 {
+            time::sleep_ms(50);
+            tries += 1;
+            if fs::is_file(port_file) {
+                let first = (fs::read(port_file) absolve |_| "").split("\n")[0].trim();
+                port = first.to_int() ?? 0;
+            }
+        }
+        if port == 0 {
+            process::kill_pid(-pid, "SIGKILL") absolve |_| false;
+            raise t"cdp: chrome did not open a debugging port ({chrome})";
+        }
+    }
+    // The page target registers a beat after the port file appears.
+    let url = "";
+    let tries = 0;
+    while url == "" && tries < 100 {
+        url = cdp_page_ws_url(port);
+        if url == "" {
+            time::sleep_ms(50);
+            tries += 1;
+        }
+    }
+    if url == "" {
+        if pid != 0 { process::kill_pid(-pid, "SIGKILL") absolve |_| false; }
+        raise t"cdp: chrome on port {port} opened no page target";
+    }
+    let conn = ws::connect(url, 5000)?;
+    let c = Cdp {
+        conn,
+        port,
+        pid,
+        profile,
+        next_id: 0,
+        console_errors: [],
+        exceptions: [],
+        exception_at: [],
+        main_navs: 0,
+        events: [],
+        events_cap: 256,
+        log: (sys::env("LIT_E2E_CDP_LOG") ?? "") == "1",
+    };
+    cdp_send(c, "Runtime.enable", cdp_obj())?;
+    cdp_send(c, "Page.enable", cdp_obj())?;
+    cdp_send(c, "Log.enable", cdp_obj())?;
+    c
+}
+
+/// Closes the session: asks Chrome to quit, kills its process group, and
+/// deletes a temp profile. Never raises; call it on every exit path.
+fn cdp_close(c: Cdp) {
+    if c.pid != 0 {
+        cdp_send_timeout(c, "Browser.close", cdp_obj(), 2000) absolve |_| Value::Null;
+    }
+    ws::close(c.conn) absolve |_| {};
+    if c.pid != 0 {
+        process::kill_pid(-c.pid, "SIGKILL") absolve |_| false;
+        process::kill_pid(c.pid, "SIGKILL") absolve |_| false;
+        // std::process reaps the child on its own thread: no zombie stays.
+    }
+    if c.profile != "" {
+        // Chrome can still be writing profile files as it dies: retry.
+        let tries = 0;
+        while tries < 5 && fs::is_dir(c.profile) {
+            fs::remove_dir(c.profile) absolve |_| {};
+            if fs::is_dir(c.profile) { time::sleep_ms(120); }
+            tries += 1;
+        }
+    }
+}
+
+// ── Commands and events ───────────────────────────────────────────────────────
+
+/// Records what an unsolicited event means for the session (errors, dialogs,
+/// navigations) and queues it for `cdp_wait_event`.
+#[scans]
+fn cdp_on_event(c: Cdp, msg: Value) {
+    let method = msg.get("method").str_or("");
+    let params = msg.get("params");
+    if method == "Runtime.exceptionThrown" {
+        let det = params.get("exceptionDetails");
+        let desc = det.get("exception").get("description").str_or("");
+        if desc == "" {
+            desc = det.get("text").str_or("") + " " + cdp_short(parse::to_json(params) absolve |_| "", 300);
+        }
+        c.console_errors.push(desc);
+        c.exceptions.push(desc);
+        c.exception_at.push(time::now_ms());
+    } else if method == "Runtime.consoleAPICalled" && params.get("type").str_or("") == "error" {
+        let parts: [str] = [];
+        for a in params.get("args").as_array() ?? [] {
+            let v = a.get("value");
+            let s = match v.as_str() {
+                null => a.get("description").str_or(parse::to_json(v) absolve |_| ""),
+                t => t!,
+            };
+            parts.push(s);
+        }
+        c.console_errors.push(if parts.len() > 0 { parts.join(" ") } else { "console.error" });
+    } else if method == "Log.entryAdded" && params.get("entry").get("level").str_or("") == "error" {
+        // CSP and other browser-level violations land here, not in console.error.
+        let ent = params.get("entry");
+        c.console_errors.push(ent.get("text").str_or("") + " " + ent.get("url").str_or(""));
+    } else if method == "Page.screencastFrame" {
+        let p = cdp_obj();
+        p["sessionId"] = vnum(params.get("sessionId").int_or(0));
+        cdp_post(c, "Page.screencastFrameAck", p) absolve |_| 0;
+    } else if method == "Page.javascriptDialogOpening" {
+        // Suites drive the real UI: a confirm() (say, page delete) is accepted.
+        let p = cdp_obj();
+        p["accept"] = vbool(true);
+        cdp_post(c, "Page.handleJavaScriptDialog", p) absolve |_| 0;
+    } else if method == "Page.frameNavigated" && params.get("frame").get("parentId").str_or("") == "" {
+        c.main_navs += 1;
+    }
+    // Queued with the time it arrived (`at`, `time::now_ms`): a benchmark
+    // reads request timings off the queue after the fact.
+    let queued = cdp_obj();
+    queued["method"] = vstr(method);
+    queued["params"] = params;
+    queued["at"] = vnum(time::now_ms());
+    c.events.push(Value::Object(queued));
+    if c.events.len() > c.events_cap { c.events.remove(0); }
+}
+
+/// Sends `method` with `params` without waiting for the answer; returns its id.
+#[scans]
+fn cdp_post(c: Cdp, method: str, params: {Value}) -> int! {
+    c.next_id += 1;
+    let id = c.next_id;
+    let m = cdp_obj();
+    m["id"] = vnum(id);
+    m["method"] = vstr(method);
+    m["params"] = Value::Object(params);
+    let text = parse::to_json(Value::Object(m))?;
+    if c.log { sys::eprint(f"[cdp] -> {cdp_short(text, 200)}"); }
+    ws::send_text(c.conn, text)?;
+    id
+}
+
+/// Sends `method` and waits up to `timeout_ms` for its answer; returns the
+/// `result` value. Raises with Chrome's message on an error answer, or on timeout.
+#[scans]
+fn cdp_send_timeout(c: Cdp, method: str, params: {Value}, timeout_ms: int) -> Value! {
+    let id = cdp_post(c, method, params)?;
+    let deadline = time::now_ms() + timeout_ms;
+    loop {
+        let left = deadline - time::now_ms();
+        if left <= 0 { raise t"CDP {method} timed out after {timeout_ms}ms"; }
+        let text = ws::recv(c.conn, left)?;
+        let raw = match text {
+            null => { raise t"CDP {method} timed out after {timeout_ms}ms"; },
+            t => t!,
+        };
+        let msg = parse::from_json(raw)?;
+        let mid = msg.get("id").int_or(-1);
+        if mid == id {
+            let err = msg.get("error");
+            if err.as_dict() != null {
+                let m = err.get("message").str_or("error");
+                raise t"CDP {method}: {m}";
+            }
+            return msg.get("result");
+        } else if mid < 0 {
+            cdp_on_event(c, msg);
+        }
+        // An answer to an earlier fire-and-forget post is dropped.
+    }
+}
+
+/// `cdp_send_timeout` with the 30 s default.
+#[scans]
+fn cdp_send(c: Cdp, method: str, params: {Value}) -> Value! {
+    cdp_send_timeout(c, method, params, 30000)
+}
+
+/// Handles whatever events arrive in the next `ms` milliseconds. Past the
+/// deadline (and for `ms` 0) it still drains what is already buffered,
+/// reading until nothing comes within 1 ms.
+#[scans]
+fn cdp_pump(c: Cdp, ms: int) {
+    let deadline = time::now_ms() + ms;
+    loop {
+        let left = deadline - time::now_ms();
+        if left <= 0 { left = 1; }
+        let text = ws::recv(c.conn, left) absolve |_| null;
+        match text {
+            null => { return; },
+            t => {
+                let msg = parse::from_json(t!) absolve |_| Value::Null;
+                if msg.get("method").str_or("") != "" { cdp_on_event(c, msg); }
+            }
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for an event named `method` (one already queued
+/// counts) and returns its message.
+#[scans]
+fn cdp_wait_event(c: Cdp, method: str, timeout_ms: int) -> Value! {
+    let deadline = time::now_ms() + timeout_ms;
+    let seen = 0;
+    loop {
+        while seen < c.events.len() {
+            if c.events[seen].get("method").str_or("") == method {
+                return c.events.remove(seen);
+            }
+            seen += 1;
+        }
+        let left = deadline - time::now_ms();
+        if left <= 0 { raise t"CDP event {method} did not arrive within {timeout_ms}ms"; }
+        let text = ws::recv(c.conn, left)?;
+        match text {
+            null => {},
+            t => {
+                let msg = parse::from_json(t!)?;
+                if msg.get("method").str_or("") != "" { cdp_on_event(c, msg); }
+            }
+        }
+    }
+}
+
+// ── Page operations ───────────────────────────────────────────────────────────
+
+/// Evaluates the JavaScript expression `expr` in the page (awaiting a promise
+/// result) and returns its value, JSON-converted. Raises with the page's error
+/// text when the expression throws.
+#[scans]
+fn cdp_eval_timeout(c: Cdp, expr: str, timeout_ms: int) -> Value! {
+    let p = cdp_obj();
+    p["expression"] = vstr(expr);
+    p["awaitPromise"] = vbool(true);
+    p["returnByValue"] = vbool(true);
+    let r = cdp_send_timeout(c, "Runtime.evaluate", p, timeout_ms)?;
+    let det = r.get("exceptionDetails");
+    if det.as_dict() != null {
+        let desc = det.get("exception").get("description").str_or(det.get("text").str_or("exception"));
+        let head = desc.split("\n")[0];
+        raise t"eval failed: {head}\n  expr: {cdp_short(expr, 140)}";
+    }
+    r.get("result").get("value")
+}
+
+#[scans]
+fn cdp_eval(c: Cdp, expr: str) -> Value! {
+    cdp_eval_timeout(c, expr, 30000)
+}
+
+/// Navigates the page to `url` (returns when Chrome accepts it, not when it loads).
+#[scans]
+fn cdp_navigate(c: Cdp, url: str) -> ()! {
+    let p = cdp_obj();
+    p["url"] = vstr(url);
+    let r = cdp_send(c, "Page.navigate", p)?;
+    let err = r.get("errorText").str_or("");
+    if err != "" { raise t"navigate {url}: {err}"; }
+    return;
+}
+
+/// `Emulation.setDeviceMetricsOverride`: a `width`×`height` CSS-px viewport.
+#[scans]
+fn cdp_viewport(c: Cdp, width: int, height: int, scale: float, mobile: bool) -> ()! {
+    let p = cdp_obj();
+    p["width"] = vnum(width);
+    p["height"] = vnum(height);
+    p["deviceScaleFactor"] = Value::Number(scale);
+    p["mobile"] = vbool(mobile);
+    cdp_send(c, "Emulation.setDeviceMetricsOverride", p)?;
+    return;
+}
+
+/// `Emulation.setEmulatedMedia` with one media feature, e.g.
+/// `("prefers-color-scheme", "light")`.
+#[scans]
+fn cdp_media_feature(c: Cdp, name: str, value: str) -> ()! {
+    let f = cdp_obj();
+    f["name"] = vstr(name);
+    f["value"] = vstr(value);
+    let p = cdp_obj();
+    p["features"] = Value::Array([Value::Object(f)]);
+    cdp_send(c, "Emulation.setEmulatedMedia", p)?;
+    return;
+}
+
+/// Runs `source` in every new document before the page's own scripts.
+#[scans]
+fn cdp_on_new_document(c: Cdp, source: str) -> ()! {
+    let p = cdp_obj();
+    p["source"] = vstr(source);
+    cdp_send(c, "Page.addScriptToEvaluateOnNewDocument", p)?;
+    return;
+}
+
+/// One `Input.dispatchMouseEvent` (`mousePressed`, `mouseReleased`, `mouseMoved`)
+/// at CSS-px `(x, y)`.
+#[scans]
+fn cdp_mouse(c: Cdp, kind: str, x: float, y: float, button: str, buttons: int, modifiers: int) -> ()! {
+    let p = cdp_obj();
+    p["type"] = vstr(kind);
+    p["x"] = Value::Number(x);
+    p["y"] = Value::Number(y);
+    p["button"] = vstr(button);
+    p["buttons"] = vnum(buttons);
+    p["clickCount"] = vnum(1);
+    p["modifiers"] = vnum(modifiers);
+    cdp_send(c, "Input.dispatchMouseEvent", p)?;
+    return;
+}
+
+/// A real left click at CSS-px `(x, y)`: press, then release.
+#[scans]
+fn cdp_click_xy(c: Cdp, x: float, y: float) -> ()! {
+    cdp_mouse(c, "mousePressed", x, y, "left", 1, 0)?;
+    cdp_mouse(c, "mouseReleased", x, y, "left", 0, 0)?;
+    return;
+}
+
+/// `Input.insertText`: types `text` into whatever has focus, as an IME commit.
+#[scans]
+fn cdp_insert_text(c: Cdp, text: str) -> ()! {
+    let p = cdp_obj();
+    p["text"] = vstr(text);
+    cdp_send(c, "Input.insertText", p)?;
+    return;
+}
+
+/// The `Input.dispatchKeyEvent` fields for a named key (`Enter`, `Escape`,
+/// `ArrowDown`, ...) or a single character.
+fn cdp_key_def(key: str) -> {Value} {
+    let d = cdp_obj();
+    let code = match key {
+        "Enter" => 13,
+        "Escape" => 27,
+        "Tab" => 9,
+        "Backspace" => 8,
+        "Delete" => 46,
+        "ArrowDown" => 40,
+        "ArrowUp" => 38,
+        "ArrowLeft" => 37,
+        "ArrowRight" => 39,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "Home" => 36,
+        "End" => 35,
+        "F2" => 113,
+        _ => -1,
+    };
+    d["key"] = vstr(key);
+    if code >= 0 {
+        d["windowsVirtualKeyCode"] = vnum(code);
+        d["code"] = vstr(key);
+        if key == "Enter" { d["text"] = vstr("\r"); }
+    } else {
+        // A letter or digit: its upper-case char code is its virtual key code.
+        let ch = key.to_upper().chars()[0];
+        d["windowsVirtualKeyCode"] = vnum(ch.ord() ?? 0);
+        d["text"] = vstr(key);
+    }
+    d
+}
+
+/// Presses and releases `key` (see `cdp_key_def`) with CDP modifier bits
+/// (1 Alt, 2 Ctrl, 4 Meta, 8 Shift).
+#[scans]
+fn cdp_key(c: Cdp, key: str, modifiers: int) -> ()! {
+    let down = cdp_key_def(key);
+    down["type"] = vstr("keyDown");
+    down["modifiers"] = vnum(modifiers);
+    cdp_send(c, "Input.dispatchKeyEvent", down)?;
+    let up = cdp_key_def(key);
+    up["type"] = vstr("keyUp");
+    up["modifiers"] = vnum(modifiers);
+    cdp_send(c, "Input.dispatchKeyEvent", up)?;
+    return;
+}
+
+/// Saves a PNG screenshot of the viewport to `path`.
+#[scans]
+fn cdp_screenshot(c: Cdp, path: str) -> ()! {
+    let p = cdp_obj();
+    p["format"] = vstr("png");
+    let r = cdp_send(c, "Page.captureScreenshot", p)?;
+    let data = r.get("data").str_or("");
+    if data == "" { raise t"cdp: screenshot came back empty"; }
+    fs::write_base64(path, data)?;
+    return;
+}
+
+/// Takes every queued event off the session, oldest first, after handling
+/// whatever arrived in the last moment. Each is `{ method, params, at }`,
+/// `at` the `time::now_ms` it arrived.
+#[scans]
+fn cdp_take_events(c: Cdp) -> [Value] {
+    cdp_pump(c, 0);
+    let out = c.events;
+    c.events = [];
+    out
+}
+
+/// `Emulation.setEmulatedMedia` with several features, each `"name=value"`,
+/// e.g. `["prefers-reduced-motion=reduce", "prefers-color-scheme=light"]`.
+#[scans]
+fn cdp_media_features(c: Cdp, pairs: [str]) -> ()! {
+    let feats: [Value] = [];
+    for pair in pairs {
+        let parts = pair.split("=");
+        if parts.len() < 2 || parts[0] == "" { raise t"cdp_media_features: {pair} is not name=value"; }
+        let f = cdp_obj();
+        f["name"] = vstr(parts[0]);
+        f["value"] = vstr(parts.slice(1, parts.len()).join("="));
+        feats.push(Value::Object(f));
+    }
+    let p = cdp_obj();
+    p["features"] = Value::Array(feats);
+    cdp_send(c, "Emulation.setEmulatedMedia", p)?;
+    return;
+}
+
+/// A `Page.captureScreenshot` with the given params; returns the base64 image.
+#[scans]
+fn cdp_capture(c: Cdp, params: {Value}) -> str! {
+    let r = cdp_send_timeout(c, "Page.captureScreenshot", params, 60000)?;
+    let data = r.get("data").str_or("");
+    if data == "" { raise t"cdp: screenshot came back empty"; }
+    data
+}
+
+/// Saves a PNG of the CSS-px box `(x, y, w, h)` at scale 1. With `beyond`, the
+/// box may reach past the viewport (a full-page picture).
+#[scans]
+fn cdp_screenshot_clip(c: Cdp, path: str, x: float, y: float, w: float, h: float, beyond: bool) -> ()! {
+    let clip = cdp_obj();
+    clip["x"] = Value::Number(x);
+    clip["y"] = Value::Number(y);
+    clip["width"] = Value::Number(w);
+    clip["height"] = Value::Number(h);
+    clip["scale"] = vnum(1);
+    let p = cdp_obj();
+    p["format"] = vstr("png");
+    p["captureBeyondViewport"] = vbool(beyond);
+    p["clip"] = Value::Object(clip);
+    fs::write_base64(path, cdp_capture(c, p)?)?;
+    return;
+}
+
+/// One `Input.dispatchTouchEvent`: `touchStart` or `touchMove` with one finger
+/// at CSS-px `(x, y)`, or `touchEnd` (the point is ignored).
+#[scans]
+fn cdp_touch(c: Cdp, kind: str, x: float, y: float) -> ()! {
+    let pts: [Value] = [];
+    if kind != "touchEnd" && kind != "touchCancel" {
+        let pt = cdp_obj();
+        pt["x"] = Value::Number(x);
+        pt["y"] = Value::Number(y);
+        pt["id"] = vnum(1);
+        pts.push(Value::Object(pt));
+    }
+    let p = cdp_obj();
+    p["type"] = vstr(kind);
+    p["touchPoints"] = Value::Array(pts);
+    cdp_send(c, "Input.dispatchTouchEvent", p)?;
+    return;
+}
+
+// Inline checks: pure helpers only (no Chrome needed).
+check js_str("a\"b") == "\"a\\\"b\""
+check cdp_short("abcdef", 3) == "abc…"
+check cdp_key_def("Enter")["windowsVirtualKeyCode"]!.int_or(0) == 13
+check cdp_key_def("a")["windowsVirtualKeyCode"]!.int_or(0) == 65

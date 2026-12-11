@@ -1,0 +1,2820 @@
+/// Pure-Mimas full-history local agent token usage and git code-churn refresher for Nina.
+///
+/// Subsumes `tools/memex-usage/refresh-usage.py` using native `std::Sqlite`,
+/// `std::proto`, `std::Path::glob`, `std::parse`, `std::process`, `std::regex`,
+/// and `std::time`.
+///
+/// Usage:
+///   tools/mimas run tools/memex-usage/refresh-usage.lina -- --write
+///   tools/mimas run tools/memex-usage/refresh-usage.lina -- --include-private --write
+///   tools/mimas run tools/memex-usage/refresh-usage.lina -- --json
+///   tools/mimas run tools/memex-usage/refresh-usage.lina -- --no-cache --write
+///   tools/mimas run tools/memex-usage/refresh-usage.lina -- --self-test
+
+use std::Path;
+use std::Sqlite;
+use std::sqlite::SqlValue;
+use std::proto;
+use std::parse;
+use std::parse::Value;
+use std::crypto;
+use std::fs;
+use std::process;
+use std::sys;
+use std::time;
+use "../lib/cli" as cli;
+
+const CLEAN_CODE_EXTS: [str] = [
+    ".rs", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".svelte", ".lina", ".lina",
+    ".memex", ".py", ".sh", ".bash", ".zsh", ".css", ".html", ".typ", ".md",
+    ".toml", ".sql", ".wgsl", ".glsl", ".c", ".h", ".cc", ".cpp", ".hpp",
+    ".kt", ".java", ".go", ".nix", ".yml", ".yaml",
+];
+
+const EXCLUDED_BASENAMES: [str] = [
+    "Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "flake.lock", "tags", "corpus-inspector.memex", "papers-data.ts",
+];
+
+const EXCLUDED_SUBSTRINGS: [str] = [
+    "/pkg/", "/pkg-lite/", "deps/", "vendor/", "node_modules/",
+    "host/web/lessons/omt/", "host/web/lessons/py1000/",
+    "docs/devlog/foilmobile-evidence/", "host/web/public/",
+];
+
+const EXCLUDED_SUFFIXES: [str] = [
+    ".gen.ts", ".gen.svelte", ".gen.svelte.ts", ".min.js", ".min.css",
+    ".stl", ".obj", ".svg", ".json", ".jsonl", ".csv", ".tsv", ".loro",
+    ".parquet", ".wasm", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+    ".ttf", ".woff", ".woff2", ".lock",
+];
+
+// ------------------------------------------------------------------ Data types
+
+struct TokenBucket {
+    calls: int,
+    uncached_in: int,
+    cache_read: int,
+    cache_create: int,
+    output: int,
+    total_tokens: int,
+}
+
+fn empty_bucket() -> TokenBucket {
+    TokenBucket { calls = 0, uncached_in = 0, cache_read = 0, cache_create = 0, output = 0, total_tokens = 0 }
+}
+
+fn add_to_bucket(b: TokenBucket, in_tok: int, cr_tok: int, cc_tok: int, out_tok: int) -> TokenBucket {
+    TokenBucket {
+        calls = b.calls + 1,
+        uncached_in = b.uncached_in + in_tok,
+        cache_read = b.cache_read + cr_tok,
+        cache_create = b.cache_create + cc_tok,
+        output = b.output + out_tok,
+        total_tokens = b.total_tokens + in_tok + cr_tok + cc_tok + out_tok,
+    }
+}
+
+fn merge_buckets(a: TokenBucket, b: TokenBucket) -> TokenBucket {
+    TokenBucket {
+        calls = a.calls + b.calls,
+        uncached_in = a.uncached_in + b.uncached_in,
+        cache_read = a.cache_read + b.cache_read,
+        cache_create = a.cache_create + b.cache_create,
+        output = a.output + b.output,
+        total_tokens = a.total_tokens + b.total_tokens,
+    }
+}
+
+fn bucket_to_val(b: TokenBucket) -> Value {
+    if b.calls == 0 && b.total_tokens == 0 {
+        return Value::Object(dict::new());
+    }
+    let m: {Value} = dict::new();
+    m["calls"] = Value::Number(b.calls.to_float());
+    m["uncached_in"] = Value::Number(b.uncached_in.to_float());
+    m["cache_read"] = Value::Number(b.cache_read.to_float());
+    m["cache_create"] = Value::Number(b.cache_create.to_float());
+    m["output"] = Value::Number(b.output.to_float());
+    m["total_tokens"] = Value::Number(b.total_tokens.to_float());
+    Value::Object(m)
+}
+
+fn bucket_from_val(v: Value) -> TokenBucket {
+    TokenBucket {
+        calls = v.get("calls").int_or(0),
+        uncached_in = v.get("uncached_in").int_or(0),
+        cache_read = v.get("cache_read").int_or(0),
+        cache_create = v.get("cache_create").int_or(0),
+        output = v.get("output").int_or(0),
+        total_tokens = v.get("total_tokens").int_or(0),
+    }
+}
+
+struct AgyBucket {
+    calls: int,
+    uncached_in: int,
+    cached_in: int,
+    total_in: int,
+    output: int,
+    thinking: int,
+    response_out: int,
+    total_tokens: int,
+    subagent_calls: int,
+}
+
+fn empty_agy_bucket() -> AgyBucket {
+    AgyBucket { calls = 0, uncached_in = 0, cached_in = 0, total_in = 0, output = 0, thinking = 0, response_out = 0, total_tokens = 0, subagent_calls = 0 }
+}
+
+struct AgyRecord {
+    req_id: str,
+    source: str,
+    in_orca: bool,
+    cascade_id: str,
+    root_cascade_id: str,
+    is_subagent: bool,
+    model_display: str,
+    uncached_in: int,
+    cached_in: int,
+    output: int,
+    thinking: int,
+    response_out: int,
+    ts: int,
+}
+
+fn add_agy_record(b: AgyBucket, r: AgyRecord) -> AgyBucket {
+    let t_in = r.uncached_in + r.cached_in;
+    let tot = t_in + r.output;
+    let sub = if r.is_subagent { 1 } else { 0 };
+    AgyBucket {
+        calls = b.calls + 1,
+        uncached_in = b.uncached_in + r.uncached_in,
+        cached_in = b.cached_in + r.cached_in,
+        total_in = b.total_in + t_in,
+        output = b.output + r.output,
+        thinking = b.thinking + r.thinking,
+        response_out = b.response_out + r.response_out,
+        total_tokens = b.total_tokens + tot,
+        subagent_calls = b.subagent_calls + sub,
+    }
+}
+
+fn agy_bucket_to_val(b: AgyBucket) -> Value {
+    if b.calls == 0 && b.total_tokens == 0 {
+        return Value::Object(dict::new());
+    }
+    let m: {Value} = dict::new();
+    m["calls"] = Value::Number(b.calls.to_float());
+    m["uncached_in"] = Value::Number(b.uncached_in.to_float());
+    m["cached_in"] = Value::Number(b.cached_in.to_float());
+    m["total_in"] = Value::Number(b.total_in.to_float());
+    m["output"] = Value::Number(b.output.to_float());
+    m["thinking"] = Value::Number(b.thinking.to_float());
+    m["response_out"] = Value::Number(b.response_out.to_float());
+    m["total_tokens"] = Value::Number(b.total_tokens.to_float());
+    if b.subagent_calls > 0 {
+        m["subagent_calls"] = Value::Number(b.subagent_calls.to_float());
+    }
+    Value::Object(m)
+}
+
+struct AgyRootSummary {
+    root_cascade_id: str,
+    title: str,
+    in_orca: bool,
+    stats: AgyBucket,
+}
+
+struct ClaudeRecord {
+    dedup_key: str,
+    ts: float,
+    model: str,
+    proj: str,
+    in_tok: int,
+    cr_tok: int,
+    cc_tok: int,
+    out_tok: int,
+    in_orca: bool,
+    sess_id: str,
+}
+
+struct DevinRecord {
+    ts: float,
+    gen_model: str,
+    sid: str,
+    in_tok: int,
+    cr_tok: int,
+    cc_tok: int,
+    out_tok: int,
+    in_orca: bool,
+}
+
+struct DevinDay {
+    total: TokenBucket,
+    orca: TokenBucket,
+    outside: TokenBucket,
+    tiers: {TokenBucket},
+    models: {TokenBucket},
+}
+
+fn empty_devin_day() -> DevinDay {
+    DevinDay {
+        total = empty_bucket(),
+        orca = empty_bucket(),
+        outside = empty_bucket(),
+        tiers = dict::new(),
+        models = dict::new(),
+    }
+}
+
+struct GitDay {
+    commits: int,
+    files_touched: int,
+    loc_added: int,
+    loc_deleted: int,
+    net_loc: int,
+    raw_added: int,
+    raw_deleted: int,
+    surviving_loc: int,
+    survival_state: str,
+}
+
+fn empty_git_day(state: str) -> GitDay {
+    GitDay {
+        commits = 0, files_touched = 0, loc_added = 0, loc_deleted = 0,
+        net_loc = 0, raw_added = 0, raw_deleted = 0, surviving_loc = 0, survival_state = state,
+    }
+}
+
+struct OrcaSession {
+    session_id: str,
+    provider: str,
+    created_ts: float,
+    updated_ts: float,
+    cwd: str,
+    name: str,
+}
+
+struct ArchiveRow {
+    day: str,
+    messages: int,
+    sessions: int,
+    tool_calls: int,
+    cache_tokens: int,
+    jsonl_tokens: int,
+    era: str,
+}
+
+// ------------------------------------------------------------------ Date / Time / TZ (DST-accurate)
+
+fn pad2(n: int) -> str {
+    if n < 10 { f"0{n}" } else { f"{n}" }
+}
+
+fn pad4(n: int) -> str {
+    if n < 10 { f"000{n}" }
+    else if n < 100 { f"00{n}" }
+    else if n < 1000 { f"0{n}" }
+    else { f"{n}" }
+}
+
+fn floor_div(a: int, b: int) -> int {
+    let q = a div b;
+    let r = a % b;
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+fn floor_mod(a: int, b: int) -> int {
+    a - floor_div(a, b) * b
+}
+
+/// Howard Hinnant civil calendar conversion: days since 1970-01-01 -> (year, month 1..12, day 1..31).
+fn civil_from_days(z_in: int) -> (int, int, int) {
+    let z = z_in + 719468;
+    let era = floor_div(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe div 1460 + doe div 36524 - doe div 146096) div 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe div 4 - yoe div 100);
+    let mp = (5 * doy + 2) div 153;
+    let d = doy - (153 * mp + 2) div 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+    (yr, m, d)
+}
+
+/// Howard Hinnant inverse: (year, month 1..12, day 1..31) -> days since 1970-01-01.
+fn days_from_civil(y_in: int, m: int, d: int) -> int {
+    let y = if m <= 2 { y_in - 1 } else { y_in };
+    let era = floor_div(y, 400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) div 5 + d - 1;
+    let doe = yoe * 365 + yoe div 4 - yoe div 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Day of week for days since 1970-01-01: 0=Sunday, 1=Monday, ..., 6=Saturday.
+fn weekday_from_days(days: int) -> int {
+    floor_mod(days + 4, 7)
+}
+
+/// Nth Sunday (n=1 for first, n=2 for second) of month `m` in `year`, as days since 1970-01-01.
+fn nth_sunday_days(year: int, month: int, n: int) -> int {
+    let first = days_from_civil(year, month, 1);
+    let dow = weekday_from_days(first);
+    let offset = (7 - dow).wrap(7);
+    first + offset + (n - 1) * 7
+}
+
+/// Compute UTC offset in seconds (and short tz abbr) for an IANA timezone at a UTC unix timestamp.
+/// Handles US DST rules (2007+: 2nd Sun Mar 02:00 local -> 1st Sun Nov 02:00 local) and UTC in O(1).
+fn tz_offset_and_abbr(ts_sec: int, tz_name: str) -> (int, str) {
+    if tz_name == "UTC" || tz_name == "Etc/UTC" || tz_name == "GMT" {
+        return (0, "UTC");
+    }
+    let std_off = -18000;
+    let std_abbr = "EST";
+    let dst_abbr = "EDT";
+    let is_us_dst = false;
+    if tz_name == "America/New_York" || tz_name == "US/Eastern" {
+        std_off = -18000; std_abbr = "EST"; dst_abbr = "EDT"; is_us_dst = true;
+    } else if tz_name == "America/Chicago" || tz_name == "US/Central" {
+        std_off = -21600; std_abbr = "CST"; dst_abbr = "CDT"; is_us_dst = true;
+    } else if tz_name == "America/Denver" || tz_name == "US/Mountain" {
+        std_off = -25200; std_abbr = "MST"; dst_abbr = "MDT"; is_us_dst = true;
+    } else if tz_name == "America/Los_Angeles" || tz_name == "US/Pacific" {
+        std_off = -28800; std_abbr = "PST"; dst_abbr = "PDT"; is_us_dst = true;
+    }
+    if is_us_dst {
+        let approx_days = floor_div(ts_sec + std_off, 86400);
+        let (yr, _m, _d) = civil_from_days(approx_days);
+        // Spring forward: 2nd Sunday of March at 02:00 standard time => UTC = mar_sun*86400 + 7200 - std_off
+        let dst_start_utc = nth_sunday_days(yr, 3, 2) * 86400 + 7200 - std_off;
+        // Fall back: 1st Sunday of November at 02:00 DST => UTC = nov_sun*86400 + 7200 - (std_off + 3600)
+        let dst_end_utc = nth_sunday_days(yr, 11, 1) * 86400 + 7200 - (std_off + 3600);
+        if ts_sec >= dst_start_utc && ts_sec < dst_end_utc {
+            return (std_off + 3600, dst_abbr);
+        }
+        return (std_off, std_abbr);
+    }
+    // Fallback for arbitrary IANA timezone via POSIX `date`
+    let out = process::run("sh", ["-c", f"TZ='{tz_name}' date -r {ts_sec} '+%z %Z'"]) absolve |_| "+0000 UTC";
+    let parts = out.trim().split(" ");
+    let zstr = if parts.len() > 0 { parts[0] } else { "+0000" };
+    let abbr = if parts.len() > 1 { parts[1] } else { tz_name };
+    if zstr.len() == 5 {
+        let sign = if zstr.starts_with("-") { -1 } else { 1 };
+        let hh = zstr.slice(1, 3).to_int() ?? 0;
+        let mm = zstr.slice(3, 5).to_int() ?? 0;
+        return (sign * (hh * 3600 + mm * 60), abbr);
+    }
+    (0, "UTC")
+}
+
+fn ts_to_local_parts(ts_sec: int, tz_name: str) -> (int, int, int, int, int, int, str, int) {
+    let (off, abbr) = tz_offset_and_abbr(ts_sec, tz_name);
+    let local_sec = ts_sec + off;
+    let days = floor_div(local_sec, 86400);
+    let rem = floor_mod(local_sec, 86400);
+    let (yr, mo, da) = civil_from_days(days);
+    let hr = rem div 3600;
+    let mi = (rem % 3600) div 60;
+    let sc = rem % 60;
+    (yr, mo, da, hr, mi, sc, abbr, off)
+}
+
+fn ts_to_local_date(ts_sec: float, tz_name: str) -> str {
+    let sec = ts_sec.floor().to_int();
+    let (yr, mo, da, _h, _m, _s, _ab, _off) = ts_to_local_parts(sec, tz_name);
+    f"{pad4(yr)}-{pad2(mo)}-{pad2(da)}"
+}
+
+fn ts_to_local_hour(ts_sec: float, tz_name: str) -> str {
+    let sec = ts_sec.floor().to_int();
+    let (yr, mo, da, hr, _m, _s, _ab, _off) = ts_to_local_parts(sec, tz_name);
+    f"{pad4(yr)}-{pad2(mo)}-{pad2(da)} {pad2(hr)}:00"
+}
+
+fn ts_to_local_iso(ts_sec: float, tz_name: str) -> str {
+    let sec = ts_sec.floor().to_int();
+    let (yr, mo, da, hr, mi, sc, _ab, off) = ts_to_local_parts(sec, tz_name);
+    let sign = if off < 0 { "-" } else { "+" };
+    let aoff = if off < 0 { -off } else { off };
+    let oh = aoff div 3600;
+    let om = (aoff % 3600) div 60;
+    f"{pad4(yr)}-{pad2(mo)}-{pad2(da)}T{pad2(hr)}:{pad2(mi)}:{pad2(sc)}{sign}{pad2(oh)}:{pad2(om)}"
+}
+
+fn local_date_midnight_ts(date_str: str, tz_name: str) -> int {
+    let parts = date_str.split("-");
+    if parts.len() != 3 { return 0; }
+    let yr = parts[0].to_int() ?? 1970;
+    let mo = parts[1].to_int() ?? 1;
+    let da = parts[2].to_int() ?? 1;
+    let days = days_from_civil(yr, mo, da);
+    // Estimate using midnight UTC then adjust with offset at that local time
+    let utc_mid = days * 86400;
+    let (off0, _a0) = tz_offset_and_abbr(utc_mid, tz_name);
+    let cand = utc_mid - off0;
+    let (off1, _a1) = tz_offset_and_abbr(cand, tz_name);
+    utc_mid - off1
+}
+
+fn add_days_to_date(date_str: str, delta: int) -> str {
+    let parts = date_str.split("-");
+    if parts.len() != 3 { return date_str; }
+    let yr = parts[0].to_int() ?? 1970;
+    let mo = parts[1].to_int() ?? 1;
+    let da = parts[2].to_int() ?? 1;
+    let days = days_from_civil(yr, mo, da) + delta;
+    let (ny, nm, nd) = civil_from_days(days);
+    f"{pad4(ny)}-{pad2(nm)}-{pad2(nd)}"
+}
+
+fn days_between_dates(start_str: str, end_str: str) -> int {
+    let p1 = start_str.split("-");
+    let p2 = end_str.split("-");
+    if p1.len() != 3 || p2.len() != 3 { return 0; }
+    let d1 = days_from_civil(p1[0].to_int() ?? 1970, p1[1].to_int() ?? 1, p1[2].to_int() ?? 1);
+    let d2 = days_from_civil(p2[0].to_int() ?? 1970, p2[1].to_int() ?? 1, p2[2].to_int() ?? 1);
+    d2 - d1
+}
+
+/// Parse ISO-8601 / RFC3339 timestamp string into unix seconds (float), or null on failure.
+fn iso_to_ts(s_in: str) -> float? {
+    let s = s_in.trim();
+    if s.len() < 10 { return null; }
+    let yr = s.slice(0, 4).to_int() ?? -1;
+    let mo = s.slice(5, 7).to_int() ?? -1;
+    let da = s.slice(8, 10).to_int() ?? -1;
+    if yr < 1970 || mo < 1 || mo > 12 || da < 1 || da > 31 { return null; }
+    let hr = 0;
+    let mi = 0;
+    let sc = 0;
+    let frac = 0.0;
+    let tz_off = 0;
+    if s.len() >= 19 {
+        hr = s.slice(11, 13).to_int() ?? 0;
+        mi = s.slice(14, 16).to_int() ?? 0;
+        sc = s.slice(17, 19).to_int() ?? 0;
+        let rest = s.slice(19, s.len());
+        if rest.starts_with(".") {
+            // Find end of fractional digits
+            let end_f = 1;
+            while end_f < rest.len() {
+                let ch = rest.slice(end_f, end_f + 1);
+                if ch >= "0" && ch <= "9" { end_f += 1; } else { break; }
+            }
+            let fstr = rest.slice(1, end_f);
+            if fstr.len() > 0 {
+                let denom = 1.0;
+                let k = 0;
+                while k < fstr.len() { denom = denom * 10.0; k += 1; }
+                let fv = fstr.to_int() ?? 0;
+                frac = fv / denom;
+            }
+            rest = rest.slice(end_f, rest.len());
+        }
+        if rest == "Z" || rest == "z" || rest == "" {
+            tz_off = 0;
+        } else if (rest.starts_with("+") || rest.starts_with("-")) && rest.len() >= 6 {
+            let sign = if rest.starts_with("-") { -1 } else { 1 };
+            let oh = rest.slice(1, 3).to_int() ?? 0;
+            let om = rest.slice(4, 6).to_int() ?? 0;
+            tz_off = sign * (oh * 3600 + om * 60);
+        }
+    }
+    let days = days_from_civil(yr, mo, da);
+    let base = days * 86400 + hr * 3600 + mi * 60 + sc - tz_off;
+    base.to_float() + frac
+}
+
+fn resolve_local_tz(tz_arg: str) -> str {
+    if tz_arg != "" { return tz_arg; }
+    let env_tz = (sys::env("TZ") ?? "").trim();
+    if env_tz != "" {
+        if env_tz.starts_with(":") { return env_tz.slice(1, env_tz.len()); }
+        return env_tz;
+    }
+    let real = fs::realpath("/etc/localtime") absolve |_| "";
+    let parts = real.split("zoneinfo/");
+    if parts.len() >= 2 && parts[1] != "" {
+        return parts[1];
+    }
+    "America/New_York"
+}
+
+fn home_dir() -> Path {
+    Path::home() ?? Path::new(sys::env("HOME") ?? "/")
+}
+
+fn get_cache_dir() -> Path {
+    let env = sys::env("NINA_USAGE_CACHE_DIR") ?? "";
+    if env != "" { return Path::new(env); }
+    home_dir() / ".cache" / "nina-usage"
+}
+
+// ------------------------------------------------------------------ Protobuf helpers (native std::proto)
+
+fn proto_field_utf8(f: proto::ProtoField) -> str {
+    if f.text != null { return f.text ?? ""; }
+    if f.bytes_b64 != null {
+        return crypto::base64_decode(f.bytes_b64 ?? "") absolve |_| "";
+    }
+    ""
+}
+
+fn decode_gen_metadata_top(blob_b64: str) -> (str?, [int]) {
+    let top = proto::decode_wire(blob_b64) absolve |_| [];
+    let m1_b64: str? = null;
+    let step_indices: [int] = [];
+    for f in top {
+        if f.field == 1 && f.kind == "bytes" {
+            m1_b64 = f.bytes_b64;
+        } else if f.field == 2 && f.kind == "varint" {
+            step_indices.push(f.int_val ?? 0);
+        } else if f.field == 2 && f.kind == "bytes" {
+            let b64 = f.bytes_b64 ?? "";
+            if b64 != "" {
+                let vals = proto::decode_packed_varints(b64) absolve |_| [];
+                for v in vals { step_indices.push(v); }
+            }
+        }
+    }
+    (m1_b64, step_indices)
+}
+
+// ------------------------------------------------------------------ Record dedup & classifiers
+
+fn merge_antigravity_record(prev: AgyRecord?, rec: AgyRecord) -> AgyRecord {
+    if prev == null { return rec; }
+    let p = prev;
+    let p_tot = p.uncached_in + p.cached_in + p.output;
+    let r_tot = rec.uncached_in + rec.cached_in + rec.output;
+    let p_sub = p.thinking + p.response_out;
+    let r_sub = rec.thinking + rec.response_out;
+    let rec_wins = r_tot > p_tot
+        || (r_tot == p_tot && rec.output > p.output)
+        || (r_tot == p_tot && rec.output == p.output && r_sub > p_sub);
+    let tied = r_tot == p_tot && rec.output == p.output && r_sub == p_sub;
+    let w = if rec_wins { rec } else { p };
+    let ts = w.ts;
+    let src = w.source;
+    if tied {
+        if rec.ts < p.ts { ts = rec.ts; }
+        if rec.in_orca && !p.in_orca { src = rec.source; }
+    }
+    AgyRecord {
+        req_id = w.req_id,
+        source = src,
+        in_orca = p.in_orca || rec.in_orca,
+        cascade_id = w.cascade_id,
+        root_cascade_id = w.root_cascade_id,
+        is_subagent = w.is_subagent,
+        model_display = w.model_display,
+        uncached_in = w.uncached_in,
+        cached_in = w.cached_in,
+        output = w.output,
+        thinking = w.thinking,
+        response_out = w.response_out,
+        ts = ts,
+    }
+}
+
+fn merge_claude_record(prev: ClaudeRecord?, cand: ClaudeRecord) -> ClaudeRecord {
+    if prev == null { return cand; }
+    let p = prev;
+    let p_tot = p.in_tok + p.cr_tok + p.cc_tok + p.out_tok;
+    let c_tot = cand.in_tok + cand.cr_tok + cand.cc_tok + cand.out_tok;
+    let merged_orca = p.in_orca || cand.in_orca;
+    let pick_cand = cand.out_tok > p.out_tok
+        || (cand.out_tok == p.out_tok && c_tot > p_tot)
+        || (cand.out_tok == p.out_tok && c_tot == p_tot && cand.ts < p.ts);
+    let w = if pick_cand { cand } else { p };
+    ClaudeRecord {
+        dedup_key = w.dedup_key,
+        ts = w.ts,
+        model = w.model,
+        proj = w.proj,
+        in_tok = w.in_tok,
+        cr_tok = w.cr_tok,
+        cc_tok = w.cc_tok,
+        out_tok = w.out_tok,
+        in_orca = merged_orca,
+        sess_id = w.sess_id,
+    }
+}
+
+fn merge_devin_record(prev: DevinRecord?, cand: DevinRecord) -> DevinRecord {
+    if prev == null { return cand; }
+    let p = prev;
+    let p_tot = p.in_tok + p.cr_tok + p.cc_tok + p.out_tok;
+    let c_tot = cand.in_tok + cand.cr_tok + cand.cc_tok + cand.out_tok;
+    let merged_orca = p.in_orca || cand.in_orca;
+    let pick_cand = c_tot > p_tot
+        || (c_tot == p_tot && cand.out_tok > p.out_tok)
+        || (c_tot == p_tot && cand.out_tok == p.out_tok && cand.ts < p.ts);
+    let w = if pick_cand { cand } else { p };
+    DevinRecord {
+        ts = w.ts,
+        gen_model = w.gen_model,
+        sid = w.sid,
+        in_tok = w.in_tok,
+        cr_tok = w.cr_tok,
+        cc_tok = w.cc_tok,
+        out_tok = w.out_tok,
+        in_orca = merged_orca,
+    }
+}
+
+fn classify_devin_tier(model_name: str) -> str {
+    let ml = model_name.to_lower();
+    if ml.starts_with("swe-2-1") || ml.starts_with("swe-2.1") { return "swe-2.1"; }
+    if ml.starts_with("swe-2") { return "swe-2.0 (unlimited)"; }
+    if ml.contains("claude") || ml.contains("gemini") || ml.contains("gpt")
+        || ml.contains("opus") || ml.contains("sonnet") || ml.contains("fable") {
+        return "on-demand-3p";
+    }
+    "other"
+}
+
+fn tier_billing_note(tier: str) -> str {
+    if tier == "swe-2.0 (unlimited)" { return "included unlimited"; }
+    if tier == "swe-2.1" { return "Devin 2.1 plan tier"; }
+    if tier == "on-demand-3p" { return "weekly 3p credit pool"; }
+    if tier == "other" { return "compactor / utility"; }
+    "other"
+}
+
+fn is_clean_code_path(fpath: str) -> bool {
+    if fpath == "" { return false; }
+    let norm = fpath;
+    if norm.contains(" => ") {
+        norm = re"\{[^}]* => ([^}]*)\}".replace_all(norm, "$1");
+        if norm.contains(" => ") {
+            let parts = norm.split(" => ");
+            norm = parts[parts.len() - 1];
+        }
+    }
+    norm = norm.trim();
+    let p = Path::new(norm);
+    let base = p.name();
+    if EXCLUDED_BASENAMES.contains(base) { return false; }
+    let low = norm.to_lower();
+    if low.ends_with("lock.json") || low.ends_with(".lock") { return false; }
+    for sub in EXCLUDED_SUBSTRINGS {
+        if low.contains(sub) { return false; }
+    }
+    for suf in EXCLUDED_SUFFIXES {
+        if low.ends_with(suf) { return false; }
+    }
+    let ext = p.suffix().to_lower();
+    if CLEAN_CODE_EXTS.contains(ext) { return true; }
+    if base == "Makefile" || base == "Dockerfile" || base == "Justfile" || base == "Procfile" {
+        return true;
+    }
+    false
+}
+
+fn sanitize_csv_cell(val: str, max_len: int) -> str {
+    let s = val.replace("\r", " ").replace("\n", " ").replace("\"", "'").replace(",", " ");
+    s = re"\s+".replace_all(s, " ");
+    s = s.trim();
+    if s.len() > max_len {
+        let cut = s.slice(0, max_len - 1).trim();
+        return cut + "...";
+    }
+    s
+}
+
+fn shorten_workspace(proj: str) -> str {
+    let s = proj;
+    while s.starts_with("-") { s = s.slice(1, s.len()); }
+    let p1 = "Users-wow-orca-workspaces-";
+    if s.starts_with(p1) {
+        let rest = s.slice(p1.len(), s.len());
+        let parts = rest.split("-");
+        if parts.len() >= 2 {
+            let head = parts[0];
+            let tail = rest.slice(head.len() + 1, rest.len());
+            return "orca/" + head + "/" + tail;
+        }
+        return "orca/" + rest;
+    }
+    let p2 = "Users-wow-code-";
+    if s.starts_with(p2) {
+        return "code/" + s.slice(p2.len(), s.len());
+    }
+    let p3 = "Users-wow-";
+    if s.starts_with(p3) {
+        return "~/" + s.slice(p3.len(), s.len());
+    }
+    s
+}
+
+fn load_json_cache(path: Path) -> Value {
+    if !path.exists() { return Value::Object(dict::new()); }
+    let raw = path.read_text() absolve |_| "";
+    if raw == "" { return Value::Object(dict::new()); }
+    parse::from_json(raw) absolve |_| Value::Object(dict::new())
+}
+
+fn save_json_cache(path: Path, data: Value) {
+    if let parent? = path.parent() {
+        let _ = parent.mkdir() absolve |_| ();
+    }
+    let txt = parse::to_json(data) absolve |_| "";
+    if txt != "" {
+        let _ = path.write_text(txt) absolve |_| ();
+    }
+}
+
+fn sort_keys_desc(keys: [str], scores: {int}) -> [str] {
+    // Stable insertion sort on sorted keys (descending by score, ascending tie-break by key)
+    let out: [str] = [];
+    for k in keys.sorted() {
+        out.push(k);
+        let i = out.len() - 1;
+        while i > 0 {
+            let a = out[i - 1];
+            let b = out[i];
+            let sa = scores[a] ?? 0;
+            let sb = scores[b] ?? 0;
+            if sb > sa {
+                out[i - 1] = b;
+                out[i] = a;
+                i -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn fmt_commas(n: int) -> str {
+    let neg = n < 0;
+    let s = f"{if neg { -n } else { n }}";
+    let len = s.len();
+    if len <= 3 { return if neg { "-" + s } else { s }; }
+    let out = "";
+    let i = 0;
+    while i < len {
+        let rem = len - i;
+        if i > 0 && rem % 3 == 0 { out = out + ","; }
+        out = out + s.slice(i, i + 1);
+        i += 1;
+    }
+    if neg { "-" + out } else { out }
+}
+
+// ------------------------------------------------------------------ 1. Orca sessions
+
+struct OrcaLoad {
+    sessions: [OrcaSession],
+    native_to_orca: {OrcaSession},
+    orca_stats: Value,
+}
+
+fn load_orca_sessions() -> OrcaLoad {
+    let db_path = home_dir() / "Library" / "Application Support" / "orca" / "agent-session-domain.db";
+    let sessions: [OrcaSession] = [];
+    let native_to_orca: {OrcaSession} = dict::new();
+    if db_path.exists() {
+        let db = Sqlite::open(db_path) absolve |_| Sqlite { id = -1 };
+        if db.id >= 0 {
+            let rows = db.query("SELECT session_id, record_json, adopted_native_id FROM agent_session_records") absolve |_| [];
+            db.close();
+            for row in rows {
+                let sid = row["session_id"]!.str_or("");
+                let rj = row["record_json"]!.str_or("");
+                let adopted = row["adopted_native_id"]!.str_or("");
+                let d = parse::from_json(rj) absolve |_| Value::Null;
+                let prov = d.get("provider").str_or("unknown");
+                let created_ms = d.get("createdAt").float_or(0.0);
+                let updated_ms = d.get("updatedAt").float_or(0.0);
+                let loc = d.get("location");
+                let cwd = loc.get("cwd").str_or("");
+                if cwd == "" { cwd = loc.get("worktreePath").str_or(""); }
+                if cwd == "" { cwd = loc.get("repoPath").str_or(""); }
+                let name = d.get("conversationName").str_or("");
+                let info = OrcaSession {
+                    session_id = sid,
+                    provider = prov,
+                    created_ts = if created_ms > 0.0 { created_ms / 1000.0 } else { 0.0 },
+                    updated_ts = if updated_ms > 0.0 { updated_ms / 1000.0 } else { 0.0 },
+                    cwd = cwd,
+                    name = name,
+                };
+                sessions.push(info);
+                if adopted != "" { native_to_orca[adopted] = info; }
+                if let chain? = d.get("providerHandleChain").as_array() {
+                    for item in chain {
+                        let h = item.get("handle");
+                        for k in ["nativeId", "sessionId", "threadId", "conversationId", "cascadeId"] {
+                            let hv = h.get(k).str_or("");
+                            if hv != "" { native_to_orca[hv] = info; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let stats_path = home_dir() / "Library" / "Application Support" / "orca" / "orca-stats.json";
+    let orca_stats = load_json_cache(stats_path);
+    OrcaLoad { sessions = sessions, native_to_orca = native_to_orca, orca_stats = orca_stats }
+}
+
+// ------------------------------------------------------------------ 2. Antigravity
+
+struct AgyResult {
+    db_files_scanned: int,
+    unique_calls: int,
+    first_ts: str,
+    last_ts: str,
+    totals: AgyBucket,
+    totals_in_orca: AgyBucket,
+    totals_outside_orca: AgyBucket,
+    by_model: {AgyBucket},
+    by_model_order: [str],
+    by_source: {AgyBucket},
+    by_source_order: [str],
+    by_hour: {AgyBucket},
+    by_day: {AgyBucket},
+    top_conversations: [AgyRootSummary],
+}
+
+fn analyze_antigravity(native_to_orca: {OrcaSession}, tz_name: str) -> AgyResult {
+    let home = home_dir();
+    let app_dbs = (home / ".gemini" / "antigravity" / "conversations").glob("*.db") absolve |_| [];
+    let cli_dbs = (home / ".gemini" / "antigravity-cli" / "conversations").glob("*.db") absolve |_| [];
+    let orca_dbs = (home / "Library" / "Application Support" / "orca" / "agy-sessions").glob("*/conversations/*.db") absolve |_| [];
+    let sources: [(str, [Path])] = [
+        ("antigravity-app", app_dbs),
+        ("antigravity-cli", cli_dbs),
+        ("orca-agy", orca_dbs),
+    ];
+
+    let summary_titles: {str} = dict::new();
+    let sum_dbs: [Path] = [];
+    let p_s1 = home / ".gemini" / "antigravity" / "conversation_summaries.db";
+    if p_s1.exists() { sum_dbs.push(p_s1); }
+    let p_s2 = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db";
+    if p_s2.exists() { sum_dbs.push(p_s2); }
+    let orca_sums = (home / "Library" / "Application Support" / "orca" / "agy-sessions").glob("*/conversation_summaries.db") absolve |_| [];
+    for s in orca_sums { sum_dbs.push(s); }
+
+    for sdb in sum_dbs {
+        let db = Sqlite::open(sdb) absolve |_| Sqlite { id = -1 };
+        if db.id < 0 { continue; }
+        let rows = db.query("SELECT conversation_id, title FROM conversation_summaries") absolve |_| [];
+        db.close();
+        for row in rows {
+            let cid = row["conversation_id"]!.str_or("");
+            let title = row["title"]!.str_or("");
+            if cid != "" {
+                let prev = summary_titles[cid] ?? "";
+                if prev == "" && title != "" { summary_titles[cid] = title; }
+            }
+        }
+    }
+
+    let seen_requests: {AgyRecord} = dict::new();
+    let db_files_scanned = 0;
+
+    for (src_label, files) in sources {
+        for fpath in files {
+            db_files_scanned += 1;
+            let file_cid = fpath.stem();
+            let db = Sqlite::open(fpath) absolve |_| Sqlite { id = -1 };
+            if db.id < 0 { continue; }
+
+            let step_ts: {int} = dict::new();
+            let min_step_ts = -1;
+            let step_rows = db.query("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL") absolve |_| [];
+            for srow in step_rows {
+                let idx_s = f"{srow["idx"]!.int_or(-1)}";
+                let md_b64 = srow["metadata"]!.blob_or("");
+                if md_b64 == "" { continue; }
+                let fields = proto::decode_wire(md_b64) absolve |_| [];
+                for f in fields {
+                    if f.field == 1 && f.kind == "bytes" {
+                        let sub = proto::decode_wire(f.bytes_b64 ?? "") absolve |_| [];
+                        for sf in sub {
+                            if sf.field == 1 && sf.kind == "varint" {
+                                let sv = sf.int_val ?? 0;
+                                if sv > 1700000000 {
+                                    step_ts[idx_s] = sv;
+                                    if min_step_ts < 0 || sv < min_step_ts { min_step_ts = sv; }
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let gen_rows = db.query("SELECT idx, data FROM gen_metadata ORDER BY idx") absolve |_| [];
+            db.close();
+            if gen_rows.len() == 0 { continue; }
+            let file_mtime = (fpath.mtime_ms() absolve |_| 0) div 1000;
+
+            for grow in gen_rows {
+                let gidx = grow["idx"]!.int_or(0);
+                let blob_b64 = grow["data"]!.blob_or("");
+                if blob_b64 == "" { continue; }
+                let (m1_b64, step_indices) = decode_gen_metadata_top(blob_b64);
+                if m1_b64 == null { continue; }
+
+                let m1 = proto::decode_wire(m1_b64!) absolve |_| [];
+                let f4_b64: str? = null;
+                let model_id = "";
+                let model_display = "";
+                let tags: {str} = dict::new();
+
+                for f in m1 {
+                    if f.field == 4 && f.kind == "bytes" {
+                        f4_b64 = f.bytes_b64;
+                    } else if f.field == 19 && f.kind == "bytes" {
+                        model_id = proto_field_utf8(f);
+                    } else if f.field == 21 && f.kind == "bytes" {
+                        model_display = proto_field_utf8(f);
+                    } else if f.field == 20 && f.kind == "bytes" {
+                        let kv = proto::decode_wire(f.bytes_b64 ?? "") absolve |_| [];
+                        let tk = "";
+                        let tv = "";
+                        for kf in kv {
+                            if kf.field == 1 && kf.kind == "bytes" && tk == "" { tk = proto_field_utf8(kf); }
+                            else if kf.field == 2 && kf.kind == "bytes" && tv == "" { tv = proto_field_utf8(kf); }
+                        }
+                        if tk != "" { tags[tk] = tv; }
+                    }
+                }
+
+                if f4_b64 == null { continue; }
+                let ufields = proto::decode_wire(f4_b64!) absolve |_| [];
+                let uncached_in = 0;
+                let cached_in = 0;
+                let out_total = 0;
+                let thinking = 0;
+                let response_out = 0;
+                for uf in ufields {
+                    if uf.kind == "varint" {
+                        let uv = uf.int_val ?? 0;
+                        if uf.field == 2 { uncached_in = uv; }
+                        else if uf.field == 5 { cached_in = uv; }
+                        else if uf.field == 3 { out_total = uv; }
+                        else if uf.field == 9 { thinking = uv; }
+                        else if uf.field == 10 { response_out = uv; }
+                    }
+                }
+                if out_total == 0 && (thinking > 0 || response_out > 0) {
+                    out_total = thinking + response_out;
+                }
+
+                let cascade_id = tags["cascade_id"] ?? "";
+                if cascade_id == "" { cascade_id = file_cid; }
+                let root_cascade_id = tags["root_cascade_id"] ?? "";
+                if root_cascade_id == "" { root_cascade_id = cascade_id; }
+                let req_id = tags["request_id"] ?? "";
+                if req_id == "" { req_id = f"{cascade_id}:{gidx}"; }
+
+                let ts = -1;
+                for si in step_indices {
+                    let sk = f"{si}";
+                    if sk in step_ts {
+                        ts = step_ts[sk]!;
+                        break;
+                    }
+                }
+                if ts < 0 && min_step_ts >= 0 { ts = min_step_ts; }
+                if ts < 0 { ts = file_mtime; }
+
+                let in_orca = src_label == "orca-agy"
+                    || (cascade_id in native_to_orca)
+                    || (root_cascade_id in native_to_orca);
+                let parent_cid = tags["parent_cascade_id"] ?? "";
+                let mdisp = if model_display != "" { model_display } else if model_id != "" { model_id } else { "unknown" };
+
+                let rec = AgyRecord {
+                    req_id = req_id,
+                    source = src_label,
+                    in_orca = in_orca,
+                    cascade_id = cascade_id,
+                    root_cascade_id = root_cascade_id,
+                    is_subagent = parent_cid != "",
+                    model_display = mdisp,
+                    uncached_in = uncached_in,
+                    cached_in = cached_in,
+                    output = out_total,
+                    thinking = thinking,
+                    response_out = response_out,
+                    ts = ts,
+                };
+                let prev: AgyRecord? = if req_id in seen_requests { seen_requests[req_id] } else { null };
+                seen_requests[req_id] = merge_antigravity_record(prev, rec);
+            }
+        }
+    }
+
+    let totals = empty_agy_bucket();
+    let totals_orca = empty_agy_bucket();
+    let totals_outside = empty_agy_bucket();
+    let by_model: {AgyBucket} = dict::new();
+    let by_source: {AgyBucket} = dict::new();
+    let by_hour: {AgyBucket} = dict::new();
+    let by_day: {AgyBucket} = dict::new();
+    let by_root: {AgyBucket} = dict::new();
+    let root_in_orca: {bool} = dict::new();
+    let min_ts = -1;
+    let max_ts = -1;
+
+    for req_id in seen_requests.keys() {
+        let r = seen_requests[req_id]!;
+        if min_ts < 0 || r.ts < min_ts { min_ts = r.ts; }
+        if max_ts < 0 || r.ts > max_ts { max_ts = r.ts; }
+        let day = ts_to_local_date(r.ts.to_float(), tz_name);
+        let hr = ts_to_local_hour(r.ts.to_float(), tz_name);
+        if r.in_orca { root_in_orca[r.root_cascade_id] = true; }
+
+        totals = add_agy_record(totals, r);
+        if r.in_orca { totals_orca = add_agy_record(totals_orca, r); }
+        else { totals_outside = add_agy_record(totals_outside, r); }
+
+        by_model[r.model_display] = add_agy_record(by_model[r.model_display] ?? empty_agy_bucket(), r);
+        let src_k = if r.in_orca { "orca" } else { r.source };
+        by_source[src_k] = add_agy_record(by_source[src_k] ?? empty_agy_bucket(), r);
+        by_hour[hr] = add_agy_record(by_hour[hr] ?? empty_agy_bucket(), r);
+        by_day[day] = add_agy_record(by_day[day] ?? empty_agy_bucket(), r);
+        by_root[r.root_cascade_id] = add_agy_record(by_root[r.root_cascade_id] ?? empty_agy_bucket(), r);
+    }
+
+    let model_scores: {int} = dict::new();
+    for k in by_model.keys() { model_scores[k] = by_model[k]!.total_tokens; }
+    let by_model_order = sort_keys_desc(by_model.keys(), model_scores);
+
+    let src_scores: {int} = dict::new();
+    for k in by_source.keys() { src_scores[k] = by_source[k]!.total_tokens; }
+    let by_source_order = sort_keys_desc(by_source.keys(), src_scores);
+
+    let root_scores: {int} = dict::new();
+    for k in by_root.keys() { root_scores[k] = by_root[k]!.total_tokens; }
+    let root_order = sort_keys_desc(by_root.keys(), root_scores);
+
+    let top_convs: [AgyRootSummary] = [];
+    for rcid in root_order {
+        if top_convs.len() >= 10 { break; }
+        let title = "";
+        let has_orca = rcid in native_to_orca;
+        if has_orca {
+            let oi = native_to_orca[rcid]!;
+            if oi.name != "" { title = oi.name; }
+        }
+        if title == "" { title = summary_titles[rcid] ?? ""; }
+        if title == "" { title = if rcid.len() > 12 { rcid.slice(0, 12) } else { rcid }; }
+        top_convs.push(AgyRootSummary {
+            root_cascade_id = rcid,
+            title = title,
+            in_orca = has_orca || (root_in_orca[rcid] ?? false),
+            stats = by_root[rcid]!,
+        });
+    }
+
+    AgyResult {
+        db_files_scanned = db_files_scanned,
+        unique_calls = seen_requests.keys().len(),
+        first_ts = if min_ts >= 0 { ts_to_local_iso(min_ts.to_float(), tz_name) } else { "" },
+        last_ts = if max_ts >= 0 { ts_to_local_iso(max_ts.to_float(), tz_name) } else { "" },
+        totals = totals,
+        totals_in_orca = totals_orca,
+        totals_outside_orca = totals_outside,
+        by_model = by_model,
+        by_model_order = by_model_order,
+        by_source = by_source,
+        by_source_order = by_source_order,
+        by_hour = by_hour,
+        by_day = by_day,
+        top_conversations = top_convs,
+    }
+}
+
+// ------------------------------------------------------------------ 3. Claude JSONL + stats-cache archive
+
+struct ClaudeResult {
+    files_scanned: int,
+    cache_hits: int,
+    unique_calls: int,
+    unique_sessions: int,
+    orca_sessions_matched: int,
+    first_ts: str,
+    last_ts: str,
+    totals_all: TokenBucket,
+    totals_7d: TokenBucket,
+    totals_today: TokenBucket,
+    totals_in_orca: TokenBucket,
+    totals_outside_orca: TokenBucket,
+    by_model: {TokenBucket},
+    by_model_order: [str],
+    by_day: {TokenBucket},
+    by_project: {TokenBucket},
+    top_project_order: [str],
+    archive: [ArchiveRow],
+}
+
+fn analyze_claude(
+    native_to_orca: {OrcaSession},
+    as_of_date: str,
+    window_7d: {bool},
+    tz_name: str,
+    use_cache: bool,
+) -> ClaudeResult {
+    let root_dir = home_dir() / ".claude" / "projects";
+    let files = root_dir.glob("**/*.jsonl") absolve |_| [];
+    let cache_path = get_cache_dir() / "claude_file_cache_mimas_v1.json";
+    let file_cache = if use_cache { load_json_cache(cache_path) } else { Value::Object(dict::new()) };
+    let new_cache_map: {Value} = dict::new();
+    let cache_hits = 0;
+
+    let seen: {ClaudeRecord} = dict::new();
+    let root_prefix = root_dir.to_string() + "/";
+
+    for fpath in files {
+        let fstr = fpath.to_string();
+        let mtime_ms = fpath.mtime_ms() absolve |_| -1;
+        let fsize = fpath.size() absolve |_| -1;
+        if mtime_ms < 0 || fsize < 0 { continue; }
+        let mtime_sec = mtime_ms / 1000.0;
+
+        let rel = if fstr.starts_with(root_prefix) { fstr.slice(root_prefix.len(), fstr.len()) } else { fpath.name() };
+        let parts = rel.split("/");
+        let proj = if parts.len() > 0 { parts[0] } else { "" };
+        let base = fpath.stem();
+        let sess_id = if parts.len() >= 3 && parts[2] == "subagents" { parts[1] } else { base };
+        let in_orca = sess_id in native_to_orca;
+
+        let sig_str = f"{mtime_ms}:{fsize}";
+        let used_cached = false;
+        let rec_vals: [Value] = [];
+
+        if use_cache {
+            let ce = file_cache.get(fstr);
+            if ce.get("sig").str_or("") == sig_str {
+                if let rarr? = ce.get("recs").as_array() {
+                    rec_vals = rarr;
+                    used_cached = true;
+                    cache_hits += 1;
+                }
+            }
+        }
+
+        if !used_cached {
+            let local_seen: {ClaudeRecord} = dict::new();
+            let lines = fpath.lines() absolve |_| [];
+            for line in lines {
+                if !line.contains("\"usage\"") { continue; }
+                let d = parse::from_json(line) absolve |_| Value::Null;
+                let msg = d.get("message");
+                if msg.as_dict() == null { continue; }
+                let u = msg.get("usage");
+                if u.as_dict() == null { continue; }
+                let in_tok = u.get("input_tokens").int_or(0);
+                let cr_tok = u.get("cache_read_input_tokens").int_or(0);
+                let cc_tok = u.get("cache_creation_input_tokens").int_or(0);
+                let out_tok = u.get("output_tokens").int_or(0);
+                if in_tok + cr_tok + cc_tok + out_tok == 0 { continue; }
+                let model = msg.get("model").str_or("");
+                if model == "" { model = "unknown"; }
+                if model == "<synthetic>" { continue; }
+                let ts_s = d.get("timestamp").str_or("");
+                let ts = iso_to_ts(ts_s) ?? mtime_sec;
+                let dedup_key = d.get("requestId").str_or("");
+                if dedup_key == "" { dedup_key = msg.get("id").str_or(""); }
+                if dedup_key == "" { dedup_key = f"{fstr}:{ts}:{out_tok}"; }
+
+                let cand = ClaudeRecord {
+                    dedup_key = dedup_key, ts = ts, model = model, proj = proj,
+                    in_tok = in_tok, cr_tok = cr_tok, cc_tok = cc_tok, out_tok = out_tok,
+                    in_orca = false, sess_id = sess_id,
+                };
+                let prev: ClaudeRecord? = if dedup_key in local_seen { local_seen[dedup_key] } else { null };
+                local_seen[dedup_key] = merge_claude_record(prev, cand);
+            }
+            for dk in local_seen.keys() {
+                let r = local_seen[dk]!;
+                rec_vals.push(Value::Array([
+                    Value::String(r.dedup_key),
+                    Value::Number(r.ts),
+                    Value::String(r.model),
+                    Value::Number(r.in_tok.to_float()),
+                    Value::Number(r.cr_tok.to_float()),
+                    Value::Number(r.cc_tok.to_float()),
+                    Value::Number(r.out_tok.to_float()),
+                ]));
+            }
+        }
+
+        let centry: {Value} = dict::new();
+        centry["sig"] = Value::String(sig_str);
+        centry["recs"] = Value::Array(rec_vals);
+        new_cache_map[fstr] = Value::Object(centry);
+
+        for rv in rec_vals {
+            let dk = rv.at(0).str_or("");
+            let ts = rv.at(1).float_or(0.0);
+            let model = rv.at(2).str_or("unknown");
+            let in_tok = rv.at(3).int_or(0);
+            let cr_tok = rv.at(4).int_or(0);
+            let cc_tok = rv.at(5).int_or(0);
+            let out_tok = rv.at(6).int_or(0);
+            let cand = ClaudeRecord {
+                dedup_key = dk, ts = ts, model = model, proj = proj,
+                in_tok = in_tok, cr_tok = cr_tok, cc_tok = cc_tok, out_tok = out_tok,
+                in_orca = in_orca, sess_id = sess_id,
+            };
+            let prev: ClaudeRecord? = if dk in seen { seen[dk] } else { null };
+            seen[dk] = merge_claude_record(prev, cand);
+        }
+    }
+
+    if use_cache {
+        save_json_cache(cache_path, Value::Object(new_cache_map));
+    }
+
+    let totals_all = empty_bucket();
+    let totals_7d = empty_bucket();
+    let totals_today = empty_bucket();
+    let totals_orca = empty_bucket();
+    let totals_outside = empty_bucket();
+    let by_day: {TokenBucket} = dict::new();
+    let by_model: {TokenBucket} = dict::new();
+    let by_project: {TokenBucket} = dict::new();
+    let sessions_all: {bool} = dict::new();
+    let sessions_orca: {bool} = dict::new();
+    let min_ts = -1.0;
+    let max_ts = -1.0;
+
+    for dk in seen.keys() {
+        let r = seen[dk]!;
+        sessions_all[r.sess_id] = true;
+        if r.in_orca { sessions_orca[r.sess_id] = true; }
+        if min_ts < 0.0 || r.ts < min_ts { min_ts = r.ts; }
+        if max_ts < 0.0 || r.ts > max_ts { max_ts = r.ts; }
+        let day = ts_to_local_date(r.ts, tz_name);
+
+        totals_all = add_to_bucket(totals_all, r.in_tok, r.cr_tok, r.cc_tok, r.out_tok);
+        by_day[day] = add_to_bucket(by_day[day] ?? empty_bucket(), r.in_tok, r.cr_tok, r.cc_tok, r.out_tok);
+        by_model[r.model] = add_to_bucket(by_model[r.model] ?? empty_bucket(), r.in_tok, r.cr_tok, r.cc_tok, r.out_tok);
+        by_project[r.proj] = add_to_bucket(by_project[r.proj] ?? empty_bucket(), r.in_tok, r.cr_tok, r.cc_tok, r.out_tok);
+        if r.in_orca { totals_orca = add_to_bucket(totals_orca, r.in_tok, r.cr_tok, r.cc_tok, r.out_tok); }
+        else { totals_outside = add_to_bucket(totals_outside, r.in_tok, r.cr_tok, r.cc_tok, r.out_tok); }
+        if day in window_7d {
+            totals_7d = add_to_bucket(totals_7d, r.in_tok, r.cr_tok, r.cc_tok, r.out_tok);
+        }
+        if day == as_of_date {
+            totals_today = add_to_bucket(totals_today, r.in_tok, r.cr_tok, r.cc_tok, r.out_tok);
+        }
+    }
+
+    // Archive (~/.claude/stats-cache.json)
+    let archive_rows: [ArchiveRow] = [];
+    let sc_path = home_dir() / ".claude" / "stats-cache.json";
+    if sc_path.exists() {
+        let sc = load_json_cache(sc_path);
+        let act_msgs: {int} = dict::new();
+        let act_sess: {int} = dict::new();
+        let act_tools: {int} = dict::new();
+        let tok_map: {int} = dict::new();
+        let arch_days_set: {bool} = dict::new();
+        if let da? = sc.get("dailyActivity").as_array() {
+            for r in da {
+                let d = r.get("date").str_or("");
+                if d != "" {
+                    arch_days_set[d] = true;
+                    act_msgs[d] = r.get("messageCount").int_or(0);
+                    act_sess[d] = r.get("sessionCount").int_or(0);
+                    act_tools[d] = r.get("toolCallCount").int_or(0);
+                }
+            }
+        }
+        if let dm? = sc.get("dailyModelTokens").as_array() {
+            for r in dm {
+                let d = r.get("date").str_or("");
+                if d != "" {
+                    arch_days_set[d] = true;
+                    let sum_t = 0;
+                    if let tbm? = r.get("tokensByModel").as_dict() {
+                        for mk in tbm.keys() { sum_t += tbm[mk]!.int_or(0); }
+                    }
+                    tok_map[d] = sum_t;
+                }
+            }
+        }
+        let sorted_jsonl_days = by_day.keys().sorted();
+        let first_jsonl_day = if sorted_jsonl_days.len() > 0 { sorted_jsonl_days[0] } else { "9999-99-99" };
+        for d in arch_days_set.keys().sorted() {
+            let jtot = (by_day[d] ?? empty_bucket()).total_tokens;
+            let era = if d < first_jsonl_day { "pre_jsonl" } else { "overlap" };
+            archive_rows.push(ArchiveRow {
+                day = d,
+                messages = act_msgs[d] ?? 0,
+                sessions = act_sess[d] ?? 0,
+                tool_calls = act_tools[d] ?? 0,
+                cache_tokens = tok_map[d] ?? 0,
+                jsonl_tokens = jtot,
+                era = era,
+            });
+        }
+    }
+
+    let m_scores: {int} = dict::new();
+    for k in by_model.keys() { m_scores[k] = by_model[k]!.total_tokens; }
+    let by_model_order = sort_keys_desc(by_model.keys(), m_scores);
+
+    let p_scores: {int} = dict::new();
+    for k in by_project.keys() { p_scores[k] = by_project[k]!.total_tokens; }
+    let all_proj_order = sort_keys_desc(by_project.keys(), p_scores);
+    let top_project_order: [str] = [];
+    for k in all_proj_order {
+        if top_project_order.len() >= 10 { break; }
+        top_project_order.push(k);
+    }
+
+    ClaudeResult {
+        files_scanned = files.len(),
+        cache_hits = cache_hits,
+        unique_calls = seen.keys().len(),
+        unique_sessions = sessions_all.keys().len(),
+        orca_sessions_matched = sessions_orca.keys().len(),
+        first_ts = if min_ts >= 0.0 { ts_to_local_iso(min_ts, tz_name) } else { "" },
+        last_ts = if max_ts >= 0.0 { ts_to_local_iso(max_ts, tz_name) } else { "" },
+        totals_all = totals_all,
+        totals_7d = totals_7d,
+        totals_today = totals_today,
+        totals_in_orca = totals_orca,
+        totals_outside_orca = totals_outside,
+        by_model = by_model,
+        by_model_order = by_model_order,
+        by_day = by_day,
+        by_project = by_project,
+        top_project_order = top_project_order,
+        archive = archive_rows,
+    }
+}
+
+// ------------------------------------------------------------------ 4. Devin SQLite full history
+
+struct DevinResult {
+    total_sessions_all_time: int,
+    sessions_by_model_all_time: {int},
+    sessions_in_orca: int,
+    sessions_window: int,
+    sessions_today: int,
+    nonzero_credit_sessions: int,
+    first_session_date: str,
+    first_node_date: str,
+    closed_days_cached: int,
+    rows_scanned_live: int,
+    high_water_row_id: int,
+    totals_all: TokenBucket,
+    totals_7d: TokenBucket,
+    totals_today: TokenBucket,
+    totals_in_orca_all_time: TokenBucket,
+    totals_outside_all_time: TokenBucket,
+    totals_non_swe20_all_time: TokenBucket,
+    by_tier_all: {TokenBucket},
+    by_tier_7d: {TokenBucket},
+    by_model_all: {TokenBucket},
+    by_model_all_order: [str],
+    by_model_7d: {TokenBucket},
+    by_day: {DevinDay},
+}
+
+fn empty_devin_result() -> DevinResult {
+    DevinResult {
+        total_sessions_all_time = 0,
+        sessions_by_model_all_time = dict::new(),
+        sessions_in_orca = 0,
+        sessions_window = 0,
+        sessions_today = 0,
+        nonzero_credit_sessions = 0,
+        first_session_date = "",
+        first_node_date = "",
+        closed_days_cached = 0,
+        rows_scanned_live = 0,
+        high_water_row_id = 0,
+        totals_all = empty_bucket(),
+        totals_7d = empty_bucket(),
+        totals_today = empty_bucket(),
+        totals_in_orca_all_time = empty_bucket(),
+        totals_outside_all_time = empty_bucket(),
+        totals_non_swe20_all_time = empty_bucket(),
+        by_tier_all = dict::new(),
+        by_tier_7d = dict::new(),
+        by_model_all = dict::new(),
+        by_model_all_order = [],
+        by_model_7d = dict::new(),
+        by_day = dict::new(),
+    }
+}
+
+fn devin_day_to_val(dd: DevinDay) -> Value {
+    let m: {Value} = dict::new();
+    m["total"] = bucket_to_val(dd.total);
+    m["orca"] = bucket_to_val(dd.orca);
+    m["outside"] = bucket_to_val(dd.outside);
+    let tm: {Value} = dict::new();
+    for k in dd.tiers.keys() { tm[k] = bucket_to_val(dd.tiers[k]!); }
+    m["tiers"] = Value::Object(tm);
+    let mm: {Value} = dict::new();
+    for k in dd.models.keys() { mm[k] = bucket_to_val(dd.models[k]!); }
+    m["models"] = Value::Object(mm);
+    Value::Object(m)
+}
+
+fn devin_day_from_val(v: Value) -> DevinDay {
+    let total = bucket_from_val(v.get("total"));
+    let orca = bucket_from_val(v.get("orca"));
+    let outside = bucket_from_val(v.get("outside"));
+    let tiers: {TokenBucket} = dict::new();
+    if let td? = v.get("tiers").as_dict() {
+        for k in td.keys() { tiers[k] = bucket_from_val(td[k]!); }
+    }
+    let models: {TokenBucket} = dict::new();
+    if let md? = v.get("models").as_dict() {
+        for k in md.keys() { models[k] = bucket_from_val(md[k]!); }
+    }
+    DevinDay { total = total, orca = orca, outside = outside, tiers = tiers, models = models }
+}
+
+fn file_inode(path: Path) -> int {
+    let out = (process::run("stat", ["-f", "%i", path.to_string()]) absolve |_| "").trim();
+    if let n? = out.to_int() { return n; }
+    let out2 = (process::run("stat", ["-c", "%i", path.to_string()]) absolve |_| "").trim();
+    out2.to_int() ?? 0
+}
+
+fn row_sig_arr(row: {SqlValue}?, c0: str, c1: str, c2: str) -> Value {
+    if row == null { return Value::Array([]); }
+    Value::Array([
+        Value::Number(row[c0]!.int_or(0).to_float()),
+        Value::String(row[c1]!.str_or("")),
+        Value::Number(row[c2]!.int_or(0).to_float()),
+    ])
+}
+
+fn sig_val_eq(a: Value, b: Value) -> bool {
+    let ja = parse::to_json(a) absolve |_| "";
+    let jb = parse::to_json(b) absolve |_| "";
+    ja != "" && ja == jb
+}
+
+fn analyze_devin_full_history(
+    native_to_orca: {OrcaSession},
+    as_of_date: str,
+    window_7d: {bool},
+    cutoff_7d_ts: int,
+    cutoff_today_ts: int,
+    tz_name: str,
+    use_cache: bool,
+    db_path_opt: Path?,
+) -> DevinResult {
+    let db_path = db_path_opt ?? (home_dir() / ".local" / "share" / "devin" / "cli" / "sessions.db");
+    if !db_path.exists() { return empty_devin_result(); }
+    let db_size = db_path.size() absolve |_| -1;
+    if db_size < 0 { return empty_devin_result(); }
+
+    let db = Sqlite::open(db_path) absolve |_| Sqlite { id = -1 };
+    if db.id < 0 { return empty_devin_result(); }
+
+    // Sessions metadata
+    let all_sess = db.query("
+        SELECT id, model, created_at, last_activity_at,
+               CASE WHEN metadata IS NOT NULL AND json_valid(metadata)
+                    THEN COALESCE(CAST(json_extract(metadata, '$.total_credit_cost') AS REAL), 0.0)
+                    ELSE 0.0 END AS credit_cost
+        FROM sessions
+    ") absolve |_| [];
+
+    let sess_by_model: {int} = dict::new();
+    let sess_model: {str} = dict::new();
+    let sess_in_orca: {bool} = dict::new();
+    let sess_in_orca_cnt = 0;
+    let recent_7d_cnt = 0;
+    let today_cnt = 0;
+    let nonzero_credit = 0;
+    let earliest_sess_ts = -1;
+
+    for sr in all_sess {
+        let sid = sr["id"]!.str_or("");
+        let m = sr["model"]!.str_or("");
+        if m == "" { m = "unknown"; }
+        let cat = sr["created_at"]!.int_or(0);
+        let lat = sr["last_activity_at"]!.int_or(0);
+        let ccost = sr["credit_cost"]!.float_or(0.0);
+        if earliest_sess_ts < 0 || cat < earliest_sess_ts { earliest_sess_ts = cat; }
+        if ccost > 0.0 { nonzero_credit += 1; }
+        let in_o = sid in native_to_orca;
+        sess_model[sid] = m;
+        sess_in_orca[sid] = in_o;
+        sess_by_model[m] = (sess_by_model[m] ?? 0) + 1;
+        if in_o { sess_in_orca_cnt += 1; }
+        if lat >= cutoff_7d_ts { recent_7d_cnt += 1; }
+        if lat >= cutoff_today_ts { today_cnt += 1; }
+    }
+
+    let bounds = db.query_one("SELECT COALESCE(min(row_id), 0) AS lo, COALESCE(max(row_id), 0) AS hi FROM message_nodes") absolve |_| null;
+    let min_rid = if bounds != null { bounds["lo"]!.int_or(0) } else { 0 };
+    let max_rid = if bounds != null { bounds["hi"]!.int_or(0) } else { 0 };
+    let first_row = db.query_one("SELECT row_id, session_id, created_at FROM message_nodes ORDER BY row_id ASC LIMIT 1") absolve |_| null;
+    let first_row_sig = row_sig_arr(first_row, "row_id", "session_id", "created_at");
+    let wal_path = Path::new(db_path.to_string() + "-wal");
+    let wal_size = if wal_path.exists() { wal_path.size() absolve |_| 0 } else { 0 };
+    let db_ino = file_inode(db_path);
+
+    let freeze_before_day = as_of_date;
+    let cache_path = get_cache_dir() / "devin_history_v4.json";
+    let cache = if use_cache { load_json_cache(cache_path) } else { Value::Object(dict::new()) };
+
+    let closed_days: {DevinDay} = dict::new();
+    let open_start_rid = 0;
+    let cache_valid = false;
+
+    if use_cache
+        && cache.get("version").int_or(0) == 4
+        && cache.get("db_ino").int_or(-1) == db_ino
+        && cache.get("db_size").int_or(-1) <= db_size + wal_size
+        && cache.get("min_rid").int_or(-1) == min_rid
+        && sig_val_eq(cache.get("first_row_sig"), first_row_sig)
+        && cache.get("closed_max_rid").int_or(0) <= max_rid
+        && cache.get("freeze_before_day").str_or("") == freeze_before_day {
+        let closed_max_rid = cache.get("closed_max_rid").int_or(0);
+        let mid_rid = (min_rid + closed_max_rid) div 2;
+        let mid_row = db.query_one(
+            "SELECT row_id, session_id, length(chat_message) AS clen FROM message_nodes WHERE row_id >= ? ORDER BY row_id ASC LIMIT 1",
+            [mid_rid],
+        ) absolve |_| null;
+        let last_closed = db.query_one(
+            "SELECT row_id, session_id, length(chat_message) AS clen FROM message_nodes WHERE row_id = ?",
+            [closed_max_rid],
+        ) absolve |_| null;
+        if sig_val_eq(row_sig_arr(mid_row, "row_id", "session_id", "clen"), cache.get("mid_closed_sig"))
+            && sig_val_eq(row_sig_arr(last_closed, "row_id", "session_id", "clen"), cache.get("last_closed_sig")) {
+            if let cd? = cache.get("closed_days").as_dict() {
+                for dk in cd.keys() { closed_days[dk] = devin_day_from_val(cd[dk]!); }
+            }
+            open_start_rid = closed_max_rid + 1;
+            cache_valid = true;
+        }
+    }
+
+    let scan_start_rid = if cache_valid { open_start_rid } else { min_rid };
+    let rows_scanned = 0;
+    let scanned_reqs: {DevinRecord} = dict::new();
+    let req_max_rid: {int} = dict::new();
+
+    if max_rid >= scan_start_rid && max_rid > 0 {
+        rows_scanned = max_rid - scan_start_rid + 1;
+        // Chunked row_id scan keeps memory flat even on 19 GB DBs, extracting only tiny $.metadata in SQLite.
+        let chunk_sz = 25000;
+        let cur_lo = scan_start_rid;
+        while cur_lo <= max_rid {
+            let cur_hi = (cur_lo + chunk_sz - 1).min(max_rid);
+            let mrows = db.query("
+                SELECT row_id, session_id, created_at,
+                       COALESCE(json_extract(chat_message, '$.metadata'), '') AS md_json,
+                       COALESCE(json_extract(chat_message, '$.message_id'), '') AS msg_id
+                FROM message_nodes
+                WHERE row_id >= ? AND row_id <= ?
+                  AND instr(chat_message, '\"input_tokens\":') > 0
+                  AND json_valid(chat_message)
+                ORDER BY row_id ASC
+            ", (cur_lo, cur_hi)) absolve |_| [];
+
+            for mr in mrows {
+                let md_raw = mr["md_json"]!.str_or("");
+                if md_raw == "" { continue; }
+                let md = parse::from_json(md_raw) absolve |_| Value::Null;
+                if md.as_dict() == null { continue; }
+                let met = md.get("metrics");
+                if met.as_dict() == null { continue; }
+                let in_tok = met.get("input_tokens").int_or(0);
+                let out_tok = met.get("output_tokens").int_or(0);
+                let cr_tok = met.get("cache_read_tokens").int_or(0);
+                let cc_tok = met.get("cache_creation_tokens").int_or(0);
+                if in_tok + out_tok + cr_tok + cc_tok == 0 { continue; }
+                let rid = mr["row_id"]!.int_or(0);
+                let sid = mr["session_id"]!.str_or("");
+                let node_cat = mr["created_at"]!.int_or(0);
+                let req_id = md.get("request_id").str_or("");
+                if req_id == "" { req_id = mr["msg_id"]!.str_or(""); }
+                if req_id == "" { req_id = f"{sid}:{node_cat}:{out_tok}"; }
+                let gen_model = md.get("generation_model").str_or("");
+                if gen_model == "" { gen_model = sess_model[sid] ?? "unknown"; }
+                if gen_model == "" { gen_model = "unknown"; }
+                let md_cat = md.get("created_at").str_or("");
+                let ts = iso_to_ts(md_cat) ?? node_cat.to_float();
+                let in_o = sess_in_orca[sid] ?? false;
+
+                let cand = DevinRecord {
+                    ts = ts, gen_model = gen_model, sid = sid,
+                    in_tok = in_tok, cr_tok = cr_tok, cc_tok = cc_tok, out_tok = out_tok,
+                    in_orca = in_o,
+                };
+                let prev: DevinRecord? = if req_id in scanned_reqs { scanned_reqs[req_id] } else { null };
+                scanned_reqs[req_id] = merge_devin_record(prev, cand);
+                let prev_r = req_max_rid[req_id] ?? 0;
+                if rid > prev_r { req_max_rid[req_id] = rid; }
+            }
+            cur_lo = cur_hi + 1;
+        }
+    }
+
+    let open_reqs_final: {DevinRecord} = dict::new();
+    if !cache_valid {
+        let first_open_rid = -1;
+        for req_id in scanned_reqs.keys() {
+            let rec = scanned_reqs[req_id]!;
+            let day = ts_to_local_date(rec.ts, tz_name);
+            if day >= freeze_before_day {
+                let r = req_max_rid[req_id] ?? max_rid;
+                if first_open_rid < 0 || r < first_open_rid { first_open_rid = r; }
+            }
+        }
+        let safe_closed_max = if first_open_rid >= 0 { first_open_rid - 1 } else { max_rid };
+        let new_closed: {DevinDay} = dict::new();
+
+        for req_id in scanned_reqs.keys() {
+            let rec = scanned_reqs[req_id]!;
+            let r = req_max_rid[req_id] ?? max_rid;
+            let day = ts_to_local_date(rec.ts, tz_name);
+            if r <= safe_closed_max && day < freeze_before_day {
+                let dd = new_closed[day] ?? empty_devin_day();
+                let tier = classify_devin_tier(rec.gen_model);
+                let new_tiers = dd.tiers;
+                new_tiers[tier] = add_to_bucket(new_tiers[tier] ?? empty_bucket(), rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok);
+                let new_models = dd.models;
+                new_models[rec.gen_model] = add_to_bucket(new_models[rec.gen_model] ?? empty_bucket(), rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok);
+                new_closed[day] = DevinDay {
+                    total = add_to_bucket(dd.total, rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok),
+                    orca = if rec.in_orca { add_to_bucket(dd.orca, rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok) } else { dd.orca },
+                    outside = if !rec.in_orca { add_to_bucket(dd.outside, rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok) } else { dd.outside },
+                    tiers = new_tiers,
+                    models = new_models,
+                };
+            } else {
+                open_reqs_final[req_id] = rec;
+            }
+        }
+        closed_days = new_closed;
+
+        if use_cache && safe_closed_max >= min_rid && max_rid > 0 {
+            let mid_rid = (min_rid + safe_closed_max) div 2;
+            let mid_row = db.query_one(
+                "SELECT row_id, session_id, length(chat_message) AS clen FROM message_nodes WHERE row_id >= ? ORDER BY row_id ASC LIMIT 1",
+                [mid_rid],
+            ) absolve |_| null;
+            let last_closed = db.query_one(
+                "SELECT row_id, session_id, length(chat_message) AS clen FROM message_nodes WHERE row_id = ?",
+                [safe_closed_max],
+            ) absolve |_| null;
+            let cobj: {Value} = dict::new();
+            cobj["version"] = Value::Number(4.0);
+            cobj["db_ino"] = Value::Number(db_ino.to_float());
+            cobj["db_size"] = Value::Number(db_size.to_float());
+            cobj["min_rid"] = Value::Number(min_rid.to_float());
+            cobj["first_row_sig"] = first_row_sig;
+            cobj["freeze_before_day"] = Value::String(freeze_before_day);
+            cobj["closed_max_rid"] = Value::Number(safe_closed_max.to_float());
+            cobj["mid_closed_sig"] = row_sig_arr(mid_row, "row_id", "session_id", "clen");
+            cobj["last_closed_sig"] = row_sig_arr(last_closed, "row_id", "session_id", "clen");
+            let cdm: {Value} = dict::new();
+            for dk in closed_days.keys() { cdm[dk] = devin_day_to_val(closed_days[dk]!); }
+            cobj["closed_days"] = Value::Object(cdm);
+            save_json_cache(cache_path, Value::Object(cobj));
+        }
+    } else {
+        open_reqs_final = scanned_reqs;
+    }
+
+    db.close();
+
+    // Combine closed_days + open_reqs_final
+    let all_days_map: {DevinDay} = dict::new();
+    for dk in closed_days.keys() { all_days_map[dk] = closed_days[dk]!; }
+    for req_id in open_reqs_final.keys() {
+        let rec = open_reqs_final[req_id]!;
+        let day = ts_to_local_date(rec.ts, tz_name);
+        let dd = all_days_map[day] ?? empty_devin_day();
+        let tier = classify_devin_tier(rec.gen_model);
+        let nt = dd.tiers;
+        nt[tier] = add_to_bucket(nt[tier] ?? empty_bucket(), rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok);
+        let nm = dd.models;
+        nm[rec.gen_model] = add_to_bucket(nm[rec.gen_model] ?? empty_bucket(), rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok);
+        all_days_map[day] = DevinDay {
+            total = add_to_bucket(dd.total, rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok),
+            orca = if rec.in_orca { add_to_bucket(dd.orca, rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok) } else { dd.orca },
+            outside = if !rec.in_orca { add_to_bucket(dd.outside, rec.in_tok, rec.cr_tok, rec.cc_tok, rec.out_tok) } else { dd.outside },
+            tiers = nt,
+            models = nm,
+        };
+    }
+
+    let totals_all = empty_bucket();
+    let totals_7d = empty_bucket();
+    let totals_today = empty_bucket();
+    let totals_orca_all = empty_bucket();
+    let totals_outside_all = empty_bucket();
+    let totals_non_swe20_all = empty_bucket();
+    let by_tier_all: {TokenBucket} = dict::new();
+    let by_tier_7d: {TokenBucket} = dict::new();
+    let by_model_all: {TokenBucket} = dict::new();
+    let by_model_7d: {TokenBucket} = dict::new();
+
+    let sorted_days = all_days_map.keys().sorted();
+    for day in sorted_days {
+        let dm = all_days_map[day]!;
+        totals_all = merge_buckets(totals_all, dm.total);
+        totals_orca_all = merge_buckets(totals_orca_all, dm.orca);
+        totals_outside_all = merge_buckets(totals_outside_all, dm.outside);
+        for t in dm.tiers.keys() {
+            let tv = dm.tiers[t]!;
+            by_tier_all[t] = merge_buckets(by_tier_all[t] ?? empty_bucket(), tv);
+            if t != "swe-2.0 (unlimited)" {
+                totals_non_swe20_all = merge_buckets(totals_non_swe20_all, tv);
+            }
+        }
+        for m in dm.models.keys() {
+            let mv = dm.models[m]!;
+            by_model_all[m] = merge_buckets(by_model_all[m] ?? empty_bucket(), mv);
+        }
+        if day in window_7d {
+            totals_7d = merge_buckets(totals_7d, dm.total);
+            for t in dm.tiers.keys() { by_tier_7d[t] = merge_buckets(by_tier_7d[t] ?? empty_bucket(), dm.tiers[t]!); }
+            for m in dm.models.keys() { by_model_7d[m] = merge_buckets(by_model_7d[m] ?? empty_bucket(), dm.models[m]!); }
+        }
+        if day == as_of_date {
+            totals_today = merge_buckets(totals_today, dm.total);
+        }
+    }
+
+    let dm_scores: {int} = dict::new();
+    for k in by_model_all.keys() { dm_scores[k] = by_model_all[k]!.total_tokens; }
+    let by_model_all_order = sort_keys_desc(by_model_all.keys(), dm_scores);
+
+    DevinResult {
+        total_sessions_all_time = all_sess.len(),
+        sessions_by_model_all_time = sess_by_model,
+        sessions_in_orca = sess_in_orca_cnt,
+        sessions_window = recent_7d_cnt,
+        sessions_today = today_cnt,
+        nonzero_credit_sessions = nonzero_credit,
+        first_session_date = if earliest_sess_ts >= 0 { ts_to_local_date(earliest_sess_ts.to_float(), tz_name) } else { "" },
+        first_node_date = if sorted_days.len() > 0 { sorted_days[0] } else { "" },
+        closed_days_cached = closed_days.keys().len(),
+        rows_scanned_live = rows_scanned,
+        high_water_row_id = max_rid,
+        totals_all = totals_all,
+        totals_7d = totals_7d,
+        totals_today = totals_today,
+        totals_in_orca_all_time = totals_orca_all,
+        totals_outside_all_time = totals_outside_all,
+        totals_non_swe20_all_time = totals_non_swe20_all,
+        by_tier_all = by_tier_all,
+        by_tier_7d = by_tier_7d,
+        by_model_all = by_model_all,
+        by_model_all_order = by_model_all_order,
+        by_model_7d = by_model_7d,
+        by_day = all_days_map,
+    }
+}
+
+// ------------------------------------------------------------------ 5. Git churn
+
+fn git_repo_label(repo: Path) -> str {
+    let out = (process::run("git", ["-C", repo.to_string(), "rev-parse", "--git-common-dir"]) absolve |_| "").trim();
+    if out != "" {
+        let p = Path::new(out);
+        let resolved = if p.is_absolute() { p.resolve() absolve |_| p } else { (repo / out).resolve() absolve |_| p };
+        if resolved.name() == ".git" {
+            if let par? = resolved.parent() { return par.name(); }
+        }
+        return resolved.stem();
+    }
+    repo.name()
+}
+
+fn parse_git_numstat_text(raw: str, valid_days: {bool}?, clean_only: bool, repo_ns: str) -> {GitDay} {
+    let commits_m: {int} = dict::new();
+    let loc_add_m: {int} = dict::new();
+    let loc_del_m: {int} = dict::new();
+    let raw_add_m: {int} = dict::new();
+    let raw_del_m: {int} = dict::new();
+    let files_seen: {bool} = dict::new();
+    let files_cnt: {int} = dict::new();
+    let seen_hashes: {bool} = dict::new();
+    let cur_day = "";
+    let skip_commit = false;
+
+    for line in raw.split("\n") {
+        if line.starts_with("@@@") {
+            let rest = line.slice(3, line.len());
+            let parts = rest.split("|");
+            cur_day = parts[0].trim();
+            let chash = if parts.len() > 1 { parts[1].trim() } else { "" };
+            if let vd? = valid_days {
+                if !(cur_day in vd) { skip_commit = true; continue; }
+            }
+            if chash != "" && (chash in seen_hashes) { skip_commit = true; continue; }
+            if chash != "" { seen_hashes[chash] = true; }
+            skip_commit = false;
+            commits_m[cur_day] = (commits_m[cur_day] ?? 0) + 1;
+            continue;
+        }
+        if skip_commit || cur_day == "" || line.trim() == "" { continue; }
+        let cols = line.split("\t");
+        if cols.len() < 3 { continue; }
+        let a_s = cols[0].trim();
+        let d_s = cols[1].trim();
+        let fpath = cols[2].trim();
+        let add_n = a_s.to_int() ?? 0;
+        let del_n = d_s.to_int() ?? 0;
+        raw_add_m[cur_day] = (raw_add_m[cur_day] ?? 0) + add_n;
+        raw_del_m[cur_day] = (raw_del_m[cur_day] ?? 0) + del_n;
+        if clean_only && !is_clean_code_path(fpath) { continue; }
+        let fkey = if repo_ns != "" { f"{cur_day}|{repo_ns}:{fpath}" } else { f"{cur_day}|{fpath}" };
+        if !(fkey in files_seen) {
+            files_seen[fkey] = true;
+            files_cnt[cur_day] = (files_cnt[cur_day] ?? 0) + 1;
+        }
+        loc_add_m[cur_day] = (loc_add_m[cur_day] ?? 0) + add_n;
+        loc_del_m[cur_day] = (loc_del_m[cur_day] ?? 0) + del_n;
+    }
+
+    let out: {GitDay} = dict::new();
+    for d in commits_m.keys().sorted() {
+        let la = loc_add_m[d] ?? 0;
+        let ld = loc_del_m[d] ?? 0;
+        out[d] = GitDay {
+            commits = commits_m[d] ?? 0,
+            files_touched = files_cnt[d] ?? 0,
+            loc_added = la,
+            loc_deleted = ld,
+            net_loc = la - ld,
+            raw_added = raw_add_m[d] ?? 0,
+            raw_deleted = raw_del_m[d] ?? 0,
+            surviving_loc = 0,
+            survival_state = "pending",
+        };
+    }
+    out
+}
+
+fn collect_git_churn(repos: [Path], git_ref: str, all_days: [str], use_cache: bool) -> ({GitDay}, str) {
+    let since_day = all_days[0];
+    let valid_days: {bool} = dict::new();
+    for d in all_days { valid_days[d] = true; }
+    let used_ref = git_ref;
+
+    let sig_parts: [str] = [];
+    let resolved_refs: [(Path, str, str)] = [];
+    for repo in repos {
+        let ref_s = git_ref;
+        let sha = (process::run("git", ["-C", repo.to_string(), "rev-parse", "--verify", "--quiet", ref_s]) absolve |_| "").trim();
+        if sha == "" {
+            ref_s = "HEAD";
+            used_ref = "HEAD";
+            sha = (process::run("git", ["-C", repo.to_string(), "rev-parse", "--verify", "--quiet", ref_s]) absolve |_| "").trim();
+        }
+        if sha == "" { sha = "none"; }
+        let rlabel = git_repo_label(repo);
+        sig_parts.push(f"{rlabel}:{ref_s}:{sha}");
+        resolved_refs.push((repo, ref_s, rlabel));
+    }
+
+    let cache_key = f"{since_day}|{all_days[all_days.len() - 1]}|" + sig_parts.join("|");
+    let cache_path = get_cache_dir() / "git_churn_cache_mimas_v1.json";
+    if use_cache {
+        let cached = load_json_cache(cache_path);
+        if cached.get("key").str_or("") == cache_key {
+            let uref = cached.get("used_ref").str_or(used_ref);
+            let out: {GitDay} = dict::new();
+            if let bd? = cached.get("by_day").as_dict() {
+                for dk in bd.keys() {
+                    let g = bd[dk]!;
+                    out[dk] = GitDay {
+                        commits = g.get("commits").int_or(0),
+                        files_touched = g.get("files_touched").int_or(0),
+                        loc_added = g.get("loc_added").int_or(0),
+                        loc_deleted = g.get("loc_deleted").int_or(0),
+                        net_loc = g.get("net_loc").int_or(0),
+                        raw_added = g.get("raw_added").int_or(0),
+                        raw_deleted = g.get("raw_deleted").int_or(0),
+                        surviving_loc = g.get("surviving_loc").int_or(0),
+                        survival_state = g.get("survival_state").str_or("pending"),
+                    };
+                }
+            }
+            return (out, uref);
+        }
+    }
+
+    let merged: {GitDay} = dict::new();
+    for (repo, ref_s, rlabel) in resolved_refs {
+        let raw = process::run("git", [
+            "-C", repo.to_string(), "log", ref_s,
+            f"--since={since_day} 00:00:00", "--no-merges",
+            "--format=@@@%cs|%H", "--numstat",
+        ]) absolve |_| "";
+        if raw != "" {
+            let part = parse_git_numstat_text(raw, valid_days, true, rlabel);
+            for d in part.keys() {
+                let r = part[d]!;
+                let dst = merged[d] ?? empty_git_day("pending");
+                merged[d] = GitDay {
+                    commits = dst.commits + r.commits,
+                    files_touched = dst.files_touched + r.files_touched,
+                    loc_added = dst.loc_added + r.loc_added,
+                    loc_deleted = dst.loc_deleted + r.loc_deleted,
+                    net_loc = dst.net_loc + r.net_loc,
+                    raw_added = dst.raw_added + r.raw_added,
+                    raw_deleted = dst.raw_deleted + r.raw_deleted,
+                    surviving_loc = 0,
+                    survival_state = "pending",
+                };
+            }
+        }
+    }
+
+    let out: {GitDay} = dict::new();
+    for d in all_days {
+        out[d] = merged[d] ?? empty_git_day("pending");
+    }
+
+    if use_cache {
+        let cobj: {Value} = dict::new();
+        cobj["key"] = Value::String(cache_key);
+        cobj["used_ref"] = Value::String(used_ref);
+        let bdm: {Value} = dict::new();
+        for d in all_days {
+            let g = out[d]!;
+            let gm: {Value} = dict::new();
+            gm["commits"] = Value::Number(g.commits.to_float());
+            gm["files_touched"] = Value::Number(g.files_touched.to_float());
+            gm["loc_added"] = Value::Number(g.loc_added.to_float());
+            gm["loc_deleted"] = Value::Number(g.loc_deleted.to_float());
+            gm["net_loc"] = Value::Number(g.net_loc.to_float());
+            gm["raw_added"] = Value::Number(g.raw_added.to_float());
+            gm["raw_deleted"] = Value::Number(g.raw_deleted.to_float());
+            gm["surviving_loc"] = Value::Number(g.surviving_loc.to_float());
+            gm["survival_state"] = Value::String(g.survival_state);
+            bdm[d] = Value::Object(gm);
+        }
+        cobj["by_day"] = Value::Object(bdm);
+        save_json_cache(cache_path, Value::Object(cobj));
+    }
+
+    (out, used_ref)
+}
+
+// ------------------------------------------------------------------ 6. Data block rendering & .memex patcher
+
+struct UsageMeta {
+    generated_at: str,
+    as_of_date: str,
+    history_start: str,
+    timezone: str,
+    repo_name: str,
+    git_ref: str,
+    orca_first_date: str,
+}
+
+struct OrcaSummary {
+    total_sessions: int,
+    sessions_by_provider: {int},
+    sessions_active_today_by_provider: {int},
+    aggregates: Value,
+}
+
+fn build_data_blocks(
+    meta: UsageMeta,
+    history_days: [str],
+    orca: OrcaSummary,
+    agy: AgyResult,
+    claude: ClaudeResult,
+    devin: DevinResult,
+    git_churn: {GitDay},
+    include_private: bool,
+) -> {str} {
+    let blocks: {str} = dict::new();
+
+    // 1. usage_meta
+    let agg_spawned = orca.aggregates.get("totalAgentsSpawned").int_or(0);
+    let agg_prs = orca.aggregates.get("totalPRsCreated").int_or(0);
+    let agg_hrs = orca.aggregates.get("totalAgentTimeMs").float_or(0.0) / 3600000.0;
+    let meta_rows: [(str, str)] = [
+        ("generated_at", meta.generated_at),
+        ("as_of_date", meta.as_of_date),
+        ("history_start", meta.history_start),
+        ("history_days", f"{history_days.len()}"),
+        ("timezone", meta.timezone),
+        ("privacy_mode", if include_private { "private" } else { "anonymized" }),
+        ("repo_name", meta.repo_name),
+        ("git_ref", meta.git_ref),
+        ("orca_first_date", if meta.orca_first_date != "" { meta.orca_first_date } else { "none" }),
+        ("orca_total_sessions", f"{orca.total_sessions}"),
+        ("orca_agents_spawned", f"{agg_spawned}"),
+        ("orca_prs_created", f"{agg_prs}"),
+        ("orca_agent_hours", agg_hrs.format(1)),
+        ("agy_db_files", f"{agy.db_files_scanned}"),
+        ("agy_first_ts", if agy.first_ts != "" { agy.first_ts } else { "none" }),
+        ("agy_last_ts", if agy.last_ts != "" { agy.last_ts } else { "none" }),
+        ("claude_files", f"{claude.files_scanned}"),
+        ("claude_sessions", f"{claude.unique_sessions}"),
+        ("claude_orca_sessions", f"{claude.orca_sessions_matched}"),
+        ("claude_first_ts", if claude.first_ts != "" { claude.first_ts } else { "none" }),
+        ("claude_last_ts", if claude.last_ts != "" { claude.last_ts } else { "none" }),
+        ("devin_sessions_all", f"{devin.total_sessions_all_time}"),
+        ("devin_sessions_orca", f"{devin.sessions_in_orca}"),
+        ("devin_sessions_window", f"{devin.sessions_window}"),
+        ("devin_sessions_today", f"{devin.sessions_today}"),
+        ("devin_first_session_date", if devin.first_session_date != "" { devin.first_session_date } else { "none" }),
+        ("devin_first_node_date", if devin.first_node_date != "" { devin.first_node_date } else { "none" }),
+        ("devin_nonzero_credit_sessions", f"{devin.nonzero_credit_sessions}"),
+    ];
+    let um_lines: [str] = ["usage_meta", "key,value"];
+    for (k, v) in meta_rows { um_lines.push(f"{k},{sanitize_csv_cell(v, 96)}"); }
+    blocks["usage_meta"] = um_lines.join("\n");
+
+    // 2. orca_providers
+    let ps = orca.sessions_by_provider;
+    let pt = orca.sessions_active_today_by_provider;
+    let op_lines: [str] = [
+        "orca_providers",
+        "provider,orca_sessions,active_today,matched_calls,matched_total,matched_output,outside_total,outside_output,scope_note",
+        f"antigravity,{ps["antigravity"] ?? 0},{pt["antigravity"] ?? 0},{agy.totals_in_orca.calls},{agy.totals_in_orca.total_tokens},{agy.totals_in_orca.output},{agy.totals_outside_orca.total_tokens},{agy.totals_outside_orca.output},since 2026-12-07",
+        f"claude,{ps["claude"] ?? 0},{pt["claude"] ?? 0},{claude.totals_in_orca.calls},{claude.totals_in_orca.total_tokens},{claude.totals_in_orca.output},{claude.totals_outside_orca.total_tokens},{claude.totals_outside_orca.output},exact jsonl since 2026-11-02",
+        f"devin,{ps["devin"] ?? 0},{pt["devin"] ?? 0},{devin.totals_in_orca_all_time.calls},{devin.totals_in_orca_all_time.total_tokens},{devin.totals_in_orca_all_time.output},{devin.totals_outside_all_time.total_tokens},{devin.totals_outside_all_time.output},message_nodes since 2026-11-11",
+        f"codex,{ps["codex"] ?? 0},{pt["codex"] ?? 0},0,0,0,0,0,not scanned yet",
+        f"cursor,{ps["cursor"] ?? 0},{pt["cursor"] ?? 0},0,0,0,0,0,not scanned yet",
+    ];
+    blocks["orca_providers"] = op_lines.join("\n");
+
+    // 3. daily_history
+    let dh_lines: [str] = [
+        "daily_history",
+        "day,agy_total,agy_out,claude_total,claude_out,devin_total,devin_out,devin_3p_total,devin_3p_out,devin_swe21_total,devin_swe20_total,total_in,cached_in,commits,loc_added,loc_deleted,net_loc,surviving_loc,survival_state",
+    ];
+    for d in history_days {
+        let at = agy.by_day[d] ?? empty_agy_bucket();
+        let ct = claude.by_day[d] ?? empty_bucket();
+        let dm = devin.by_day[d] ?? empty_devin_day();
+        let dt = dm.total;
+        let dt_3p = dm.tiers["on-demand-3p"] ?? empty_bucket();
+        let dt_21 = dm.tiers["swe-2.1"] ?? empty_bucket();
+        let dt_20 = dm.tiers["swe-2.0 (unlimited)"] ?? empty_bucket();
+        let gc = git_churn[d] ?? empty_git_day("pending");
+        let tot_in = at.uncached_in + at.cached_in + ct.uncached_in + ct.cache_read + ct.cache_create
+            + dt.uncached_in + dt.cache_read + dt.cache_create;
+        let cached_in = at.cached_in + ct.cache_read + dt.cache_read;
+        dh_lines.push(f"{d},{at.total_tokens},{at.output},{ct.total_tokens},{ct.output},{dt.total_tokens},{dt.output},{dt_3p.total_tokens},{dt_3p.output},{dt_21.total_tokens},{dt_20.total_tokens},{tot_in},{cached_in},{gc.commits},{gc.loc_added},{gc.loc_deleted},{gc.net_loc},{gc.surviving_loc},{gc.survival_state}");
+    }
+    blocks["daily_history"] = dh_lines.join("\n");
+
+    // 4. claude_archive
+    let arch_lines: [str] = ["claude_archive", "day,messages,sessions,tool_calls,cache_tokens,jsonl_tokens,era"];
+    if claude.archive.len() == 0 {
+        arch_lines.push(f"{meta.as_of_date},0,0,0,0,0,empty");
+    } else {
+        for r in claude.archive {
+            arch_lines.push(f"{r.day},{r.messages},{r.sessions},{r.tool_calls},{r.cache_tokens},{r.jsonl_tokens},{r.era}");
+        }
+    }
+    blocks["claude_archive"] = arch_lines.join("\n");
+
+    // 5. agy_hourly (up to last 24 active hours)
+    let hr_keys = agy.by_hour.keys().sorted();
+    let hr_start = if hr_keys.len() > 24 { hr_keys.len() - 24 } else { 0 };
+    let hr_lines: [str] = ["agy_hourly", "hour,calls,uncached_in,cached_in,output,thinking,response_out,subagent_calls"];
+    if hr_keys.len() == 0 {
+        hr_lines.push(f"{meta.as_of_date} 00:00,0,0,0,0,0,0,0");
+    } else {
+        let i = hr_start;
+        while i < hr_keys.len() {
+            let hr = hr_keys[i];
+            let v = agy.by_hour[hr]!;
+            hr_lines.push(f"{hr},{v.calls},{v.uncached_in},{v.cached_in},{v.output},{v.thinking},{v.response_out},{v.subagent_calls}");
+            i += 1;
+        }
+    }
+    blocks["agy_hourly"] = hr_lines.join("\n");
+
+    // 6. agy_sources
+    let src_lines: [str] = ["agy_sources", "source,calls,uncached_in,cached_in,output,thinking,response_out"];
+    if agy.by_source_order.len() == 0 {
+        src_lines.push("orca,0,0,0,0,0,0");
+    } else {
+        for src in agy.by_source_order {
+            let v = agy.by_source[src]!;
+            src_lines.push(f"{src},{v.calls},{v.uncached_in},{v.cached_in},{v.output},{v.thinking},{v.response_out}");
+        }
+    }
+    blocks["agy_sources"] = src_lines.join("\n");
+
+    // 7. agy_sessions (top 8; anonymized by default)
+    let sess_lines: [str] = ["agy_sessions", "title,in_orca,calls,uncached_in,cached_in,output,thinking,response_out,subagent_calls"];
+    if agy.top_conversations.len() == 0 {
+        sess_lines.push("session-01,no,0,0,0,0,0,0,0");
+    } else {
+        let idx = 0;
+        while idx < agy.top_conversations.len() && idx < 8 {
+            let s = agy.top_conversations[idx];
+            let label = if include_private { sanitize_csv_cell(s.title, 46) } else { f"session-{pad2(idx + 1)}" };
+            let orca_s = if s.in_orca { "yes" } else { "no" };
+            let st = s.stats;
+            sess_lines.push(f"{label},{orca_s},{st.calls},{st.uncached_in},{st.cached_in},{st.output},{st.thinking},{st.response_out},{st.subagent_calls}");
+            idx += 1;
+        }
+    }
+    blocks["agy_sessions"] = sess_lines.join("\n");
+
+    // 8. claude_windows
+    let cw_rows: [(str, TokenBucket)] = [
+        ("all_time", claude.totals_all),
+        ("last_7d", claude.totals_7d),
+        ("today", claude.totals_today),
+        ("in_orca", claude.totals_in_orca),
+        ("outside_orca", claude.totals_outside_orca),
+    ];
+    let cw_lines: [str] = ["claude_windows", "window,calls,uncached_in,cache_read,cache_create,output,total_tokens"];
+    for (label, v) in cw_rows {
+        cw_lines.push(f"{label},{v.calls},{v.uncached_in},{v.cache_read},{v.cache_create},{v.output},{v.total_tokens}");
+    }
+    blocks["claude_windows"] = cw_lines.join("\n");
+
+    // 9. claude_models
+    let cm_lines: [str] = ["claude_models", "model,calls,uncached_in,cache_read,cache_create,output,total_tokens"];
+    if claude.by_model_order.len() == 0 {
+        cm_lines.push("none,0,0,0,0,0,0");
+    } else {
+        for m in claude.by_model_order {
+            let v = claude.by_model[m]!;
+            cm_lines.push(f"{sanitize_csv_cell(m, 40)},{v.calls},{v.uncached_in},{v.cache_read},{v.cache_create},{v.output},{v.total_tokens}");
+        }
+    }
+    blocks["claude_models"] = cm_lines.join("\n");
+
+    // 10. claude_workspaces
+    let cp_lines: [str] = ["claude_workspaces", "workspace,calls,output,total_tokens"];
+    if claude.top_project_order.len() == 0 {
+        cp_lines.push("ws-01,0,0,0");
+    } else {
+        let idx = 0;
+        while idx < claude.top_project_order.len() {
+            let p = claude.top_project_order[idx];
+            let v = claude.by_project[p]!;
+            let label = if include_private { sanitize_csv_cell(shorten_workspace(p), 44) } else { f"ws-{pad2(idx + 1)}" };
+            cp_lines.push(f"{label},{v.calls},{v.output},{v.total_tokens}");
+            idx += 1;
+        }
+    }
+    blocks["claude_workspaces"] = cp_lines.join("\n");
+
+    // 11. devin_tiers_all
+    let dt_lines: [str] = ["devin_tiers_all", "tier,billing_pool,calls,uncached_in,cache_read,cache_create,output,total_tokens"];
+    for tier in ["swe-2.1", "swe-2.0 (unlimited)", "on-demand-3p", "other"] {
+        let v = devin.by_tier_all[tier] ?? empty_bucket();
+        dt_lines.push(f"{tier},{tier_billing_note(tier)},{v.calls},{v.uncached_in},{v.cache_read},{v.cache_create},{v.output},{v.total_tokens}");
+    }
+    blocks["devin_tiers_all"] = dt_lines.join("\n");
+
+    // 12. devin_models_all (top 14)
+    let dm_lines: [str] = ["devin_models_all", "model,tier,calls,uncached_in,cache_read,cache_create,output,total_tokens"];
+    if devin.by_model_all_order.len() == 0 {
+        dm_lines.push("none,other,0,0,0,0,0,0");
+    } else {
+        let idx = 0;
+        while idx < devin.by_model_all_order.len() && idx < 14 {
+            let m = devin.by_model_all_order[idx];
+            let v = devin.by_model_all[m]!;
+            dm_lines.push(f"{sanitize_csv_cell(m, 36)},{classify_devin_tier(m)},{v.calls},{v.uncached_in},{v.cache_read},{v.cache_create},{v.output},{v.total_tokens}");
+            idx += 1;
+        }
+    }
+    blocks["devin_models_all"] = dm_lines.join("\n");
+
+    // 13. devin_scopes
+    let non_swe20_sess = 0;
+    for m in devin.sessions_by_model_all_time.keys() {
+        if classify_devin_tier(m) != "swe-2.0 (unlimited)" {
+            non_swe20_sess += devin.sessions_by_model_all_time[m]!;
+        }
+    }
+    let ds_rows: [(str, int, TokenBucket)] = [
+        ("all_time_nodes", devin.total_sessions_all_time, devin.totals_all),
+        ("last_7d", devin.sessions_window, devin.totals_7d),
+        ("today", devin.sessions_today, devin.totals_today),
+        ("orca_all_time", devin.sessions_in_orca, devin.totals_in_orca_all_time),
+        ("non_swe20_all_time", non_swe20_sess, devin.totals_non_swe20_all_time),
+    ];
+    let ds_lines: [str] = ["devin_scopes", "scope,sessions,calls,output,total_tokens"];
+    for (label, scnt, v) in ds_rows {
+        ds_lines.push(f"{label},{scnt},{v.calls},{v.output},{v.total_tokens}");
+    }
+    blocks["devin_scopes"] = ds_lines.join("\n");
+
+    blocks
+}
+
+fn patch_lit_data_blocks(lit_text: str, blocks: {str}) -> (str, [str]) {
+    let updated: [str] = [];
+    let out = lit_text;
+    let block_order = [
+        "usage_meta", "orca_providers", "daily_history", "claude_archive",
+        "agy_hourly", "agy_sources", "agy_sessions", "claude_windows",
+        "claude_models", "claude_workspaces", "devin_tiers_all", "devin_models_all", "devin_scopes",
+    ];
+    // Include any extra keys (for self-tests)
+    let all_names: [str] = [];
+    for n in block_order { if n in blocks { all_names.push(n); } }
+    for n in blocks.keys().sorted() { if !all_names.contains(n) { all_names.push(n); } }
+
+    for name in all_names {
+        let body = blocks[name]!;
+        // 1. Native ```data block
+        let marker = "```data\n" + name + "\n";
+        let split1 = out.split(marker);
+        if split1.len() >= 2 {
+            let after = split1[1];
+            let end_split = after.split("\n```");
+            if end_split.len() >= 2 {
+                let rem_after = out.slice(split1[0].len() + marker.len() + end_split[0].len(), out.len());
+                out = split1[0] + "```data\n" + body + rem_after;
+                updated.push(name);
+                continue;
+            }
+        }
+        // 2. Fallback: // @usage:begin <name> .. // @usage:end <name>
+        let bmark = f"// @usage:begin {name}\n";
+        let emark = f"// @usage:end {name}";
+        let sp_b = out.split(bmark);
+        if sp_b.len() >= 2 {
+            let after_b = sp_b[1];
+            let sp_e = after_b.split(emark);
+            if sp_e.len() >= 2 {
+                let lines = body.split("\n");
+                let enc: [str] = [];
+                let li = 2;
+                while li < lines.len() {
+                    let jstr = parse::to_json(Value::String(lines[li])) absolve |_| f"\"{lines[li]}\"";
+                    enc.push(f"    {jstr},");
+                    li += 1;
+                }
+                let upper = name.to_upper();
+                let repl = f"let RAW_{upper}: [str] = [\n" + enc.join("\n") + "\n];\n";
+                let rem = out.slice(sp_b[0].len() + bmark.len() + sp_e[0].len(), out.len());
+                out = sp_b[0] + bmark + repl + rem;
+                updated.push(name);
+            }
+        }
+    }
+    (out, updated)
+}
+
+// ------------------------------------------------------------------ JSON snapshot serialization
+
+fn build_snapshot_json(
+    meta: UsageMeta,
+    history_days: [str],
+    t_orca: float, t_agy: float, t_claude: float, t_devin: float, t_git: float, t_total: float,
+    orca: OrcaSummary,
+    agy: AgyResult,
+    claude: ClaudeResult,
+    devin: DevinResult,
+    git_churn: {GitDay},
+) -> Value {
+    let root: {Value} = dict::new();
+
+    let mm: {Value} = dict::new();
+    mm["generated_at"] = Value::String(meta.generated_at);
+    mm["as_of_date"] = Value::String(meta.as_of_date);
+    mm["history_start"] = Value::String(meta.history_start);
+    mm["timezone"] = Value::String(meta.timezone);
+    mm["repo_name"] = Value::String(meta.repo_name);
+    mm["git_ref"] = Value::String(meta.git_ref);
+    mm["orca_first_date"] = Value::String(meta.orca_first_date);
+    root["meta"] = Value::Object(mm);
+
+    root["history_days"] = Value::Array(history_days.each(|d| Value::String(d)));
+
+    let tm: {Value} = dict::new();
+    tm["orca"] = Value::Number((t_orca * 100.0).round() / 100.0);
+    tm["antigravity"] = Value::Number((t_agy * 100.0).round() / 100.0);
+    tm["claude"] = Value::Number((t_claude * 100.0).round() / 100.0);
+    tm["devin"] = Value::Number((t_devin * 100.0).round() / 100.0);
+    tm["git"] = Value::Number((t_git * 100.0).round() / 100.0);
+    tm["total"] = Value::Number((t_total * 100.0).round() / 100.0);
+    root["timings_sec"] = Value::Object(tm);
+
+    let om: {Value} = dict::new();
+    om["total_sessions"] = Value::Number(orca.total_sessions.to_float());
+    let sbp: {Value} = dict::new();
+    for k in orca.sessions_by_provider.keys() { sbp[k] = Value::Number(orca.sessions_by_provider[k]!.to_float()); }
+    om["sessions_by_provider"] = Value::Object(sbp);
+    let sbt: {Value} = dict::new();
+    for k in orca.sessions_active_today_by_provider.keys() { sbt[k] = Value::Number(orca.sessions_active_today_by_provider[k]!.to_float()); }
+    om["sessions_active_today_by_provider"] = Value::Object(sbt);
+    om["aggregates"] = orca.aggregates;
+    root["orca"] = Value::Object(om);
+
+    let am: {Value} = dict::new();
+    am["db_files_scanned"] = Value::Number(agy.db_files_scanned.to_float());
+    am["unique_calls"] = Value::Number(agy.unique_calls.to_float());
+    am["first_ts"] = Value::String(agy.first_ts);
+    am["last_ts"] = Value::String(agy.last_ts);
+    am["totals"] = agy_bucket_to_val(agy.totals);
+    am["totals_in_orca"] = agy_bucket_to_val(agy.totals_in_orca);
+    am["totals_outside_orca"] = agy_bucket_to_val(agy.totals_outside_orca);
+    let abm: {Value} = dict::new();
+    for k in agy.by_model_order { abm[k] = agy_bucket_to_val(agy.by_model[k]!); }
+    am["by_model"] = Value::Object(abm);
+    let abs: {Value} = dict::new();
+    for k in agy.by_source_order { abs[k] = agy_bucket_to_val(agy.by_source[k]!); }
+    am["by_source"] = Value::Object(abs);
+    let abh: {Value} = dict::new();
+    for k in agy.by_hour.keys().sorted() { abh[k] = agy_bucket_to_val(agy.by_hour[k]!); }
+    am["by_hour"] = Value::Object(abh);
+    let abd: {Value} = dict::new();
+    for k in agy.by_day.keys().sorted() { abd[k] = agy_bucket_to_val(agy.by_day[k]!); }
+    am["by_day"] = Value::Object(abd);
+    let tc: [Value] = [];
+    for s in agy.top_conversations {
+        let cm: {Value} = dict::new();
+        cm["root_cascade_id"] = Value::String(s.root_cascade_id);
+        cm["title"] = Value::String(s.title);
+        cm["in_orca"] = Value::Bool(s.in_orca);
+        cm["calls"] = Value::Number(s.stats.calls.to_float());
+        cm["uncached_in"] = Value::Number(s.stats.uncached_in.to_float());
+        cm["cached_in"] = Value::Number(s.stats.cached_in.to_float());
+        cm["total_in"] = Value::Number(s.stats.total_in.to_float());
+        cm["output"] = Value::Number(s.stats.output.to_float());
+        cm["thinking"] = Value::Number(s.stats.thinking.to_float());
+        cm["response_out"] = Value::Number(s.stats.response_out.to_float());
+        cm["total_tokens"] = Value::Number(s.stats.total_tokens.to_float());
+        cm["subagent_calls"] = Value::Number(s.stats.subagent_calls.to_float());
+        tc.push(Value::Object(cm));
+    }
+    am["top_conversations"] = Value::Array(tc);
+    root["antigravity"] = Value::Object(am);
+
+    let clm: {Value} = dict::new();
+    clm["files_scanned"] = Value::Number(claude.files_scanned.to_float());
+    clm["cache_hits"] = Value::Number(claude.cache_hits.to_float());
+    clm["unique_calls"] = Value::Number(claude.unique_calls.to_float());
+    clm["unique_sessions"] = Value::Number(claude.unique_sessions.to_float());
+    clm["orca_sessions_matched"] = Value::Number(claude.orca_sessions_matched.to_float());
+    clm["first_ts"] = Value::String(claude.first_ts);
+    clm["last_ts"] = Value::String(claude.last_ts);
+    clm["totals_all"] = bucket_to_val(claude.totals_all);
+    clm["totals_7d"] = bucket_to_val(claude.totals_7d);
+    clm["totals_today"] = bucket_to_val(claude.totals_today);
+    clm["totals_in_orca"] = bucket_to_val(claude.totals_in_orca);
+    clm["totals_outside_orca"] = bucket_to_val(claude.totals_outside_orca);
+    let cbm: {Value} = dict::new();
+    for k in claude.by_model_order { cbm[k] = bucket_to_val(claude.by_model[k]!); }
+    clm["by_model"] = Value::Object(cbm);
+    let cbd: {Value} = dict::new();
+    for k in claude.by_day.keys().sorted() { cbd[k] = bucket_to_val(claude.by_day[k]!); }
+    clm["by_day"] = Value::Object(cbd);
+    let ctp: {Value} = dict::new();
+    for k in claude.top_project_order { ctp[k] = bucket_to_val(claude.by_project[k]!); }
+    clm["top_projects"] = Value::Object(ctp);
+    let car: [Value] = [];
+    for r in claude.archive {
+        let rm: {Value} = dict::new();
+        rm["day"] = Value::String(r.day);
+        rm["messages"] = Value::Number(r.messages.to_float());
+        rm["sessions"] = Value::Number(r.sessions.to_float());
+        rm["tool_calls"] = Value::Number(r.tool_calls.to_float());
+        rm["cache_tokens"] = Value::Number(r.cache_tokens.to_float());
+        rm["jsonl_tokens"] = Value::Number(r.jsonl_tokens.to_float());
+        rm["era"] = Value::String(r.era);
+        car.push(Value::Object(rm));
+    }
+    clm["archive"] = Value::Array(car);
+    root["claude"] = Value::Object(clm);
+
+    let dvm: {Value} = dict::new();
+    dvm["total_sessions_all_time"] = Value::Number(devin.total_sessions_all_time.to_float());
+    let dsbm: {Value} = dict::new();
+    for k in devin.sessions_by_model_all_time.keys() { dsbm[k] = Value::Number(devin.sessions_by_model_all_time[k]!.to_float()); }
+    dvm["sessions_by_model_all_time"] = Value::Object(dsbm);
+    dvm["sessions_in_orca"] = Value::Number(devin.sessions_in_orca.to_float());
+    dvm["sessions_window"] = Value::Number(devin.sessions_window.to_float());
+    dvm["sessions_today"] = Value::Number(devin.sessions_today.to_float());
+    dvm["nonzero_credit_sessions"] = Value::Number(devin.nonzero_credit_sessions.to_float());
+    dvm["first_session_date"] = Value::String(devin.first_session_date);
+    dvm["first_node_date"] = Value::String(devin.first_node_date);
+    dvm["closed_days_cached"] = Value::Number(devin.closed_days_cached.to_float());
+    dvm["rows_scanned_live"] = Value::Number(devin.rows_scanned_live.to_float());
+    dvm["high_water_row_id"] = Value::Number(devin.high_water_row_id.to_float());
+    dvm["totals_all"] = bucket_to_val(devin.totals_all);
+    dvm["totals_7d"] = bucket_to_val(devin.totals_7d);
+    dvm["totals_today"] = bucket_to_val(devin.totals_today);
+    dvm["totals_in_orca_all_time"] = bucket_to_val(devin.totals_in_orca_all_time);
+    dvm["totals_outside_all_time"] = bucket_to_val(devin.totals_outside_all_time);
+    dvm["totals_non_swe20_all_time"] = bucket_to_val(devin.totals_non_swe20_all_time);
+    let bta: {Value} = dict::new();
+    for k in devin.by_tier_all.keys() { bta[k] = bucket_to_val(devin.by_tier_all[k]!); }
+    dvm["by_tier_all"] = Value::Object(bta);
+    let bt7: {Value} = dict::new();
+    for k in devin.by_tier_7d.keys() { bt7[k] = bucket_to_val(devin.by_tier_7d[k]!); }
+    dvm["by_tier_7d"] = Value::Object(bt7);
+    let bma: {Value} = dict::new();
+    for k in devin.by_model_all_order { bma[k] = bucket_to_val(devin.by_model_all[k]!); }
+    dvm["by_model_all"] = Value::Object(bma);
+    let bm7: {Value} = dict::new();
+    for k in devin.by_model_7d.keys() { bm7[k] = bucket_to_val(devin.by_model_7d[k]!); }
+    dvm["by_model_7d"] = Value::Object(bm7);
+    let dbd: {Value} = dict::new();
+    for k in devin.by_day.keys().sorted() { dbd[k] = devin_day_to_val(devin.by_day[k]!); }
+    dvm["by_day"] = Value::Object(dbd);
+    root["devin"] = Value::Object(dvm);
+
+    let gcm: {Value} = dict::new();
+    for d in history_days {
+        let g = git_churn[d] ?? empty_git_day("pending");
+        let gm: {Value} = dict::new();
+        gm["commits"] = Value::Number(g.commits.to_float());
+        gm["files_touched"] = Value::Number(g.files_touched.to_float());
+        gm["loc_added"] = Value::Number(g.loc_added.to_float());
+        gm["loc_deleted"] = Value::Number(g.loc_deleted.to_float());
+        gm["net_loc"] = Value::Number(g.net_loc.to_float());
+        gm["raw_added"] = Value::Number(g.raw_added.to_float());
+        gm["raw_deleted"] = Value::Number(g.raw_deleted.to_float());
+        gm["surviving_loc"] = Value::Number(g.surviving_loc.to_float());
+        gm["survival_state"] = Value::String(g.survival_state);
+        gcm[d] = Value::Object(gm);
+    }
+    root["git_churn"] = Value::Object(gcm);
+
+    Value::Object(root)
+}
+
+// ------------------------------------------------------------------ 7. Built-in 7/7 self-tests
+
+fn assert_true(cond: bool, msg: str) {
+    if !cond {
+        sys::eprint(f"FAIL: {msg}\n");
+        sys::exit(1);
+    }
+}
+
+fn run_self_tests() {
+    let tz_ny = "America/New_York";
+
+    // 1. Protobuf decoder + both packed AND unpacked repeated step indices
+    // 08 96 01 12 02 68 69 -> field 1 varint 150, field 2 bytes "hi"
+    let f1 = proto::decode_wire_hex("08960112026869")!;
+    assert_true(f1.len() == 2 && f1[0].field == 1 && (f1[0].int_val ?? 0) == 150 && (f1[1].text ?? "") == "hi", "proto wire decode");
+    // 0a 02 61 62 10 05 12 02 07 09 -> field 1 bytes "ab", field 2 unpacked 5, field 2 packed [7, 9]
+    let top_hex_fields = proto::decode_wire_hex("0a026162100512020709")!;
+    let m1_b64: str? = null;
+    let steps: [int] = [];
+    for f in top_hex_fields {
+        if f.field == 1 && f.kind == "bytes" { m1_b64 = f.bytes_b64; }
+        else if f.field == 2 && f.kind == "varint" { steps.push(f.int_val ?? 0); }
+        else if f.field == 2 && f.kind == "bytes" {
+            for v in proto::decode_packed_varints(f.bytes_b64 ?? "")! { steps.push(v); }
+        }
+    }
+    let m1_txt = crypto::base64_decode(m1_b64 ?? "")!;
+    assert_true(m1_txt == "ab" && steps == [5, 7, 9], "step decode packed+unpacked");
+
+    // 2. Antigravity completeness dedup (200-token standalone beats 20-token Orca while preserving in_orca)
+    let r_orca = AgyRecord {
+        req_id = "r1", source = "orca-agy", in_orca = true, cascade_id = "c1", root_cascade_id = "c1",
+        is_subagent = false, model_display = "m", uncached_in = 10, cached_in = 5, output = 5, thinking = 2, response_out = 3, ts = 100,
+    };
+    let r_cli = AgyRecord {
+        req_id = "r1", source = "antigravity-cli", in_orca = false, cascade_id = "c1", root_cascade_id = "c1",
+        is_subagent = false, model_display = "m", uncached_in = 100, cached_in = 80, output = 20, thinking = 10, response_out = 10, ts = 101,
+    };
+    let merged_ag = merge_antigravity_record(r_orca, r_cli);
+    assert_true(merged_ag.uncached_in == 100 && merged_ag.output == 20 && merged_ag.in_orca, "agy completeness dedup");
+
+    // 3. Claude tied-output dedup across midnight keeps earlier timestamp and merges in_orca
+    let t_before = iso_to_ts("2026-12-07T23:59:50-05:00")!;
+    let t_after = iso_to_ts("2026-12-08T00:00:10-05:00")!;
+    let c1 = ClaudeRecord { dedup_key = "k", ts = t_before, model = "claude-opus-5-5", proj = "proj", in_tok = 10, cr_tok = 1000, cc_tok = 0, out_tok = 50, in_orca = false, sess_id = "s1" };
+    let c2 = ClaudeRecord { dedup_key = "k", ts = t_after, model = "claude-opus-5-5", proj = "proj", in_tok = 10, cr_tok = 1000, cc_tok = 0, out_tok = 50, in_orca = true, sess_id = "s1" };
+    let mc = merge_claude_record(c1, c2);
+    assert_true(ts_to_local_date(mc.ts, tz_ny) == "2026-12-07" && mc.in_orca, "claude midnight tie fwd");
+    let mc_rev = merge_claude_record(c2, c1);
+    assert_true(ts_to_local_date(mc_rev.ts, tz_ny) == "2026-12-07" && mc_rev.in_orca, "claude midnight tie rev");
+
+    // 4. DST date bucketing (Oct 31 is EDT -04:00, Nov 5 is EST -05:00)
+    let ts_edt = iso_to_ts("2026-10-31T04:30:00Z")!;
+    let ts_est = iso_to_ts("2026-11-05T04:30:00Z")!;
+    assert_true(ts_to_local_date(ts_edt, tz_ny) == "2026-10-31", "DST Oct 31 EDT");
+    assert_true(ts_to_local_date(ts_est, tz_ny) == "2026-11-04", "DST Nov 5 EST");
+
+    // 5. Devin tier classifier + missing DB resilience + real SQLite WAL in-place update fixture
+    assert_true(classify_devin_tier("swe-2-high") == "swe-2.0 (unlimited)", "tier swe-2.0");
+    assert_true(classify_devin_tier("swe-2-1-high") == "swe-2.1", "tier swe-2.1");
+    assert_true(classify_devin_tier("gpt-6-1-sol-low") == "on-demand-3p", "tier gpt 3p");
+    assert_true(classify_devin_tier("claude-opus-5-5-medium") == "on-demand-3p", "tier claude 3p");
+    assert_true(classify_devin_tier("compactor") == "other", "tier other");
+
+    let td = Path::mkdtemp("nina-usage-test-")!;
+    let empty_n2o: {OrcaSession} = dict::new();
+    let w7: {bool} = dict::new();
+    w7["2026-12-08"] = true;
+    let miss_res = analyze_devin_full_history(empty_n2o, "2026-12-08", w7, 0, 0, tz_ny, false, td / "nope.db");
+    assert_true(miss_res.total_sessions_all_time == 0 && miss_res.totals_all.total_tokens == 0, "missing devin db");
+
+    let dbp = td / "sessions.db";
+    let wdb = Sqlite::open_rw(dbp)!;
+    wdb.exec_batch("
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT, backend_type TEXT, model TEXT, agent_mode TEXT, created_at INTEGER, last_activity_at INTEGER, title TEXT, metadata TEXT);
+        CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, node_id INTEGER, parent_node_id INTEGER, chat_message TEXT, created_at INTEGER, metadata TEXT);
+    ")!;
+    let t_old = iso_to_ts("2026-11-20T12:00:00-05:00")!.to_int();
+    let t_today = iso_to_ts("2026-12-08T12:00:00-05:00")!.to_int();
+    wdb.exec("INSERT INTO sessions VALUES ('s_old','/tmp','cli','swe-2-high','auto',?,?, 't', '{\"total_credit_cost\":0}')", (t_old, t_old))!;
+    wdb.exec("INSERT INTO sessions VALUES ('s_now','/tmp','cli','swe-2-1-high','auto',?,?, 't', '{\"total_credit_cost\":0}')", (t_today, t_today))!;
+    let msg_old = "{\"metadata\":{\"request_id\":\"r1\",\"generation_model\":\"gpt-6-1-sol-low\",\"metrics\":{\"input_tokens\":900,\"output_tokens\":100,\"cache_read_tokens\":0,\"cache_creation_tokens\":0}}}";
+    let msg_now_v1 = "{\"metadata\":{\"request_id\":\"r2\",\"generation_model\":\"swe-2-1-high\",\"metrics\":{\"input_tokens\":15,\"output_tokens\":5,\"cache_read_tokens\":0,\"cache_creation_tokens\":0}}}";
+    let msg_now_v2 = "{\"metadata\":{\"request_id\":\"r2\",\"generation_model\":\"swe-2-1-high\",\"metrics\":{\"input_tokens\":150,\"output_tokens\":50,\"cache_read_tokens\":0,\"cache_creation_tokens\":0}}}";
+    wdb.exec("INSERT INTO message_nodes (session_id, node_id, chat_message, created_at) VALUES ('s_old', 1, ?, ?)", (msg_old, t_old))!;
+    wdb.exec("INSERT INTO message_nodes (session_id, node_id, chat_message, created_at) VALUES ('s_now', 1, ?, ?)", (msg_now_v1, t_today))!;
+
+    let r_cold = analyze_devin_full_history(empty_n2o, "2026-12-08", w7, t_today, t_today, tz_ny, false, dbp);
+    assert_true(r_cold.totals_all.total_tokens == 1020, f"devin cold total expected 1020 got {r_cold.totals_all.total_tokens}");
+    assert_true((r_cold.by_tier_all["on-demand-3p"] ?? empty_bucket()).total_tokens == 1000, "devin historic 3p tier");
+
+    wdb.exec("UPDATE message_nodes SET chat_message = ? WHERE session_id = 's_now'", [msg_now_v2])!;
+    wdb.close();
+
+    let r_warm = analyze_devin_full_history(empty_n2o, "2026-12-08", w7, t_today, t_today, tz_ny, false, dbp);
+    assert_true(r_warm.totals_all.total_tokens == 1200, f"devin WAL update expected 1200 got {r_warm.totals_all.total_tokens}");
+    assert_true(r_warm.totals_today.total_tokens == 200, "devin WAL today=200");
+    let _ = td.remove() absolve |_| ();
+
+    // 6. Clean source-code churn filter + multi-repo path namespacing
+    assert_true(is_clean_code_path("host/thin/src/ops.rs"), "clean rs");
+    assert_true(is_clean_code_path("host/web/lessons/agent-token-usage.memex"), "clean lit");
+    assert_true(!is_clean_code_path("host/web/src/studio.gen.ts"), "excl gen.ts");
+    assert_true(!is_clean_code_path("Cargo.lock"), "excl Cargo.lock");
+    assert_true(!is_clean_code_path("host/web/package-lock.json"), "excl package-lock");
+    assert_true(!is_clean_code_path("host/web/public/cad/benchy.stl"), "excl stl");
+    assert_true(!is_clean_code_path("vendor/lib/foo.rs"), "excl vendor");
+    assert_true(!is_clean_code_path("deps/kurbo/src/lib.rs"), "excl deps");
+
+    let sample_git = "@@@2026-12-08|aaa111\n120\t30\tsrc/a.ts\n9000\t0\tCargo.lock\n4000\t0\thost/web/src/foo.gen.ts\n-\t-\timg.png\n40\t10\tsrc/b.memex\n";
+    let p_a = parse_git_numstat_text(sample_git, w7, true, "repoA");
+    let gday = p_a["2026-12-08"]!;
+    assert_true(gday.loc_added == 160 && gday.loc_deleted == 40 && gday.raw_added == 13160, "git numstat clean filter");
+
+    // 7. Privacy anonymization default vs --include-private + Lit patcher
+    let fake_meta = UsageMeta {
+        generated_at = "now", as_of_date = "2026-12-08", history_start = "2026-12-08",
+        timezone = tz_ny, repo_name = "dsa", git_ref = "HEAD", orca_first_date = "",
+    };
+    let fake_orca = OrcaSummary {
+        total_sessions = 0, sessions_by_provider = dict::new(),
+        sessions_active_today_by_provider = dict::new(), aggregates = Value::Object(dict::new()),
+    };
+    let fake_agy = AgyResult {
+        db_files_scanned = 0, unique_calls = 0, first_ts = "", last_ts = "",
+        totals = empty_agy_bucket(), totals_in_orca = empty_agy_bucket(), totals_outside_orca = empty_agy_bucket(),
+        by_model = dict::new(), by_model_order = [], by_source = dict::new(), by_source_order = [],
+        by_hour = dict::new(), by_day = dict::new(),
+        top_conversations = [AgyRootSummary {
+            root_cascade_id = "rc1", title = "Secret Prompt Title", in_orca = true,
+            stats = AgyBucket { calls = 1, uncached_in = 10, cached_in = 0, total_in = 10, output = 5, thinking = 2, response_out = 3, total_tokens = 15, subagent_calls = 0 },
+        }],
+    };
+    let cproj: {TokenBucket} = dict::new();
+    cproj["-Users-wow-secret-client"] = TokenBucket { calls = 1, uncached_in = 10, cache_read = 0, cache_create = 0, output = 5, total_tokens = 15 };
+    let fake_claude = ClaudeResult {
+        files_scanned = 0, cache_hits = 0, unique_calls = 0, unique_sessions = 0, orca_sessions_matched = 0,
+        first_ts = "", last_ts = "",
+        totals_all = empty_bucket(), totals_7d = empty_bucket(), totals_today = empty_bucket(),
+        totals_in_orca = empty_bucket(), totals_outside_orca = empty_bucket(),
+        by_model = dict::new(), by_model_order = [], by_day = dict::new(),
+        by_project = cproj, top_project_order = ["-Users-wow-secret-client"], archive = [],
+    };
+    let b_pub = build_data_blocks(fake_meta, ["2026-12-08"], fake_orca, fake_agy, fake_claude, empty_devin_result(), dict::new(), false);
+    assert_true(!b_pub["agy_sessions"]!.contains("Secret Prompt Title") && b_pub["agy_sessions"]!.contains("session-01"), "anon agy");
+    assert_true(!b_pub["claude_workspaces"]!.contains("secret-client") && b_pub["claude_workspaces"]!.contains("ws-01"), "anon ws");
+    let b_priv = build_data_blocks(fake_meta, ["2026-12-08"], fake_orca, fake_agy, fake_claude, empty_devin_result(), dict::new(), true);
+    assert_true(b_priv["agy_sessions"]!.contains("Secret Prompt Title") && b_priv["claude_workspaces"]!.contains("secret-client"), "priv labels");
+
+    let sample_lit = "Intro\n\n```data\nusage_meta\nkey,value\na,1\n```\n\n```mimas\n// @usage:begin daily_history\nlet RAW_DAILY_HISTORY: [str] = [\n];\n// @usage:end daily_history\nlet x = 1;\n```\n";
+    let patch_blocks: {str} = dict::new();
+    patch_blocks["usage_meta"] = "usage_meta\nkey,value\na,2";
+    patch_blocks["daily_history"] = "daily_history\nday,val\n2026-12-08,42";
+    let (patched, names) = patch_lit_data_blocks(sample_lit, patch_blocks);
+    assert_true(names == ["usage_meta", "daily_history"] && patched.contains("a,2") && patched.contains("\"2026-12-08,42\"") && patched.contains("let x = 1;"), "lit patcher");
+
+    print("refresh-usage.lina: 7/7 self-tests ok");
+}
+
+// ------------------------------------------------------------------ CLI main
+
+fn main() {
+    let args = sys::args();
+    let here_dir = Path::here();
+    let default_repo = here_dir.parent()!.parent()!;
+    let default_lit = default_repo / "host" / "web" / "lessons" / "agent-token-usage.memex";
+
+    let cl = cli::parse_or_exit(cli::lenient("refresh-usage", "Refresh the agent token usage page from local session logs and git", [
+        cli::flag("self-test", "", "Run the self-tests and exit"),
+        cli::flag("no-git", "", "Skip git churn"),
+        cli::flag("no-cache", "", "Ignore the scan cache"),
+        cli::flag("include-private", "", "Include private repos"),
+        cli::flag("write", "", "Write the page"),
+        cli::flag("json", "", "Emit JSON"),
+        cli::int_opt("days", "", 0, "Days of history (0 = all)"),
+        cli::opt("as-of", "", "", "Report date, YYYY-MM-DD (default today)"),
+        cli::opt("tz", "", "", "Time zone (default local)"),
+        cli::opt("repo", "", "", "Repo to scan (default this checkout)"),
+        cli::list_opt("extra-repo", "", "Another repo to scan (repeatable)"),
+        cli::opt("git-ref", "", "origin/master", "Git ref for churn"),
+        cli::opt("lit", "", "", "Page to write (default host/web/lessons/agent-token-usage.memex)"),
+        cli::opt("json-out", "", "", "Also write the JSON here"),
+    ]), args);
+    let days_cap = cl.int("days");
+    let as_of_arg = cl.str("as-of");
+    let tz_arg = cl.str("tz");
+    let repo_arg = cl.maybe("repo") ?? default_repo.to_string();
+    let extra_repos = cl.list("extra-repo");
+    let git_ref = cl.str("git-ref");
+    let no_git = cl.bool("no-git");
+    let no_cache = cl.bool("no-cache");
+    let include_private = cl.bool("include-private");
+    let lit_arg = cl.maybe("lit") ?? default_lit.to_string();
+    let do_write = cl.bool("write");
+    let do_json = cl.bool("json");
+    let json_out = cl.str("json-out");
+    let do_self_test = cl.bool("self-test");
+
+    if do_self_test {
+        run_self_tests();
+        return;
+    }
+
+    if days_cap < 0 {
+        sys::eprint("--days must be >= 0 (0 = full history)\n");
+        sys::exit(2);
+    }
+
+    let tz_name = resolve_local_tz(tz_arg);
+    let t0 = time::now_ms() / 1000.0;
+    let as_of_date = if as_of_arg != "" { as_of_arg } else { ts_to_local_date(t0, tz_name) };
+    let window_7d: {bool} = dict::new();
+    let wi = 0;
+    while wi < 7 {
+        window_7d[add_days_to_date(as_of_date, -(6 - wi))] = true;
+        wi += 1;
+    }
+    let cutoff_7d_ts = local_date_midnight_ts(add_days_to_date(as_of_date, -6), tz_name);
+    let cutoff_today_ts = local_date_midnight_ts(as_of_date, tz_name);
+    let use_cache = !no_cache;
+
+    let orca_load = load_orca_sessions();
+    let t1 = time::now_ms() / 1000.0;
+    let agy = analyze_antigravity(orca_load.native_to_orca, tz_name);
+    let t2 = time::now_ms() / 1000.0;
+    let claude = analyze_claude(orca_load.native_to_orca, as_of_date, window_7d, tz_name, use_cache);
+    let t3 = time::now_ms() / 1000.0;
+    let devin = analyze_devin_full_history(
+        orca_load.native_to_orca, as_of_date, window_7d, cutoff_7d_ts, cutoff_today_ts, tz_name, use_cache, null,
+    );
+    let t4 = time::now_ms() / 1000.0;
+
+    let earliest: [str] = [];
+    let cl_days = claude.by_day.keys().sorted();
+    if cl_days.len() > 0 { earliest.push(cl_days[0]); }
+    let dv_days = devin.by_day.keys().sorted();
+    if dv_days.len() > 0 { earliest.push(dv_days[0]); }
+    let ag_days = agy.by_day.keys().sorted();
+    if ag_days.len() > 0 { earliest.push(ag_days[0]); }
+
+    let history_start = as_of_date;
+    if days_cap > 0 {
+        history_start = add_days_to_date(as_of_date, -(days_cap - 1));
+    } else if earliest.len() > 0 {
+        let es = earliest.sorted();
+        history_start = if es[0] > as_of_date { as_of_date } else { es[0] };
+    }
+
+    let span_days = (days_between_dates(history_start, as_of_date) + 1).max(1);
+    let history_days: [str] = [];
+    let di = 0;
+    while di < span_days {
+        history_days.push(add_days_to_date(history_start, di));
+        di += 1;
+    }
+
+    let repos: [Path] = [Path::new(repo_arg).resolve() absolve |_| Path::new(repo_arg)];
+    for er in extra_repos {
+        repos.push(Path::new(er).resolve() absolve |_| Path::new(er));
+    }
+    let git_churn: {GitDay} = dict::new();
+    let used_ref = "skipped";
+    if no_git {
+        for d in history_days { git_churn[d] = empty_git_day("skipped"); }
+    } else {
+        let (gc, ur) = collect_git_churn(repos, git_ref, history_days, use_cache);
+        git_churn = gc;
+        used_ref = ur;
+    }
+    let t5 = time::now_ms() / 1000.0;
+
+    let orca_by_prov: {int} = dict::new();
+    let orca_today_by_prov: {int} = dict::new();
+    let orca_first_ts = -1.0;
+    for s in orca_load.sessions {
+        orca_by_prov[s.provider] = (orca_by_prov[s.provider] ?? 0) + 1;
+        if s.created_ts > 0.0 && (orca_first_ts < 0.0 || s.created_ts < orca_first_ts) {
+            orca_first_ts = s.created_ts;
+        }
+        if s.updated_ts >= cutoff_today_ts.to_float() {
+            orca_today_by_prov[s.provider] = (orca_today_by_prov[s.provider] ?? 0) + 1;
+        }
+    }
+
+    let repo_label = if no_git { "none" } else { repos.each(|r| git_repo_label(r)).join("+") };
+    let now_sec = time::now_ms() div 1000;
+    let (ny, nmo, nda, nhr, nmi, _nsc, nabbr, _noff) = ts_to_local_parts(now_sec, tz_name);
+    let gen_at = f"{pad4(ny)}-{pad2(nmo)}-{pad2(nda)} {pad2(nhr)}:{pad2(nmi)} {nabbr}";
+
+    let meta = UsageMeta {
+        generated_at = gen_at,
+        as_of_date = as_of_date,
+        history_start = history_start,
+        timezone = tz_name,
+        repo_name = repo_label,
+        git_ref = used_ref,
+        orca_first_date = if orca_first_ts >= 0.0 { ts_to_local_date(orca_first_ts, tz_name) } else { "" },
+    };
+    let orca_sum = OrcaSummary {
+        total_sessions = orca_load.sessions.len(),
+        sessions_by_provider = orca_by_prov,
+        sessions_active_today_by_provider = orca_today_by_prov,
+        aggregates = orca_load.orca_stats.get("aggregates"),
+    };
+
+    let snap_val = build_snapshot_json(
+        meta, history_days,
+        t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t5 - t0,
+        orca_sum, agy, claude, devin, git_churn,
+    );
+
+    if json_out != "" {
+        let out_p = Path::new(json_out);
+        if let op? = out_p.parent() { let _ = op.mkdir() absolve |_| (); }
+        out_p.write_text(parse::to_json(snap_val)! + "\n")!;
+    }
+
+    let blocks = build_data_blocks(meta, history_days, orca_sum, agy, claude, devin, git_churn, include_private);
+    let updated_blocks: [str] = [];
+    if do_write {
+        let lit_p = Path::new(lit_arg);
+        let cur = lit_p.read_text()!;
+        let (patched, ub) = patch_lit_data_blocks(cur, blocks);
+        updated_blocks = ub;
+        lit_p.write_text(patched)!;
+    }
+
+    if do_json {
+        print(parse::to_json(snap_val)!);
+        return;
+    }
+
+    let tot_sec = t5 - t0;
+    print(f"Nina Usage Refresh ({history_start}..{as_of_date}, {history_days.len()}d, tz={tz_name}) in {tot_sec.format(2)}s [orca {(t1 - t0).format(2)}s · agy {(t2 - t1).format(2)}s · claude {(t3 - t2).format(2)}s · devin {(t4 - t3).format(2)}s · git {(t5 - t4).format(2)}s]");
+    print(f"  Antigravity: {fmt_commas(agy.unique_calls)} calls · {(agy.totals.total_tokens.to_float() / 1000000000.0).format(3)}B tot · {(agy.totals.output.to_float() / 1000000.0).format(2)}M out");
+    print(f"  Claude:      {fmt_commas(claude.totals_all.calls)} calls (all) · {(claude.totals_all.total_tokens.to_float() / 1000000000.0).format(3)}B tot · {(claude.totals_all.output.to_float() / 1000000.0).format(2)}M out · archive {claude.archive.len()}d (cache hits: {claude.cache_hits}/{claude.files_scanned})");
+    print(f"  Devin:       {fmt_commas(devin.totals_all.calls)} calls (all nodes) · {(devin.totals_all.total_tokens.to_float() / 1000000000.0).format(3)}B tot · {(devin.totals_all.output.to_float() / 1000000.0).format(2)}M out (closed days cached: {devin.closed_days_cached}, live rows: {fmt_commas(devin.rows_scanned_live)})");
+    let tot_add = 0;
+    let tot_del = 0;
+    let tot_c = 0;
+    for d in history_days {
+        let g = git_churn[d] ?? empty_git_day("pending");
+        tot_add += g.loc_added;
+        tot_del += g.loc_deleted;
+        tot_c += g.commits;
+    }
+    print(f"  Git churn:   {fmt_commas(tot_c)} commits · +{fmt_commas(tot_add)} / -{fmt_commas(tot_del)} clean LOC ({repo_label} @ {used_ref})");
+    if do_write {
+        print(f"  Updated {updated_blocks.len()}/{blocks.keys().len()} data cards in {lit_arg}");
+    }
+}
+
+main();
