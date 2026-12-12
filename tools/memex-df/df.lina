@@ -1,0 +1,1076 @@
+/// tools/memex-df/df.lina — run a query over files on the cluster, through
+/// the cluster core.
+///
+///     tools/lina run tools/memex-df/df.lina -- run SPEC.json [--view NAME] [--nodes a,b]
+///         [--state DIR] [--cache DIR] [--cluster FILE] [--serial] [--watch SECS] [--explain]
+///         [--workers u1,u2]
+///     tools/lina run tools/memex-df/df.lina -- explain SPEC.json [...same flags]
+///     tools/lina run tools/memex-df/df.lina -- view NAME info | window OFFSET LIMIT | ask TEXT
+///     tools/lina run tools/memex-df/df.lina -- trace hit-rate|by-node|slowest|critical-path
+///         [--state DIR|--runs FILE] [--run-id ID] [--nodes a,b]
+///     tools/lina run tools/memex-df/df.lina -- gc --cache DIR [--keep-days N]
+///     tools/lina run tools/memex-df/df.lina -- --self-test
+///
+/// This file decides nothing. Listing is `memex-df list` on a node that can
+/// see the data; slicing and the key plan are the pure functions of
+/// `df_lower.lina`; scheduling, caching, claims and retries are the cluster
+/// core's, reached by running `spread.lina` twice — once for the one-task
+/// planning plan, once for the lowered run plan — against one state
+/// directory and one cache. A run that changed nothing ends in two
+/// replays and a listing.
+use "df_fixtures";
+use "df_lower";
+use "../lib/json";
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+use std::sys;
+use std::time;
+
+// ── small helpers -----------------------------------------------------------
+
+fn dir_of(path: str) -> str {
+    let parts = path.split("/");
+    parts.slice(0, parts.len() - 1).join("/")
+}
+
+fn basename(path: str) -> str {
+    let parts = path.split("/");
+    parts[parts.len() - 1]
+}
+
+fn slug(key: str) -> str {
+    key.sed("[^A-Za-z0-9._-]", "_")
+}
+
+fn q(s: str) -> str {
+    "'" + s.replace("'", "'\\''") + "'"
+}
+
+fn arg(args: [str], name: str, dflt: str) -> str {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1]; } }
+    dflt
+}
+
+fn repo_root() -> str { dir_of(dir_of(dir_of(sys::file()))) }
+
+fn home() -> str { sys::env("HOME") ?? "/tmp" }
+
+fn random_hex(n: int) -> str {
+    bytes::to_hex(fs::read_range("/dev/urandom", 0, n) absolve |_| bytes::from_utf8(f"{time::now_ms()}{sys::pid()}"))
+}
+
+fn read_json_file(path: str) -> Value {
+    let text = fs::read(path) absolve |e| { sys::eprint(f"df: {path}: {e}"); sys::exit(2); "" };
+    parse::from_json(text) absolve |e| { sys::eprint(f"df: {path}: {e}"); sys::exit(2); Value::Null }
+}
+
+fn write_text(path: str, text: str) -> ()! {
+    fs::make_dir(dir_of(path)) absolve |_why| {};
+    fs::write(path, text)!;
+}
+
+// ── nodes -------------------------------------------------------------------
+
+/// The part of a cluster node this shell uses: where its df binary is and
+/// which data sets it can see.
+struct Node {
+    id: str,
+    transport: str,
+    host: str,
+    root: str,
+    caps: [str],
+    slots: int,
+    df_bin: str,
+    df_mem_mb: int,
+    df_spill: str,
+    df_spill_mb: int,
+    df_flight: int,
+}
+
+fn nodes_of(cluster: Value) -> [Node] {
+    let out: [Node] = [];
+    match cluster.get("nodes").as_array() {
+        null => {},
+        ns? => {
+            for n in ns {
+                let df = n.get("df");
+                out.push(Node {
+                    id: n.get("id").str_or(""), transport: n.get("transport").str_or("local"),
+                    host: n.get("host").str_or(""), root: n.get("root").str_or("."),
+                    caps: str_list(n.get("caps")), slots: n.get("slots").int_or(1),
+                    df_bin: df.get("bin").str_or(""), df_mem_mb: df.get("mem_mb").int_or(0),
+                    df_spill: df.get("spill").str_or(""), df_spill_mb: df.get("spill_mb").int_or(0),
+                    df_flight: df.get("flight_port").int_or(0),
+                });
+            }
+        },
+    }
+    out
+}
+
+#[scans]
+fn node_named(nodes: [Node], id: str) -> Node? {
+    for n in nodes { if n.id == id { return n; } }
+    null
+}
+
+/// The df-capable nodes the caller's `--nodes` allows.
+fn df_nodes(nodes: [Node], only: [str]) -> [Node] {
+    let out: [Node] = [];
+    for n in nodes {
+        if n.df_bin == "" { continue; }
+        if only.len() > 0 && !only.contains(n.id) { continue; }
+        out.push(n);
+    }
+    out
+}
+
+fn ssh_opts() -> [str] {
+    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=auto",
+     "-o", "ControlPath=/tmp/memex-spread-%C", "-o", "ControlPersist=120"]
+}
+
+/// A small sh command on a node; its stdout, or "" when it failed.
+fn on_node(n: Node, script: str) -> str {
+    if n.transport == "local" { return process::run("sh", ["-c", script], null, null) absolve |_| ""; }
+    let args = ssh_opts();
+    args.push(n.host);
+    args.push(script);
+    process::run("ssh", args, null, null) absolve |_| ""
+}
+
+/// `on_node` with a text stdin.
+fn on_node_in(n: Node, script: str, stdin_text: str) -> str {
+    if n.transport == "local" { return process::run("sh", ["-c", script], stdin_text, null) absolve |_| ""; }
+    let args = ssh_opts();
+    args.push(n.host);
+    args.push(script);
+    process::run("ssh", args, stdin_text, null) absolve |_| ""
+}
+
+fn node_has(n: Node, path: str) -> bool {
+    if n.transport == "local" { fs::is_file(path) }
+    else { on_node(n, f"test -f {q(path)} && echo yes").trim() == "yes" }
+}
+
+/// A df binary path as the node's shell resolves it: a relative path is
+/// taken from the repo root; a bare name is looked up on PATH.
+fn df_bin_on(n: Node, repo: str) -> str {
+    if n.transport == "local" && !n.df_bin.starts_with("/") && n.df_bin.contains("/") { repo + "/" + n.df_bin } else { n.df_bin }
+}
+
+// ── flight workers ---------------------------------------------------------------
+
+/// `user@host` -> `host`.
+fn host_only(host: str) -> str {
+    let p = host.split("@");
+    p[p.len() - 1]
+}
+
+/// The address a worker on `n` is reachable at.
+fn worker_addr(n: Node) -> str {
+    let h = if n.transport == "local" { "127.0.0.1" } else { host_only(n.host) };
+    f"http://{h}:{n.df_flight}"
+}
+
+/// The roster a distributed stage runs over: the caller's `--workers`
+/// list when given, else every df node whose cluster entry names a
+/// `flight_port`. The list lands inside the task's rule text, so a
+/// changed roster is a changed fingerprint.
+fn worker_urls(nodes: [Node], only: [str], workers_arg: str) -> [str] {
+    let out: [str] = [];
+    if workers_arg != "" {
+        for u in workers_arg.split(",") {
+            let t = u.trim();
+            if t != "" { out.push(if t.contains("://") { t } else { "http://" + t }); }
+        }
+        return out;
+    }
+    for n in df_nodes(nodes, only) { if n.df_flight > 0 { out.push(worker_addr(n)); } }
+    out
+}
+
+/// Does the lowered plan run a distributed stage?
+fn plan_needs_workers(plan: Value) -> bool {
+    match plan.get("tasks").as_array() {
+        null => {},
+        ts? => { for t in ts { if t.get("cmd").str_or("").contains("$DF_WORKERS") { return true; } } },
+    }
+    false
+}
+
+/// Fill `$DF_WORKERS` in every task that asks for it. The URLs become
+/// part of the declared rule text before spread sees the plan.
+fn with_workers(plan: Value, csv: str) -> Value {
+    let tasks: [Value] = [];
+    match plan.get("tasks").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                let o: {Value} = { key: t.get("key"), cmd: v_s(t.get("cmd").str_or("").replace("$DF_WORKERS", csv)),
+                                   deps: t.get("deps"), inputs: t.get("inputs"), needs: t.get("needs"),
+                                   outs: t.get("outs"), class: t.get("class") };
+                if t.get("stats") != Value::Null { o["stats"] = t.get("stats"); }
+                tasks.push(Value::Object(o));
+            }
+        },
+    }
+    Value::Object({ name: plan.get("name"), want: plan.get("want"), ext: plan.get("ext"), tasks: Value::Array(tasks) })
+}
+
+/// (ready, pid, log) of the worker on `n`.
+fn worker_paths(n: Node, work: str) -> (str, str, str) {
+    if n.transport == "local" {
+        (work + f"/worker-{n.id}.ready", work + f"/worker-{n.id}.pid", work + f"/worker-{n.id}.log")
+    } else {
+        let d = n.root + "/.spread";
+        (d + f"/dfworker-{n.df_flight}.ready", d + f"/dfworker-{n.df_flight}.pid", d + f"/dfworker-{n.df_flight}.log")
+    }
+}
+
+/// A `memex-df worker` on every df node with a `flight_port`, kept alive
+/// until `stop_workers`. Returns the same roster `worker_urls` reports.
+fn launch_workers(nodes: [Node], only: [str], work: str, repo: str) -> [str]! {
+    let urls: [str] = [];
+    for n in df_nodes(nodes, only) {
+        if n.df_flight <= 0 { continue; }
+        let (ready, pidf, log) = worker_paths(n, work);
+        let bind = if n.transport == "local" { f"127.0.0.1:{n.df_flight}" } else { f"0.0.0.0:{n.df_flight}" };
+        let wspill = (if n.df_spill != "" { n.df_spill } else { if n.transport == "local" { work } else { n.root + "/.spread" } })
+            + "/worker-" + n.id;
+        on_node(n, f"kill $(cat {q(pidf)}) 2>/dev/null; rm -f {q(ready)}; "
+            + f"mkdir -p {q(dir_of(ready))} {q(dir_of(log))} {q(wspill)}; "
+            + f"nohup {q(df_bin_on(n, repo))} worker --bind {bind} --mem-mb {n.df_mem_mb} "
+            + f"--spill-dir {q(wspill)} --spill-mb {n.df_spill_mb} --ready {q(ready)} "
+            + f">{q(log)} 2>&1 & echo $! > {q(pidf)}");
+        let deadline = time::now_ms() + 30000;
+        while !node_has(n, ready) {
+            if time::now_ms() > deadline {
+                let tail = on_node(n, f"tail -5 {q(log)} 2>/dev/null");
+                raise f"the df worker on {n.id} did not come up on :{n.df_flight} — {tail.trim()}";
+            }
+            time::sleep_ms(200);
+        }
+        urls.push(worker_addr(n));
+    }
+    urls
+}
+
+/// SIGTERM every worker `launch_workers` started; the server exits
+/// cleanly on the signal.
+fn stop_workers(nodes: [Node], only: [str], work: str) {
+    for n in df_nodes(nodes, only) {
+        if n.df_flight <= 0 { continue; }
+        let (ready, pidf, _log) = worker_paths(n, work);
+        on_node(n, f"kill $(cat {q(pidf)}) 2>/dev/null; rm -f {q(pidf)} {q(ready)}");
+    }
+}
+
+/// Where the node store keeps object `h` — the same place `spread`'s
+/// node store puts it.
+fn node_cas_path(n: Node, cache: str, h: str) -> str {
+    if n.transport == "local" { f"{cache}/ncas/{n.id}/{h}" } else { f"{n.root}/.spread/cas/{h}" }
+}
+
+/// `b` lands at `dest` on the node. Returns what landed.
+fn push_bytes_to(n: Node, b: bytes::Bytes, dest: str) -> bool {
+    if n.transport == "local" {
+        fs::make_dir(dir_of(dest)) absolve |_why| {};
+        fs::write_bytes(dest, b) absolve |_why| {};
+        return fs::is_file(dest) && (fs::size(dest) absolve |_| -1) == b.len();
+    }
+    let args = ssh_opts();
+    args.push(n.host);
+    args.push(f"mkdir -p {q(dir_of(dest))} && cat > {q(dest)}");
+    let got = process::output_bytes("ssh", args, b, null)
+        absolve |_| process::ProcOutput { code: -1, signal: null, stdout: bytes::zeros(0), stderr: bytes::zeros(0) };
+    got.code == 0 && node_has(n, dest)
+}
+
+// ── the spread subprocess ----------------------------------------------------
+
+struct SpreadResult { ok: bool, text: str }
+
+/// `spread run PLAN --state --cache --report` as a subprocess. The same
+/// state dir and cache serve both runs of a `df run`, so the lowered plan
+/// sees the traces the planning run left.
+fn spread_run(repo: str, plan_file: str, state: str, cache: str, report: str, nodes: str, cluster: str, serial: bool, limit_ms: int) -> SpreadResult {
+    let cmd = "cd " + q(repo) + " && " + q(repo + "/tools/lina")
+        + " run tools/memex-cluster/spread.lina -- run " + q(plan_file)
+        + " --state " + q(state) + " --cache " + q(cache) + " --report " + q(report)
+        + " --cluster " + q(cluster)
+        + (if nodes != "" { " --nodes " + q(nodes) } else { "" })
+        + (if serial { " --serial" } else { "" })
+        + " --limit-ms " + f"{limit_ms}";
+    let out = process::output("sh", ["-c", cmd], null, null)
+        absolve |e| process::Output { code: -1, stdout: "", stderr: f"{e}" };
+    SpreadResult { ok: out.code == 0, text: out.stdout + out.stderr }
+}
+
+// ── the coordinator's records ------------------------------------------------
+
+/// The last `runs.ndjson` row for `key`, or `null` when the key never
+/// recorded an outcome in this state directory.
+#[scans]
+fn last_key_row(state: str, key: str) -> Value {
+    let last = Value::Null;
+    for line in (fs::read(state + "/runs.ndjson") absolve |_| "").lines() {
+        let l = line.trim();
+        if !l.starts_with("{") { continue; }
+        let v = parse::from_json(l) absolve |_| Value::Null;
+        if v.get("key").str_or("") == key { last = v; }
+    }
+    last
+}
+
+/// One output's entry in the manifest a finished task left:
+/// `outs/<slug(result)>.json` names each declared output's hash and the
+/// nodes holding its bytes.
+fn outs_entry(cache: str, result: str, name: str) -> Value {
+    let m = parse::from_json(fs::read(f"{cache}/outs/{slug(result)}.json") absolve |_| "")
+            absolve |_| Value::Null;
+    m.get("outs").get(name)
+}
+
+/// The bytes of stored object `h`: the coordinator's `cas` first, then the
+/// node store of each holder the manifest named.
+fn read_cas(cache: str, nodes: [Node], h: str, on: [str]) -> bytes::Bytes? {
+    let local = cache + "/cas/" + h;
+    if fs::is_file(local) {
+        let ok = true;
+        let b = fs::read_bytes(local) absolve |_| { ok = false; bytes::zeros(0) };
+        if ok { return b; }
+    }
+    for id in on {
+        match node_named(nodes, id) {
+            null => {},
+            n? => {
+                let nn = n;
+                let path = node_cas_path(nn, cache, h);
+                if nn.transport == "local" {
+                    if fs::is_file(path) {
+                        let ok = true;
+                        let b = fs::read_bytes(path) absolve |_| { ok = false; bytes::zeros(0) };
+                        if ok { return b; }
+                    }
+                } else {
+                    let args = ssh_opts();
+                    args.push(nn.host);
+                    args.push(f"cat {q(path)}");
+                    let got = process::output_bytes("ssh", args, bytes::zeros(0), null)
+                        absolve |_| process::ProcOutput { code: -1, signal: null, stdout: bytes::zeros(0), stderr: bytes::zeros(0) };
+                    if got.code == 0 { return got.stdout; }
+                }
+            },
+        }
+    }
+    null
+}
+
+/// `doc` in the coordinator's content store under its CAS name.
+fn cas_put(cache: str, doc: Value) -> str {
+    let h = cas_hash(doc);
+    let p = cache + "/cas/" + h;
+    fs::make_dir(cache + "/cas") absolve |_why| {};
+    if !fs::is_file(p) { fs::write(p, doc_text(doc)) absolve |_why| {}; }
+    h
+}
+
+// ── run ---------------------------------------------------------------------
+
+/// The `data:` needs of the spec's file tables: the node that lists must
+/// be able to see the same paths.
+fn data_needs_of(spec: Value) -> [str] {
+    let out: [str] = [];
+    match spec.get("tables").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                let need = data_need(spec, t.get("name").str_or(""));
+                if need != "" && !out.contains(need) { out.push(need); }
+            }
+        },
+    }
+    out
+}
+
+/// The node to list on: a df node carrying every `data:` need when one
+/// exists, else the first df node the caller allows.
+fn pick_list_node(nodes: [Node], only: [str], needs: [str]) -> Node? {
+    let fallback: Node? = null;
+    let have = false;
+    for n in df_nodes(nodes, only) {
+        if !have { fallback = n; have = true; }
+        let ok = true;
+        for need in needs { if !n.caps.contains(need) { ok = false; } }
+        if ok { return n; }
+    }
+    fallback
+}
+
+/// `memex-df list --spec` on the node. The spec's canonical text travels
+/// to an ssh node through the same `.spread` staging directory spread
+/// uses.
+fn run_list(n: Node, repo: str, spec_text: str, work: str) -> Value! {
+    let out = if n.transport == "local" {
+        let spec_file = work + "/spec.json";
+        write_text(spec_file, spec_text)!;
+        process::run("sh", ["-c", q(df_bin_on(n, repo)) + " list --spec " + q(spec_file)], null, null)
+            absolve |e| { sys::eprint(f"df: list on {n.id}: {e}"); sys::exit(1); "" }
+    } else {
+        let dir = n.root + "/.spread/df";
+        let remote = dir + "/spec.json";
+        on_node_in(n, f"mkdir -p {q(dir)} && cat > {q(remote)}", spec_text);
+        on_node(n, q(df_bin_on(n, repo)) + " list --spec " + q(remote))
+    };
+    if out.trim() == "" { sys::eprint(f"df: list on {n.id} returned nothing"); sys::exit(1); }
+    parse::from_json(out) absolve |e| { sys::eprint(f"df: list on {n.id}: bad JSON ({e})"); sys::exit(1); Value::Null }
+}
+
+/// The kept slices of each spec table, in the slice list's own order —
+/// the same selection `lower` makes.
+fn kept_slices_of(spec: Value, slices: Value, plan: Value) -> {Value} {
+    let kept: {bool} = dict::new();
+    match plan.get("tables").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                let n = t.get("name").str_or("");
+                for s in str_list(t.get("kept")) { kept[n + "|" + s] = true; }
+            }
+        },
+    }
+    let stable: {Value} = dict::new();
+    match slices.get("tables").as_array() {
+        null => {},
+        ts? => { for t in ts { stable[t.get("name").str_or("")] = t; } },
+    }
+    let out: {Value} = dict::new();
+    match spec.get("tables").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                let name = t.get("name").str_or("");
+                let ks: [Value] = [];
+                match stable.get(name) {
+                    null => {},
+                    st? => {
+                        match st.get("slices").as_array() {
+                            null => {},
+                            ss? => { for s in ss { if kept[name + "|" + s.get("id").str_or("")] ?? false { ks.push(s); } } },
+                        }
+                    },
+                }
+                out[name] = Value::Array(ks);
+            }
+        },
+    }
+    out
+}
+
+/// The slice documents the lowered plan's `$CAS(...)` placeholders name —
+/// the same documents `lower` embedded by hash, so byte-identical content
+/// lands under exactly the names the task commands ask for: one per kept
+/// driving slice for a map-reduce plan, one covering every kept slice of
+/// every table for a `whole` plan.
+fn store_slice_docs(cache: str, spec: Value, slices: Value, plan: Value) {
+    let kept = kept_slices_of(spec, slices, plan);
+    let driving = "";
+    match plan.get("stages").as_array() {
+        null => {},
+        ss? => { for s in ss { if s.get("kind").str_or("") == "map" { driving = s.get("driving").str_or(""); } } },
+    }
+    // A distributed spec reads one document covering every table's kept
+    // slices, whatever shape `plan` happened to cut.
+    let is_dist = spec.get("opts").get("mode").str_or("") == "distributed";
+    if driving != "" && !is_dist {
+        match kept.get(driving) {
+            null => {},
+            ks? => {
+                match ks.as_array() {
+                    null => {},
+                    ss? => { for s in ss { cas_put(cache, exec_doc([exec_table_doc(driving, [s])])); } },
+                }
+            },
+        }
+        return;
+    }
+    let wtables: [Value] = [];
+    match spec.get("tables").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                let name = t.get("name").str_or("");
+                match kept.get(name) {
+                    null => {},
+                    ks? => {
+                        match ks.as_array() {
+                            null => {},
+                            ss? => { if ss.len() > 0 { wtables.push(exec_table_doc(name, ss)); } },
+                        }
+                    },
+                }
+            }
+        },
+    }
+    cas_put(cache, exec_doc(wtables));
+}
+
+/// A volatile plan's `nonce:<run id>` input gets a fresh value, so the
+/// result task is never verified from a previous run.
+fn fresh_nonce(plan: Value) -> Value {
+    let has_nonce = false;
+    match plan.get("ext").as_array() {
+        null => {},
+        es? => { for e in es { if e.get("key").str_or("") == "nonce:<run id>" { has_nonce = true; } } },
+    }
+    if !has_nonce { return plan; }
+    let ext: [Value] = [];
+    match plan.get("ext").as_array() {
+        null => {},
+        es? => {
+            for e in es {
+                if e.get("key").str_or("") == "nonce:<run id>" {
+                    ext.push(Value::Object({ key: e.get("key"), hash: v_s(random_hex(16)) }));
+                } else {
+                    ext.push(e);
+                }
+            }
+        },
+    }
+    Value::Object({ name: plan.get("name"), want: plan.get("want"), ext: Value::Array(ext), tasks: plan.get("tasks") })
+}
+
+struct RunOutcome { spec: Value, slices: Value, plan: Value, lowered: Value, list_ms: int, dist: bool }
+
+/// Listing, slicing and the planning run — the shared head of `run` and
+/// `explain`. Exits the process when the planning run leaves no
+/// `plan.json`.
+fn prepare(args: [str], work: str) -> RunOutcome! {
+    let repo = repo_root();
+    let spec_path = args[1];
+    let spec_text = fs::read(spec_path) absolve |e| { sys::eprint(f"df: {spec_path}: {e}"); sys::exit(2); "" };
+    let spec = parse::from_json(spec_text) absolve |e| { sys::eprint(f"df: {spec_path}: {e}"); sys::exit(2); Value::Null };
+    let name = spec.get("name").str_or("query");
+    let cluster_path = arg(args, "--cluster", repo + "/tools/memex-cluster/cluster.json");
+    let nodes_arg = arg(args, "--nodes", "");
+    let only = if nodes_arg == "" { [] } else { nodes_arg.split(",") };
+    let base = home() + "/.cache/memex-df/" + slug(name);
+    let state = arg(args, "--state", base + "/state");
+    let cache = arg(args, "--cache", base + "/cache");
+    let serial = args.contains("--serial");
+    let limit_ms = (arg(args, "--limit-ms", "900000").to_int()) ?? 900000;
+    for d in [state, cache, cache + "/cas", work] { fs::make_dir(d) absolve |_why| {}; }
+
+    let nodes = nodes_of(read_json_file(cluster_path));
+    let needs = data_needs_of(spec);
+    let list_opt: Node? = pick_list_node(nodes, only, needs);
+    if list_opt == null { sys::eprint("df: no node in --nodes carries a df binary"); sys::exit(2); }
+    let list_node = list_opt!;
+    let t0 = time::now_ms();
+    let listing = run_list(list_node, repo, doc_text(spec), work)!;
+    let list_ms = time::now_ms() - t0;
+    let slices = slices_of(listing, spec, lower_opts());
+    let spec_h = cas_put(cache, spec);
+    let slices_h = cas_put(cache, slices);
+    let p1 = phase1(spec, spec_h, slices_h, lower_opts());
+    let plan_key = p1.get("want").as_array()![0].str_or("");
+    let plan_file = work + "/plan-1.json";
+    write_text(plan_file, json_pretty(p1, 1, []) + "\n")!;
+    let r1 = spread_run(repo, plan_file, state, cache, work + "/report-1.json", nodes_arg, cluster_path, serial, limit_ms);
+    if !r1.ok {
+        sys::eprint("df: the planning run failed\n" + r1.text);
+        sys::exit(1);
+    }
+    let row = last_key_row(state, plan_key);
+    let result = row.get("result").str_or("");
+    if !result.starts_with("blake3:") {
+        sys::eprint(f"df: {plan_key} left no stored result");
+        sys::exit(1);
+    }
+    let ph = outs_entry(cache, result, "plan.json").get("hash").str_or("");
+    let on = str_list(outs_entry(cache, result, "plan.json").get("on"));
+    match read_cas(cache, nodes, ph, on) {
+        null => { sys::eprint("df: plan.json is not in the content store"); sys::exit(1); RunOutcome { spec, slices, plan: Value::Null, lowered: Value::Null, list_ms, dist: false } },
+        b? => {
+            let plan = parse::from_json(bytes::to_utf8_lossy(b)) absolve |e| {
+                sys::eprint(f"df: stored plan.json does not parse: {e}");
+                sys::exit(1);
+                Value::Null
+            };
+            store_slice_docs(cache, spec, slices, plan);
+            let lowered = fresh_nonce(lower(spec, slices, plan, p1, lower_opts())!);
+            let dist = plan_needs_workers(lowered);
+            let lowered = if dist {
+                let urls = worker_urls(nodes, only, arg(args, "--workers", ""));
+                if urls.len() == 0 {
+                    sys::eprint("df: the spec runs distributed but the cluster names no flight_port and --workers was not passed");
+                    sys::exit(2);
+                }
+                with_workers(lowered, urls.join(","))
+            } else { lowered };
+            RunOutcome { spec: spec, slices: slices, plan: plan, lowered: lowered, list_ms: list_ms, dist: dist }
+        },
+    }
+}
+
+/// `run`'s flags, resolved once.
+struct RunFlags { state: str, cache: str, nodes: str, cluster: str, serial: bool, limit_ms: int }
+
+fn flags_of(args: [str], spec: Value) -> RunFlags {
+    let base = home() + "/.cache/memex-df/" + slug(spec.get("name").str_or("query"));
+    RunFlags {
+        state: arg(args, "--state", base + "/state"),
+        cache: arg(args, "--cache", base + "/cache"),
+        nodes: arg(args, "--nodes", ""),
+        cluster: arg(args, "--cluster", repo_root() + "/tools/memex-cluster/cluster.json"),
+        serial: args.contains("--serial"),
+        limit_ms: (arg(args, "--limit-ms", "900000").to_int()) ?? 900000,
+    }
+}
+
+/// The manifest `memex-job`'s `/df/<name>` routes read: which node holds
+/// the result file and under which hash the content store knows it.
+fn publish_view(args: [str], flags: RunFlags, spec: Value, plan: Value, nodes: [Node], result_row: Value) -> Value! {
+    let name = spec.get("name").str_or("query");
+    let view = arg(args, "--view", name);
+    let result = result_row.get("result").str_or("");
+    let entry = outs_entry(flags.cache, result, "result.arrow");
+    let h = entry.get("hash").str_or("");
+    let on = str_list(entry.get("on"));
+    let node: Node? = null;
+    let path = "";
+    let picked = false;
+    if on.len() > 0 {
+        match node_named(nodes, on[0]) {
+            null => {},
+            n? => { node = n; path = node_cas_path(n, flags.cache, h); picked = true; },
+        }
+    }
+    if !picked {
+        // The object sits only in the coordinator's store: a local df node
+        // reads it there; otherwise it is pushed to the first ssh df node.
+        let only = if flags.nodes == "" { [] } else { flags.nodes.split(",") };
+        let local_path = flags.cache + "/cas/" + h;
+        for n in df_nodes(nodes, only) {
+            if !picked && n.transport == "local" { node = n; path = local_path; picked = true; }
+        }
+        if !picked {
+            for n in df_nodes(nodes, only) {
+                if !picked && n.transport != "local" {
+                    let dest = node_cas_path(n, flags.cache, h);
+                    if !node_has(n, dest) {
+                        let b = fs::read_bytes(local_path) absolve |_| bytes::zeros(0);
+                        push_bytes_to(n, b, dest);
+                    }
+                    node = n;
+                    path = dest;
+                    picked = true;
+                }
+            }
+        }
+    }
+    if !picked { raise f"df: no df node can serve the result of {name}"; }
+    let nn = node!;
+    let manifest = Value::Object({
+        v: v_i(1),
+        name: v_s(view),
+        file: v_s(path),
+        path: v_s(path),
+        node: v_s(if nn.transport == "local" { "local" } else { nn.id }),
+        bin: v_s(df_bin_on(nn, repo_root())),
+        result: v_s(result),
+        plan: v_s("df-" + name),
+        query: v_s(plan.get("query").str_or("")),
+        rows: result_row.get("rows_out"),
+        bytes: result_row.get("bytes_out"),
+        updated_ms: v_i(time::now_ms()),
+    });
+    let mf = home() + "/.cache/memex-df/views/" + view + ".json";
+    write_text(mf, json_pretty(manifest, 1, []) + "\n")!;
+    manifest
+}
+
+fn print_explain(spec: Value, plan: Value, lowered: Value, state: str) {
+    let mode = spec.get("opts").get("mode").str_or("");
+    let mode_note = if mode == "distributed" { ", runs distributed over Arrow Flight workers" } else { "" };
+    print("query " + spec.get("name").str_or("query") + " — shape " + plan.get("shape").str_or("?")
+        + mode_note
+        + (if plan.get("volatile").bool_or(false) { " (volatile)" } else { "" }));
+    match plan.get("tables").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                print(f"  table {t.get("name").str_or("")} ({t.get("role").str_or("")}): kept {str_list(t.get("kept")).len()}, pruned {t.get("pruned").int_or(0)}");
+            }
+        },
+    }
+    match plan.get("stages").as_array() {
+        null => {},
+        ss? => {
+            for s in ss {
+                let frag = s.get("fragment").str_or("");
+                print(f"  stage {s.get("id").str_or("")} ({s.get("kind").str_or("")}) frag {frag.slice(0, frag.len().min(12))} — {s.get("explain").str_or("")}");
+            }
+        },
+    }
+    match lowered.get("tasks").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                let key = t.get("key").str_or("");
+                let row = last_key_row(state, key);
+                let last = if row == Value::Null { "new" }
+                    else { row.get("how").str_or("?") + " on " + row.get("node").str_or("?") };
+                let deps = str_list(t.get("deps")).len();
+                print(f"  {key} — needs [{str_list(t.get("needs")).join(" ")}], {deps} deps, last outcome: {last}");
+            }
+        },
+    }
+    let ex = plan.get("explain").str_or("");
+    if ex != "" { print("\n" + ex); }
+}
+
+#[scans]
+fn do_run(args: [str]) -> Value! {
+    let repo = repo_root();
+    let work = fs::mkdtemp("df-run") absolve |e| { sys::eprint(f"df: {e}"); sys::exit(1); "" };
+    let pre = prepare(args, work)!;
+    let flags = flags_of(args, pre.spec);
+    let name = pre.spec.get("name").str_or("query");
+    let plan_file = work + "/plan-2.json";
+    write_text(plan_file, json_pretty(pre.lowered, 1, []) + "\n")!;
+    if args.contains("--explain") { print_explain(pre.spec, pre.plan, pre.lowered, flags.state); }
+    let nodes = nodes_of(read_json_file(flags.cluster));
+    let only = if flags.nodes == "" { [] } else { flags.nodes.split(",") };
+    let manage_workers = pre.dist && arg(args, "--workers", "") == "";
+    if manage_workers {
+        launch_workers(nodes, only, work, repo) absolve |e| {
+            stop_workers(nodes, only, work);
+            sys::eprint(f"df: {e}");
+            sys::exit(1);
+        };
+    }
+    let r2 = spread_run(repo, plan_file, flags.state, flags.cache, work + "/report-2.json",
+                        flags.nodes, flags.cluster, flags.serial, flags.limit_ms);
+    if manage_workers { stop_workers(nodes, only, work); }
+    print(r2.text);
+    if !r2.ok {
+        sys::eprint(f"df: the run of {name} failed; report {work}/report-2.json");
+        sys::exit(1);
+    }
+    let want_key = str_list(pre.lowered.get("want"))[0];
+    let row = last_key_row(flags.state, want_key);
+    let result = row.get("result").str_or("");
+    if !result.starts_with("blake3:") {
+        sys::eprint(f"df: {want_key} left no stored result");
+        sys::exit(1);
+    }
+    let manifest = publish_view(args, flags, pre.spec, pre.plan, nodes, row)!;
+    print(f"view {manifest.get("name").str_or("")}: {manifest.get("result").str_or("")}"
+        + f" at {manifest.get("node").str_or("")}:{manifest.get("file").str_or("")}");
+    manifest
+}
+
+fn cmd_run(args: [str]) {
+    let watch = (arg(args, "--watch", "0").to_int()) ?? 0;
+    let first = true;
+    while first || watch > 0 {
+        first = false;
+        do_run(args) absolve |e| { sys::eprint(f"{e}"); sys::exit(1); };
+        if watch > 0 { time::sleep_ms(watch * 1000); }
+    }
+}
+
+// ── view ---------------------------------------------------------------------
+
+fn df_quote(argv: [str]) -> str {
+    let parts: [str] = [];
+    for a in argv { parts.push(q(a)); }
+    parts.join(" ")
+}
+
+/// The backend call a `/df/<name>` route makes: `<bin> <tail>`, locally
+/// or on the manifest's node over ssh.
+fn view_call(manifest: Value, tail: [str]) -> str! {
+    let bin = manifest.get("bin").str_or("memex-df");
+    let argv: [str] = [];
+    for w in bin.split(" ") { if w.len() > 0 { argv.push(w); } }
+    for t in tail { argv.push(t); }
+    let node = manifest.get("node").str_or("local");
+    if node == "" || node == "local" {
+        return process::run(argv[0], argv.slice(1, argv.len()), null, null)!;
+    }
+    let remote = ssh_opts();
+    remote.push(node);
+    remote.push(df_quote(argv));
+    process::run("ssh", remote, null, null)!
+}
+
+fn cmd_view(args: [str]) {
+    if args.len() < 3 { sys::eprint("usage: df view NAME info | window OFFSET LIMIT | ask TEXT"); sys::exit(2); }
+    let name = args[1];
+    let mf = home() + "/.cache/memex-df/views/" + name + ".json";
+    let manifest = read_json_file(mf);
+    let file = manifest.get("file").str_or("");
+    if file == "" { sys::eprint(f"df: {mf} names no result file"); sys::exit(2); }
+    let tail: [str] = [];
+    match args[2] {
+        "info" => { tail.push("info"); tail.push("--file"); tail.push(file); },
+        "window" => {
+            if args.len() < 5 { sys::eprint("usage: df view NAME window OFFSET LIMIT"); sys::exit(2); }
+            tail.push("window"); tail.push("--file"); tail.push(file);
+            tail.push("--offset"); tail.push(args[3]);
+            tail.push("--limit"); tail.push(args[4]);
+        },
+        "ask" => {
+            if args.len() < 4 { sys::eprint("usage: df view NAME ask TEXT"); sys::exit(2); }
+            tail.push("ask"); tail.push("--file"); tail.push(file);
+            tail.push("--q"); tail.push(args[3]);
+        },
+        other => { sys::eprint(f"df view: unknown action {other}"); sys::exit(2); },
+    }
+    let out = view_call(manifest, tail) absolve |e| { sys::eprint(f"df view {name}: {e}"); sys::exit(1); "" };
+    print(out);
+}
+
+// ── trace ---------------------------------------------------------------------
+
+/// The run telemetry SQL `df_trace` knows, printed by the file itself so
+/// each query is written once.
+fn trace_sql_text(repo: str, name: str, run_id: str) -> str {
+    let argv = [repo + "/tools/lina", "run", repo + "/tools/memex-df/df_trace.lina", "--",
+                name, "--sql"];
+    if run_id != "" { argv.push("--run-id"); argv.push(run_id); }
+    (process::run(argv[0], argv.slice(1, argv.len()), null, null) absolve |e| {
+        sys::eprint(f"df trace: {e}");
+        sys::exit(1);
+        ""
+    }).trim()
+}
+
+fn last_run_id(runs_path: str) -> str {
+    let id = "";
+    for line in (fs::read(runs_path) absolve |_| "").lines() {
+        let l = line.trim();
+        if !l.starts_with("{") { continue; }
+        let v = parse::from_json(l) absolve |_| Value::Null;
+        let rid = v.get("run_id").str_or("");
+        if rid != "" { id = rid; }
+    }
+    id
+}
+
+fn cmd_trace(args: [str]) {
+    if args.len() < 2 { sys::eprint("usage: df trace hit-rate|by-node|slowest|critical-path [--state DIR] [--runs FILE] [--run-id ID] [--nodes a,b]"); sys::exit(2); }
+    let repo = repo_root();
+    let name = args[1];
+    let state = arg(args, "--state", "");
+    let runs_path = arg(args, "--runs", "");
+    if runs_path == "" && state == "" {
+        // a single state dir under the views root, or the caller names it
+        let base = home() + "/.cache/memex-df";
+        let dirs = (fs::list_dir(base) absolve |_| []).filter(|p| fs::is_dir(p + "/state"));
+        if dirs.len() == 1 { state = dirs[0] + "/state"; }
+        else { sys::eprint("df trace: pass --state DIR (more than one view state exists)"); sys::exit(2); }
+    }
+    let runs = if runs_path != "" { runs_path } else { state + "/runs.ndjson" };
+    if !fs::is_file(runs) { sys::eprint(f"df trace: {runs}: no such file"); sys::exit(2); }
+    let run_id = arg(args, "--run-id", last_run_id(runs));
+    let sql = trace_sql_text(repo, name, run_id);
+    if sql == "" { sys::exit(2); }
+    // the rows df_trace strips: a copy holding only the JSON rows
+    let clean = (fs::read(runs) absolve |_| "").lines().filter(|l| l.trim().starts_with("{")).join("\n") + "\n";
+    let nodes_arg = arg(args, "--nodes", "");
+    let only = if nodes_arg == "" { [] } else { nodes_arg.split(",") };
+    let nodes = nodes_of(read_json_file(arg(args, "--cluster", repo + "/tools/memex-cluster/cluster.json")));
+    let serving = df_nodes(nodes, only);
+    if serving.len() == 0 { sys::eprint("df trace: no node carries a df binary"); sys::exit(2); }
+    let n = serving[0];
+    let bin = df_bin_on(n, repo);
+    if n.transport == "local" {
+        let tmp = runs + ".stripped";
+        fs::write(tmp, clean) absolve |e| { sys::eprint(f"df trace: {e}"); sys::exit(1); };
+        print(process::run(bin, ["sql", "--table", "runs=" + tmp, "--sql", sql], null, null)
+            absolve |e| { sys::eprint(f"df trace: {e}"); sys::exit(1); "" });
+        return;
+    }
+    let remote_dir = n.root + "/.spread/df";
+    let remote = remote_dir + "/runs.ndjson";
+    on_node_in(n, f"mkdir -p {q(remote_dir)} && cat > {q(remote)}", clean);
+    print(on_node(n, q(bin) + " sql --table runs=" + q(remote) + " --sql " + q(sql)));
+}
+
+// ── gc -------------------------------------------------------------------------
+
+/// Drop coordinator-store objects no output manifest names, and result
+/// rows older than `--keep-days`. Node stores keep their objects: a
+/// manifest in another coordinator's cache may still point at them.
+fn cmd_gc(args: [str]) {
+    let cache = arg(args, "--cache", "");
+    if cache == "" { sys::eprint("usage: df gc --cache DIR [--keep-days N]"); sys::exit(2); }
+    let days = (arg(args, "--keep-days", "30").to_int()) ?? 30;
+    let live: {bool} = dict::new();
+    for f in fs::list_dir(cache + "/outs") absolve |_| [] {
+        let m = parse::from_json(fs::read(f) absolve |_| "") absolve |_| Value::Null;
+        match m.get("outs").as_dict() {
+            null => {},
+            o? => { for k in o.keys() { let h = o[k]!.get("hash").str_or(""); if h != "" { live[h] = true; } } },
+        }
+    }
+    let removed = 0;
+    let removed_bytes = 0;
+    for f in fs::list_dir(cache + "/cas") absolve |_| [] {
+        let name = basename(f);
+        if !(live[name] ?? false) {
+            removed += 1;
+            removed_bytes += fs::size(f) absolve |_| 0;
+            fs::remove(f) absolve |_why| {};
+        }
+    }
+    print(f"df gc: {removed} objects, {removed_bytes} bytes removed from {cache}/cas");
+    let stale = process::run("sh", ["-c",
+        f"find {q(cache + "/results")} -type f -mtime +{days} -delete -print 2>/dev/null | wc -l"], null, null)
+        absolve |_| "0";
+    print(f"df gc: {stale.trim()} result rows older than {days} days removed");
+}
+
+// ── self-test -------------------------------------------------------------------
+
+fn expect_self(cond: bool, what: str, detail: str) {
+    if !cond { sys::eprint(f"df --self-test FAILED: {what} — {detail}"); sys::exit(1); }
+}
+
+/// The shell's own plumbing over the shared fixtures: spec in, CAS names
+/// out — no machines, no spread.
+fn self_test() -> ()! {
+    let tmp = fs::mkdtemp("df-self-test")!;
+    let cache = tmp + "/cache";
+    let spec = usage_spec();
+    let slices = slices_of(listing(30), spec, lower_opts());
+    expect_self(slices.get("tables").as_array()![0].get("slices").as_array()!.len() == 30,
+        "30 shards slice to 30 slices", doc_text(slices).slice(0, 120));
+
+    // spec and slices land in the CAS under the names phase1 embeds
+    let spec_h = cas_put(cache, spec);
+    let slices_h = cas_put(cache, slices);
+    let p1 = phase1(spec, spec_h, slices_h, lower_opts());
+    let cmd = p1.get("tasks").as_array()![0].get("cmd").str_or("");
+    expect_self(cmd.contains(f"$CAS({spec_h})") && cmd.contains(f"$CAS({slices_h})"),
+        "the plan task names the stored docs", cmd);
+    expect_self((fs::read(cache + "/cas/" + spec_h) absolve |_| "") == doc_text(spec),
+        "the CAS doc reads back", spec_h);
+
+    // the lowered plan's $CAS slice docs regenerate byte-identically
+    let plan = plan_map_reduce(30);
+    store_slice_docs(cache, spec, slices, plan);
+    // a real run also names the fragment objects: the plan task's outs
+    // land in the store under the same content hash `stages[].fragment`
+    // carries, which is what the fixture fragments stand in for
+    for fh in [MAP_FRAG, RES_FRAG, WHOLE_FRAG, VOL_FRAG, RES_FRAG_V2] {
+        fs::write_bytes(cache + "/cas/" + fh, bytes::from_utf8("frag")) absolve |_why| {};
+    }
+    let lowered = lower(spec, slices, plan, p1, lower_opts())!;
+    let referenced: [str] = [];
+    match lowered.get("tasks").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                let c = t.get("cmd").str_or("");
+                for m in regex::captures_all("\\$CAS\\(([0-9a-f]{64})\\)", c) absolve |_| [] {
+                    referenced.push(m[1]);
+                }
+            }
+        },
+    }
+    let missing: [str] = [];
+    for h in referenced { if !fs::is_file(cache + "/cas/" + h) { missing.push(h); } }
+    expect_self(missing.len() == 0, "every $CAS a task names is in the store", missing.join(","));
+
+    // a volatile whole plan gets a fresh nonce per run
+    let vp = fresh_nonce(lower(usage_spec_volatile(), slices, plan_volatile(30), p1, lower_opts())!);
+    let nonce = "";
+    for e in vp.get("ext").as_array()! {
+        if e.get("key").str_or("") == "nonce:<run id>" { nonce = e.get("hash").str_or(""); }
+    }
+    expect_self(nonce != "" && nonce != "<run id>", "a volatile run carries a fresh nonce", nonce);
+
+    // runs.ndjson + outs manifest -> view manifest plumbing
+    let state = tmp + "/state";
+    fs::make_dir(state) absolve |_why| {};
+    let result_arrow = bytes::from_utf8("arrow-bytes");
+    let rh = crypto::blake3_bytes(result_arrow);
+    fs::make_dir(cache + "/cas") absolve |_why| {};
+    fs::write_bytes(cache + "/cas/" + rh, result_arrow) absolve |_why| {};
+    let outs: {Value} = dict::new();
+    outs["result.arrow"] = Value::Object({ hash: v_s(rh), bytes: v_i(result_arrow.len()), on: Value::Array([]) });
+    let mo: {Value} = dict::new();
+    mo["name"] = v_s("blake3");
+    mo["result"] = v_s("blake3:" + rh);
+    mo["outs"] = Value::Object(outs);
+    fs::make_dir(cache + "/outs") absolve |_why| {};
+    fs::write(f"{cache}/outs/{slug("blake3:" + rh)}.json", doc_text(Value::Object(mo))) absolve |_why| {};
+    fs::append_bytes(state + "/runs.ndjson", bytes::from_utf8(
+        doc_text(Value::Object({ key: v_s("df:result:usage"), ok: v_b(true), how: v_s("ran"),
+                                 result: v_s("blake3:" + rh), node: v_s(""), rows_out: v_i(5), bytes_out: v_i(result_arrow.len()) })) + "\n")) absolve |_why| {};
+    let row = last_key_row(state, "df:result:usage");
+    expect_self(row.get("result").str_or("") == "blake3:" + rh, "the result row reads back", doc_text(row));
+    let nodes: [Node] = [Node { id: "n1", transport: "local", host: "", root: ".", caps: ["df:1-56.0.0"], slots: 1,
+                                df_bin: "/bin/memex-df", df_mem_mb: 1024, df_spill: "/tmp/sp", df_spill_mb: 100, df_flight: 0 }];
+    let flags = RunFlags { state: state, cache: cache, nodes: "", cluster: "", serial: false, limit_ms: 0 };
+    let manifest = publish_view(["run", "s.json"], flags, spec, plan, nodes, row)!;
+    expect_self(manifest.get("file").str_or("") == cache + "/cas/" + rh,
+        "a local df node serves the coordinator store", manifest.get("file").str_or(""));
+    let mf = home() + "/.cache/memex-df/views/usage.json";
+    expect_self(fs::is_file(mf), "the view manifest landed", mf);
+    fs::remove(mf) absolve |_why| {};
+
+    print("df: all checks passed");
+}
+
+// ── main -------------------------------------------------------------------------
+
+fn main() {
+    let args = sys::args();
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        print("df: run a query over files on the cluster\n"
+            + "  df run SPEC.json [--view NAME] [--nodes a,b] [--state DIR] [--cache DIR]\n"
+            + "      [--cluster FILE] [--serial] [--limit-ms N] [--watch SECS] [--explain]\n"
+            + "      [--workers u1,u2]  # flight worker urls for a distributed spec;\n"
+            + "                         # else df.flight_port nodes get a worker for the run\n"
+            + "  df explain SPEC.json [same flags]\n"
+            + "  df view NAME info | window OFFSET LIMIT | ask TEXT\n"
+            + "  df trace hit-rate|by-node|slowest|critical-path [--state DIR|--runs FILE] [--run-id ID] [--nodes a,b]\n"
+            + "  df gc --cache DIR [--keep-days N]\n"
+            + "  df --self-test");
+        return;
+    }
+    match args[0] {
+        "--self-test" => { self_test() absolve |e| { sys::eprint(f"df --self-test: {e}"); sys::exit(1); }; },
+        "run" => {
+            if args.len() < 2 { sys::eprint("usage: df run SPEC.json [flags]"); sys::exit(2); }
+            cmd_run(args);
+        },
+        "explain" => {
+            if args.len() < 2 { sys::eprint("usage: df explain SPEC.json [flags]"); sys::exit(2); }
+            let work = fs::mkdtemp("df-explain") absolve |e| { sys::eprint(f"{e}"); sys::exit(1); "" };
+            let pre = prepare(args, work) absolve |e| {
+                sys::eprint(f"{e}");
+                sys::exit(1);
+                RunOutcome { spec: Value::Null, slices: Value::Null, plan: Value::Null, lowered: Value::Null, list_ms: 0, dist: false }
+            };
+            print_explain(pre.spec, pre.plan, pre.lowered, flags_of(args, pre.spec).state);
+        },
+        "view" => cmd_view(args),
+        "trace" => cmd_trace(args),
+        "gc" => cmd_gc(args),
+        other => { sys::eprint(f"df: unknown command {other}"); sys::exit(2); },
+    }
+}
+
+main();

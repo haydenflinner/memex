@@ -44,17 +44,29 @@ use std::parse;
 use std::parse::Value;
 use std::process;
 use std::process::Child;
+use std::process::ExitStatus;
+use std::process::ProcOutput;
 use std::process::SpawnOpts;
+use std::regex;
 use std::sys;
 use std::time;
 
 /// A machine this shell can start a process on. `transport` is local or
-/// ssh. `root` is the directory the plan's paths are relative to there.
-struct Exec { id: str, transport: str, host: str, root: str, lina: str, caps: [str], slots: int, os: str }
+/// ssh. `root` is the directory the plan's paths are relative to there. The
+/// `df_` fields are the node's data worker: its binary, its memory budget
+/// and its spill directory.
+struct Exec {
+    id: str, transport: str, host: str, root: str, lina: str, caps: [str], slots: int, os: str,
+    df_bin: str, df_mem_mb: int, df_spill: str, df_spill_mb: int,
+}
 
-struct PlanTask { key: str, cmd: str, deps: [str], inputs: [str], needs: [str], outs: [str] }
+/// A `{"key", "hash"}` pair of a plan's `ext` list: an `Input` event that
+/// needs no file read and no rsync.
+struct ExtInput { key: str, hash: str }
 
-struct Plan { name: str, tasks: [PlanTask], want: [str] }
+struct PlanTask { key: str, cmd: str, deps: [str], inputs: [str], needs: [str], outs: [str], class: str }
+
+struct Plan { name: str, tasks: [PlanTask], want: [str], ext: [ExtInput] }
 
 /// A process that runs one key on one node.
 struct Job { key: str, node: str, child: Child, log: str, started: int, attempt: int, fp: str, lock: FileLock, stopping: bool }
@@ -70,6 +82,7 @@ struct Session {
     jobs: [Job], foreign: [Foreign], inbox: [Event], rows: [Row],
     notices: {str}, via: {str}, alive: {bool}, outs: {[str]},
     events: int, fetched: int, attached: int, shared: int, stops: int, seq: int,
+    run_id: str, cas_max: int, outcomes: {bool},
 }
 
 struct Summary { ok: bool, makespan: int, sum_ms: int, runs: int, verified: int, fetched: int, attached: int, shared: int, stops: int, events: int, by_node: {int}, busy: {int} }
@@ -147,11 +160,20 @@ fn plan_of(v: Value) -> Plan {
         null => {},
         ts? => {
             for t in ts {
-                tasks.push(PlanTask { key: t.get("key").str_or(""), cmd: t.get("cmd").str_or(""), deps: s_list(t.get("deps")), inputs: s_list(t.get("inputs")), needs: s_list(t.get("needs")), outs: s_list(t.get("outs")) });
+                tasks.push(PlanTask { key: t.get("key").str_or(""), cmd: t.get("cmd").str_or(""), deps: s_list(t.get("deps")), inputs: s_list(t.get("inputs")), needs: s_list(t.get("needs")), outs: s_list(t.get("outs")), class: t.get("class").str_or("background") });
             }
         },
     }
-    Plan { name: v.get("name").str_or("plan"), tasks, want: s_list(v.get("want")) }
+    let ext: [ExtInput] = [];
+    match v.get("ext").as_array() {
+        null => {},
+        xs? => {
+            for x in xs {
+                ext.push(ExtInput { key: x.get("key").str_or(""), hash: x.get("hash").str_or("") });
+            }
+        },
+    }
+    Plan { name: v.get("name").str_or("plan"), tasks, want: s_list(v.get("want")), ext }
 }
 
 fn execs_of(v: Value) -> [Exec] {
@@ -160,7 +182,14 @@ fn execs_of(v: Value) -> [Exec] {
         null => {},
         ns? => {
             for n in ns {
-                out.push(Exec { id: n.get("id").str_or(""), transport: n.get("transport").str_or("local"), host: n.get("host").str_or(""), root: n.get("root").str_or("."), lina: n.get("lina").str_or(""), caps: s_list(n.get("caps")), slots: n.get("slots").int_or(1), os: n.get("os").str_or("") });
+                let df = n.get("df");
+                out.push(Exec {
+                    id: n.get("id").str_or(""), transport: n.get("transport").str_or("local"), host: n.get("host").str_or(""),
+                    root: n.get("root").str_or("."), lina: n.get("lina").str_or(""), caps: s_list(n.get("caps")),
+                    slots: n.get("slots").int_or(1), os: n.get("os").str_or(""),
+                    df_bin: df.get("bin").str_or(""), df_mem_mb: df.get("mem_mb").int_or(0),
+                    df_spill: df.get("spill").str_or(""), df_spill_mb: df.get("spill_mb").int_or(0),
+                });
             }
         },
     }
@@ -171,13 +200,19 @@ check plan_of(parse::from_json("{\"name\":\"p\",\"tasks\":[{\"key\":\"a\",\"cmd\
 check execs_of(parse::from_json("{\"nodes\":[{\"id\":\"n\",\"slots\":3,\"caps\":[\"lina\"]}]}")!)[0].slots == 3
 
 /// The command text a node runs: the plan's words with the node's own
-/// program paths in them.
+/// program paths in them. `$DF_MEM` is the node's memory budget split by
+/// its slots, so a full node stays inside it. `$CAS` and `$DEPS` are
+/// resolved before this, in `prep_cmd`, because they move bytes.
 fn expand(cmd: str, ex: Exec, out_dir: str, manifest: str) -> str {
     let sha = if ex.os == "Darwin" { "shasum -a 256" } else { "sha256sum" };
-    cmd.replace("$LINA", ex.lina).replace("$OUT", out_dir).replace("$SHA256", sha).replace("$MANIFEST", manifest)
+    let slots = if ex.slots > 0 { ex.slots } else { 1 };
+    cmd.replace("$DF_MEM", f"{ex.df_mem_mb ~/ slots}").replace("$DF_SPILL_MB", f"{ex.df_spill_mb}")
+        .replace("$DF_SPILL", ex.df_spill).replace("$DF", ex.df_bin)
+        .replace("$LINA", ex.lina).replace("$OUT", out_dir).replace("$SHA256", sha).replace("$MANIFEST", manifest)
 }
 
-check expand("$LINA check a && $SHA256 -c $MANIFEST > $OUT/r", Exec { id: "n", transport: "ssh", host: "h", root: "/r", lina: "/bin/lina", caps: [], slots: 1, os: "Linux" }, ".spread/out/k", ".spread/m") == "/bin/lina check a && sha256sum -c .spread/m > .spread/out/k/r"
+check expand("$LINA check a && $SHA256 -c $MANIFEST > $OUT/r", Exec { id: "n", transport: "ssh", host: "h", root: "/r", lina: "/bin/lina", caps: [], slots: 1, os: "Linux", df_bin: "/bin/df", df_mem_mb: 8192, df_spill: "/sp", df_spill_mb: 20000 }, ".spread/out/k", ".spread/m") == "/bin/lina check a && sha256sum -c .spread/m > .spread/out/k/r"
+check expand("$DF exec --mem-mb $DF_MEM --spill-dir $DF_SPILL --spill-mb $DF_SPILL_MB", Exec { id: "n", transport: "local", host: "", root: "/r", lina: "", caps: [], slots: 4, os: "Linux", df_bin: "/bin/df", df_mem_mb: 8192, df_spill: "/sp", df_spill_mb: 20000 }, "o", "m") == "/bin/df exec --mem-mb 2048 --spill-dir /sp --spill-mb 20000"
 
 /// A node's lease, in ms. A core that replays a log must use the same value.
 const LEASE_MS = 10000
@@ -210,6 +245,344 @@ fn manifest_path(s: Session, ex: Exec) -> str {
 
 fn no_lock() -> FileLock { FileLock { id = -1 } }
 
+// ── bytes on nodes: the content store, the node store and $DEPS ───────
+
+/// `path` as the node's shell sees it. Out dirs are relative for ssh.
+fn node_path(_s: Session, ex: Exec, path: str) -> str {
+    if ex.transport == "local" { path } else { ex.root + "/" + path }
+}
+
+/// Where a stored object lives on `ex`. For ssh that is `.spread/cas`
+/// under its root; for a local node, `ncas` under the shared cache — so
+/// its bytes stay out of the coordinator's `cas` store.
+fn node_cas(s: Session, ex: Exec, h: str) -> str {
+    if ex.transport == "local" { f"{s.cache}/ncas/{ex.id}/{h}" } else { f"{ex.root}/.spread/cas/{h}" }
+}
+
+/// The directory that holds dep `dep`'s outputs under their declared
+/// names, on `ex`.
+fn node_deps_dir(s: Session, ex: Exec, dep: str) -> str {
+    if ex.transport == "local" { f"{s.cache}/ncas/{ex.id}/deps/{slug(dep)}" } else { f"{ex.root}/.spread/deps/{slug(dep)}" }
+}
+
+/// Run a small sh command on a node; its stdout, or "" when it failed.
+fn on_node(_s: Session, ex: Exec, script: str) -> str {
+    if ex.transport == "local" { return process::run("sh", ["-c", script]) absolve |_| ""; }
+    let args = ssh_opts();
+    args.push(ex.host);
+    args.push(script);
+    process::run("ssh", args) absolve |_| ""
+}
+
+fn node_has(s: Session, ex: Exec, path: str) -> bool {
+    if ex.transport == "local" { fs::is_file(path) } else { on_node(s, ex, f"test -f {q(path)} && echo yes").trim() == "yes" }
+}
+
+fn size_on_node(s: Session, ex: Exec, path: str) -> int {
+    if ex.transport == "local" { return fs::size(path) absolve |_| -1; }
+    (on_node(s, ex, f"stat -c %s {q(path)} 2> /dev/null || stat -f %z {q(path)} 2> /dev/null").trim().to_int()) ?? -1
+}
+
+/// The BLAKE3 of a file, computed on the node that holds it. "" when the
+/// node has no way to hash (`b3sum` or the node's df binary).
+fn hash_on_node(s: Session, ex: Exec, path: str) -> str {
+    if ex.transport == "local" { return crypto::blake3_file(path) absolve |_| ""; }
+    let h = on_node(s, ex, f"if command -v b3sum > /dev/null 2>&1; then b3sum {q(path)} | cut -d' ' -f1; elif [ -n {q(ex.df_bin)} ] && [ -x {q(ex.df_bin)} ]; then {q(ex.df_bin)} hash --uri file://{q(path)} | tr -d '[:space:]'; fi").trim();
+    if h.len() == 64 { h } else { "" }
+}
+
+/// The bytes of `path` on `ex`, `null` when it cannot be read.
+fn read_node_file(_s: Session, ex: Exec, path: str) -> bytes::Bytes? {
+    if ex.transport == "local" {
+        let missing = false;
+        let b = fs::read_bytes(path) absolve |_| { missing = true; bytes::zeros(0) };
+        return if missing { null } else { b };
+    }
+    let args = ssh_opts();
+    args.push(ex.host);
+    args.push(f"cat {q(path)}");
+    let failed = false;
+    let got = process::output_bytes("ssh", args, bytes::zeros(0)) absolve |_| { failed = true; ProcOutput { code: -1, signal: null, stdout: bytes::zeros(0), stderr: bytes::zeros(0) } };
+    if failed || got.code != 0 { return null; }
+    got.stdout
+}
+
+/// Hash `path` on its node and move it into the node's cas. For a node
+/// that cannot hash (no `b3sum`, no df binary) the bytes pass through the
+/// coordinator's memory and straight back — still none on its disk.
+#[scans]
+fn keep_on_node(s: Session, ex: Exec, path: str) -> str {
+    if ex.transport == "local" {
+        let h = crypto::blake3_file(path) absolve |_| "";
+        if h == "" { return ""; }
+        let dest = node_cas(s, ex, h);
+        fs::make_dir(dir_of(dest)) absolve |_| {};
+        process::run("mv", [path, dest]) absolve |_| "";
+        return if node_has(s, ex, dest) { h } else { "" };
+    }
+    let ncas = ex.root + "/.spread/cas";
+    let h = on_node(s, ex, f"mkdir -p {q(ncas)}; if command -v b3sum > /dev/null 2>&1; then H=$(b3sum {q(path)} | cut -d' ' -f1); elif [ -x {q(ex.df_bin)} ]; then H=$({q(ex.df_bin)} hash --uri file://{q(path)} | tr -d '[:space:]'); else H=; fi; if [ -n \"$H\" ]; then mv {q(path)} {q(ncas)}/\"$H\" && echo \"$H\"; fi").trim();
+    if h.len() == 64 { return h; }
+    match read_node_file(s, ex, path) {
+        null => "",
+        b? => {
+            let h2 = crypto::blake3_bytes(b);
+            let dest = node_cas(s, ex, h2);
+            if push_bytes(s, ex, b, dest) { h2 } else { "" }
+        },
+    }
+}
+
+/// The nodes `cas-index` knows for object `h`.
+fn index_holders(s: Session, h: str) -> [str] {
+    let v = parse::from_json(fs::read(f"{s.cache}/cas-index/{h}.json") absolve |_| "") absolve |_| Value::Null;
+    s_list(v.get("on"))
+}
+
+fn index_add(s: Session, h: str, node: str) {
+    let on = index_holders(s, h);
+    if !on.contains(node) { on.push(node); }
+    let o: {Value} = dict::new();
+    o["on"] = Value::Array(on.map(|x| Value::String(x)));
+    fs::make_dir(s.cache + "/cas-index") absolve |_| {};
+    fs::write(f"{s.cache}/cas-index/{h}.json", parse::to_json(Value::Object(o)) absolve |_| "{}") absolve |_| {};
+}
+
+/// `b` lands at `dest` on `ex`. Returns what landed.
+fn push_bytes(s: Session, ex: Exec, b: bytes::Bytes, dest: str) -> bool {
+    if ex.transport == "local" {
+        fs::make_dir(dir_of(dest)) absolve |_| {};
+        fs::write_bytes(dest, b) absolve |_| {};
+        return fs::is_file(dest) && (fs::size(dest) absolve |_| -1) == b.len();
+    }
+    let args = ssh_opts();
+    args.push(ex.host);
+    args.push(f"mkdir -p {q(dir_of(dest))} && cat > {q(dest)}");
+    let failed = false;
+    process::output_bytes("ssh", args, b) absolve |_| { failed = true; ProcOutput { code: -1, signal: null, stdout: bytes::zeros(0), stderr: bytes::zeros(0) } };
+    // A broken channel can leave `dest` short; existence alone is not enough.
+    !failed && size_on_node(s, ex, dest) == b.len()
+}
+
+fn copy_local_to_node(s: Session, ex: Exec, src: str, dest: str) -> bool {
+    if ex.transport == "local" {
+        fs::make_dir(dir_of(dest)) absolve |_| {};
+        process::run("cp", [src, dest]) absolve |_| "";
+        return fs::is_file(dest);
+    }
+    let missing = false;
+    let b = fs::read_bytes(src) absolve |_| { missing = true; bytes::zeros(0) };
+    if missing { return false; }
+    push_bytes(s, ex, b, dest)
+}
+
+/// `src` on `a` lands at `dest` on `b`. For two ssh nodes the bytes travel
+/// `ssh A cat | ssh B cat >` — through the coordinator's pipes, never its
+/// disk. The copy is checked on `b`: by hash when `b` can hash, by size
+/// otherwise.
+fn relay(s: Session, a: Exec, b: Exec, h: str, dest: str) -> bool {
+    let src = node_cas(s, a, h);
+    let want = size_on_node(s, a, src);
+    if want < 0 { return false; }
+    let ok = false;
+    if a.transport == "local" {
+        ok = copy_local_to_node(s, b, src, dest);
+    } else if b.transport == "local" {
+        fs::make_dir(dir_of(dest)) absolve |_| {};
+        let args = ssh_opts();
+        args.push(a.host);
+        args.push(f"cat {q(src)}");
+        let got = process::output_bytes("ssh", args, bytes::zeros(0)) absolve |_| ProcOutput { code: -1, signal: null, stdout: bytes::zeros(0), stderr: bytes::zeros(0) };
+        if got.code == 0 {
+            fs::write_bytes(dest, got.stdout) absolve |_| {};
+            ok = fs::is_file(dest);
+        }
+    } else {
+        process::run("sh", ["-c", f"ssh {ssh_line()} {a.host} {q(f"cat {src}")} | ssh {ssh_line()} {b.host} {q(f"mkdir -p {dir_of(dest)} && cat > {dest}")}"]) absolve |_| "";
+        ok = node_has(s, b, dest);
+    }
+    if !ok { return false; }
+    let hb = hash_on_node(s, b, dest);
+    if hb != "" { if hb != h { on_node(s, b, f"rm -f {q(dest)}"); return false; } }
+    else if size_on_node(s, b, dest) != want { on_node(s, b, f"rm -f {q(dest)}"); return false; }
+    true
+}
+
+/// The stored object `h` lands at `dest` on `ex` — from the node's own
+/// store, the coordinator's `cas`, or a relay from a node `cas-index`
+/// names. Returns false when no holder could deliver.
+#[scans]
+fn deliver(s: Session, ex: Exec, h: str, dest: str) -> bool {
+    // An object is hash-named: a holder that cannot hash can only prove
+    // presence, but a truncated write must never read as present.
+    let present = |p: str| -> bool {
+        if !node_has(s, ex, p) { return false; }
+        let hb = hash_on_node(s, ex, p);
+        if hb == "" || hb == h { return true; }
+        on_node(s, ex, f"rm -f {q(p)}");
+        false
+    };
+    if present(dest) { return true; }
+    let own = node_cas(s, ex, h);
+    if dest != own && present(own) {
+        on_node(s, ex, f"mkdir -p {q(dir_of(dest))} && ln -f {q(own)} {q(dest)} 2> /dev/null || cp {q(own)} {q(dest)}");
+        if node_has(s, ex, dest) { return true; }
+    }
+    let local_src = f"{s.cache}/cas/{h}";
+    if fs::is_file(local_src) {
+        if copy_local_to_node(s, ex, local_src, dest) { index_add(s, h, ex.id); return true; }
+    }
+    for holder in index_holders(s, h) {
+        if holder == ex.id { continue; }
+        match s.execs.get(holder) {
+            null => {},
+            a? => { if relay(s, a, ex, h, dest) { index_add(s, h, ex.id); return true; } },
+        }
+    }
+    false
+}
+
+/// The file `dep`'s declared output `name`, staged at `dest` on `ex`. The
+/// output manifest of `dep`'s result says the hash and which nodes hold
+/// the bytes; a result too old for a manifest is rebuilt from a single
+/// output's `blake3:` value.
+#[scans]
+fn stage_dep_out(s: Session, ex: Exec, dep: str, name: str, dest: str) -> bool {
+    let result = s.st.tasks[dep]!.result;
+    let mv = parse::from_json(fs::read(f"{s.cache}/outs/{slug(result)}.json") absolve |_| "") absolve |_| Value::Null;
+    let h = mv.get("outs").get(name).get("hash").str_or("");
+    let want_bytes = mv.get("outs").get(name).get("bytes").int_or(-1);
+    let hash = if h != "" { h } else if result.starts_with("blake3:") && (s.outs[dep] ?? []).len() == 1 { result.slice(7, result.len()) } else { "" };
+    if node_has(s, ex, dest) {
+        let hb = hash_on_node(s, ex, dest);
+        if hb != "" && hash != "" && hb == hash { return true; }
+        if hb == "" && want_bytes >= 0 && size_on_node(s, ex, dest) == want_bytes { return true; }
+        on_node(s, ex, f"rm -f {q(dest)}");
+    }
+    if hash != "" && deliver(s, ex, hash, dest) { return true; }
+    // last resort: the dep's own out directory, when it shares the disk
+    if ex.transport == "local" {
+        let src = s.dir + "/out/" + slug(dep) + "/" + name;
+        if fs::is_file(src) {
+            fs::make_dir(dir_of(dest)) absolve |_| {};
+            process::run("cp", [src, dest]) absolve |_| "";
+            return fs::is_file(dest);
+        }
+    }
+    false
+}
+
+/// The substituted command after `$CAS` and `$DEPS` move their bytes. A
+/// delivery that cannot happen ends the run before it starts; `retry`
+/// says the failure looks transient and the key should try elsewhere.
+struct Prep { cmd: str, err: str, retry: bool }
+
+#[scans]
+fn prep_cmd(s: Session, ex: Exec, key: str, cmd: str) -> Prep {
+    let text = cmd;
+    // $CAS(<hash>): the object is on the node before the run starts
+    for m in regex::captures_all("\\$CAS\\(([0-9a-f]{64})\\)", text) absolve |_| [] {
+        let h = m[1];
+        let dest = node_cas(s, ex, h);
+        if !deliver(s, ex, h, dest) { return Prep { cmd: "", err: f"cas {h.slice(0, 12)} is not in the store", retry: true }; }
+        text = text.replace(f"$CAS({h})", dest);
+    }
+    // $DEPS: a file with `key<TAB>directory` for each dep that has
+    // outputs, in deps order
+    if text.contains("$DEPS") {
+        let lines: [str] = [];
+        match s.st.tasks.get(key) {
+            null => {},
+            t? => {
+                for d in t.deps {
+                    let outs = s.outs[d] ?? [];
+                    if outs.len() == 0 { continue; }
+                    let dir = node_deps_dir(s, ex, d);
+                    let staged = true;
+                    for name in outs {
+                        if !stage_dep_out(s, ex, d, name, dir + "/" + name) { staged = false; break; }
+                    }
+                    if !staged { return Prep { cmd: "", err: f"the outputs of {d} did not reach {ex.id}", retry: true }; }
+                    lines.push(f"{d}\t{dir}");
+                }
+            },
+        }
+        let body = lines.join("\n") + if lines.len() > 0 { "\n" } else { "" };
+        let local_deps = f"{s.dir}/deps/{slug(key)}.txt";
+        fs::make_dir(dir_of(local_deps)) absolve |_| {};
+        fs::write(local_deps, body) absolve |_| {};
+        let deps_path = if ex.transport == "local" {
+            local_deps
+        } else {
+            let remote = f"{ex.root}/.spread/deps/{slug(key)}.txt";
+            if !push_bytes(s, ex, bytes::from_utf8(body), remote) { return Prep { cmd: "", err: f"the deps file did not reach {ex.id}", retry: true }; }
+            remote
+        };
+        text = text.replace("$DEPS", deps_path);
+    }
+    Prep { cmd: text, err: "", retry: false }
+}
+
+// ── runs.ndjson: one row for each task outcome ────────────────────────
+
+/// The key's `kind`: a `df:` key keeps its first two words, the rest are
+/// build tasks.
+fn kind_of(key: str) -> str {
+    if !key.starts_with("df:") { return "build"; }
+    let parts = key.split(":");
+    if parts.len() >= 2 { "df:" + parts[1] } else { "df" }
+}
+
+check kind_of("df:map:8c21d0aa91f3:logs/0000") == "df:map"
+check kind_of("df:result:usage") == "df:result"
+check kind_of("check-12") == "build"
+
+/// The action digest of a key, from its lease snapshot or, for a key that
+/// never ran, from its verified trace.
+fn action_fp(s: Session, key: str) -> str {
+    match s.st.tasks.get(key) {
+        null => "",
+        t? => {
+            let snap = if t.snap.len() > 0 { t.snap } else { match s.st.traces.get(key) { null => [], tr? => tr.groups } };
+            fingerprint(key, snap)
+        },
+    }
+}
+
+/// `stats` is the task's `$OUT/.stats.json` value when it wrote one.
+fn runs_row(s: Session, key: str, node: str, start: int, end: int, ok: bool, how: str, fp: str, result: str, attempt: int, stats: Value) {
+    let deps: [str] = [];
+    match s.st.tasks.get(key) {
+        null => {},
+        t? => { for d in t.deps { if !d.starts_with("file:") { deps.push(d); } } },
+    }
+    let o: {Value} = dict::new();
+    o["ts_ms"] = n(time::now_ms());
+    o["run_id"] = Value::String(s.run_id);
+    o["plan"] = Value::String(s.plan.name);
+    o["key"] = Value::String(key);
+    o["kind"] = Value::String(kind_of(key));
+    o["node"] = Value::String(node);
+    o["start_ms"] = n(start - s.base);
+    o["end_ms"] = n(end - s.base);
+    o["dur_ms"] = n(end - start);
+    o["ok"] = Value::Bool(ok);
+    o["how"] = Value::String(how);
+    o["fp"] = Value::String(fp);
+    o["result"] = Value::String(result);
+    o["attempt"] = n(attempt);
+    o["deps"] = Value::Array(deps.map(|d| Value::String(d)));
+    for f in ["rows_in", "bytes_in", "rows_out", "bytes_out", "peak_mem_bytes", "spill_bytes"] { o[f] = stats.get(f); }
+    fs::append_bytes(s.dir + "/runs.ndjson", bytes::from_utf8((parse::to_json(Value::Object(o)) absolve |_| "{}") + "\n")) absolve |_| {};
+}
+
+/// The task's `$OUT/.stats.json`, or `null` when it wrote none.
+fn read_stats(s: Session, ex: Exec, key: str) -> Value {
+    let path = node_path(s, ex, out_dir(s, ex, key)) + "/.stats.json";
+    let text = if ex.transport == "local" { fs::read(path) absolve |_| "" } else { on_node(s, ex, f"cat {q(path)}") };
+    parse::from_json(text) absolve |_| Value::Null
+}
+
 /// The result another coordinator left for an action, `null` when none.
 fn shared_result(s: Session, fp: str) -> Value {
     let text = fs::read(f"{s.cache}/results/{fp}.json") absolve |_| "";
@@ -227,7 +600,15 @@ fn launch(s: Session, key: str, node: str, cmd: str, attempt: int, fp: str, lock
     // server) finds the node's binary in $LINA
     // (as an absolute path: such a task may start the child elsewhere)
     let env = if ex.lina == "" { "" } else if ex.lina.starts_with("/") { f"export LINA={q(ex.lina)} && " } else { f"export LINA=\"$PWD\"/{q(ex.lina)} && " };
-    let text = env + f"mkdir -p {q(od)} && " + expand(cmd, ex, od, manifest_path(s, ex));
+    let pre = prep_cmd(s, ex, key, cmd);
+    if pre.err != "" {
+        lock.unlock();
+        say(s, f"{key}: {pre.err}");
+        if pre.retry { s.inbox.push(Event::Retry { key, node, reason: pre.err }); }
+        else { s.inbox.push(Event::Done { key, node, ok: false, result: pre.err, read: [] }); }
+        return;
+    }
+    let text = env + f"mkdir -p {q(od)} && " + expand(pre.cmd, ex, od, manifest_path(s, ex));
     let failed = "";
     let child = if ex.transport == "local" {
         process::spawn("sh", ["-c", f"cd {q(ex.root)} && ( {text} ) > {q(log)} 2>&1"], SpawnOpts::new().stdin("ignore").detached(true)) absolve |e| { failed = f"{e}"; Child { id = -1 } }
@@ -261,6 +642,7 @@ fn start_job(s: Session, key: str, node: str, cmd: str, attempt: int) {
     if have.get("ok").bool_or(false) {
         s.shared += 1;
         s.rows.push(Row { key, node, start: now(s), end: now(s), ok: true, how: "shared result" });
+        runs_row(s, key, node, now(s), now(s), true, "shared", fp, have.get("result").str_or("ok"), attempt, Value::Null);
         s.inbox.push(Event::Done { key, node, ok: true, result: have.get("result").str_or("ok"), read: [] });
         say(s, f"{key}: result shared by another coordinator");
         return;
@@ -305,6 +687,13 @@ fn perform(s: Session, e: Effect) {
         Effect::Notify { key, state, via, .. } => {
             s.notices[key] = state;
             s.via[key] = via;
+            // a key that verified or was constructed ran no process, but
+            // it is still an outcome of this run and gets a row
+            if state == "done" && (via == "verified" || via == "constructed") && !(s.outcomes[key + ":" + via] ?? false) {
+                s.outcomes[key + ":" + via] = true;
+                let t = s.st.tasks[key]!;
+                runs_row(s, key, "", now(s), now(s), true, via, action_fp(s, key), t.result, 0, Value::Null);
+            }
             say(s, f"{key}: {state} ({via})");
         },
         Effect::Fetch { key, hash } => { s.fetched += 1; say(s, f"{key}: from the content store, {hash}"); },
@@ -339,14 +728,30 @@ fn last_line(path: str) -> str {
     if lines.len() == 0 { "" } else { lines[lines.len() - 1] }
 }
 
-/// A process ended: make the event that says so.
+/// The exit code of a finished process, `128 + signal` when a signal
+/// ended it and no code was reported.
+fn exit_code(st: ExitStatus) -> int {
+    match st.code {
+        c? => c,
+        null => match st.signal {
+            null => -1,
+            sg? => 128 + match sg { "SIGHUP" => 1, "SIGINT" => 2, "SIGQUIT" => 3, "SIGKILL" => 9, "SIGUSR1" => 10, "SIGUSR2" => 12, "SIGPIPE" => 13, "SIGALRM" => 14, "SIGTERM" => 15, _ => 0 },
+        },
+    }
+}
+
+/// A process ended: make the event that says so. Exit 75 (a resource
+/// refusal) and 137 or 143 (a SIGKILL or SIGTERM death — the earlyoom
+/// signature) become `Retry`, not `Done`, and leave no shared result.
 #[scans]
-fn finish_job(s: Session, j: Job, code: int) {
+fn finish_job(s: Session, j: Job, st: ExitStatus) {
     let ex = s.execs[j.node]!;
     let end = now(s);
+    let code = exit_code(st);
     if j.stopping {
         j.lock.unlock();
         s.rows.push(Row { key: j.key, node: j.node, start: j.started, end, ok: false, how: "stopped" });
+        runs_row(s, j.key, j.node, j.started, end, false, "stopped", j.fp, "stopped", j.attempt, Value::Null);
         s.inbox.push(Event::Stopped { key: j.key, node: j.node });
         return;
     }
@@ -356,7 +761,16 @@ fn finish_job(s: Session, j: Job, code: int) {
         j.lock.unlock();
         s.alive[j.node] = false;
         s.rows.push(Row { key: j.key, node: j.node, start: j.started, end, ok: false, how: "node unreachable" });
+        runs_row(s, j.key, j.node, j.started, end, false, "failed", j.fp, "node unreachable", j.attempt, Value::Null);
         say(s, f"{j.node} does not answer: {last_line(j.log)}");
+        return;
+    }
+    if code == 75 || code == 137 || code == 143 {
+        j.lock.unlock();
+        s.rows.push(Row { key: j.key, node: j.node, start: j.started, end, ok: false, how: "retried" });
+        runs_row(s, j.key, j.node, j.started, end, false, "retried", j.fp, "resources", j.attempt, read_stats(s, ex, j.key));
+        say(s, f"{j.key} on {j.node}: exit {code}, the key tries elsewhere");
+        s.inbox.push(Event::Retry { key: j.key, node: j.node, reason: "resources" });
         return;
     }
     let ok = code == 0;
@@ -364,17 +778,47 @@ fn finish_job(s: Session, j: Job, code: int) {
     let names = s.outs[j.key] ?? [];
     if ok && names.len() > 0 {
         let parts: [str] = [];
+        let files: {Value} = dict::new();
         for name in names {
-            match read_out(s, ex, j.key, name) {
-                null => { ok = false; result = f"the declared output {name} is missing"; },
-                b? => {
-                    let h = crypto::blake3_bytes(b);
-                    fs::write_bytes(f"{s.cache}/cas/{h}", b) absolve |_| {};
-                    parts.push(f"{name}={h}");
-                },
+            let path = node_path(s, ex, out_dir(s, ex, j.key)) + "/" + name;
+            let size = size_on_node(s, ex, path);
+            if size < 0 { ok = false; result = f"the declared output {name} is missing"; continue; }
+            if size > s.cas_max {
+                // a large output stays on its node: hashed there, moved to
+                // the node's cas, no bytes on the coordinator
+                let h = keep_on_node(s, ex, path);
+                if h == "" { ok = false; result = f"the output {name} could not be hashed on {j.node}"; continue; }
+                index_add(s, h, j.node);
+                let fo: {Value} = dict::new();
+                fo["hash"] = Value::String(h);
+                fo["bytes"] = n(size);
+                fo["on"] = Value::Array([Value::String(j.node)]);
+                files[name] = Value::Object(fo);
+                parts.push(f"{name}={h}");
+            } else {
+                match read_out(s, ex, j.key, name) {
+                    null => { ok = false; result = f"the declared output {name} is missing"; },
+                    b? => {
+                        let h = crypto::blake3_bytes(b);
+                        fs::write_bytes(f"{s.cache}/cas/{h}", b) absolve |_| {};
+                        let fo: {Value} = dict::new();
+                        fo["hash"] = Value::String(h);
+                        fo["bytes"] = n(size);
+                        fo["on"] = Value::Array([]);
+                        files[name] = Value::Object(fo);
+                        parts.push(f"{name}={h}");
+                    },
+                }
             }
         }
-        if ok { result = "blake3:" + (if parts.len() == 1 { parts[0].split("=")[1] } else { crypto::sha256(parts.join("\n")) }); }
+        if ok {
+            result = "blake3:" + (if parts.len() == 1 { parts[0].split("=")[1] } else { crypto::sha256(parts.join("\n")) });
+            let mo: {Value} = dict::new();
+            mo["name"] = Value::String("blake3");
+            mo["result"] = Value::String(result);
+            mo["outs"] = Value::Object(files);
+            fs::write(f"{s.cache}/outs/{slug(result)}.json", parse::to_json(Value::Object(mo)) absolve |_| "{}") absolve |_| {};
+        }
     }
     let rec: {Value} = dict::new();
     rec["ok"] = Value::Bool(ok);
@@ -385,6 +829,7 @@ fn finish_job(s: Session, j: Job, code: int) {
     fs::write(f"{s.cache}/results/{j.fp}.json", parse::to_json(Value::Object(rec)) absolve |_| "{}") absolve |_| {};
     j.lock.unlock();
     s.rows.push(Row { key: j.key, node: j.node, start: j.started, end, ok, how: if ok { "ran" } else { "failed" } });
+    runs_row(s, j.key, j.node, j.started, end, ok, if ok { "ran" } else { "failed" }, j.fp, result, j.attempt, read_stats(s, ex, j.key));
     s.inbox.push(Event::Done { key: j.key, node: j.node, ok, result, read: [] });
 }
 
@@ -394,7 +839,7 @@ fn poll_jobs(s: Session) {
     for j in s.jobs {
         match j.child.try_wait() {
             null => { keep.push(j); },
-            st? => { finish_job(s, j, st.code ?? -1); },
+            st? => { finish_job(s, j, st); },
         }
     }
     s.jobs = keep;
@@ -411,6 +856,7 @@ fn poll_foreign(s: Session) {
             let ok = have.get("ok").bool_or(false);
             s.shared += 1;
             s.rows.push(Row { key: f.key, node: f.node, start: f.since, end: now(s), ok, how: "attached to another coordinator" });
+            runs_row(s, f.key, f.node, f.since, now(s), ok, "shared", f.fp, have.get("result").str_or(""), f.attempt, Value::Null);
             s.inbox.push(Event::Done { key: f.key, node: f.node, ok, result: have.get("result").str_or(""), read: [] });
             continue;
         }
@@ -481,7 +927,7 @@ fn random_hex(n: int) -> str {
 /// or a caller of the last run does not exist any more: each leaves.
 #[scans]
 fn open(plan: Plan, repo: str, dir: str, cache: str, fresh: bool, quiet: bool) -> Session {
-    for d in [dir, dir + "/logs", dir + "/out", cache, cache + "/claims", cache + "/results", cache + "/cas"] { fs::make_dir(d) absolve |_| {}; }
+    for d in [dir, dir + "/logs", dir + "/out", dir + "/deps", cache, cache + "/claims", cache + "/results", cache + "/cas", cache + "/outs", cache + "/cas-index", cache + "/ncas"] { fs::make_dir(d) absolve |_| {}; }
     let log = dir + "/events.ndjson";
     if fresh { fs::remove(log) absolve |_| {}; }
     let secret = fs::read(dir + "/secret") absolve |_| "";
@@ -497,6 +943,7 @@ fn open(plan: Plan, repo: str, dir: str, cache: str, fresh: bool, quiet: bool) -
         st, plan, execs: dict::new(), repo, dir, cache, t0: time::now_ms(), base: st.now + 1, last_beat: 0, quiet,
         jobs: [], foreign: [], inbox: [], rows: [], notices: dict::new(), via: dict::new(), alive: dict::new(), outs: dict::new(),
         events: 0, fetched: 0, attached: 0, shared: 0, stops: 0, seq: 0,
+        run_id: "", cas_max: 16777216, outcomes: dict::new(),
     };
     for id in st.nodes.keys().sorted() {
         if st.nodes[id]!.state != "left" { tell(s, Event::Leave { node: id }); }
@@ -505,7 +952,13 @@ fn open(plan: Plan, repo: str, dir: str, cache: str, fresh: bool, quiet: bool) -
         for w in st.tasks[k]!.waiters { tell(s, Event::Cancel { waiter: w, key: k }); }
     }
     s.notices = dict::new();
-    for t in plan.tasks { s.outs[t.key] = t.outs; }
+    // a file whose name starts with `.` in `$OUT` is never an output —
+    // `.stats.json` is telemetry, not a product
+    for t in plan.tasks {
+        let names: [str] = [];
+        for o in t.outs { if !o.starts_with(".") { names.push(o); } }
+        s.outs[t.key] = names;
+    }
     s
 }
 
@@ -524,9 +977,11 @@ fn all_inputs(plan: Plan) -> [str] {
     seen.keys().sorted()
 }
 
-/// Tell the core the hash of every input file and every rule of the plan.
+/// Tell the core the hash of every input file, the plan's `ext` inputs as
+/// given, and every rule of the plan.
 #[scans]
 fn declare(s: Session) {
+    for e in s.plan.ext { tell(s, Event::Input { key: e.key, hash: e.hash }); }
     for p in all_inputs(s.plan) {
         let h = crypto::blake3_file(s.repo + "/" + p) absolve |_| "missing";
         tell(s, Event::Input { key: "file:" + p, hash: h });
@@ -534,7 +989,7 @@ fn declare(s: Session) {
     for t in s.plan.tasks {
         let deps = t.deps;
         for p in t.inputs { deps.push("file:" + p); }
-        tell(s, Event::Declare { key: t.key, cmd: t.cmd, deps, needs: t.needs, class: "background" });
+        tell(s, Event::Declare { key: t.key, cmd: t.cmd, deps, needs: t.needs, class: if t.class == "" { "background" } else { t.class } });
     }
 }
 
@@ -546,7 +1001,7 @@ fn write_manifest(s: Session) -> str {
         let b = fs::read_bytes(s.repo + "/" + p) absolve |_| bytes::zeros(0);
         lines.push(f"{crypto::sha256_bytes(b)}  {p}");
     }
-    let text = lines.join("\n") + "\n";
+    let text = if lines.len() == 0 { "" } else { lines.join("\n") + "\n" };
     fs::write(s.dir + "/manifest.sha256", text) absolve |_| {};
     fs::write(s.dir + "/files.txt", all_inputs(s.plan).join("\n") + "\n") absolve |_| {};
     crypto::sha256(text)
@@ -672,8 +1127,21 @@ fn probe_exec(ex: Exec, repo: str) -> str {
     (process::run("ssh", args) absolve |_| "").trim()
 }
 
+/// The abi word of the node's df binary: `$DF version --abi`. "" when the
+/// node has no working df.
+fn df_abi(ex: Exec, repo: str) -> str {
+    if ex.df_bin == "" { return ""; }
+    let bin = if ex.transport == "local" && !ex.df_bin.starts_with("/") { repo + "/" + ex.df_bin } else { ex.df_bin };
+    if ex.transport == "local" { return (process::run("sh", ["-c", f"{q(bin)} version --abi"]) absolve |_| "").trim(); }
+    let args = ssh_opts();
+    args.push(ex.host);
+    args.push(f"{q(bin)} version --abi");
+    (process::run("ssh", args) absolve |_| "").trim()
+}
+
 /// The machines of the cluster file that answer now, each with the OS it
-/// reported. One that does not answer is printed and left out.
+/// reported. One that does not answer is printed and left out. A `df:<abi>`
+/// cap survives only when the node's df binary answers that abi.
 #[scans]
 fn reachable(execs: [Exec], repo: str, only: [str], quiet: bool) -> [Exec] {
     let out: [Exec] = [];
@@ -690,18 +1158,31 @@ fn reachable(execs: [Exec], repo: str, only: [str], quiet: bool) -> [Exec] {
         ex.os = f[0];
         if ex.transport == "local" && ex.root == "." { ex.root = repo; }
         if facts.ends_with("no-lina") { ex.caps = without(ex.caps, "lina"); }
+        let wants_df = ex.caps.any(|c| c.starts_with("df:"));
+        if wants_df {
+            let abi = df_abi(ex, repo);
+            let keep: [str] = [];
+            for cap in ex.caps {
+                if cap.starts_with("df:") && cap != "df:" + abi {
+                    print(f"probe {ex.id}: dropped cap {cap} (df answers abi '{if abi == "" { "none" } else { abi }}')");
+                } else { keep.push(cap); }
+            }
+            ex.caps = keep;
+        }
         if !quiet { print(f"probe {ex.id}: {f[0]} {f[1]}, {f[2]} cores, load {f[3]}, {f[4]}, answered in {ms} ms, caps [{ex.caps.join(" ")}] x{ex.slots}"); }
         out.push(ex);
     }
     out
 }
 
-struct RunOpts { state: str, cache: str, fresh: bool, quiet: bool, limit_ms: int, serial: bool, report: str }
+struct RunOpts { state: str, cache: str, fresh: bool, quiet: bool, limit_ms: int, serial: bool, report: str, cas_max: int }
 
 /// Run a plan on the given machines. Returns the session and its summary.
 #[scans]
 fn run_plan(plan: Plan, execs: [Exec], repo: str, o: RunOpts) -> (Session, Summary) {
     let s = open(plan, repo, o.state, o.cache, o.fresh, o.quiet);
+    s.run_id = random_hex(4);
+    s.cas_max = o.cas_max;
     let mhash = write_manifest(s);
     for ex in execs {
         if ex.transport == "ssh" {
@@ -719,7 +1200,7 @@ fn run_plan(plan: Plan, execs: [Exec], repo: str, o: RunOpts) -> (Session, Summa
     for id in s.execs.keys().sorted() {
         if s.execs[id]!.transport != "ssh" { continue; }
         let key = "sync-ok@" + id;
-        tell(s, Event::Declare { key, cmd: "$SHA256 -c --status $MANIFEST && echo manifest ok", deps: ["manifest"], needs: ["node:" + id], class: "background" });
+        tell(s, Event::Declare { key, cmd: "test ! -s $MANIFEST || { $SHA256 -c --status $MANIFEST && echo manifest ok; }", deps: ["manifest"], needs: ["node:" + id], class: "background" });
         wants.push(key);
     }
     // the clock starts when the work may start
@@ -745,7 +1226,7 @@ fn cmd_probe(args: [str]) {
 
 fn cmd_run(args: [str]) {
     let repo = repo_root();
-    if args.len() < 2 { sys::eprint("usage: spread run PLAN.json [--nodes a,b] [--serial] [--fresh] [--state DIR] [--cache DIR] [--report FILE] [--limit-ms N] [--quiet]"); sys::exit(2); }
+    if args.len() < 2 { sys::eprint("usage: spread run PLAN.json [--nodes a,b] [--serial] [--fresh] [--state DIR] [--cache DIR] [--report FILE] [--limit-ms N] [--cas-inline-max BYTES] [--quiet]"); sys::exit(2); }
     let plan = plan_of(read_json(args[1]));
     let execs = execs_of(read_json(opt(args, "--cluster", repo + "/tools/memex-cluster/cluster.json")));
     let only = opt(args, "--nodes", "");
@@ -756,6 +1237,7 @@ fn cmd_run(args: [str]) {
         state: opt(args, "--state", base + "/state"), cache: opt(args, "--cache", base + "/cache"),
         fresh: args.contains("--fresh"), quiet: args.contains("--quiet"),
         limit_ms: opt(args, "--limit-ms", "900000").to_int() ?? 900000, serial: args.contains("--serial"), report: opt(args, "--report", ""),
+        cas_max: opt(args, "--cas-inline-max", "16777216").to_int() ?? 16777216,
     };
     let (s, sum) = run_plan(plan, up, repo, o);
     print_summary(s, sum);
@@ -886,18 +1368,18 @@ fn cmd_plan_corpus(args: [str]) {
 fn harness_plan(ms: int, counter: str) -> Plan {
     let sec = f"{ms ~/ 1000}.{(ms mod 1000) ~/ 100}";
     let tasks: [PlanTask] = [];
-    let t = |key: str, deps: [str]| PlanTask { key, cmd: f"echo {key} >> {q(counter)}; sleep {sec}; echo done", deps, inputs: [], needs: ["shell"], outs: [] };
+    let t = |key: str, deps: [str]| PlanTask { key, cmd: f"echo {key} >> {q(counter)}; sleep {sec}; echo done", deps, inputs: [], needs: ["shell"], outs: [], class: "background" };
     for i in 0..6 { tasks.push(t(f"check{i}", [])); }
     tasks.push(t("suite-a", ["check0", "check1"]));
     tasks.push(t("suite-b", ["check2", "check3"]));
     tasks.push(t("suite-c", ["check4", "check5"]));
     tasks.push(t("report", ["suite-a", "suite-b", "suite-c"]));
-    Plan { name: "harness", tasks, want: ["report"] }
+    Plan { name: "harness", tasks, want: ["report"], ext: [] }
 }
 
 fn local_nodes(count: int, root: str) -> [Exec] {
     let out: [Exec] = [];
-    for i in 0..count { out.push(Exec { id: f"n{i + 1}", transport: "local", host: "", root, lina: "", caps: ["shell"], slots: 1, os: sys::os() }); }
+    for i in 0..count { out.push(Exec { id: f"n{i + 1}", transport: "local", host: "", root, lina: "", caps: ["shell"], slots: 1, os: sys::os(), df_bin: "", df_mem_mb: 0, df_spill: "", df_spill_mb: 0 }); }
     out
 }
 
@@ -924,7 +1406,7 @@ fn cmd_harness(args: [str]) {
     let c = Checks { passed: 0, failed: [] };
     let ms = opt(args, "--task-ms", "400").to_int() ?? 400;
     let results: {Value} = dict::new();
-    let o = |name: str| RunOpts { state: f"{tmp}/{name}/state", cache: f"{tmp}/{name}/cache", fresh: true, quiet: true, limit_ms: 120000, serial: false, report: "" };
+    let o = |name: str| RunOpts { state: f"{tmp}/{name}/state", cache: f"{tmp}/{name}/cache", fresh: true, quiet: true, limit_ms: 120000, serial: false, report: "", cas_max: 16777216 };
 
     // 1. antichains in parallel: the same ten tasks on one node, then three
     print(f"harness 1: ten tasks of {ms} ms, one node then three (real processes)");
@@ -987,8 +1469,8 @@ fn cmd_harness(args: [str]) {
     let cluster_file = tmp + "/cluster.json";
     fs::write(cluster_file, f"{{\"nodes\":[{{\"id\":\"m1\",\"transport\":\"local\",\"root\":\"{tmp}\",\"caps\":[\"shell\"],\"slots\":2}},{{\"id\":\"m2\",\"transport\":\"local\",\"root\":\"{tmp}\",\"caps\":[\"shell\"],\"slots\":2}}]}}") absolve |_| {};
     let other = process::spawn(repo + "/tools/lina", ["run", sys::file(), "--", "run", plan_file, "--cluster", cluster_file, "--state", tmp + "/two/state-b", "--cache", tmp + "/two/cache", "--fresh", "--quiet", "--report", tmp + "/two-b.json"], SpawnOpts::new().stdin("ignore").stdout("ignore").stderr("ignore")) absolve |e| { sys::eprint(f"spread: {e}"); sys::exit(1); Child { id = -1 } };
-    let two = RunOpts { state: tmp + "/two/state-a", cache: tmp + "/two/cache", fresh: true, quiet: true, limit_ms: 120000, serial: false, report: "" };
-    let nodes2 = [Exec { id: "m1", transport: "local", host: "", root: tmp, lina: "", caps: ["shell"], slots: 2, os: sys::os() }, Exec { id: "m2", transport: "local", host: "", root: tmp, lina: "", caps: ["shell"], slots: 2, os: sys::os() }];
+    let two = RunOpts { state: tmp + "/two/state-a", cache: tmp + "/two/cache", fresh: true, quiet: true, limit_ms: 120000, serial: false, report: "", cas_max: 16777216 };
+    let nodes2 = [Exec { id: "m1", transport: "local", host: "", root: tmp, lina: "", caps: ["shell"], slots: 2, os: sys::os(), df_bin: "", df_mem_mb: 0, df_spill: "", df_spill_mb: 0 }, Exec { id: "m2", transport: "local", host: "", root: tmp, lina: "", caps: ["shell"], slots: 2, os: sys::os(), df_bin: "", df_mem_mb: 0, df_spill: "", df_spill_mb: 0 }];
     let (_sa, a) = run_plan(hp, nodes2, repo, two);
     let waited = 0;
     while other.try_wait() == null && waited < 60000 { time::sleep_ms(50); waited += 50; }
@@ -1043,6 +1525,124 @@ fn cmd_harness(args: [str]) {
     let twin = replay(fresh_core, logged);
     expect(c, "replay of the event log gives the same state", digest(twin) == digest(_sw.st), f"{logged.len()} events, digest {digest(twin).slice(0, 12)}");
     results["replayed_events"] = n(logged.len());
+
+    // 7. an ext input: declared without a file, and a change reruns only
+    // what reads it. The dep's output holds the object the hash names, so
+    // a new ext hash gives a new result and the dependant runs too.
+    print("harness 7: an ext input changes; only its dependants run");
+    let task7 = |key: str, cmd: str, deps: [str], needs: [str], outs: [str]| PlanTask { key, cmd, deps, inputs: [], needs, outs, class: "background" };
+    let ext_cache = o("ext");
+    let ext_h1 = crypto::blake3_bytes(bytes::from_utf8("ext-object-v1"));
+    let ext_h2 = crypto::blake3_bytes(bytes::from_utf8("ext-object-v2"));
+    fs::make_dir(ext_cache.cache + "/cas") absolve |_| {};
+    fs::write(f"{ext_cache.cache}/cas/{ext_h1}", "ext-object-v1") absolve |_| {};
+    fs::write(f"{ext_cache.cache}/cas/{ext_h2}", "ext-object-v2") absolve |_| {};
+    let plan7 = |h: str| Plan {
+        name: "ext", want: ["leaf", "user"], ext: [ExtInput { key: "stat:/data/a.json", hash: h }],
+        tasks: [
+            task7("leaf", "echo leaf", [], ["shell"], []),
+            task7("dep", f"cat $CAS({h}) > $OUT/got; printf '{{\"rows_in\": 7, \"bytes_out\": 3}}' > $OUT/.stats.json", ["stat:/data/a.json"], ["shell"], ["got"]),
+            task7("user", "echo user", ["dep"], ["shell"], []),
+        ],
+    };
+    let (_ex1, ext1) = run_plan(plan7(ext_h1), local_nodes(2, tmp), repo, ext_cache);
+    let warm7 = o("ext");
+    warm7.fresh = false;
+    let (ex2, ext2) = run_plan(plan7(ext_h2), local_nodes(2, tmp), repo, warm7);
+    expect(c, "an ext input change reruns only its dependants", ext1.ok && ext2.ok && ext2.runs == 2, f"first run {ext1.runs} runs, second run {ext2.runs} runs (dep and user; leaf verified)");
+    results["ext_second_runs"] = n(ext2.runs);
+
+    // 8. $DEPS: a task reads its dep's declared outputs on another node
+    print("harness 8: $DEPS stages a dep's outputs on another node");
+    let plan8 = Plan {
+        name: "deps", want: ["reader"], ext: [],
+        tasks: [
+            task7("gen", "echo alpha-bytes > $OUT/o.txt", [], ["shell", "node:n1"], ["o.txt"]),
+            task7("reader", "cat \"$(cut -f2 $DEPS | head -1)/o.txt\" | grep -q alpha-bytes", ["gen"], ["shell", "node:n2"], []),
+        ],
+    };
+    let (s8, deps_ok) = run_plan(plan8, local_nodes(3, tmp), repo, o("deps"));
+    let deps_file = fs::read(s8.dir + "/deps/reader.txt") absolve |_| "";
+    let deps_dir = deps_file.split("\t")[1].trim();
+    expect(c, "a task reads its dep's bytes through $DEPS on another node", deps_ok.ok && deps_file.starts_with("gen\t") && fs::is_file(deps_dir + "/o.txt"), f"deps file '{deps_file.trim()}', run {deps_ok.runs} runs");
+    results["deps_run_ok"] = Value::Bool(deps_ok.ok);
+
+    // 9. $CAS: a stored object is delivered to a node that did not have it
+    print("harness 9: $CAS delivers an object to a node");
+    let cas9 = o("cas9");
+    let cas_body = "cas-object-contents-42";
+    let cas_h = crypto::blake3_bytes(bytes::from_utf8(cas_body));
+    fs::make_dir(cas9.cache + "/cas") absolve |_| {};
+    fs::write(f"{cas9.cache}/cas/{cas_h}", cas_body) absolve |_| {};
+    let plan9 = Plan {
+        name: "cas", want: ["use-obj"], ext: [],
+        tasks: [task7("use-obj", f"cat $CAS({cas_h}) | grep -q cas-object-contents", [], ["shell", "node:n2"], [])],
+    };
+    let (_s9, cas_ok) = run_plan(plan9, local_nodes(3, tmp), repo, cas9);
+    expect(c, "$CAS puts the object on the node before the run", cas_ok.ok && fs::is_file(f"{cas9.cache}/ncas/n2/{cas_h}"), f"run {cas_ok.runs} runs, object at ncas/n2/{cas_h.slice(0, 12)}");
+    results["cas_run_ok"] = Value::Bool(cas_ok.ok);
+
+    // 10. a large output stays on its node; a dependant on another node
+    // still reads it
+    print("harness 10: a 20 MiB output over --cas-inline-max 1048576");
+    let o10 = o("big");
+    o10.cas_max = 1048576;
+    let plan10 = Plan {
+        name: "big", want: ["reader"], ext: [],
+        tasks: [
+            task7("big", "head -c 20971520 /dev/zero | tr '\\000' 'A' > $OUT/big.bin", [], ["shell", "node:n1"], ["big.bin"]),
+            task7("reader", "test \"$(wc -c < \"$(cut -f2 $DEPS | head -1)/big.bin\" | tr -d ' ')\" = 20971520", ["big"], ["shell", "node:n2"], []),
+        ],
+    };
+    let (_s10, big_ok) = run_plan(plan10, local_nodes(3, tmp), repo, o10);
+    let big_in_cas = false;
+    for f in fs::list_dir(o10.cache + "/cas") absolve |_| [] {
+        if (fs::size(o10.cache + "/cas/" + f) absolve |_| 0) > 1048576 { big_in_cas = true; }
+    }
+    expect(c, "a large output keeps no bytes in the coordinator cas and a dependant on another node reads it", big_ok.ok && !big_in_cas && fs::is_file(o10.cache + "/ncas/n2/deps/big/big.bin"), f"run {big_ok.runs} runs, coordinator cas has large file: {big_in_cas}, staged on n2: {fs::is_file(o10.cache + "/ncas/n2/deps/big/big.bin")}");
+    results["big_run_ok"] = Value::Bool(big_ok.ok);
+    results["big_coordinator_cas_has_bytes"] = Value::Bool(big_in_cas);
+
+    // 11. exit 75: the key is retried on another node and ends ok
+    print("harness 11: a task that exits 75 once");
+    let flag = tmp + "/flaky-once";
+    let plan11 = Plan {
+        name: "flaky", want: ["flaky"], ext: [],
+        tasks: [task7("flaky", f"if [ -f {q(flag)} ]; then echo ok; else touch {q(flag)}; exit 75; fi", [], ["shell"], [])],
+    };
+    let (s11, fl_ok) = run_plan(plan11, local_nodes(3, tmp), repo, o("flaky"));
+    let retried_on = "";
+    let ran_on = "";
+    let ran_attempt = -1;
+    for r in s11.rows {
+        if r.key != "flaky" { continue; }
+        if r.how == "retried" { retried_on = r.node; }
+        if r.how == "ran" { ran_on = r.node; }
+    }
+    for j_row in (fs::read(s11.dir + "/runs.ndjson") absolve |_| "").lines() {
+        let rv = parse::from_json(j_row) absolve |_| Value::Null;
+        if rv.get("key").str_or("") == "flaky" && rv.get("how").str_or("") == "ran" { ran_attempt = rv.get("attempt").int_or(-1); }
+    }
+    expect(c, "a task that exits 75 runs again on another node and the plan ends ok", fl_ok.ok && retried_on != "" && ran_on != "" && ran_on != retried_on && ran_attempt == 1, f"retried on {retried_on}, ran on {ran_on} at attempt {ran_attempt}");
+    results["flaky_ok"] = Value::Bool(fl_ok.ok);
+
+    // 12. runs.ndjson: one row for each outcome of the ext run
+    print("harness 12: runs.ndjson telemetry");
+    let run_rows = (fs::read(ex2.dir + "/runs.ndjson") absolve |_| "").lines();
+    let rows2 = 0;
+    let ran2 = 0;
+    let stats_seen = false;
+    for l in run_rows {
+        let rv = parse::from_json(l) absolve |_| Value::Null;
+        if rv.get("run_id").str_or("") != ex2.run_id { continue; }
+        rows2 += 1;
+        if rv.get("how").str_or("") == "ran" {
+            ran2 += 1;
+            if rv.get("key").str_or("") == "dep" && rv.get("rows_in").int_or(0) == 7 { stats_seen = true; }
+        }
+    }
+    expect(c, "runs.ndjson holds one row per outcome and merges .stats.json", rows2 == 3 && ran2 == ext2.runs && stats_seen, f"{rows2} rows for run {ex2.run_id} ({ran2} ran of {ext2.runs}), dep's rows_in seen: {stats_seen}");
+    results["runs_ndjson_rows"] = n(rows2);
 
     let report = opt(args, "--report", "");
     if report != "" { fs::write(report, json_pretty(Value::Object(results), 1, ["serial_ms", "three_node_ms", "speedup_x100"]) + "\n") absolve |_| {}; }
