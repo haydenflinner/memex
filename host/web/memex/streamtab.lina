@@ -142,6 +142,9 @@ fn streamDetail(info: StreamInfo?) -> str {
     if ((not info) or (info.state != "ready")) {
         return "";
     }
+    if info.src.starts_with("df:") {
+        return "remote view · opened in " + (info.openMs).round().toLocaleString("en-US") + " ms";
+    }
     let mb = (info.bytes / 1048576).to_fixed(1);
     let kb = ((info.resident / 1024)).round();
     return mb + " MB in wasm · index " + str_of(kb) + " KB · opened in " + (info.openMs).round().toLocaleString("en-US") + " ms";
@@ -197,6 +200,9 @@ async fn fetchInto(url: str, loader: JsAny) -> str {
 
 #[ts(private)]
 async fn openNow(src: str) -> StreamInfo {
+    if src.starts_with("df:") {
+        return (await dfOpen(src));
+    }
     (await wasmReady());
     let rows = genRows(src);
     if (rows != null) {
@@ -256,6 +262,9 @@ fn openStream(src: str) -> Promise<StreamInfo> {
 /// Rows `start .. start + count` of an open table, every column as text.
 /// Empty until the table is open.
 fn streamWindow(src: str, start: float, count: float) -> [[str]] {
+    if src.starts_with("df:") {
+        return dfWindow(src, start, count);
+    }
     let t = js_get(tables, src);
     if ((not t) or (count <= 0)) {
         return [];
@@ -280,6 +289,9 @@ const answerMemo: Map<str, StreamAnswer> = map_new();
 /// Answer one question line over every row of an open table. A table
 /// never changes once open, so each answer is computed once per source.
 fn streamAnswer(src: str, text: str) -> StreamAnswer {
+    if src.starts_with("df:") {
+        return dfAnswer(src, text);
+    }
     let t = js_get(tables, src);
     if (not t) {
         return StreamAnswer { text: "…", head: [], rows: [], matched: 0, err: "", ms: 0 };
@@ -298,7 +310,13 @@ fn streamAnswer(src: str, text: str) -> StreamAnswer {
 fn askNow(t: JsAny, text: str) -> StreamAnswer {
     let t0 = performance.now();
     let a = JSON.parse(t.ask(text));
-    let ms = (performance.now() - t0);
+    return askView(a, (performance.now() - t0));
+}
+
+/// A parsed `ask` JSON (kind scalars/groups/rows/error) as a StreamAnswer.
+/// Shared by the wasm table and the `df:` companion answer.
+#[ts(private)]
+fn askView(a: JsAny, ms: float) -> StreamAnswer {
     if (a.kind == "error") {
         return StreamAnswer { text: "", head: [], rows: [], matched: 0, err: a.msg, ms };
     }
@@ -330,4 +348,341 @@ fn streamScan(src: str, columns: str, filter: str, offset: float, limit: float) 
         return null;
     }
     return JSON.parse(t.scan(columns, filter, offset, limit));
+}
+
+// ── df: remote sources ──────────────────────────────────────────────────────
+// `df:<name>` draws its rows from the memex-job companion's /df routes —
+// the table never enters the browser: a window is an HTTP call, a 256-row
+// block cache makes scrolling feel local, and the info poll is what a
+// recomputation on the cluster rides in on. The bearer token is the one
+// the page already holds for /jobs (localStorage "memex-job").
+
+/// The companion address + bearer token (`base`, `token`), as
+/// `nativejob.lina`'s `link()` keeps them in localStorage.
+#[ts(private)]
+struct DfLink {
+    base: str,
+    token: str,
+}
+
+#[ts(private)]
+fn dfLink() -> DfLink? {
+    ({
+        let l = js_as(json_parse((localStorage.getItem("memex-job") ?? "null")), "DfLink | null");
+        return (if ((l and json_is_str(l.base)) and json_is_str(l.token)) { l } else { null });
+    }) absolve |_err| {
+        return null;
+    }
+}
+
+/// One cached block is 256 rows; the cache keeps 64 blocks, least
+/// recently used out first.
+#[ts(private)]
+const DF_BLOCK = 256;
+#[ts(private)]
+const DF_LRU = 64;
+/// The manifest's `result` hash is polled this often while a card is on
+/// screen; a change drops the cache and redraws.
+#[ts(private)]
+const DF_POLL_MS = 2000;
+
+#[ts(private)]
+const dfBlocks: Map<str, Map<float, [[str]]>> = map_new();
+#[ts(private)]
+const dfLru: Map<str, [float]> = map_new();
+#[ts(private)]
+const dfInflight: Map<str, Map<float, bool>> = map_new();
+/// One watch: an id (a callback cannot be compared for removal) and the
+/// callback.
+#[ts(private)]
+struct DfWatcher {
+    id: float,
+    cb: () -> (),
+}
+#[ts(private)]
+const dfWatchers: Map<str, [DfWatcher]> = map_new();
+#[ts(private)]
+const dfWatcherSeq: Map<str, float> = map_new();
+#[ts(private)]
+const dfTimers: Map<str, JsAny> = map_new();
+#[ts(private)]
+const dfHash: Map<str, str> = map_new();
+#[ts(private)]
+const dfTick: Map<str, float> = map_new();
+
+/// Rows, info or answers landed: bump the generation and wake watchers.
+#[ts(private)]
+fn dfBump(src: str) -> () {
+    dfTick.set(src, (js_get(dfTick, src) ?? 0) + 1);
+    for w in (js_get(dfWatchers, src) ?? []) {
+        ({
+            w.cb();
+        }) absolve |_e| {};
+    }
+    return;
+}
+
+/// The generation counter of a `df:` source — reading it inside a derived
+/// makes the grid redraw when blocks, answers or a new `result` hash land.
+fn dfGen(src: str) -> float {
+    js_get(dfTick, src) ?? 0
+}
+
+/// `/df/<name>/<action>` with the companion's bearer token.
+#[ts(private)]
+async fn dfGet(src: str, tail: str) -> JsAny {
+    let l = dfLink();
+    if (not l) {
+        return null;
+    }
+    let res = (await fetch(l.base + "/df/" + encodeURIComponent(src.slice_from(3)) + tail, { headers: { Authorization: "Bearer " + l.token } }).catch(|e: JsAny| null));
+    if ((not res) or (not res.ok)) {
+        return null;
+    }
+    return (await res.json().catch(|e: JsAny| null));
+}
+
+/// `GET /df/<name>/info` → StreamInfo. The manifest's `result` hash is
+/// stored so the poll can spot a recomputation.
+#[ts(private)]
+async fn dfOpen(src: str) -> StreamInfo {
+    let l = dfLink();
+    if (not l) {
+        return blankInfo(src, "error", "a df: stream needs the job companion — connect it with “native job: connect”");
+    }
+    let t0 = performance.now();
+    let a = (await dfGet(src, "/info"));
+    if (not a) {
+        return blankInfo(src, "error", "no answer from " + l.base + "/df/" + src.slice_from(3) + "/info");
+    }
+    if ((not a.rows) or (not json_is_arr(a.columns))) {
+        return blankInfo(src, "error", "df view " + src.slice_from(3) + ": " + (a.msg ?? a.error ?? "bad info answer"));
+    }
+    let cols: [JsAny] = a.columns;
+    dfHash.set(src, str_of(a.result ?? ""));
+    return StreamInfo {
+        src,
+        state: "ready",
+        rows: a.rows,
+        header: cols.map(|c: JsAny| c.name),
+        kinds: cols.map(|c: JsAny| c.kind),
+        openMs: (performance.now() - t0),
+        loadMs: 0,
+        bytes: 0,
+        groups: (a.batches ?? 0),
+        resident: 0,
+        error: "",
+    };
+}
+
+/// The cached rows of block `b` of `src`, or null.
+#[ts(private)]
+fn dfBlockRows(src: str, b: float) -> [[str]]? {
+    let m = js_get(dfBlocks, src);
+    if (not m) {
+        return null;
+    }
+    js_get(m, b) ?? null
+}
+
+/// `rows` of block `b` landed: cache it and keep the LRU at 64.
+#[ts(private)]
+fn dfStore(src: str, b: float, rows: [[str]]) -> () {
+    let m = (js_get(dfBlocks, src) ?? map_new());
+    m.set(b, rows);
+    dfBlocks.set(src, m);
+    let lru = (js_get(dfLru, src) ?? []).filter(|x: float| x != b);
+    lru.push(b);
+    while (lru.len() > DF_LRU) {
+        m.delete(lru.get(0) ?? -1);
+        lru = lru.slice_from(1);
+    }
+    dfLru.set(src, lru);
+    return;
+}
+
+/// The fetch behind `dfWant`: `/df/<name>/window` for block `b`, then
+/// into the cache and a tick wakes the grid.
+#[ts(private)]
+async fn dfFetchBlock(src: str, b: float) -> () {
+    let a = (await dfGet(src, "/window?offset=" + str_of(b * DF_BLOCK) + "&limit=" + str_of(DF_BLOCK)));
+    let inflight = js_get(dfInflight, src);
+    if inflight {
+        inflight.delete(b);
+    }
+    if ((a and json_is_arr(a.rows)) and (a.rows.len() > 0)) {
+        dfStore(src, b, js_as(a.rows, "string[][]"));
+        dfBump(src);
+    }
+    return;
+}
+
+/// One fetch per missing block; when it lands the cache stores it and a
+/// tick wakes the grid.
+#[ts(private)]
+fn dfWant(src: str, b: float) -> () {
+    let inflight = (js_get(dfInflight, src) ?? map_new());
+    if (js_get(inflight, b) ?? false) {
+        return;
+    }
+    inflight.set(b, true);
+    dfInflight.set(src, inflight);
+    let _ = dfFetchBlock(src, b);
+    return;
+}
+
+/// The synchronous window contract for a remote source: cached rows come
+/// back now, missing rows come back as "" cells and one fetch per missing
+/// aligned block starts — the grid redraws when the blocks land.
+#[ts(private)]
+fn dfWindow(src: str, start: float, count: float) -> [[str]] {
+    if (count <= 0) {
+        return [];
+    }
+    let info = js_get(infos, src);
+    let ncols = (if ((info and info.header.len()) and (info.header.len() > 0)) { info.header.len() } else { 5 });
+    let blank: [str] = [];
+    for _i in 0..ncols {
+        blank.push("");
+    }
+    let last = (0).max(start.floor()) + count.floor();
+    let row = (0).max(start.floor());
+    let out: [[str]] = [];
+    while (row < last) {
+        let b = (row / DF_BLOCK).floor();
+        let spanEnd = (last).min((b + 1) * DF_BLOCK);
+        let rows = dfBlockRows(src, b);
+        if (not rows) {
+            dfWant(src, b);
+            while (row < spanEnd) {
+                out.push(blank);
+                row += 1;
+            }
+        } else {
+            while (row < spanEnd) {
+                out.push(js_at(rows, (row - b * DF_BLOCK)));
+                row += 1;
+            }
+        }
+    }
+    return out;
+}
+
+/// `streamAnswer` for a `df:` source: the pending answer goes out now and
+/// a finished one replaces it when `/df/<name>/ask` answers; the tick makes
+/// the grid re-read, and the fresh object is what its `{@const}` re-renders.
+#[ts(private)]
+fn dfAnswer(src: str, text: str) -> StreamAnswer {
+    let key = src + "\u{0}" + text;
+    let hit = js_get(answerMemo, key);
+    if hit {
+        return hit;
+    }
+    let ans = StreamAnswer { text: "…", head: [], rows: [], matched: 0, err: "", ms: 0 };
+    answerMemo.set(key, ans);
+    let id = (js_get(dfAskSeq, "n") ?? 0) + 1;
+    dfAskSeq.set("n", id);
+    dfAskSeq.set(key, id);
+    let _ = dfAskRun(src, text, key, id);
+    return ans;
+}
+
+/// Run ids of `dfAskRun` fetches: `n` is a global counter, each memo key
+/// holds its newest run's id — a run that lands after a recompute cleared
+/// its entry drops the stale result instead of overwriting the new ask.
+#[ts(private)]
+const dfAskSeq: Map<str, float> = map_new();
+
+/// The fetch behind `dfAnswer`: `/df/<name>/ask` swaps the pending
+/// StreamAnswer for a finished one — a new object, so the grid's
+/// `m.answers[ai]` binding sees a changed value — then a tick wakes it.
+#[ts(private)]
+async fn dfAskRun(src: str, text: str, key: str, id: float) -> () {
+    let t0 = performance.now();
+    let a = (await dfGet(src, "/ask?q=" + encodeURIComponent(text)));
+    let ms = (performance.now() - t0);
+    let ans = (if a {
+        askView(a, ms)
+    } else {
+        StreamAnswer { text: "", head: [], rows: [], matched: 0, err: "ask: the job companion did not answer", ms }
+    });
+    if (js_get(dfAskSeq, key) == id) {
+        answerMemo.set(key, ans);
+    }
+    dfBump(src);
+    return;
+}
+
+/// Drop the memoized answers of one source (a recomputation changed the
+/// rows, so old answers no longer describe it).
+#[ts(private)]
+fn dfClearAnswers(src: str) -> () {
+    let prefix = src + "\u{0}";
+    let dead: [str] = [];
+    for k in [...answerMemo.keys()] {
+        if (js_as(k, "string").starts_with(prefix)) {
+            dead.push(js_as(k, "string"));
+        }
+    }
+    for k in dead {
+        answerMemo.delete(k);
+        dfAskSeq.delete(k);
+    }
+    return;
+}
+
+/// Poll `/df/<name>/info`: a changed `result` hash clears the block cache
+/// and the answers, and wakes watchers; a moved row count updates the
+/// open info so the badge follows.
+#[ts(private)]
+async fn dfPollNow(src: str) -> () {
+    let a = (await dfGet(src, "/info"));
+    if (not a) {
+        return;
+    }
+    let result = str_of(a.result ?? "");
+    let prev = (js_get(dfHash, src) ?? "");
+    if (result != "") {
+        dfHash.set(src, result);
+    }
+    let inf = js_get(infos, src);
+    if ((inf and (inf.state == "ready")) and ((a.rows) and (a.rows != inf.rows))) {
+        infos.set(src, { ...inf, rows: a.rows });
+    }
+    if ((prev != "") and (result != "") and (result != prev)) {
+        dfBlocks.delete(src);
+        dfLru.delete(src);
+        dfClearAnswers(src);
+        dfBump(src);
+    } else if ((inf and (inf.state == "ready")) and ((a.rows) and (a.rows != inf.rows))) {
+        dfBump(src);
+    }
+    return;
+}
+
+/// Watch a `df:` source: `cb` runs when rows, answers or the info change.
+/// The first watcher starts the 2 s info poll; the returned function
+/// unwatches, and the last unwatch stops the poll — nothing polls a card
+/// that left the screen.
+fn dfWatch(src: str, cb: () -> ()) -> () -> () {
+    let id = (js_get(dfWatcherSeq, "w") ?? 0) + 1;
+    dfWatcherSeq.set("w", id);
+    let ws = (js_get(dfWatchers, src) ?? []);
+    ws.push(DfWatcher { id, cb });
+    dfWatchers.set(src, ws);
+    if (ws.len() == 1) {
+        let _ = dfPollNow(src);
+        dfTimers.set(src, setInterval(|| dfPollNow(src), DF_POLL_MS));
+    }
+    return || {
+        let left = (js_get(dfWatchers, src) ?? []).filter(|p: DfWatcher| p.id != id);
+        dfWatchers.set(src, left);
+        if (left.len() == 0) {
+            let t = js_get(dfTimers, src);
+            if t {
+                clearInterval(t);
+                dfTimers.delete(src);
+            }
+        }
+    };
 }

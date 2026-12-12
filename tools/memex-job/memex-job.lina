@@ -484,6 +484,18 @@ fn refresh_from_disk(j: Job) {
 
 // ── the server ──────────────────────────────────────────────────────────────
 
+/// A `serve`-mode view backend kept running for a local manifest: `child`
+/// answers `/<action>` on loopback `base`. `serve` false marks a backend
+/// that took the `serve` argv tail as an unknown command — its requests
+/// stay on the per-request spawn path.
+struct DfWorker {
+    child: Child?,
+    base: str,
+    file: str,
+    node: str,
+    serve: bool,
+}
+
 struct Server {
     home: str,
     dir: str,
@@ -493,6 +505,9 @@ struct Server {
     any_local: bool,
     jobs: {Job},
     running_id: str,
+    df_cmd: str,
+    df_dir: str,
+    df_workers: {DfWorker},
     stop: bool,
 }
 
@@ -833,6 +848,282 @@ fn output_read(q: HttpRequest, j: Job, name: str, cors: [str]) -> ()! {
     return;
 }
 
+// ── df: views ───────────────────────────────────────────────────────────────
+
+/// The ssh options every remote call uses: the same set `spread` shares
+/// (no prompt, a short connect wait, one pooled connection per host).
+fn df_ssh_opts() -> [str] {
+    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/memex-spread-%C", "-o", "ControlPersist=120"]
+}
+
+/// `<df_dir>/<name>.json`: the manifest of a `df:` view
+/// (`{"file": "...", "node": "local|<host>", "result": "<hash>"}`).
+fn df_manifest(s: Server, name: str) -> Value {
+    if !re_has("^[\\w-]+$", name) { return Value::Null; }
+    let f = s.df_dir + "/" + name + ".json";
+    if !fs::is_file(f) { return Value::Null; }
+    parse::from_json(fs::read(f) absolve |_| "") absolve |_| Value::Null
+}
+
+/// POSIX single-quotes every argv word and joins them for `ssh host '…'`.
+fn df_quote(argv: [str]) -> str {
+    let parts: [str] = [];
+    for a in argv {
+        parts.push("'" + a.replace("'", "'\\''") + "'");
+    }
+    parts.join(" ")
+}
+
+/// Runs the view backend (`--df-view`, `memex-df` by default) with the
+/// tail arguments `tail`, locally or over ssh when the manifest's `node`
+/// names another machine. Returns its stdout.
+fn df_exec(s: Server, manifest: Value, tail: [str]) -> str! {
+    let argv: [str] = [];
+    // the manifest's `bin` wins: a view produced on another node names the
+    // binary path that node resolves, which need not match --df-view here
+    for w in manifest.get("bin").str_or(s.df_cmd).split(" ") {
+        if w.len() > 0 { argv.push(w); }
+    }
+    for t in tail { argv.push(t); }
+    if argv.len() == 0 { raise "the view backend command is empty"; }
+    let node = manifest.get("node").str_or("local");
+    if node == "" || node == "local" {
+        return process::run(argv[0], argv.slice(1, argv.len()), null, null);
+    }
+    let remote: [str] = [];
+    for o in df_ssh_opts() { remote.push(o); }
+    remote.push(node);
+    remote.push(df_quote(argv));
+    process::run("ssh", remote, null, null)
+}
+
+/// Non-blocking liveness probe for a worker child (also drains its pipes).
+fn df_child_alive(c: Child) -> bool {
+    for ev in process::poll_events([c], 0) {
+        match ev {
+            ProcEvent::Exited { id: _, code: _, signal: _ } => { return false; },
+            _ => {},
+        }
+    }
+    true
+}
+
+fn df_worker_kill(w: DfWorker) {
+    match w.child {
+        null => {},
+        c => { c!.kill("SIGKILL") absolve |_| {}; },
+    }
+    w.child = null;
+}
+
+/// The view manifest's worker: `<cmd> serve --file F --port 0` stays up
+/// and answers `/<action>` on loopback, which keeps the interpreter's
+/// startup cost out of every jump. A backend without a `serve` mode exits
+/// right away and is remembered (`serve` false) so requests fall back to
+/// the argv-per-request path; a remote `node` always spawns over ssh.
+fn df_worker(s: Server, name: str, manifest: Value) -> DfWorker?! {
+    let file = manifest.get("file").str_or("");
+    let node = manifest.get("node").str_or("local");
+    if node != "" && node != "local" { return null; }
+    match s.df_workers[name] {
+        null => {},
+        w => {
+            let ww = w!;
+            if !ww.serve { return ww; }
+            if ww.file == file && ww.child != null && df_child_alive(ww.child!) { return ww; }
+            // the manifest moved (a recomputation) or the worker died
+            df_worker_kill(ww);
+            s.df_workers.remove(name);
+        },
+    }
+    let argv: [str] = [];
+    for w in manifest.get("bin").str_or(s.df_cmd).split(" ") {
+        if w.len() > 0 { argv.push(w); }
+    }
+    argv.push("serve");
+    argv.push("--file");
+    argv.push(file);
+    argv.push("--port");
+    argv.push("0");
+    let child = process::spawn(argv[0], argv.slice(1, argv.len()), SpawnOpts::new().stdout("pipe").stderr("pipe"))!;
+    let base = "";
+    let notes: [str] = [];
+    let died = false;
+    let t0 = time::now_ms();
+    while base == "" && !died && time::now_ms() - t0 < 15000 {
+        for ev in process::poll_events([child], 250) {
+            match ev {
+                ProcEvent::Stdout { id: _, line } => {
+                    if line.starts_with("listening ") { base = line.slice_from(10).trim(); }
+                },
+                ProcEvent::Stderr { id: _, line } => { if notes.len() < 4 { notes.push(line); } },
+                ProcEvent::Exited { id: _, code: _, signal: _ } => { died = true; },
+                _ => {},
+            }
+        }
+    }
+    if base == "" {
+        child.kill("SIGKILL") absolve |_| {};
+        sys::eprint(f"[memex-job] view {name}: no serve mode ({notes.join(" | ")}); one process per request");
+        let w = DfWorker { child: null, base: "", file, node, serve: false };
+        s.df_workers[name] = w;
+        return w;
+    }
+    let w = DfWorker { child, base, file, node, serve: true };
+    s.df_workers[name] = w;
+    w
+}
+
+/// The backend's answer for one `/df` request: the worker's route when it
+/// serves, else the argv call (a remote node or a backend without serve).
+fn df_backend(s: Server, name: str, manifest: Value, action: str, qs: str, tail: [str]) -> str! {
+    match df_worker(s, name, manifest)! {
+        null => {},
+        w => {
+            let ww = w!;
+            if ww.serve {
+                let url = ww.base + "/" + action + (if qs == "" { "" } else { "?" + qs });
+                let err = "";
+                let (_status, body) = http::get(url, [], 30000) absolve |e| {
+                    err = f"{e}";
+                    (0, "")
+                };
+                if err != "" {
+                    df_worker_kill(ww);
+                    s.df_workers.remove(name);
+                    raise f"the view worker stopped answering: {err}";
+                }
+                return body;
+            }
+        },
+    }
+    df_exec(s, manifest, tail)
+}
+
+/// Hex digit value, or -1.
+fn df_hex_val(c: str) -> int {
+    let o = c.ord() ?? -1;
+    if o >= 48 && o <= 57 { return o - 48; }
+    if o >= 65 && o <= 70 { return o - 55; }
+    if o >= 97 && o <= 102 { return o - 87; }
+    -1
+}
+
+/// `+`→space and `%XX`→byte, then UTF-8.
+fn df_url_decode(s: str) -> str {
+    let b = s.chars();
+    let raw: [int] = [];
+    let i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == "+" {
+            raw.push(32);
+        } else if c == "%" && i + 2 < b.len() && df_hex_val(b[i + 1]) >= 0 && df_hex_val(b[i + 2]) >= 0 {
+            raw.push(df_hex_val(b[i + 1]) * 16 + df_hex_val(b[i + 2]));
+            i += 2;
+        } else {
+            for n in bytes::from_utf8(c).to_list() { raw.push(n); }
+        }
+        i += 1;
+    }
+    bytes::to_utf8_lossy(bytes::from_list(raw) absolve |_| bytes::zeros(0))
+}
+
+/// The request's query string as a decoded map (`offset=10&limit=5`).
+fn df_query_params(qs: str) -> {str} {
+    let out: {str} = dict::new();
+    if qs == "" { return out; }
+    for pair in qs.split("&") {
+        if pair == "" { continue; }
+        let kv = pair.split("=");
+        out[df_url_decode(kv[0])] = if kv.len() > 1 { df_url_decode(kv.slice(1, kv.len()).join("=")) } else { "" };
+    }
+    out
+}
+
+/// `GET /df/<name>/info|window|ask`: the view manifest names the file (and
+/// the node when the result lives elsewhere); a local view answers through
+/// its `serve` worker when the backend stays up, else through an argv call
+/// per request. `info` answers merge the manifest's `result` hash so the
+/// page notices a recomputation.
+fn df_route(s: Server, q: HttpRequest, cors: [str]) -> ()! {
+    let parts = q.path.split("/");
+    if parts.len() != 4 {
+        send_json(q, 404, err_obj("no such view"), cors)?;
+        return;
+    }
+    let name = parts[2];
+    let action = parts[3];
+    let manifest = df_manifest(s, name);
+    if manifest == Value::Null {
+        send_json(q, 404, err_obj("no such view"), cors)?;
+        return;
+    }
+    let file = manifest.get("file").str_or("");
+    if file == "" || !re_has("^[\\w:./+\\-]+$", file) {
+        send_json(q, 400, err_obj("the view manifest has no valid `file`"), cors)?;
+        return;
+    }
+    if q.method != "GET" {
+        send_json(q, 405, err_obj("GET"), cors)?;
+        return;
+    }
+    let params = df_query_params(q.query);
+    let tail: [str] = [];
+    match action {
+        "info" => {
+            tail.push("info");
+            tail.push("--file");
+            tail.push(file);
+        },
+        "window" => {
+            let offset = (params["offset"] ?? "0").to_int() ?? 0;
+            let limit = (params["limit"] ?? "50").to_int() ?? 50;
+            if limit > 4096 {
+                send_json(q, 400, err_obj("limit must be at most 4096"), cors)?;
+                return;
+            }
+            tail.push("window");
+            tail.push("--file");
+            tail.push(file);
+            tail.push("--offset");
+            tail.push(f"{offset}");
+            tail.push("--limit");
+            tail.push(f"{limit}");
+        },
+        "ask" => {
+            tail.push("ask");
+            tail.push("--file");
+            tail.push(file);
+            tail.push("--q");
+            tail.push(params["q"] ?? "");
+        },
+        _ => {
+            send_json(q, 404, err_obj("no such view"), cors)?;
+            return;
+        },
+    }
+    let out = df_backend(s, name, manifest, action, q.query, tail) absolve |e| {
+        send_json(q, 502, err_obj(f"the view backend failed: {e}"), cors) absolve |_| {};
+        ""
+    };
+    if out == "" { return; }
+    if action == "info" {
+        let body = parse::from_json(out) absolve |_| Value::Null;
+        if body == Value::Null {
+            send_json(q, 502, err_obj("the view backend did not answer JSON"), cors)?;
+            return;
+        }
+        let d = body.as_dict() ?? dict::new();
+        d["name"] = jstr(name);
+        d["result"] = jstr(manifest.get("result").str_or(""));
+        send_json(q, 200, Value::Object(d), cors)?;
+        return;
+    }
+    http::reply(q, 200, out, "application/json", cors)?;
+    return;
+}
+
 #[scans]
 fn answer(s: Server, q: HttpRequest) -> ()! {
     let origin = q.headers["origin"] ?? "";
@@ -862,6 +1153,10 @@ fn answer(s: Server, q: HttpRequest) -> ()! {
         } else {
             send_json(q, 405, err_obj("GET or POST"), cors)?;
         }
+        return;
+    }
+    if q.path.starts_with("/df/") {
+        df_route(s, q, cors)?;
         return;
     }
     let parts = q.path.split("/");
@@ -945,6 +1240,9 @@ fn make_server(args: [str], for_serve: bool) -> Server! {
         any_local: for_serve && args.contains("--any-local-origin"),
         jobs: dict::new(),
         running_id: "",
+        df_cmd: opt(args, "--df-view") ?? "memex-df",
+        df_dir: abs_dir(opt(args, "--df-dir") ?? home + "/.cache/memex-df/views"),
+        df_workers: dict::new(),
         stop: false,
     }
 }
@@ -974,6 +1272,12 @@ fn cmd_serve(args: [str]) -> ()! {
                     time::sleep_ms(50);
                 }
             },
+        }
+    }
+    for name in s.df_workers.keys() {
+        match s.df_workers[name] {
+            null => {},
+            w => { df_worker_kill(w!); },
         }
     }
     http::unlisten(l) absolve |_| {};
@@ -1026,6 +1330,7 @@ fn cmd_trusted() {
 const USAGE = "memex-job: run a Nina program natively on this machine for a page
 
   memex-job serve [--port 7348] [--dir DIR] [--lina BIN] [--origin URL]... [--any-local-origin]
+                  [--df-view CMD] [--df-dir DIR]      # GET /df/<name>/info|window|ask
   memex-job run FILE.lina [--dir DIR] [--lina BIN]     # no browser
   memex-job trust FILE.lina|sha256:<hex>              # allow a program
   memex-job trusted                                   # list them
@@ -1090,11 +1395,13 @@ fn wait_state(base: str, token: str, origin: str, id: str, until_not: str, ms: i
 
 /// Spawns `lina run <script> -- serve --port 0` over `home` and waits up to
 /// 30 s for its "serving" line. Returns the child, its base URL and its log.
-fn spawn_server(script: str, runner: str, home: str, token: str) -> (Child, str, [str])! {
+fn spawn_server(script: str, runner: str, home: str, token: str, extra: [str]) -> (Child, str, [str])! {
     let env: {str} = dict::new();
     env["MEMEX_JOB_HOME"] = home;
     env["MEMEX_JOB_TOKEN"] = token;
-    let child = process::spawn(runner, ["run", script, "--", "serve", "--port", "0"], SpawnOpts::new().env(env).stdout("pipe").stderr("pipe"))?;
+    let cmd = ["run", script, "--", "serve", "--port", "0"];
+    for a in extra { cmd.push(a); }
+    let child = process::spawn(runner, cmd, SpawnOpts::new().env(env).stdout("pipe").stderr("pipe"))?;
     let log: [str] = [];
     let base = "";
     let t0 = time::now_ms();
@@ -1254,7 +1561,7 @@ fn self_test_body(home: str, base: str, token: str, origin: str, script: str, ru
         startedAt: jint(1), endedAt: Value::Null,
         version: Value::Object({ page_id: jstr(""), loro_vv: jstr(""), program_sha256: jstr("00") }),
     })) + "\n")?;
-    let (proc2, base2, log2) = spawn_server(script, runner, home, token)!;
+    let (proc2, base2, log2) = spawn_server(script, runner, home, token, [])!;
     tcheck(failed, "the second companion starts", base2 != "", log2.join(" | "));
     let re = tcall(base2, f"/jobs/{sid}", "GET", token, origin, "", Value::Null)?;
     let rej = parse::from_json(bytes::to_utf8_lossy(re.body)) absolve |_| Value::Null;
@@ -1269,14 +1576,44 @@ fn self_test_body(home: str, base: str, token: str, origin: str, script: str, ru
     return;
 }
 
+/// The `/df` routes: same token and Origin checks as /jobs, the manifest
+/// decides the file and node, the stand-in backend answers on 100M rows.
+fn self_test_df(base: str, token: str, origin: str, failed: [str]) -> ()! {
+    let no_tok = tcall(base, "/df/synth/info", "GET", "", origin, "", Value::Null)?;
+    tcheck(failed, "/df info without the token is refused", no_tok.status == 401, f"{no_tok.status}");
+    let evil = tcall(base, "/df/synth/info", "GET", token, "https://evil.example", "", Value::Null)?;
+    tcheck(failed, "/df info with a wrong Origin is refused", evil.status == 403, f"{evil.status}");
+    let nope = tcall(base, "/df/nope/info", "GET", token, origin, "", Value::Null)?;
+    tcheck(failed, "an unknown view is 404", nope.status == 404, f"{nope.status}");
+    let info = tcall(base, "/df/synth/info", "GET", token, origin, "", Value::Null)?;
+    let ibody = bytes::to_utf8_lossy(info.body);
+    tcheck(failed, "/df info answers the 100M view with the manifest result hash", info.status == 200 && ibody.contains("\"rows\":100000000") && ibody.contains("\"result\":\"synth-test-hash\""), ibody.slice(0, ibody.len().min(300)));
+    let win = tcall(base, "/df/synth/window?offset=99999990&limit=5", "GET", token, origin, "", Value::Null)?;
+    let wbody = bytes::to_utf8_lossy(win.body);
+    tcheck(failed, "/df window returns the five synth rows", win.status == 200 && wbody.contains("\"99999990\"") && wbody.contains("\"99999994\""), wbody.slice(0, wbody.len().min(300)));
+    let big = tcall(base, "/df/synth/window?offset=0&limit=5000", "GET", token, origin, "", Value::Null)?;
+    tcheck(failed, "a limit over 4096 is 400", big.status == 400, f"{big.status}");
+    let ask = tcall(base, "/df/synth/ask?q=count%20where%20id%20%3C%203", "GET", token, origin, "", Value::Null)?;
+    let abody = bytes::to_utf8_lossy(ask.body);
+    tcheck(failed, "/df ask answers a count over the view", ask.status == 200 && abody.contains("\"kind\":\"scalars\"") && abody.contains("\"values\":[3]"), abody.slice(0, abody.len().min(300)));
+    return;
+}
+
 fn self_test() -> ()! {
     let home = fs::mkdtemp("memex-job-test-")?;
     let failed: [str] = [];
     let runner = find_runner(null) absolve |_| "lina";
-    let (proc1, base, log) = spawn_server(sys::file(), runner, home, "test-token")?;
+    // A `df:` view over the stand-in backend, in its own manifests dir.
+    fs::make_dir(home + "/views")?;
+    fs::write(home + "/views/synth.json", "{\"file\":\"synth:100000000\",\"node\":\"local\",\"result\":\"synth-test-hash\"}\n")?;
+    let df_args = ["--df-view", runner + " run " + dir_of(sys::file()) + "/df-view-synth.lina --", "--df-dir", home + "/views"];
+    let (proc1, base, log) = spawn_server(sys::file(), runner, home, "test-token", df_args)?;
     tcheck(failed, "the companion starts", base != "", log.join(" | "));
     self_test_body(home, base, "test-token", "http://localhost:5173", sys::file(), runner, failed) absolve |e| {
         tcheck(failed, "self-test body raised", false, f"{e}");
+    };
+    self_test_df(base, "test-token", "http://localhost:5173", failed) absolve |e| {
+        tcheck(failed, "self-test df raised", false, f"{e}");
     };
     proc1.kill("SIGTERM") absolve |_| {};
     fs::remove_dir(home) absolve |_| {};

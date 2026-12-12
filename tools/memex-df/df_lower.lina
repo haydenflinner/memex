@@ -1,0 +1,572 @@
+/// tools/memex-df/df_lower.lina — turn a listing and a plan.json into the
+/// plan the cluster runs.
+///
+/// The shell calls three pure functions:
+///   slices_of  the `memex-df list` output -> the slice list (slices.json)
+///   phase1     spec + slice-list hashes -> the one-task run that plans
+///   lower      spec + slices + plan.json -> every key the run needs
+///
+/// Output is the plan JSON `tools/memex-cluster/spread.lina` reads:
+/// `name`, `want`, `ext` (leaf inputs the caller already holds), `tasks`
+/// (key, cmd, deps, inputs, needs, outs, class, stats).
+///
+/// The key space: `stat:<uri>` is a leaf input carrying a file's etag;
+/// `df:hash:<uri>[#a-b]` is the task that hashes one file or byte range;
+/// `df:map:<frag12>:<slice>` runs the map fragment on one slice;
+/// `df:plan:<q12>` runs the planner; `df:result:<name>` is the last stage
+/// and the one `want` names. A spec with `opts.mode = "distributed"`
+/// lowers to one `df:dist:<q12>` task instead — `memex-df distributed`
+/// over live Arrow Flight workers — and `want` names it, so a
+/// downstream query or page depends on the distributed stage's content
+/// hash directly. A rule's text carries everything that
+/// decides its bytes, because the core treats the rule text as an input
+/// of the key: the `DF_DEPS=<sha256>` prefix keeps the dep list itself
+/// inside the fingerprint, so a grown dep set reruns the key even when
+/// every recorded dep still holds.
+///
+/// Pure Lina: no fs, no process, no http, no clock.
+
+use std::bytes;
+use std::crypto;
+use std::parse;
+use std::parse::Value;
+
+/// Knobs of the lowering. `whole_below` caps the driving table's bytes
+/// for the `whole` shape, `slice_target` the packed bytes per slice,
+/// `slice_min` the smallest tail range of a cut file (a shorter tail
+/// merges into the range before it), `abi` the engine build word every
+/// task needs, `mem_mb` the per-task memory budget the shell divides by
+/// node slots, `cluster_needs` extra needs every task gets.
+struct LowerOpts { whole_below: int, slice_target: int, slice_min: int, abi: str, mem_mb: int, cluster_needs: [str] }
+
+fn lower_opts() -> LowerOpts {
+    LowerOpts { whole_below: 268435456, slice_target: 134217728, slice_min: 0, abi: "1-56.0.0", mem_mb: 2048, cluster_needs: [] }
+}
+
+fn v_s(s: str) -> Value { Value::String(s) }
+fn v_i(n: int) -> Value { Value::Number(n.to_float()) }
+fn v_b(b: bool) -> Value { Value::Bool(b) }
+fn v_list(xs: [str]) -> Value {
+    let o: [Value] = [];
+    for x in xs { o.push(Value::String(x)); }
+    Value::Array(o)
+}
+fn str_list(v: Value) -> [str] {
+    let o: [str] = [];
+    match v.as_array() {
+        null => {},
+        xs? => { for x in xs { o.push(x.str_or("")); } },
+    }
+    o
+}
+check str_list(v_list(["a", "b"])) == ["a", "b"]
+check str_list(Value::Null) == []
+
+/// Stable compact JSON (keys alphabetical, no spaces) and the CAS name
+/// of a document: blake3 over that text.
+fn doc_text(v: Value) -> str { parse::to_json(v) absolve |_| "" }
+fn cas_hash(v: Value) -> str { crypto::blake3_bytes(bytes::from_utf8(doc_text(v))) }
+check cas_hash(Value::Object({ a: v_i(1), b: v_i(2) })) == cas_hash(Value::Object({ b: v_i(2), a: v_i(1) }))
+check cas_hash(Value::Object({ a: v_i(1) })) != cas_hash(Value::Object({ a: v_i(2) }))
+
+fn pad4(i: int) -> str {
+    let s = "0000" + f"{i}";
+    s.slice(s.len() - 4, s.len())
+}
+check pad4(0) == "0000"
+check pad4(42) == "0042"
+check pad4(12345) == "2345"
+
+/// The `stat:` input's value for one file: its etag when it has one,
+/// else a digest of size and mtime.
+fn stat_of(f: Value) -> str {
+    let etag = f.get("etag").str_or("");
+    if etag != "" { etag } else {
+        let sz = f.get("size").int_or(0);
+        let mt = f.get("mtime_ms").int_or(0);
+        crypto::sha256(f"{sz}:{mt}")
+    }
+}
+check stat_of(Value::Object({ uri: v_s("u"), etag: v_s("e1") })) == "e1"
+check stat_of(Value::Object({ uri: v_s("u"), size: v_i(3), mtime_ms: v_i(4) })) == crypto::sha256("3:4")
+
+/// One file's entry in a slice: the uri, the byte range it reads (null
+/// for the whole file), its size, the stat value its `stat:` input
+/// carries, and its partition columns.
+fn file_entry(f: Value, range: Value) -> Value {
+    Value::Object({ uri: v_s(f.get("uri").str_or("")), range, size: v_i(f.get("size").int_or(0)),
+                    stat: v_s(stat_of(f)), partition: f.get("partition") })
+}
+
+/// Pack one table's sorted files into slices. Files at or under
+/// `slice_target` fill groups in order, so a file that sorts last
+/// changes only the last group; a file over `slice_target` is cut into
+/// ranges of `slice_target`, a tail shorter than `slice_min` merging
+/// into the range before it. Slice ids are `table/NNNN`.
+fn pack_slices(tname: str, files: [Value], o: LowerOpts) -> [Value] {
+    let groups: [[Value]] = [];
+    let cur: [Value] = [];
+    let cur_bytes = 0;
+    for f in files {
+        let size = f.get("size").int_or(0);
+        if size > o.slice_target {
+            if cur.len() > 0 { groups.push(cur); cur = []; cur_bytes = 0; }
+            let starts: [int] = [];
+            let a = 0;
+            while a < size {
+                starts.push(a);
+                a += o.slice_target;
+            }
+            if starts.len() > 1 && size - starts[starts.len() - 1] < o.slice_min { starts.pop(); }
+            for a in starts {
+                let b = a + o.slice_target;
+                if b > size { b = size; }
+                groups.push([file_entry(f, Value::Array([v_i(a), v_i(b)]))]);
+            }
+        } else {
+            if cur.len() > 0 && cur_bytes + size > o.slice_target { groups.push(cur); cur = []; cur_bytes = 0; }
+            cur.push(file_entry(f, Value::Null));
+            cur_bytes += size;
+        }
+    }
+    if cur.len() > 0 { groups.push(cur); }
+    let out: [Value] = [];
+    for (i, g) in groups.enumerate() {
+        out.push(Value::Object({ id: v_s(f"{tname}/{pad4(i)}"), files: Value::Array(g) }));
+    }
+    out
+}
+check pack_slices("t", [], lower_opts()).len() == 0
+check pack_slices("t", [Value::Object({ uri: v_s("file:///a"), size: v_i(10), etag: v_s(""),
+                                        mtime_ms: v_i(0), partition: Value::Null })],
+                  lower_opts())[0].get("id").str_or("") == "t/0000"
+
+/// The deterministic slice list `memex-df plan` reads: files sorted by
+/// uri, packed by pack_slices, one entry per spec table.
+fn slices_of(listing: Value, spec: Value, o: LowerOpts) -> Value {
+    let order: [str] = [];
+    match spec.get("tables").as_array() {
+        null => {},
+        ts? => { for t in ts { order.push(t.get("name").str_or("")); } },
+    }
+    let by_table: {Value} = dict::new();
+    match listing.get("tables").as_array() {
+        null => {},
+        ts? => { for t in ts { by_table[t.get("name").str_or("")] = t; } },
+    }
+    let out: [Value] = [];
+    for name in order.sorted() {
+        let files: [Value] = [];
+        match by_table.get(name) {
+            null => {},
+            t? => {
+                let by_uri: {Value} = dict::new();
+                let uris: [str] = [];
+                match t.get("files").as_array() {
+                    null => {},
+                    ents? => {
+                        for f in ents {
+                            by_uri[f.get("uri").str_or("")] = f;
+                            uris.push(f.get("uri").str_or(""));
+                        }
+                    },
+                }
+                for u in uris.sorted() { files.push(by_uri[u]!); }
+            },
+        }
+        out.push(Value::Object({ name: v_s(name), slices: Value::Array(pack_slices(name, files, o)) }));
+    }
+    Value::Object({ v: v_i(1), tables: Value::Array(out) })
+}
+
+/// The dep key one file gives its readers: `stat:<uri>` for an
+/// etag-identified file, else `df:hash:<uri>` (`#a-b` for a byte range)
+/// — the key of the task that hashes it.
+fn file_dep_key(identity: str, f: Value) -> str {
+    let uri = f.get("uri").str_or("");
+    if identity == "stat" { return "stat:" + uri; }
+    let k = "df:hash:" + uri;
+    match f.get("range").as_array() {
+        null => {},
+        r? => { if r.len() == 2 { k = f"{k}#{r[0].int_or(0)}-{r[1].int_or(0)}"; } },
+    }
+    k
+}
+check file_dep_key("stat", Value::Object({ uri: v_s("s3://b/x"), range: Value::Null })) == "stat:s3://b/x"
+check file_dep_key("content", Value::Object({ uri: v_s("file:///x"), range: Value::Null })) == "df:hash:file:///x"
+check file_dep_key("content", Value::Object({ uri: v_s("file:///x"), range: Value::Array([v_i(0), v_i(5)]) })) == "df:hash:file:///x#0-5"
+
+/// `data:<dataset>` for a table whose files only some nodes can see: a
+/// file:// table. The dataset is `opts.dataset` when the spec names
+/// one, else the path component after `/data/`, else the table name. A
+/// table every node reads by URL gets none.
+fn data_need(spec: Value, tname: str) -> str {
+    let uris: [str] = [];
+    match spec.get("tables").as_array() {
+        null => {},
+        ts? => { for t in ts { if t.get("name").str_or("") == tname { for u in str_list(t.get("uris")) { uris.push(u); } } } },
+    }
+    let local = false;
+    for u in uris {
+        if !(u.starts_with("http://") || u.starts_with("https://") || u.starts_with("s3://")) { local = true; }
+    }
+    if !local { return ""; }
+    let ds = spec.get("opts").get("dataset").str_or("");
+    if ds == "" {
+        for u in uris {
+            let p = u.strip_prefix("file://") ?? u;
+            let parts: [str] = [];
+            for c in p.split("/") { if c != "" { parts.push(c); } }
+            if parts.len() > 1 && parts[0] == "data" { ds = parts[1]; }
+            if ds != "" { break; }
+        }
+    }
+    if ds == "" { ds = tname; }
+    "data:" + ds
+}
+
+/// Every df task needs the engine build word; a file:// table
+/// additionally needs a node that can see the data.
+fn task_needs(spec: Value, o: LowerOpts, tables: [str]) -> [str] {
+    let out = ["df:" + o.abi];
+    let seen: {bool} = dict::new();
+    for t in tables {
+        let n = data_need(spec, t);
+        if n != "" && !(seen[n] ?? false) { out.push(n); seen[n] = true; }
+    }
+    for n in o.cluster_needs { out.push(n); }
+    out
+}
+
+/// One task object of the plan JSON: key, rule text, the keys it reads,
+/// file-path inputs (df inputs come through $CAS and $DEPS, so this is
+/// usually empty), the needs a node must carry, the outs it leaves, the
+/// scheduling class, and whether it writes a `.stats.json` the run
+/// records.
+#[scans]
+fn task_json(key: str, cmd: str, deps: [str], inputs: [str], needs: [str], outs: [str], class: str, stats: bool) -> Value {
+    let o: {Value} = { key: v_s(key), cmd: v_s(cmd), deps: v_list(deps), inputs: v_list(inputs),
+                      needs: v_list(needs), outs: v_list(outs), class: v_s(class) };
+    if stats { o["stats"] = v_b(true); }
+    Value::Object(o)
+}
+check task_json("k", "c", [], [], ["df:x"], ["o"], "background", true).get("stats").bool_or(false)
+check task_json("k", "c", [], [], [], ["o"], "background", false).get("stats") == Value::Null
+
+/// The one-task plan for the planning run. The rule text names the
+/// spec and the slice list by their CAS hashes, so the plan runs again
+/// exactly when the query or the listing changed. `outs` covers both
+/// shapes: `memex-df plan` writes every standard fragment name, empty
+/// where the shape has no such stage, so the declared outs exist either
+/// way.
+fn phase1(spec: Value, spec_hash: str, slices_hash: str, o: LowerOpts) -> Value {
+    let name = spec.get("name").str_or("query");
+    let key = "df:plan:" + spec_hash.slice(0, 12);
+    let tables: [str] = [];
+    match spec.get("tables").as_array() {
+        null => {},
+        ts? => { for t in ts { tables.push(t.get("name").str_or("")); } },
+    }
+    let task = task_json(key, f"$DF plan --spec $CAS({spec_hash}) --slices $CAS({slices_hash}) --out $OUT",
+        [], [], task_needs(spec, o, tables), ["plan.json", "frag-whole.bin", "frag-map.bin", "frag-result.bin"],
+        spec.get("class").str_or("background"), false);
+    Value::Object({ name: v_s("df-" + name + "-plan"), want: v_list([key]), ext: Value::Array([]),
+                    tasks: Value::Array([task]) })
+}
+check phase1(Value::Object({ name: v_s("q"), tables: Value::Array([]) }),
+             "0123456789abcdef0123", "aa", lower_opts()).get("want").as_array()![0].str_or("")
+    == "df:plan:0123456789ab"
+
+/// The last key of a run — the one `want` names.
+fn final_key(spec: Value) -> str { "df:result:" + spec.get("name").str_or("query") }
+check final_key(Value::Object({ name: v_s("q") })) == "df:result:q"
+
+/// The task that hashes one file, or one byte range of it, and leaves
+/// the blake3 hex in its `b3` out. It depends on the file's `stat:`
+/// input, so a change that does not move the etag is free.
+#[scans]
+fn hash_task(f: Value, tname: str, spec: Value, o: LowerOpts, class: str) -> Value {
+    let uri = f.get("uri").str_or("");
+    let cmd = f"$DF hash --uri '{uri}'";
+    match f.get("range").as_array() {
+        null => {},
+        r? => { if r.len() == 2 { cmd = cmd + f" --range {r[0].int_or(0)}-{r[1].int_or(0)}"; } },
+    }
+    cmd = cmd + " > $OUT/b3";
+    task_json(file_dep_key("content", f), cmd, ["stat:" + uri], [], task_needs(spec, o, [tname]), ["b3"], class, false)
+}
+
+/// The file entry an exec reads: the slice file minus `stat`, so a
+/// stat-only change does not touch a rule through $CAS.
+fn exec_file(f: Value) -> Value {
+    Value::Object({ uri: v_s(f.get("uri").str_or("")), range: f.get("range"),
+                    size: v_i(f.get("size").int_or(0)), partition: f.get("partition") })
+}
+
+/// A slices.json-shaped document holding one table's given slices —
+/// what `--slice-file` points at after the caller stores it in the CAS.
+fn exec_table_doc(tname: str, slice_vals: [Value]) -> Value {
+    let ss: [Value] = [];
+    for s in slice_vals {
+        let ents: [Value] = [];
+        match s.get("files").as_array() {
+            null => {},
+            xs? => { for f in xs { ents.push(exec_file(f)); } },
+        }
+        ss.push(Value::Object({ id: v_s(s.get("id").str_or("")), files: Value::Array(ents) }));
+    }
+    Value::Object({ name: v_s(tname), slices: Value::Array(ss) })
+}
+fn exec_doc(tables: [Value]) -> Value { Value::Object({ v: v_i(1), tables: Value::Array(tables) }) }
+
+/// The kept slices' file dep keys of one table, in slice order.
+fn kept_file_deps(kept_slices: {Value}, tident: {str}, tname: str) -> [str] {
+    let out: [str] = [];
+    match kept_slices.get(tname) {
+        null => {},
+        sv? => {
+            match sv.as_array() {
+                null => {},
+                ss? => {
+                    for s in ss {
+                        match s.get("files").as_array() {
+                            null => {},
+                            ents? => { for f in ents { out.push(file_dep_key(tident[tname] ?? "content", f)); } },
+                        }
+                    }
+                },
+            }
+        },
+    }
+    out
+}
+
+/// The full run plan: `lower` emits `df:hash` tasks, `df:map` tasks for
+/// a map-reduce plan, and `df:result:<name>` — plus the plan task the
+/// caller already ran — in the shape `spread.lina` reads.
+///
+/// Refuses a plan whose query reads the clock with no `as_of` (the time
+/// must be part of the query hash) and a volatile plan the spec does
+/// not allow. A volatile plan that is allowed runs as one `whole` task
+/// behind a `nonce` input, so its result is never reused for a later
+/// run.
+fn lower(spec: Value, slices: Value, plan: Value, plan_task: Value, o: LowerOpts) -> Value! {
+    let name = spec.get("name").str_or("query");
+    let class = spec.get("class").str_or("background");
+    let sql_text = spec.get("sql").str_or("").to_lower();
+    if spec.get("as_of").str_or("") == ""
+       && (sql_text.find("\\bnow\\s*\\(") != null || sql_text.find("\\bcurrent_date\\b") != null) {
+        raise f"{name} reads the clock (now() or current_date) with no as_of: give the spec an as_of so the time is part of the query hash";
+    }
+    let volatile = plan.get("volatile").bool_or(false);
+    let allow = spec.get("opts").get("allow_volatile").str_or("") == "true";
+    if volatile && !allow {
+        raise f"{name} plans a volatile fragment: a cached answer could be stale; set allow_volatile in the spec to run it uncached behind a nonce";
+    }
+
+    let tnames: [str] = [];
+    let tident: {str} = dict::new();
+    match spec.get("tables").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                let n = t.get("name").str_or("");
+                tnames.push(n);
+                tident[n] = t.get("identity").str_or("content");
+            }
+        },
+    }
+    let kept: {bool} = dict::new();
+    match plan.get("tables").as_array() {
+        null => {},
+        ts? => {
+            for t in ts {
+                let n = t.get("name").str_or("");
+                for s in str_list(t.get("kept")) { kept[n + "|" + s] = true; }
+            }
+        },
+    }
+    let stable: {Value} = dict::new();
+    match slices.get("tables").as_array() {
+        null => {},
+        ts? => { for t in ts { stable[t.get("name").str_or("")] = t; } },
+    }
+
+    // The plan task leads the task list; `plan_task` may be the task
+    // itself or the one-task plan phase1 returned.
+    let pt = plan_task;
+    match pt.get("tasks").as_array() {
+        null => {},
+        ts? => { if ts.len() > 0 { pt = ts[0]; } },
+    }
+    let tasks: [Value] = [pt];
+    let ext: {Value} = dict::new();
+    let hash_seen: {bool} = dict::new();
+    let kept_slices: {Value} = dict::new();
+    for tname in tnames {
+        let ks: [Value] = [];
+        match stable.get(tname) {
+            null => {},
+            st? => {
+                match st.get("slices").as_array() {
+                    null => {},
+                    ss? => { for s in ss { if kept[tname + "|" + s.get("id").str_or("")] ?? false { ks.push(s); } } },
+                }
+            },
+        }
+        kept_slices[tname] = Value::Array(ks);
+    }
+
+    // A stat: ext input for every kept file, and a hash task for every
+    // kept file of a content-identified table.
+    for tname in tnames {
+        match kept_slices[tname]!.as_array() {
+            null => {},
+            ss? => {
+                for s in ss {
+                    match s.get("files").as_array() {
+                        null => {},
+                        ents? => {
+                            for f in ents {
+                                let uri = f.get("uri").str_or("");
+                                ext["stat:" + uri] = v_s(f.get("stat").str_or(""));
+                                if tident[tname]! != "stat" {
+                                    let hk = file_dep_key("content", f);
+                                    if !(hash_seen[hk] ?? false) {
+                                        hash_seen[hk] = true;
+                                        tasks.push(hash_task(f, tname, spec, o, class));
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    let map_stage: Value = Value::Null;
+    let res_stage: Value = Value::Null;
+    let whole_stage: Value = Value::Null;
+    match plan.get("stages").as_array() {
+        null => {},
+        ss? => {
+            for s in ss {
+                match s.get("kind").str_or("") {
+                    "map" => { map_stage = s; },
+                    "whole" => { whole_stage = s; },
+                    _ => { res_stage = s; },
+                }
+            }
+        },
+    }
+    let map_reduce = !volatile && map_stage.as_dict() != null;
+
+    // `opts.mode = "distributed"`: one task runs the whole query as a
+    // `memex-df distributed` coordinator over live Flight workers.
+    // The shuffle stays in memory on the workers; DICE's boundary is the
+    // task itself — its deps are the same kept-file keys a `whole` task
+    // reads, plus the spec and the kept-slice document by CAS name, so a
+    // rerun happens exactly when an input moved and early cutoff still
+    // applies to the stored result.arrow. `$DF_WORKERS` is a placeholder
+    // the shell fills with the cluster's flight roster before the plan
+    // leaves its hands.
+    let dist = !volatile && spec.get("opts").get("mode").str_or("") == "distributed";
+    let want_key = if dist { "df:dist:" + cas_hash(spec).slice(0, 12) } else { final_key(spec) };
+
+    if dist {
+        let ddeps: [str] = [];
+        let dtables: [Value] = [];
+        for tname in tnames {
+            for d in kept_file_deps(kept_slices, tident, tname) { ddeps.push(d); }
+            match kept_slices[tname]!.as_array() {
+                null => {},
+                ss? => { if ss.len() > 0 { dtables.push(exec_table_doc(tname, ss)); } },
+            }
+        }
+        let joined = ddeps.join("\n");
+        let dcmd = f"DF_DEPS={crypto::sha256(joined)} $DF distributed --spec $CAS({cas_hash(spec)}) --slices $CAS({cas_hash(exec_doc(dtables))}) --workers $DF_WORKERS --out $OUT/result.arrow --mem-mb $DF_MEM --spill-dir $DF_SPILL --stats $OUT/.stats.json";
+        tasks.push(task_json(want_key, dcmd, ddeps, [], task_needs(spec, o, tnames), ["result.arrow"], class, true));
+    } else if map_reduce {
+        let driving = map_stage.get("driving").str_or("");
+        let reads = str_list(map_stage.get("reads"));
+        let frag = map_stage.get("fragment").str_or("");
+        let frag12 = if frag.len() > 12 { frag.slice(0, 12) } else { frag };
+        let bdeps: [str] = [];
+        for rt in reads { for d in kept_file_deps(kept_slices, tident, rt) { bdeps.push(d); } }
+        let map_needs = task_needs(spec, o, [driving] + reads);
+        match kept_slices.get(driving) {
+            null => {},
+            dv? => {
+                match dv.as_array() {
+                    null => {},
+                    ss? => {
+                        for s in ss {
+                            let sid = s.get("id").str_or("");
+                            let sdoc = exec_doc([exec_table_doc(driving, [s])]);
+                            let deps = slice_file_deps(driving, s, tident) + bdeps;
+                            let cmd = f"DF_DEPS={crypto::sha256(deps.join("\n"))} $DF exec --fragment $CAS({frag}) --slice-file $CAS({cas_hash(sdoc)}) --out $OUT/part.arrow --mem-mb $DF_MEM --spill-dir $DF_SPILL --stats $OUT/.stats.json";
+                            let key = f"df:map:{frag12}:{sid}";
+                            tasks.push(task_json(key, cmd, deps, [], map_needs, ["part.arrow"], class, true));
+                        }
+                    },
+                }
+            },
+        }
+        let rfrag = res_stage.get("fragment").str_or("");
+        let batch = res_stage.get("batch_rows").int_or(4096);
+        let map_keys = map_keys_of(tasks, "df:map:");
+        let joined = map_keys.join("\n");
+        let rcmd = f"DF_DEPS={crypto::sha256(joined)} $DF exec --fragment $CAS({rfrag}) --inputs $DEPS --batch-rows {batch} --out $OUT/result.arrow --mem-mb $DF_MEM --spill-dir $DF_SPILL --stats $OUT/.stats.json";
+        tasks.push(task_json(final_key(spec), rcmd, map_keys, [], task_needs(spec, o, []), ["result.arrow"], class, true));
+    } else {
+        // One exec over every kept file of every table.
+        let wstage = if whole_stage.as_dict() != null { whole_stage } else { res_stage };
+        let wfrag = wstage.get("fragment").str_or("");
+        let batch = wstage.get("batch_rows").int_or(4096);
+        let wdeps: [str] = [];
+        let wtables: [Value] = [];
+        for tname in tnames {
+            for d in kept_file_deps(kept_slices, tident, tname) { wdeps.push(d); }
+            match kept_slices[tname]!.as_array() {
+                null => {},
+                ss? => { if ss.len() > 0 { wtables.push(exec_table_doc(tname, ss)); } },
+            }
+        }
+        if volatile {
+            // The nonce input keeps the result out of any later reuse:
+            // the shell gives `nonce:<run id>` a new value on each run.
+            wdeps = ["nonce:<run id>"] + wdeps;
+            ext["nonce:<run id>"] = v_s("<run id>");
+        }
+        let joined = wdeps.join("\n");
+        let wcmd = f"DF_DEPS={crypto::sha256(joined)} $DF exec --fragment $CAS({wfrag}) --slice-file $CAS({cas_hash(exec_doc(wtables))}) --batch-rows {batch} --out $OUT/result.arrow --mem-mb $DF_MEM --spill-dir $DF_SPILL --stats $OUT/.stats.json";
+        tasks.push(task_json(final_key(spec), wcmd, wdeps, [], task_needs(spec, o, tnames), ["result.arrow"], class, true));
+    }
+
+    let ext_list: [Value] = [];
+    for k in ext.keys().sorted() { ext_list.push(Value::Object({ key: v_s(k), hash: ext[k]! })); }
+    Value::Object({ name: v_s("df-" + name), want: v_list([want_key]), ext: Value::Array(ext_list),
+                    tasks: Value::Array(tasks) })
+}
+
+/// The dep keys of one slice's files.
+fn slice_file_deps(tname: str, s: Value, tident: {str}) -> [str] {
+    let out: [str] = [];
+    match s.get("files").as_array() {
+        null => {},
+        ents? => { for f in ents { out.push(file_dep_key(tident[tname] ?? "content", f)); } },
+    }
+    out
+}
+
+/// The keys of the tasks already emitted that start with `prefix`, in
+/// emission order.
+fn map_keys_of(tasks: [Value], prefix: str) -> [str] {
+    let out: [str] = [];
+    for t in tasks {
+        let k = t.get("key").str_or("");
+        if k.starts_with(prefix) { out.push(k); }
+    }
+    out
+}

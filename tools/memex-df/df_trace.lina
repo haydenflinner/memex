@@ -1,0 +1,235 @@
+/// tools/memex-df/df_trace.lina — the engine's own telemetry as queries.
+///
+///     tools/lina run tools/memex-df/df_trace.lina -- <query> [--runs PATH] [--df BIN] [--run-id ID]
+///     tools/lina run tools/memex-df/df_trace.lina -- --list
+///
+/// `spread` appends one row for each task outcome to runs.ndjson. This file
+/// holds the questions asked of that table — hit-rate, by-node, slowest and
+/// critical-path — the critical path computed in pure Lina (it is the
+/// version a `check` can pin), and a `main` that hands a query to
+/// `memex-df sql --table runs=PATH` when a binary is named by `--df` or by
+/// `$DF`, and says so when there is none.
+
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::sys;
+
+/// The columns of one telemetry row, frozen for every reader of the file.
+fn trace_columns() -> [str] {
+    return ["ts_ms", "run_id", "plan", "key", "kind", "node", "start_ms", "end_ms", "dur_ms", "ok", "how", "fp", "result", "attempt", "deps", "rows_in", "bytes_in", "rows_out", "bytes_out", "peak_mem_bytes", "spill_bytes"];
+}
+
+fn trace_names() -> [str] {
+    return ["hit-rate", "by-node", "slowest", "critical-path"];
+}
+
+/// The SQL text of a named trace query. `$1` is the run id for the two
+/// queries that want one.
+fn trace_sql(name: str) -> str {
+    match name {
+        "hit-rate" => return "select run_id, plan, count(*) as keys, " +
+"sum(case when how = 'ran' then 1 else 0 end) as ran, " +
+"sum(case when how in ('verified','constructed','shared') then 1 else 0 end) as reused, " +
+"round(100.0 * sum(case when how in ('verified','constructed','shared') then 1 else 0 end) / count(*), 1) as reused_pct " +
+"from runs group by run_id, plan order by min(ts_ms) desc limit 20",
+        "by-node" => return "select node, kind, count(*) as runs, sum(dur_ms) as busy_ms, " +
+"round(sum(bytes_in) / 1048576.0 / nullif(sum(dur_ms) / 1000.0, 0), 1) as mib_per_s " +
+"from runs where how = 'ran' group by node, kind order by busy_ms desc",
+        "slowest" => return "select key, node, dur_ms, rows_in, rows_out, peak_mem_bytes from runs " +
+"where run_id = $1 and how = 'ran' order by dur_ms desc limit 15",
+        // The recursive-CTE form for a page; `critical_path` below is the
+        // same computation in pure Lina and is the version tests pin.
+        "critical-path" => return "with recursive walk(key, path_ms) as (" +
+"select key, dur_ms from runs where run_id = $1 and how = 'ran' " +
+"union all " +
+"select p.key, p.dur_ms + w.path_ms " +
+"from walk w join runs r on r.key = w.key and r.run_id = $1 and r.how = 'ran', " +
+"unnest(r.deps) as u(dep) " +
+"join runs p on p.key = u.dep and p.run_id = $1 and p.how = 'ran') " +
+"select key, max(path_ms) as path_ms from walk group by key order by path_ms desc limit 20",
+        _ => return "",
+    }
+}
+
+// ── pure Lina over the rows themselves ──────────────────────────────
+
+struct HitRate { keys: int, ran: int, reused: int, pct: float }
+
+/// How much of one run did not have to run: the hit-rate query as a pure
+/// function over its rows.
+fn hit_rate(rows: [Value]) -> HitRate {
+    let h = HitRate { keys = 0, ran = 0, reused = 0, pct = 0.0 };
+    for r in rows {
+        let how = r.get("how").str_or("");
+        h.keys += 1;
+        if how == "ran" { h.ran += 1; }
+        if how == "verified" || how == "constructed" || how == "shared" { h.reused += 1; }
+    }
+    if h.keys > 0 {
+        h.pct = (1000.0 * h.reused.to_float() / h.keys.to_float()).round() / 10.0;
+    }
+    return h;
+}
+
+/// The rows of one run, in file order.
+fn run_rows(rows: [Value], run_id: str) -> [Value] {
+    let out: [Value] = [];
+    for r in rows {
+        if r.get("run_id").str_or("") == run_id { out.push(r); }
+    }
+    return out;
+}
+
+/// dur_ms(key) + the longest dep chain below it, memoized. A dep that names
+/// no row in the set adds nothing; a cycle is cut where it would revisit.
+fn path_sum(key: str, by_key: {Value}, memo: {int}, stack: {bool}) -> int {
+    if key in memo { return memo[key]!; }
+    if !(key in by_key) || (key in stack) { return 0; }
+    stack[key] = true;
+    let row = by_key[key]!;
+    let best = 0;
+    match row.get("deps").as_array() {
+        null => {},
+        deps => {
+            for d in deps! {
+                let s = path_sum(d.str_or(""), by_key, memo, stack);
+                if s > best { best = s; }
+            }
+        },
+    }
+    let total = row.get("dur_ms").int_or(0) + best;
+    memo[key] = total;
+    return total;
+}
+
+/// The keys of the longest-duration dependency chain through `deps`, from
+/// the key whose total is largest down to a leaf.
+fn critical_path(rows: [Value]) -> [str] {
+    let by_key: {Value} = dict::new();
+    let memo: {int} = dict::new();
+    for r in rows {
+        by_key[r.get("key").str_or("")] = r;
+    }
+    let best_key = "";
+    let best = 0;
+    for r in rows {
+        let key = r.get("key").str_or("");
+        let s = path_sum(key, by_key, memo, dict::new());
+        if s > best {
+            best = s;
+            best_key = key;
+        }
+    }
+    let chain: [str] = [];
+    let cur = best_key;
+    while cur != "" && (cur in by_key) {
+        chain.push(cur);
+        let row = by_key[cur]!;
+        let next = "";
+        let next_best = 0;
+        match row.get("deps").as_array() {
+            null => {},
+            deps => {
+                for d in deps! {
+                    let k = d.str_or("");
+                    if !(k in by_key) { continue; }
+                    let s = path_sum(k, by_key, memo, dict::new());
+                    if s > next_best {
+                        next_best = s;
+                        next = k;
+                    }
+                }
+            },
+        }
+        cur = next;
+    }
+    return chain;
+}
+
+// ── the shell ───────────────────────────────────────────────────────
+
+fn opt(args: [str], name: str, dflt: str) -> str {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1]; } }
+    return dflt;
+}
+
+/// One word of a SQL literal.
+fn sql_quote(s: str) -> str {
+    return "'" + s.replace("'", "''") + "'";
+}
+
+/// The telemetry rows of a runs.ndjson file: the lines that start with `{`.
+/// A `#` line is a comment a fixture may carry; the engine's own file never
+/// has one, and a query run through `memex-df` gets a copy without them.
+fn read_runs(path: str) -> [Value] {
+    let rows: [Value] = [];
+    for line in (fs::read(path) absolve |_| "").lines() {
+        let l = line.trim();
+        if !l.starts_with("{") { continue; }
+        let v = parse::from_json(l) absolve |_| Value::Null;
+        if v != Value::Null { rows.push(v); }
+    }
+    return rows;
+}
+
+fn usage() -> str {
+    return "df_trace: query run telemetry (runs.ndjson)\n" +
+"  df_trace <" + trace_names().join("|") + "> [--runs PATH] [--df BIN] [--run-id ID]\n" +
+"  --list            print the query names\n" +
+"  --df BIN          the memex-df binary ($DF works too); without one the\n" +
+"                    query's SQL is printed and the rows are not read";
+}
+
+fn main() {
+    let args = sys::args();
+    if args.contains("--list") {
+        for n in trace_names() { print(n); }
+        return;
+    }
+    if args.len() == 0 || args.contains("--help") || args.contains("-h") {
+        print(usage());
+        return;
+    }
+    let name = args[0];
+    let sql = trace_sql(name);
+    if sql == "" {
+        sys::eprint(f"df_trace: unknown query '{name}' (one of {trace_names().join(", ")})");
+        sys::exit(2);
+    }
+    let run_id = opt(args, "--run-id", "");
+    if sql.contains("$1") {
+        if run_id == "" {
+            sys::eprint(f"df_trace: '{name}' wants --run-id");
+            sys::exit(2);
+        }
+        sql = sql.replace("$1", sql_quote(run_id));
+    }
+    if args.contains("--sql") {
+        print(sql);
+        return;
+    }
+    let runs_path = opt(args, "--runs", "runs.ndjson");
+    let df = opt(args, "--df", sys::env("DF") ?? "");
+    if df == "" {
+        print("no memex-df binary");
+        return;
+    }
+    // A `#` comment header is legal in a fixture file, not in the table the
+    // engine reads: hand it a copy with only the rows.
+    let clean = (fs::read(runs_path) absolve |_| "").lines().filter(|l| l.trim().starts_with("{")).join("\n") + "\n";
+    let tmp = runs_path + ".stripped";
+    fs::write(tmp, clean) absolve |e| {
+        sys::eprint(f"df_trace: {tmp}: {e}");
+        sys::exit(1);
+    };
+    let out = process::run(df, ["sql", "--table", "runs=" + tmp, "--sql", sql]) absolve |e| {
+        sys::eprint(f"df_trace: {e}");
+        sys::exit(1);
+        ""
+    };
+    print(out);
+}
+
+main();

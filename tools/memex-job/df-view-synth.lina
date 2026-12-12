@@ -1,0 +1,1581 @@
+/// tools/memex-job/df-view-synth.lina — a stand-in `memex-df` backend for
+/// `df:` views: it speaks the wave-1 command shapes on a synthetic view so
+/// the viewport work does not wait on the real engine.
+///
+///     info   --file synth:<rows>[:<plus>]
+///     window --file synth:<rows>[:<plus>] --offset O --limit K
+///     ask    --file synth:<rows>[:<plus>] --q TEXT
+///     --self-test
+///
+/// A `synth:N` file is N rows of the closed-form demo table in
+/// host/streamtab/src/synth.rs (`id,city,qty,price,day`); `synth:N:P` is
+/// that table with P rows prepended (row r reads as synth row r+P), which
+/// lets a manifest update point at a changed table.
+///
+/// `ask` reads the same question lines host/streamtab/src/query.rs takes
+/// and answers without walking every row: `id` comparisons cut [0,N) into
+/// segments where each `id` atom is constant, and every other column's
+/// value repeats on a period (city 8,000; qty 1,000; price 100,000;
+/// day 365), so a segment folds from one period plus its head and tail.
+/// A text comparison on `id` has no period — the rows are walked, which
+/// only a pathological question needs. `id` inside an aggregate or a
+/// group-by is affine in the row, so mid-segments fold it by formula and
+/// group keys enumerate the (bounded) match list.
+
+use std::bytes;
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+use std::sys;
+use std::time;
+
+const HEADER: [str] = ["id", "city", "qty", "price", "day"];
+const CITIES: [str] = ["Oslo", "Lima", "Pune", "Kyiv", "Baku", "Rome", "Cairo", "Quito"];
+const MONTH_DAYS: [int] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const BATCH_ROWS = 4096;
+const MAX_GROUPS = 100000;
+
+fn jint(x: int) -> Value { Value::Number(x.to_float()) }
+fn jnum(x: float) -> Value { Value::Number(x) }
+fn jstr(s: str) -> Value { Value::String(s) }
+fn json(v: Value) -> str { parse::to_json(v) absolve |_| "null" }
+fn jnum_opt(v: float?) -> Value {
+    match v {
+        null => Value::Null,
+        x => jnum(x!),
+    }
+}
+fn err_json(msg: str) -> str {
+    let d: {Value} = dict::new();
+    d["kind"] = jstr("error");
+    d["msg"] = jstr(msg);
+    json(Value::Object(d))
+}
+
+fn pad2(x: int) -> str { if x < 10 { "0" + f"{x}" } else { f"{x}" } }
+
+// ── the view ────────────────────────────────────────────────────────────────
+
+/// `synth:<rows>[:<plus>]` — row r reads the synthetic row r + plus.
+struct View { rows: int, plus: int }
+
+fn view_of(file: str) -> View! {
+    let m = regex::captures("synth:(\\d+)(?::(\\d+))?$", file) absolve |_| [];
+    if m.len() < 2 {
+        raise t"a synth view file is synth:<rows>[:<plus>], got `{file}`";
+    }
+    View { rows: m[1].to_int() ?? 0, plus: (if m.len() > 2 { m[2] } else { "0" }).to_int() ?? 0 }
+}
+
+// ── the closed-form cells (host/streamtab/src/synth.rs) ────────────────────
+
+fn qty_at(re: int) -> int { 37 * re % 1000 }
+
+fn price_cents_at(re: int) -> int { 7919 * re % 100000 }
+
+fn city_at(re: int) -> str { CITIES[(7 * re + re div 1000) % 8] }
+
+fn day_at(re: int) -> str {
+    let d = re % 365;
+    let m = 0;
+    while d >= MONTH_DAYS[m] {
+        d -= MONTH_DAYS[m];
+        m += 1;
+    }
+    f"2026-{pad2(m + 1)}-{pad2(d + 1)}"
+}
+
+/// The text of column `col` at synthetic row `re`.
+fn cell_text(col: int, re: int) -> str {
+    match col {
+        0 => f"{re}",
+        1 => city_at(re),
+        2 => f"{qty_at(re)}",
+        3 => {
+            let c = price_cents_at(re);
+            f"{c div 100}.{pad2(c % 100)}"
+        },
+        _ => day_at(re),
+    }
+}
+
+/// The number a numeric parse reads from the cell, or null (text columns).
+fn cell_num(col: int, re: int) -> float? {
+    match col {
+        0 => re.to_float(),
+        1 => null,
+        2 => (qty_at(re)).to_float(),
+        3 => (price_cents_at(re)).to_float() / 100.0,
+        _ => null,
+    }
+}
+
+fn digits(x: int) -> int {
+    if x < 10 { return 1; }
+    let d = 1;
+    let p = 10;
+    while p <= x {
+        d += 1;
+        p *= 10;
+    }
+    d
+}
+
+/// Each column's value period in rows (`id` is affine, not periodic).
+fn col_period(col: int) -> int {
+    match col {
+        1 => 8000,
+        2 => 1000,
+        3 => 100000,
+        4 => 365,
+        _ => 1,
+    }
+}
+
+// ── info ────────────────────────────────────────────────────────────────────
+
+/// The CSV bytes `memex-df gen` would write for the view, closed form.
+fn csv_bytes(v: View) -> int {
+    // "id,city,qty,price,day\n" + per row: digits(re) + citylen + qtydigits
+    // + (digits(c/100) + 3) + 10 + 5 separators.
+    let n = v.rows;
+    let total = 20 + n * 18;
+    total += digit_sum(v.plus, v.plus + n);
+    total += period_sum(8000, v.plus, n, |r| city_at(r).len());
+    total += period_sum(1000, v.plus, n, |r| digits(qty_at(r)));
+    total += period_sum(100000, v.plus, n, |r| digits(price_cents_at(r) div 100));
+    total
+}
+
+/// Sum of digits(r) over r in [a, b).
+fn digit_sum(a: int, b: int) -> int { digit_prefix(b) - digit_prefix(a) }
+
+/// Sum of digits(r) over r in [0, x).
+fn digit_prefix(x: int) -> int {
+    if x <= 0 { return 0; }
+    // r = 0 costs 1 digit; then d digits for r in [10^(d-1), min(10^d, x)).
+    let total = 1;
+    let d = 1;
+    let lo = 1;
+    while lo < x {
+        let hi = lo * 10;
+        total += d * (hi.min(x) - lo);
+        d += 1;
+        lo = hi;
+    }
+    total
+}
+
+/// Sum of f(residue) for residues (plus..plus+n) mod p: n/p full cycles of
+/// the whole residue set plus the remainder starting at plus mod p.
+fn period_sum(p: int, plus: int, n: int, f: (int) -> int) -> int {
+    if n <= 0 { return 0; }
+    let pref: [int] = [0];
+    let acc = 0;
+    for m in 0..p {
+        acc += f(m);
+        pref.push(acc);
+    }
+    let full = acc;
+    let q = n div p;
+    let rem = n % p;
+    let s = plus % p;
+    let tail = if s + rem <= p {
+        pref[s + rem] - pref[s]
+    } else {
+        (pref[p] - pref[s]) + pref[(s + rem) % p]
+    };
+    q * full + tail
+}
+
+fn info_json(v: View) -> str {
+    let cols: [Value] = [
+        Value::Object({ name: jstr("id"), "type": jstr("UInt64"), kind: jstr("num") }),
+        Value::Object({ name: jstr("city"), "type": jstr("Utf8"), kind: jstr("text") }),
+        Value::Object({ name: jstr("qty"), "type": jstr("UInt64"), kind: jstr("num") }),
+        Value::Object({ name: jstr("price"), "type": jstr("Float64"), kind: jstr("num") }),
+        Value::Object({ name: jstr("day"), "type": jstr("Date32"), kind: jstr("text") }),
+    ];
+    let d: {Value} = dict::new();
+    d["rows"] = jint(v.rows);
+    d["batches"] = jint((v.rows + BATCH_ROWS - 1) div BATCH_ROWS);
+    d["batch_rows"] = jint(BATCH_ROWS);
+    d["bytes"] = jint(csv_bytes(v));
+    d["columns"] = Value::Array(cols);
+    json(Value::Object(d))
+}
+
+fn cmd_info(v: View) {
+    print(info_json(v));
+}
+
+// ── window ──────────────────────────────────────────────────────────────────
+
+fn window_json(v: View, offset: int, limit: int) -> str {
+    let first = (0).max(offset.min(v.rows));
+    let last = v.rows.min(first + (0).max(limit));
+    let rows: [Value] = [];
+    for r in first..last {
+        let cells: [Value] = [];
+        for c in 0..5 {
+            cells.push(jstr(cell_text(c, r + v.plus)));
+        }
+        rows.push(Value::Array(cells));
+    }
+    let d: {Value} = dict::new();
+    d["offset"] = jint(first);
+    d["total"] = jint(v.rows);
+    d["rows"] = Value::Array(rows);
+    json(Value::Object(d))
+}
+
+fn cmd_window(v: View, offset: int, limit: int) {
+    print(window_json(v, offset, limit));
+}
+
+// ── the question grammar (host/streamtab/src/query.rs) ─────────────────────
+
+enum Tok {
+    Word { w: str },
+    Num { n: float },
+    Str { s: str },
+    Op { o: str },
+}
+
+fn tok_show(t: Tok) -> str {
+    match t {
+        Tok::Word { w } => w,
+        Tok::Num { n } => f"{n}",
+        Tok::Str { s } => f"\"{s}\"",
+        Tok::Op { o } => o,
+    }
+}
+
+/// `1,234` groups digits only in a value position (right after `<`, `>`,
+/// `=` or their unicode twins), never in a list of aggregates or columns.
+fn lex_num_ctx(b: [str], start: int) -> bool {
+    let before = "";
+    let i = start - 1;
+    while i >= 0 && before.len() < 2 {
+        if b[i] != " " && b[i] != "\t" && b[i] != "\n" && b[i] != "\r" {
+            before = b[i] + before;
+        }
+        i -= 1;
+    }
+    for o in ["<", ">", "=", "≤", "≥", "≠"] {
+        if before.ends_with(o) { return true; }
+    }
+    false
+}
+
+fn is_numish(c: str) -> bool {
+    let o = c.ord() ?? 0;
+    o >= 48 && o <= 57
+}
+
+fn is_wordish(c: str) -> bool {
+    if c == "_" { return true; }
+    let o = c.ord() ?? 0;
+    (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || o > 127
+}
+
+fn lex(text: str) -> [Tok]! {
+    let b = text.chars();
+    let out: [Tok] = [];
+    let i = 0;
+    let n = b.len();
+    while i < n {
+        let c = b[i];
+        if c == " " || c == "\t" || c == "\n" || c == "\r" {
+            i += 1;
+        } else if c == "\"" || c == "'" || c == "`" {
+            let q = c;
+            let j = i + 1;
+            let t = "";
+            while j < n && b[j] != q {
+                t += b[j];
+                j += 1;
+            }
+            if j >= n {
+                raise "a quote is not closed";
+            }
+            // a backquoted name is a column word, the others are text
+            out.push(if q == "`" { Tok::Word { w: t } } else { Tok::Str { s: t } });
+            i = j + 1;
+        } else if is_numish(c) || (c == "-" && i + 1 < n && (is_numish(b[i + 1]) || b[i + 1] == ".")) || (c == "." && i + 1 < n && is_numish(b[i + 1])) {
+            let j = i + 1;
+            while j < n && (is_numish(b[j]) || b[j] == "." || b[j] == "e" || b[j] == "E" || b[j] == "_" || (b[j] == "," && j + 1 < n && is_numish(b[j + 1]) && lex_num_ctx(b, i))) {
+                if (b[j] == "e" || b[j] == "E") && j + 1 < n && (b[j + 1] == "-" || b[j + 1] == "+") {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if j < n && (b[j] == "-" || b[j] == ":") && j + 1 < n && is_numish(b[j + 1]) {
+                // a date or a time: text, compared in byte order
+                while j < n && (is_wordish(b[j]) || b[j] == "-" || b[j] == ":" || b[j] == "." || b[j] == "+") {
+                    j += 1;
+                }
+                out.push(Tok::Str { s: b.slice(i, j).join("") });
+                i = j;
+                continue;
+            }
+            let lit = b.slice(i, j).join("").replace("_", "").replace(",", "");
+            let num = lit.to_float() ?? { raise t"`{b.slice(i, j).join("")}` is not a number"; };
+            out.push(Tok::Num { n: num });
+            i = j;
+        } else if is_wordish(c) {
+            let j = i + 1;
+            while j < n && (is_wordish(b[j]) || (b[j] == "-" && j + 1 < n && is_wordish(b[j + 1]))) {
+                j += 1;
+            }
+            out.push(Tok::Word { w: b.slice(i, j).join("") });
+            i = j;
+        } else {
+            let two = b.slice(i, (i + 2).min(n)).join("");
+            let o2 = match two {
+                "<=" => "<=",
+                ">=" => ">=",
+                "==" => "==",
+                "!=" => "!=",
+                "<>" => "!=",
+                _ => "",
+            };
+            if o2 != "" {
+                i += 2;
+                out.push(Tok::Op { o: o2 });
+                continue;
+            }
+            i += 1;
+            let o = match c {
+                "<" => "<",
+                ">" => ">",
+                "=" => "==",
+                "(" => "(",
+                ")" => ")",
+                "," => ",",
+                "≤" => "<=",
+                "≥" => ">=",
+                "≠" => "!=",
+                _ => { raise t"did not expect `{c}`"; },
+            };
+            out.push(Tok::Op { o });
+        }
+    }
+    out
+}
+
+enum Pred {
+    Cmp { col: int, op: str, num: float, is_num: bool, text: str },
+    And { a: Pred, b: Pred },
+    Or { a: Pred, b: Pred },
+    Not { a: Pred },
+}
+
+enum Agg {
+    Count,
+    CountOf { c: int },
+    Sum { c: int },
+    Mean { c: int },
+    Min { c: int },
+    Max { c: int },
+}
+
+fn agg_col(a: Agg) -> int {
+    match a {
+        Agg::Count => -1,
+        Agg::CountOf { c } => c,
+        Agg::Sum { c } => c,
+        Agg::Mean { c } => c,
+        Agg::Min { c } => c,
+        Agg::Max { c } => c,
+    }
+}
+
+fn agg_name(a: Agg) -> str {
+    match a {
+        Agg::Count => "count",
+        Agg::CountOf { c } => f"count({HEADER[c]})",
+        Agg::Sum { c } => f"sum({HEADER[c]})",
+        Agg::Mean { c } => f"mean({HEADER[c]})",
+        Agg::Min { c } => f"min({HEADER[c]})",
+        Agg::Max { c } => f"max({HEADER[c]})",
+    }
+}
+
+struct Query {
+    filter: Pred?,
+    aggs: [Agg],
+    group_by: [int],
+    select: [int]?,
+    offset: int,
+    limit: int,
+}
+
+/// A column by name: exact, then without case, then a header's first word
+/// (`qty` finds `qty kg` and `qty (kg)`).
+fn resolve(name: str) -> int? {
+    for i in 0..HEADER.len() {
+        if HEADER[i] == name { return i; }
+    }
+    for i in 0..HEADER.len() {
+        if HEADER[i].to_lower() == name.to_lower() { return i; }
+    }
+    for i in 0..HEADER.len() {
+        let first = HEADER[i].split(" ")[0].split("(")[0].split("[")[0];
+        if first.to_lower() == name.to_lower() { return i; }
+    }
+    null
+}
+
+struct Parser {
+    toks: [Tok],
+    i: int,
+}
+
+impl Parser {
+    fn peek(self) -> Tok? {
+        if self.i < self.toks.len() { self.toks[self.i] } else { null }
+    }
+
+    fn word_is(self, w: str) -> bool {
+        match self.peek() {
+            Tok::Word { w: x } => x.to_lower() == w,
+            _ => false,
+        }
+    }
+
+    fn op_is(self, o: str) -> bool {
+        match self.peek() {
+            Tok::Op { o: x } => x == o,
+            _ => false,
+        }
+    }
+
+    fn eat_op(self, o: str) -> ()! {
+        if self.op_is(o) {
+            self.i += 1;
+            return;
+        }
+        raise t"expected `{o}`";
+    }
+
+    fn col(self) -> int! {
+        match self.peek() {
+            Tok::Word { w } => {
+                self.i += 1;
+                match resolve(w) {
+                    null => { raise t"no column `{w}` (columns: {HEADER.join(", ")})"; },
+                    c => c!,
+                }
+            },
+            null => { raise "expected a column name"; },
+            t => { raise t"expected a column name, got `{tok_show(t!)}`"; },
+        }
+    }
+
+    fn ask(self) -> Query! {
+        let q = Query { filter: null, aggs: [], group_by: [], select: null, offset: 0, limit: 50 };
+        let next_paren = self.toks.len() > self.i + 1 && match self.toks[self.i + 1] { Tok::Op { o } => o == "(", _ => false };
+        if self.word_is("rows") || self.word_is("all") {
+            self.i += 1;
+        } else if self.word_is("count") && !next_paren {
+            self.i += 1;
+            q.aggs.push(Agg::Count);
+        } else {
+            // aggregates or a column list
+            let cols: [int] = [];
+            while true {
+                match self.peek() {
+                    Tok::Word { w } => {
+                        let f = w.to_lower();
+                        let op_paren = self.toks.len() > self.i + 1 && match self.toks[self.i + 1] { Tok::Op { o } => o == "(", _ => false };
+                        if op_paren && ["sum", "mean", "avg", "min", "max", "count"].contains(f) {
+                            self.i += 2;
+                            if f == "count" && self.op_is(")") {
+                                q.aggs.push(Agg::Count);
+                            } else {
+                                let c = self.col()?;
+                                q.aggs.push(match f {
+                                    "sum" => Agg::Sum { c },
+                                    "mean" => Agg::Mean { c },
+                                    "avg" => Agg::Mean { c },
+                                    "min" => Agg::Min { c },
+                                    "max" => Agg::Max { c },
+                                    _ => Agg::CountOf { c },
+                                });
+                            }
+                            self.eat_op(")")?;
+                        } else if f == "count" && resolve("count") == null {
+                            self.i += 1;
+                            q.aggs.push(Agg::Count);
+                        } else {
+                            cols.push(self.col()?);
+                        }
+                    },
+                    _ => { raise "expected an aggregate like sum(col), a column, or `count`"; },
+                }
+                if self.op_is(",") {
+                    self.i += 1;
+                    continue;
+                }
+                break;
+            }
+            if q.aggs.len() > 0 && cols.len() > 0 {
+                raise "mix of aggregates and plain columns: put the columns after `by`";
+            }
+            if cols.len() > 0 {
+                q.select = cols;
+            }
+        }
+        if self.word_is("where") {
+            self.i += 1;
+            q.filter = self.parse_or()?;
+        }
+        if self.word_is("by") {
+            self.i += 1;
+            if q.aggs.len() == 0 {
+                raise "`by` needs an aggregate before it, like sum(qty) by city";
+            }
+            while true {
+                q.group_by.push(self.col()?);
+                if self.op_is(",") {
+                    self.i += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        // `where` may also follow `by`
+        if q.filter == null && self.word_is("where") {
+            self.i += 1;
+            q.filter = self.parse_or()?;
+        }
+        if q.aggs.len() == 0 && q.select != null && q.filter == null {
+            raise "a column list needs `where …` (or ask sum(col), count, …)";
+        }
+        q
+    }
+
+    fn parse_or(self) -> Pred! {
+        let a = self.parse_and()?;
+        while self.word_is("or") {
+            self.i += 1;
+            let b = self.parse_and()?;
+            a = Pred::Or { a, b };
+        }
+        a
+    }
+
+    #[scans]
+    fn parse_and(self) -> Pred! {
+        let a = self.unary()?;
+        while self.word_is("and") {
+            self.i += 1;
+            let b = self.unary()?;
+            a = Pred::And { a, b };
+        }
+        a
+    }
+
+    #[scans]
+    fn unary(self) -> Pred! {
+        if self.word_is("not") {
+            self.i += 1;
+            return Pred::Not { a: self.unary()? };
+        }
+        if self.op_is("(") {
+            self.i += 1;
+            let p = self.parse_or()?;
+            self.eat_op(")")?;
+            return p;
+        }
+        let c = self.col()?;
+        let op = match self.peek() {
+            Tok::Op { o } => {
+                if ["<", "<=", ">", ">=", "==", "!="].contains(o) { o } else { "" }
+            },
+            _ => "",
+        };
+        if op == "" {
+            raise t"expected a comparison after `{HEADER[c]}`";
+        }
+        self.i += 1;
+        match self.peek() {
+            Tok::Num { n } => {
+                self.i += 1;
+                Pred::Cmp { col: c, op, num: n, is_num: true, text: "" }
+            },
+            Tok::Str { s } => {
+                self.i += 1;
+                Pred::Cmp { col: c, op, num: 0.0, is_num: false, text: s }
+            },
+            Tok::Word { w } => {
+                self.i += 1;
+                Pred::Cmp { col: c, op, num: 0.0, is_num: false, text: w }
+            },
+            _ => { raise "expected a value to compare with"; },
+        }
+    }
+}
+
+fn parse_ask(text: str) -> Query! {
+    let p = Parser { toks: lex(text)?, i: 0 };
+    let q = p.ask()?;
+    if p.i < p.toks.len() {
+        raise t"did not expect `{tok_show(p.toks[p.i])}`";
+    }
+    q
+}
+
+// ── evaluation ──────────────────────────────────────────────────────────────
+
+/// op cell x: `o` is -1, 0 or 1.
+fn holds(op: str, o: int) -> bool {
+    match op {
+        "<" => o == -1,
+        "<=" => o != 1,
+        ">" => o == 1,
+        ">=" => o != -1,
+        "==" => o == 0,
+        "!=" => o != 0,
+        _ => false,
+    }
+}
+
+fn cmp_ord_f(v: float, x: float) -> int {
+    if v < x { -1 } else if v > x { 1 } else { 0 }
+}
+
+fn cmp_ord_s(v: str, x: str) -> int {
+    if v < x { -1 } else if v > x { 1 } else { 0 }
+}
+
+/// A non-`id` atom at synthetic row `re`.
+fn eval_atom(col: int, op: str, num: float, is_num: bool, text: str, re: int) -> bool {
+    if is_num {
+        match cell_num(col, re) {
+            null => op == "!=",
+            v => holds(op, cmp_ord_f(v!, num)),
+        }
+    } else {
+        holds(op, cmp_ord_s(cell_text(col, re), text))
+    }
+}
+
+/// An `id` atom at synthetic row `re` (the id is the row: monotone, so a
+/// numeric comparison is a range in row space).
+fn eval_id(op: str, num: float, is_num: bool, text: str, re: int) -> bool {
+    if is_num {
+        holds(op, cmp_ord_f(re.to_float(), num))
+    } else {
+        holds(op, cmp_ord_s(f"{re}", text))
+    }
+}
+
+/// The whole predicate at one row — the slow path, taken only when an `id`
+/// text comparison makes the row space aperiodic.
+fn eval_row(p: Pred, re: int) -> bool {
+    match p {
+        Pred::Cmp { col, op, num, is_num, text } => {
+            if col == 0 {
+                eval_id(op, num, is_num, text, re)
+            } else {
+                eval_atom(col, op, num, is_num, text, re)
+            }
+        },
+        Pred::And { a, b } => eval_row(a, re) && eval_row(b, re),
+        Pred::Or { a, b } => eval_row(a, re) || eval_row(b, re),
+        Pred::Not { a } => !eval_row(a, re),
+    }
+}
+
+/// "slow" when an `id` text comparison makes the table aperiodic, else "".
+fn id_boundary_check(p: Pred) -> str {
+    match p {
+        Pred::Cmp { col, op: _, num: _, is_num, text: _ } => if col == 0 && !is_num { "slow" } else { "" },
+        Pred::And { a, b } => { let x = id_boundary_check(a); if x != "" { x } else { id_boundary_check(b) } },
+        Pred::Or { a, b } => { let x = id_boundary_check(a); if x != "" { x } else { id_boundary_check(b) } },
+        Pred::Not { a } => id_boundary_check(a),
+    }
+}
+
+/// Every row where an `id` atom's truth can change, in row space (the id
+/// of row r is r + plus). `id == x` and `!=` cut a one-row segment; the
+/// range comparisons cut once.
+fn id_boundaries(p: Pred, plus: int, out: [float]) {
+    match p {
+        Pred::Cmp { col, op, num, is_num, text: _ } => {
+            if col != 0 || !is_num { return; }
+            let t = num - plus.to_float();
+            match op {
+                "<" => out.push(t.ceil()),
+                "<=" => out.push(t.floor() + 1.0),
+                ">" => out.push(t.floor() + 1.0),
+                ">=" => out.push(t.ceil()),
+                "==" => { if t == t.floor() { out.push(t); out.push(t + 1.0); } },
+                "!=" => { if t == t.floor() { out.push(t); out.push(t + 1.0); } },
+                _ => {},
+            }
+        },
+        Pred::And { a, b } => { id_boundaries(a, plus, out); id_boundaries(b, plus, out); },
+        Pred::Or { a, b } => { id_boundaries(a, plus, out); id_boundaries(b, plus, out); },
+        Pred::Not { a } => id_boundaries(a, plus, out),
+    }
+}
+
+/// The filter's row space folded to a residual: what is left of `p` inside
+/// a segment where every `id` atom is constant.
+enum Resid {
+    All,
+    None,
+    Sub { p: Pred },
+}
+
+fn resid(p: Pred, a: int, plus: int) -> Resid {
+    match p {
+        Pred::Cmp { col, op, num, is_num, text } => {
+            if col != 0 {
+                return Resid::Sub { p };
+            }
+            // `id` atoms are constant across the segment: sample its first row.
+            if eval_id(op, num, is_num, text, a + plus) { Resid::All } else { Resid::None }
+        },
+        Pred::And { a: pa, b: pb } => {
+            let x = resid(pa, a, plus);
+            let y = resid(pb, a, plus);
+            match x {
+                Resid::None => Resid::None,
+                Resid::All => y,
+                Resid::Sub { p: xp } => match y {
+                    Resid::None => Resid::None,
+                    Resid::All => x,
+                    Resid::Sub { p: yp } => Resid::Sub { p: Pred::And { a: xp, b: yp } },
+                },
+            }
+        },
+        Pred::Or { a: pa, b: pb } => {
+            let x = resid(pa, a, plus);
+            let y = resid(pb, a, plus);
+            match x {
+                Resid::All => Resid::All,
+                Resid::None => y,
+                Resid::Sub { p: xp } => match y {
+                    Resid::All => Resid::All,
+                    Resid::None => x,
+                    Resid::Sub { p: yp } => Resid::Sub { p: Pred::Or { a: xp, b: yp } },
+                },
+            }
+        },
+        Pred::Not { a: pa } => match resid(pa, a, plus) {
+            Resid::All => Resid::None,
+            Resid::None => Resid::All,
+            Resid::Sub { p: sp } => Resid::Sub { p: Pred::Not { a: sp } },
+        },
+    }
+}
+
+fn resid_eval(p: Pred, re: int) -> bool {
+    match p {
+        Pred::Cmp { col, op, num, is_num, text } => eval_atom(col, op, num, is_num, text, re),
+        Pred::And { a, b } => resid_eval(a, re) && resid_eval(b, re),
+        Pred::Or { a, b } => resid_eval(a, re) || resid_eval(b, re),
+        Pred::Not { a } => !resid_eval(a, re),
+    }
+}
+
+fn gcd(a: int, b: int) -> int {
+    let x = a;
+    let y = b;
+    while y != 0 {
+        let t = y;
+        y = x % y;
+        x = t;
+    }
+    x
+}
+
+fn lcm(a: int, b: int) -> int {
+    if a == 0 || b == 0 { 0 } else { (a div gcd(a, b)) * b }
+}
+
+/// The columns a predicate reads, into `out`.
+fn pred_cols(p: Pred, out: {bool}) {
+    match p {
+        Pred::Cmp { col, op: _, num: _, is_num: _, text: _ } => { out[f"{col}"] = true; },
+        Pred::And { a, b } => { pred_cols(a, out); pred_cols(b, out); },
+        Pred::Or { a, b } => { pred_cols(a, out); pred_cols(b, out); },
+        Pred::Not { a } => pred_cols(a, out),
+    }
+}
+
+fn mask_of(r: Resid, re: int) -> bool {
+    match r {
+        Resid::All => true,
+        Resid::None => false,
+        Resid::Sub { p } => resid_eval(p, re),
+    }
+}
+
+// ── segments and accumulators ───────────────────────────────────────────────
+
+/// The accumulators of one aggregate over matched rows, as query.rs' Acc.
+struct Acc { n: float, sum: float, min: float, max: float, cnt: float }
+
+fn acc0() -> Acc { Acc { n: 0.0, sum: 0.0, min: 1e308, max: -1e308, cnt: 0.0 } }
+
+/// Aggregate `q` over one matched row: `re` is the synthetic row every
+/// non-`id` column is evaluated at; `idv` is the row's real id (re = idv
+/// for walked rows, re = a period-0 residue for folded mid periods, where
+/// the id is corrected afterwards by formula).
+#[scans]
+fn acc_row(accs: [Acc], q: Query, re: int, idv: int) {
+    for i in 0..q.aggs.len() {
+        let a = q.aggs[i];
+        accs[i].cnt += 1.0;
+        let c = agg_col(a);
+        if c < 0 { continue; }
+        match if c == 0 { idv.to_float() } else { cell_num(c, re) ?? 0.0 / 0.0 } {
+            v => {
+                // `?? NaN` above keeps the match arm; NaN cells (text
+                // columns) do not count toward numeric aggregates.
+                if v.is_nan() { continue; }
+                accs[i].n += 1.0;
+                accs[i].sum += v;
+                if v < accs[i].min { accs[i].min = v; }
+                if v > accs[i].max { accs[i].max = v; }
+            },
+        }
+    }
+}
+
+/// A [a, b) row span cut at `p`-period alignment: head rows before the
+/// first aligned start, `k` full mid periods, tail rows to the end. When
+/// the span never crosses a full period boundary it is one short span
+/// (residues may wrap the ring).
+struct Seg { a: int, b: int, p: int, a_al: int, b_al: int, k: int, short: bool }
+
+fn seg_split(a: int, b: int, p: int) -> Seg {
+    let a_al = ((a + p - 1) div p) * p;
+    let b_al = (b div p) * p;
+    if a_al >= b_al {
+        return Seg { a, b, p, a_al: a, b_al: a, k: 0, short: true };
+    }
+    Seg { a, b, p, a_al, b_al, k: (b_al - a_al) div p, short: false }
+}
+
+/// The residues in [0, p) where the residual mask holds, sorted.
+fn mask_residues(res: Resid, p: int, plus: int) -> [int] {
+    let m: [int] = [];
+    for i in 0..p {
+        if mask_of(res, i + plus) { m.push(i); }
+    }
+    m
+}
+
+/// Matched rows in [a,b): region counts, no per-row walk in mid.
+fn seg_count(res: Resid, p: int, plus: int, a: int, b: int) -> int {
+    match res {
+        Resid::None => 0,
+        Resid::All => b - a,
+        Resid::Sub { p: _ } => {
+            let s = seg_split(a, b, p);
+            let n = 0;
+            if s.short {
+                for d in 0..(b - a) {
+                    if mask_of(res, (a % p + d) % p + plus) { n += 1; }
+                }
+                return n;
+            }
+            for d in 0..(s.a_al - a) {
+                if mask_of(res, (a % p + d) % p + plus) { n += 1; }
+            }
+            let ms = mask_residues(res, p, plus);
+            n += s.k * ms.len();
+            for d in 0..(b - s.b_al) {
+                if mask_of(res, d + plus) { n += 1; }
+            }
+            n
+        },
+    }
+}
+
+/// Append the matched rows of [a,b) whose global match index falls in
+/// [want0, want0 + want), where `seen` matched rows preceded this span.
+/// Returns the number emitted. `rows` gets cell texts, `ids` gets row ids.
+#[scans]
+fn seg_collect(res: Resid, p: int, plus: int, a: int, b: int, sel: [int], seen: int, want0: int, want: int, rows: [[str]], ids: [int]) -> int {
+    let emitted = 0;
+    let idx = seen;
+    let emit = |row: int| {
+        let cells: [str] = [];
+        for c in sel {
+            cells.push(cell_text(c, row + plus));
+        }
+        rows.push(cells);
+        ids.push(row);
+        emitted += 1;
+    };
+    let hit = |row: int| {
+        if idx >= want0 && rows.len() < want {
+            emit(row);
+        }
+        idx += 1;
+    };
+    let s = seg_split(a, b, p);
+    let head_len = if s.short { b - a } else { s.a_al - a };
+    for d in 0..head_len {
+        let m = (a % p + d) % p;
+        if mask_of(res, m + plus) { hit(a + d); }
+        if emitted >= want { return emitted; }
+    }
+    if !s.short && s.k > 0 {
+        let ms = mask_residues(res, p, plus);
+        if ms.len() > 0 {
+            for i in 0..s.k {
+                // skip whole periods before the wanted range
+                if idx + ms.len() <= want0 && rows.len() >= want {
+                    idx += ms.len();
+                    continue;
+                }
+                if idx + ms.len() <= want0 {
+                    idx += ms.len();
+                    continue;
+                }
+                for m in ms {
+                    hit(s.a_al + i * p + m);
+                    if emitted >= want { return emitted; }
+                }
+            }
+        }
+    }
+    if !s.short {
+        for d in 0..(b - s.b_al) {
+            if mask_of(res, d + plus) { hit(s.b_al + d); }
+            if emitted >= want { return emitted; }
+        }
+    }
+    emitted
+}
+
+// ── aggregation fold ────────────────────────────────────────────────────────
+
+/// One matched position into scalar or keyed accumulators. `re` evaluates
+/// non-`id` columns, `idv` is the row's real id.
+#[scans]
+fn acc_pos(scalar: [Acc], gkeys: [str], gidx: {int}, gaccs: [[Acc]], q: Query, re: int, idv: int) -> ()! {
+    if q.group_by.len() == 0 {
+        acc_row(scalar, q, re, idv);
+        return;
+    }
+    let parts: [str] = [];
+    for c in q.group_by {
+        parts.push(cell_text(c, re));
+    }
+    let key = parts.join("\u{1f}");
+    let idx = match gidx[key] {
+        null => {
+            if gkeys.len() >= MAX_GROUPS {
+                raise "more than 100000 distinct keys: group by fewer columns";
+            }
+            gkeys.push(key);
+            let fresh: [Acc] = [];
+            for _i in 0..q.aggs.len() { fresh.push(acc0()); }
+            gaccs.push(fresh);
+            gidx[key] = gkeys.len() - 1;
+            gkeys.len() - 1
+        },
+        x => x!,
+        };
+    acc_row(gaccs[idx], q, re, idv);
+}
+
+/// Add `k` mid-period copies of a period accumulator into `dst`, fixing
+/// `id` aggregates: ids rise by `p` per period, so the sum gains
+/// p·cnt·k(k-1)/2 and the max (k-1)·p over the period-0 fold.
+fn merge_scaled(dst: [Acc], src: [Acc], q: Query, k: int, p: int) {
+    if k <= 0 { return; }
+    let kf = k.to_float();
+    for i in 0..dst.len() {
+        dst[i].cnt += kf * src[i].cnt;
+        dst[i].n += kf * src[i].n;
+        dst[i].sum += kf * src[i].sum;
+        if src[i].n > 0.0 {
+            if src[i].min < dst[i].min { dst[i].min = src[i].min; }
+            if src[i].max > dst[i].max { dst[i].max = src[i].max; }
+        }
+        if agg_col(q.aggs[i]) == 0 && src[i].n > 0.0 {
+            dst[i].sum += p.to_float() * src[i].cnt * kf * (kf - 1.0) / 2.0;
+            let hi = src[i].max + (k - 1).to_float() * p.to_float();
+            if hi > dst[i].max { dst[i].max = hi; }
+        }
+    }
+}
+
+/// Fold one segment's aggregates. `idv` bases: head rows at a+d, mid
+/// residues at a_al+m (period 0 of mid), tail rows at b_al+d.
+#[scans]
+fn seg_fold(scalar: [Acc], gkeys: [str], gidx: {int}, gaccs: [[Acc]], q: Query, res: Resid, p: int, plus: int, a: int, b: int) -> int! {
+    match res {
+        Resid::None => 0,
+        _ => {
+            let s = seg_split(a, b, p);
+            let matched = 0;
+            let head_len = if s.short { b - a } else { s.a_al - a };
+            for d in 0..head_len {
+                let m = (a % p + d) % p;
+                if mask_of(res, m + plus) {
+                    matched += 1;
+                    acc_pos(scalar, gkeys, gidx, gaccs, q, m + plus, a + d + plus)?;
+                }
+            }
+            if !s.short && s.k > 0 {
+                // one period, folded
+                let sp: [Acc] = [];
+                for _i in 0..q.aggs.len() { sp.push(acc0()); }
+                let gkp: [str] = [];
+                let gip: {int} = dict::new();
+                let gap: [[Acc]] = [];
+                let cnt_p = 0;
+                for m in 0..p {
+                    if mask_of(res, m + plus) {
+                        cnt_p += 1;
+                        acc_pos(sp, gkp, gip, gap, q, m + plus, s.a_al + m + plus)?;
+                    }
+                }
+                matched += s.k * cnt_p;
+                merge_scaled(scalar, sp, q, s.k, p);
+                // keyed mid contributions: fold new keys in residue order
+                for ki in 0..gkp.len() {
+                    let key = gkp[ki];
+                    let dst = match gidx[key] {
+                        null => {
+                            if gkeys.len() >= MAX_GROUPS {
+                                raise "more than 100000 distinct keys: group by fewer columns";
+                            }
+                            gkeys.push(key);
+                            let fresh: [Acc] = [];
+                            for _i in 0..q.aggs.len() { fresh.push(acc0()); }
+                            gaccs.push(fresh);
+                            gidx[key] = gkeys.len() - 1;
+                            gkeys.len() - 1
+                        },
+                        x => x!,
+                        };
+                    merge_scaled(gaccs[dst], gap[ki], q, s.k, p);
+                }
+            }
+            if !s.short {
+                for d in 0..(b - s.b_al) {
+                    if mask_of(res, d + plus) {
+                        matched += 1;
+                        acc_pos(scalar, gkeys, gidx, gaccs, q, d + plus, s.b_al + d + plus)?;
+                    }
+                }
+            }
+            matched
+        },
+    }
+}
+
+/// The period shared by a segment's residual mask and every column the
+/// answer reads (a non-`id` group column or aggregate column).
+#[scans]
+fn fold_period(q: Query, res: Resid) -> int {
+    let p = 1;
+    match res {
+        Resid::Sub { p: pred } => {
+            let cols: {bool} = dict::new();
+            pred_cols(pred, cols);
+            for k in cols.keys() {
+                p = lcm(p, col_period(k.to_int() ?? 0));
+            }
+        },
+        _ => {},
+    }
+    for a in q.aggs {
+        let c = agg_col(a);
+        if c > 0 { p = lcm(p, col_period(c)); }
+    }
+    for c in q.group_by {
+        if c > 0 { p = lcm(p, col_period(c)); }
+    }
+    p
+}
+
+/// [0, rows) cut at every `id`-atom boundary, as (a, b) pairs.
+fn segments(v: View, q: Query) -> [[int]] {
+    let cuts: [int] = [];
+    match q.filter {
+        null => {},
+        f => {
+            let fb: [float] = [];
+            id_boundaries(f!, v.plus, fb);
+            for x in fb {
+                let b = x.to_int();
+                if b > 0 && b < v.rows && !cuts.contains(b) { cuts.push(b); }
+            }
+        },
+    }
+    cuts = cuts.sorted();
+    let out: [[int]] = [];
+    let a = 0;
+    for b in cuts {
+        out.push([a, b]);
+        a = b;
+    }
+    out.push([a, v.rows]);
+    out
+}
+
+#[scans]
+fn finish_aggs(q: Query, accs: [Acc]) -> [Value] {
+    let out: [Value] = [];
+    for i in 0..q.aggs.len() {
+        let a = q.aggs[i];
+        let ac = accs[i];
+        out.push(match a {
+            Agg::Count => jnum(ac.cnt),
+            Agg::CountOf { c: _ } => jnum(ac.n),
+            Agg::Sum { c: _ } => jnum(ac.sum),
+            Agg::Mean { c: _ } => jnum_opt(if ac.n > 0.0 { ac.sum / ac.n } else { null }),
+            Agg::Min { c: _ } => jnum_opt(if ac.n > 0.0 { ac.min } else { null }),
+            Agg::Max { c: _ } => jnum_opt(if ac.n > 0.0 { ac.max } else { null }),
+        });
+    }
+    out
+}
+
+fn emit_scalars(q: Query, accs: [Acc], matched: int) -> Value {
+    let names: [Value] = [];
+    for a in q.aggs { names.push(jstr(agg_name(a))); }
+    let d: {Value} = dict::new();
+    d["kind"] = jstr("scalars");
+    d["names"] = Value::Array(names);
+    d["values"] = Value::Array(finish_aggs(q, accs));
+    d["matched"] = jint(matched);
+    Value::Object(d)
+}
+
+fn emit_groups(q: Query, gkeys: [str], gaccs: [[Acc]], matched: int) -> Value {
+    let by: [Value] = [];
+    for c in q.group_by { by.push(jstr(HEADER[c])); }
+    let names: [Value] = [];
+    for a in q.aggs { names.push(jstr(agg_name(a))); }
+    let keys: [Value] = [];
+    let vals: [Value] = [];
+    for i in 0..gkeys.len() {
+        let parts: [Value] = [];
+        for cell in gkeys[i].split("\u{1f}") {
+            parts.push(jstr(cell));
+        }
+        keys.push(Value::Array(parts));
+        vals.push(Value::Array(finish_aggs(q, gaccs[i])));
+    }
+    let d: {Value} = dict::new();
+    d["kind"] = jstr("groups");
+    d["by"] = Value::Array(by);
+    d["names"] = Value::Array(names);
+    d["keys"] = Value::Array(keys);
+    d["values"] = Value::Array(vals);
+    d["matched"] = jint(matched);
+    Value::Object(d)
+}
+
+fn emit_rows(_q: Query, sel: [int], rows: [[str]], ids: [int], matched: int) -> Value {
+    let cols: [Value] = [];
+    for c in sel { cols.push(jstr(HEADER[c])); }
+    let rj: [Value] = [];
+    for r in rows {
+        let cells: [Value] = [];
+        for cell in r { cells.push(jstr(cell)); }
+        rj.push(Value::Array(cells));
+    }
+    let ij: [Value] = [];
+    for i in ids { ij.push(jint(i)); }
+    let d: {Value} = dict::new();
+    d["kind"] = jstr("rows");
+    d["columns"] = Value::Array(cols);
+    d["rows"] = Value::Array(rj);
+    d["rowIds"] = Value::Array(ij);
+    d["matched"] = jint(matched);
+    Value::Object(d)
+}
+
+// ── ask entry points ────────────────────────────────────────────────────────
+
+/// The residual for a segment: All without a filter, else the folded tree.
+fn seg_resid(q: Query, a: int, plus: int) -> Resid {
+    match q.filter {
+        null => Resid::All,
+        f => resid(f!, a, plus),
+    }
+}
+
+fn ask_fast(v: View, q: Query) -> Value! {
+    let segs = segments(v, q);
+    if q.aggs.len() == 0 {
+        // row scan
+        let sel = match q.select { null => [0, 1, 2, 3, 4], s => s! };
+        let rows: [[str]] = [];
+        let ids: [int] = [];
+        let matched = 0;
+        let seen = 0;
+        for s in segs {
+            let res = seg_resid(q, s[0], v.plus);
+            let p = fold_period(q, res);
+            let cnt = seg_count(res, p, v.plus, s[0], s[1]);
+            if cnt > 0 && seen + cnt > q.offset && rows.len() < q.limit {
+                seg_collect(res, p, v.plus, s[0], s[1], sel, seen, q.offset, q.limit, rows, ids);
+            }
+            seen += cnt;
+            matched += cnt;
+        }
+        return emit_rows(q, sel, rows, ids, matched);
+    }
+    if q.group_by.contains(0) {
+        // `by id` keys per row: enumerate the (MAX_GROUPS-bounded) matches.
+        let matches: [[str]] = [];
+        let mids: [int] = [];
+        let matched = 0;
+        for s in segs {
+            let res = seg_resid(q, s[0], v.plus);
+            let p = fold_period(q, res);
+            matched += seg_count(res, p, v.plus, s[0], s[1]);
+        }
+        if matched > MAX_GROUPS {
+            return err_json_to("more than 100000 distinct keys: group by fewer columns");
+        }
+        for s in segs {
+            let res = seg_resid(q, s[0], v.plus);
+            let p = fold_period(q, res);
+            let seen = seg_collect(res, p, v.plus, s[0], s[1], q.group_by, 0, 0, matched, matches, mids);
+            let _ = seen;
+        }
+        let gkeys: [str] = [];
+        let gidx: {int} = dict::new();
+        let gaccs: [[Acc]] = [];
+        for i in 0..mids.len() {
+            let key = matches[i].join("\u{1f}");
+            let idx = match gidx[key] {
+                null => {
+                    gkeys.push(key);
+                    let fresh: [Acc] = [];
+                    for _j in 0..q.aggs.len() { fresh.push(acc0()); }
+                    gaccs.push(fresh);
+                    gidx[key] = gkeys.len() - 1;
+                    gkeys.len() - 1
+                },
+                x => x!,
+                };
+            acc_row(gaccs[idx], q, mids[i] + v.plus, mids[i] + v.plus);
+        }
+        return emit_groups(q, gkeys, gaccs, matched);
+    }
+    let scalar: [Acc] = [];
+    for _i in 0..q.aggs.len() { scalar.push(acc0()); }
+    let gkeys: [str] = [];
+    let gidx: {int} = dict::new();
+    let gaccs: [[Acc]] = [];
+    let matched = 0;
+    for s in segs {
+        let res = seg_resid(q, s[0], v.plus);
+        let p = fold_period(q, res);
+        matched += seg_fold(scalar, gkeys, gidx, gaccs, q, res, p, v.plus, s[0], s[1])?;
+    }
+    if q.group_by.len() > 0 {
+        return emit_groups(q, gkeys, gaccs, matched);
+    }
+    emit_scalars(q, scalar, matched)
+}
+
+fn err_json_to(msg: str) -> Value {
+    let d: {Value} = dict::new();
+    d["kind"] = jstr("error");
+    d["msg"] = jstr(msg);
+    Value::Object(d)
+}
+
+/// A text comparison on `id` makes the table aperiodic: walk every row.
+fn ask_slow(v: View, q: Query) -> Value! {
+    let scalar: [Acc] = [];
+    for _i in 0..q.aggs.len() { scalar.push(acc0()); }
+    let gkeys: [str] = [];
+    let gidx: {int} = dict::new();
+    let gaccs: [[Acc]] = [];
+    let sel = match q.select { null => [0, 1, 2, 3, 4], s => s! };
+    let rows: [[str]] = [];
+    let ids: [int] = [];
+    let matched = 0;
+    for r in 0..v.rows {
+        let ok = match q.filter {
+            null => true,
+            f => eval_row(f!, r + v.plus),
+        };
+        if !ok { continue; }
+        if q.aggs.len() == 0 {
+            if matched >= q.offset && rows.len() < q.limit {
+                let cells: [str] = [];
+                for c in sel { cells.push(cell_text(c, r + v.plus)); }
+                rows.push(cells);
+                ids.push(r);
+            }
+            matched += 1;
+            continue;
+        }
+        matched += 1;
+        if q.group_by.len() == 0 {
+            acc_row(scalar, q, r + v.plus, r + v.plus);
+            continue;
+        }
+        let parts: [str] = [];
+        for c in q.group_by { parts.push(cell_text(c, r + v.plus)); }
+        let key = parts.join("\u{1f}");
+        let idx = match gidx[key] {
+            null => {
+                if gkeys.len() >= MAX_GROUPS {
+                    raise "more than 100000 distinct keys: group by fewer columns";
+                }
+                gkeys.push(key);
+                let fresh: [Acc] = [];
+                for _i in 0..q.aggs.len() { fresh.push(acc0()); }
+                gaccs.push(fresh);
+                gidx[key] = gkeys.len() - 1;
+                gkeys.len() - 1
+            },
+            x => x!,
+            };
+        acc_row(gaccs[idx], q, r + v.plus, r + v.plus);
+    }
+    if q.aggs.len() == 0 {
+        return emit_rows(q, sel, rows, ids, matched);
+    }
+    if q.group_by.len() > 0 {
+        return emit_groups(q, gkeys, gaccs, matched);
+    }
+    emit_scalars(q, scalar, matched)
+}
+
+fn ask_answer(v: View, text: str) -> Value! {
+    let q = parse_ask(text)?;
+    let slow = match q.filter {
+        null => false,
+        f => id_boundary_check(f!) == "slow",
+    };
+    if slow { ask_slow(v, q) } else { ask_fast(v, q) }
+}
+
+fn ask_json(v: View, text: str) -> str {
+    json(ask_answer(v, text) absolve |e| err_json_to(f"{e}"))
+}
+
+fn cmd_ask(v: View, text: str) {
+    print(ask_json(v, text));
+}
+
+// ── serve: the same answers over loopback HTTP ──────────────────────────────
+// A companion that keeps the backend running asks `serve` once and reads
+// `/<action>` per request; a one-shot `lina run` costs the interpreter's
+// startup every time. `listening <url>` on stdout is the readiness line.
+
+/// `+`→space and `%XX`→byte, then UTF-8 (the `q` the page percent-encodes).
+fn view_url_decode(s: str) -> str {
+    let b = s.chars();
+    let raw: [int] = [];
+    let i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == "+" {
+            raw.push(32);
+        } else if c == "%" && i + 2 < b.len() && view_hex_val(b[i + 1]) >= 0 && view_hex_val(b[i + 2]) >= 0 {
+            raw.push(view_hex_val(b[i + 1]) * 16 + view_hex_val(b[i + 2]));
+            i += 2;
+        } else {
+            for n in bytes::from_utf8(c).to_list() { raw.push(n); }
+        }
+        i += 1;
+    }
+    bytes::to_utf8_lossy(bytes::from_list(raw) absolve |_| bytes::zeros(0))
+}
+
+fn view_hex_val(c: str) -> int {
+    let o = c.ord() ?? -1;
+    if o >= 48 && o <= 57 { return o - 48; }
+    if o >= 65 && o <= 70 { return o - 55; }
+    if o >= 97 && o <= 102 { return o - 87; }
+    -1
+}
+
+fn view_params(qs: str) -> {str} {
+    let out: {str} = dict::new();
+    if qs == "" { return out; }
+    for pair in qs.split("&") {
+        if pair == "" { continue; }
+        let kv = pair.split("=");
+        out[view_url_decode(kv[0])] = if kv.len() > 1 { view_url_decode(kv.slice(1, kv.len()).join("=")) } else { "" };
+    }
+    out
+}
+
+#[scans]
+fn view_answer(v: View, path: str, qs: str) -> str? {
+    if path == "/info" { return info_json(v); }
+    if path == "/window" {
+        let p = view_params(qs);
+        return window_json(v, (p["offset"] ?? "0").to_int() ?? 0, (p["limit"] ?? "50").to_int() ?? 50);
+    }
+    if path == "/ask" {
+        let p = view_params(qs);
+        return ask_json(v, p["q"] ?? "");
+    }
+    null
+}
+
+fn cmd_serve(v: View, port: int) -> ()! {
+    let l = http::listen(port)?;
+    print(f"listening {l.url}");
+    while true {
+        match http::accept(l, 1000) {
+            null => {},
+            q => {
+                let qq = q!;
+                if qq.method != "GET" {
+                    http::reply(qq, 405, err_json("GET"), "application/json", null) absolve |_| {};
+                } else {
+                    match view_answer(v, qq.path, qq.query) {
+                        null => {
+                            http::reply(qq, 404, err_json("no such view route"), "application/json", null) absolve |_| {};
+                        },
+                        b => {
+                            http::reply(qq, 200, b!, "application/json", null) absolve |_| {};
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+// ── self-test ───────────────────────────────────────────────────────────────
+
+fn expect(name: str, cond: bool, failed: {bool}) {
+    if !cond {
+        print(f"  FAIL {name}");
+        failed["x"] = true;
+    } else {
+        print(f"  ok {name}");
+    }
+}
+
+fn self_test() -> int {
+    let failed: {bool} = dict::new();
+    let v = View { rows: 1000000, plus: 0 };
+    expect("city(0)", city_at(0) == "Oslo", failed);
+    expect("city(1)", city_at(1) == "Quito", failed);
+    expect("city(1000)", city_at(1000) == "Lima", failed);
+    expect("qty(1)", qty_at(1) == 37, failed);
+    expect("price(1)", cell_text(3, 1) == "79.19", failed);
+    expect("day(0)", day_at(0) == "2026-01-01", failed);
+    expect("day(31)", day_at(31) == "2026-02-01", failed);
+    expect("day(364)", day_at(364) == "2026-12-31", failed);
+    // closed-form against a brute-force walk on a small view
+    let brute = 0;
+    for r in 0..10000 {
+        if qty_at(r) > 500 && city_at(r) == "Rome" { brute += 1; }
+    }
+    let q = parse_ask("count where qty > 500 and city == \"Rome\"") absolve |e| { print(f"parse: {e}"); Query { filter: null, aggs: [], group_by: [], select: null, offset: 0, limit: 50 } };
+    let res = seg_resid(q, 0, 0);
+    expect("fold period", fold_period(q, res) == 8000, failed);
+    let cnt = seg_count(res, 8000, 0, 0, 10000);
+    expect(f"count fold {cnt} == {brute}", cnt == brute, failed);
+    // agg fold vs brute
+    let bsum = 0;
+    let bn = 0;
+    for r in 0..20000 {
+        if qty_at(r) > 900 {
+            bsum += qty_at(r);
+            bn += 1;
+        }
+    }
+    let q2 = parse_ask("sum(qty), mean(qty) where qty > 900") absolve |_e| Query { filter: null, aggs: [], group_by: [], select: null, offset: 0, limit: 50 };
+    let scalar: [Acc] = [];
+    for _i in 0..q2.aggs.len() { scalar.push(acc0()); }
+    let gkeys: [str] = [];
+    let gidx: {int} = dict::new();
+    let gaccs: [[Acc]] = [];
+    let sres = seg_resid(q2, 0, 0);
+    let got = seg_fold(scalar, gkeys, gidx, gaccs, q2, sres, 1000, 0, 0, 20000) absolve |_e| -1;
+    expect("agg matched", got == bn, failed);
+    expect("agg sum", scalar[0].sum == bsum.to_float(), failed);
+    expect("agg mean", (scalar[1].sum / scalar[1].n) == (bsum.to_float() / bn.to_float()), failed);
+    // id boundaries
+    let q3 = parse_ask("count where id >= 100 and id < 300") absolve |_e| Query { filter: null, aggs: [], group_by: [], select: null, offset: 0, limit: 50 };
+    let m3 = 0;
+    for s in segments(v, q3) {
+        let r3 = seg_resid(q3, s[0], 0);
+        m3 += seg_count(r3, fold_period(q3, r3), 0, s[0], s[1]);
+    }
+    expect("id range count", m3 == 200, failed);
+    if failed.keys().len() > 0 { return 1; }
+    print("self-test: all checks passed");
+    0
+}
+
+// ── main ────────────────────────────────────────────────────────────────────
+
+const USAGE = "usage: df-view-synth info|window|ask|serve --file synth:<rows>[:<plus>] [--offset N] [--limit N] [--q TEXT] [--port N] | df-view-synth --self-test";
+
+fn main() {
+    let args = sys::args();
+    if args.contains("--self-test") {
+        sys::exit(self_test());
+    }
+    let cmd = if args.len() > 0 { args[0] } else { "" };
+    let file = "";
+    let offset = 0;
+    let limit = 50;
+    let qtext = "";
+    let port = 0;
+    let i = 1;
+    while i < args.len() {
+        let a = args[i];
+        if (a == "--file" || a == "--offset" || a == "--limit" || a == "--q" || a == "--port") && i + 1 < args.len() {
+            i += 1;
+            match a {
+                "--file" => { file = args[i]; },
+                "--offset" => { offset = args[i].to_int() ?? 0; },
+                "--limit" => { limit = args[i].to_int() ?? 50; },
+                "--port" => { port = args[i].to_int() ?? 0; },
+                _ => { qtext = args[i]; },
+            }
+        }
+        i += 1;
+    }
+    if file == "" {
+        sys::eprint(USAGE);
+        sys::exit(2);
+    }
+    let v = view_of(file) absolve |e| {
+        sys::eprint(f"df-view-synth: {e}");
+        sys::exit(2);
+        View { rows: 0, plus: 0 }
+    };
+    match cmd {
+        "info" => cmd_info(v),
+        "window" => cmd_window(v, offset, limit),
+        "ask" => cmd_ask(v, qtext),
+        "serve" => {
+            cmd_serve(v, port) absolve |e| {
+                sys::eprint(f"df-view-synth serve: {e}");
+                sys::exit(2);
+            };
+        },
+        _ => {
+            sys::eprint(USAGE);
+            sys::exit(2);
+        },
+    }
+}
+
+main();

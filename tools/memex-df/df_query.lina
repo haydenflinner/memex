@@ -1,0 +1,162 @@
+/// tools/memex-df/df_query.lina — authoring a query as a spec the cluster
+/// can hash, plan and cache.
+///
+/// SQL is the language between Lina and the engine, so the combinators
+/// below build SQL text instead of hiding it: a page author writes
+/// `scan/filter/group_by`, `to_sql` renders the text, and a later change
+/// of engine stays invisible behind the functions. `spec_json` renders
+/// the QuerySpec v1 wire form `memex-df plan` reads; `query_hash` names
+/// one spec by its content.
+///
+/// Pure Lina: no fs, no process, no http, no clock.
+
+use std::crypto;
+use std::parse;
+use std::parse::Value;
+use "../lib/json";
+
+/// A column of a declared schema.
+struct Col { name: str, ty: str }
+
+/// A table a query reads. `identity` is "content" (hash the bytes; the
+/// default for file://) or "stat" (trust the etag; the default for http
+/// and s3).
+struct Table { name: str, format: str, uris: [str], schema: [Col], partition_cols: [str], identity: str }
+
+/// A named query over a set of tables. `params` fills $1, $2, ... in the
+/// SQL in the order `bind` saw them. `as_of` is the value `now()` and
+/// `current_date` take; without it a plan that uses them is refused.
+/// `class` is "background" or "interactive"; `opts` is open text a
+/// caller and `memex-df` share, stored as flat `key, value` pairs
+/// (whole_below, slice_target, mem_mb, dataset, allow_volatile, output).
+struct Query { name: str, sql: str, params: [Value], tables: [Table], as_of: str, class: str, opts: [str] }
+
+/// A relation under construction; `to_sql` renders it to text.
+struct Rel { table: str, wheres: [str], cols: [str], groups: [str], aggs: [str], order: [str], limit: int }
+
+/// The identity a table gets when the author does not say: a URL object
+/// carries an etag the store computes, a file on disk is hashed by
+/// content.
+fn default_identity(uris: [str]) -> str {
+    for u in uris {
+        if !(u.starts_with("http://") || u.starts_with("https://") || u.starts_with("s3://")) { return "content"; }
+    }
+    "stat"
+}
+check default_identity(["file:///a/b.ndjson"]) == "content"
+check default_identity(["s3://bucket/x"]) == "stat"
+check default_identity(["https://host/x"]) == "stat"
+check default_identity(["s3://b/x", "file:///y"]) == "content"
+
+fn table_of(name: str, format: str, uris: [str]) -> Table {
+    Table { name, format, uris, schema: [], partition_cols: [], identity: default_identity(uris) }
+}
+fn ndjson(name: str, uris: [str]) -> Table { table_of(name, "ndjson", uris) }
+fn parquet(name: str, uris: [str]) -> Table { table_of(name, "parquet", uris) }
+fn csv(name: str, uris: [str]) -> Table { table_of(name, "csv", uris) }
+fn arrow(name: str, uris: [str]) -> Table { table_of(name, "arrow", uris) }
+fn with_schema(t: Table, cols: [Col]) -> Table { t.schema = cols; t }
+fn partitioned_by(t: Table, cols: [str]) -> Table { t.partition_cols = cols; t }
+fn with_identity(t: Table, id: str) -> Table { t.identity = id; t }
+
+/// A named SQL query with no tables yet; `from` declares what it reads.
+/// `opts` starts at the values a caller can rely on without setting
+/// anything.
+fn sql(name: str, text: str) -> Query {
+    Query { name, sql: text, params: [], tables: [], as_of: "", class: "background",
+            opts: ["whole_below", "268435456", "slice_target", "134217728", "mem_mb", "2048", "output", "arrow"] }
+}
+fn from(q: Query, t: Table) -> Query { q.tables.push(t); q }
+fn bind(q: Query, v: Value) -> Query { q.params.push(v); q }
+fn as_of(q: Query, iso: str) -> Query { q.as_of = iso; q }
+fn interactive(q: Query) -> Query { q.class = "interactive"; q }
+
+/// Run the query as one distributed stage over live Arrow Flight
+/// workers instead of the map-reduce or whole shapes — the shuffle
+/// streams in memory and DICE caches the one `df:dist:` result.
+fn distributed(q: Query) -> Query { opt(q, "mode", "distributed") }
+
+/// `opts` is flat `key, value` pairs; setting a key twice replaces it.
+fn opt(q: Query, k: str, v: str) -> Query {
+    for i in 0..(q.opts.len() ~/ 2) {
+        if q.opts[i * 2] == k { q.opts[i * 2 + 1] = v; return q; }
+    }
+    q.opts.push(k); q.opts.push(v); q
+}
+fn opt_of(q: Query, k: str) -> str {
+    for i in 0..(q.opts.len() ~/ 2) { if q.opts[i * 2] == k { return q.opts[i * 2 + 1]; } }
+    ""
+}
+check opt_of(sql("q", "select 1"), "slice_target") == "134217728"
+check opt_of(opt(sql("q", "s"), "output", "csv"), "output") == "csv"
+check opt(sql("q", "s"), "output", "csv").opts.len() == sql("q", "s").opts.len()
+check opt(sql("q", "s"), "new_key", "v").opts.len() == sql("q", "s").opts.len() + 2
+check bind(sql("q", "select $1"), Value::Number(7.0)).params.len() == 1
+
+/// The combinator start: scan a table's files.
+fn scan(t: Table) -> Rel { Rel { table: t.name, wheres: [], cols: [], groups: [], aggs: [], order: [], limit: 0 } }
+fn filter(r: Rel, pred: str) -> Rel { r.wheres.push(pred); r }
+fn select(r: Rel, cols: [str]) -> Rel { for c in cols { r.cols.push(c); } r }
+fn group_by(r: Rel, keys: [str]) -> Rel { for k in keys { r.groups.push(k); } r }
+fn agg(r: Rel, exprs: [str]) -> Rel { for e in exprs { r.aggs.push(e); } r }
+fn sort(r: Rel, keys: [str]) -> Rel { for k in keys { r.order.push(k); } r }
+fn limit(r: Rel, n: int) -> Rel { r.limit = n; r }
+
+/// Render the relation. A group_by or agg call switches the select list
+/// to keys plus aggregates; wheres join with `and`.
+fn to_sql(r: Rel) -> str {
+    let sel = if r.groups.len() > 0 || r.aggs.len() > 0 { (r.groups + r.aggs).join(", ") }
+              else if r.cols.len() > 0 { r.cols.join(", ") }
+              else { "*" };
+    let s = f"select {sel} from {r.table}";
+    if r.wheres.len() > 0 { s = s + " where " + r.wheres.join(" and "); }
+    if r.groups.len() > 0 { s = s + " group by " + r.groups.join(", "); }
+    if r.order.len() > 0 { s = s + " order by " + r.order.join(", "); }
+    if r.limit > 0 { s = s + f" limit {r.limit}"; }
+    s
+}
+check to_sql(scan(ndjson("logs", ["file:///l"]))) == "select * from logs"
+check to_sql(group_by(scan(ndjson("logs", [])), ["day"])) == "select day from logs group by day"
+check to_sql(limit(sort(select(filter(scan(ndjson("t", [])), "a > $1"), ["a", "b"]), ["a desc"]), 10))
+    == "select a, b from t where a > $1 order by a desc limit 10"
+
+/// Fold a built relation into a Query over the one table it scans.
+fn query_of(name: str, r: Rel, t: Table) -> Query { from(sql(name, to_sql(r)), t) }
+
+/// QuerySpec v1: the wire form `memex-df plan` reads. Keys sit in a
+/// fixed order so the rendered text is stable, and tables sort by name
+/// so the spec does not depend on declaration order.
+fn spec_json(q: Query) -> Value {
+    let order = q.tables.map(|t| t.name).sorted();
+    let tables: [Value] = [];
+    for tn in order {
+        let t = q.tables.find(|t| t.name == tn)!;
+        let schema: [Value] = [];
+        for c in t.schema { schema.push(Value::Object({ name: Value::String(c.name), type: Value::String(c.ty) })); }
+        let uris: [Value] = [];
+        for u in t.uris { uris.push(Value::String(u)); }
+        let pc: [Value] = [];
+        for c in t.partition_cols { pc.push(Value::String(c)); }
+        tables.push(Value::Object({
+            name: Value::String(t.name), format: Value::String(t.format), uris: Value::Array(uris),
+            schema: Value::Array(schema), partition_cols: Value::Array(pc), identity: Value::String(t.identity) }));
+    }
+    let opts: {Value} = dict::new();
+    for i in 0..(q.opts.len() ~/ 2) { opts[q.opts[i * 2]] = Value::String(q.opts[i * 2 + 1]); }
+    Value::Object({
+        v: Value::Number(1.0), name: Value::String(q.name), sql: Value::String(q.sql),
+        params: Value::Array(q.params), as_of: Value::String(q.as_of), class: Value::String(q.class),
+        tables: Value::Array(tables), opts: Value::Object(opts) })
+}
+check spec_json(sql("q", "select 1")).get("v").int_or(0) == 1
+check spec_json(sql("q", "select 1")).get("class").str_or("") == "background"
+check spec_json(from(sql("q", "select 1"), ndjson("b", ["file:///x"]))).get("tables").as_array()!.len() == 1
+
+/// The name of one spec: sha256 over the canonical text, written
+/// `sha256:<64hex>` in plan.json's `query` field.
+fn query_hash(q: Query) -> str {
+    crypto::sha256(json_line(spec_json(q), ["v", "name", "sql", "params", "as_of", "class", "tables", "opts"]))
+}
+check query_hash(sql("q", "select 1")) == query_hash(sql("q", "select 1"))
+check query_hash(sql("q", "select 1")) != query_hash(sql("q", "select 2"))
+check query_hash(bind(sql("q", "select $1"), Value::Number(0.0))) != query_hash(bind(sql("q", "select $1"), Value::Number(1.0)))

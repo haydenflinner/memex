@@ -1,0 +1,491 @@
+/// tools/memex-cluster/plan-targets.lina — build_targets rows as a spread plan.
+///
+///     tools/lina run tools/memex-cluster/plan-targets.lina -- [--kind K] [--needs-only caps] [--out PLAN.json] [TARGET…]
+///
+/// It reads the `build_targets` table of tools/memex-cli.memex, resolves each
+/// selected target's `file:`, `dir:`, `ts:` and `page:` inputs to the files
+/// they name, and writes the plan JSON `spread.lina` runs: name, want, and
+/// tasks of (key, cmd, deps, inputs, needs, outs). A target's `deps` name
+/// other targets, and they are added to the plan even when the filters would
+/// keep them out: a dependent is wrong without them. The need word `mimas`
+/// becomes `lina`, the capability word the cluster nodes carry since the
+/// rename. Specs a Lina tool cannot resolve alone (`crate:`, `crate-rs:`,
+/// `wasm-pkg:`, `tsgen-outputs:`) keep the target out of the plan with a
+/// warning, because a task with the wrong inputs would cache the wrong thing.
+
+use "../lib/json";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::sys;
+
+// ── the build_targets row ────────────────────────────────────────────
+
+struct BuildTarget {
+    name: str, kind: str, purity: str, cwd: str, lock: str, needs: str,
+    inputs: str, outputs: str, deps: str, cmd: str, summary: str,
+}
+
+/// RFC-4180 single-line CSV: quoted fields, `""` escapes.
+#[scans]
+fn parse_csv_line(line: str) -> [str] {
+    let chars = line.chars();
+    let n = chars.len();
+    let fields: [str] = [];
+    let cur: [str] = [];
+    let in_quotes = false;
+    let i = 0;
+    while i < n {
+        let ch = chars[i];
+        if in_quotes {
+            if ch == "\"" {
+                if i + 1 < n && chars[i + 1] == "\"" {
+                    cur.push("\"");
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == "\"" && cur.len() == 0 {
+            in_quotes = true;
+        } else if ch == "," {
+            fields.push(cur.join(""));
+            cur = [];
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    fields.push(cur.join(""));
+    return fields;
+}
+
+check parse_csv_line("a,\"b,c\",d") == ["a", "b,c", "d"];
+check parse_csv_line("a,\"b\"\"q\"\"\",d") == ["a", "b\"q\"", "d"];
+
+/// The body lines of the named ` ```data ` table of a .memex page.
+#[scans]
+fn extract_data_card(text: str, table: str) -> [str] {
+    let lines = text.lines();
+    let i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "```data" && i + 1 < lines.len() && lines[i + 1].trim() == table {
+            let body: [str] = [];
+            let j = i + 2;
+            while j < lines.len() && lines[j].trim() != "```" {
+                let row = lines[j].trim();
+                if row != "" { body.push(row); }
+                j += 1;
+            }
+            return body;
+        }
+        i += 1;
+    }
+    return [];
+}
+
+fn field_at(row: [str], cols: {int}, key: str) -> str {
+    if !(key in cols) { return ""; }
+    let idx = cols[key]!;
+    if idx < 0 || idx >= row.len() { return ""; }
+    return row[idx];
+}
+
+#[scans]
+fn parse_build_targets(text: str) -> [BuildTarget] {
+    let body = extract_data_card(text, "build_targets");
+    if body.len() < 2 { return []; }
+    let header = parse_csv_line(body[0]);
+    let cols: {int} = dict::new();
+    for i in header.len() { cols[header[i].trim()] = i; }
+    let out: [BuildTarget] = [];
+    for r in 1..body.len() {
+        let cells = parse_csv_line(body[r]);
+        let name = field_at(cells, cols, "name").trim();
+        if name == "" { continue; }
+        let purity = field_at(cells, cols, "purity").trim();
+        out.push(BuildTarget {
+            name,
+            kind = field_at(cells, cols, "kind").trim(),
+            purity = if purity == "" { "pure" } else { purity },
+            cwd = field_at(cells, cols, "cwd").trim(),
+            lock = field_at(cells, cols, "lock").trim(),
+            needs = field_at(cells, cols, "needs").trim(),
+            inputs = field_at(cells, cols, "inputs").trim(),
+            outputs = field_at(cells, cols, "outputs").trim(),
+            deps = field_at(cells, cols, "deps").trim(),
+            cmd = field_at(cells, cols, "cmd").trim(),
+            summary = field_at(cells, cols, "summary").trim(),
+        });
+    }
+    return out;
+}
+
+// ── paths ────────────────────────────────────────────────────────────
+
+/// `a/b/../c/./d` as `a/c/d`, keeping a leading `/`.
+#[scans]
+fn norm_path(path: str) -> str {
+    let abs = path.starts_with("/");
+    let out: [str] = [];
+    for seg in path.split("/") {
+        if seg == "" || seg == "." { continue; }
+        if seg == ".." {
+            if out.len() > 0 { out.pop(); }
+            continue;
+        }
+        out.push(seg);
+    }
+    return (if abs { "/" } else { "" }) + out.join("/");
+}
+
+check norm_path("tools/memex-cluster/../lib/./dice_cluster.lina") == "tools/lib/dice_cluster.lina";
+check norm_path("/a//b/../c") == "/a/c";
+
+fn join_path(base: str, rel: str) -> str {
+    if rel.starts_with("/") { return norm_path(rel); }
+    return norm_path(base + "/" + rel);
+}
+
+fn dir_of(path: str) -> str {
+    let parts = norm_path(path).split("/");
+    parts.slice(0, parts.len() - 1).join("/")
+}
+
+/// `to` written from `from`: both normalized first.
+#[scans]
+fn rel_path(from: str, to: str) -> str {
+    let a = norm_path(from).split("/");
+    let b = norm_path(to).split("/");
+    let common = 0;
+    while common < a.len() && common < b.len() && a[common] == b[common] { common += 1; }
+    let out: [str] = [];
+    for i in common..a.len() { if a[i] != "" { out.push(".."); } }
+    for j in common..b.len() { if b[j] != "" { out.push(b[j]); } }
+    return out.join("/");
+}
+
+check rel_path("/r/tools", "/r/host/web/x.lina") == "../host/web/x.lina";
+
+fn repo_root() -> str { dir_of(dir_of(dir_of(sys::file()))) }
+
+// ── input specs ──────────────────────────────────────────────────────
+
+/// True when a path segment under `dir:` hides the file from the closure:
+/// dotdirs, `target`, `node_modules` and `pkg*` (generated wasm packages).
+fn skipped_segment(rel: str) -> bool {
+    for seg in rel.split("/") {
+        if seg == "" || seg == "." { continue; }
+        if seg.starts_with(".") || seg == "target" || seg == "node_modules" { return true; }
+        if seg.starts_with("pkg") { return true; }
+    }
+    return false;
+}
+
+/// Every file under `dir`, in walk order, relative to the repo root.
+#[scans]
+fn dir_files(root: str, rel_dir: str) -> [str] {
+    let abs = join_path(root, rel_dir);
+    let out: [str] = [];
+    for p in fs::walk(abs) absolve |_| [] {
+        if !fs::is_file(p) { continue; }
+        let rel = rel_path(abs, p);
+        if skipped_segment(rel) { continue; }
+        out.push(rel_path(root, p));
+    }
+    return out.sorted();
+}
+
+/// The `use "name"` a source file names.
+fn uses_in(text: str) -> [str] {
+    let out: [str] = [];
+    for line in text.lines() {
+        let l = line.trim();
+        if !l.starts_with("use \"") { continue; }
+        out.push(l.split("\"")[1]);
+    }
+    return out;
+}
+
+check uses_in("use \"kit\";\nuse std::fs;\nuse \"a/b\";") == ["kit", "a/b"];
+
+/// Where a `use "name"` of `from_file` lives: its own directory first, then
+/// the page kit directories of host/web.
+#[scans]
+fn resolve_use(root: str, from_file: str, name: str) -> str? {
+    let web = join_path(root, "host/web");
+    let cands: [str] = [];
+    for ext in [".lina", ".memex"] {
+        cands.push(join_path(dir_of(from_file), name + ext));
+        cands.push(join_path(web, "lessons/" + name + ext));
+        cands.push(join_path(web, "evalworld/" + name + ext));
+        cands.push(join_path(web, "games/" + name + ext));
+    }
+    for c in cands {
+        if fs::is_file(c) { return c; }
+    }
+    return null;
+}
+
+/// A `page:` spec's closure: the page, the sources it uses (transitively),
+/// and the pair that every page check also reads.
+#[scans]
+fn page_files(root: str, rel: str) -> [str] {
+    let first = join_path(root, rel);
+    let page = if fs::is_file(first) { first } else { join_path(root, "host/web/" + rel) };
+    let out: {bool} = dict::new();
+    let todo: [str] = [page];
+    while todo.len() > 0 {
+        let p = todo.pop()!;
+        let np = norm_path(p);
+        if np in out || !fs::is_file(np) { continue; }
+        out[np] = true;
+        let text = fs::read(np) absolve |_| "";
+        for u in uses_in(text) {
+            match resolve_use(root, np, u) {
+                null => {},
+                dep => todo.push(dep!),
+            }
+        }
+    }
+    let files = out.keys().map(|k| rel_path(root, k)).sorted();
+    for extra in ["host/web/scripts/pair.ts", "host/web/scripts/pagesrc.ts"] {
+        if fs::is_file(join_path(root, extra)) { files.push(extra); }
+    }
+    return files;
+}
+
+/// Spec prefixes this tool cannot resolve without the build graph's cargo
+/// and wasm machinery; a target that uses one stays out of the plan.
+fn unresolved_prefix(spec: str) -> str {
+    for p in ["crate-rs:", "crate:", "wasm-pkg:", "tsgen-outputs:"] {
+        if spec.starts_with(p) { return p; }
+    }
+    return "";
+}
+
+/// The repo-relative files one input spec names. Returns (files, problem);
+/// a non-empty problem means the spec was not resolved.
+#[scans]
+fn input_files(root: str, spec: str) -> ([str], str) {
+    let s = spec.trim();
+    if s == "" { return ([], ""); }
+    let bad = unresolved_prefix(s);
+    if bad != "" { return ([], f"input spec '{s}' is not resolvable without the build graph"); }
+    if s.starts_with("file:") {
+        let rel = s[5..].trim();
+        if !fs::is_file(join_path(root, rel)) { return ([], f"input file not found: {rel}"); }
+        return ([rel], "");
+    }
+    if s.starts_with("ts:") {
+        let rel = s[3..].trim();
+        if !fs::is_file(join_path(root, rel)) { return ([], f"input file not found: {rel}"); }
+        return ([rel], "");
+    }
+    if s.starts_with("dir:") {
+        let rel = s[4..].trim();
+        if !fs::is_dir(join_path(root, rel)) { return ([], f"input dir not found: {rel}"); }
+        return (dir_files(root, rel), "");
+    }
+    if s.starts_with("page:") {
+        let rel = s[5..].trim();
+        return (page_files(root, rel), "");
+    }
+    if fs::is_file(join_path(root, s)) { return ([s], ""); }
+    if fs::is_dir(join_path(root, s)) { return (dir_files(root, s), ""); }
+    return ([], f"input spec not found: {s}");
+}
+
+// ── needs ────────────────────────────────────────────────────────────
+
+/// The capability word a cluster node understands for the need the table
+/// still writes with the old name.
+fn cap_word(need: str) -> str {
+    if need == "mimas" { return "lina"; }
+    return need;
+}
+
+fn needs_of(t: BuildTarget) -> [str] {
+    let out: [str] = [];
+    for n in t.needs.split(";") {
+        let w = cap_word(n.trim());
+        if w != "" && !out.contains(w) { out.push(w); }
+    }
+    return out;
+}
+
+fn split_words(raw: str) -> [str] {
+    let out: [str] = [];
+    for p in raw.replace(";", ",").split(",") {
+        let w = cap_word(p.trim());
+        if w != "" { out.push(w); }
+    }
+    return out;
+}
+
+check split_words("lina,shell") == ["lina", "shell"];
+check split_words("mimas;heavy") == ["lina", "heavy"];
+
+// ── the plan ─────────────────────────────────────────────────────────
+
+/// The command a node runs for the target, in the directory its `cwd` means.
+fn plan_cmd(t: BuildTarget) -> str {
+    if t.cwd == "web" { return f"cd host/web && ( {t.cmd} )"; }
+    return t.cmd;
+}
+
+fn task_json(key: str, cmd: str, deps: [str], needs: [str], outs: [str], inputs: [str]) -> Value {
+    let o: {Value} = dict::new();
+    o["key"] = Value::String(key);
+    o["cmd"] = Value::String(cmd);
+    o["deps"] = Value::Array(deps.map(|d| Value::String(d)));
+    o["needs"] = Value::Array(needs.map(|d| Value::String(d)));
+    o["outs"] = Value::Array(outs.map(|d| Value::String(d)));
+    o["inputs"] = Value::Array(inputs.map(|d| Value::String(d)));
+    return Value::Object(o);
+}
+
+/// One target as a plan task; returns null when an input spec cannot be
+/// resolved (the reason goes to stderr in `plan_of_targets`).
+#[scans]
+fn task_of_target(t: BuildTarget, root: str, by_name: {BuildTarget}, chosen: {bool}, problems: [str]) -> Value? {
+    let files: {bool} = dict::new();
+    let ok = true;
+    for spec in t.inputs.split(";") {
+        let (fs_list, problem) = input_files(root, spec);
+        if problem != "" {
+            problems.push(f"{t.name}: {problem}");
+            if unresolved_prefix(spec.trim()) != "" { ok = false; }
+        }
+        for f in fs_list { files[f] = true; }
+    }
+    if !ok { return null; }
+    if t.outputs.trim() != "" {
+        problems.push(f"{t.name}: outputs are not copied into the task's output dir in this plan");
+    }
+    let deps: [str] = [];
+    for d in t.deps.split(";") {
+        let w = d.trim();
+        if w == "" { continue; }
+        if !(w in by_name) {
+            problems.push(f"{t.name}: dep '{w}' is not a build target; edge dropped");
+            continue;
+        }
+        if !(w in chosen) {
+            problems.push(f"{t.name}: dep '{w}' was not selected; edge dropped");
+            continue;
+        }
+        deps.push(w);
+    }
+    return task_json(t.name, plan_cmd(t), deps.sorted(), needs_of(t), [], files.keys().sorted());
+}
+
+fn opt(args: [str], name: str, dflt: str) -> str {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1]; } }
+    return dflt;
+}
+
+fn usage() -> str {
+    return "plan-targets: turn build_targets rows into a plan spread runs\n"
+        + "  --kind K          only targets of this kind (e.g. test)\n"
+        + "  --needs-only a,b  only targets whose needs are a subset of these\n"
+        + "  --out PLAN.json   write the plan here (default: stdout)\n"
+        + "  TARGET…           only these targets (default: every one that passes)";
+}
+
+fn main() {
+    let args = sys::args();
+    if args.contains("--help") || args.contains("-h") { print(usage()); return; }
+    let root = repo_root();
+    let kind = opt(args, "--kind", "");
+    let needs_only = opt(args, "--needs-only", "");
+    let out_path = opt(args, "--out", "");
+    let flag_words: {bool} = dict::new();
+    for i in 0..args.len() {
+        if args[i].starts_with("--") {
+            flag_words[args[i]] = true;
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") { flag_words[args[i + 1]] = true; }
+        }
+    }
+    let names: [str] = [];
+    for a in args { if !(a in flag_words) && !a.starts_with("--") { names.push(a); } }
+
+    let text = fs::read(root + "/tools/memex-cli.memex") absolve |e| {
+        sys::eprint(f"plan-targets: tools/memex-cli.memex: {e}");
+        sys::exit(1);
+        ""
+    };
+    let all = parse_build_targets(text);
+    let by_name: {BuildTarget} = dict::new();
+    for t in all { by_name[t.name] = t; }
+
+    let allowed = split_words(needs_only);
+    let selected: [str] = [];
+    let chosen: {bool} = dict::new();
+    for t in all {
+        if kind != "" && t.kind != kind { continue; }
+        if names.len() > 0 && !names.contains(t.name) { continue; }
+        let needs = needs_of(t);
+        let pass = true;
+        if allowed.len() > 0 {
+            for n in needs {
+                if !allowed.contains(n) { pass = false; }
+            }
+        }
+        if !pass { continue; }
+        chosen[t.name] = true;
+        selected.push(t.name);
+    }
+    for n in names {
+        if !(n in by_name) { sys::eprint(f"plan-targets: no build target named '{n}'"); }
+    }
+
+    // The dependency closure: a selected target needs its deps, so they join
+    // the plan even when the kind or needs filters would keep them out.
+    let queue = selected;
+    let qi = 0;
+    while qi < queue.len() {
+        let t = by_name[queue[qi]]!;
+        qi += 1;
+        for d in t.deps.split(";") {
+            let w = d.trim();
+            if w == "" || !(w in by_name) { continue; }
+            if !(w in chosen) {
+                chosen[w] = true;
+                queue.push(w);
+                sys::eprint(f"plan-targets: added dep '{w}' required by '{t.name}'");
+            }
+        }
+    }
+
+    let problems: [str] = [];
+    let tasks: [Value] = [];
+    let want: [str] = [];
+    for name in queue {
+        let t = by_name[name]!;
+        match task_of_target(t, root, by_name, chosen, problems) {
+            null => {},
+            task => { tasks.push(task!); want.push(name); },
+        }
+    }
+    for p in problems { sys::eprint(f"plan-targets: {p}"); }
+
+    let plan: {Value} = dict::new();
+    plan["name"] = Value::String(if kind == "" { "targets" } else { "targets-" + kind });
+    plan["want"] = Value::Array(want.map(|k| Value::String(k)));
+    plan["tasks"] = Value::Array(tasks);
+    let text_out = json_pretty(Value::Object(plan), 1, ["name", "want", "tasks", "key", "cmd", "deps", "needs", "outs", "inputs"]) + "\n";
+    if out_path == "" {
+        print(text_out);
+    } else {
+        fs::write(out_path, text_out) absolve |e| {
+            sys::eprint(f"plan-targets: {out_path}: {e}");
+            sys::exit(1);
+        };
+        sys::eprint(f"plan-targets: {tasks.len()} tasks -> {out_path}");
+    }
+}
+
+main();
