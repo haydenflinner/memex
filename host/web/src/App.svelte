@@ -185,6 +185,7 @@
     import { mountNode, mountInkDetail } from './app/print';
     import { prosePaint } from './app/prose';
     import { flowZoom, flowTextZoom, flowProseWrap, FLOW_NATIVE, FLOW_SOURCE, flowFold } from './phoneflow';
+    import { qiFlowOf, qiA11yOf, qiA11yLabel } from './cardqi.gen';
     import { cardSelToggle, cardDragStart, cardDragMove, cardDragEnd } from './app/carddrag';
     import { PAGE_GAP, PG_BOT, seamClip, cardInside } from './app/containers';
     import { setKind, removeCard, newCardBelow } from './app/cardops';
@@ -1365,7 +1366,10 @@
                 {@const flowW = ui.flowRank && card.kind === 'prose'
                     ? Math.max(flowProseWrap(ui.flowColPx), rt.proseBmp[card.id]?.w ?? 0)
                     : (ui.flowFaces.get(card.id)?.w ?? card.w)}
-                {@const flowScale = ui.flowRank ? flowZoom(flowW, ui.flowColPx, card.kind) : undefined}
+                {@const qiFlow = qiFlowOf(card.kind, cmds.cardQi)}
+                {@const qiNative = qiFlow === 'native' || qiFlow === 'table-window'}
+                {@const qiSource = qiFlow === 'source' && (card.props?.flow === 'fold' || card.props?.flow === 'machinery' || (!card.props?.flow && ui.flowAppPage))}
+                {@const flowScale = ui.flowRank ? (qiNative ? 1 : flowZoom(flowW, ui.flowColPx, card.kind)) : undefined}
                 <div
                     class="card"
                     class:prose={card.kind === 'prose'}
@@ -1406,9 +1410,9 @@
                     class:flowhide={!!ui.flowRank && !ui.flowRank.has(card.id)}
                     class:flowface={!!ui.flowRank && ui.flowFaces.has(card.id)}
                     style:order={ui.flowRank?.get(card.id)}
-                    class:flownative={!!ui.flowRank && FLOW_NATIVE.has(card.kind)}
-                    class:flowsource={!!ui.flowRank && FLOW_SOURCE.has(card.kind)}
-                    class:flowfolded={!!ui.flowRank && flowFold(card.kind, card.props, ui.flowAppPage) && !ui.flowOpen[card.id]}
+                    class:flownative={!!ui.flowRank && (FLOW_NATIVE.has(card.kind) || qiNative)}
+                    class:flowsource={!!ui.flowRank && (FLOW_SOURCE.has(card.kind) || qiSource)}
+                    class:flowfolded={!!ui.flowRank && (flowFold(card.kind, card.props, ui.flowAppPage) || qiSource) && !ui.flowOpen[card.id]}
                     style:zoom={flowScale}
                     style:--fz={flowScale}
                     style:left="{(vp.cardZoom === card.id && vp.cardZoomBox ? vp.cardZoomBox.x : card.x)}px"
@@ -1425,7 +1429,7 @@
                     use:applyFilter={fx.tick >= 0 ? cardPrint(card) : null}
                     use:trackCardEl={card.id}
                 >
-                    {#if ui.flowRank && flowFold(card.kind, card.props, ui.flowAppPage)}
+                    {#if ui.flowRank && (flowFold(card.kind, card.props, ui.flowAppPage) || qiSource)}
                         <!-- r[impl app.phone.flow.fold] An app page's source
                              folds to one row in the column; a tap opens it
                              in place (a click: a swipe that starts here
@@ -4139,13 +4143,20 @@
                             data-kind={card.kind}
                             role={kindActive(card) ? 'button' : 'img'}
                             tabindex={kindActive(card) ? 0 : undefined}
-                            aria-label={kindLabel(card)}
+                            aria-label={qiA11yLabel(card, cmds.cardQi) ?? kindLabel(card)}
                             onkeydown={(e) => kindKey(e, card)}
                             onpointerdown={(e) => kindPress(e, card)}
                         >
                             {#if cmds.kindFaces[card.id]}
                                 <!-- a page-defined kind's face (H10): the page's own picture -->
                                 <div class="kindsvg" aria-hidden="true">{@html cmds.kindFaces[card.id]}</div>
+                                {#if qiA11yOf(card.kind, cmds.cardQi)?.mode === 'figure' && cmds.kindFaceSpecs[card.id]}
+                                    <!-- r[impl page.kind.qi] ICardA11y@1 `figure`: the face's own prims are
+                                         the semantic tree — keyboard walking and blow-up come free -->
+                                    {@const qiname = (card.props?.name || card.text.split('\n')[0].trim().slice(0, 60) || card.kind)}
+                                    {@render diagramOpenBtn(qiname, (el) => openFigExplorer(qiname, cmds.kindFaceSpecs[card.id], el))}
+                                    {@render diagramSr(qiname, cmds.kindFaceSpecs[card.id], null)}
+                                {/if}
                             {:else}
                                 <span class="kindtext">{card.text}</span>
                             {/if}

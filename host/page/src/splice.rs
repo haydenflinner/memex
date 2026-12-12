@@ -43,9 +43,11 @@ pub const MAX_INCLUDE_PAGES: usize = 256;
 pub const MAX_SPLICED_BYTES: usize = 8 * 1024 * 1024;
 
 /// The line that opens a page in a splice: `//# page: name\n` (mimas's
-/// `PAGE_MARK`; the lexer bounds pages at it).
+/// `PAGE_MARK`; the lexer bounds pages at it). A `use "page:name"` names
+/// the same page a bare `use "name"` does — the region drops the `page:`
+/// scheme so `name::f` paths and `fns!` sigs spell it like a kit's.
 pub fn page_mark(name: &str) -> String {
-    format!("//# page: {name}\n")
+    format!("//# page: {}\n", name.strip_prefix("page:").unwrap_or(name))
 }
 
 /// One run of an included page's text in the splice: `src[at..]` holds
