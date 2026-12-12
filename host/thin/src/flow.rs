@@ -34,7 +34,7 @@ pub fn est_card_height(kind: &str, text: &str) -> f64 {
             }
         }
     }
-    match t.kinds.iter().find(|k| k.id == kind).and_then(|k| k.height.as_ref()) {
+    match t.kinds.iter().chain(t.demoted.iter()).find(|k| k.id == kind).and_then(|k| k.height.as_ref()) {
         Some(height) => height_of(height, text, lines),
         None => prose_height(text),
     }
@@ -61,6 +61,11 @@ struct KindTable {
     aliases: std::collections::HashMap<String, String>,
     heads: Vec<HeadRow>,
     kinds: Vec<KindRow>,
+    /// Kinds demoted onto the browser's cardqi.lina registry: they keep
+    /// their declared heights here (the twin stays synced) but no
+    /// longer sit in the privileged `kinds` table.
+    #[serde(default)]
+    demoted: Vec<KindRow>,
 }
 
 /// The kind table both bodies read (`host/kinds.json`, H9).
@@ -380,7 +385,8 @@ mod tests {
     }
 
         let texts = ["", "a\nb\nc", "// simtape\nx", "## H\n\nhi", "a) one\nb) two\nq", "t\nh\n1\n2"];
-        let mut kinds: Vec<String> = kind_table().kinds.iter().map(|k| k.id.clone()).collect();
+        let t = kind_table();
+        let mut kinds: Vec<String> = t.kinds.iter().chain(t.demoted.iter()).map(|k| k.id.clone()).collect();
         kinds.extend(["md".to_string(), "unknown-kind".to_string()]);
         // Kinds added to kinds.json after the old match was frozen, each
         // with the height its row gives and the commit that added it. The

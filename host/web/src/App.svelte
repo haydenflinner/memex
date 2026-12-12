@@ -44,7 +44,7 @@
     import { parseTable, sealedRows } from './tablekit';
     import { tableSep } from './tablestore';
     import { loadSegRows } from './app/sealed';
-    import { parseMcq, parseAnswer, graded, writePick, writeResponse, wbFences, type Mcq, type Answer as WbAnswer } from './wbkit';
+    import { parseMcq, parseAnswer, graded, wbFences, type Mcq, type Answer as WbAnswer } from './wbkit';
     import { WBC_SCHEME } from './wbcells';
     import { FIG_SCHEME } from './figbox';
     import { ansiRuns } from './ansikit';
@@ -197,8 +197,8 @@
     import { levelHeader, levelBankVortex, levelMap, levelPalette } from './app/level';
     import { roomQrInsert, onDragOver } from './app/imagecards';
     import { tableAsk, dataCardWrite, compactDataCard, commitDataName, openDataQuery, freeShowName, emitDataCard, dataLoadClick, dataFileChosen } from './app/datacards';
-    import { widgetWrite, widgetSubmitRow, wbWrite, wbCellWrite, wbMeasure, figMeasure } from './app/widgets';
-    import { widgetText } from './app/widgetlink';
+    import { wbCellWrite, wbMeasure, figMeasure } from './app/widgets';
+    import { structuredFace } from './app/structuredfaces';
     import { presenterOn, setSlideText, toggleCardZoom, setSlideCamMode, openSpeakerNotes, speakerRemoteSend, presentNext, presentPrev } from './app/presentmode';
     import { onCopy, onDrop, onPaste } from './app/dropin';
     import { renameAudioCard, audioCardRecord, playAudioCard, specPaint } from './app/audio';
@@ -220,7 +220,6 @@
     import { histMeasure, histDelta, histBranch, histWipe, histRestore, histKey } from './app/histpanel.svelte';
     import { forkLibraryPage, switchPatch, mergePatch, pullUpstream, togglePullAuto, patchMenuKey, patchPick, reviewNextMergeConflict } from './app/patches';
     import { histDiff, patchDiff, deletePatch } from './app/review';
-    import { mdHtml, mdCardClick } from './app/mdcard';
     import { pageUrl, plainClick, pressThrough, canvasMirror } from './app/links';
     import { textLayer } from './app/textlayer';
     import { isComicKind } from './comic';
@@ -269,7 +268,7 @@
     import { cardHidden, toggleCardHidden, cardInternal, toggleCardInternal, INTERNAL_NOTE, cardLabel, pushToLayer, pullFromLayer, cardOpacity, setCardOpacity, isPicture, plateLinkedIds, togglePlateLink } from './app/plates';
     import { schedulePortals, portalLive, portalPlay, portalLinksOn, portalFit, livePortalCanvas } from './app/portals';
     import { bots, botNote } from './app/bots';
-    import { worldMount, fightMount, gemMount, voxelMount } from './app/worldcards';
+    import { worldMount, fightMount, voxelMount } from './app/worldcards';
     import { camDown } from './app/cams';
     import { toggleGameFullscreen } from './app/gameconsole';
     import { consoleToggle, consoleSubmit, consoleHistory, keepBottom } from './app/console';
@@ -420,7 +419,7 @@
         onpointerdown={(e) => e.stopPropagation()}
         onclick={(e) => open(e.currentTarget)}
         onkeydown={(e) => exploreKey(e, () => open(e.currentTarget as HTMLElement))}
-    >⤢</button>
+    >{@render expandIco()}</button>
 {/snippet}
 {#snippet outTable(name: string, t: { cols: string[]; rows: string[][]; dropped: number })}
     {@const wi = t.cols.indexOf('w')}
@@ -441,6 +440,10 @@
             </tbody>
         </table>
     </div>
+{/snippet}
+
+{#snippet expandIco()}
+    <svg class="expi" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9.3 2.7 H13.3 V6.7 M13.3 2.7 L8.7 7.3 M6.7 13.3 H2.7 V9.3 M2.7 13.3 L7.3 8.7"/></svg>
 {/snippet}
 
 {#snippet toolIco(n: string)}
@@ -1367,6 +1370,7 @@
                     ? Math.max(flowProseWrap(ui.flowColPx), rt.proseBmp[card.id]?.w ?? 0)
                     : (ui.flowFaces.get(card.id)?.w ?? card.w)}
                 {@const qiFlow = qiFlowOf(card.kind, cmds.cardQi)}
+                {@const sface = structuredFace(card.kind, cmds.cardQi)}
                 {@const qiNative = qiFlow === 'native' || qiFlow === 'table-window'}
                 {@const qiSource = qiFlow === 'source' && (card.props?.flow === 'fold' || card.props?.flow === 'machinery' || (!card.props?.flow && ui.flowAppPage))}
                 {@const flowScale = ui.flowRank ? (qiNative ? 1 : flowZoom(flowW, ui.flowColPx, card.kind)) : undefined}
@@ -1566,7 +1570,7 @@
                                     class="barbtn"
                                     title="open '{portalTarget(card.text)}'"
                                     onclick={() => void openPageNamed(portalTarget(card.text))}
-                                >⤢</button>
+                                >{@render expandIco()}</button>
                                 <button class="barbtn" onclick={() => void m.snapshotPortal(card)}>Snapshot portal</button>
                             {/if}
                             <button
@@ -1575,7 +1579,7 @@
                                     ? 'back to the page — esc also backs out'
                                     : 'fullscreen this card — esc backs out'}
                                 onclick={() => toggleCardZoom(card.id)}
-                            >⤢</button>
+                            >{@render expandIco()}</button>
                             <button
                                 class="barbtn"
                                 title={card.kind === 'container'
@@ -2627,7 +2631,7 @@
                                                 title={vp.cardZoom === card.id
                                                     ? 'back to the page — esc also backs out'
                                                     : 'expand — fullscreen the table (esc backs out)'}
-                                                onclick={() => toggleCardZoom(card.id)}>{vp.cardZoom === card.id ? 'Close' : 'Expand'} ⤢</button
+                                                onclick={() => toggleCardZoom(card.id)}>{vp.cardZoom === card.id ? 'Close' : 'Expand'} {@render expandIco()}</button
                                             >{#if pv && !streamSrc(card.text)}<button
                                                     class="databtn"
                                                     title="query builder — pick columns, filters and a sort; emit a query card"
@@ -2807,7 +2811,7 @@
                                             title={vp.cardZoom === card.id
                                                 ? 'back to the page — esc also backs out'
                                                 : 'expand — fullscreen the sheet (esc backs out)'}
-                                            onclick={() => toggleCardZoom(card.id)}>⤢</button
+                                            onclick={() => toggleCardZoom(card.id)}>{@render expandIco()}</button
                                         ></span
                                     ></div>
                                 {#if crd.sheetEval}
@@ -2895,18 +2899,6 @@
                             </div>
                             {/if}
                         {/if}
-                    {:else if card.kind === 'widget' && !srcView(card)}
-                        <!-- A control bound to a `let`: the face of the
-                             spec, which is the card's text. Edits land
-                             as `= v` rewrites — synced, undoable. Edit
-                             mode falls through to the text editor. -->
-                        {#await import('./WidgetCard.svelte') then { default: WidgetCard }}
-                            <WidgetCard
-                                text={widgetText(card)}
-                                onwrite={(f, v) => widgetWrite(card.id, f, v)}
-                                onsubmit={(s) => widgetSubmitRow(card.id, s)}
-                            />
-                        {/await}
                     {:else if card.kind === 'chat'}
                         <!-- Ephemeral chat — lines live in `chatLogs`
                              (library traffic, never the doc): synced to
@@ -2934,52 +2926,6 @@
                                 cardId={card.id}
                                 eyes={agent.botEyes}
                                 bakePage={capturePageBakeJpeg}
-                                onwrite={(next) => {
-                                    if (!app.doc) return;
-                                    const old = card.text ?? '';
-                                    if (next === old) return;
-                                    app.doc.spliceCard(card.id, 0, old.length, next);
-                                    card.text = next;
-                                    app.doc.dirty();
-                                }}
-                            />
-                        {/await}
-                    {:else if card.kind === 'sponsor'}
-                        <!-- A word from our sponsors: the creative is
-                             inline, a #sponsors object, or the market's
-                             match for this page+slot; whether it renders
-                             is the viewer's call (adsprefs — graffiti
-                             opt-out, never a doc write). -->
-                        {#await import('./SponsorCard.svelte') then { default: SponsorCard }}
-                            <SponsorCard text={card.text} sponsors={net.sponsors} page={desk.pageId} />
-                        {/await}
-                    {:else if card.kind === 'sale'}
-                        <!-- For sale: buy escrows the price on the
-                             jacks ledger and posts an `order` — the
-                             seller delivers, the hold posts or voids. -->
-                        {#await import('./SaleCard.svelte') then { default: SaleCard }}
-                            <SaleCard text={card.text} sponsors={net.sponsors} />
-                        {/await}
-                    {:else if card.kind === 'orders'}
-                        <!-- The market console as a page: orders for
-                             `to:` (or me) with deliver/pay/refund —
-                             the escrow loop driven from a card. -->
-                        {#await import('./OrdersCard.svelte') then { default: OrdersCard }}
-                            <OrdersCard text={card.text} sponsors={net.sponsors} />
-                        {/await}
-                    {:else if card.kind === 'webkey'}
-                        <!-- WebCrypto identity: public key publication,
-                             fingerprints, and small sealed messages. -->
-                        {#await import('./WebKeyCard.svelte') then { default: WebKeyCard }}
-                            <WebKeyCard text={card.text} channels={soc.channels} hub={net.session?.hub ?? null} />
-                        {/await}
-                    {:else if card.kind === 'venture'}
-                        <!-- A legible business arrangement: prose plus
-                             shares, with jacks-ledger tx ids recorded. -->
-                        {#await import('./VentureCard.svelte') then { default: VentureCard }}
-                            <VentureCard
-                                text={card.text}
-                                hub={net.session?.hub ?? null}
                                 onwrite={(next) => {
                                     if (!app.doc) return;
                                     const old = card.text ?? '';
@@ -3422,20 +3368,6 @@
                                 </div>
                             {/if}
                         </div>
-                    {:else if card.kind === 'notary' && !srcView(card)}
-                        <!-- Ohio RON session work: the rendered control writes
-                             only through the state machine, so refusal and
-                             restart are page logic rather than advice. -->
-                        {#await import('./NotaryCard.svelte') then { default: NotaryCard }}
-                            <NotaryCard card={card} />
-                        {/await}
-                    {:else if card.kind === 'printproj' && !srcView(card)}
-                        <!-- The live print projection: template edits and
-                             reading-matter edits invalidate the typeset
-                             pages directly. -->
-                        {#await import('./PrintProjCard.svelte') then { default: PrintProjCard }}
-                            <PrintProjCard card={card} />
-                        {/await}
                     {:else if card.kind === 'vision' && !srcView(card)}
                         <!-- General local vision: one image or camera frame
                              becomes rows the rest of the page can compute on.
@@ -3448,13 +3380,6 @@
                              stream become card pose, flip events and sound. -->
                         {#await import('./CameraMarkersCard.svelte') then { default: CameraMarkersCard }}
                             <CameraMarkersCard page={app.doc?.name() ?? ''} />
-                        {/await}
-                    {:else if card.kind === 'metrics' && !srcView(card)}
-                        <!-- Internal operational truth. The card polls the
-                             worker/game registries in memory; it never writes
-                             measurements back into the document. -->
-                        {#await import('./health/MetricsCard.svelte') then { default: MetricsCard }}
-                            <MetricsCard card={card} />
                         {/await}
                     {:else if isComicKind(card.kind)}
                         <!-- Comic lettering: the balloon is a shape, but
@@ -3713,23 +3638,6 @@
                                 <pre class="proseraw">{card.text}</pre>
                             </div>
                         {/if}
-                    {:else if (card.kind === 'markdown' || card.kind === 'md') && !srcView(card)}
-                        <!-- Markdown rendered to real DOM — edit mode
-                             falls through to the shared editor. `md` is
-                             the market's own kind (app.market-md): same
-                             renderer, same mention links. -->
-                        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions -->
-                        <div
-                            class="mdcard"
-                            role="document"
-                            onpointerdown={(e) => {
-                                e.stopPropagation();
-                                bookTouch(e);
-                            }}
-                            onclick={mdCardClick}
-                        >
-                            {@html mdHtml(card.text)}
-                        </div>
                     {:else if card.kind === 'repl'}
                         <!-- A scratch Mimas session on the eval worker.
                              `card.text` is the committed inputs, one per
@@ -4007,10 +3915,6 @@
                         {#await import('./GeoMap.svelte') then { default: GeoMap }}
                             <GeoMap {card} />
                         {/await}
-                    {:else if card.kind === 'gem'}
-                        <!-- The showcase scene: the old "stack" falls,
-                             a jewel of our real technologies turns. -->
-                        <div class="gemframe" use:gemMount></div>
                     {:else if card.kind === 'world'}
                         <!-- The page's 3D projection: the sheet hangs as
                              a wall, cards stand as cards, ink bakes into
@@ -4074,62 +3978,20 @@
                                 ✳︎ {botNote(card.id)}
                             </div>
                         {/if}
-                    {:else if card.kind === 'mcq' && !srcView(card) && parseMcq(card.text)}
-                        <!-- A workbook multiple choice: the card's text
-                             is the same `question / a) opt / ---- answer`
-                             grammar a .memex ```mcq fence holds. A click
-                             writes `---- pick` back into the text —
-                             synced, undoable — and the card's `check`
-                             in the generated tail grades it live. -->
-                        {@const m = parseMcq(card.text) as Mcq}
-                        <div class="wbmcq">
-                            <div class="wbq">{m.question}</div>
-                            {#each m.options as o (o.key)}
-                                <button
-                                    class="wbopt"
-                                    class:wbsel={m.pick === o.key}
-                                    class:wbright={m.pick === o.key && m.answer.includes(o.key)}
-                                    class:wbwrong={m.pick === o.key && !m.answer.includes(o.key)}
-                                    onpointerdown={(e) => e.stopPropagation()}
-                                    onclick={() => wbWrite(card.id, writePick(card.text, o.key))}
-                                    ><span class="wbkey">{o.key}</span>{o.label}</button
-                                >
-                            {/each}
-                            {#if m.pick}
-                                <span class="wbgrade" class:wbright={m.answer.includes(m.pick)} class:wbwrong={!m.answer.includes(m.pick)}>
-                                    {m.answer.includes(m.pick) ? '✓ right' : '✗ — try again'}
-                                </span>
-                            {/if}
-                        </div>
-                    {:else if card.kind === 'answer' && !srcView(card) && parseAnswer(card.text)}
-                        <!-- A workbook free-response cell: question, a
-                             text box that writes `---- response` into
-                             the card, a grade against the `---- answer`
-                             key. `---- lines` is the paper's write-in
-                             space; the digital box grows with text. -->
-                        {@const a = parseAnswer(card.text) as WbAnswer}
-                        {@const g = graded(a)}
-                        <div class="wbans">
-                            {#if a.question}<div class="wbq">{a.question}</div>{/if}
-                            <textarea
-                                class="wbresp"
-                                value={a.response}
-                                rows={Math.max(2, a.response.split('\n').length + 1)}
-                                placeholder="your answer…"
-                                spellcheck="false"
-                                oninput={(e) => wbWrite(card.id, writeResponse(card.text, e.currentTarget.value))}
-                                onkeydown={(e) => {
-                                    if (e.key === 'Escape') e.currentTarget.blur();
-                                    e.stopPropagation();
-                                }}
-                                onpointerdown={(e) => e.stopPropagation()}
-                            ></textarea>
-                            {#if g !== 'empty'}
-                                <span class="wbgrade" class:wbright={g === 'right'} class:wbwrong={g === 'wrong'}>
-                                    {g === 'right' ? '✓' : '✗ — that\'s not it'}
-                                </span>
-                            {/if}
-                        </div>
+                    {:else if sface && (!srcView(card) || !sface.srcview)}
+                        <!-- A demoted kind's registered host face
+                             (ICardFace@1 `structured`): the mount table
+                             in app/structuredfaces.lina holds the lazy
+                             component or the use: action — one dispatch
+                             instead of a per-kind branch. -->
+                        {#if sface.action}
+                            {@const act = sface.action}
+                            <div class={sface.cls ?? 'structuredface'} role={sface.role ?? null} use:act={card}></div>
+                        {:else}
+                            {#await sface.load() then { default: C }}
+                                <C {...sface.props(card)} />
+                            {/await}
+                        {/if}
                     {:else if hasDefaultFace(card.kind) && !cardEditing(card.id)}
                         <!-- The default face (kind table, H9): a kind with
                              no face of its own shows its text, styled by
@@ -4684,7 +4546,7 @@
                     class:active={sel.mode === 'scale'}
                     title="scale — contents resize with the frame"
                     onclick={() => { if (sel.mode !== 'scale') sel.mode = 'scale'; }}
-                >⤢</button>
+                >{@render expandIco()}</button>
                 {#if xfCropable(sel)}
                     <button
                         class:active={sel.mode === 'crop'}
