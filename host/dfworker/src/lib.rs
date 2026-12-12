@@ -46,9 +46,31 @@ impl std::fmt::Display for Fail {
 
 impl std::error::Error for Fail {}
 
+/// True when the error text names an infrastructure failure — a worker
+/// that never came up, a refused or dropped connection, a transport that
+/// reset — rather than a defect of the query. These map to exit 75, the
+/// same resource refusal a memory or spill limit gives, so the caller
+/// may try the task again elsewhere instead of caching a failure.
+fn transient_transport(m: &str) -> bool {
+    let w = m.to_lowercase();
+    [
+        "connection refused", "connect error", "dns error", "unavailable",
+        "connection reset", "broken pipe", "transport error", "timed out",
+        "deadline exceeded", "h2 protocol error", "tcp connect",
+        "no route to host", "worker is down", "worker not up",
+    ]
+    .iter()
+    .any(|p| w.contains(p))
+}
+
 impl From<std::io::Error> for Fail {
     fn from(e: std::io::Error) -> Fail {
-        Fail::query(format!("io: {e}"))
+        let m = format!("io: {e}");
+        if transient_transport(&m) {
+            Fail::resources(m)
+        } else {
+            Fail::query(m)
+        }
     }
 }
 
@@ -66,8 +88,13 @@ impl From<datafusion::error::DataFusionError> for Fail {
             other => {
                 let m = other.to_string();
                 // The disk manager reports a spill-cap overflow as an io
-                // error, not ResourcesExhausted; both are resource refusals.
-                if m.contains("exceeded the allowable limit") || m.contains("max_temp_directory_size") {
+                // error, not ResourcesExhausted; a worker the Flight
+                // client cannot reach or a transport that dropped is the
+                // same kind of refusal — the caller tries again elsewhere.
+                if m.contains("exceeded the allowable limit")
+                    || m.contains("max_temp_directory_size")
+                    || transient_transport(&m)
+                {
                     Fail::resources(m)
                 } else {
                     Fail::query(m)

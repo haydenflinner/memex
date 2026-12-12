@@ -16,6 +16,7 @@
     import QuickdialDock from './QuickdialDock.gen.svelte';
     import { openPageNamed } from './app/pages';
     import { ReadBarModel } from './ui/readbar.gen.svelte';
+    import AnnoLayers from './AnnoLayers.svelte';
 
     const m = new ReadBarModel();
     const selectAll = (el: HTMLInputElement) => m.selectAll(el);
@@ -84,6 +85,8 @@
             >
         </button>
     {/if}
+    <AnnoLayers from="read" />
+
     <!-- r[impl app.share.button] -->
     <div class="rbshare">
         <button

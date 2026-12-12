@@ -42,6 +42,56 @@ impl Check {
     }
 }
 
+/// One check statement that opens on line `i`: the line it ends on and
+/// the expr text, `None` when line `i` opens no check. Shared by
+/// `parse` (which keeps the names) and `strip` (which cuts the lines).
+fn check_stmt_at(lines: &[&str], page: &Page, i: usize) -> Option<(usize, String)> {
+    let code = strip_comment(lines[i]).trim();
+    let rest = code.strip_prefix("check");
+    // Mirror `check_intro`: `check` opens a check only when a same-line
+    // expr follows, `check(x)`/`check[0]`/`check-1` touching the word
+    // are expressions on an ordinary `check` name, while a blank after
+    // the word opens a check before `(`, `[`, `-` and `{` as it does
+    // before a name (`check (a * b).same(c)`, `check [1 2] == xs`).
+    // `check {` opens a check whose expr is a block
+    // (`check { let a = 2; a * 3 } == 6`), `check:` is a retired form the
+    // compiler flags itself, and `check` alone on a line is an ident.
+    // r[impl check.spaced]
+    let is_check = rest.is_some_and(|r| {
+        r.starts_with(|c: char| c.is_whitespace())
+            && r.trim_start().chars().next().is_some_and(|c| {
+                c.is_alphabetic()
+                    || c == '_'
+                    || c == '"'
+                    || c == '!'
+                    || c.is_ascii_digit()
+                    || matches!(c, '(' | '[' | '-' | '~' | '{')
+            })
+    });
+    if !is_check {
+        return None;
+    }
+    // The check's expr follows the grammar's own continuation rules: a
+    // line break inside a bracket group, after a dangling infix/word
+    // operator, or before a `.`/`::`/`?`/`,`/`;`-leading line does
+    // not end it. Blank and comment-only lines are transparent to the
+    // lexer, so they are transparent here too.
+    let mut code = rest.unwrap().to_string();
+    let mut end = i;
+    while let Some(next) = continuation(lines, end, &code, page) {
+        code.push('\n');
+        code.push_str(strip_comment(lines[next]));
+        end = next;
+    }
+    Some((end, code))
+}
+
+/// Whether line `i` starts a ``` prose island; callers advance past the
+/// island's closing ``` line themselves.
+fn opens_island(lines: &[&str], i: usize) -> bool {
+    lines[i].trim_start().starts_with("```")
+}
+
 pub fn parse(source: &str) -> Vec<Check> {
     let lines: Vec<&str> = source.lines().collect();
     let page = Page::of(source, &lines);
@@ -51,7 +101,7 @@ pub fn parse(source: &str) -> Vec<Check> {
         // A ``` prose island is text, not code: the lexer skips it from
         // a line that starts with ``` to the next line that is only ```,
         // so a sentence in it that starts with "check" is no check.
-        if lines[i].trim_start().starts_with("```") {
+        if opens_island(&lines, i) {
             i += 1;
             while i < lines.len() && lines[i].trim() != "```" {
                 i += 1;
@@ -59,44 +109,10 @@ pub fn parse(source: &str) -> Vec<Check> {
             i += 1;
             continue;
         }
-        let code = strip_comment(lines[i]).trim();
-        let rest = code.strip_prefix("check");
-        // Mirror `check_intro`: `check` opens a check only when a same-line
-        // expr follows, `check(x)`/`check[0]`/`check-1` touching the word
-        // are expressions on an ordinary `check` name, while a blank after
-        // the word opens a check before `(`, `[`, `-` and `{` as it does
-        // before a name (`check (a * b).same(c)`, `check [1 2] == xs`).
-        // `check {` opens a check whose expr is a block
-        // (`check { let a = 2; a * 3 } == 6`), `check:` is a retired form the
-        // compiler flags itself, and `check` alone on a line is an ident.
-        // r[impl check.spaced]
-        let is_check = rest.is_some_and(|r| {
-            r.starts_with(|c: char| c.is_whitespace())
-                && r.trim_start().chars().next().is_some_and(|c| {
-                    c.is_alphabetic()
-                        || c == '_'
-                        || c == '"'
-                        || c == '!'
-                        || c.is_ascii_digit()
-                        || matches!(c, '(' | '[' | '-' | '~' | '{')
-                })
-        });
-        if !is_check {
+        let Some((end, code)) = check_stmt_at(&lines, &page, i) else {
             i += 1;
             continue;
-        }
-        // The check's expr follows the grammar's own continuation rules: a
-        // line break inside a bracket group, after a dangling infix/word
-        // operator, or before a `.`/`::`/`?`/`,`/`;`-leading line does
-        // not end it. Blank and comment-only lines are transparent to the
-        // lexer, so they are transparent here too.
-        let mut code = rest.unwrap().to_string();
-        let mut end = i;
-        while let Some(next) = continuation(&lines, end, &code, &page) {
-            code.push('\n');
-            code.push_str(strip_comment(lines[next]));
-            end = next;
-        }
+        };
         // The registered name is the source slice, so the comments and blank
         // lines inside a wrapped check are part of it; only the last line's
         // trailing comment falls outside.
@@ -341,6 +357,49 @@ fn dangles(s: &str) -> bool {
 
 pub fn count(source: &str) -> usize {
     parse(source).len()
+}
+
+/// The source with every top-level `check` statement's lines removed —
+/// the module form of a page's program, for an import that should not
+/// carry the page's own test noise. A check that shares its line with
+/// nothing else costs the line; blank runs it leaves are kept (the
+/// splice is text).
+// r[impl lina.use.memex.module]
+pub fn strip(source: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let page = Page::of(source, &lines);
+    let mut cut = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if opens_island(&lines, i) {
+            i += 1;
+            while i < lines.len() && lines[i].trim() != "```" {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        match check_stmt_at(&lines, &page, i) {
+            Some((end, _)) => {
+                for line in cut.iter_mut().take(end + 1).skip(i) {
+                    *line = true;
+                }
+                i = end + 1;
+            }
+            None => i += 1,
+        }
+    }
+    let kept: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !cut[*i])
+        .map(|(_, l)| *l)
+        .collect();
+    let mut out = kept.join("\n");
+    if source.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 pub fn for_name(source: &str, only_name: Option<&str>) -> Vec<Check> {
@@ -842,5 +901,22 @@ mod tests {
         assert!(for_name(src, Some("twice")).is_empty());
         assert_eq!(matching(src, Some(xs[0].line), None).len(), 1);
         assert!(matching(src, Some(999), None).is_empty());
+    }
+
+    #[test]
+    fn strip_drops_check_lines_and_keeps_the_program() {
+        // r[verify lina.use.memex.module]
+        let src = "fn f() -> int { 1 }\n\ncheck f() == 1\ncheck f() + 1 ==\n    2\nlet g = f()\ncheck g == 1, f() == 1\n";
+        let stripped = strip(src);
+        assert_eq!(parse(&stripped).len(), 0, "{stripped}");
+        assert!(stripped.contains("fn f()"), "{stripped}");
+        assert!(stripped.contains("let g = f()"), "{stripped}");
+        // prose islands stay, "check" prose inside them is not code
+        let island = "```\nchecks feel like tests.\n```\nlet x = 1\ncheck x == 1\n";
+        assert_eq!(strip(island), "```\nchecks feel like tests.\n```\nlet x = 1\n");
+        // `check(x)` is an expression on a name, not a check statement
+        let expr = "check(1)\n";
+        assert_eq!(strip(expr), expr);
+        assert_eq!(strip("let a = 1\n"), "let a = 1\n");
     }
 }

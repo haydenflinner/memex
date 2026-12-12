@@ -496,6 +496,28 @@ struct DfWorker {
     serve: bool,
 }
 
+/// A distributed run the companion drives: a `df` spec or a `spread` plan,
+/// launched detached so `/dice/events` can stream `events.ndjson` and
+/// `runs.ndjson` as tasks move `idle → running → done/cached` and
+/// `/dice/cancel` can signal the whole process group.
+struct DiceRun {
+    run_id: str,
+    name: str,
+    /// `df` (a query spec through `memex-df/df.lina`) or `plan` (a task
+    /// graph through `memex-cluster/spread.lina`).
+    kind: str,
+    dir: str,
+    log: str,
+    view: str,
+    state: str,
+    code: int?,
+    pid: int,
+    started_at: int,
+    ended_at: int?,
+    child: Child?,
+    cancel_requested: bool,
+}
+
 struct Server {
     home: str,
     dir: str,
@@ -508,6 +530,12 @@ struct Server {
     df_cmd: str,
     df_dir: str,
     df_workers: {DfWorker},
+    dice_dir: str,
+    cluster: str,
+    dice: {DiceRun},
+    /// The listener's own URL — jobs get it as MEMEX_JOB_ADDR so a job
+    /// program can call the companion back.
+    base: str,
     stop: bool,
 }
 
@@ -567,6 +595,7 @@ fn finish_job(j: Job, code: int?, signal: str?) {
 
 /// Moves the running job's output lines to its log and its exit to the state,
 /// and notices trapped SIGTERM/SIGINT so the server can shut down.
+#[scans]
 fn drain_events(s: Server) {
     let kids: [Child] = [];
     if s.running_id != "" {
@@ -599,6 +628,7 @@ fn drain_events(s: Server) {
             },
         }
     }
+    drain_dice(s);
     return;
 }
 
@@ -636,6 +666,12 @@ fn start_job(s: Server, src: str, name: str, page_id: str, loro_vv: str, program
     env["NINA_JOB"] = id;
     env["NINA_JOB_OUT"] = dir + "/out";
     env["NINA_REPO_ROOT"] = env["MEMEX_REPO_ROOT"] ?? "";
+    // The companion's own address and token: a trusted job program can
+    // call /dice/submit, /cluster/nodes and friends on this same server.
+    env["MEMEX_JOB_ADDR"] = s.base;
+    env["MEMEX_JOB_TOKEN"] = s.token;
+    // `use "page:<name>"` in a job program finds the shipped pages.
+    env["MEMEX_PAGES_DIR"] = (env["MEMEX_REPO_ROOT"] ?? find_repo_root()) + "/host/web/lessons";
     // detached: the child leads its own process group, so cancel can signal
     // the program and its grandchildren at once.
     let child = process::spawn(s.runner, ["run", "job.lina"], SpawnOpts::new().cwd(dir).env(env).detached(true).stdout("pipe").stderr("pipe"))?;
@@ -1124,6 +1160,400 @@ fn df_route(s: Server, q: HttpRequest, cors: [str]) -> ()! {
     return;
 }
 
+// ── dice: cluster + distributed runs ────────────────────────────────────────
+// `/cluster/nodes` reports the configured nodes (with a probe on request);
+// `/dice/submit` launches `df run` or `spread run` detached and returns its
+// run id immediately; `/dice/events` serves `events.ndjson` + `runs.ndjson`
+// by byte-offset cursor so a page can poll the transition stream;
+// `/dice/cancel` signals the run's process group; `/dice/runs` lists.
+
+fn dice_file(r: DiceRun) -> Value {
+    Value::Object({
+        run_id: jstr(r.run_id), name: jstr(r.name), kind: jstr(r.kind),
+        dir: jstr(r.dir), view: jstr(r.view), state: jstr(r.state),
+        code: (if r.code == null { Value::Null } else { jint(r.code!) }),
+        pid: jint(r.pid), startedAt: jint(r.started_at),
+        endedAt: (if r.ended_at == null { Value::Null } else { jint(r.ended_at!) }),
+    })
+}
+
+fn save_dice(r: DiceRun) {
+    fs::write(r.dir + "/run.json", json(dice_file(r)) + "\n") absolve |_| {};
+}
+
+fn load_dice(dir: str) -> DiceRun? {
+    let d = parse::from_json(fs::read(dir + "/run.json") absolve |_| "") absolve |_| Value::Null;
+    if d.get("run_id").str_or("") == "" { return null; }
+    DiceRun {
+        run_id: d.get("run_id").str_or(""), name: d.get("name").str_or("run"),
+        kind: d.get("kind").str_or("df"), dir, log: dir + "/log.txt",
+        view: d.get("view").str_or(""), state: d.get("state").str_or("lost"),
+        code: (if d.get("code") == Value::Null { null } else { d.get("code").int_or(0) }),
+        pid: d.get("pid").int_or(0),
+        started_at: d.get("startedAt").int_or(0),
+        ended_at: (if d.get("endedAt") == Value::Null { null } else { d.get("endedAt").int_or(0) }),
+        child: null, cancel_requested: d.get("state").str_or("") == "cancelled",
+    }
+}
+
+/// Every run dir's run.json becomes a known run: ids a later companion
+/// still answers for. A `running` run under a dead pid reads `lost`.
+fn scan_dice(s: Server) {
+    for path in fs::list_dir(s.dice_dir) absolve |_| [] {
+        if !fs::is_dir(path) { continue; }
+        match load_dice(path) {
+            null => {},
+            r => {
+                let rr = r!;
+                if rr.state == "running" && !process::pid_alive(rr.pid) {
+                    rr.state = "lost";
+                    save_dice(rr);
+                }
+                s.dice[rr.run_id] = rr;
+            },
+        }
+    }
+}
+
+fn dice_log(r: DiceRun, line: str) {
+    fs::append_bytes(r.log, bytes::from_utf8(line + "\n")) absolve |_| {};
+}
+
+fn finish_dice(r: DiceRun, code: int?, signal: str?) {
+    if r.state != "running" { return; }
+    let code_v = code ?? -1;
+    r.code = code_v;
+    r.ended_at = time::now_ms();
+    let secs = (((r.ended_at ?? r.started_at) - r.started_at).to_float() / 100.0).round() / 10.0;
+    if r.cancel_requested {
+        r.state = "cancelled";
+        dice_log(r, f"memex-job: cancelled after {secs} s");
+    } else if code_v == 0 {
+        r.state = "done";
+        dice_log(r, f"memex-job: done after {secs} s");
+    } else {
+        let why = match signal { null => f"exit {code_v}", s => f"signal {s!}" };
+        r.state = "failed";
+        dice_log(r, f"memex-job: failed ({why}) after {secs} s");
+    }
+    save_dice(r);
+    return;
+}
+
+/// The running dice children: stdout/stderr to the run's log, the exit to
+/// its state — the same shape `drain_events` gives `/jobs` runs.
+fn drain_dice(s: Server) {
+    for id in s.dice.keys() {
+        match s.dice[id] {
+            null => {},
+            r => {
+                let rr = r!;
+                if rr.state != "running" { continue; }
+                match rr.child {
+                    null => {
+                        if !process::pid_alive(rr.pid) {
+                            rr.state = "lost";
+                            save_dice(rr);
+                        }
+                    },
+                    c => {
+                        for ev in process::poll_events([c!], 0) {
+                            match ev {
+                                ProcEvent::Stdout { id: _, line } => { dice_log(rr, line); },
+                                ProcEvent::Stderr { id: _, line } => { dice_log(rr, line); },
+                                ProcEvent::Exited { id: _, code, signal } => { finish_dice(rr, code, signal); },
+                                _ => {},
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+    return;
+}
+
+/// `GET /cluster/nodes[?probe=1]`: the cluster file's node list, each with
+/// its caps/slots; `?probe=1` adds a reachability probe per node (local
+/// answers at once, ssh nodes get a 4 s BatchMode echo).
+fn cluster_nodes(s: Server, q: HttpRequest, cors: [str]) -> ()! {
+    if q.method != "GET" {
+        send_json(q, 405, err_obj("GET"), cors)?;
+        return;
+    }
+    let doc = parse::from_json(fs::read(s.cluster) absolve |_| "") absolve |_| Value::Null;
+    let nodes = doc.get("nodes").as_array() ?? [];
+    if nodes.len() == 0 && doc == Value::Null {
+        send_json(q, 404, err_obj(f"no cluster file at {s.cluster}"), cors)?;
+        return;
+    }
+    let probe = df_query_params(q.query)["probe"] ?? "0";
+    let out: [Value] = [];
+    for n in nodes {
+        let transport = n.get("transport").str_or("local");
+        let row = n.as_dict() ?? dict::new();
+        if probe == "1" {
+            if transport == "local" {
+                row["probe"] = Value::Object({ reachable: Value::Bool(true), ms: jint(0) });
+            } else {
+                let host = n.get("host").str_or("");
+                let t0 = time::now_ms();
+                let out = process::output_bytes("ssh", df_ssh_opts() + ["-o", "ConnectTimeout=4", host, "echo ok"], bytes::zeros(0), null)
+                    absolve |_| process::ProcOutput { code: -1, signal: null, stdout: bytes::zeros(0), stderr: bytes::zeros(0) };
+                let ok = host != "" && out.code == 0 && bytes::to_utf8_lossy(out.stdout).contains("ok");
+                row["probe"] = Value::Object({ reachable: Value::Bool(ok), ms: jint(time::now_ms() - t0) });
+            }
+        }
+        out.push(Value::Object(row));
+    }
+    send_json(q, 200, Value::Object({
+        ok: Value::Bool(true), cluster: jstr(doc.get("cluster").str_or("")),
+        file: jstr(s.cluster), nodes: Value::Array(out),
+    }), cors)?;
+    return;
+}
+
+/// A fresh run directory + record: `dice-<stamp>-<hex>` under `s.dice_dir`.
+fn dice_new(s: Server, name: str, kind: str, view: str) -> DiceRun! {
+    let run_id = "dice-" + job_id();
+    let dir = s.dice_dir + "/" + run_id;
+    fs::make_dir(dir + "/state")?;
+    fs::make_dir(dir + "/cache")?;
+    let r = DiceRun {
+        run_id, name: if name == "" { run_id } else { name }, kind, dir,
+        log: dir + "/log.txt", view, state: "running", code: null, pid: 0,
+        started_at: time::now_ms(), ended_at: null, child: null,
+        cancel_requested: false,
+    };
+    r
+}
+
+/// `POST /dice/submit`: `{kind: "df"|"plan", spec|plan: <json>, name?,
+/// view?, nodes?, serial?, limit_ms?}` — the run launches detached and the
+/// response comes back at once: `{ok, run_id, status, view_name}`.
+fn dice_submit(s: Server, q: HttpRequest, cors: [str]) -> ()! {
+    if q.method != "POST" {
+        send_json(q, 405, err_obj("POST"), cors)?;
+        return;
+    }
+    let body = parse::from_json(q.body) absolve |_| Value::Null;
+    if body == Value::Null {
+        send_json(q, 400, err_obj("a JSON body: {spec: {...}} or {plan: {...}}"), cors)?;
+        return;
+    }
+    let kind = body.get("kind").str_or(if body.get("plan") != Value::Null { "plan" } else { "df" });
+    let name = body.get("name").str_or("");
+    let view = body.get("view").str_or("");
+    let repo = find_repo_root();
+    let argv: [str] = [];
+    let r = dice_new(s, name, kind, view)!;
+    match kind {
+        "df" => {
+            let spec = (if body.get("spec") != Value::Null { body.get("spec") } else { body.get("plan") });
+            if spec == Value::Null {
+                send_json(q, 400, err_obj("a df run needs a `spec` object"), cors)?;
+                return;
+            }
+            let file = r.dir + "/spec.json";
+            fs::write(file, json(spec) + "\n")?;
+            argv.push(s.runner); argv.push("run");
+            argv.push(repo + "/tools/memex-df/df.lina"); argv.push("--");
+            argv.push("run"); argv.push(file);
+            argv.push("--state"); argv.push(r.dir + "/state");
+            argv.push("--cache"); argv.push(r.dir + "/cache");
+            argv.push("--cluster"); argv.push(s.cluster);
+            if view != "" { argv.push("--view"); argv.push(view); }
+        },
+        "plan" => {
+            let plan = (if body.get("plan") != Value::Null { body.get("plan") } else { body.get("spec") });
+            if plan == Value::Null {
+                send_json(q, 400, err_obj("a plan run needs a `plan` object"), cors)?;
+                return;
+            }
+            let file = r.dir + "/plan.json";
+            fs::write(file, json(plan) + "\n")?;
+            argv.push(s.runner); argv.push("run");
+            argv.push(repo + "/tools/memex-cluster/spread.lina"); argv.push("--");
+            argv.push("run"); argv.push(file);
+            argv.push("--state"); argv.push(r.dir + "/state");
+            argv.push("--cache"); argv.push(r.dir + "/cache");
+            argv.push("--cluster"); argv.push(s.cluster);
+            argv.push("--report"); argv.push(r.dir + "/report.json");
+        },
+        _ => {
+            send_json(q, 400, err_obj(f"kind {kind} is not `df` or `plan`"), cors)?;
+            return;
+        },
+    }
+    let nodes = body.get("nodes").str_or("");
+    if nodes != "" { argv.push("--nodes"); argv.push(nodes); }
+    if body.get("serial").bool_or(false) { argv.push("--serial"); }
+    let limit = body.get("limit_ms").int_or(0);
+    if limit > 0 { argv.push("--limit-ms"); argv.push(f"{limit}"); }
+    let child = process::spawn(argv[0], argv.slice(1, argv.len()),
+        SpawnOpts::new().cwd(r.dir).detached(true).stdout("pipe").stderr("pipe"))?;
+    r.pid = child.pid();
+    r.child = child;
+    dice_log(r, f"memex-job {r.run_id}: {r.name} ({r.kind}) {argv.join(" ")}");
+    save_dice(r);
+    s.dice[r.run_id] = r;
+    send_json(q, 200, Value::Object({
+        ok: Value::Bool(true), run_id: jstr(r.run_id), status: jstr("running"),
+        view_name: jstr(view), kind: jstr(kind), dir: jstr(r.dir),
+    }), cors)?;
+    return;
+}
+
+/// `GET /dice/runs`: the known runs, newest first.
+fn dice_runs(s: Server, q: HttpRequest, cors: [str]) -> ()! {
+    if q.method != "GET" {
+        send_json(q, 405, err_obj("GET"), cors)?;
+        return;
+    }
+    let out: [Value] = [];
+    for id in s.dice.keys() {
+        match s.dice[id] { null => {}, r => { out.push(dice_file(r!)); } }
+    }
+    let sorted = out.sorted_by(|r| 0 - r.get("startedAt").int_or(0));
+    send_json(q, 200, Value::Object({ ok: Value::Bool(true), runs: Value::Array(sorted) }), cors)?;
+    return;
+}
+
+/// New complete JSONL lines of `file` past byte `after`, each parsed:
+/// `[lines, cursor]` — the cursor lands mid-line on a partial tail so the
+/// next poll re-reads it once the line is whole.
+fn ndjson_since(file: str, after: int) -> ( [Value], int ) {
+    let size = fs::size(file) absolve |_| 0;
+    if size <= after { return ([], after); }
+    let buf = fs::read_range(file, after, size - after) absolve |_| bytes::zeros(0);
+    // the cursor advances past the last whole line only; a partial tail
+    // re-reads next poll. 0x0A never sits inside a UTF-8 char, so the
+    // byte walk is safe.
+    let last = -1;
+    for i in 0..buf.len() {
+        if (buf.get(i) absolve |_| -1) == 10 { last = i; }
+    }
+    if last < 0 { return ([], after); }
+    let text = bytes::to_utf8_lossy(buf.slice(0, last + 1));
+    let out: [Value] = [];
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("{") {
+            let v = parse::from_json(l) absolve |_| Value::Null;
+            if v != Value::Null { out.push(v); }
+        }
+    }
+    (out, after + last + 1)
+}
+
+/// `GET /dice/events?run_id=<id>&after=<bytes>&runs_after=<bytes>`: the new
+/// `events.ndjson` + `runs.ndjson` lines past each cursor, with the run's
+/// current state — poll it until `done` is true and the cursors stop moving.
+/// The newest run's id, for `run_id=latest`.
+fn dice_latest(s: Server) -> str {
+    let best = "";
+    let t = 0;
+    for id in s.dice.keys() {
+        match s.dice[id] {
+            null => {},
+            r => {
+                if r!.started_at >= t {
+                    t = r!.started_at;
+                    best = id;
+                }
+            },
+        }
+    }
+    best
+}
+
+fn dice_events(s: Server, q: HttpRequest, cors: [str]) -> ()! {
+    if q.method != "GET" {
+        send_json(q, 405, err_obj("GET"), cors)?;
+        return;
+    }
+    let params = df_query_params(q.query);
+    let want = params["run_id"] ?? params["id"] ?? "";
+    let run_id = if want == "latest" { dice_latest(s) } else { want };
+    match s.dice[run_id] {
+        null => {
+            if want == "latest" {
+                // a poller that opens before the first submit is not a
+                // 404 — answer an empty stream until a run exists
+                send_json(q, 200, Value::Object({
+                    ok: Value::Bool(true), run_id: jstr(""),
+                    state: jstr("empty"), done: Value::Bool(true),
+                    cursor: jint(0), runs_cursor: jint(0),
+                    events: Value::Array([]), runs: Value::Array([]),
+                }), cors)?;
+            } else {
+                send_json(q, 404, err_obj(f"no such run {run_id}"), cors)?;
+            }
+            return;
+        },
+        r => {
+            let rr = r!;
+            let after = (params["after"] ?? "0").to_int() ?? 0;
+            let runs_after = (params["runs_after"] ?? "0").to_int() ?? 0;
+            let (events, cursor) = ndjson_since(rr.dir + "/state/events.ndjson", after);
+            let (runs, runs_cursor) = ndjson_since(rr.dir + "/state/runs.ndjson", runs_after);
+            send_json(q, 200, Value::Object({
+                ok: Value::Bool(true), run_id: jstr(rr.run_id),
+                state: jstr(rr.state), done: Value::Bool(rr.state != "running"),
+                cursor: jint(cursor), runs_cursor: jint(runs_cursor),
+                events: Value::Array(events), runs: Value::Array(runs),
+            }), cors)?;
+            return;
+        },
+    }
+}
+
+/// `POST /dice/cancel?run_id=<id>`: SIGTERM to the run's process group —
+/// detached children are group leaders, so the signal reaches the whole
+/// run. `0` orphans on the machine.
+fn dice_cancel(s: Server, q: HttpRequest, cors: [str]) -> ()! {
+    if q.method != "POST" {
+        send_json(q, 405, err_obj("POST to cancel"), cors)?;
+        return;
+    }
+    let params = df_query_params(q.query);
+    let want = params["run_id"] ?? params["id"] ?? "";
+    let run_id = if want == "latest" { dice_latest(s) } else { want };
+    match s.dice[run_id] {
+        null => {
+            send_json(q, 404, err_obj(f"no such run {run_id}"), cors)?;
+            return;
+        },
+        r => {
+            let rr = r!;
+            if rr.state == "running" {
+                rr.cancel_requested = true;
+                let sent = process::kill_pid(0 - rr.pid, "SIGTERM") absolve |_| false;
+                if !sent {
+                    match rr.child {
+                        null => {},
+                        c => { c!.kill("SIGTERM") absolve |_| {}; },
+                    }
+                }
+                // the kill lands on the next drain tick; wait a beat so
+                // the answer names the settled state, not `running`
+                let i = 0;
+                while i < 20 && rr.state == "running" {
+                    time::sleep_ms(100);
+                    if !process::pid_alive(rr.pid) {
+                        rr.state = "cancelled";
+                        rr.ended_at = time::now_ms();
+                        save_dice(rr);
+                    }
+                    i += 1;
+                }
+            }
+            send_json(q, 200, dice_file(rr), cors)?;
+            return;
+        },
+    }
+}
+
 #[scans]
 fn answer(s: Server, q: HttpRequest) -> ()! {
     let origin = q.headers["origin"] ?? "";
@@ -1157,6 +1587,26 @@ fn answer(s: Server, q: HttpRequest) -> ()! {
     }
     if q.path.starts_with("/df/") {
         df_route(s, q, cors)?;
+        return;
+    }
+    if q.path == "/cluster/nodes" {
+        cluster_nodes(s, q, cors)?;
+        return;
+    }
+    if q.path == "/dice/submit" {
+        dice_submit(s, q, cors)?;
+        return;
+    }
+    if q.path == "/dice/runs" {
+        dice_runs(s, q, cors)?;
+        return;
+    }
+    if q.path == "/dice/events" {
+        dice_events(s, q, cors)?;
+        return;
+    }
+    if q.path == "/dice/cancel" {
+        dice_cancel(s, q, cors)?;
         return;
     }
     let parts = q.path.split("/");
@@ -1243,6 +1693,10 @@ fn make_server(args: [str], for_serve: bool) -> Server! {
         df_cmd: opt(args, "--df-view") ?? "memex-df",
         df_dir: abs_dir(opt(args, "--df-dir") ?? home + "/.cache/memex-df/views"),
         df_workers: dict::new(),
+        dice_dir: abs_dir(opt(args, "--dice-dir") ?? home + "/dice-runs"),
+        cluster: abs_dir(opt(args, "--cluster") ?? find_repo_root() + "/tools/memex-cluster/cluster.json"),
+        dice: dict::new(),
+        base: "",
         stop: false,
     }
 }
@@ -1251,9 +1705,12 @@ fn cmd_serve(args: [str]) -> ()! {
     let port = (opt(args, "--port") ?? "7348").to_int() ?? 7348;
     let s = make_server(args, true)!;
     fs::make_dir(s.dir)?;
+    fs::make_dir(s.dice_dir)?;
     scan_runs(s);
+    scan_dice(s);
     sys::trap_signals(["SIGTERM", "SIGINT"])?;
     let l = http::listen(port)?;
+    s.base = l.url;
     print(f"[memex-job] serving {l.url} with {s.runner}");
     print(f"[memex-job] runs in {s.dir}");
     print(f"[memex-job] connect the app (command \"native job: connect\"): {l.url}/#{s.token}");
@@ -1278,6 +1735,18 @@ fn cmd_serve(args: [str]) -> ()! {
         match s.df_workers[name] {
             null => {},
             w => { df_worker_kill(w!); },
+        }
+    }
+    for id in s.dice.keys() {
+        match s.dice[id] {
+            null => {},
+            r => {
+                let rr = r!;
+                if rr.state == "running" {
+                    rr.cancel_requested = true;
+                    let _sent = process::kill_pid(0 - rr.pid, "SIGTERM") absolve |_| false;
+                }
+            },
         }
     }
     http::unlisten(l) absolve |_| {};
@@ -1599,6 +2068,84 @@ fn self_test_df(base: str, token: str, origin: str, failed: [str]) -> ()! {
     return;
 }
 
+/// The `/cluster` + `/dice` routes: same token and Origin gate as `/jobs`,
+/// then a real `spread run` submitted, polled by cursor and cancelled.
+fn self_test_dice(home: str, base: str, token: str, origin: str, script: str, runner: str, failed: [str]) -> ()! {
+    tcheck(failed, "/cluster/nodes without the token is refused", tcall(base, "/cluster/nodes", "GET", "", origin, "", Value::Null)!.status == 401, "");
+    tcheck(failed, "/cluster/nodes with a wrong Origin is refused", tcall(base, "/cluster/nodes", "GET", token, "https://evil.example", "", Value::Null)!.status == 403, "");
+    tcheck(failed, "/dice/submit without the token is refused", tcall(base, "/dice/submit", "POST", "", origin, "", Value::Object({ plan: Value::Object(dict::new()) }))!.status == 401, "");
+    tcheck(failed, "/dice/submit with a wrong Origin is refused", tcall(base, "/dice/submit", "POST", token, "https://evil.example", "", Value::Object({ plan: Value::Object(dict::new()) }))!.status == 403, "");
+    let nodes_r = tcall(base, "/cluster/nodes", "GET", token, origin, "", Value::Null)?;
+    let nodes = (parse::from_json(bytes::to_utf8_lossy(nodes_r.body)) absolve |_| Value::Null).get("nodes").as_array() ?? [];
+    tcheck(failed, "/cluster/nodes answers the test cluster's local node", nodes_r.status == 200 && nodes.len() == 1 && nodes[0].get("id").str_or("") == "local" && nodes[0].get("caps").as_array()![0].str_or("") == "shell", bytes::to_utf8_lossy(nodes_r.body).slice(0, 300));
+    let probe = tcall(base, "/cluster/nodes?probe=1", "GET", token, origin, "", Value::Null)?;
+    let probed = (parse::from_json(bytes::to_utf8_lossy(probe.body)) absolve |_| Value::Null).get("nodes").as_array() ?? [];
+    tcheck(failed, "a probed local node reads reachable", probe.status == 200 && probed.len() == 1 && probed[0].get("probe").get("reachable").bool_or(false), bytes::to_utf8_lossy(probe.body).slice(0, 300));
+
+    tcheck(failed, "a submit with no plan is refused", tcall(base, "/dice/submit", "POST", token, origin, "", Value::Object({ kind: jstr("plan") }))!.status == 400, "");
+    tcheck(failed, "a submit with a bad kind is refused", tcall(base, "/dice/submit", "POST", token, origin, "", Value::Object({ kind: jstr("bogus"), plan: Value::Object(dict::new()) }))!.status == 400, "");
+    let plan = Value::Object({
+        name: jstr("dice-selftest"),
+        tasks: Value::Array([Value::Object({ key: jstr("slow"), cmd: jstr("sleep 30"), deps: Value::Array([]), inputs: Value::Array([]), needs: Value::Array([jstr("shell")]), outs: Value::Array([]) })]),
+        want: Value::Array([jstr("slow")]), ext: Value::Array([]),
+    });
+    let sub = tcall(base, "/dice/submit", "POST", token, origin, "", Value::Object({ kind: jstr("plan"), plan, name: jstr("sleepy") }))?;
+    let sbody = parse::from_json(bytes::to_utf8_lossy(sub.body)) absolve |_| Value::Null;
+    let run_id = sbody.get("run_id").str_or("");
+    tcheck(failed, "a plan submit answers at once with a run id", sub.status == 200 && sbody.get("status").str_or("") == "running" && run_id.starts_with("dice-"), bytes::to_utf8_lossy(sub.body).slice(0, 300));
+    if run_id == "" { return; }
+    let listed = ((parse::from_json(bytes::to_utf8_lossy(tcall(base, "/dice/runs", "GET", token, origin, "", Value::Null)!.body)) absolve |_| Value::Null).get("runs").as_array() ?? []).map(|x| x.get("run_id").str_or(""));
+    tcheck(failed, "/dice/runs lists the submitted run", listed.contains(run_id), json(Value::Array(listed.map(|s| jstr(s)))));
+    let ev = tcall(base, f"/dice/events?run_id={run_id}", "GET", token, origin, "", Value::Null)?;
+    let evb = parse::from_json(bytes::to_utf8_lossy(ev.body)) absolve |_| Value::Null;
+    tcheck(failed, "/dice/events answers with state and cursors", ev.status == 200 && evb.get("run_id").str_or("") == run_id && evb.get("cursor") != Value::Null && evb.get("events").as_array() != null, bytes::to_utf8_lossy(ev.body).slice(0, 300));
+    tcheck(failed, "/dice/events 404s an unknown run", tcall(base, "/dice/events?run_id=dice-nope", "GET", token, origin, "", Value::Null)!.status == 404, "");
+    tcheck(failed, "/dice/cancel 404s an unknown run", tcall(base, "/dice/cancel?run_id=dice-nope", "POST", token, origin, "", Value::Null)!.status == 404, "");
+    let cancel = tcall(base, f"/dice/cancel?run_id={run_id}", "POST", token, origin, "", Value::Null)?;
+    tcheck(failed, "cancel is answered", cancel.status == 200, f"{cancel.status}");
+    // Poll events until the run settles; the cancelled run must say so on
+    // disk and leave no live process behind.
+    let last = Value::Null;
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < 15000 {
+        let r = tcall(base, f"/dice/events?run_id={run_id}", "GET", token, origin, "", Value::Null) absolve |_| {
+            HttpResponse { status: 0, headers: dict::new(), body: bytes::zeros(0) }
+        };
+        if r.status == 200 {
+            let v = parse::from_json(bytes::to_utf8_lossy(r.body)) absolve |_| Value::Null;
+            if v != Value::Null {
+                last = v;
+                if v.get("done").bool_or(false) { break; }
+            }
+        }
+        time::sleep_ms(200);
+    }
+    tcheck(failed, "the cancelled run settles as cancelled or failed", last.get("done").bool_or(false) && (last.get("state").str_or("") == "cancelled" || last.get("state").str_or("") == "failed"), (if last == Value::Null { "no answer" } else { json(last) }).slice(0, 300));
+    let dr = parse::from_json(fs::read(home + "/dice-runs/" + run_id + "/run.json") absolve |_| "{}") absolve |_| Value::Null;
+    tcheck(failed, "run.json holds the settled run", dr.get("state").str_or("") == last.get("state").str_or("?") && dr.get("state").str_or("") != "running", json(dr).slice(0, 200));
+    tcheck(failed, "the run's process group is gone", !process::pid_alive(dr.get("pid").int_or(0)), f"pid {dr.get("pid").int_or(0)}");
+
+    // A second companion over the same home reattaches to the dice runs:
+    // plant a running run.json under a dead pid first.
+    let ghost = home + "/dice-runs/dice-20000101000000-ff0000";
+    fs::make_dir(ghost + "/state")?;
+    fs::write(ghost + "/run.json", json(Value::Object({
+        run_id: jstr("dice-20000101000000-ff0000"), name: jstr("ghost"), kind: jstr("plan"),
+        dir: jstr(ghost), view: jstr(""), state: jstr("running"), code: Value::Null,
+        pid: jint(999999999), startedAt: jint(1), endedAt: Value::Null,
+    })) + "\n")?;
+    let (proc2, base2, log2) = spawn_server(script, runner, home, token, ["--cluster", home + "/cluster.json"])!;
+    tcheck(failed, "the second companion starts for dice", base2 != "", log2.join(" | "));
+    let rel = tcall(base2, "/dice/runs", "GET", token, origin, "", Value::Null)?;
+    let rel_runs = (parse::from_json(bytes::to_utf8_lossy(rel.body)) absolve |_| Value::Null).get("runs").as_array() ?? [];
+    let ghost_r = rel_runs.filter(|x| x.get("run_id").str_or("") == "dice-20000101000000-ff0000");
+    tcheck(failed, "a running dice run whose process is gone reads lost", ghost_r.len() == 1 && ghost_r[0].get("state").str_or("") == "lost", bytes::to_utf8_lossy(rel.body).slice(0, 400));
+    let ev2 = tcall(base2, f"/dice/events?run_id={run_id}", "GET", token, origin, "", Value::Null)?;
+    tcheck(failed, "the second companion answers events for the first one's run", ev2.status == 200, f"{ev2.status}");
+    proc2.kill("SIGTERM") absolve |_| {};
+    return;
+}
+
 fn self_test() -> ()! {
     let home = fs::mkdtemp("memex-job-test-")?;
     let failed: [str] = [];
@@ -1606,7 +2153,15 @@ fn self_test() -> ()! {
     // A `df:` view over the stand-in backend, in its own manifests dir.
     fs::make_dir(home + "/views")?;
     fs::write(home + "/views/synth.json", "{\"file\":\"synth:100000000\",\"node\":\"local\",\"result\":\"synth-test-hash\"}\n")?;
-    let df_args = ["--df-view", runner + " run " + dir_of(sys::file()) + "/df-view-synth.lina --", "--df-dir", home + "/views"];
+    // A one-node local cluster for the /cluster + /dice routes.
+    fs::write(home + "/cluster.json", json(Value::Object({
+        cluster: jstr("selftest"),
+        nodes: Value::Array([Value::Object({
+            id: jstr("local"), transport: jstr("local"), root: jstr(home),
+            lina: jstr(runner), caps: Value::Array([jstr("shell"), jstr("lina")]), slots: jint(2),
+        })]),
+    })) + "\n")?;
+    let df_args = ["--df-view", runner + " run " + dir_of(sys::file()) + "/df-view-synth.lina --", "--df-dir", home + "/views", "--cluster", home + "/cluster.json"];
     let (proc1, base, log) = spawn_server(sys::file(), runner, home, "test-token", df_args)?;
     tcheck(failed, "the companion starts", base != "", log.join(" | "));
     self_test_body(home, base, "test-token", "http://localhost:5173", sys::file(), runner, failed) absolve |e| {
@@ -1614,6 +2169,9 @@ fn self_test() -> ()! {
     };
     self_test_df(base, "test-token", "http://localhost:5173", failed) absolve |e| {
         tcheck(failed, "self-test df raised", false, f"{e}");
+    };
+    self_test_dice(home, base, "test-token", "http://localhost:5173", sys::file(), runner, failed) absolve |e| {
+        tcheck(failed, "self-test dice raised", false, f"{e}");
     };
     proc1.kill("SIGTERM") absolve |_| {};
     fs::remove_dir(home) absolve |_| {};
