@@ -9,6 +9,7 @@ import { parseChapter, type ChapterCell } from '../src/chapter.ts';
 import { includeNames } from '../src/includes.ts';
 import type { Forger } from './bundleforge.ts';
 import { assembleSource } from '../src/assemble.ts';
+import { stripModuleChecks } from '../src/directives.ts';
 
 export const web = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -20,26 +21,41 @@ export function litResolver(extraDirs: string[] = []) {
         d.startsWith('/') ? d : join(web, d),
     );
     const inflight = new Set<string>();
+    const chapterSource = (lit: string): string | null => {
+        // a self-include would recurse forever, the outer
+        // assemble's `seen` only dedups at queue level
+        if (inflight.has(lit)) return null;
+        inflight.add(lit);
+        try {
+            const cells = parseChapter(readFileSync(lit, 'utf8'));
+            const own = ownSource(cells);
+            return assembleSource(cells, own, resolve).src;
+        } finally {
+            inflight.delete(lit);
+        }
+    };
     const resolve = (name: string): string | null => {
+        // `use "page:<name>"` / `use "<name>.memex"` import a page as a
+        // module: the same resolution as a bare `use`, then the page's own
+        // top-level checks drop out — they are the page's tests, not
+        // exports. Mirrors `lina`'s `use "page:<name>"` (MEMEX_PAGES_DIR +
+        // lessons dirs) and the browser's `fetchPageSource`.
+        const moduleImport = name.startsWith('page:') || name.endsWith('.memex');
+        const want = moduleImport ? name.replace(/^page:/, '').replace(/\.memex$/, '') : name;
         for (const dir of dirs) {
             for (const ext of ['.lina', '.lina', '.lina']) {
-                const p = join(dir, `${name}${ext}`);
-                if (existsSync(p)) return readFileSync(p, 'utf8');
-            }
-            const memex = join(dir, `${name}.memex`);
-            const lit = existsSync(memex) ? memex : join(dir, `${name}.memex`);
-            if (existsSync(lit)) {
-                // a self-include would recurse forever, the outer
-                // assemble's `seen` only dedups at queue level
-                if (inflight.has(lit)) return null;
-                inflight.add(lit);
-                try {
-                    const cells = parseChapter(readFileSync(lit, 'utf8'));
-                    const own = ownSource(cells);
-                    return assembleSource(cells, own, resolve).src;
-                } finally {
-                    inflight.delete(lit);
+                const p = join(dir, `${want}${ext}`);
+                if (existsSync(p)) {
+                    const src = readFileSync(p, 'utf8');
+                    return moduleImport ? stripModuleChecks(src) : src;
                 }
+            }
+            const memex = join(dir, `${want}.memex`);
+            const lit = existsSync(memex) ? memex : join(dir, `${want}.memex`);
+            if (existsSync(lit)) {
+                const src = chapterSource(lit);
+                if (src == null) return null;
+                return moduleImport ? stripModuleChecks(src) : src;
             }
         }
         return null;

@@ -7181,6 +7181,9 @@
             onclick={() => app.doc && void forkLibraryPage(app.doc)}
         ><svg class="tbi pci" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 12.4 C4.2 9.5 6.8 8.9 11.8 8.6 M11.8 8.6 L9.2 6.2 M11.8 8.6 L9.2 11"/><circle cx="4.2" cy="13.2" r="1.7"/><circle cx="12.6" cy="3.4" r="1.7"/></svg>my copy</button>
         {/if}
+        {#if ui.editLocked}
+        <span class="ro-anno-note" data-testid="anno-stay-note">Your marks stay on this device</span>
+        {/if}
         {#if LENS_LEAD[ui.lens].has('hist')}
         <button
             class="tb tcol"
@@ -9726,6 +9729,12 @@
 {/if}
 
 <style>
+    .ro-anno-note {
+        align-self: center;
+        font-size: 12px;
+        color: var(--dim, #6b7280);
+        white-space: nowrap;
+    }
     .recenterbtn {
         position: fixed;
         z-index: 42;

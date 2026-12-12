@@ -446,14 +446,69 @@ fn notify(t: Task, state: str, fx: [Effect]) {
     t.waiters = [];
 }
 
+/// True when `why` names an infrastructure failure — a worker that was
+/// not up, a refused or dropped connection, a resource refusal, a kill,
+/// a lost node — and not a defect of the task itself. A transient
+/// failure still answers its callers with `failed`, but it never writes
+/// `failed_fp`, so a later demand runs the key again where a durable
+/// failure (a bad plan, a real nonzero exit) stands until an input
+/// changes.
+#[scans]
+fn transient_failure(why: str) -> bool {
+    let w = why.to_lower();
+    for pat in [
+        "resources", "lost their node", "could not start", "could not be hashed",
+        "not in the store", "did not reach", "connection refused", "conn refused",
+        "refused", "unreachable", "unavailable", "reset", "timed out", "timeout",
+        "no worker", "worker not up", "workers not up", "worker down",
+        "flight", "exit 75", "exit 137", "exit 143", "sigkill", "sigterm",
+        "node lost", "node unreachable", "corrupt", "mismatch", "cas blob",
+    ] {
+        if w.contains(pat) { return true; }
+    }
+    false
+}
+
 #[scans]
 fn fail(st: Cluster, t: Task, why: str) {
+    fail_kind(st, t, why, transient_failure(why));
+}
+
+/// `transient` marks the failure as infrastructure: the key reports
+/// `failed` to its callers, but `failed_fp` stays empty, so the failure
+/// is not the key's durable answer for this fingerprint. `rearm` brings
+/// the key back for the next demand.
+#[scans]
+fn fail_kind(st: Cluster, t: Task, why: str, transient: bool) {
     t.state = "failed";
-    t.failed_fp = fingerprint(t.key, snapshot(st, t));
+    t.failed_fp = if transient { "" } else { fingerprint(t.key, snapshot(st, t)) };
     t.verified_at = st.version;
     t.why = why;
     t.via = "failed";
     note(st, f"fail {t.key}: {why}");
+}
+
+/// Bring a transient-failed key — and every transient-failed key in its
+/// dependency cone — back to idle, so a new caller reruns it. Durable
+/// failures are left alone: they stay failed until an input changes.
+#[scans]
+fn rearm(st: Cluster, key: str, seen: {bool}) {
+    if seen.contains_key(key) { return; }
+    seen[key] = true;
+    match st.tasks.get(key) {
+        null => {},
+        t? => {
+            if t.state == "failed" && t.failed_fp == "" {
+                t.state = "idle";
+                t.attempt = 0;
+                t.verified_at = -1;
+                note(st, f"rearm {t.key}: its failure was transient");
+            }
+            if t.state != "done" {
+                for d in all_deps(t) { rearm(st, d, seen); }
+            }
+        },
+    }
 }
 
 /// Bring one demanded task as far as it goes without a run. True when it
@@ -483,7 +538,12 @@ fn settle(st: Cluster, t: Task, fx: [Effect]) -> bool {
     }
     for d in all_deps(t) {
         if !known(st, d) { fail(st, t, f"no input and no rule is named {d}"); return true; }
-        if failed_now(st, d) { fail(st, t, f"{d} failed"); return true; }
+        if failed_now(st, d) {
+            // a dep that failed transiently makes this failure transient
+            // too: the whole cone re-arms on the next demand
+            fail_kind(st, t, f"{d} failed", st.tasks[d]!.failed_fp == "");
+            return true;
+        }
     }
     // the recorded trace first: it may hold with no declared key fresh yet
     // looked at, because `fresh` is part of `trace_holds`
@@ -889,6 +949,11 @@ fn step(st: Cluster, ev: Event) -> (Cluster, [Effect]) {
                 },
                 t? => {
                     if !t.waiters.contains(waiter) { t.waiters.push(waiter); }
+                    if t.state != "done" {
+                        // a new caller re-arms every transient failure in
+                        // the cone, even keys still sitting idle
+                        rearm(st, key, dict::new());
+                    }
                     if t.state == "leased" {
                         st.attached += 1;
                         fx.push(Effect::Attach { waiter, key, node: t.node });
@@ -938,13 +1003,30 @@ fn step(st: Cluster, ev: Event) -> (Cluster, [Effect]) {
                     if t.state != "leased" || t.node != node {
                         note(st, f"late result for {key} from {node}: dropped");
                     } else if !ok {
-                        t.state = "failed";
-                        t.failed_fp = fingerprint(key, t.snap);
-                        t.verified_at = t.leased_version;
-                        t.why = if result != "" { result } else { "the run failed" };
-                        t.via = "failed";
-                        t.node = "";
-                        note(st, f"failed {key} on {node}");
+                        let why = if result != "" { result } else { "the run failed" };
+                        if transient_failure(why) {
+                            // an infrastructure miss is a retry with a
+                            // report: the attempt counts, the node is
+                            // avoided, and `failed_fp` stays empty so the
+                            // next demand runs the key again
+                            t.node = "";
+                            t.attempt += 1;
+                            if !t.avoid.contains(node) { t.avoid.push(node); }
+                            if t.attempt >= st.max_attempts {
+                                fail(st, t, why);
+                            } else {
+                                t.state = "idle";
+                            }
+                            note(st, f"transient failure of {key} on {node} ({why}), attempt {t.attempt}");
+                        } else {
+                            t.state = "failed";
+                            t.failed_fp = fingerprint(key, t.snap);
+                            t.verified_at = t.leased_version;
+                            t.why = why;
+                            t.via = "failed";
+                            t.node = "";
+                            note(st, f"failed {key} on {node}");
+                        }
                     } else {
                         let groups = t.snap;
                         for g in read {

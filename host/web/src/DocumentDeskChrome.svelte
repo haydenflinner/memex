@@ -5,6 +5,7 @@
     import { app } from './app/state/app.svelte';
     import { ui } from './app/state/ui.svelte';
     import { DocumentDeskModel } from './ui/documentdesk.gen.svelte';
+    import AnnoLayers from './AnnoLayers.svelte';
 
     const m = new DocumentDeskModel();
 </script>
@@ -280,6 +281,7 @@
 
             <!-- Right-aligned quiet helpers -->
             <div class="df-right">
+                <AnnoLayers from="doc" />
                 <button
                     type="button"
                     class="df-ico"

@@ -103,6 +103,14 @@
             </ul>
         {/if}
 
+        {#if upstream.orphans > 0}
+            <p class="up-orphans" data-testid="upstream-orphans">
+                {upstream.orphans} note{upstream.orphans === 1 ? ' needs' : 's need'} a new home — the card
+                {upstream.orphans === 1 ? 'it was' : 'they were'} on is gone. Open the layer list to place or drop
+                {upstream.orphans === 1 ? ' it' : ' them'}.
+            </p>
+        {/if}
+
         <footer class="up-foot">
             <button class="up-ghost" data-testid="upstream-recheck" disabled={upstream.busy} onclick={() => void upstream.checkNow()}
                 >{upstream.busy ? 'Checking…' : 'Check again'}</button
@@ -266,6 +274,15 @@
         background: var(--panel);
         color: var(--dim);
         font-size: 13.5px;
+    }
+    .up-orphans {
+        margin: 10px 0 0;
+        padding: 10px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--accent, #9f0f80);
+        background: color-mix(in srgb, var(--accent, #9f0f80) 7%, var(--panel, #fff));
+        color: var(--text, #1d1f23);
+        font-size: 13px;
     }
     :global(:root[data-theme='dark']) .up-modal {
         --up-add: #6fdc9b;

@@ -1,0 +1,627 @@
+/// tools/lib/dice_dst.lina — deterministic simulation testing for the
+/// dice scheduler core.
+///
+///     tools/lina run tools/lib/dice_dst.lina -- --seed 7 --steps 200
+///     tools/lina run tools/lib/dice_dst.lina -- --seeds 1000
+///     tools/lina run tools/lib/dice_dst.lina -- --test-shrink
+///     tools/lina run tools/lib/dice_dst.lina -- --self-test
+///
+/// A seeded PRNG drives real `step()` calls through a simulated cluster:
+/// nodes that die and rejoin, runs that report transient and durable
+/// failures, inputs that change mid-flight, waits and cancels. Every
+/// event is logged as a `dice_wire` line, so a run replays bit-for-bit
+/// and an injected-bug run shrinks to a minimal reproducer.
+// r[verify data.df.dst]
+
+use "dice_cluster";
+use "dice_wire";
+use "../memex-df/df_query";
+use "../memex-df/df_lower";
+use "../memex-df/df_fixtures";
+use std::sys;
+
+/// `args` holds the word `name` exactly, before any `--`.
+fn has_flag(args: [str], name: str) -> bool {
+    for a in args { if a == "--" { return false; } if a == name { return true; } }
+    false
+}
+
+/// The word after `name`, or joined to it (`--out=x`), else null.
+#[scans]
+fn flag_value(args: [str], name: str) -> str? {
+    let i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" { return null; }
+        if a == name && i + 1 < args.len() { return args[i + 1]; }
+        if a.starts_with(name + "=") { return a.slice(name.len() + 1, a.len()); }
+        i += 1;
+    }
+    null
+}
+
+const SECRET = "dst-secret"
+const FAR = 100000000
+const LEASE = 15000
+
+// ── the generator ─────────────────────────────────────────────────────
+//
+// A linear congruential generator, all intermediates below 2^62 so the
+// arithmetic never overflows.
+
+struct Rng { s: int }
+
+fn rng(seed: int) -> Rng { Rng { s: (seed % 2147483647 + 2147483647) % 2147483647 + 1 } }
+
+fn next(r: Rng, n: int) -> int {
+    r.s = (r.s * 1103515245 + 12345) % 2147483647;
+    (r.s ~/ 65536) % n
+}
+
+fn pick(r: Rng, xs: [str]) -> str { xs[next(r, xs.len())] }
+
+// ── the simulated world ───────────────────────────────────────────────
+//
+// Mirrors the `World` harness but logs every event that reaches `step`,
+// including the heartbeats, ticks, and Done reports the harness feeds
+// internally, so `dice_wire.replay` reproduces the exact state.
+
+struct Sim {
+    st: Cluster,
+    pending: [Pending],
+    alive: {bool},
+    broken: {bool},
+    slow: {int},
+    outs: {str},
+    nodes: [str],
+    inputs: {str},
+    want_keys: [str],
+    wants: {str},
+    rng: Rng,
+    log: [str],
+    acts: [Act],
+    violations: [str],
+    bug: bool,
+}
+
+struct Act { op: str, ev: Event? }
+
+fn new_sim(seed: int, bug: bool) -> Sim {
+    Sim { st: new_cluster("sim", SECRET), pending: [], alive: dict::new(), broken: dict::new(),
+        slow: dict::new(), outs: dict::new(), nodes: [], inputs: dict::new(), want_keys: [],
+        wants: dict::new(), rng: rng(seed), log: [], acts: [], violations: [], bug }
+}
+
+#[scans]
+fn sfeed(sim: Sim, ev: Event) {
+    let line = event_json(ev);
+    sim.log.push(line);
+    let (_st, fx) = step(sim.st, ev);
+    sabsorb(sim, fx);
+    oracle_step(sim, f"after {line.slice(0, if line.len() < 40 { line.len() } else { 40 })}");
+}
+
+#[scans]
+fn sabsorb(sim: Sim, fx: [Effect]) {
+    for e in fx {
+        match e {
+            Effect::Run { key, node, .. } => {
+                sim.pending.push(Pending { at: sim.st.now + (100 * (sim.slow.get(node) ?? 100)) ~/ 100, key, node });
+            },
+            Effect::Stop { key, node, .. } => {
+                let keep: [Pending] = [];
+                let was = false;
+                for p in sim.pending { if p.key == key && p.node == node { was = true; } else { keep.push(p); } }
+                sim.pending = keep;
+                if was && (sim.alive.get(node) ?? false) { sfeed(sim, Event::Stopped { key, node }); }
+            },
+            Effect::Admit { node, .. } => { sim.alive[node] = true; },
+            _ => {},
+        }
+    }
+}
+
+/// Heartbeats from the live nodes (each at its own skewed clock), then a tick.
+#[scans]
+fn sadvance(sim: Sim, now: int) {
+    for id in sim.alive.keys().sorted() {
+        if sim.alive[id]! {
+            let skew = next(sim.rng, 7) - 3;
+            sfeed(sim, Event::Heartbeat { node: id, now: now + skew, foreground: sim.st.nodes[id]!.foreground });
+        }
+    }
+    sfeed(sim, Event::Tick { now });
+}
+
+/// Finish the earliest pending run the way `finish_next` does.
+#[scans]
+fn sfinish(sim: Sim) -> bool {
+    if sim.pending.len() == 0 { return false; }
+    let best = 0;
+    for i in 0..sim.pending.len() {
+        let p = sim.pending[i];
+        let b = sim.pending[best];
+        if p.at < b.at || (p.at == b.at && p.key < b.key) { best = i; }
+    }
+    let p = sim.pending[best];
+    sim.pending.remove(best);
+    if !(sim.alive.get(p.node) ?? false) {
+        let until = sim.st.nodes[p.node]!.lease_until + 1;
+        if until > sim.st.now { sadvance(sim, until); }
+        return true;
+    }
+    if p.at > sim.st.now { sadvance(sim, p.at); }
+    let t = sim.st.tasks[p.key]!;
+    if t.state != "leased" || t.node != p.node { return true; }
+    let result = sim.outs.get(p.key) ?? crypto::sha256("out|" + fingerprint(p.key, t.snap)).slice(0, 12);
+    sfeed(sim, Event::Done { key: p.key, node: p.node, ok: !(sim.broken.get(p.key) ?? false), result, read: [] });
+    true
+}
+
+#[scans]
+fn ssettle(sim: Sim) {
+    let guard = 0;
+    while sfinish(sim) && guard < 100000 { guard += 1; }
+}
+
+// ── the workload ──────────────────────────────────────────────────────
+
+#[scans]
+fn join_node(sim: Sim, n: str, slots: int) {
+    sfeed(sim, Event::Join { node: n, caps: ["lina", "shell", "node:" + n, "df:1-56.0.0", "data:usage"], slots, ticket: join_ticket(SECRET, sim.st.id, n, FAR) });
+}
+
+fn declare(sim: Sim, key: str, cmd: str, deps: [str]) {
+    sfeed(sim, Event::Declare { key, cmd, deps, needs: ["lina"], class: "background" });
+    sim.want_keys.push(key);
+}
+
+/// Feed a real `df_lower` plan: ext entries become inputs, tasks become
+/// Declare events — the same `df:hash`/`df:map`/`df:result`/`df:dist`
+/// shape the df shell produces.
+fn feed_plan(sim: Sim, p: Value) -> [str] {
+    let keys: [str] = [];
+    match p.get("ext").as_array() {
+        null => {},
+        xs? => { for e in xs { sfeed(sim, Event::Input { key: e.get("key").str_or(""), hash: e.get("hash").str_or("") }); } },
+    }
+    match p.get("tasks").as_array() {
+        null => {},
+        xs? => {
+            for t in xs {
+                let key = t.get("key").str_or("");
+                sfeed(sim, Event::Declare { key, cmd: t.get("cmd").str_or(""),
+                    deps: str_list(t.get("deps")), needs: str_list(t.get("needs")),
+                    class: t.get("class").str_or("background") });
+                keys.push(key);
+            }
+        },
+    }
+    keys
+}
+
+/// The scenario: hand-shaped cone plus one real lowered plan per seed —
+/// map-reduce for even seeds, distributed for odd.
+fn setup(sim: Sim, seed: int) {
+    let nn = 3 + next(sim.rng, 3);
+    for i in 0..nn {
+        let n = f"n{i + 1}";
+        join_node(sim, n, 1 + next(sim.rng, 2));
+        sim.nodes.push(n);
+    }
+    for i in 0..4 {
+        let k = f"in{i}";
+        sim.inputs[k] = f"h{i}";
+        sfeed(sim, Event::Input { key: k, hash: f"h{i}" });
+    }
+    sim.inputs["idle-in"] = "hu";
+    sfeed(sim, Event::Input { key: "idle-in", hash: "hu" });
+    declare(sim, "m0", "memex-df sql ... map in0 in1", ["in0", "in1"]);
+    declare(sim, "m1", "memex-df sql ... map in1 in2", ["in1", "in2"]);
+    declare(sim, "agg", "memex-df sql ... group-by", ["m0", "m1"]);
+    declare(sim, "side", "memex-df sql ... side table", ["in3"]);
+    declare(sim, "top", "memex-df sql ... join agg side", ["agg", "side"]);
+
+    // a real df_lower plan, mode picked by the seed
+    let o = lower_opts();
+    let spec = if seed % 2 == 0 { usage_spec() } else { usage_spec_dist() };
+    let l = listing(12);
+    let sl = slices_of(l, spec, o);
+    let p1 = phase1(spec, cas_hash(spec), cas_hash(sl), o);
+    for k in feed_plan(sim, p1) { if !sim.want_keys.contains(k) { sim.want_keys.push(k); } }
+    let plan = if seed % 2 == 0 { plan_map_reduce(12) } else { plan_whole(12) };
+    let p2 = lower(spec, sl, plan, p1, o) absolve |_e| Value::Null;
+    match p2 {
+        Value::Null => {},
+        _ => {
+            for k in feed_plan(sim, p2) { if !sim.want_keys.contains(k) { sim.want_keys.push(k); } }
+            sim.want_keys.push(final_key(spec));
+        },
+    }
+}
+
+// ── the oracles ───────────────────────────────────────────────────────
+
+fn bad(sim: Sim, what: str) { sim.violations.push(what); }
+
+/// Everything that must hold after every single `step()`.
+fn oracle_step(sim: Sim, ctx: str) {
+    for id in sim.st.nodes.keys() {
+        let n = sim.st.nodes[id]!;
+        if n.running.len() > n.slots { bad(sim, f"{ctx}: node {id} runs {n.running.len()} with {n.slots} slots"); }
+    }
+    for k in sim.st.tasks.keys() {
+        let t = sim.st.tasks[k]!;
+        if t.state == "failed" && t.failed_fp != "" && transient_failure(t.why) {
+            bad(sim, f"{ctx}: {k} transient failure wrote failed_fp");
+        }
+        if t.state == "failed" && t.failed_fp == "" && !transient_failure(t.why) {
+            // `{d} failed` is only ever written by dep propagation, which
+            // copies the dep's kind at the time; the cone re-checks
+            // honestly on the next demand, so the text itself is honest
+            let dep_ok = t.why.ends_with(" failed") && sim.st.tasks.contains_key(t.why.slice(0, t.why.len() - 7));
+            if !dep_ok { bad(sim, f"{ctx}: {k} durable failure left failed_fp empty"); }
+        }
+        if t.state == "done" {
+            match sim.st.traces.get(k) {
+                null => bad(sim, f"{ctx}: {k} done without a trace"),
+                tr? => {
+                    let want = sim.outs.get(k) ?? crypto::sha256("out|" + fingerprint(k, tr.groups)).slice(0, 12);
+                    if tr.result != want { bad(sim, f"{ctx}: {k} result is not the pure function of its snapshot"); }
+                },
+            }
+        }
+        if sim.bug && t.state == "failed" && t.failed_fp != "" {
+            bad(sim, f"{ctx}: INJECTED bug detector — {k} reached a durable failure");
+        }
+    }
+}
+
+/// The end-of-run oracle: everything healed, nothing leaked, nothing
+/// stale, no key poisoned by an earlier transient fault.
+fn oracle_final(sim: Sim) {
+    // every node comes back and time passes, so dead leases expire and
+    // the core converges
+    for n in sim.nodes {
+        if !(sim.alive.get(n) ?? false) {
+            sim.alive[n] = true;
+            join_node(sim, n, 1);
+        }
+    }
+    sadvance(sim, sim.st.now + 2 * LEASE);
+    ssettle(sim);
+    // the caller retries every outstanding want once the cluster is back —
+    // a transient verdict must not stick
+    for waiter in sim.wants.keys() {
+        sfeed(sim, Event::Want { waiter, key: sim.wants[waiter]! });
+    }
+    sadvance(sim, sim.st.now + 2 * LEASE);
+    ssettle(sim);
+
+    if sim.pending.len() > 0 { bad(sim, f"{sim.pending.len()} runs still pending at quiescence"); }
+    for id in sim.st.nodes.keys() {
+        let n = sim.st.nodes[id]!;
+        if n.running.len() > 0 { bad(sim, f"node {id} still holds {n.running.len()} leases at quiescence"); }
+    }
+    for waiter in sim.wants.keys() {
+        let k = sim.wants[waiter]!;
+        match sim.st.tasks.get(k) {
+            null => {},
+            t? => {
+                let ok = t.state == "done" || (t.state == "failed" && t.failed_fp != "");
+                if !ok { bad(sim, f"wanted key {k} ended {t.state} (poisoned or leaked)"); }
+            },
+        }
+    }
+    for k in sim.st.tasks.keys() {
+        let t = sim.st.tasks[k]!;
+        // a done task verified at this version must be serving a trace
+        // whose recorded input hashes are still the live ones — serving a
+        // snapshot that has moved under it is early-cutoff staleness
+        if t.state == "done" && t.verified_at == sim.st.version {
+            match sim.st.traces.get(k) {
+                null => {},
+                tr? => {
+                    for g in tr.groups {
+                        for d in g {
+                            if hash_of(sim.st, d.key) != d.hash {
+                                bad(sim, f"{k} verified at v{sim.st.version} but dep {d.key} moved ({d.hash} -> {hash_of(sim.st, d.key)})");
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Replaying the event log through a fresh core must land on the same digest.
+fn oracle_replay(sim: Sim) {
+    let st2 = replay(new_cluster("sim", SECRET), sim.log);
+    if digest(st2) != digest(sim.st) { bad(sim, "event-log replay diverged from the live run"); }
+}
+
+// ── the chaos actions ─────────────────────────────────────────────────
+
+const TRANSIENTS = ["exit 75: flight worker not up", "exit 137: sigkill during shuffle",
+    "exit 1: connection refused by worker", "exit 1: tcp reset mid-flight",
+    "exit 75: resources", "cas blob corrupt: hash mismatch", "node unreachable: ssh timeout"]
+
+const DURABLES = ["exit 1: sql parse error near select", "exit 1: planner: no such table",
+    "exit 1: deliberate bug trigger"]
+
+fn leased_keys(sim: Sim) -> [str] {
+    let out: [str] = [];
+    for k in sim.st.tasks.keys() { if sim.st.tasks[k]!.state == "leased" { out.push(k); } }
+    out
+}
+
+fn act_ev(ev: Event) -> Act { Act { op: "ev", ev } }
+
+/// Draw the next chaos action. Everything the draw decides is baked into
+/// the action, so replaying an action list needs no PRNG.
+fn gen_act(sim: Sim) -> Act {
+    let r = next(sim.rng, 100);
+    if r < 18 { return Act { op: f"adv:{1 + next(sim.rng, 200)}", ev: null }; }
+    if r < 32 {
+        if sim.pending.len() > 0 { return Act { op: "fin", ev: null }; }
+        return Act { op: f"adv:{1 + next(sim.rng, 60)}", ev: null };
+    }
+    if r < 42 {
+        // a node dies, or a dead one comes back
+        let dead: [str] = [];
+        for n in sim.nodes { if !(sim.alive.get(n) ?? false) { dead.push(n); } }
+        if dead.len() > 0 && next(sim.rng, 2) == 0 { return Act { op: f"join:{dead[next(sim.rng, dead.len())]}", ev: null }; }
+        let live: [str] = [];
+        for n in sim.nodes { if sim.alive.get(n) ?? false { live.push(n); } }
+        if live.len() > 0 { return Act { op: f"kill:{live[next(sim.rng, live.len())]}", ev: null }; }
+        return Act { op: "adv:30", ev: null };
+    }
+    if r < 52 {
+        // a leased run reports a transient infrastructure failure
+        let ks = leased_keys(sim);
+        if ks.len() > 0 {
+            let k = ks[next(sim.rng, ks.len())];
+            return act_ev(Event::Done { key: k, node: sim.st.tasks[k]!.node, ok: false, result: pick(sim.rng, TRANSIENTS), read: [] });
+        }
+        return Act { op: "adv:20", ev: null };
+    }
+    if r < 58 {
+        // a leased run reports a durable failure — a real defect of the run
+        let ks = leased_keys(sim);
+        if ks.len() > 0 {
+            let k = ks[next(sim.rng, ks.len())];
+            return act_ev(Event::Done { key: k, node: sim.st.tasks[k]!.node, ok: false, result: pick(sim.rng, DURABLES), read: [] });
+        }
+        return Act { op: "fin", ev: null };
+    }
+    if r < 68 {
+        // an input shard mutates: a real change, or a filtered-out edit
+        // whose hash stays put
+        let ks = ["in0", "in1", "in2", "in3", "idle-in"];
+        let k = ks[next(sim.rng, ks.len())];
+        if next(sim.rng, 10) < 4 {
+            return act_ev(Event::Input { key: k, hash: sim.inputs[k]! });
+        }
+        let h = f"h{next(sim.rng, 1000000)}x{sim.st.version}";
+        sim.inputs[k] = h;
+        return act_ev(Event::Input { key: k, hash: h });
+    }
+    if r < 78 {
+        let k = pick(sim.rng, sim.want_keys);
+        let w = f"u{next(sim.rng, 4)}";
+        sim.wants[w] = k;
+        return act_ev(Event::Want { waiter: w, key: k });
+    }
+    if r < 84 {
+        let ws = sim.wants.keys();
+        if ws.len() > 0 {
+            let w = ws[next(sim.rng, ws.len())];
+            let k = sim.wants[w]!;
+            sim.wants.remove(w);
+            return act_ev(Event::Cancel { waiter: w, key: k });
+        }
+        return Act { op: "adv:20", ev: null };
+    }
+    if r < 90 {
+        let ks = leased_keys(sim);
+        if ks.len() > 0 {
+            let k = ks[next(sim.rng, ks.len())];
+            return act_ev(Event::Retry { key: k, node: sim.st.tasks[k]!.node, reason: pick(sim.rng, TRANSIENTS) });
+        }
+        return Act { op: "adv:20", ev: null };
+    }
+    if r < 95 {
+        // a node answers late with a skewed clock
+        let n = pick(sim.rng, sim.nodes);
+        return act_ev(Event::Heartbeat { node: n, now: sim.st.now + next(sim.rng, 30), foreground: false });
+    }
+    return Act { op: "fin", ev: null };
+}
+
+fn apply_act(sim: Sim, a: Act) {
+    match a.ev {
+        ev? => { sfeed(sim, ev); },
+        null => {
+            if a.op == "fin" { sfinish(sim); return; }
+            if a.op.starts_with("adv:") { sadvance(sim, sim.st.now + (a.op.slice(4, a.op.len()).to_int() ?? 10)); return; }
+            if a.op.starts_with("kill:") {
+                let n = a.op.slice(5, a.op.len());
+                sim.alive[n] = false;
+                // no more heartbeats; time runs out its lease
+                sadvance(sim, sim.st.now + LEASE + 100);
+                return;
+            }
+            if a.op.starts_with("join:") {
+                let n = a.op.slice(5, a.op.len());
+                join_node(sim, n, 1);
+                return;
+            }
+        },
+    }
+}
+
+// ── the runs ──────────────────────────────────────────────────────────
+
+/// Drive `steps` chaos actions, then check every oracle. In `replay` mode
+/// the action list is fixed (no generator draws).
+#[scans]
+fn run_sim(seed: int, steps: int, bug: bool, acts: [Act]?) -> Sim {
+    let sim = new_sim(seed, bug);
+    setup(sim, seed);
+    // the initial demand
+    for k in sim.want_keys {
+        if sim.st.tasks.contains_key(k) && sim.st.tasks[k]!.deps.len() > 0 && next(sim.rng, 3) == 0 {
+            let w = f"u{next(sim.rng, 4)}";
+            sim.wants[w] = k;
+            sfeed(sim, Event::Want { waiter: w, key: k });
+        }
+    }
+    let w0 = "u0";
+    if !sim.wants.contains_key(w0) && sim.want_keys.len() > 0 {
+        let k = sim.want_keys[sim.want_keys.len() - 1];
+        sim.wants[w0] = k;
+        sfeed(sim, Event::Want { waiter: w0, key: k });
+    }
+    match acts {
+        list? => { for a in list { sim.acts.push(a); apply_act(sim, a); } },
+        null => {
+            for _i in 0..steps {
+                let a = gen_act(sim);
+                sim.acts.push(a);
+                apply_act(sim, a);
+            }
+            // in bug mode the trigger is always present
+            if bug {
+                let trig = [act_ev(Event::Want { waiter: "ubug", key: "m0" }),
+                    act_ev(Event::Done { key: "m0", node: "n1", ok: false, result: "exit 1: deliberate bug trigger", read: [] })];
+                for a in trig { sim.acts.push(a); apply_act(sim, a); }
+            }
+        },
+    }
+    if !bug {
+        oracle_final(sim);
+        oracle_replay(sim);
+    }
+    sim
+}
+
+// ── the shrinker ──────────────────────────────────────────────────────
+
+/// A greedy ddmin: drop contiguous chunks while the run still fails,
+/// then single actions.
+fn shrink(acts: [Act]) -> ([Act], int) {
+    let cur = acts;
+    let evals = 0;
+    let chunk = cur.len() ~/ 2;
+    while chunk >= 1 {
+        let i = 0;
+        let removed = false;
+        while i + chunk <= cur.len() {
+            let cand: [Act] = [];
+            for j in 0..cur.len() { if j < i || j >= i + chunk { cand.push(cur[j]); } }
+            evals += 1;
+            if run_sim(0, 0, true, cand).violations.len() > 0 {
+                cur = cand;
+                removed = true;
+                break;
+            }
+            i += 1;
+        }
+        if !removed { chunk ~/= 2; }
+    }
+    // singles
+    let i = 0;
+    while i < cur.len() {
+        let cand: [Act] = [];
+        for j in 0..cur.len() { if j != i { cand.push(cur[j]); } }
+        evals += 1;
+        if run_sim(0, 0, true, cand).violations.len() > 0 { cur = cand; } else { i += 1; }
+    }
+    (cur, evals)
+}
+
+fn act_line(a: Act) -> str {
+    match a.ev {
+        ev? => event_json(ev).slice(0, 90),
+        null => a.op,
+    }
+}
+
+// ── the cli ───────────────────────────────────────────────────────────
+
+fn run_seeds(first: int, count: int, steps: int) -> int {
+    let bad_seeds = 0;
+    let total_acts = 0;
+    for i in 0..count {
+        let seed = first + i;
+        let sim = run_sim(seed, steps, false, null);
+        total_acts += sim.acts.len();
+        // determinism: the same seed must land on the same digest twice
+        let again = run_sim(seed, steps, false, null);
+        if digest(again.st) != digest(sim.st) { sim.violations.push("same seed diverged across runs"); }
+        if sim.violations.len() > 0 {
+            bad_seeds += 1;
+            print(f"seed {seed}: {sim.violations.len()} violation(s)");
+            for v in sim.violations.slice(0, if sim.violations.len() < 5 { sim.violations.len() } else { 5 }) { print(f"  {v}"); }
+        }
+    }
+    print(f"{count} seed(s), {total_acts} actions, {bad_seeds} seed(s) with violations");
+    bad_seeds
+}
+
+fn main() {
+    let args = sys::args();
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        print("dice-dst: deterministic simulation testing for the dice core\n"
+            + "  --seed S --steps M   one seeded run\n"
+            + "  --seeds N            run seeds 1..N\n"
+            + "  --shrink             shrink the failing seed's action list\n"
+            + "  --test-shrink        prove the shrinker on an injected bug\n"
+            + "  --self-test          quick internal checks");
+        return;
+    }
+    let steps = (flag_value(args, "--steps") ?? "200").to_int() ?? 200;
+    if has_flag(args, "--self-test") {
+        let a = run_sim(42, 60, false, null);
+        let b = run_sim(42, 60, false, null);
+        let same = digest(a.st) == digest(b.st);
+        let roundtrip = digest(replay(new_cluster("sim", SECRET), a.log)) == digest(a.st);
+        print(f"self-test: deterministic={same} replay={roundtrip} violations={a.violations.len()}");
+        if !same || !roundtrip || a.violations.len() > 0 { sys::exit(1); }
+        return;
+    }
+    if has_flag(args, "--test-shrink") {
+        let sim = run_sim(0, steps, true, null);
+        if sim.violations.len() == 0 { print("test-shrink: injected bug never fired"); sys::exit(1); }
+        let (min, evals) = shrink(sim.acts);
+        print(f"test-shrink: {sim.acts.len()} actions -> {min.len()} in {evals} evals");
+        for a in min { print(f"  {act_line(a)}"); }
+        if min.len() > 10 { print("test-shrink: reproducer over 10 actions"); sys::exit(1); }
+        return;
+    }
+    match flag_value(args, "--seeds") {
+        n? => {
+            let bad = run_seeds(1, n.to_int() ?? 100, steps);
+            if bad > 0 { sys::exit(1); }
+        },
+        null => {
+            let seed = (flag_value(args, "--seed") ?? "1").to_int() ?? 1;
+            let sim = run_sim(seed, steps, false, null);
+            if has_flag(args, "--shrink") && sim.violations.len() > 0 {
+                let (min, evals) = shrink(sim.acts);
+                print(f"shrunk {sim.acts.len()} -> {min.len()} in {evals} evals");
+            }
+            print(f"seed {seed}: {sim.acts.len()} actions, {sim.log.len()} events, {sim.violations.len()} violation(s), digest {digest(sim.st).slice(0, 12)}");
+            for v in sim.violations { print(f"  {v}"); }
+            if sim.violations.len() > 0 {
+                for l in status(sim.st) { print(f"  {l}"); }
+                let lo = if sim.st.log.len() > 40 { sim.st.log.len() - 40 } else { 0 };
+                for l in sim.st.log.slice(lo, sim.st.log.len()) { print(f"  ! {l}"); }
+            }
+            if sim.violations.len() > 0 { sys::exit(1); }
+        },
+    }
+}
+
+main();

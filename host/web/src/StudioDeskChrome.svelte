@@ -13,6 +13,7 @@
     import { SYM_LABEL } from './symmetry';
     import BrushPanel from './BrushPanel.svelte';
     import ColorPick from './ColorPick.svelte';
+    import AnnoLayers from './AnnoLayers.svelte';
     import { StudioDeskModel } from './ui/studiodesk.gen.svelte';
     import { brushPages } from './brushpages.gen.svelte';
 
@@ -42,6 +43,8 @@
         >
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.6 2.2 L13.8 4.4 L6.4 11.8 L3.2 12.8 L4.2 9.6 Z" /></svg>
         </button>
+
+        <AnnoLayers from="studio" />
 
         <button
             class="st-tool"

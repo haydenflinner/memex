@@ -448,6 +448,15 @@ pub fn directive_include_names(src: &str) -> Vec<String> {
         .collect()
 }
 
+/// `src` minus its top-level `check` statements — the module form of a
+/// page's program, for `use "page:<name>"` imports that should not carry
+/// the page's own tests.
+// r[impl lina.use.memex.module]
+#[wasm_bindgen(js_name = directiveStripChecks)]
+pub fn directive_strip_checks(src: &str) -> String {
+    literate_page::checks::strip(src)
+}
+
 /// `[{name, alias, start, end, head, embed}]` as JSON: the include sites of
 /// `src`, offsets in UTF-16 units (JavaScript string indices). `from`
 /// (also UTF-16) is the length of the generated card block `src` starts

@@ -203,6 +203,9 @@ async fn openNow(src: str) -> StreamInfo {
     if src.starts_with("df:") {
         return (await dfOpen(src));
     }
+    if src.starts_with("dice:") {
+        return (await diceOpen(src));
+    }
     (await wasmReady());
     let rows = genRows(src);
     if (rows != null) {
@@ -241,7 +244,7 @@ async fn openNow(src: str) -> StreamInfo {
         tables.set(src, t);
         return readyInfo(src, t, (t2 - t1), (t1 - t0));
     }
-    return blankInfo(src, "error", "data-stream takes gen:N, a URL or blob:<hash>, not `" + src + "`");
+    return blankInfo(src, "error", "data-stream takes gen:N, a URL, blob:<hash>, df:<view> or dice:<what>, not `" + src + "`");
 }
 
 /// Open (once) the table a `data-stream` line names. Every card naming the
@@ -291,6 +294,9 @@ const answerMemo: Map<str, StreamAnswer> = map_new();
 fn streamAnswer(src: str, text: str) -> StreamAnswer {
     if src.starts_with("df:") {
         return dfAnswer(src, text);
+    }
+    if src.starts_with("dice:") {
+        return diceAnswer(src, text);
     }
     let t = js_get(tables, src);
     if (not t) {
@@ -671,8 +677,16 @@ fn dfWatch(src: str, cb: () -> ()) -> () -> () {
     ws.push(DfWatcher { id, cb });
     dfWatchers.set(src, ws);
     if (ws.len() == 1) {
-        let _ = dfPollNow(src);
-        dfTimers.set(src, setInterval(|| dfPollNow(src), DF_POLL_MS));
+        let poll = || {
+            if (src.starts_with("dice:")) {
+                let _ = dicePollNow(src);
+            } else {
+                let _ = dfPollNow(src);
+            }
+            return;
+        };
+        poll();
+        dfTimers.set(src, setInterval(poll, DF_POLL_MS));
     }
     return || {
         let left = (js_get(dfWatchers, src) ?? []).filter(|p: DfWatcher| p.id != id);
@@ -685,4 +699,271 @@ fn dfWatch(src: str, cb: () -> ()) -> () -> () {
             }
         }
     };
+}
+
+// ── dice: companion run sources ─────────────────────────────────────────────
+// `dice:nodes` reads the companion's /cluster/nodes (with the probe),
+// `dice:runs` reads /dice/runs, and `dice:tasks/<run>` / `dice:events/<run>`
+// read /dice/events — the run's `runs.ndjson` and `events.ndjson` by
+// byte-cursor (`latest` names the newest run). The rows materialize into an
+// ordinary StreamTable, so windows and question lines work like a local
+// source; a 2 s poll rebuilds the table while a card watches and the grid
+// redraws on change — live task transitions `idle → running → done/cached`,
+// cache hits and early cutoffs land as new rows. Two question-line verbs act
+// instead of asking: `submit <json>` POSTs /dice/submit, `cancel <run>`
+// POSTs /dice/cancel — a line runs once per distinct text, so editing it
+// runs it again. Same bearer token as `df:` (localStorage "memex-job").
+
+/// A field of a dice row flattened to text for the CSV build.
+#[ts(private)]
+fn csvCell(v: JsAny) -> str {
+    if ((v == null) or (v == undefined)) {
+        return "";
+    }
+    let s = (if Array.isArray(v) { (js_as(v, "any[]")).join(" ") } else if ((js_typeof(v) == "object") and (v != null)) { JSON.stringify(v) } else { str_of(v) });
+    if (re"/[\",\n\r]/".test(s)) {
+        return "\"" + s.replace(re"/\"/g", "\"\"") + "\"";
+    }
+    return s;
+}
+
+/// The CSV the accumulated rows of `src` flatten to: header line, then one
+/// line per row.
+#[ts(private)]
+fn diceCsv(src: str) -> str {
+    let cols = (js_get(diceCols, src) ?? []);
+    let lines: [str] = [];
+    lines.push(cols.map(|c: str| csvCell(c)).join(","));
+    for r in (js_get(diceRows, src) ?? []) {
+        lines.push(r.map(|c: JsAny| csvCell(c)).join(","));
+    }
+    return lines.join("\n");
+}
+
+#[ts(private)]
+const diceCols: Map<str, [str]> = map_new();
+#[ts(private)]
+const diceRows: Map<str, [[JsAny]]> = map_new();
+/// The byte cursors /dice/events answered last time, per source.
+#[ts(private)]
+const diceECur: Map<str, float> = map_new();
+#[ts(private)]
+const diceRCur: Map<str, float> = map_new();
+/// The CSV that built the live table, so a poll rebuilds only on change.
+#[ts(private)]
+const diceCsvMemo: Map<str, str> = map_new();
+/// The last envelope `state`/`done` of a tasks/events source's run.
+#[ts(private)]
+const diceRunState: Map<str, str> = map_new();
+
+/// One authed GET of the companion, like `dfGet` but a free path.
+#[ts(private)]
+async fn diceGet(path: str) -> JsAny {
+    let l = dfLink();
+    if (not l) {
+        return null;
+    }
+    let res = (await fetch(l.base + path, { headers: { Authorization: "Bearer " + l.token } }).catch(|e: JsAny| null));
+    if ((not res) or (not res.ok)) {
+        return null;
+    }
+    return (await res.json().catch(|e: JsAny| null));
+}
+
+/// One authed POST of the companion (the /dice write routes).
+#[ts(private)]
+async fn dicePost(path: str, body: JsAny) -> JsAny {
+    let l = dfLink();
+    if (not l) {
+        return null;
+    }
+    let res = (await fetch(l.base + path, { method: "POST", headers: { Authorization: "Bearer " + l.token, "Content-Type": "application/json" }, body: (if (body == null) { null } else { JSON.stringify(body) }) }).catch(|e: JsAny| null));
+    if ((not res) or (not res.ok)) {
+        return null;
+    }
+    return (await res.json().catch(|e: JsAny| null));
+}
+
+/// Refill `src`'s column/row maps from the companion. Returns false when
+/// the companion did not answer; incremental sources append to what they
+/// have, `nodes`/`runs` replace.
+#[ts(private)]
+async fn diceFetch(src: str) -> bool {
+    let what = src.slice_from(5);
+    if (what == "nodes") {
+        let a = (await diceGet("/cluster/nodes?probe=1"));
+        if ((not a) or (not json_is_arr(a.nodes))) {
+            return false;
+        }
+        diceCols.set(src, ["node", "transport", "host", "slots", "caps", "os", "reachable", "probe_ms"]);
+        let rows: [[JsAny]] = [];
+        for n in js_as(a.nodes, "any[]") {
+            rows.push([n.id, n.transport, n.host, n.slots, ((n.caps ?? []).join(" ")), n.os, n.probe?.reachable, n.probe?.ms]);
+        }
+        diceRows.set(src, rows);
+        return true;
+    }
+    if (what == "runs") {
+        let a = (await diceGet("/dice/runs"));
+        if ((not a) or (not json_is_arr(a.runs))) {
+            return false;
+        }
+        diceCols.set(src, ["run_id", "name", "kind", "view", "state", "code", "pid", "startedAt", "endedAt"]);
+        let rows: [[JsAny]] = [];
+        for r in js_as(a.runs, "any[]") {
+            rows.push([r.run_id, r.name, r.kind, r.view, r.state, r.code, r.pid, r.startedAt, r.endedAt]);
+        }
+        diceRows.set(src, rows);
+        return true;
+    }
+    let tasks = what.starts_with("tasks/");
+    let events = what.starts_with("events/");
+    if (tasks or events) {
+        let id = what.slice_from((if tasks { 6 } else { 7 }));
+        let ecur = (js_get(diceECur, src) ?? 0);
+        let rcur = (js_get(diceRCur, src) ?? 0);
+        let a = (await diceGet("/dice/events?run_id=" + encodeURIComponent(id) + "&after=" + str_of(ecur) + "&runs_after=" + str_of(rcur)));
+        if (not a) {
+            return false;
+        }
+        if (a.ok == false) {
+            return false;
+        }
+        diceECur.set(src, Number(a.cursor ?? ecur));
+        diceRCur.set(src, Number(a.runs_cursor ?? rcur));
+        diceRunState.set(src, str_of(a.state ?? ""));
+        let rows = (js_get(diceRows, src) ?? []);
+        if (tasks) {
+            if (rows.len() == 0) {
+                diceCols.set(src, ["key", "kind", "node", "ok", "how", "start_ms", "dur_ms", "attempt", "result"]);
+            }
+            for r in (js_as(a.runs, "any[]") ?? []) {
+                rows.push([r.key, r.kind, r.node, r.ok, r.how, r.start_ms, r.dur_ms, r.attempt, r.result]);
+            }
+        } else {
+            if (rows.len() == 0) {
+                diceCols.set(src, ["n", "type", "node", "key", "waiter", "detail"]);
+            }
+            for e in (js_as(a.events, "any[]") ?? []) {
+                rows.push([rows.len(), str_of(e.type ?? e.event ?? ""), e.node, e.key, e.waiter, e]);
+            }
+        }
+        diceRows.set(src, rows);
+        return true;
+    }
+    return false;
+}
+
+/// Rebuild `src`'s StreamTable from its accumulated rows and answer the
+/// fresh StreamInfo — the table swap is what a poll redraws.
+#[ts(private)]
+async fn diceBuild(src: str, t0: float) -> StreamInfo {
+    (await wasmReady());
+    let csv = diceCsv(src);
+    diceCsvMemo.set(src, csv);
+    let t = StreamTable.fromBytes(js_as(TextEncoder::new().encode(csv), "any"));
+    let t1 = performance.now();
+    tables.set(src, t);
+    let info = readyInfo(src, t, (t1 - t0), 0);
+    infos.set(src, info);
+    return info;
+}
+
+/// The open of a `dice:` source: one fetch, the table materializes, the
+/// poll takes it from there.
+#[ts(private)]
+async fn diceOpen(src: str) -> StreamInfo {
+    let l = dfLink();
+    if (not l) {
+        return blankInfo(src, "error", "a dice: stream needs the job companion — connect it with “native job: connect”");
+    }
+    let what = src.slice_from(5);
+    if ((not ((what == "nodes") or (what == "runs"))) and (not (what.starts_with("tasks/") or what.starts_with("events/")))) {
+        return blankInfo(src, "error", "dice: takes nodes, runs, tasks/<run> or events/<run>, not `" + what + "`");
+    }
+    let t0 = performance.now();
+    let ok = (await diceFetch(src));
+    if (not ok) {
+        return blankInfo(src, "error", "no answer from " + l.base + " for " + src);
+    }
+    return (await diceBuild(src, t0));
+}
+
+/// The watched-source poll for a `dice:` source: refill, rebuild when the
+/// rows moved, drop stale answers, wake the grid.
+#[ts(private)]
+async fn dicePollNow(src: str) -> () {
+    let prev = (js_get(diceCsvMemo, src) ?? "");
+    if (not (await diceFetch(src))) {
+        return;
+    }
+    if (diceCsv(src) == prev) {
+        return;
+    }
+    let _ = (await diceBuild(src, performance.now()));
+    dfClearAnswers(src);
+    dfBump(src);
+    return;
+}
+
+/// The fetch behind a `submit`/`cancel` question line: the action runs,
+/// the pending answer swaps for the result, and every open dice source
+/// repolls so the new state lands.
+#[ts(private)]
+async fn diceActionRun(src: str, key: str, text: str) -> () {
+    let t0 = performance.now();
+    let bad = |what: str| StreamAnswer { text: "", head: [], rows: [], matched: 0, err: what + ": the job companion did not answer", ms: (performance.now() - t0) };
+    let ans = if (text.starts_with("submit ")) {
+        let body = json_parse(text.slice_from(7));
+        let a = (await dicePost("/dice/submit", body));
+        (if ((a and json_is_str(a.run_id))) {
+            StreamAnswer { text: "= submitted " + str_of(a.run_id) + " · " + str_of((a.status ?? "running")), head: [], rows: [], matched: 0, err: "", ms: (performance.now() - t0) }
+        } else {
+            bad("submit")
+        })
+    } else {
+        let id = text.slice_from(7).trim();
+        let a = (await dicePost("/dice/cancel?run_id=" + encodeURIComponent(id), null));
+        (if (a and json_is_str(a.state)) {
+            StreamAnswer { text: "= " + id + " → " + str_of(a.state), head: [], rows: [], matched: 0, err: "", ms: (performance.now() - t0) }
+        } else {
+            bad("cancel")
+        })
+    };
+    answerMemo.set(key, ans);
+    for k in [...tables.keys()] {
+        let ks = js_as(k, "string");
+        if (ks.starts_with("dice:")) {
+            let _ = dicePollNow(ks);
+        }
+    }
+    dfBump(src);
+    return;
+}
+
+/// `streamAnswer` for a `dice:` source: `submit`/`cancel` lines are
+/// actions; any other line asks the materialized table.
+#[ts(private)]
+fn diceAnswer(src: str, text: str) -> StreamAnswer {
+    let key = src + " " + text;
+    let hit = js_get(answerMemo, key);
+    if hit {
+        return hit;
+    }
+    let t = js_get(tables, src);
+    if (not t) {
+        return StreamAnswer { text: "…", head: [], rows: [], matched: 0, err: "", ms: 0 };
+    }
+    let trim = text.trim();
+    if (trim.starts_with("submit ") or trim.starts_with("cancel ")) {
+        // an action line memoizes like an answer: it runs once per
+        // distinct text — editing the line runs it again.
+        let pending = StreamAnswer { text: "…", head: [], rows: [], matched: 0, err: "", ms: 0 };
+        answerMemo.set(key, pending);
+        let _ = diceActionRun(src, key, trim);
+        return pending;
+    }
+    let ans = askNow(t, text);
+    answerMemo.set(key, ans);
+    return ans;
 }

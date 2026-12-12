@@ -14,6 +14,7 @@
     import { enterPresent } from './app/presentmode';
     import { doUndo, doRedo } from './app/undo';
     import QuickdialDock from './QuickdialDock.gen.svelte';
+    import AnnoLayers from './AnnoLayers.svelte';
     import { DeskBarModel } from './ui/deskbar.gen.svelte';
 
     const m = new DeskBarModel();
@@ -117,6 +118,9 @@
                 </svg>
                 <span>{m.copyFirst ? 'Make a copy that is yours' : m.privacyLabel}</span>
             </button>
+            {#if ui.editLocked}
+                <span class="db-anno-note" data-testid="anno-stay-note">Your marks stay on this device</span>
+            {/if}
             <button
                 class="db-icon db-agentkey"
                 data-testid="connect-agent-btn"
@@ -289,6 +293,8 @@
                 >Edit</button>
             {/if}
         </div>
+
+        <AnnoLayers from="desk" />
 
         <!-- Clean Beam QR / Share button -->
         <button
@@ -569,6 +575,18 @@
 
     .deskbar.studio-dark .db-status svg {
         stroke: #6ee7b7;
+    }
+
+    .db-anno-note {
+        font-size: 11.5px;
+        color: var(--dim);
+        white-space: nowrap;
+        flex: none;
+        padding: 0 4px;
+    }
+
+    .deskbar.studio-dark .db-anno-note {
+        color: #9da6b8;
     }
 
     .db-privacy {

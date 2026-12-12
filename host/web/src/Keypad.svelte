@@ -1,30 +1,31 @@
 <script lang="ts">
     import { APP_NAME } from './brand';
+    import { KeypadModel } from './ui/keypad.gen.svelte';
 
-    let number = $state('');
     let { onopen, ondial }: { onopen: () => void; ondial: (number: string) => void } = $props();
+    const m = new KeypadModel(() => ({ onopen, ondial }));
 </script>
 
 <!-- r[impl app.phone.targets] -->
 <main>
-    <form onsubmit={(event) => { event.preventDefault(); if (number) ondial(number); }}>
+    <form onsubmit={(event) => m.submit(event)}>
         <span>{APP_NAME} Phone</span>
         <h1>Keypad</h1>
         <p class="hint">Call a friend by number, or open pages to draw, write, and share.</p>
-        <input aria-label="Nina number" type="tel" inputmode="none" autocomplete="off" value={number}
-            oninput={(event) => (number = event.currentTarget.value.replace(/[^0-9*#]/g, '').slice(0, 24))}
+        <input aria-label="Nina number" type="tel" inputmode="none" autocomplete="off" value={m.number}
+            oninput={(event) => m.onInput(event.currentTarget.value)}
             placeholder="Nina number" />
         <div class="quick">
-            <button type="button" class="chip" onclick={() => (number = '666')}>Try 666 · call Hayden</button>
+            <button type="button" class="chip" onclick={() => m.setPreset('666')}>Try 666 · call Hayden</button>
         </div>
         <div class="keys">
             {#each '123456789*0#' as key}
-                <button type="button" onclick={() => { if (number.length < 24) number += key; }}>{key}</button>
+                <button type="button" onclick={() => m.pressKey(key)}>{key}</button>
             {/each}
         </div>
         <div class="actions">
-            <button type="button" aria-label="Delete digit" disabled={!number} onclick={() => (number = number.slice(0, -1))}>⌫</button>
-            <button class="continue" type="submit" disabled={!number}>Continue to call</button>
+            <button type="button" aria-label="Delete digit" disabled={!m.number} onclick={() => m.backspace()}>⌫</button>
+            <button class="continue" type="submit" disabled={!m.number}>Continue to call</button>
         </div>
         <button class="pages" type="button" onclick={onopen}>Open {APP_NAME} pages</button>
     </form>

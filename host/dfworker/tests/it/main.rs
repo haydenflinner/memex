@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod dst;
+
 const DF: &str = env!("CARGO_BIN_EXE_memex-df");
 
 // ---- helpers --------------------------------------------------------
