@@ -135,7 +135,7 @@
     import { pickBrush, penSettingsFor, setPenSetting, setJitter, setPenCmap, resetPen, toggleStrokeEdit, onKritaFiles, forgetKrita } from './app/pen';
     import { verifyFaults, playWitness, playVerifyRun, playBot, toggleVerify, pinWitness, simtapeScrubTo } from './app/sim';
     import { setMobileMode, LETTER_CUT_Y, CELL_W, PHONE_SAFE_TOP, PHONE_SAFE_BOT, toggleShowCode, openPaperPick, applyPaperPick, applyPaperCustom, applyPaperSize, pageCardH } from './app/paper';
-    import { PICK_SIZES, pickUnits, pickName, pickSizeLabel, pickThumb, offSheetCount, cardOffSheet } from './app/paperpick';
+    import { PICK_SIZES, pickUnits, pickName, pickSizeLabel, dimensionLabel, pickThumb, offSheetCount, cardOffSheet } from './app/paperpick';
     import { searchSizes, groupByCategory, sizeMarker } from './sizelist';
     import { sizeList } from './app/sizesrc';
     import { parsePaper, paperUnits } from './papersize';
@@ -6906,7 +6906,7 @@
                             >
                                 <span class="pickthumb"><span class="picksheet" style:width="{t[0]}px" style:height="{t[1]}px"></span></span>
                                 <span class="pickname">{r.name}</span>
-                                <span class="pickmm">{r.unit === 'px' ? `${r.w}×${r.h}px` : `${r.w}×${r.h}${r.unit}`}</span>
+                                <span class="pickmm">{dimensionLabel(r.w, r.h, r.unit, d.orient === 'landscape')}</span>
                                 {#if off}<span class="pickoff">{off} off</span>{/if}
                             </button>
                         {/each}
