@@ -290,7 +290,10 @@
         border: 1px solid var(--gb-rule, rgba(20, 17, 24, 0.14));
         background: var(--gb-surface, #f8f7fa);
         color: inherit;
-        font: 600 12.5px/1 inherit;
+        font-family: inherit;
+        font-weight: 600;
+        font-size: 12.5px;
+        line-height: 1;
         cursor: pointer;
         white-space: nowrap;
         transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
@@ -444,7 +447,10 @@
         border: 1px dashed var(--gb-rule, rgba(20, 17, 24, 0.22));
         background: transparent;
         color: inherit;
-        font: 500 12px/1 inherit;
+        font-family: inherit;
+        font-weight: 500;
+        font-size: 12px;
+        line-height: 1;
         cursor: pointer;
     }
 
@@ -477,7 +483,10 @@
         border: 1.5px solid var(--gb-accent, #9f0f80);
         background: var(--gb-bg, #ffffff);
         color: inherit;
-        font: 600 12px/1 inherit;
+        font-family: inherit;
+        font-weight: 600;
+        font-size: 12px;
+        line-height: 1;
         outline: none;
     }
 
@@ -524,7 +533,10 @@
         border: 1px solid var(--gb-rule, rgba(20, 17, 24, 0.2));
         background: var(--gb-bg, #ffffff);
         color: inherit;
-        font: 500 13px/1.2 inherit;
+        font-family: inherit;
+        font-weight: 500;
+        font-size: 13px;
+        line-height: 1.2;
         outline: none;
     }
 
@@ -541,7 +553,10 @@
         border: 1px solid var(--gb-accent, #9f0f80);
         background: var(--gb-accent, #9f0f80);
         color: var(--gb-accent-ink, #ffffff);
-        font: 700 12.5px/1 inherit;
+        font-family: inherit;
+        font-weight: 700;
+        font-size: 12.5px;
+        line-height: 1;
         cursor: pointer;
         white-space: nowrap;
     }

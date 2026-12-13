@@ -96,15 +96,15 @@ export interface CapabilityCard {
         | 'curious-sandbox';
 }
 
-const REPO_BLOB = 'https://github.com/haydenflinner/dsa/blob/master';
+const REPO_BLOB = 'https://github.com/haydenflinner/memex/blob/master';
 
 /** The shipped evidence for the three browser-native maker tools. */
 const SENSOR_PROOF: Proof[] = [
     { label: 'Open the body-tracking mirror page', href: 'https://app.vannevar.tech/~nina/vannevar/mirror' },
     { label: 'Open the WebMIDI keyboard page', href: 'https://app.vannevar.tech/~nina/midiports' },
-    { label: 'pose e2e test', href: `${REPO_BLOB}/host/web/e2e/pose_try.js` },
+    { label: 'pose e2e test', href: `${REPO_BLOB}/host/web/e2e/pose_try.lina` },
     { label: 'MIDI ports e2e test', href: `${REPO_BLOB}/host/web/e2e/midiports_try.js` },
-    { label: 'SAM cutout e2e test', href: `${REPO_BLOB}/host/web/e2e/sam_try.js` },
+    { label: 'SAM cutout e2e test', href: `${REPO_BLOB}/host/web/e2e/sam_try.lina` },
 ];
 
 export interface Persona {

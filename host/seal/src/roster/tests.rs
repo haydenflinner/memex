@@ -4,6 +4,40 @@ use crate::boxkey::BoxKey;
 const NOW: u64 = 1_700_000_000_000;
 const HOST: Mode = Mode::Host { now: NOW };
 
+// r[verify sec.bot.key-stamp]
+#[test]
+fn legacy_human_replays_with_original_head() {
+    fn legacy(text: String) -> String {
+        text.replace(r#","bot":false,"controller":null"#, "")
+            .replace(r#","bot":false"#, "")
+    }
+    let mut p = P::new("before stamps");
+    p.add_device(&p.dev.clone(), &IdentityKey::generate()).unwrap();
+    let mut original = p.ro.ops().to_vec();
+    let mut head = String::new();
+    for (op, signer) in original.iter_mut().zip([&p.keycard, &p.dev]) {
+        op.prev = head;
+        let old = legacy(String::from_utf8(op.signed_bytes()).unwrap());
+        op.sig = b64(&signer.sign(old.as_bytes()).to_bytes());
+        head = op.hash_bytes(old.as_bytes());
+    }
+    let json = legacy(serde_json::to_string(&original).unwrap());
+    assert!(!json.contains("\"bot\""));
+    let mut ops: Vec<Op> = serde_json::from_str(&json).unwrap();
+    let ro = Roster::from_ops(&ops, &Alone).unwrap();
+    assert!(!ro.is_bot_person());
+    assert_eq!(ro.head(), head);
+    assert_eq!(ops[1].hash(), ro.head());
+    let saved = serde_json::to_string(ro.ops()).unwrap();
+    let restored: Vec<Op> = serde_json::from_str(&saved).unwrap();
+    assert_eq!(Roster::from_ops(&restored, &Alone).unwrap().head(), head);
+    assert!(Roster::genesis(&ops[0], &Alone, HOST).is_err());
+    if let Body::AddDevice { bot, .. } = &mut ops[1].body {
+        *bot = true;
+    }
+    assert!(Roster::from_ops(&ops, &Alone).is_err());
+}
+
 /// A person and the secrets its first device can reach.
 struct P {
     keycard: IdentityKey,

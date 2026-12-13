@@ -79,6 +79,18 @@ type Backlogs = Arc<std::sync::Mutex<HashMap<String, (u64, Arc<AtomicUsize>)>>>;
 /// which the frame queue can't carry.
 type Conns = Arc<Mutex<HashMap<String, (u64, iroh::endpoint::Connection)>>>;
 
+fn keeper_relay(url: RelayUrl) -> RelayMode {
+    let mut config = RelayConfig::from(url);
+    // URL::join drops the query. Native iroh sends this as Bearer.
+    config.auth_token = config.url.query_pairs()
+        .find(|(key, _)| key == "token")
+        .map(|(_, value)| value.into_owned());
+    if let (Some(quic), Some(port)) = (&mut config.quic, configured_port("KEEPER_QAD_PORT")) {
+        quic.port = port;
+    }
+    RelayMode::Custom([config].into_iter().collect())
+}
+
 fn configured_port(name: &str) -> Option<u16> {
     std::env::var_os(name).map(|port| {
         port.to_str()
@@ -307,13 +319,7 @@ async fn main() {
         },
         None => None,
     };
-    let custom_relay = relay_url.clone().map(|url| {
-        let mut config = RelayConfig::from(url);
-        if let (Some(quic), Some(port)) = (&mut config.quic, configured_port("KEEPER_QAD_PORT")) {
-            quic.port = port;
-        }
-        RelayMode::Custom([config].into_iter().collect())
-    });
+    let custom_relay = relay_url.clone().map(keeper_relay);
     // WebRTC custom transport, the browser can't open UDP sockets, so a
     // WebRTC data channel is the only direct (non-relay) path a browser
     // peer can ever take to us. Signaling rides a second QUIC connection
@@ -853,7 +859,7 @@ fn watchdog_should_exit(fails: u32, quiet: std::time::Duration) -> bool {
 
 async fn self_dial(relay: RelayUrl, ep: &iroh::Endpoint) -> bool {
     let probe = match iroh::Endpoint::builder(presets::Minimal)
-        .relay_mode(RelayMode::custom([relay.clone()]))
+        .relay_mode(keeper_relay(relay.clone()))
         .bind()
         .await
     {

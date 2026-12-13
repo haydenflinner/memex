@@ -1,5 +1,4 @@
-// Loads the homepage guestbook iframe when the visitor scrolls near
-// `#guestbook`. Offline or with save-data on, it waits for the button.
+// Load a shared book nearby. A local book waits for the button.
 (() => {
     const roots = document.querySelectorAll('[data-guestbook-embed]');
     if (!roots.length) return;
@@ -71,7 +70,7 @@
         const placeholder = root.querySelector('[data-gb-placeholder]');
         const enterBtn = root.querySelector('[data-gb-enter]');
         const statusEl = root.querySelector('[data-gb-status]');
-        const baseSrc = root.getAttribute('data-gb-src') || 'https://app.vannevar.tech/?embed=guestbook';
+        const baseSrc = root.getAttribute('data-gb-src') || 'https://app.vannevar.tech/?embed=guestbook#/guestbook';
         let mounted = false;
 
         const mount = () => {
@@ -98,7 +97,7 @@
 
         enterBtn?.addEventListener('click', () => mount());
 
-        if (!shouldDeferAutoLoad() && typeof IntersectionObserver !== 'undefined') {
+        if (resolveEmbedSrc(baseSrc).includes('#t=') && !shouldDeferAutoLoad() && typeof IntersectionObserver !== 'undefined') {
             const io = new IntersectionObserver(
                 (entries) => {
                     for (const entry of entries) {

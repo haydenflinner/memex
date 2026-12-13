@@ -502,37 +502,14 @@
       }
     });
 
-    var gl = canvas.getContext('webgl2', {
-      alpha: false,
-      antialias: false,
-      depth: false,
-      stencil: false,
-      powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
-    });
-
-    if (!gl) {
-      if (fallbackEl) fallbackEl.hidden = false;
-      if (statusEl) statusEl.textContent = 'WebGL2 unavailable in this browser';
-      root.dataset.shaderState = 'error';
-      return;
-    }
-
-    var vertShader = gl.createShader(gl.VERTEX_SHADER);
-    gl.shaderSource(vertShader, VERT_SRC);
-    gl.compileShader(vertShader);
-    if (!gl.getShaderParameter(vertShader, gl.COMPILE_STATUS)) {
-      if (statusEl) statusEl.textContent = 'Vertex shader init failed';
-      return;
-    }
-
+    // Leave the still on screen until Play, an edit or a preset change.
+    var gl = null;
+    var vertShader = null;
     var program = null;
     var uResLoc = null;
     var uTimeLoc = null;
     var activePreset = 'original';
-    var reducedMotion =
-      window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    var playing = !reducedMotion;
+    var playing = false;
     var inView = true;
     var simTime = 2.4;
     var lastFrameMs = 0;
@@ -543,7 +520,9 @@
 
     function resizeCanvas() {
       var rect = canvas.getBoundingClientRect();
-      var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      // The raymarcher runs 50 steps per pixel. Bound the drawing buffer
+      // independently of display density and keep the CSS aspect ratio.
+      var dpr = Math.min(1, 540 / rect.width, 480 / rect.height);
       var w = Math.max(320, Math.round((rect.width || 640) * dpr));
       var h = Math.max(240, Math.round((rect.height || 460) * dpr));
       if (canvas.width !== w || canvas.height !== h) {
@@ -590,6 +569,24 @@
         return false;
       }
 
+      if (!gl) {
+        gl = canvas.getContext('webgl2', {
+          alpha: false, antialias: false, depth: false, stencil: false,
+        });
+        if (!gl) {
+          if (fallbackEl) fallbackEl.hidden = false;
+          if (statusEl) statusEl.textContent = 'WebGL2 unavailable in this browser';
+          root.dataset.shaderState = 'error';
+          return false;
+        }
+        vertShader = gl.createShader(gl.VERTEX_SHADER);
+        gl.shaderSource(vertShader, VERT_SRC);
+        gl.compileShader(vertShader);
+        if (!gl.getShaderParameter(vertShader, gl.COMPILE_STATUS)) {
+          if (statusEl) statusEl.textContent = 'Vertex shader init failed';
+          return false;
+        }
+      }
       var fragSrc = FRAG_HEADER + '\n' + guarded.code + '\n' + FRAG_FOOTER;
       var fs = gl.createShader(gl.FRAGMENT_SHADER);
       gl.shaderSource(fs, fragSrc);
@@ -694,6 +691,7 @@
 
     if (toggleBtn) {
       toggleBtn.addEventListener('click', function () {
+        if (!program && !compileBody(textarea.value)) return;
         playing = !playing;
         updateToggleUi();
         if (playing) {
@@ -747,14 +745,7 @@
       io.observe(root);
     }
 
-    // Boot with Xor's Fire immediately (pre-highlighted HTML is already in DOM)
     updateToggleUi();
-    compileBody(textarea.value);
-    if (playing) {
-      ensureLoop();
-    } else if (fpsEl) {
-      fpsEl.textContent = 'static';
-    }
 
     // Expose lightweight handle for verification and external tweaks
     root.__shaderDemo = {
