@@ -81,6 +81,7 @@ impl Mark {
 /// except `marks`, which keeps source order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Manifest {
+    pub widgets: Vec<Widget>,
     pub uses: Vec<String>,
     pub modules: Vec<String>,
     pub natives: Vec<String>,
@@ -94,6 +95,15 @@ pub struct Manifest {
     pub own_live: Vec<String>,
     pub marks: Vec<Mark>,
     pub fx: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Widget {
+    pub model: String,
+    pub binding: Option<String>,
+    pub kind: Option<String>,
+    pub from_text: bool,
+    pub canvas: bool,
 }
 
 impl Manifest {
@@ -138,6 +148,9 @@ pub const MARK_TAIL: &str =
 pub fn with_host_marks(source: &str) -> std::borrow::Cow<'_, str> {
     if source.contains("#[") && !source.ends_with(MARK_TAIL) {
         std::borrow::Cow::Owned(format!("{source}{MARK_TAIL}"))
+    } else if !source.ends_with('\n') {
+        // The editor strips the last newline. A final let uses it to end the statement.
+        std::borrow::Cow::Owned(format!("{source}\n"))
     } else {
         std::borrow::Cow::Borrowed(source)
     }
@@ -309,6 +322,48 @@ fn manifest_with(source: &str, lib: &Library<()>) -> Result<Manifest, String> {
 
     // Pass 2: resolve every name to what it refers to.
     let res = Resolutions::from(loaded.solver);
+    let mut widgets = Vec::new();
+    let mut models = BTreeSet::new();
+    let mut canvases = BTreeSet::new();
+    for stmt in ast.own_stmts() {
+        let StmtKind::Item(item) = stmt.kind() else { continue };
+        let ItemKind::Impl(imp) = item.kind() else { continue };
+        if imp.pact.as_ref().is_some_and(|p| p.lexeme == "ui::Face") {
+            models.insert(imp.target.lexeme.clone());
+        }
+        if imp.pact.as_ref().is_some_and(|p| p.lexeme == "Draw") {
+            canvases.insert(imp.target.lexeme.clone());
+        }
+    }
+    if !models.is_empty() {
+        for stmt in ast.own_stmts() {
+            match stmt.kind() {
+                StmtKind::Let(l) => {
+                    let parse::components::PatKind::Ident(id) = l.left.kind() else { continue };
+                    let Some(shared::Ty::Adt(a, _)) = res.node_ty(&l.right.id()) else { continue };
+                    let model = res.adts[*a].name.clone();
+                    if models.contains(&model) && own(id.location.span.start) {
+                        let canvas = canvases.contains(&model);
+                        widgets.push(Widget { model, binding: Some(id.lexeme.clone()), kind: None, from_text: false, canvas });
+                    }
+                }
+                StmtKind::Item(item) => {
+                    let Some(attr) = item.attrs().iter().find(|a| a.name.lexeme == "card") else { continue };
+                    let model = match item.kind() {
+                        ItemKind::Struct(s) => s.name.lexeme.clone(),
+                        ItemKind::Impl(i) => i.target.lexeme.clone(),
+                        _ => continue,
+                    };
+                    if models.contains(&model) {
+                        let kind = attr.args.first().cloned().unwrap_or_else(|| model.to_lowercase());
+                        let from_text = methods.get(&model).is_some_and(|ms| ms.contains(&format!("{model}::from_text")));
+                        widgets.push(Widget { model, binding: None, kind: Some(kind), from_text, canvas: false });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     #[derive(Default)]
     struct Out {
         calls: BTreeSet<String>,
@@ -396,6 +451,7 @@ fn manifest_with(source: &str, lib: &Library<()>) -> Result<Manifest, String> {
     );
     let driver = CHROME_VERBS.iter().any(|v| reached.contains(*v));
     Ok(Manifest {
+        widgets,
         uses: uses.into_iter().collect(),
         modules: modules.into_iter().collect(),
         natives: reached.into_iter().collect(),

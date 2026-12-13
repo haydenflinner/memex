@@ -17,7 +17,7 @@
 
     $effect(() => {
         const nextNum = props.initialNumber;
-        if (nextNum && nextNum !== lastInitialNumber) {
+        if (nextNum != null && nextNum !== lastInitialNumber) {
             lastInitialNumber = nextNum;
             m.digits = nextNum;
             m.scheduleExtLookup(nextNum);
@@ -731,13 +731,15 @@
                     <section class="op0-dialpad-card" data-testid="operator0-keypad">
                         <div class="op0-display">
                             <div class="op0-digits-row">
-                                <span class="op0-digits" data-testid="operator0-digits">{m.activeExt}</span>
+                                <span class="op0-digits" data-testid="operator0-digits">{m.digits}</span>
                                 {#if m.digits && m.digits !== '0'}
                                     <button type="button" class="op0-bksp" aria-label="Backspace" onclick={() => m.backspace()}>⌫</button>
                                 {/if}
                             </div>
                             <span class="op0-display-hint">
-                                {#if isOpZero}
+                                {#if !m.digits}
+                                    Enter an extension using the keypad.
+                                {:else if isOpZero}
                                     the Operator · @operator · ext. 0
                                 {:else if m.activeUnclaimed && operator0.backendOnline}
                                     Unclaimed extension · click Claim #{m.activeExt}
@@ -784,6 +786,7 @@
                                 class:mode-group={!m.activeUnclaimed && m.activeMode === 'live_group'}
                                 class:mode-offline={!m.activeUnclaimed && (m.activeMode === 'offline' || m.activeMode === 'muted')}
                                 data-testid="operator0-primary-cta"
+                                disabled={!m.digits}
                                 onclick={() => void m.placeCall()}
                             >
                                 {#if m.activeUnclaimed && operator0.backendOnline}

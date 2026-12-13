@@ -34,7 +34,7 @@ fn split(lit: &str) -> (Vec<String>, Vec<String>) {
                 fence = Some(t[3..].to_string());
             }
             Some(lang) if t == "```" => {
-                if lang == "mimas" {
+                if lang == "lina" {
                     code.push(buf.join("\n"));
                 }
                 buf.clear();
@@ -58,7 +58,7 @@ fn every_chapter_runs_green() {
     for dir in ["games", "lessons"] {
         for e in std::fs::read_dir(root.join(dir)).unwrap().flatten() {
             let p = e.path();
-            if p.extension().is_some_and(|x| x == "mimas") {
+            if p.extension().is_some_and(|x| x == "lina") {
                 by_stem.insert(
                     p.file_stem().unwrap().to_string_lossy().to_lowercase(),
                     std::fs::read_to_string(&p).unwrap(),
@@ -72,7 +72,7 @@ fn every_chapter_runs_green() {
     let mut chapters = 0;
     for e in std::fs::read_dir(&book).unwrap().flatten() {
         let p = e.path();
-        if p.extension().is_none_or(|x| x != "lit") {
+        if p.extension().is_none_or(|x| x != "memex") {
             continue;
         }
         chapters += 1;

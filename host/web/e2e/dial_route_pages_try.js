@@ -42,6 +42,10 @@ async function clearAndType(d, selector, text) {
 }
 
 const d = await Driver.launch({ shell: true });
+// Keep the browser near noon so the starter rule for quiet hours cannot
+// intercept the delegation case. Etc/GMT offsets use the POSIX sign.
+const offset = new Date().getUTCHours() - 12;
+await d.send('Emulation.setTimezoneOverride', { timezoneId: 'Etc/GMT' + (offset >= 0 ? '+' : '') + offset });
 await d.send('Emulation.setDeviceMetricsOverride', { width: 1360, height: 900, deviceScaleFactor: 1, mobile: false });
 const ev = (e) => d.eval(e, true);
 

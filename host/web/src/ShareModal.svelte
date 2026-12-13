@@ -1,5 +1,6 @@
 <script lang="ts">
     // ShareModal — Share link and live Beam QR modal over `sharemodal.svelte.lina`.
+    import { acl } from "./app/state/acl.svelte";
     import { desk } from './app/state/desk.svelte';
     import { deskmode } from './app/state/deskmode.gen.svelte';
     import { dialogFocus } from './app/dialogfocus';
@@ -29,25 +30,29 @@
         <header class="sm-head">
             <div>
                 <h2>Share "{desk.pageLabelCur}"</h2>
-                <p class="sm-sub">Scan the QR code on another device or copy a direct link.</p>
+                <p class="sm-sub">{m.shareUrl ? "Scan the code or copy the link." : "Only this device holds this page."}</p>
             </div>
             <button class="sm-close" aria-label="Close share dialog" onclick={() => deskmode.closeShare()}>
                 <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4 L12 12 M12 4 L4 12" /></svg>
             </button>
         </header>
 
+        {#if m.shareUrl}
         <div class="sm-qr-box">
             {#if m.qrUrl}
                 <img class="sm-qr" src={m.qrUrl} alt="QR code for this page" />
             {:else if m.qrErr}
                 <div class="sm-qr-placeholder sm-err" data-testid="share-qr-error">{m.qrErr}</div>
-            {:else if m.localOnly}
-                <div class="sm-qr-placeholder" data-testid="share-local-only">This page is only on this device. Make a link so others can open it.</div>
             {:else}
                 <div class="sm-qr-placeholder">Generating QR code…</div>
             {/if}
         </div>
 
+        {/if}
+        {#if m.localOnly && !acl.me}
+            <p>Join to send pages to people. Until then this page stays on this device.</p>
+            <button class="sm-copy onaccent" onclick={() => { deskmode.closeShare(); acl.wizOpen = true; }}>Join to share</button>
+        {:else}
         <div class="sm-link-row">
             <input
                 class="sm-link"
@@ -63,6 +68,7 @@
             </button>
         </div>
 
+        {/if}
         {#if m.linkErr}
             <p class="sm-note sm-err" role="alert" data-testid="share-link-error">{m.linkErr}</p>
         {/if}
@@ -77,33 +83,33 @@
                     <span class="sm-meta">Copy</span>
                 </button>
             {/if}
-            <button class="sm-row" disabled={m.busy} onclick={() => void m.toggleVersionPin()}>
-                <span>{m.pinMode ? 'Switch back to live link' : 'Pin link to this exact version'}</span>
-                <span class="sm-meta">{m.pinMode ? 'Pinned' : 'Snapshot'}</span>
-            </button>
-            {#if !m.guest}
-                <button class="sm-row" data-testid="share-assign" disabled={m.busy} onclick={() => void m.assignHomework()}>
-                    <span>Create student homework copy link</span>
-                    <span class="sm-meta">Assign</span>
+            <details><summary>More options</summary>
+                <button class="sm-row" disabled={m.busy} onclick={() => void m.toggleVersionPin()}>
+                    <span>{m.pinMode ? 'Switch back to live link' : 'Pin link to this exact version'}</span>
+                    <span class="sm-meta">{m.pinMode ? 'Pinned' : 'Snapshot'}</span>
                 </button>
-            {/if}
-            <button class="sm-row" onclick={() => void m.pinToProfile()}>
-                <span>Add link card to my profile</span>
-                <span class="sm-meta">Profile</span>
-            </button>
-            <button class="sm-row" onclick={() => m.openBeamConnect()}>
-                <span>Beam, pair, or start live voice call</span>
-                <span class="sm-meta">Connect</span>
-            </button>
-            <button class="sm-row" data-testid="share-connect-agent" onclick={() => deskmode.openKeycards()}>
-                <span>Connect an agent with a scoped key</span>
-                <span class="sm-meta">Keycard</span>
-            </button>
+                {#if !m.guest}
+                    <button class="sm-row" data-testid="share-assign" disabled={m.busy} onclick={() => void m.assignHomework()}>
+                        <span>Create student homework copy link</span>
+                        <span class="sm-meta">Assign</span>
+                    </button>
+                {/if}
+                <button class="sm-row" onclick={() => void m.pinToProfile()}>
+                    <span>Add link card to my profile</span>
+                    <span class="sm-meta">Profile</span>
+                </button>
+                <button class="sm-row" onclick={() => m.openBeamConnect()}>
+                    <span>Beam, pair, or start live voice call</span>
+                    <span class="sm-meta">Connect</span>
+                </button>
+            </details>
         </div>
     </div>
 {/if}
 
 <style>
+    summary { cursor: pointer; padding: 10px; }
+    details .sm-row { width: 100%; }
     .sm-scrim {
         position: fixed;
         inset: 0;

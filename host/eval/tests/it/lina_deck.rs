@@ -31,7 +31,7 @@ fn deck() -> (Game, HashMap<String, std::path::PathBuf>) {
     // `name:` entries across web/src/*.ts; book index pages are the
     // `members:` lists and `id:`s in shelves.ts. All since the shelves
     // refactor dropped curriculum.ts.
-    let placeholder = pages["mimas"].clone();
+    let placeholder = pages["lina"].clone();
     for entry in std::fs::read_dir(root.join("src")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|e| e.to_str()) != Some("ts") {
@@ -59,7 +59,7 @@ fn deck() -> (Game, HashMap<String, std::path::PathBuf>) {
             }
         }
     }
-    let src = std::fs::read_to_string(pages["mimas"].clone()).unwrap();
+    let src = std::fs::read_to_string(pages["lina"].clone()).unwrap();
     let src = literate_eval::splice_includes(&src, |inc| {
         pages
             .get(&inc.to_lowercase())

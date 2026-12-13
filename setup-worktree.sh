@@ -206,7 +206,13 @@ fi
 # `.gen.{ts,svelte.ts,svelte,test.ts}` files are NOT committed in git; the
 # build graph materializes them from `host/web/{rules,nina,components,stores}`
 # via APFS CoW cache (~50ms warm) or `tools/tsgen sync` (cold).
-if [ -x ./tools/nina ]; then
+if [ "${DSA_BOOTSTRAP_LINA:-}" = 1 ]; then
+    # A fresh remote checkout has the runner shim but no compiler.
+    if [ ! -x host/target/debug/lina ] && [ ! -x lina/target/debug/lina ]; then
+        ./tools/build-lock cargo build --locked --manifest-path lina/Cargo.toml -p lina-cli
+    fi
+    ./tools/memex verify tsgen-eject
+elif [ -x ./tools/nina ]; then
     echo "host/web: materializing ejected .gen.* files (tools/nina verify tsgen-eject)"
     ./tools/nina verify tsgen-eject ||
         echo "host/web: tsgen-eject deferred (run ./tools/nina verify tsgen-eject once lina/cargo are ready)"

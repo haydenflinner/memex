@@ -42,7 +42,7 @@
 <style>
     .toasts {
         position: fixed;
-        top: 12px;
+        top: calc(60px + env(safe-area-inset-top, 0px));
         right: 12px;
         z-index: 80;
         display: flex;

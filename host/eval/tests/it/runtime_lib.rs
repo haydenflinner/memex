@@ -407,7 +407,8 @@ fn piano_hovers_through_game_hit() {
     let src = std::fs::read_to_string(dir.join("piano.lina")).unwrap();
     let src = literate_eval::splice_includes(&src, |inc| std::fs::read_to_string(dir.join(format!("{inc}.lina"))).ok()).unwrap();
     let mut g = Game::compile(&src).unwrap_or_else(|e| panic!("{e}"));
-    let at = Input { mouse_x: 75.0, mouse_y: 450.0, dt: 1.0 / 60.0, ..Default::default() };
+    // The first white key spans y = 140..380. Black keys stop at 260.
+    let at = Input { mouse_x: 75.0, mouse_y: 320.0, dt: 1.0 / 60.0, ..Default::default() };
     let mut lit = false;
     for _ in 0..4 {
         let prims = g.feed_and_frame(at.clone(), vec![]).unwrap();

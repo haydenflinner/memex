@@ -134,7 +134,7 @@
     import { GPU_REDUCED_KEY, checkKey, gpuAnyway, gpuReducedGo } from './app/gpugate';
     import { pickBrush, penSettingsFor, setPenSetting, setJitter, setPenCmap, resetPen, toggleStrokeEdit, onKritaFiles, forgetKrita } from './app/pen';
     import { verifyFaults, playWitness, playVerifyRun, playBot, toggleVerify, pinWitness, simtapeScrubTo } from './app/sim';
-    import { LETTER_CUT_Y, CELL_W, PHONE_SAFE_TOP, PHONE_SAFE_BOT, toggleShowCode, openPaperPick, applyPaperPick, applyPaperCustom, applyPaperSize, pageCardH } from './app/paper';
+    import { setMobileMode, LETTER_CUT_Y, CELL_W, PHONE_SAFE_TOP, PHONE_SAFE_BOT, toggleShowCode, openPaperPick, applyPaperPick, applyPaperCustom, applyPaperSize, pageCardH } from './app/paper';
     import { PICK_SIZES, pickUnits, pickName, pickSizeLabel, pickThumb, offSheetCount, cardOffSheet } from './app/paperpick';
     import { searchSizes, groupByCategory, sizeMarker } from './sizelist';
     import { sizeList } from './app/sizesrc';
@@ -482,7 +482,7 @@
     class:laser={!!deck.present?.laser}
     class:chrome={deskmode.legacyRail && ui.chromeOn && !ui.readMode}
     class:ribbon={deskmode.legacyRail && ui.topChrome && !ui.readMode}
-    class:readmode={ui.readMode}
+    class:readmode={ui.readMode} class:infinite={vp.infinite}
     class:lens-draw={ui.lens === 'draw'}
     class:drawing-focus={ui.drawingFocus}
     class:lens-code={ui.lens === 'code'}
@@ -1067,7 +1067,7 @@
                                     class="proselink"
                                     aria-label={l.label || undefined}
                                     href={pageUrl(l.dest.slice(9))}
-                                    title={l.dest.slice(9)}
+                                    title={l.label || l.dest.slice(9)}
                                     style:left="{l.x}px"
                                     style:top="{l.y}px"
                                     style:width="{l.w}px"
@@ -1090,7 +1090,7 @@
                                     href={safeHref(l.dest)}
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    title={l.dest}
+                                    title={l.label || l.dest}
                                     style:left="{l.x}px"
                                     style:top="{l.y}px"
                                     style:width="{l.w}px"
@@ -1139,7 +1139,7 @@
                                     class="proselink"
                                     aria-label={l.label || undefined}
                                     href={pageUrl(l.dest.slice(9))}
-                                    title={l.dest.slice(9)}
+                                    title={l.label || l.dest.slice(9)}
                                     style:left="{l.x}px"
                                     style:top="{l.y}px"
                                     style:width="{l.w}px"
@@ -1162,7 +1162,7 @@
                                     href={safeHref(l.dest)}
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    title={l.dest}
+                                    title={l.label || l.dest}
                                     style:left="{l.x}px"
                                     style:top="{l.y}px"
                                     style:width="{l.w}px"
@@ -1366,6 +1366,7 @@
                 {@const qiFlow = qiFlowOf(card.kind, cmds.cardQi)}
                 {@const sface = structuredFace(card.kind, cmds.cardQi)}
                 {@const rtree = renderTreeFor(card, cmds.cardQi, cmds.kindTrees)}
+                {@const visiblePins = rt.cardPins.get(card.id)?.filter(p => !cmds.kindTrees[card.id]?.models?.includes(p.name))}
                 {@const session = qiEvalSession(card.kind, cmds.cardQi)}
                 {@const faceMode = qiFaceMode(card.kind, cmds.cardQi)}
                 {@const projection = faceMode === "mount" ? mountFace(card, desk.pageId ?? "") : null}
@@ -1400,7 +1401,7 @@
                     class:editchrome={cardEditing(card.id)}
                     class:zoomed={vp.cardZoom === card.id && !!vp.cardZoomBox}
                     class:mergeconflict={hist.mergeConflicts.includes(card.id)}
-                    class:offsheet={cardOffSheet(card, pageCardH(card), vp.paperW, vp.paperH, vp.sheetStride, vp.docPaged, vp.pageCount)}
+                    class:offsheet={!vp.infinite && cardOffSheet(card, pageCardH(card), vp.paperW, vp.paperH, vp.sheetStride, vp.docPaged, vp.pageCount)}
                     class:chartopen={card.kind === 'chart' && rt.chartEditId === card.id}
                     class:sel={crd.cardSel.includes(card.id)}
                     class:flowhide={!!ui.flowRank && !ui.flowRank.has(card.id)}
@@ -2386,7 +2387,7 @@
                                         {/each}
                                         <input
                                             class="askin"
-                                            placeholder={tm.asks.length ? 'ask another…' : `ask: sum(${tm.cols.find((c) => c.unit)?.name ?? tm.cols.at(-1)?.name ?? 'qty'}) · total = a * b · x where y > 3 · sum(y) by x`}
+                                            placeholder={tm.asks.length ? 'ask another…' : "Ask or compute, e.g. total = price * qty"}
                                             spellcheck="false"
                                             onpointerdown={(e) => e.stopPropagation()}
                                             onkeydown={(e) => {
@@ -2781,7 +2782,7 @@
                                         class="proselink"
                                         aria-label={l.label || undefined}
                                         href={pageUrl(l.dest.slice(9))}
-                                        title={l.dest.slice(9)}
+                                        title={l.label || l.dest.slice(9)}
                                         style:left="{l.x}px"
                                         style:top="{l.y}px"
                                         style:width="{l.w}px"
@@ -2800,7 +2801,7 @@
                                         href={safeHref(l.dest)}
                                         target="_blank"
                                         rel="noopener noreferrer"
-                                        title={l.dest}
+                                        title={l.label || l.dest}
                                         style:left="{l.x}px"
                                         style:top="{l.y}px"
                                         style:width="{l.w}px"
@@ -2810,16 +2811,13 @@
                                 {/if}
                             {/each}
                         {:else}
-                            <!-- A failed (or empty) typeset must still
-                                 show the source — an errored prose card
-                                 that hid its text could only be fixed
-                                 blind. -->
                             <div class="prosefail">
                                 {#if rt.proseErr[card.id]}
                                     <!-- miette-style: what happened, help, ▸ details (src/diag.ts) -->
                                     <DiagLine raw={rt.proseErr[card.id]} />
+                                {:else if card.text.trim()}
+                                    <div class="prose-wait" role="status" aria-label="Typesetting"></div>
                                 {/if}
-                                <pre class="proseraw">{card.text}</pre>
                             </div>
                         {/if}
                     {:else if card.kind === 'tty'}
@@ -2902,7 +2900,7 @@
                             {/if}
                         </div>
                     {:else}
-                        <div class="card-editor" use:cmCard={card.id}></div>
+                        <div class="card-editor" class:formula={card.kind === "code"} class:emptyformula={card.kind === "code" && !card.text} use:cmCard={card.id}></div>
                     {/if}
                     {#if cmds.cardFaults[card.id]}
                         <!-- a handler on this card faulted (HC1 run model) -->
@@ -2937,12 +2935,12 @@
                             {/if}
                         </div>
                     {/if}
-                    {#if card.kind === 'code' && rt.cardPins.get(card.id)?.length}
+                    {#if card.kind === 'code' && visiblePins?.length}
                         <!-- a document's livelits: the picture a `let` binds,
                              in the flow under its code, still answering to
                              its `Poke` regions -->
                         <div class="cardouts">
-                            {#each rt.cardPins.get(card.id) ?? [] as p (p.name)}
+                            {#each visiblePins as p (p.name)}
                                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions (keys bubble up from the ⤢ button and the pokes: ⌘⇧E opens the explorer) -->
                                 <div class="cardout cardpin" data-scene={p.name} role="group" aria-label="{p.name}, a picture" onkeydown={(e) => exploreKey(e, () => openVizExplorer(p, e.currentTarget.querySelector('.dx-open')))}>
                                     <div class="vizpinhead cardpinhead">
@@ -2995,6 +2993,9 @@
                                 </div>
                             {/each}
                         </div>
+                    {/if}
+                    {#if card.kind === "code" && cmds.kindTrees[card.id]?.widget}
+                        <RenderTree tree={cmds.kindTrees[card.id]} {card} face={{mode: "page"}} />
                     {/if}
                     {#if (card.kind === 'code' || session?.includes) && rt.cardOuts.get(card.id)?.length}
                         <div class="cardouts">
@@ -3802,7 +3803,7 @@
 {/if}
 {#if !ui.guestbookEmbed}
 <div class="phone-actions" class:actionrow={ui.mobile && ui.phoneFlow}>
-    {#if !deskmode.driveOpen && !deskmode.settingsOpen && !deskmode.shareOpen && !(deskmode.desk === 'studio' && deskmode.studioLayersOpen) && deskmode.desk !== 'ide' && !(ui.mobile && (deskmode.desk === 'lounge' || deskmode.desk === 'studio'))}
+    {#if !game.gameFullscreen && !desk.paperPick && !ui.cmdMenu && !deskmode.driveOpen && !deskmode.settingsOpen && !deskmode.shareOpen && !(deskmode.desk === 'studio' && deskmode.studioLayersOpen) && deskmode.desk !== 'ide' && !(ui.mobile && (deskmode.desk === 'lounge' || deskmode.desk === 'studio'))}
         <HeraldDock onopen={() => void openPageNamed(HERALD_PAGE)} />
     {/if}
     {#if deskmode.legacyRail && ui.mobile && !game.gameFullscreen && !acl.wizOpen && (!acl.me || acl.me.keycard) && !game.tour}
@@ -6856,8 +6857,21 @@
              back on paper. -->
         {@const d = desk.paperPick}
         {@const found = d.q.trim() === '' ? [] : searchSizes(d.sizes, d.q, d.recent)}
-        <div class="scrim" onclick={() => (desk.paperPick = null)} role="presentation"></div>
-        <div class="paperpick" style:left="{d.x}px" style:top="{d.y}px">
+        <div class="scrim" style:z-index={99} onclick={() => (desk.paperPick = null)} role="presentation"></div>
+        <div class="paperpick" role="dialog" aria-label="Page setup">
+            <div class="pickrow"><strong>Page setup</strong>
+                <button class="picktog" style:margin-left="auto" onclick={() => desk.paperPick = null}>Done</button>
+            </div>
+            <div class="pickrow">On phones
+                <button class="picktog" disabled={ui.editLocked} onclick={() => setMobileMode('')}>Automatic</button>
+            </div>
+            <div class="phone-options">
+                {#each [['reflow', 'Reflow', 'Single column'], ['sheet', 'Keep sheet', 'Pan and zoom'], ['play', 'Play', 'Open the stage']] as option}
+                    <button class="picktog" class:on={d.mobile === option[0]} data-mobile={option[0]}
+                        aria-pressed={d.mobile === option[0]} disabled={ui.editLocked}
+                        onclick={() => setMobileMode(option[0])}>{option[1]}<small>{option[2]}</small></button>
+                {/each}
+            </div>
             <!-- the community list's search: every word hits name,
                  aliases, category or size text; empty shows the
                  format grid. The cached copy keeps it offline, and a
@@ -6908,13 +6922,13 @@
                     {@const off = offSheetCount(app.cards, u[0], u[1], vp.docPaged, PAGE_GAP, PG_BOT, (c) => pageCardH(c as PageCard))}
                     <button
                         class="pick"
-                        class:cur={s === vp.paper.size && (d.orient === 'landscape') === vp.paper.landscape}
-                        title="{pickName(s, d.orient === 'landscape')} — {pickSizeLabel(s)} — {u[0]}×{u[1]} units{off ? ` — ${off} card${off > 1 ? 's' : ''} off the sheet` : ''}"
+                        class:cur={!vp.infinite && s === (vp.paper.label || vp.paper.size) && (d.orient === 'landscape') === vp.paper.landscape}
+                        title="{pickName(s, d.orient === 'landscape')} — {pickSizeLabel(s, d.orient === 'landscape')} — {u[0]}×{u[1]} units{off ? ` — ${off} card${off > 1 ? 's' : ''} off the sheet` : ''}"
                         onclick={() => applyPaperPick(s)}
                     >
                         <span class="pickthumb"><span class="picksheet" style:width="{t[0]}px" style:height="{t[1]}px"></span></span>
                         <span class="pickname">{pickName(s, d.orient === 'landscape')}</span>
-                        <span class="pickmm">{pickSizeLabel(s)}</span>
+                        <span class="pickmm">{pickSizeLabel(s, d.orient === 'landscape')}</span>
                         {#if off}<span class="pickoff">{off} off</span>{/if}
                     </button>
                 {/each}
@@ -6949,13 +6963,17 @@
             </div>
             <input
                 class="pickcustom"
-                placeholder="custom — 100x150mm · a5 fliptop · letter"
+                placeholder="Custom width × height, e.g. 100x150mm"
                 bind:value={d.custom}
                 onkeydown={(e) => {
                     if (e.key === 'Enter') applyPaperCustom();
                     if (e.key === 'Escape') desk.paperPick = null;
                 }}
             />
+            <div class="pickrow">
+                <button class="picktog" onclick={() => applyPaperCustom()}>Apply custom size</button>
+                <button class="picktog" class:on={vp.infinite} onclick={() => applyPaperPick('infinite')}>Infinite</button>
+            </div>
             {#if d.err}<div class="pickerr">{d.err}</div>{/if}
         </div>
     {/if}
@@ -7773,7 +7791,7 @@
                 aria-activedescendant={ui.cmdShown.length ? `cmdrow-${ui.cmdSel}` : undefined}
                 bind:value={ui.cmdMenu.query}
                 oninput={() => (ui.cmdMenu!.sel = 0)}
-                placeholder="␣ command — type to filter, ⏎ runs, esc closes"
+                placeholder="Search commands"
                 use:focusNow
                 onkeydown={(e) => {
                     if (e.key === 'Enter') runCmd(ui.cmdSel, e.isTrusted);
@@ -7798,7 +7816,7 @@
                     onpointerdown={(e) => runCmd(i, e.isTrusted)}
                     onpointerenter={() => (ui.cmdMenu!.sel = i)}
                 >
-                    <kbd>{cmd.chord || '·'}</kbd><span>{cmd.label}</span>
+                    {#if !cmd.id.startsWith('basic.')}<kbd>{cmd.chord || '·'}</kbd>{/if}<span>{cmd.label}</span>
                 </div>
             {:else}
                 <div class="spcrow dim" role="status"><kbd>—</kbd><span>no match</span></div>
@@ -8367,8 +8385,7 @@
 <!-- r[impl app.nav.recenter] The way back: a compass pinned to the corner,
      always available. Pan or zoom into the empty space past every sheet
      and card and it lights up, its arrow turning toward wherever the
-     content box's middle lies; one click zooms out until the content
-     fits (never in — a close read keeps its scale) and centers on it. -->
+     content box's middle lies. Document returns to the top of the page. -->
 {#if m.camLost || deskmode.legacyRail}
 <button
     class="recenterbtn"
@@ -8470,10 +8487,10 @@
     .recenterbtn {
         position: fixed;
         z-index: 42;
-        right: 12px;
+        left: max(12px, env(safe-area-inset-left));
         bottom: max(12px, env(safe-area-inset-bottom));
-        width: 34px;
-        height: 34px;
+        width: 44px;
+        height: 44px;
         border-radius: 50%;
         border: 1px solid color-mix(in srgb, var(--text) 35%, transparent);
         background: color-mix(in srgb, var(--bg) 82%, transparent);

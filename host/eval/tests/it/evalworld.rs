@@ -1,4 +1,4 @@
-//! The eval-world book (`web/evalworld/*.mimas`): Nina pages that are
+//! The eval-world book (`web/evalworld/*.lina`): Lina pages that are
 //! written inside the app and mirrored here. These tests play the
 //! game headless, with a scripted hand, and read what it draws.
 
@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 
 const DT: f64 = 1.0 / 60.0;
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(super) fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.is_dir() {
             walk(&p, out);
-        } else if p.extension().is_some_and(|e| e == "mimas") {
+        } else if p.extension().is_some_and(|e| e == "lina") {
             out.push(p);
         }
     }
@@ -81,6 +81,7 @@ fn page(name: &str) -> Game {
     for dir in ["evalworld", "games", "lessons"] {
         let mut paths = Vec::new();
         walk(&web.join(dir), &mut paths);
+        assert!(!paths.is_empty(), "no Lina sources in {dir}");
         paths.sort();
         for p in paths {
             by_stem

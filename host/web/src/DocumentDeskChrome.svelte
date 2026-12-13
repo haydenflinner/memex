@@ -220,7 +220,7 @@
 
             <span class="df-sep" aria-hidden="true"></span>
 
-            <!-- Insert: Table · Drawing · Lina Cell · Math -->
+            <!-- Insert: Table · Drawing · Formula · Math -->
             <div class="df-group df-insert" role="group" aria-label="Insert blocks">
                 <span class="df-kicker">Insert</span>
                 <button
@@ -240,7 +240,7 @@
                 <button
                     type="button"
                     class="df-btn"
-                    title="Insert an inline sketch drawing box"
+                    title="Draw on the page"
                     aria-label="Insert Drawing"
                     onpointerdown={(e) => e.preventDefault()}
                     onclick={() => m.insertDrawing()}
@@ -250,11 +250,12 @@
                     </svg>
                     <span>Drawing</span>
                 </button>
+                <button class="df-btn" type="button" aria-label="Insert Image" onclick={() => m.insertImage()}>Image</button>
                 <button
                     type="button"
                     class="df-btn df-lina"
-                    title="Insert a live Lina code cell"
-                    aria-label="Insert Lina Cell"
+                    title="Insert a formula"
+                    aria-label="Insert Formula"
                     onpointerdown={(e) => e.preventDefault()}
                     onclick={() => m.insertLinaCell()}
                 >
@@ -262,7 +263,7 @@
                         <rect x="2.2" y="2.6" width="11.6" height="10.8" rx="1.6" />
                         <path d="M5.4 6.2 L7.4 8 L5.4 9.8 M8.6 9.8 H11" />
                     </svg>
-                    <span>Lina Cell</span>
+                    <span>Formula</span>
                 </button>
                 <button
                     type="button"
@@ -279,6 +280,16 @@
                 </button>
             </div>
 
+            {#if m.math !== null}
+                <form class="math-entry" onsubmit={(e) => { e.preventDefault(); m.commitMath(); }}>
+                    <input aria-label="Equation" placeholder="x^2 + y^2" bind:value={m.math}
+                        onkeydown={(e) => { if (e.key === 'Escape') m.math = null; }}
+                        oninput={(e) => m.previewMath(e.currentTarget.nextElementSibling as HTMLCanvasElement, e.currentTarget.value)} />
+                    <canvas width="0" height="0" aria-label="Equation preview"></canvas>
+                    <button disabled={!m.math.trim()}>Insert</button>
+                    <button type="button" onclick={() => m.math = null}>Cancel</button>
+                </form>
+            {/if}
             <!-- Right-aligned quiet helpers -->
             <div class="df-right">
                 <AnnoLayers from="doc" />
@@ -307,6 +318,14 @@
 {/if}
 
 <style>
+    .math-entry {
+        position: fixed; top: 100px; left: 50%; transform: translateX(-50%);
+        background: var(--panel); color: var(--text); padding: 16px;
+        border: 1px solid var(--border); border-radius: 12px; z-index: 25;
+        display: grid; gap: 10px; grid-template-columns: 1fr 1fr;
+    }
+    .math-entry input, .math-entry canvas { grid-column: span 2; max-width: 75vw; padding: 8px; }
+    .math-entry canvas { background: white; }
     .doc-fmtbar {
         flex: none;
         display: flex;

@@ -11,20 +11,10 @@ use literate_eval::game::{Ev, Game, Input, Key};
 use literate_eval::{DrawPrim, GameOut, Inspect};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use super::evalworld::walk;
+use std::path::Path;
 
 const DT: f64 = 1.0 / 60.0;
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            walk(&p, out);
-        } else if p.extension().is_some_and(|e| e == "mimas") {
-            out.push(p);
-        }
-    }
-}
 
 thread_local! {
     /// The last text the game under test kept in each `save` slot.

@@ -89,14 +89,20 @@ async function leaveCard() {
 const cardText = (id) => ev(d, `__lit.cards.find((c) => c.id === ${JSON.stringify(id)})?.text ?? null`);
 const bakeOf = (id) => ev(d, `(() => { const b = __lit.proseBmp[${JSON.stringify(id)}]; return b ? { h: b.h, w: b.w, key: String(b.key ?? ''), sr: b.sr ?? '', svg: !!b.svg } : null; })()`);
 
-// Pick a format-bar style the way a person does: press the select, then
-// one type-ahead key. A pick hands the caret back to the text, so a
-// second key would land in the card; each pick is its own press.
+// Full Chrome keeps a native popup open until Enter. Headless shell can
+// commit on the type-ahead key and immediately focus the card.
 async function pickStyle(value, key) {
     await d.clickQuery(`document.querySelector('[data-testid=doc-style-select]')`);
     await d.waitFor(`document.activeElement?.matches('[data-testid=doc-style-select]')`, { timeout: 3000, label: 'style select focused' });
-    await d.key(key);
-    await d.waitFor(`document.querySelector('[data-testid=doc-style-select]')?.value === ${JSON.stringify(value)}`, { timeout: 3000, label: `style ${value}` });
+    if (await ev(d, `document.activeElement?.matches('select:open')`)) {
+        await d.key('Home');
+        for (let i = 0; i < ['caption', 'small', 'body', 'subhead', 'title'].indexOf(value); i++) await d.key('ArrowDown');
+        await d.key('Enter');
+    } else {
+        await d.key(key);
+    }
+    await d.waitFor(`document.querySelector('[data-testid=doc-style-select]')?.value === ${JSON.stringify(value)} && !!document.activeElement?.closest('.card .cm-editor')`, { timeout: 3000, label: `style ${value} returned focus to the editor` });
+    await d.key('ArrowLeft');
     await d.frames(2);
 }
 

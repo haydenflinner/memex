@@ -9,6 +9,10 @@
     import { play } from './app/state/play.svelte';
     import { deskmode, DESKS } from './app/state/deskmode.gen.svelte';
     import { pageTrail } from './app/navigate.svelte';
+    import { openPaperPick } from './app/paper';
+    import { game } from './app/state/game.svelte';
+    import { mobilePlay } from './app/gamestart';
+    import { toggleGameFullscreen } from './app/gameconsole';
     import { runCommand } from './app/commands';
     import { enterEdit, enterRead } from './app/readmode';
     import { enterPresent } from './app/presentmode';
@@ -45,6 +49,12 @@
             </svg>
         </button>
 
+        <button class="db-pill setup" title="Page setup" aria-label="Page setup" onclick={() => openPaperPick(12, 54)}>
+            <span aria-hidden="true">▤</span><span class="setup-name">Page setup</span>
+        </button>
+        {#if game.pageGame}
+            <button class="db-pill" onclick={() => game.gameOn ? toggleGameFullscreen() : void mobilePlay(true)}>Play</button>
+        {/if}
         {#if pageTrail.length}
             <button
                 class="db-icon"
@@ -121,15 +131,6 @@
             {#if ui.editLocked}
                 <span class="db-anno-note" data-testid="anno-stay-note">Your marks stay on this device</span>
             {/if}
-            <button
-                class="db-icon db-agentkey"
-                data-testid="connect-agent-btn"
-                title="Connect an agent: mint a scoped key"
-                aria-label="Connect an agent"
-                onclick={() => deskmode.openKeycards()}
-            >
-                <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.4" cy="8" r="2.9" /><path d="M8.3 8 H14 M12 8 V10.4 M10 8 V9.8" /></svg>
-            </button>
 
             {#if deskmode.desk === 'studio' && !ui.readMode}
                 <div class="db-undo" role="group" aria-label="History">
@@ -225,7 +226,7 @@
                         tabindex={deskmode.desk === d.id ? 0 : -1}
                         title={d.hint}
                         onclick={() => deskmode.setDesk(d.id)}
-                    >{d.label}</button>
+                    >{d.label}<small>{d.hint}</small></button>
                 {/each}
             </div>
 
@@ -694,6 +695,11 @@
         transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
     }
 
+    .db-desk-seg .db-seg-btn { height: 36px; line-height: 15px; }
+    .db-desk-seg small { display: block; font-size: 10px; }
+    @media (max-width: 1120px) {
+        .setup-name { display: none; }
+    }
     .db-seg-btn:hover {
         color: var(--text);
     }
@@ -927,12 +933,15 @@
         display: inline-flex;
     }
 
-    @media (max-width: 1120px) {
+    @media (max-width: 1440px) {
         .db-status {
             display: none;
         }
     }
 
+    @media (max-width: 1360px) {
+        .db-shelf { display: none; }
+    }
     @media (max-width: 980px) {
         .db-privacy {
             display: none;
@@ -968,6 +977,13 @@
     }
 
     @media (max-width: 600px) {
+        .deskbar { overflow-x: auto; scrollbar-width: none; }
+        .db-mode-seg .db-seg-btn[aria-checked="true"],
+        .db-right :global(.anno-mode) { display: none; }
+        .db-desk-mobile .db-pill { gap: 1px; }
+        .db-left, .db-right { gap: 2px; }
+        .db-left .db-pill { padding: 0 5px; }
+        .db-desk-mobile .db-pill { padding: 0 4px; }
         .deskbar {
             padding: env(safe-area-inset-top, 0px) 8px 0;
             gap: 4px;

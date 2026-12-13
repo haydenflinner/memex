@@ -35,7 +35,7 @@ fn cards(src: &str) -> Vec<Card> {
     };
     for line in src.split('\n') {
         let t = line.trim_end();
-        if !in_code && t == "```lina" || line.trim() == "```lina" {
+        if !in_code && t == "```lina" {
             flush(false, &mut buf);
             in_code = true;
         } else if in_code && t == "```" {
@@ -58,7 +58,7 @@ fn dcic_chapters_compile_check_draw_and_typeset() {
     let mut paths: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "lit"))
+        .filter(|p| p.extension().is_some_and(|e| e == "memex"))
         .collect();
     paths.sort();
     assert!(

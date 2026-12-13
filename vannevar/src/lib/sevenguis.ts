@@ -29,9 +29,9 @@ export const TASKS: GuiTask[] = [
   {
     no: '1', slug: 'counter', file: '01-counter.memex', page: 'studio/7guis-counter',
     title: 'Counter',
-    claim: 'One value and two traits, Draw and Respond.',
-    why: 'A press calls respond and writes the new count into the page itself, so the count is saved, shared and undoable.',
-    cuts: [{ from: '/// The whole state of the counter' }],
+    claim: 'A row holds a count and a button.',
+    why: 'Press Count to call bump. The page saves the new count.',
+    cuts: [{ from: 'use ui;' }],
   },
   {
     no: '2', slug: 'temperature', file: '02-temperature.memex', page: 'studio/7guis-temperature',
@@ -53,11 +53,11 @@ export const TASKS: GuiTask[] = [
   {
     no: '4', slug: 'timer', file: '04-timer.memex', page: 'studio/7guis-timer',
     title: 'Timer',
-    claim: 'A timer value in seconds, moved on by the page’s own frame loop.',
-    why: 'step, with_duration and reset are pure functions checked without a clock. The loop that runs them is six lines.',
+    claim: 'The gauge reads the browser clock and stops at the duration you set.',
+    why: 'The page checks the timer rules without a clock. Only a reset or a change to the duration writes to the page.',
     cuts: [
       { from: '/// How long the timer has run', before: '/// How much of the duration' },
-      { from: 'let timer = start' },
+      { from: 'struct Stopwatch {' },
     ],
   },
   {
@@ -89,7 +89,7 @@ export const TASKS: GuiTask[] = [
     title: 'Drag-and-drop todo board',
     claim: 'Tasks live in a data card. The board keeps their order, and a drag lists where it may end.',
     why: 'Add a row to the tasks table and it appears in Todo. The drag offers every slot in every column. The page draws each one and snaps to the nearest.',
-    cuts: [{ from: 'impl Drag for Board {', before: 'let board = Board' }],
+    cuts: [{ from: 'impl Drag for Board {', before: 'fn initial() -> Board' }],
     dataCard: 'tasks',
   },
 ];

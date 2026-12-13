@@ -12,9 +12,9 @@
         <span>{APP_NAME} Phone</span>
         <h1>Keypad</h1>
         <p class="hint">Call a friend by number, or open pages to draw, write, and share.</p>
-        <input aria-label="Nina number" type="tel" inputmode="none" autocomplete="off" value={m.number}
+        <input aria-label="Number to dial" type="tel" inputmode="none" autocomplete="off" value={m.number}
             oninput={(event) => m.onInput(event.currentTarget.value)}
-            placeholder="Nina number" />
+            placeholder="Number to dial" />
         <div class="quick">
             <button type="button" class="chip" onclick={() => m.setPreset('666')}>Try 666 · call Hayden</button>
         </div>
