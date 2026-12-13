@@ -17,7 +17,6 @@
     import { brushPages, openBrushPage, forkBrushAsPage } from './brushpages.gen.svelte';
     import { hash } from './search';
     import { sem } from './sembed.svelte';
-    import { hwr } from './hwr.svelte';
     import { Doc, type PageCard } from './page';
     import { FILTER_KINDS } from './inklayers';
     import { activeAppPrint, activePagePrint, applyFilter, cardPrint } from './app/filters';
@@ -48,7 +47,7 @@
     import { WBC_SCHEME } from './wbcells';
     import { FIG_SCHEME } from './figbox';
     import { ansiRuns } from './ansikit';
-    import { sheetNameOf } from './sheetlazy.gen';
+
     import { primsToSvg } from './chartsvg';
     import { cardDensity } from './app/density';
     import { inspectHtml } from './inspectkit';
@@ -87,9 +86,7 @@
     import { HERALD_PAGE } from './herald';
     import { inbox as inboxFeed, markInboxAllRead, refreshInbox } from './app/inboxfeed.svelte';
     import { CELL_KINDS, MAIN_KINDS, MORE_KINDS } from './cellkinds';
-    import { filePayload, fileName } from './filecard';
-    import { fileSize, xferLine } from './bigfile';
-    import { filesChosen, hostHoldsAll, saveFile, sendAgain, streamFile } from './app/bigfiles';
+    import { filesChosen } from './app/bigfiles';
     import { files } from './app/state/files.svelte';
     import { audit } from './app/state/audit.svelte';
     import { mediaFeed } from './mediafeed.ts';
@@ -97,16 +94,13 @@
     import { CAP_LABELS } from './capgate';
     import { authors, peerLabel } from './histkit';
     import { PALETTE, LENSES, LENS_SLOTS, TOOL_NAME, LENS_LEAD, LENS_INK, LENS_SWATCHES } from './lenses';
-    import { isTapeCard, isSimtapeCard, simtapeLines, audioName, isSpecCard, imageName, imagePayload, genPrompt, modelName, modelPayload, modelCardUrl, modelGen, cadName, cadFile, frameUrl } from './cardpayload';
-    import { scanNames, scanUrl, geoLine } from './scankit';
+    import { isTapeCard, isSimtapeCard, simtapeLines, audioName, isSpecCard, imageName, imagePayload, genPrompt, frameUrl } from './cardpayload';
     import { cardViews, cardEls } from './app/cardreg';
     import { audioWave, blit } from './app/canvaskit';
     import { type LiveSpec, specTfCss } from './app/specgeom';
     import { GAME_FIELD } from './app/gamesess';
     import { tourAck, tourChoose, sayParts, veilClip } from './app/tour';
     import { tpSetEdge, tpBind, TP_LANE_H, TP_PLOT_H, TP_RULER_H, tpRep, TP_W } from './app/tape';
-    import { flipParse, flipEngs, flipIdx, flipActiveLayer, flipSync, FLIP_INKS, flipFrameCount, FLIP_SFX, FLIP_FPS } from './app/flipcard';
-    import { hwParse, hwInkHash, hwCanvasH } from './app/hwcard';
     import { histLabel, histThumb, histRow } from './app/history';
     import { watchCv, fzGlyph, simTileSvg, simTileRank, simShotSvgs } from './app/simcard';
     import { samCards, samOverlay } from './app/sam';
@@ -189,7 +183,7 @@
     import { cardSelToggle, cardDragStart, cardDragMove, cardDragEnd } from './app/carddrag';
     import { PAGE_GAP, PG_BOT, seamClip, cardInside } from './app/containers';
     import { setKind, removeCard, newCardBelow } from './app/cardops';
-    import { replMount, pyMount, pyInputKey, replCompletions, replCompAccept, replInputKey } from './app/repl';
+    import { pyMount, pyInputKey, replCompAccept } from './app/repl';
     import { shellMount, shellCompletions, shellInputKey } from './app/shell';
     import { vfsBlobs, snapUrlOf } from './app/snap';
     import { atpConnect, atpDisconnect, atpSpaceSet } from './app/atproto';
@@ -199,11 +193,16 @@
     import { tableAsk, dataCardWrite, compactDataCard, commitDataName, openDataQuery, freeShowName, emitDataCard, dataLoadClick, dataFileChosen } from './app/datacards';
     import { wbCellWrite, wbMeasure, figMeasure } from './app/widgets';
     import { structuredFace } from './app/structuredfaces';
+    import { renderTreeFor, renderTreeBuild } from './app/rendertree';
+    import RenderTree from './RenderTree.svelte';
+    // IRenderTree@1 faces register their kinds on load (cardqi).
+    import './moneyfaces';
+    import './ventureface';
+    import './notaryface';
+    import './metricsface';
     import { presenterOn, setSlideText, toggleCardZoom, setSlideCamMode, openSpeakerNotes, speakerRemoteSend, presentNext, presentPrev } from './app/presentmode';
     import { onCopy, onDrop, onPaste } from './app/dropin';
     import { renameAudioCard, audioCardRecord, playAudioCard, specPaint } from './app/audio';
-    import { hwPaint, hwDown, hwMove, hwUp, hwRead, hwClear } from './app/hwink';
-    import { flipPlaying, flipWrite, flipInk, flipEraser, flipMoveTool, flipSelTool, flipBump, flipApplyView, flipDirty, flipEngine, flipThumb, flipDown, flipMove, flipUp, flipNext, flipPrev, flipInsertAfter, flipDelFrame, flipAddLayer, flipTogglePlay, flipUndo, flipKey, flipAuto, flipSetSfx, flipExport, flipExportGif, flipStripDown, flipStripMove, flipStripUp } from './app/flipedit';
     import { vmKey, vmIsNew, videoCardRecord, videoStream, videoReply, vmOpen } from './app/videocards';
     import { capsLensClose, capsLensToggle, replyAllowed, capsRevoke, capMintKey, capWipePage } from './app/capsui';
     import { onCardsPointerDown, onCardsClick, onCardsPointerCapture, onCardsContextMenu, onDblClick } from './app/cardpointer';
@@ -232,14 +231,14 @@
     import { onTouchPointerDown, onTouchPointerUp, onPenPointerMove, onPenPointerOut, onPointerDown, bookTouch, onPresenceMove, onPointerMove, onPointerUp, onWrapWheel } from './app/pointer';
     import { doUndo, doRedo } from './app/undo';
     import { annoCycle } from './app/annos';
-    import { flipPeerOverlay } from './app/inkpresence';
+
     import { codeSketch, codeSketchGripDown, sketchGripDown } from './app/sketch.svelte';
     import { colorDropDown } from './app/painttools';
     import { symCycle, symSetSpokes, symSetMirror, symRecentre } from './app/symmetry';
     import { symAxes, SYM_LABEL } from './symmetry';
     import { STAB_MAX, parseStrength, saveStrength } from './stabilize';
     import { panelClip, borderWeight } from './app/panels';
-    import { capturePageBakeJpeg } from './app/capture';
+
     import { quickCapture } from './app/sharein';
     import { gooseOnReads, gooseOnKernelError } from './app/goose';
     import { symReveal, openEnumForm, commitEnum, symLoopToTailRecurse, notePulses, pickNote, popOutTable, symRename } from './app/symmenu.svelte';
@@ -261,14 +260,11 @@
     import { dbgContinue, dbgStepFrame, dbgStepLine, dbgStepOut, dbgStop, clipInspect } from './app/debugger';
     import { specsPaint } from './app/specdraw';
     import { retrySave } from './app/bakes';
-    import { allowRemoteMedia, imageSrc, imageHeldHost, loadHeldImage, modelHeldHost, loadHeldModel, ensureImage } from './app/remotemedia';
+    import { allowRemoteMedia, imageSrc, imageHeldHost, loadHeldImage, ensureImage } from './app/remotemedia';
     import { samToggle, samClick, samBake, samUndo } from './app/samedit.svelte';
-    import { modelMount, cadDownload } from './app/models';
-    import { refetchData, genPending, kickGen, regenGen, genPromptEdit, scanPending, kickScan, rescanScan, dataFetching, cardReceipt, ensureData } from './app/gen.svelte';
+    import { refetchData, genPending, kickGen, regenGen, genPromptEdit, dataFetching, cardReceipt, ensureData } from './app/gen.svelte';
     import { cardHidden, toggleCardHidden, cardInternal, toggleCardInternal, INTERNAL_NOTE, cardLabel, pushToLayer, pullFromLayer, cardOpacity, setCardOpacity, isPicture, plateLinkedIds, togglePlateLink } from './app/plates';
     import { schedulePortals, portalLive, portalPlay, portalLinksOn, portalFit, livePortalCanvas } from './app/portals';
-    import { bots, botNote } from './app/bots';
-    import { worldMount, fightMount, voxelMount } from './app/worldcards';
     import { camDown } from './app/cams';
     import { toggleGameFullscreen } from './app/gameconsole';
     import { consoleToggle, consoleSubmit, consoleHistory, keepBottom } from './app/console';
@@ -1371,6 +1367,7 @@
                     : (ui.flowFaces.get(card.id)?.w ?? card.w)}
                 {@const qiFlow = qiFlowOf(card.kind, cmds.cardQi)}
                 {@const sface = structuredFace(card.kind, cmds.cardQi)}
+                {@const rtree = renderTreeFor(card, cmds.cardQi, cmds.kindTrees)}
                 {@const qiNative = qiFlow === 'native' || qiFlow === 'table-window'}
                 {@const qiSource = qiFlow === 'source' && (card.props?.flow === 'fold' || card.props?.flow === 'machinery' || (!card.props?.flow && ui.flowAppPage))}
                 {@const flowScale = ui.flowRank ? (qiNative ? 1 : flowZoom(flowW, ui.flowColPx, card.kind)) : undefined}
@@ -1400,8 +1397,6 @@
                     class:slide={card.kind === 'slide'}
                     class:prebuild={!!deck.present && deck.presentHidden.has(card.id)}
                     class:world={card.kind === 'world'}
-                    class:fight={card.kind === 'fight'}
-                    class:voxel={card.kind === 'voxel'}
                     class:gem={card.kind === 'gem'}
                     class:model={card.kind === 'model' || card.kind === 'cad'}
                     class:srcview={srcView(card)}
@@ -1845,315 +1840,6 @@
                                 {/if}
                             {/if}
                         </div>
-                    {:else if card.kind === 'handwriting'}
-                        <!-- A writing surface, not a text card: strokes
-                             stay in the `ink` line of the card text and
-                             SmolVLM's read caches on the `read` line.
-                             Write on it — 800ms after the pen lifts the
-                             ink rasterizes → model → `read <hash> text`. -->
-                        {@const hw = hwParse(card.text)}
-                        <div class="hwframe">
-                            <canvas
-                                class="hwink"
-                                data-card={card.id}
-                                width={Math.round(card.w * vp.dpr)}
-                                height={Math.round(hwCanvasH(card) * vp.dpr)}
-                                style:width="{card.w}px"
-                                style:height="{hwCanvasH(card)}px"
-                                use:hwPaint={`${card.text}|${card.w}x${card.h ?? 0}`}
-                                onpointerdown={(e) => hwDown(e, card)}
-                                onpointermove={(e) => hwMove(e, card)}
-                                onpointerup={(e) => hwUp(e, card)}
-                                onpointercancel={(e) => hwUp(e, card)}
-                            ></canvas>
-                            <div class="hwfoot">
-                                <span class="hwread">
-                                    {#if crd.hwReading.has(card.id)}
-                                        reading…
-                                    {:else if hw.read && hw.readHash !== hwInkHash(hw.strokes)}
-                                        {hw.read} <span class="hwstale" title="ink changed since this read">◌</span>
-                                    {:else}
-                                        {hw.read}
-                                    {/if}
-                                </span>
-                                {#if hwr.phase !== 'ready'}
-                                    <span class="muted small">{hwr.phase === 'off' ? 'write to load SmolVLM' : hwr.detail}</span>
-                                {/if}
-                                {#if cardEditing(card.id)}
-                                    <button
-                                        class="audiobtn"
-                                        title="re-read the ink"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) void hwRead(card.id); }}
-                                    >⟲</button>
-                                    <button
-                                        class="audiobtn"
-                                        title="clear the ink"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) hwClear(card); }}
-                                    >✕</button>
-                                {/if}
-                            </div>
-                        </div>
-                    {:else if card.kind === 'flip'}
-                        <!-- A Flipnote that is a real Darkly document:
-                             each frame is a layer group holding a live
-                             layer stack — brushes, selection, transform,
-                             undo all work per frame. The bundle persists
-                             as a page blob on the `darkly` line. `]`
-                             copy-forwards the whole group; the strip,
-                             onion ghosts, fps + per-frame sfx + mp4
-                             export ride the same engine. -->
-                        {@const fp = flipParse(card.text)}
-                        {@const fn = crd.flipV >= 0 ? flipFrameCount(card.id, fp) : 1}
-                        {@const fcur = flipIdx(card.id, fp)}
-                        {@const fplay = crd.flipV >= 0 && flipPlaying.has(card.id)}
-                        {@const fsfx = fp.sfx.find(([i]) => i === fcur)?.[1]}
-                        {@const fsfxName = FLIP_SFX.find(([, pr]) => pr.join(',') === (fsfx ?? []).join(','))?.[0] ?? ''}
-                        {@const ffe = crd.flipV >= 0 ? flipEngs.get(card.id) : undefined}
-                        <div class="flipframe">
-                            <canvas
-                                class="flipink"
-                                class:move={crd.flipV >= 0 && (flipMoveTool.has(card.id) || flipSelTool.has(card.id))}
-                                data-card={card.id}
-                                use:flipEngine={`${card.id}|${card.text}|${card.w}x${card.h ?? 0}|${cardEditing(card.id) ? 'edit' : 'draw'}`}
-                                use:flipAuto={!cardEditing(card.id) && fn > 1 ? card.id : ''}
-                                tabindex="0"
-                                title={cardEditing(card.id) ? 'draw — [ prev · ] next (copies the layer stack) · space play · o onion · m move · v select · e erase · ⌘z undo' : 'tap to play/pause'}
-                                onpointerdown={(e) => flipDown(e, card)}
-                                onpointermove={(e) => flipMove(e, card)}
-                                onpointerup={(e) => flipUp(e, card)}
-                                onpointercancel={(e) => flipUp(e, card)}
-                                onkeydown={(e) => flipKey(e, card)}
-                            ></canvas>
-                            <canvas
-                                class="flippeer"
-                                data-card={card.id}
-                                use:flipPeerOverlay={`${card.id}|${card.w}x${card.h ?? 0}`}
-                            ></canvas>
-                            {#if cardEditing(card.id)}
-                                <div
-                                    class="flipstrip"
-                                    onpointermove={(e) => flipStripMove(e, card)}
-                                    onpointerup={flipStripUp}
-                                    onpointercancel={flipStripUp}
-                                >
-                                    {#each [...Array(fn).keys()] as fi (fi)}
-                                        <canvas
-                                            class="flipthumb"
-                                            class:cur={fi === fcur}
-                                            class:drag={crd.flipDrag?.id === card.id && crd.flipDrag.from === fi}
-                                            data-card={card.id}
-                                            data-fi={fi}
-                                            width="88"
-                                            height="52"
-                                            use:flipThumb={`${card.id}|${fi}|${ffe?.rev ?? 0}`}
-                                            title={`frame ${fi + 1} — drag to reorder`}
-                                            onpointerdown={(e) => flipStripDown(e, card, fi)}
-                                        ></canvas>
-                                    {/each}
-                                </div>
-                                <div class="flipfoot">
-                                    <button class="audiobtn" title="previous frame ["
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) flipPrev(card); }}>◀</button>
-                                    <span class="flipnum">{fcur + 1}/{fn}</span>
-                                    <button class="audiobtn" title="next frame — past the end it carries this frame's layers forward ]"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) flipNext(card); }}><UiIcon name="play" />+</button>
-                                    <button class="audiobtn" class:on={fplay} title="play the loop (space)"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) flipTogglePlay(card); }}
-                                    >{fplay ? '⏹' : '▶'}</button>
-                                    <button class="audiobtn" class:on={fp.onion} title="onion skin — ghost prev/next frames (o)"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) { flipWrite(card, (p) => (p.onion = !p.onion)); const e2 = flipEngs.get(card.id); if (e2) flipApplyView(e2, card); } }}>◐</button>
-                                    <span class="flipinks">
-                                        {#each FLIP_INKS as ink (ink)}
-                                            <button
-                                                class="flipinksw"
-                                                class:on={(flipInk.get(card.id) ?? FLIP_INKS[0]) === ink && !flipEraser.has(card.id) && !flipMoveTool.has(card.id) && !flipSelTool.has(card.id)}
-                                                style:background={ink}
-                                                title={`ink ${ink}`}
-                                                onpointerdown={(e) => { e.stopPropagation(); flipInk.set(card.id, ink); flipEraser.delete(card.id); flipMoveTool.delete(card.id); flipSelTool.delete(card.id); flipBump(); }}
-                                            ></button>
-                                        {/each}
-                                        <button
-                                            class="audiobtn"
-                                            class:on={flipEraser.has(card.id)}
-                                            title="eraser — a real pixel eraser on the layer (e)"
-                                            onpointerdown={(e) => { e.stopPropagation(); flipEraser.has(card.id) ? flipEraser.delete(card.id) : flipEraser.add(card.id); flipMoveTool.delete(card.id); flipSelTool.delete(card.id); flipBump(); }}
-                                        >⌫</button>
-                                        <button
-                                            class="audiobtn"
-                                            class:on={flipMoveTool.has(card.id)}
-                                            title="move — drag the selection (or the layer) to shift it (m)"
-                                            onpointerdown={(e) => { e.stopPropagation(); flipMoveTool.has(card.id) ? flipMoveTool.delete(card.id) : flipMoveTool.add(card.id); flipEraser.delete(card.id); flipSelTool.delete(card.id); flipBump(); }}
-                                        >✥</button>
-                                        <button
-                                            class="audiobtn"
-                                            class:on={flipSelTool.has(card.id)}
-                                            title="select — marquee a region, then move it (v)"
-                                            onpointerdown={(e) => { e.stopPropagation(); flipSelTool.has(card.id) ? flipSelTool.delete(card.id) : flipSelTool.add(card.id); flipEraser.delete(card.id); flipMoveTool.delete(card.id); flipBump(); }}
-                                        >▭</button>
-                                        <button
-                                            class="audiobtn"
-                                            title="undo — engine undo, one op per step (⌘z or u)"
-                                            onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) flipUndo(card, false); }}
-                                        >↩</button>
-                                    </span>
-                                    <button class="audiobtn" title="insert blank frame after"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) flipInsertAfter(card, false); }}>＋</button>
-                                    <button class="audiobtn" title="duplicate frame after"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) flipInsertAfter(card, true); }}><UiIcon name="copy" /></button>
-                                    <button class="audiobtn" title="delete this frame" disabled={fn < 2}
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) flipDelFrame(card); }}>✕</button>
-                                    <select
-                                        class="barbtn kindsel flipfps"
-                                        title="frames per second"
-                                        value={fp.fps}
-                                        onpointerdown={(e) => e.stopPropagation()}
-                                        onchange={(e) => flipWrite(card, (p) => (p.fps = +e.currentTarget.value || 8))}
-                                    >
-                                        {#each FLIP_FPS as f (f)}
-                                            <option value={f}>{f}fps</option>
-                                        {/each}
-                                    </select>
-                                    <select
-                                        class="barbtn kindsel flipsfx"
-                                        title={`frame ${fcur + 1} sound — plays when the loop lands here`}
-                                        value={fsfxName}
-                                        onpointerdown={(e) => e.stopPropagation()}
-                                        onchange={(e) => flipSetSfx(card, e.currentTarget.value)}
-                                    >
-                                        <option value="">♪ —</option>
-                                        {#each FLIP_SFX as [n] (n)}
-                                            <option value={n}>♪ {n}</option>
-                                        {/each}
-                                    </select>
-                                    <button class="audiobtn" class:on={crd.flipExporting === card.id} title="export mp4 (sfx included)"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) void flipExport(card); }}
-                                    >{crd.flipExporting === card.id ? '⏺' : '⤓'}</button>
-                                    <button class="audiobtn" class:on={crd.flipExporting === card.id} title="export gif — same frames, loops"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) void flipExportGif(card); }}
-                                    >gif</button>
-                                </div>
-                                <div class="fliplayers" title="the frame's layer stack — Darkly layers inside the frame">
-                                    <button class="audiobtn" title="add a layer to this frame"
-                                        onpointerdown={(e) => { e.stopPropagation(); if (e.button === 0) void flipAddLayer(card); }}>＋layer</button>
-                                    {#each ffe?.kids.get(ffe.frames[fcur]) ?? [] as lay (lay.id)}
-                                        <button
-                                            class="fliplayer"
-                                            class:on={flipActiveLayer.get(card.id) === lay.id}
-                                            title={`${lay.name} — click to ink here · alt-click toggles visibility`}
-                                            onpointerdown={(e) => {
-                                                e.stopPropagation();
-                                                if (e.button !== 0) return;
-                                                if (e.altKey) {
-                                                    ffe?.engine.api.setLayerVisible({ id: lay.id, visible: !lay.visible });
-                                                    if (ffe) void flipSync(ffe).then(() => { const c = app.cards.find((x) => x.id === card.id); if (c) flipApplyView(ffe, c); flipDirty(ffe); });
-                                                } else flipActiveLayer.set(card.id, lay.id);
-                                                flipBump();
-                                            }}
-                                        >{lay.name}{lay.visible ? '' : ' ·'}</button>
-                                    {/each}
-                                </div>
-                            {/if}
-                        </div>
-                    {:else if card.kind === 'web'}
-                        <!-- A `web` card from before in-place replay was
-                             removed (docs/devlog/removed.md): saved pages
-                             keep the card, it shows an inert stub. -->
-                        <div class="vidempty">web archive replay removed</div>
-                    {:else if card.kind === 'frame'}
-                        <!-- A live page in a card: `url <src>` frames a
-                             same-origin app (the vendored eval-world at
-                             /evalgame/…) or any embeddable site. The
-                             iframe's own realm keeps its engine state —
-                             two LittleJS games can't share a document,
-                             so eval-world gets a document of its own.
-                             ↗ opens the src full-screen. -->
-                        {@const furl2 = frameUrl(card.text)}
-                        <div class="frameframe">
-                            <div class="filebar">
-                                <span class="filename"><UiIcon name="image" /> {card.text.split('\n', 1)[0].trim() || 'frame'}</span>
-                                {#if furl2}
-                                    <a class="filebtn" href={furl2} target="_blank" rel="noopener">open</a>
-                                {/if}
-                            </div>
-                            {#if furl2}
-                                <iframe
-                                    class="fileview frameview"
-                                    src={furl2}
-                                    title={card.text.split('\n', 1)[0].trim() || 'frame'}
-                                    allow="microphone; autoplay; clipboard-write"
-                                ></iframe>
-                            {:else}
-                                <div class="vidempty">no url yet — add a `url &lt;src&gt;` line</div>
-                            {/if}
-                        </div>
-                    {:else if card.kind === 'file'}
-                        <!-- A file on the page (the file medium's first
-                             piece, docs/medium.md): a name line, then
-                             `file <mime> <data>`. A PDF shows in the
-                             browser's own viewer, with open and
-                             download beside it. r[impl medium.file-card] -->
-                        {@const fp = filePayload(card.text)}
-                        {@const sf = crd.blobTick >= 0 ? streamFile(card.text, app.doc?.id) : null}
-                        {@const furl = fp && !sf ? dataUrl(fp.mime, fp.data, 'pdf') : null}
-                        {@const fd = cardDensity(card)}
-                        {#if fd?.variant === 'token'}
-                            {@const fs = fileSize(card.text)}
-                            <div class="densitytokenface filetoken" data-density-variant={fd.variant} title={fd.reason}><UiIcon name="file" /> {fileName(card.text)} {#if fs}<span>{Math.round(fs / 1024)}k</span>{/if}</div>
-                        {:else if fd?.variant === 'summary'}
-                            {@const fs = fileSize(card.text)}
-                            <div class="densityfilesum" data-density-variant={fd.variant} title={fd.reason}>
-                                <strong><UiIcon name="file" /> {fileName(card.text)}</strong>
-                                <span>{sf ? 'streamed file' : fp?.mime || 'file'}{fs ? ` · ${Math.round(fs / 1024)}k` : ''}</span>
-                                <em>full viewer opens at a wider allotment</em>
-                            </div>
-                        {:else}
-                        {#if sf}
-                        <!-- A streamed file (docs/medium.md "Big files"):
-                             any size, any type. The download is the
-                             browser's own: the media worker streams the
-                             parts to it, so nothing sits whole in memory.
-                             r[impl medium.file-stream] -->
-                        {@const fsize = fileSize(card.text)}
-                        <div class="fileframe filestream" data-phase={sf.xfer?.phase ?? (hostHoldsAll(card.text) ? 'held' : 'named')}>
-                            <div class="filebar">
-                                <span class="filename"><UiIcon name="file" /> {fileName(card.text)}</span>
-                                {#if sf.xfer?.phase === 'here' && sf.xfer.why}
-                                    <button class="filebtn" title="send the file to the host again" onclick={() => sendAgain(sf.manifest)}>send again</button>
-                                {/if}
-                                {#if sf.url}
-                                    <a class="filebtn filedl" href={sf.url} onclick={(e) => saveFile(e, sf.url!)}>download</a>
-                                {/if}
-                            </div>
-                            <div class="filestate">
-                                {#if sf.xfer}
-                                    {xferLine(sf.xfer, fsize)}
-                                {:else if hostHoldsAll(card.text)}
-                                    {xferLine({ phase: 'held', size: fsize ?? 0, done: fsize ?? 0 }, fsize)}
-                                {:else}
-                                    {xferLine(undefined, fsize)} — sent from the sender's device while their tab is open
-                                {/if}
-                            </div>
-                            {#if sf.xfer && (sf.xfer.phase === 'reading' || sf.xfer.phase === 'sending')}
-                                <progress class="filebarp" max={sf.xfer.size} value={sf.xfer.done}></progress>
-                            {/if}
-                        </div>
-                        {:else}
-                        <div class="fileframe">
-                            <div class="filebar">
-                                <span class="filename"><UiIcon name="file" /> {fileName(card.text)}</span>
-                                {#if furl}
-                                    <a class="filebtn" href={furl} target="_blank" rel="noopener">open</a>
-                                    <a class="filebtn" href={furl} download={fileName(card.text)}>download</a>
-                                {/if}
-                            </div>
-                            {#if furl}
-                                <iframe class="fileview" src={furl} title={fileName(card.text)}></iframe>
-                            {:else}
-                                <div class="vidempty">{fp ? "this file isn't on this server" : 'no file yet'}</div>
-                            {/if}
-                        </div>
-                        {/if}
-                        {/if}
                     {:else if card.kind === 'video'}
                         <!-- A clip on the page: `video <mime> <data>`
                              payload, blob bytes ride page sync. `// vm`
@@ -2224,6 +1910,33 @@
                                     ><UiIcon name="mail" /> reply</button>
                                 {/if}
                             </div>
+                        </div>
+                    {:else if card.kind === 'frame'}
+                        <!-- A live page in a card: `url <src>` frames a
+                             same-origin app (the vendored eval-world at
+                             /evalgame/…) or any embeddable site. The
+                             iframe's own realm keeps its engine state —
+                             two LittleJS games can't share a document,
+                             so eval-world gets a document of its own.
+                             ↗ opens the src full-screen. -->
+                        {@const furl2 = frameUrl(card.text)}
+                        <div class="frameframe">
+                            <div class="filebar">
+                                <span class="filename"><UiIcon name="image" /> {card.text.split('\n', 1)[0].trim() || 'frame'}</span>
+                                {#if furl2}
+                                    <a class="filebtn" href={furl2} target="_blank" rel="noopener">open</a>
+                                {/if}
+                            </div>
+                            {#if furl2}
+                                <iframe
+                                    class="fileview frameview"
+                                    src={furl2}
+                                    title={card.text.split('\n', 1)[0].trim() || 'frame'}
+                                    allow="microphone; autoplay; clipboard-write"
+                                ></iframe>
+                            {:else}
+                                <div class="vidempty">no url yet — add a `url &lt;src&gt;` line</div>
+                            {/if}
                         </div>
                     {:else if card.kind === 'image'}
                         <!-- A named raster: the frame shows the image,
@@ -2396,58 +2109,6 @@
                                 onpointercancel={spriteGripUp}
                             ></div>
                         {/if}
-                    {:else if card.kind === 'plate'}
-                        <!-- Pixels are on the canvas — a raster layer
-                             under the ink, pasted from the payload. The
-                             overlay keeps a frame so edit mode can still
-                             move, resize, hide or pull it back up. -->
-                        <div class="plateframe">
-                            {#if app.gpuReduced && imageSrc(card.text)}
-                                <!-- Reduced mode: the pixels never reach
-                                     a raster layer, so the payload shows
-                                     like an image card would. The inner
-                                     frame clips — plateframe itself
-                                     can't, its edit-mode name input
-                                     overhangs the top. -->
-                                <div class="degplate" style:opacity={cardOpacity(card) < 1 ? cardOpacity(card) : undefined}>
-                                {#if card.crop}
-                                    {@const cw = Math.max(card.crop[2] - card.crop[0], 1e-4)}
-                                    {@const ch = Math.max(card.crop[3] - card.crop[1], 1e-4)}
-                                    <img
-                                        class="cardimg crop"
-                                        src={imageSrc(card.text)}
-                                        alt={imageName(card.text)}
-                                        draggable="false"
-                                        onpointerdown={(e) => pressThrough(e, ui.phoneFlow, onPointerDown)}
-                                        style="width:{100 / cw}%;height:{100 / ch}%;left:{(-card.crop[0] / cw) * 100}%;top:{(-card.crop[1] / ch) * 100}%"
-                                    />
-                                {:else}
-                                    <img class="cardimg" src={imageSrc(card.text)} alt={imageName(card.text)} draggable="false" onpointerdown={(e) => pressThrough(e, ui.phoneFlow, onPointerDown)} />
-                                {/if}
-                                </div>
-                            {/if}
-                            {#if cardEditing(card.id)}
-                                <input
-                                    class="imagename"
-                                    value={imageName(card.text)}
-                                    placeholder="image-name-here"
-                                    spellcheck="false"
-                                    oninput={(e) => renameImageCard(card.id, e.currentTarget.value)}
-                                    onpointerdown={(e) => e.stopPropagation()}
-                                />
-                                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                                <div
-                                    class="spritegrip imagegrip"
-                                    title="drag to resize"
-                                    onpointerdown={(e) => spriteGripDown(e, card.id)}
-                                    onpointermove={spriteGripMove}
-                                    onpointerup={spriteGripUp}
-                                    onpointercancel={spriteGripUp}
-                                ></div>
-                            {:else}
-                                <span class="imagetag">▤ {imageName(card.text)}</span>
-                            {/if}
-                        </div>
                     {:else if card.kind === 'portal'}
                         <!-- A map into another page. The picture's input
                              capabilities are declared in the card text;
@@ -2782,47 +2443,6 @@
                                 {/if}
                             </div>
                         {/if}
-                    {:else if card.kind === 'sheet'}
-                        <!-- A worksheet: first line names it (other
-                             sheets reach it as 'name'!A1, code as
-                             data("name")), the rest is a sparse
-                             `A1\traw` map. Draw mode is the live grid;
-                             edit mode exposes the map as text. -->
-                        {#if srcView(card)}
-                            <div class="card-editor" use:cmCard={card.id}></div>
-                        {:else}
-                            <div class="sheetview">
-                                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                                <div
-                                    class="dataname"
-                                    title="worksheet — drag to move"
-                                    onpointerdown={(e) => {
-                                        if ((e.target as HTMLElement).closest('button,input')) return;
-                                        if (!app.cards.some((k) => k.kind === 'container' && cardInside(card, k)))
-                                            cardDragStart(e, card.id);
-                                    }}
-                                    onpointermove={cardDragMove}
-                                    onpointerup={cardDragEnd}
-                                    onpointercancel={cardDragEnd}
-                                ><span class="datanametxt">▤ {sheetNameOf(card.text)}</span><span class="datasheettag">'{sheetNameOf(card.text)}'!A1 · data("{sheetNameOf(card.text)}")</span><span
-                                        class="databtns"
-                                        ><button
-                                            class="databtn"
-                                            title={vp.cardZoom === card.id
-                                                ? 'back to the page — esc also backs out'
-                                                : 'expand — fullscreen the sheet (esc backs out)'}
-                                            onclick={() => toggleCardZoom(card.id)}>{@render expandIco()}</button
-                                        ></span
-                                    ></div>
-                                {#if crd.sheetEval}
-                                    {#await import('./SheetCard.svelte') then { default: SheetCard }}
-                                        <SheetCard {card} ev={crd.sheetEval} tabs={crd.sheetTabs} />
-                                    {/await}
-                                {:else}
-                                    <div class="datahint">sheet not evaluated</div>
-                                {/if}
-                            </div>
-                        {/if}
                     {:else if card.kind === 'chart'}
                         <!-- The card IS the chart: the generated fn's
                              prims render as inline SVG (crisp at any
@@ -2910,30 +2530,6 @@
                                 nameOf={chatNameOf}
                                 onSend={soc.chatKey && net.libraryConnected ? chatSendHere : undefined}
                                 hint={soc.chatKey ? 'connect to the host to chat' : 'chat lives on pages that sync'}
-                            />
-                        {/await}
-                    {:else if card.kind === 'prompt'}
-                        <!-- Prompt card — ⌘⏎ / local asks the warm model
-                             (__mlx) and the exchange lands under ## reply
-                             as a persisted transcript; to BB escalates to
-                             the agent thread instead. Robot eyes attach
-                             a page bake to local asks. -->
-                        {#await import('./PromptCard.svelte') then { default: PromptCard }}
-                            <PromptCard
-                                text={card.text}
-                                page={desk.pageName}
-                                pageId={desk.pageId}
-                                cardId={card.id}
-                                eyes={agent.botEyes}
-                                bakePage={capturePageBakeJpeg}
-                                onwrite={(next) => {
-                                    if (!app.doc) return;
-                                    const old = card.text ?? '';
-                                    if (next === old) return;
-                                    app.doc.spliceCard(card.id, 0, old.length, next);
-                                    card.text = next;
-                                    app.doc.dirty();
-                                }}
                             />
                         {/await}
                     {:else if card.kind === 'spawn'}
@@ -3368,19 +2964,6 @@
                                 </div>
                             {/if}
                         </div>
-                    {:else if card.kind === 'vision' && !srcView(card)}
-                        <!-- General local vision: one image or camera frame
-                             becomes rows the rest of the page can compute on.
-                             The pixels do not leave the device. -->
-                        {#await import('./VisionCard.svelte') then { default: VisionCard }}
-                            <VisionCard {card} />
-                        {/await}
-                    {:else if card.kind === 'livecards' && !srcView(card)}
-                        <!-- The printed-card table: fiducials in the camera
-                             stream become card pose, flip events and sound. -->
-                        {#await import('./CameraMarkersCard.svelte') then { default: CameraMarkersCard }}
-                            <CameraMarkersCard page={app.doc?.name() ?? ''} />
-                        {/await}
                     {:else if isComicKind(card.kind)}
                         <!-- Comic lettering: the balloon is a shape, but
                              its words are the same editable typeset bake.
@@ -3638,63 +3221,6 @@
                                 <pre class="proseraw">{card.text}</pre>
                             </div>
                         {/if}
-                    {:else if card.kind === 'repl'}
-                        <!-- A scratch Mimas session on the eval worker.
-                             `card.text` is the committed inputs, one per
-                             line — everything below `>` is replayed
-                             output. -->
-                        <div class="replframe" use:replMount={card}>
-                            <div class="repllog">
-                                {#each crd.replLogs.get(card.id) ?? [] as line, li (li)}
-                                    {#if line.input}<div class="replin">&gt; {line.input}</div>{/if}
-                                    {#if line.out}<pre class="replout">{line.out}</pre>{/if}
-                                    {#if line.err}<pre class="replerr">{line.err}</pre>{/if}
-                                {/each}
-                            </div>
-                            <div class="replprompt">
-                                <span class="replgt">&gt;</span>
-                                <textarea
-                                    class="replinput"
-                                    rows="1"
-                                    placeholder="a scratch session — try some Nina"
-                                    spellcheck="false"
-                                    onpointerdown={(e) => e.stopPropagation()}
-                                    onkeydown={(e) => replInputKey(e, card)}
-                                    oninput={(e) => {
-                                        const inp = e.currentTarget;
-                                        inp.style.height = 'auto';
-                                        inp.style.height = `${inp.scrollHeight}px`;
-                                        replCompletions(card, inp, true);
-                                    }}
-                                    onblur={() => {
-                                        if (crd.replComp?.id === card.id) crd.replComp = null;
-                                    }}
-                                ></textarea>
-                                {#if crd.replComp?.id === card.id && crd.replComp.opts.length}
-                                    <div class="replcomp" role="presentation" onpointerdown={(e) => e.stopPropagation()}>
-                                        {#each crd.replComp.opts as o, oi (o.label)}
-                                            <!-- svelte-ignore a11y_no_static_element_interactions -->
-                                            <div
-                                                class="replcompopt"
-                                                class:sel={oi === crd.replComp.sel}
-                                                onmousedown={(e) => {
-                                                    e.preventDefault();
-                                                    crd.replComp = { ...crd.replComp!, sel: oi };
-                                                    const inp = cardEls
-                                                        .get(card.id)
-                                                        ?.querySelector<HTMLTextAreaElement>('.replinput');
-                                                    if (inp) replCompAccept(inp);
-                                                }}
-                                            >
-                                                {o.label}{#if o.detail}<span class="replcompdet"
-                                                        >{o.detail}</span
-                                                    >{/if}
-                                            </div>
-                                        {/each}
-                                    </div>
-                                {/if}
-                            </div>
-                        </div>
                     {:else if card.kind === 'tty'}
                         {#await import('./TtyCard.svelte') then { default: TtyCard }}
                             <TtyCard {card} />
@@ -3796,142 +3322,6 @@
                                 ></textarea>
                             </div>
                         </div>
-                    {:else if card.kind === 'model' && !srcView(card)}
-                        <!-- A 3D file on the page: the mesh turns slowly
-                             on a soft contact shadow — an object sitting
-                             on the paper. Drag orbits, the wheel zooms.
-                             three.js + the format loader load lazily. -->
-                        <div
-                            class="modelframe"
-                            title={`model '${modelName(card.text) || 'model'}' — drag to orbit`}
-                            use:modelMount={{ c: card, tick: crd.modelGenTick }}
-                        >
-                            {#if !modelPayload(card.text)}
-                                {#if modelHeldHost(card.text)}
-                                    <!-- remote mesh waits for a click —
-                                         same consent gate as images -->
-                                    <button
-                                        class="imgheld"
-                                        title="this model loads from another site — loading it tells that site you're viewing"
-                                        onpointerdown={(e) => e.stopPropagation()}
-                                        onclick={(e) => {
-                                            e.stopPropagation();
-                                            loadHeldModel(card);
-                                        }}>◆ load model from {modelHeldHost(card.text)}</button
-                                    >
-                                {:else if scanNames(card.text) !== null}
-                                    <!-- A photo set waiting to scan —
-                                         the kick already fired on view
-                                         for own pages; this is the
-                                         retry/manual path and the
-                                         visitor's consent gate. -->
-                                    <button
-                                        class="imgheld gencap"
-                                        title={`scan: ${(scanNames(card.text) ?? []).join(' ') || 'every image card'} — runs on a MapAnything companion${scanUrl(card.text) ? ` at ${scanUrl(card.text)}` : ''}`}
-                                        onpointerdown={(e) => e.stopPropagation()}
-                                        onclick={(e) => {
-                                            e.stopPropagation();
-                                            kickScan(card, true);
-                                        }}>{scanPending.has(card.id) ? crd.scanPhase.get(card.id) || '…' : '◈'} {modelName(card.text) || 'scan'}</button
-                                    >
-                                {:else}
-                                    <span class="modelcap">
-                                        {modelCardUrl(card.text)
-                                            ? `fetching ${modelName(card.text) || 'model'}…`
-                                            : modelGen(card.text)
-                                              ? crd.modelGenScenes.get(card.id) instanceof Error
-                                                  ? 'gen failed'
-                                                  : 'generating…'
-                                              : 'model-name-here'}
-                                    </span>
-                                {/if}
-                            {/if}
-                            {#if scanNames(card.text) !== null && modelPayload(card.text)}
-                                <button
-                                    class="genregen scanregen"
-                                    title={`↻ re-scan — ${(scanNames(card.text) ?? []).join(' ') || 'every image card'}`}
-                                    onpointerdown={(e) => e.stopPropagation()}
-                                    onclick={(e) => {
-                                        e.stopPropagation();
-                                        rescanScan(card);
-                                    }}>{scanPending.has(card.id) ? '…' : '↻'}</button
-                                >
-                            {/if}
-                            {#if geoLine(card.text) && modelPayload(card.text)}
-                                <!-- It stands in the world at its geo
-                                     (spot.world.prop) — take me there. -->
-                                <button
-                                    class="propgeo"
-                                    title="this model stands in the world at its geo — take me there"
-                                    onpointerdown={(e) => e.stopPropagation()}
-                                    onclick={(e) => {
-                                        e.stopPropagation();
-                                        const g = geoLine(card.text);
-                                        if (g) location.hash = `#/@${g.lat},${g.lon}`;
-                                    }}><UiIcon name="globe" /></button
-                                >
-                            {/if}
-                            <span class="modeltag">{modelName(card.text)}</span>
-                        </div>
-                    {:else if card.kind === 'cad' && !srcView(card)}
-                        <!-- A `use cad` part: `cad-gen <expr>` names a
-                             Mimas expr evaluating to a `Cad` shape; the
-                             turntable mounts its `.mesh()`, `step`
-                             downloads `.step()`'s AP214 export. -->
-                        <div
-                            class="modelframe"
-                            title={`cad '${cadName(card.text) || 'part'}' — drag to orbit`}
-                            use:modelMount={{ c: card, tick: crd.modelGenTick }}
-                        >
-                            {#if crd.modelGenScenes.get(card.id) === undefined}
-                                <span class="modelcap">generating…</span>
-                            {:else if crd.modelGenScenes.get(card.id) instanceof Error}
-                                <span class="modelcap">cad failed</span>
-                            {/if}
-                            <button
-                                class="cadstep"
-                                title="export STEP AP214"
-                                onpointerdown={(e) => e.stopPropagation()}
-                                onclick={(e) => {
-                                    e.stopPropagation();
-                                    void cadDownload(card, 'step');
-                                }}>step</button
-                            >
-                            <button
-                                class="cadstep cadstl"
-                                title="export ASCII STL"
-                                onpointerdown={(e) => e.stopPropagation()}
-                                onclick={(e) => {
-                                    e.stopPropagation();
-                                    void cadDownload(card, 'stl');
-                                }}>stl</button
-                            >
-                            <span class="modeltag">{cadName(card.text) ?? cadFile(card.text) ?? 'cad'}</span>
-                        </div>
-                    {:else if card.kind === 'geomap' && !srcView(card)}
-                        <!-- A geographic document surface: cache-forward
-                             raster under honest vector rows, with ink and
-                             notes stored in longitude/latitude card props. -->
-                        {#await import('./GeoMap.svelte') then { default: GeoMap }}
-                            <GeoMap {card} />
-                        {/await}
-                    {:else if card.kind === 'world'}
-                        <!-- The page's 3D projection: the sheet hangs as
-                             a wall, cards stand as cards, ink bakes into
-                             the wall, and strokes drawn in the library land
-                             in the doc. three.js renders, rapier sims. -->
-                        <div class="worldframe" use:worldMount={card}></div>
-                    {:else if card.kind === 'fight'}
-                        <!-- The soft-body arena: rapier2d sims two
-                             squishy fighters on a canvas; the card text
-                             is config (`p1 med`, `p2 large`, `ai off`). -->
-                        <div class="fightframe" use:fightMount={card}></div>
-                    {:else if card.kind === 'voxel'}
-                        <!-- Voxel royale: chunked first-person voxel
-                             rendering. Block edits are appended to the
-                             card's own text, so page CRDT replication is
-                             the multiplayer transport. -->
-                        <div class="voxelframe" use:voxelMount={card.id}></div>
                     {:else if card.kind === 'device' && !srcView(card)}
                         <!-- A permissioned browser/local device object. The
                              card text names the port; grant and health
@@ -3945,15 +3335,6 @@
                                 <MidiDeviceCard text={card.text} />
                             {/await}
                         {/if}
-                    {:else if card.kind === 'glasses' && !srcView(card)}
-                        <!-- A sensory peripheral object: the in-Nina
-                             mock satisfies the same contract the Android
-                             glasses bridge feeds. Live frames are ephemeral;
-                             capture stills when they should become document
-                             data. -->
-                        {#await import('./GlassesCard.svelte') then { default: GlassesCard }}
-                            <GlassesCard text={card.text} />
-                        {/await}
                     {:else if card.kind === 'js' && !srcView(card)}
                         <!-- A PsychoScript program in a card: `// name` on
                              line 1, sibling `js` cards import by name,
@@ -3962,22 +3343,15 @@
                         {#await import('./JsCard.svelte') then { default: JsCard }}
                             <JsCard cardId={card.id} text={card.text} width={card.w} />
                         {/await}
-                    {:else if card.kind === 'bot'}
-                        <!-- An ambient program: the card is its home and
-                             handle — drag it and the bot follows. Its
-                             output paints on the shared .botlay overlay
-                             (particles, prims), not inside the card. -->
-                        {#if srcView(card)}
-                            <div class="card-editor" use:cmCard={card.id}></div>
-                        {:else}
-                            <div
-                                class="botchip"
-                                class:boterr={botNote(card.id) !== 'bot'}
-                                title="ambient bot — a Mimas program always running on this page (edit mode to change it)"
-                            >
-                                ✳︎ {botNote(card.id)}
-                            </div>
-                        {/if}
+                    {:else if rtree && (!srcView(card) || !rtree.srcview)}
+                        <!-- An IRenderTree@1 face: an adapter impl's
+                             build(card) or a page-declared `face:tree`
+                             kind's cmds.kindTrees node — the one
+                             RenderTree.svelte branch interprets both;
+                             page trees forward dispatch to `#[on]`
+                             messages. -->
+                        {@const tree = renderTreeBuild(card, rtree)}
+                        <RenderTree {tree} {card} face={rtree} />
                     {:else if sface && (!srcView(card) || !sface.srcview)}
                         <!-- A demoted kind's registered host face
                              (ICardFace@1 `structured`): the mount table
@@ -9727,6 +9101,7 @@
     @import './app/styles/cards-markdown.css';
     @import './app/styles/cards-data.css';
     @import './app/styles/cards-repl.css';
+    @import './app/styles/cards-rendertree.css';
     @import './app/styles/cards-chart.css';
     @import './app/styles/cards-container.css';
     @import './app/styles/cardbar.css';

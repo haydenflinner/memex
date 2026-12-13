@@ -4,6 +4,7 @@
     import { typePrelude } from './typeprelude';
     import { openPageNamed } from './app/pages';
     import { EmbedNodeModel, type EmbedNodeProps } from './ui/embednode.gen.svelte';
+    import { formatCardAddr } from './cardaddr.gen';
 
     let props: EmbedNodeProps = $props();
     const m = new EmbedNodeModel(() => props);
@@ -22,12 +23,34 @@
         {#if props.node.error}
             <p role="status">{props.node.error}</p>
         {:else if props.node.page}
-            {#each props.node.page.cards as card (`${props.node.page.id}:${card.id}`)}
-                <article data-embed-card={card.id}>
+            {#each props.node.page.cards as card (formatCardAddr({ page: props.node.page.id, card: card.id }))}
+                {@const face = m.faceOf(card.id)}
+                <article data-embed-card={card.id} data-embed-kind={card.kind}>
                     <small>{card.kind} · {props.node.name}</small>
                     {#if card.kind === 'prose'}
                         <EmbedProse text={card.text} prelude={typePrelude(props.node.page.cards)} />
+                    {:else if face?.mode === 'svg' && face.svg}
+                        <div class="embed-face" data-embed-face="svg">{@html face.svg}</div>
+                    {:else if face?.mode === 'table'}
+                        <div class="embed-face" data-embed-face="table">
+                            {#if face.name}<p class="embed-face-name">{face.name}</p>{/if}
+                            {#if face.rows?.length}
+                                <table class="embed-table"><tbody>
+                                    {#each face.rows as row}
+                                        <tr>{#each row as cell}<td>{cell}</td>{/each}</tr>
+                                    {/each}
+                                </tbody></table>
+                                {#if face.dropped > 0}<p class="embed-face-more">+{face.dropped} more rows</p>{/if}
+                            {:else}
+                                <p>Data source: {face.name || 'remote'}</p>
+                            {/if}
+                        </div>
+                    {:else if face?.mode === 'img' && face.src}
+                        <img class="embed-face embed-img" data-embed-face="img" src={face.src} alt="" />
+                    {:else if face?.mode === 'md' && face.html}
+                        <div class="embed-face embed-md" data-embed-face="md">{@html face.html}</div>
                     {:else}
+                        {#if face?.mode === 'err'}<p role="status">This card's face could not be drawn: {face.error}</p>{/if}
                         {#if card.kind !== 'code'}<p>Read-only source. Open the source page to use this {card.kind} card.</p>{/if}
                         <pre>{card.text}</pre>
                     {/if}
@@ -50,5 +73,11 @@
     small { display: block; color: #546474; margin-bottom: 8px; }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; font: 13px/1.5 ui-monospace, monospace; }
     p { margin: 10px; }
+    .embed-face { margin: 4px 0; }
+    .embed-face :global(svg) { max-width: 100%; height: auto; }
+    .embed-img { max-width: 100%; height: auto; }
+    .embed-table { border-collapse: collapse; font: 12px/1.4 ui-monospace, monospace; }
+    .embed-table td { border: 1px solid #ccd5dd; padding: 2px 6px; }
+    .embed-face-name, .embed-face-more { margin: 4px 0; color: #546474; font-size: 12px; }
     .embedded-page .embedded-page { margin: 10px; }
 </style>

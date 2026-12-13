@@ -64,6 +64,10 @@ pub struct PageEv {
     pub y: f64,
     #[serde(default)]
     pub key: String,
+    /// The payload a tree input carries (`input` messages: the field's
+    /// new value; clicks may pass a string payload through `key`).
+    #[serde(default)]
+    pub value: String,
 }
 
 /// The card's name: its first line, stripped of a comment or heading
@@ -478,6 +482,10 @@ pub struct PageKind {
     pub face: String,
     pub region: String,
     pub clicks: bool,
+    /// What the face fn returns: `"prims"` (the default — walked as a
+    /// picture) or `"tree"` (an `IRenderTree@1` node, serialized as
+    /// JSON). The `face:tree` mark argument asks for the tree.
+    pub mode: String,
 }
 
 /// The kinds the program defines, in source order (H10).
@@ -494,6 +502,11 @@ pub fn page_kinds(manifest: &crate::manifest::Manifest) -> Vec<PageKind> {
                 face: m.name.clone(),
                 region: m.region.clone(),
                 clicks: args.iter().skip(1).any(|a| a == "clicks"),
+                mode: if args.iter().skip(1).any(|a| a == "face:tree") {
+                    "tree".to_string()
+                } else {
+                    "prims".to_string()
+                },
             })
         })
         .collect()
@@ -519,7 +532,37 @@ impl<'gc> LinaType<'gc> for Inspected {
 pub struct Faces {
     pub kinds: Vec<PageKind>,
     pub faces: std::collections::BTreeMap<String, serde_json::Value>,
+    /// `face:tree` kinds: the face fn's value as `IRenderTree@1` JSON —
+    /// the host's `RenderTree.svelte` interprets it, no prim walk.
+    pub trees: std::collections::BTreeMap<String, serde_json::Value>,
     pub fault: Option<String>,
+}
+
+/// An `IRenderTree@1` tree as JSON for the host's `RenderTree`: a page
+/// `face:tree` fn answers `std::parse::Value` nodes, and each `Value::*`
+/// instance unwraps to the plain JSON it holds (`Object` → dict,
+/// `Array` → list, `String`/`Number`/`Bool` → scalar, `Null` → null).
+/// Any other value keeps its `inspect_json` shape, so a tree mixing
+/// `Value` nodes and plain containers still crosses whole.
+// r[impl page.kind.rendertree]
+fn tree_json(v: &lina::vm::Inspect) -> serde_json::Value {
+    use lina::vm::Inspect;
+    match v {
+        Inspect::Instance {
+            type_name, fields, ..
+        } if type_name.starts_with("Value::") => fields
+            .first()
+            .map(|(_, p)| tree_json(p))
+            .unwrap_or(serde_json::Value::Null),
+        Inspect::Dict(entries) => serde_json::Value::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), tree_json(v)))
+                .collect(),
+        ),
+        Inspect::Array(xs) => serde_json::Value::Array(xs.iter().map(tree_json).collect()),
+        _ => crate::inspect_json(v),
+    }
 }
 
 /// Draw every card whose kind the program defines (H10): compile, run
@@ -562,9 +605,15 @@ pub fn faces(source: &str, cards: Vec<Card>) -> Faces {
         vm.set_op_budget(crate::CHECK_OP_BUDGET);
         match vm.call_function::<Inspected, ()>(&f, (c.clone(),), |_| ()) {
             Ok((Inspected(v), ())) => {
-                let mut prims = Vec::new();
-                crate::walk_image(&v, 0.0, 0.0, &mut prims);
-                out.faces.insert(c.id.clone(), crate::live_prims_json(&prims));
+                if k.mode == "tree" {
+                    // `face:tree`: the face fn's return IS the
+                    // `IRenderTree@1` node — serialize it, no walk.
+                    out.trees.insert(c.id.clone(), tree_json(&v));
+                } else {
+                    let mut prims = Vec::new();
+                    crate::walk_image(&v, 0.0, 0.0, &mut prims);
+                    out.faces.insert(c.id.clone(), crate::live_prims_json(&prims));
+                }
             }
             Err(e) => {
                 out.fault.get_or_insert_with(|| crate::headline(&format!("{e:?}")));
