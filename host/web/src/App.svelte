@@ -478,6 +478,7 @@
     class:ide-outline-open={deskmode.desk === 'ide' && deskmode.ideOutlineOpen}
     class:desk-lounge={deskmode.desk === 'lounge'}
     class:gamefs={game.gameFullscreen}
+    class:stage-active={game.gameFullscreen || !game.gameIdle}
     class:presenting={!!deck.present}
     class:laser={!!deck.present?.laser}
     class:chrome={deskmode.legacyRail && ui.chromeOn && !ui.readMode}
@@ -8651,6 +8652,12 @@
     @import './app/styles/readmode.css';
     @import './app/styles/age-view.css';
     @import './app/styles/frameinspect.css';
+
+    /* The project panel mounts directly on the body, outside the shell. */
+    :global(body:has(.shell.stage-active) #memex-project),
+    :global(body:has(.shell.stage-active) .phone-actions .herald) {
+        display: none;
+    }
 
     .inboxstrip {
         position: fixed;
