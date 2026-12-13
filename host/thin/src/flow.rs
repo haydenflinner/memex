@@ -340,8 +340,7 @@ mod tests {
         match kind {
             "container" => 110.0,
             "slide" => 720.0,
-            "world" | "derby" => 560.0,
-            "fight" => 460.0,
+            "world" => 560.0,
             "gem" => 620.0,
             "sim" => 236.0,
             "video" => 260.0,
@@ -398,7 +397,6 @@ mod tests {
                 "geomap" => 420.0,             // a7b122bba
                 "proof" => 44.0 + t.split('\n').count() as f64 * 22.0, // 86520d3c1
                 "glasses" => 330.0,            // 2bbbbded8
-                "voxel" => 640.0,              // 6ef2cf859
                 "printproj" => 560.0,          // 8107a2e0b
                 "livecards" => 716.0,          // ae7df5b70
                 "vision" => 560.0,             // 9fba2208f

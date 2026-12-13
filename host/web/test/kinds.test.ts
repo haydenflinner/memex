@@ -46,8 +46,6 @@ try {
         if (kind === 'slide') return 720;
         // `world` cards are a 3D viewport, taller than the usual frame.
         if (kind === 'world') return 560;
-        // `fight` cards are the soft-body arena, a touch shallower.
-        if (kind === 'fight') return 460;
         // `gem`, the showcase scene, same tall viewport.
         if (kind === 'gem') return 620;
         // `sim` cards show the sweep header + a grid of state tiles.
@@ -182,7 +180,6 @@ try {
         geomap: () => 420, // a7b122bba
         proof: (t) => 44 + t.split('\n').length * 22, // 86520d3c1
         glasses: () => 330, // 2bbbbded8
-        voxel: () => 640, // 6ef2cf859
         printproj: () => 560, // 8107a2e0b
         livecards: () => 716, // ae7df5b70
         vision: () => 560,
@@ -207,16 +204,16 @@ try {
     // Each set is the hand-kept list, then the kinds added since (see ADDED_HEIGHT).
     d(['widget', 'data', 'md', 'markdown', 'chat', 'form', 'table', 'mcq', 'answer', 'vfs', 'sheet', 'sim',
         'webkey', 'venture', 'geomap', 'printproj', 'livecards', 'vision', 'metrics', 'notary', 'tty'], K.FLOW_NATIVE_SET, 'FLOW_NATIVE');
-    d(['prose|sprite|audio|video|frame|image|plate|handwriting|flip|portal|container|spawn|slide|world|fight|gem|model|chart|code|markdown|data|js|table|seq|link|canvas|game|text'.split('|'),
-        'device', 'geomap', 'speech', 'voxel', 'printproj', 'livecards', 'vision'].flat(), K.BOOT_KINDS, 'boot classes');
+    d(['prose|sprite|audio|video|frame|image|plate|handwriting|flip|portal|container|spawn|slide|world|gem|model|chart|code|markdown|data|js|table|seq|link|canvas|game|text'.split('|'),
+        'device', 'geomap', 'speech', 'printproj', 'livecards', 'vision'].flat(), K.BOOT_KINDS, 'boot classes');
     d(['code', 'cpp', 'goose', 'repl', 'shell', 'python', 'spawn', 'bento'], K.CODE_KIND_SET, 'CODE_KINDS');
     d(['code', 'goose', 'cpp', 'bento'], K.EAGER_KIND_SET, 'EAGER_KINDS');
     // The comic lettering kinds (36f507ce7) typeset like prose and are watched.
     d(['prose', 'markdown', 'md', 'speech', 'thought', 'caption', 'shout'], K.WATCH_KIND_SET, 'WATCH_KINDS (+ md)');
     d(['data', 'chart', 'table', 'repl', 'shell', 'python', 'sim', 'game', 'world', 'live', 'widget', 'portal', 'cpp', 'goose',
-        'glasses', 'voxel', 'tty', 'bento'], K.PULL_KIND_SET, 'FULL_PULL_KINDS');
-    // 13 hand-kept colours (with md), plus 13 from the added kinds.
-    ok('KIND_COLORS', K.KIND_COLOR.code === '#31456b' && K.KIND_COLOR.video === '#31556b' && K.KIND_COLOR.md === '#5a5648' && Object.keys(K.KIND_COLOR).length === 26,
+        'glasses', 'tty', 'bento'], K.PULL_KIND_SET, 'FULL_PULL_KINDS');
+    // 13 hand-kept colours (with md), plus 12 from the added kinds.
+    ok('KIND_COLORS', K.KIND_COLOR.code === '#31456b' && K.KIND_COLOR.video === '#31556b' && K.KIND_COLOR.md === '#5a5648' && Object.keys(K.KIND_COLOR).length === 25,
         `${Object.keys(K.KIND_COLOR).length} colours`);
     d(['code', 'prose', 'data', 'chart', 'image', 'sheet', 'speech', 'glasses'], K.MAIN_KIND_IDS, 'main dropdown kinds');
     // A group's place is its first row in the table: comic and print rows
