@@ -159,7 +159,7 @@ function demoCues() {
         const t0 = s.start / FPS;
         if (s.kind === 'intro') add(0.2, (INTRO_FRAMES - XF) / FPS + 0.1, 'nina\nThe program is a page.\nlive · multiplayer · literate');
         if (s.kind === 'outro')
-            add(t0 + 0.1, t0 + s.frames / FPS - 0.1, 'Send a link.\nYour friends are on the same page, live.\nvannevar.tech\nRuns in your browser. Nothing to install. No save button.');
+            add(t0 + 0.1, t0 + s.frames / FPS - 0.1, 'Send a link.\nYour friends are on the same page, live.\napp.vannevar.tech\nRuns in your browser. Nothing to install. No save button.');
         if (s.kind !== 'clip') continue;
         const c = CLIPS[s.id];
         const segEnd = s.id === 'mp' ? s.frames / FPS + 0.1 : (s.frames - XF) / FPS + 0.1;

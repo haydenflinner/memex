@@ -3,7 +3,7 @@
 // 1080x1920 frame, played with one thumb.
 //
 // Story order (contract):
-//   question → one live Mimas line → the prime piano played
+//   question → one live Lina line → the prime piano played
 //   → the staircase → the formula typesets → one thumb → honest close.
 //
 // The live session must already be @moose (self recover on the film

@@ -43,8 +43,8 @@ impl Check {
 }
 
 /// One check statement that opens on line `i`: the line it ends on and
-/// the expr text, `None` when line `i` opens no check. Shared by
-/// `parse` (which keeps the names) and `strip` (which cuts the lines).
+/// the expr text, `None` when line `i` opens no check. Used by
+/// `parse` for overlay names.
 fn check_stmt_at(lines: &[&str], page: &Page, i: usize) -> Option<(usize, String)> {
     let code = strip_comment(lines[i]).trim();
     let rest = code.strip_prefix("check");
@@ -359,47 +359,10 @@ pub fn count(source: &str) -> usize {
     parse(source).len()
 }
 
-/// The source with every top-level `check` statement's lines removed —
-/// the module form of a page's program, for an import that should not
-/// carry the page's own test noise. A check that shares its line with
-/// nothing else costs the line; blank runs it leaves are kept (the
-/// splice is text).
+/// Mask top-level checks at their parser spans.
 // r[impl lina.use.memex.module]
 pub fn strip(source: &str) -> String {
-    let lines: Vec<&str> = source.lines().collect();
-    let page = Page::of(source, &lines);
-    let mut cut = vec![false; lines.len()];
-    let mut i = 0;
-    while i < lines.len() {
-        if opens_island(&lines, i) {
-            i += 1;
-            while i < lines.len() && lines[i].trim() != "```" {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        match check_stmt_at(&lines, &page, i) {
-            Some((end, _)) => {
-                for line in cut.iter_mut().take(end + 1).skip(i) {
-                    *line = true;
-                }
-                i = end + 1;
-            }
-            None => i += 1,
-        }
-    }
-    let kept: Vec<&str> = lines
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !cut[*i])
-        .map(|(_, l)| *l)
-        .collect();
-    let mut out = kept.join("\n");
-    if source.ends_with('\n') && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
+    parse::imports::module_source(source)
 }
 
 pub fn for_name(source: &str, only_name: Option<&str>) -> Vec<Check> {
@@ -913,7 +876,8 @@ mod tests {
         assert!(stripped.contains("let g = f()"), "{stripped}");
         // prose islands stay, "check" prose inside them is not code
         let island = "```\nchecks feel like tests.\n```\nlet x = 1\ncheck x == 1\n";
-        assert_eq!(strip(island), "```\nchecks feel like tests.\n```\nlet x = 1\n");
+        assert_eq!(strip(island).trim_end(), island.split("check x").next().unwrap().trim_end());
+        assert_eq!(strip(island).len(), island.len());
         // `check(x)` is an expression on a name, not a check statement
         let expr = "check(1)\n";
         assert_eq!(strip(expr), expr);

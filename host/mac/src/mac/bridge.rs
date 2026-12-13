@@ -1,0 +1,269 @@
+use super::*;
+use crate::project::Project;
+use serde_json::{Value, json};
+use std::{io, path::PathBuf, ptr::null_mut};
+
+thread_local! {
+    static PROJECT: RefCell<Option<Project>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static ORIGIN: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+pub fn select(path: PathBuf) {
+    PENDING.with(|p| *p.borrow_mut() = Some(path));
+}
+
+// Use the same pending selection as the panel. The web editor polls it
+// after boot and can veto a switch while it has unsaved edits.
+fn document(path: String) -> bool {
+    let path = PathBuf::from(path);
+    if path.extension().is_none_or(|ext| ext != "memex") || !path.is_file() {
+        return false;
+    }
+    select(path);
+    MEMEX.with(|slot| {
+        if let Some(m) = slot.borrow().as_ref() {
+            unsafe { front(m.window) };
+        }
+    });
+    true
+}
+
+extern "C-unwind" fn open_file(
+    _: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+    file: *mut AnyObject,
+) -> objc2::runtime::Bool {
+    objc2::runtime::Bool::new(document(unsafe { string(file) }))
+}
+
+extern "C-unwind" fn open_documents(
+    _: &AnyObject,
+    selector: Sel,
+    sender: *mut AnyObject,
+    items: *mut AnyObject,
+) {
+    unsafe {
+        let urls = selector == sel!(application:openURLs:);
+        let count: usize = msg_send![items, count];
+        // One window has one active document. Preserve Finder's order.
+        let opened = (0..count).any(|index| {
+            let item: *mut AnyObject = msg_send![items, objectAtIndex:index];
+            let path = if urls {
+                let local: bool = msg_send![item, isFileURL];
+                if !local {
+                    return false;
+                }
+                msg_send![item, path]
+            } else {
+                item
+            };
+            document(string(path))
+        });
+        if !urls {
+            // NSApplicationDelegateReplySuccess / Failure
+            let reply: usize = if opened { 0 } else { 2 };
+            let _: () = msg_send![sender, replyToOpenOrPrint:reply];
+        }
+    }
+}
+
+unsafe fn string(obj: *mut AnyObject) -> String {
+    if obj.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let bytes: *const std::ffi::c_char = msg_send![obj, UTF8String];
+        if bytes.is_null() {
+            return String::new();
+        }
+        std::ffi::CStr::from_ptr(bytes)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+unsafe fn recent(path: Option<&str>) -> Vec<String> {
+    unsafe {
+        let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let key = ns_string("MemexRecentProjects");
+        let saved: *mut AnyObject = msg_send![defaults, stringForKey:key];
+        let mut list: Vec<String> = serde_json::from_str(&string(saved)).unwrap_or_default();
+        if let Some(path) = path {
+            list.retain(|s| s != path);
+            list.insert(0, path.to_string());
+            list.truncate(8);
+            let _: () =
+                msg_send![defaults, setObject:ns_string(&json!(list).to_string()), forKey:key];
+        }
+        list
+    }
+}
+
+extern "C-unwind" fn choose(_: &AnyObject, _: Sel, sender: *mut AnyObject) {
+    unsafe {
+        if !sender.is_null() {
+            let path: *mut AnyObject = msg_send![sender, representedObject];
+            if !path.is_null() {
+                select(string(path).into());
+                return;
+            }
+        }
+        let picker: *mut AnyObject = msg_send![class!(NSOpenPanel), openPanel];
+        let _: () = msg_send![picker, setCanChooseFiles:false];
+        let _: () = msg_send![picker, setCanChooseDirectories:true];
+        let _: () = msg_send![picker, setAllowsMultipleSelection:false];
+        let _: () = msg_send![picker, setPrompt:ns_string("Open Project")];
+        let response: isize = msg_send![picker, runModal];
+        if response == 1 {
+            let url: *mut AnyObject = msg_send![picker, URL];
+            let path: *mut AnyObject = msg_send![url, path];
+            select(string(path).into());
+        }
+    }
+}
+
+pub(super) unsafe fn file_menu(target: *mut AnyObject, mods: usize) -> *mut AnyObject {
+    unsafe {
+        let open = menu_item("Open Project…", sel!(openProject:), "o", mods);
+        let _: () = msg_send![open, setTarget:target];
+        let mut items = vec![open];
+        for path in recent(None) {
+            let item = menu_item(&path, sel!(openProject:), "", 0);
+            let _: () = msg_send![item, setTarget:target];
+            let _: () = msg_send![item, setRepresentedObject:ns_string(&path)];
+            items.push(item);
+        }
+        submenu("File", &items).0
+    }
+}
+
+fn handle(req: &Value, receiver: &AnyObject) -> io::Result<Value> {
+    match req["op"].as_str() {
+        Some("pick") => choose(receiver, sel!(openProject:), null_mut()),
+        Some("cancel") => {
+            PENDING.with(|p| p.take());
+        }
+        Some("close") => {
+            PROJECT.with(|p| p.take());
+        }
+        Some("activate") => {
+            let path = PENDING
+                .with(|p| p.take())
+                .ok_or_else(|| io::Error::other("Choose a folder"))?;
+            let (next, root) = Project::open(&path)?;
+            PROJECT.with(|p| *p.borrow_mut() = Some(next));
+            unsafe {
+                recent(root.to_str());
+                install_menu(receiver as *const _ as *mut AnyObject);
+            }
+        }
+        _ => {
+            return PROJECT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let mut answer = match slot.as_mut() {
+                    Some(project) => project.request(req)?,
+                    None if req["op"] == "poll" => json!({}),
+                    _ => return Err(io::Error::other("Open a project first")),
+                };
+                if req["op"] == "poll" {
+                    answer["pending"] = json!(PENDING.with(|p| p.borrow().is_some()));
+                }
+                Ok(answer)
+            });
+        }
+    }
+    Ok(Value::Null)
+}
+
+#[repr(C)]
+struct Reply {
+    isa: *const std::ffi::c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*mut Reply, *mut AnyObject, *mut AnyObject),
+}
+
+// Reply to the originating frame's promise. A navigation cannot redirect
+// a file read into the new document.
+extern "C-unwind" fn receive(
+    this: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+    msg: *mut AnyObject,
+    done: *mut std::ffi::c_void,
+) {
+    unsafe {
+        let block = done.cast::<Reply>();
+        let frame: *mut AnyObject = msg_send![msg, frameInfo];
+        let main: bool = msg_send![frame, isMainFrame];
+        let origin: *mut AnyObject = msg_send![frame, securityOrigin];
+        let scheme = string(msg_send![origin, protocol]);
+        let host = string(msg_send![origin, host]);
+        let port: isize = msg_send![origin, port];
+        let key = format!("{scheme}://{host}:{port}");
+        if !main || !ORIGIN.with(|o| *o.borrow() == key) {
+            ((*block).invoke)(
+                block,
+                null_mut(),
+                ns_string("Unavailable outside the editor"),
+            );
+            return;
+        }
+        let body: *mut AnyObject = msg_send![msg, body];
+        let valid: bool = msg_send![body, isKindOfClass:class!(NSString)];
+        let request = if valid {
+            serde_json::from_str(&string(body)).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        match handle(&request, this) {
+            Ok(data) => ((*block).invoke)(block, ns_string(&data.to_string()), null_mut()),
+            Err(e) => ((*block).invoke)(block, null_mut(), ns_string(&e.to_string())),
+        }
+    }
+}
+
+pub(super) unsafe fn methods(builder: &mut ClassBuilder) {
+    unsafe {
+        builder.add_method(
+            sel!(application:openFile:),
+            open_file as extern "C-unwind" fn(_, _, _, _) -> _,
+        );
+        for selector in [sel!(application:openURLs:), sel!(application:openFiles:)] {
+            builder.add_method(selector, open_documents as extern "C-unwind" fn(_, _, _, _));
+        }
+        builder.add_method(sel!(openProject:), choose as extern "C-unwind" fn(_, _, _));
+        builder.add_method(
+            sel!(userContentController:didReceiveScriptMessage:replyHandler:),
+            receive as extern "C-unwind" fn(_, _, _, _, _),
+        );
+    }
+}
+
+pub(super) unsafe fn attach(config: *mut AnyObject, delegate: *mut AnyObject, base: &str) {
+    unsafe {
+        let url: *mut AnyObject = msg_send![class!(NSURL), URLWithString:ns_string(base)];
+        if url.is_null() {
+            return;
+        }
+        let scheme = string(msg_send![url, scheme]);
+        let host = string(msg_send![url, host]);
+        if !(scheme == "https" && host == "app.vannevar.tech")
+            && !(scheme == "http" && matches!(host.as_str(), "localhost" | "127.0.0.1"))
+        {
+            return;
+        }
+        let number: *mut AnyObject = msg_send![url, port];
+        let port: isize = if number.is_null() {
+            0
+        } else {
+            msg_send![number, integerValue]
+        };
+        ORIGIN.with(|o| *o.borrow_mut() = format!("{scheme}://{host}:{port}"));
+        let controller: *mut AnyObject = msg_send![config, userContentController];
+        let world: *mut AnyObject = msg_send![class!(WKContentWorld), pageWorld];
+        let _: () = msg_send![controller, addScriptMessageHandlerWithReply:delegate, contentWorld:world, name:ns_string("memexProject")];
+    }
+}

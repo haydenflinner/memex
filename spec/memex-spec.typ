@@ -1,4 +1,4 @@
-// nina-spec.typ -- theme and requirement machinery for the Nina / Mimas
+// memex-spec.typ -- theme and requirement machinery for the Memex / Lina
 // specification.
 //
 // Public API (see README.md):
@@ -36,21 +36,21 @@
 
 // ---------------------------------------------------------------- state
 
-#let cur-tier = state("nina-cur-tier", 0)
-#let cur-chap = state("nina-cur-chapter", "")
-#let reg = <nina-req>
-// A term use is `<nina-term-use>`; inside a requirement's body a show rule
-// restamps it `<nina-term-in-req>` with the requirement's id, so "used in"
+#let cur-tier = state("memex-cur-tier", 0)
+#let cur-chap = state("memex-cur-chapter", "")
+#let reg = <memex-req>
+// A term use is `<memex-term-use>`; inside a requirement's body a show rule
+// restamps it `<memex-term-in-req>` with the requirement's id, so "used in"
 // comes from where the text is written, not from a state read that only
 // settles after the layout does.
-#let term-use = <nina-term-use>
-#let term-in-req = <nina-term-in-req>
+#let term-use = <memex-term-use>
+#let term-in-req = <memex-term-in-req>
 // A reference to an id that isn't there. Checked once, at the end of the
 // document (`spec`), instead of panicking on the spot: Typst swallows a
 // panic in an intermediate layout pass and drops that `context`'s output,
 // so the next pass sees a shorter registry, more lookups miss, and the
 // document never converges.
-#let ref-miss = <nina-ref-miss>
+#let ref-miss = <memex-ref-miss>
 
 #let as-array(x) = if x == none { () } else if type(x) == array { x } else { (x,) }
 
@@ -237,7 +237,7 @@
 
 // ------------------------------------------------------------- vocabulary
 
-#let term-reg = <nina-term>
+#let term-reg = <memex-term>
 #let all-terms() = query(term-reg).map(e => e.value)
 #let term-color = tier-of(0).color
 
@@ -497,7 +497,7 @@
         text(size: 9.8pt, fill: muted, (
           [what the words mean: pages, cells, hosts],
           [what each part does, and must do],
-          [formats, wire details, the Mimas language],
+          [formats, wire details, the Lina language],
         ).at(k)),
       )
     })
@@ -516,7 +516,7 @@
 #let how-to-read() = {
   heading(level: 1, numbering: none, outlined: false)[How to read this specification]
   [
-    This document describes how Nina and Mimas actually work. Every normative
+    This document describes how Memex and Lina actually work. Every normative
     statement is a #dfn[requirement]: one atomic, testable sentence with a stable
     id such as #text(font: mono, size: 0.85em)[include.order]. Ids never change
     meaning; when the text of a requirement changes in a way that matters, the id
@@ -533,7 +533,7 @@
       (
         [Defines the vocabulary and the invariants everything else relies on. One word names one idea. L0 requirements are the roots of the trace.],
         [Says what each part does, in terms of L0 words. Behaviour is checked against code and tests.],
-        [Pins down exact formats, wire details and the Mimas language: things two implementations must agree on byte for byte.],
+        [Pins down exact formats, wire details and the Lina language: things two implementations must agree on byte for byte.],
       ).at(k)
     })
   }
@@ -561,7 +561,7 @@
 // ---------------------------------------------------------------- template
 
 #let spec(title: "", doc) = {
-  set document(title: title, author: "Nina project")
+  set document(title: title, author: "Memex project")
   set page(
     paper: "us-letter",
     margin: (x: 1.3in, top: 0.95in, bottom: 1.0in),

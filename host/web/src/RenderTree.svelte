@@ -7,6 +7,7 @@
     // through `treeDispatch` and the face's `act` (or the page's `#[on]`
     // handlers) answers.
     import { renderTreeMount, renderTreeUnmount, treeDispatch } from './app/rendertree';
+    import { ansiRuns } from "./ansikit";
 
     let { tree, card, face }: { tree: any; card: any; face: any } = $props();
 
@@ -60,7 +61,7 @@
     {:else if n.el === 'vstack' || n.el === 'hstack' || n.el === 'card'}
         <div class={cls(n)} style={sty(n)} role={n.role ?? null} title={n.title ?? null} data-testid={n.testid ?? null}>{@render kids(n)}</div>
     {:else if n.el === 'text'}
-        {#if n.pre}<pre class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}{@render kids(n)}</pre>{:else}<div class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}{@render kids(n)}</div>{/if}
+        {#if n.pre}<pre class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{#if n.ansi}{#each ansiRuns(n.text ?? "") as r}<span class={r.cls || null} style={r.style || null}>{r.text}</span>{/each}{:else}{n.text ?? ""}{/if}{@render kids(n)}</pre>{:else}<div class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}{@render kids(n)}</div>{/if}
     {:else if n.el === 'heading'}
         <div class={cls(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}</div>
     {:else if n.el === 'badge'}
@@ -175,7 +176,7 @@
             <span>{n.text ?? ''}</span>
         </label>
     {:else if n.el === 'table'}
-        <table class={cls(n)} data-testid={n.testid ?? null}>
+        <div class="rt-scroll"><table class={cls(n)} data-testid={n.testid ?? null}>
             {#if n.head?.length}
                 <thead><tr>{#each n.head as h}<th>{h}</th>{/each}</tr></thead>
             {/if}
@@ -188,7 +189,7 @@
                     </tr>
                 {/each}
             </tbody>
-        </table>
+        </table></div>
     {:else if n.el === 'divider'}
         <div class={cls(n)}></div>
     {:else if n.el === 'spacer'}
@@ -219,3 +220,8 @@
 {/snippet}
 
 <div class="rt-root">{@render node(tree)}</div>
+
+<style>
+    @import "./app/styles/cards-rendertree.css";
+    @import "./app/styles/cards-repl.css";
+</style>

@@ -6,7 +6,7 @@
 //! this window, or brings it forward if it is already open. The window is
 //! a native `NSWindow` whose content view is a `WKWebView`; both come from
 //! the system frameworks through the `objc2` messaging Quick already uses,
-//! so the window adds no crate and no license to the build.
+//! and the same window also runs without the capture panel.
 //!
 //! - The window keeps its web view across close and reopen. Closing it
 //!   hides it; the next open shows the same session, scrolled where it was.
@@ -19,6 +19,11 @@
 //!   view through the responder chain). When it closes Quick goes back to
 //!   a menu-bar-less accessory.
 
+pub mod url;
+#[cfg(target_os = "macos")]
+mod project;
+#[cfg(target_os = "macos")]
+pub use mac::select;
 /// Which web app the window loads. The order is: an explicit
 /// `NINA_QUICK_MEMEX_URL`, then Quick's own web base (`--web`,
 /// `NINA_QUICK_WEB`, or the local dev server when the hub is local). When
@@ -59,8 +64,8 @@ pub fn url_for(base: &str, page: Option<&str>) -> String {
         None => base.to_string(),
         Some(p) if p.starts_with("http://") || p.starts_with("https://") => p.to_string(),
         Some(p) => {
-            let (page, _) = crate::config::split_summon_target(p);
-            crate::config::page_url(base, &page)
+            let (page, _) = crate::url::split_summon_target(p);
+            crate::url::page_url(base, &page)
         }
     }
 }
@@ -105,7 +110,7 @@ pub fn choose_base(base: &str) {
 pub use mac::{settle_activation, show};
 
 #[cfg(not(target_os = "macos"))]
-pub fn show(_url: &str, _navigate: bool, _title: &str, _dark: bool) -> Result<Shown, String> {
+pub fn show(_url: &str, _navigate: bool, _title: &str, _ground: (f64, f64, f64)) -> Result<Shown, String> {
     Err("the full Memex window needs macOS WebKit; use `fullscreen` to open the browser".into())
 }
 #[cfg(not(target_os = "macos"))]
@@ -113,6 +118,8 @@ pub fn settle_activation() {}
 
 #[cfg(target_os = "macos")]
 mod mac {
+    mod bridge;
+    pub use bridge::select;
     use std::cell::RefCell;
     use std::ffi::CString;
 
@@ -121,8 +128,8 @@ mod mac {
 
     use super::Shown;
 
-    // WKWebView and WKWebViewConfiguration live in WebKit. AppKit is
-    // already linked by GPUI.
+    // The standalone window links AppKit without loading GPUI.
+    #[link(name = "AppKit", kind = "framework")]
     #[link(name = "WebKit", kind = "framework")]
     unsafe extern "C" {}
 
@@ -283,6 +290,12 @@ mod mac {
         }
     }
 
+    extern "C-unwind" fn standalone_closed(_: &AnyObject, _: Sel, _: *mut AnyObject) {
+        unsafe {
+            let _: () = msg_send![app(), terminate: std::ptr::null_mut::<AnyObject>()];
+        }
+    }
+
     fn delegate_class() -> &'static AnyClass {
         static CLASS: std::sync::OnceLock<&'static AnyClass> = std::sync::OnceLock::new();
         CLASS.get_or_init(|| {
@@ -290,6 +303,11 @@ mod mac {
             if let Some(existing) = AnyClass::get(name) { return existing; }
             let mut builder = ClassBuilder::new(name, class!(NSObject)).expect("register the Memex navigation delegate");
             unsafe {
+                bridge::methods(&mut builder);
+                builder.add_method(
+                    sel!(windowWillClose:),
+                    standalone_closed as extern "C-unwind" fn(_, _, _),
+                );
                 builder.add_method(
                     sel!(_webCryptoMasterKeyForWebView:),
                     master_key_sync as extern "C-unwind" fn(_, _, _) -> _,
@@ -338,7 +356,7 @@ mod mac {
         Ok(())
     }
 
-    unsafe fn make(url: &str, title: &str, dark: bool) -> Result<Memex, String> {
+    unsafe fn make(url: &str, title: &str, ground: (f64, f64, f64)) -> Result<Memex, String> {
         unsafe {
             let frame = Rect { origin: Point { x: 0.0, y: 0.0 }, size: DEFAULT };
             let window: *mut AnyObject = msg_send![class!(NSWindow), alloc];
@@ -355,7 +373,7 @@ mod mac {
             let _: () = msg_send![window, setReleasedWhenClosed: false];
             let _: () = msg_send![window, setTitle: ns_string(title)];
             let _: () = msg_send![window, setContentMinSize: MIN];
-            let (r, g, b) = crate::vtheme::window_ground(dark);
+            let (r, g, b) = ground;
             let ground: *mut AnyObject = msg_send![class!(NSColor),
                 colorWithSRGBRed: r, green: g, blue: b, alpha: 1.0f64];
             let _: () = msg_send![window, setBackgroundColor: ground];
@@ -365,6 +383,16 @@ mod mac {
             let _: bool = msg_send![window, setFrameAutosaveName: ns_string(AUTOSAVE)];
 
             let config: *mut AnyObject = msg_send![class!(WKWebViewConfiguration), new];
+            let delegate: *mut AnyObject = msg_send![delegate_class(), new];
+            if let Some(base) = super::chosen_base() {
+                bridge::attach(config, delegate, &base);
+            } else {
+                // Quick keeps a hidden window. The standalone app has no
+                // panel from which to summon it again.
+                let _: () = msg_send![window, setDelegate: delegate];
+                let _: () = msg_send![app(), setDelegate: delegate];
+                bridge::attach(config, delegate, url);
+            }
             if ephemeral() {
                 let store: *mut AnyObject = msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
                 let _: () = msg_send![config, setWebsiteDataStore: store];
@@ -394,7 +422,6 @@ mod mac {
             }
             // Set before the first load: the page may store a CryptoKey as
             // soon as it boots.
-            let delegate: *mut AnyObject = msg_send![delegate_class(), new];
             let _: () = msg_send![web, setNavigationDelegate: delegate];
             let _: () = msg_send![window, setContentView: web];
             load(web, url)?;
@@ -418,7 +445,7 @@ mod mac {
     /// Open the window at `url`, or bring it forward. An existing window
     /// goes to `url` only when `navigate` is set, so a bare "Open Full
     /// Memex" keeps whatever the user was doing there.
-    pub fn show(url: &str, navigate: bool, title: &str, dark: bool) -> Result<Shown, String> {
+    pub fn show(url: &str, navigate: bool, title: &str, ground: (f64, f64, f64)) -> Result<Shown, String> {
         MEMEX.with(|slot| {
             let mut slot = slot.borrow_mut();
             if let Some(m) = slot.as_ref() {
@@ -431,9 +458,9 @@ mod mac {
                 }
                 return Ok(if navigate { Shown::Navigated } else { Shown::Raised });
             }
-            let m = unsafe { make(url, title, dark)? };
+            let m = unsafe { make(url, title, ground)? };
             unsafe {
-                install_menu();
+                install_menu(m._delegate);
                 front(m.window);
             }
             *slot = Some(m);
@@ -498,11 +525,10 @@ mod mac {
         }
     }
 
-    /// A standard menu bar for the Memex window. Every item targets the
-    /// responder chain (nil target), so Copy and Paste reach the web view
+    /// Editing actions target the responder chain so Copy and Paste reach the web view
     /// when the Memex window is key, while the Quick panel keeps answering
     /// its own keys first through GPUI's key equivalents.
-    unsafe fn install_menu() {
+    unsafe fn install_menu(delegate: *mut AnyObject) {
         // NSEventModifierFlags.
         const CMD: usize = 1 << 20;
         const SHIFT: usize = 1 << 17;
@@ -537,7 +563,7 @@ mod mac {
             ]);
             let bar: *mut AnyObject = msg_send![class!(NSMenu), alloc];
             let bar: *mut AnyObject = msg_send![bar, initWithTitle: ns_string("")];
-            for item in [app_item, edit_item, view_item, window_item] {
+            for item in [app_item, bridge::file_menu(delegate, CMD | SHIFT), edit_item, view_item, window_item] {
                 let _: () = msg_send![bar, addItem: item];
             }
             let app = app();
@@ -580,7 +606,7 @@ mod tests {
     #[test]
     fn webcrypto_key_file_is_owner_only_and_stable() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = std::env::temp_dir().join(format!("memex-key-{}-{}", std::process::id(), crate::timing::now_ms()));
+        let dir = std::env::temp_dir().join(format!("memex-key-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
         let first = mac::key_in(&dir).expect("make key");
         let second = mac::key_in(&dir).expect("read key");
         assert_eq!(first, second, "the same key across runs");

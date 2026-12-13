@@ -46,7 +46,6 @@
     import { parseMcq, parseAnswer, graded, wbFences, type Mcq, type Answer as WbAnswer } from './wbkit';
     import { WBC_SCHEME } from './wbcells';
     import { FIG_SCHEME } from './figbox';
-    import { ansiRuns } from './ansikit';
 
     import { primsToSvg } from './chartsvg';
     import { cardDensity } from './app/density';
@@ -59,11 +58,10 @@
     import { useTarget, useNames } from './pins';
     import { videoPayload, isVmCard, isMsgCard, isLoopCard, videoCaption, vmSeen, vmMarkSeen } from './video';
     import { capIcon, msgCapId } from './caps';
-    import { VERIFY_CONF, parseSweepConf } from './sweephost';
+    import { VERIFY_CONF } from './sweephost';
     import { lanesSvg, parseLanes } from './simlanes';
-    import { dalBadges, mcdcTable, pct } from './covmodel';
+    import { dalBadges, pct } from './covmodel';
     import { spriteCardName, spriteGrid } from './spritekit';
-    import { levelSpec } from './levelkit';
     import { fade } from 'svelte/transition';
     import { parseTicket } from './session';
     import { swallowLog } from './once.ts';
@@ -102,9 +100,9 @@
     import { tourAck, tourChoose, sayParts, veilClip } from './app/tour';
     import { tpSetEdge, tpBind, TP_LANE_H, TP_PLOT_H, TP_RULER_H, tpRep, TP_W } from './app/tape';
     import { histLabel, histThumb, histRow } from './app/history';
-    import { watchCv, fzGlyph, simTileSvg, simTileRank, simShotSvgs } from './app/simcard';
+    import { fzGlyph, simShotSvgs } from './app/simcard';
     import { samCards, samOverlay } from './app/sam';
-    import { portalTarget, portalPaint } from './app/portal';
+    import { portalPaint } from './app/portal';
     import { toolBars, saveToolBars, tbReset, tbSetColor, tbRemoveDivider, tbInsert, parkedTools } from './app/toolbars.svelte';
     import { acl } from './app/state/acl.svelte';
     import { agent } from './app/state/agent.svelte';
@@ -135,7 +133,7 @@
     import { cycleBotEngine, setBotWatch, copyAssistantSummon, copyAssistantMcp, openAssistantTab } from './app/assistant';
     import { GPU_REDUCED_KEY, checkKey, gpuAnyway, gpuReducedGo } from './app/gpugate';
     import { pickBrush, penSettingsFor, setPenSetting, setJitter, setPenCmap, resetPen, toggleStrokeEdit, onKritaFiles, forgetKrita } from './app/pen';
-    import { simSelRun, simToggle, verifyFaults, sweepView, playSweepRun, playWitness, playFuzzFind, playVerifyRun, playBot, toggleVerify, pinSweepRun, pinWitness, copySweepTape, shrinkSweepRun, simScrubTo, simtapeScrubTo } from './app/sim';
+    import { verifyFaults, playWitness, playVerifyRun, playBot, toggleVerify, pinWitness, simtapeScrubTo } from './app/sim';
     import { LETTER_CUT_Y, CELL_W, PHONE_SAFE_TOP, PHONE_SAFE_BOT, toggleShowCode, openPaperPick, applyPaperPick, applyPaperCustom, applyPaperSize, pageCardH } from './app/paper';
     import { PICK_SIZES, pickUnits, pickName, pickSizeLabel, pickThumb, offSheetCount, cardOffSheet } from './app/paperpick';
     import { searchSizes, groupByCategory, sizeMarker } from './sizelist';
@@ -179,16 +177,17 @@
     import { mountNode, mountInkDetail } from './app/print';
     import { prosePaint } from './app/prose';
     import { flowZoom, flowTextZoom, flowProseWrap, FLOW_NATIVE, FLOW_SOURCE, flowFold } from './phoneflow';
-    import { qiFlowOf, qiA11yOf, qiA11yLabel } from './cardqi.gen';
+    import { qiEvalSession, qiFaceMode, qiFlowOf, qiA11yOf, qiA11yLabel } from './cardqi.gen';
     import { cardSelToggle, cardDragStart, cardDragMove, cardDragEnd } from './app/carddrag';
     import { PAGE_GAP, PG_BOT, seamClip, cardInside } from './app/containers';
     import { setKind, removeCard, newCardBelow } from './app/cardops';
-    import { pyMount, pyInputKey, replCompAccept } from './app/repl';
-    import { shellMount, shellCompletions, shellInputKey } from './app/shell';
+    import "./app/repl";
+    import "./app/bots";
+    import MountView from "./MountView.svelte";
+    import { mountFace } from "./mount.gen";
     import { vfsBlobs, snapUrlOf } from './app/snap';
     import { atpConnect, atpDisconnect, atpSpaceSet } from './app/atproto';
     import { copySpriteCall, spriteInputValue, renameSpriteCard, renameImageCard, spriteGripDown, spriteGripMove, spriteGripUp } from './app/sprites';
-    import { levelHeader, levelBankVortex, levelMap, levelPalette } from './app/level';
     import { roomQrInsert, onDragOver } from './app/imagecards';
     import { tableAsk, dataCardWrite, compactDataCard, commitDataName, openDataQuery, freeShowName, emitDataCard, dataLoadClick, dataFileChosen } from './app/datacards';
     import { wbCellWrite, wbMeasure, figMeasure } from './app/widgets';
@@ -264,7 +263,7 @@
     import { samToggle, samClick, samBake, samUndo } from './app/samedit.svelte';
     import { refetchData, genPending, kickGen, regenGen, genPromptEdit, dataFetching, cardReceipt, ensureData } from './app/gen.svelte';
     import { cardHidden, toggleCardHidden, cardInternal, toggleCardInternal, INTERNAL_NOTE, cardLabel, pushToLayer, pullFromLayer, cardOpacity, setCardOpacity, isPicture, plateLinkedIds, togglePlateLink } from './app/plates';
-    import { schedulePortals, portalLive, portalPlay, portalLinksOn, portalFit, livePortalCanvas } from './app/portals';
+    import { schedulePortals, portalPlay, portalLinksOn, portalFit, livePortalCanvas } from './app/portals';
     import { camDown } from './app/cams';
     import { toggleGameFullscreen } from './app/gameconsole';
     import { consoleToggle, consoleSubmit, consoleHistory, keepBottom } from './app/console';
@@ -385,7 +384,6 @@
      words the bake shows (a11y.ts typstBlocks). -->
 {#snippet srText(src: string)}<div class="sronly">{#each typstBlocks(src) as b}{#if b.level}<div role="heading" aria-level={b.level}>{b.text}</div>{:else}<p>{b.text}</p>{/if}{/each}</div>{/snippet}
 <!-- Shell output: nu's ANSI colors as inert styled spans. -->
-{#snippet ansi(s: string)}{#each ansiRuns(s) as r}{#if r.style || r.cls}<span class={r.cls || null} style={r.style || null}>{r.text}</span>{:else}{r.text}{/if}{/each}{/snippet}
 
 {#snippet noticeCopy(text: string, kind: CopyNoticeKind, label: string)}
     <button class:copynote={kind === 'status'} title={label} aria-label={label} onclick={(e) => m.copyNotice(text, e, kind)}>
@@ -1368,33 +1366,32 @@
                 {@const qiFlow = qiFlowOf(card.kind, cmds.cardQi)}
                 {@const sface = structuredFace(card.kind, cmds.cardQi)}
                 {@const rtree = renderTreeFor(card, cmds.cardQi, cmds.kindTrees)}
+                {@const session = qiEvalSession(card.kind, cmds.cardQi)}
+                {@const faceMode = qiFaceMode(card.kind, cmds.cardQi)}
+                {@const projection = faceMode === "mount" ? mountFace(card, desk.pageId ?? "") : null}
                 {@const qiNative = qiFlow === 'native' || qiFlow === 'table-window'}
                 {@const qiSource = qiFlow === 'source' && (card.props?.flow === 'fold' || card.props?.flow === 'machinery' || (!card.props?.flow && ui.flowAppPage))}
                 {@const flowScale = ui.flowRank ? (qiNative ? 1 : flowZoom(flowW, ui.flowColPx, card.kind)) : undefined}
                 <div
-                    class="card"
+                    class={faceMode === "skin" ? "card comic " + card.kind : "card"}
                     class:prose={card.kind === 'prose'}
-                    class:speech={card.kind === 'speech'}
-                    class:thought={card.kind === 'thought'}
-                    class:caption={card.kind === 'caption'}
-                    class:shout={card.kind === 'shout'}
                     class:sprite={card.kind === 'sprite'}
                     class:spritetop={card.kind === 'sprite' && crd.spriteTopId === card.id}
                     class:audio={card.kind === 'audio'}
                     class:video={card.kind === 'video'}
                     class:frame={card.kind === 'frame'}
                     class:image={card.kind === 'image'}
-                    class:plate={card.kind === 'plate'}
+                    class:plate={sface?.layerMarker}
                     class:handwriting={card.kind === 'handwriting'}
                     class:flip={card.kind === 'flip'}
-                    class:portal={card.kind === 'portal'}
-                    class:container={card.kind === 'container'}
+                    class:portal={projection?.scope === "isolated"}
+                    class:container={projection?.lens === "cards"}
                     class:livecards={card.kind === 'livecards'}
                     class:vision={card.kind === 'vision'}
                     class:spawn={card.kind === 'spawn'}
                     class:device={card.kind === 'device'}
                     class:glasses={card.kind === 'glasses'}
-                    class:slide={card.kind === 'slide'}
+                    class:slide={projection?.lens === "slide"}
                     class:prebuild={!!deck.present && deck.presentHidden.has(card.id)}
                     class:world={card.kind === 'world'}
                     class:gem={card.kind === 'gem'}
@@ -1527,11 +1524,11 @@
                                     onclick={() => toggleCodeStyle()}
                                 >{ui.codeStyle === 'indent' ? 'def :' : '{ }'}</button>
                             {/if}
-                            {#if card.kind === 'code' || card.kind === 'cpp'}
+                            {#if card.kind === 'code' || session?.includes}
                                 <!-- `use`/`#include` pin affordance — 📎 toggles live
                                      ↔ pinned without caret-hunting for
                                      `SPC i p` -->
-                                {@const uses = card.kind === 'cpp' ? cppUseNames(card.text) : useNames(card.text)}
+                                {@const uses = session?.includes ? cppUseNames(card.text) : useNames(card.text)}
                                 {#if uses.length}
                                     {@const pinnedN = uses.filter((u) => useTarget(u.name).kind === 'pin').length}
                                     <button
@@ -1553,18 +1550,18 @@
                                     onclick={() => pushToLayer(card)}
                                 >⤓</button>
                             {/if}
-                            {#if card.kind === 'plate'}
+                            {#if sface?.layerMarker}
                                 <button
                                     class="barbtn"
                                     title="pull back up to an image card"
                                     onclick={() => pullFromLayer(card)}
                                 >⤒</button>
                             {/if}
-                            {#if card.kind === 'portal' && portalTarget(card.text)}
+                            {#if projection?.scope === "isolated" && projection.target.page}
                                 <button
                                     class="barbtn"
-                                    title="open '{portalTarget(card.text)}'"
-                                    onclick={() => void openPageNamed(portalTarget(card.text))}
+                                    title="open '{projection.target.page}'"
+                                    onclick={() => void openPageNamed(projection.target.page)}
                                 >{@render expandIco()}</button>
                                 <button class="barbtn" onclick={() => void m.snapshotPortal(card)}>Snapshot portal</button>
                             {/if}
@@ -1577,7 +1574,7 @@
                             >{@render expandIco()}</button>
                             <button
                                 class="barbtn"
-                                title={card.kind === 'container'
+                                title={projection?.lens === "cards"
                                     ? 'new card inside this flow'
                                     : 'new card just below this one'}
                                 onclick={() => newCardBelow(card)}
@@ -1698,92 +1695,6 @@
                                         >{i}</text>
                                     {/each}
                                 </svg>
-                            {/if}
-                        </div>
-                    {:else if card.kind === 'level'}
-                        {@const lv = levelSpec(card.text)}
-                        <!-- The card IS the map: `level(name)` reads the
-                             grid; edit mode grows a tool row under it —
-                             palette, brushes, solid ids, the vortex bank. -->
-                        <div class="levelframe">
-                            <canvas class="levelmap" use:levelMap={card}></canvas>
-                            {#if cardEditing(card.id)}
-                                <div class="leveltools" onpointerdown={(e) => e.stopPropagation()}>
-                                    <input
-                                        class="levelname"
-                                        value={lv.name}
-                                        placeholder="level-name"
-                                        spellcheck="false"
-                                        title="the level's name — level(&quot;name&quot;) reads this map"
-                                        onfocus={() => app.doc?.page.breakGesture()}
-                                        oninput={(e) => levelHeader(card.id, { name: e.currentTarget.value })}
-                                    />
-                                    <input
-                                        class="levelsheet"
-                                        value={lv.sheet ?? ''}
-                                        placeholder="sheet"
-                                        spellcheck="false"
-                                        title="the `grid` sprite card the tiles come from"
-                                        onfocus={() => app.doc?.page.breakGesture()}
-                                        onchange={(e) => levelHeader(card.id, { sheet: e.currentTarget.value || null })}
-                                    />
-                                    <input
-                                        class="leveltile"
-                                        type="number"
-                                        min="4"
-                                        max="128"
-                                        value={lv.tile}
-                                        title="tile px"
-                                        onfocus={() => app.doc?.page.breakGesture()}
-                                        onchange={(e) => {
-                                            const n = parseInt(e.currentTarget.value);
-                                            if (n >= 4 && n <= 128) levelHeader(card.id, { tile: n });
-                                        }}
-                                    />
-                                    <input
-                                        class="levelsolid"
-                                        value={lv.solid.join(',')}
-                                        placeholder="solid"
-                                        spellcheck="false"
-                                        title="frame ids that block — `solid` on the level() frame"
-                                        onfocus={() => app.doc?.page.breakGesture()}
-                                        onchange={(e) =>
-                                            levelHeader(card.id, {
-                                                solid: e.currentTarget.value
-                                                    .split(/[,\s]+/)
-                                                    .map((s) => parseInt(s))
-                                                    .filter((n) => Number.isFinite(n) && n >= 0),
-                                            })}
-                                    />
-                                    {#each [['stamp', '◧'], ['erase', '◻'], ['line', '╱'], ['rect', '▭'], ['fill', '▒'], ['pick', '⌖']] as [t, g] (t)}
-                                        <button
-                                            class="lvlbtn"
-                                            class:on={crd.levelTool === t}
-                                            title={`${t} brush`}
-                                            onclick={() => (crd.levelTool = t as typeof crd.levelTool)}
-                                        >{g}</button>
-                                    {/each}
-                                    <canvas class="levelpal" use:levelPalette={card}></canvas>
-                                    <button
-                                        class="lvlbtn"
-                                        disabled={!app.undoDepth}
-                                        title="undo the last edit — `z` · two-finger tap"
-                                        onclick={() => void doUndo()}
-                                    >↶</button>
-                                    <button
-                                        class="lvlbtn"
-                                        disabled={!app.redoDepth}
-                                        title="redo — `y` · three-finger tap"
-                                        onclick={() => void doRedo()}
-                                    >↷</button>
-                                    <button
-                                        class="lvlbtn"
-                                        title="bank the map as a vortex blob — the tape codec compresses the grid into a `vortex` line under the readable rows"
-                                        onclick={() => void levelBankVortex(card.id)}
-                                    >⬡</button>
-                                </div>
-                            {:else}
-                                <span class="spritecap levelcap">▦ {lv.name || 'level'}{lv.grid.length ? ` ${Math.max(0, ...lv.grid.map((r) => r.length))}×${lv.grid.length}` : ''} — level("{lv.name}") reads it · dblclick to paint</span>
                             {/if}
                         </div>
                     {:else if card.kind === 'audio'}
@@ -2109,12 +2020,14 @@
                                 onpointercancel={spriteGripUp}
                             ></div>
                         {/if}
-                    {:else if card.kind === 'portal'}
+                    {:else if projection}
+                        <MountView {projection} owner={card.kind + ":" + card.id}>
+                        {#snippet remote()}
                         <!-- A map into another page. The picture's input
                              capabilities are declared in the card text;
                              the target tag is the only walk-through. -->
-                        {@const target = portalTarget(card.text)}
-                        {@const isLive = portalLive(card.text)}
+                        {@const target = projection.target.page}
+                        {@const isLive = projection.lens === "live"}
                         {@const isPlay = isLive && portalPlay(card.text)}
                         {@const hasLinks = !isLive && portalLinksOn(card.text)}
                         <div
@@ -2191,7 +2104,7 @@
                                  clips the -24px-overhang name input -->
                             <input
                                 class="imagename"
-                                value={portalTarget(card.text)}
+                                value={projection.target.page}
                                 placeholder="page-name-here"
                                 spellcheck="false"
                                 oninput={(e) => {
@@ -2210,6 +2123,54 @@
                                 onpointercancel={spriteGripUp}
                             ></div>
                         {/if}
+                        {/snippet}
+                        {#snippet stage()}
+                        <!-- A slide: the frame is the stage, the cards laid
+                             inside it are the slide (present.ts). The header
+                             edits in place; the frame never eats the pointer. -->
+                        {@const sl = parseSlide(card.text)}
+                        {@const sn = deck.slideList.findIndex((f) => f.id === card.id) + 1}
+                        <div class="slideframe" class:current={!!deck.present && deck.slideList[deck.present.i]?.id === card.id}>
+                            {#if cardEditing(card.id) && !deck.present}
+                                <textarea
+                                    class="slidetext"
+                                    value={card.text}
+                                    placeholder={'title\nbuild · cut\nnotes:\nwhat to say'}
+                                    spellcheck="false"
+                                    oninput={(e) => setSlideText(card.id, e.currentTarget.value)}
+                                    onkeydown={(e) => {
+                                        if (e.key === 'Escape') e.currentTarget.blur();
+                                        e.stopPropagation();
+                                    }}
+                                    onpointerdown={(e) => e.stopPropagation()}
+                                ></textarea>
+                            {:else}
+                                <span class="slidecap">{sn ? `${sn} · ` : ''}{sl.title || 'slide'}{sl.build ? ' · build' : ''}</span>
+                            {/if}
+                        </div>
+                        {/snippet}
+                        {#snippet region()}
+                        <!-- A flowing region: children are ordinary
+                             cards stacked by `reflowContainers` — this
+                             frame is only the visible group + title. -->
+                        <div class="ctframe" class:paged={card.text.startsWith('¶paged')}>
+                            {#if card.text.startsWith('¶paged')}
+                                <!-- pages are the frame -->
+                            {:else if cardEditing(card.id)}
+                                <input
+                                    class="cttitle"
+                                    value={card.text}
+                                    placeholder="section"
+                                    spellcheck="false"
+                                    oninput={(e) => renameSpriteCard(card.id, e.currentTarget.value)}
+                                    onpointerdown={(e) => e.stopPropagation()}
+                                />
+                            {:else if card.text.trim()}
+                                <div class="cttitle ctstatic">{card.text}</div>
+                            {/if}
+                        </div>
+                        {/snippet}
+                        </MountView>
                     {:else if card.kind === 'data'}
                         <!-- A named table pasted onto the page: first
                              line the name, the rest CSV. Draw mode shows
@@ -2536,30 +2497,6 @@
                         <!-- Where library visitors land: this rect is fitted
                              to their screen on arrival. -->
                         <div class="spawnframe"><span>⌖ spawn — visitors start here</span></div>
-                    {:else if card.kind === 'slide'}
-                        <!-- A slide: the frame is the stage, the cards laid
-                             inside it are the slide (present.ts). The header
-                             edits in place; the frame never eats the pointer. -->
-                        {@const sl = parseSlide(card.text)}
-                        {@const sn = deck.slideList.findIndex((f) => f.id === card.id) + 1}
-                        <div class="slideframe" class:current={!!deck.present && deck.slideList[deck.present.i]?.id === card.id}>
-                            {#if cardEditing(card.id) && !deck.present}
-                                <textarea
-                                    class="slidetext"
-                                    value={card.text}
-                                    placeholder={'title\nbuild · cut\nnotes:\nwhat to say'}
-                                    spellcheck="false"
-                                    oninput={(e) => setSlideText(card.id, e.currentTarget.value)}
-                                    onkeydown={(e) => {
-                                        if (e.key === 'Escape') e.currentTarget.blur();
-                                        e.stopPropagation();
-                                    }}
-                                    onpointerdown={(e) => e.stopPropagation()}
-                                ></textarea>
-                            {:else}
-                                <span class="slidecap">{sn ? `${sn} · ` : ''}{sl.title || 'slide'}{sl.build ? ' · build' : ''}</span>
-                            {/if}
-                        </div>
                     {:else if card.kind === 'game'}
                         <!-- The live game's home on the sheet: while a
                              session runs, the LittleJS canvas docks over
@@ -2579,342 +2516,6 @@
                                     onpointerup={spriteGripUp}
                                     onpointercancel={spriteGripUp}
                                 ></div>
-                            {/if}
-                        </div>
-                    {:else if card.kind === 'sim'}
-                        <!-- The fuzz hunt on the sheet: a worker sweeps
-                             seeds through seeded random input on the
-                             current `use game` source, and every
-                             interesting end-state — a fault, an early
-                             exit, a screen nothing else drew — lands
-                             as a tile. Typing re-hunts; the old tiles
-                             stand until fresh evidence replaces them.
-                             A tile's ▶ replays its recorded input
-                             through the time panel. -->
-                        {#if srcView(card)}
-                            <!-- The spec is plain lines: `seeds 512`,
-                                 `ticks 240`, `keys ←→wasd`. A doc edit
-                                 re-parses and re-hunts on the next
-                                 refresh — same path as a code card. -->
-                            <div class="card-editor" use:cmCard={card.id}></div>
-                        {:else}
-                            {@const sv = sweepView(card)}
-                            {@const sel = simSelRun(card)}
-                            <div class="simframe">
-                                <div class="simhead">
-                                    <span class="simtag">sim</span>
-                                    {#if !sim.simRun.has(card.id)}
-                                        <!-- Hunts are opt-in — a campaign
-                                             holds worker lanes busy for as
-                                             long as it runs. -->
-                                        <button
-                                            class="simbut"
-                                            title="run the hunt on dedicated workers"
-                                            onpointerdown={(e) => e.stopPropagation()}
-                                            onclick={() => simToggle(card)}
-                                            ><UiIcon name="play" /> hunt</button
-                                        >
-                                        <span class="simstat simdim">hunts a `use game` page with seeded input</span>
-                                    {:else if sv?.error}
-                                        <span class="simfail">{sv.error}</span>
-                                    {:else if sv}
-                                        <span class="simstat">{sv.done}/{parseSweepConf(card.text).seeds}</span>
-                                        {#if sv.fails}<span class="simstat simfail">{sv.fails} fault</span>{/if}
-                                        {#if sv.done0}<span class="simstat">{sv.done0} ended</span>{/if}
-                                        {#if sv.dups}<span class="simstat simdim">{sv.dups} dup</span>{/if}
-                                        <span class="simstat simdim">{sv.exhausted ? 'settled' : 'hunting…'}</span>
-                                    {:else}
-                                        <span class="simstat simdim">starting…</span>
-                                    {/if}
-                                    {#if sim.simRun.has(card.id)}
-                                        <button
-                                            class="simbut"
-                                            title="stop the hunt — frees the worker lanes"
-                                            onpointerdown={(e) => e.stopPropagation()}
-                                            onclick={() => simToggle(card)}
-                                            >■</button
-                                        >
-                                    {/if}
-                                </div>
-                                {#if sv}
-                                    <!-- The coverage strip — one square
-                                         per seed, green clean / red
-                                         fault / amber early-exit / grey
-                                         still pending. Clicking a kept
-                                         seed selects its tile. -->
-                                    <div class="simstrip">
-                                        {#each { length: sv.marks.length } as _, s (s)}
-                                            {@const mark = sv.marks[s]}
-                                            <button
-                                                class="simmark"
-                                                class:mok={mark === 1}
-                                                class:mfail={mark === 2}
-                                                class:mexit={mark === 3}
-                                                tabindex="-1"
-                                                title={mark === 2
-                                                    ? `seed ${s} — faulted`
-                                                    : mark === 3
-                                                      ? `seed ${s} — ended early`
-                                                      : mark === 1
-                                                        ? `seed ${s} — clean`
-                                                        : `seed ${s} — pending`}
-                                                onpointerdown={(e) => e.stopPropagation()}
-                                                onclick={() => {
-                                                    if (mark)
-                                                        sim.simSel =
-                                                            sim.simSel === `${sv.key}·${s}`
-                                                                ? null
-                                                                : `${sv.key}·${s}`;
-                                                }}
-                                            ></button>
-                                        {/each}
-                                    </div>
-                                {/if}
-                                {#if sim.simRun.has(card.id) && parseSweepConf(card.text).explore}
-                                    <!-- The directed search: coverage-
-                                         instrumented A*/beam over input
-                                         tapes. DAL badges summarize the
-                                         report (C branch, B + statement
-                                         and coupling, A + MC/DC); the
-                                         bars are the measures; ▶ replays
-                                         a found fault or target. -->
-                                    {@const ex = sv?.cov}
-                                    <div class="covrow">
-                                        <span class="simtag">explore</span>
-                                        {#if sv?.covError}
-                                            <span class="simfail">{sv.covError}</span>
-                                        {:else if ex}
-                                            {#each dalBadges(ex.report.summary) as b (b.level)}
-                                                <span class="dal" class:ok={b.ok} title={b.tip}>DAL {b.level}</span>
-                                            {/each}
-                                            {#each [['stmt', ex.report.summary.stmt], ['branch', ex.report.summary.branch], ['MC/DC', ex.report.summary.mcdc], ['coupling', { hit: ex.report.summary.control.hit + ex.report.summary.data.hit, total: ex.report.summary.control.total + ex.report.summary.data.total }]] as const as [name, r] (name)}
-                                                <span class="covbar" title={`${name} ${r.hit}/${r.total}`}>
-                                                    <span class="covfill" style:width={`${pct(r)}%`}></span>
-                                                    <span class="covlabel">{name} {pct(r)}%</span>
-                                                </span>
-                                            {/each}
-                                            <span class="simstat simdim" title={ex.report.decisions.filter((d: { conds: unknown[] }) => d.conds.length > 1).map(mcdcTable).join('\n\n')}>
-                                                {ex.states} states · {ex.expanded} segs
-                                            </span>
-                                            {#each ex.found && !ex.found.error ? [ex.found] : [] as w (w.item)}
-                                                <button class="simbut" title={`reached ${w.item} — ${w.tape.length} actions`} onclick={() => void playWitness(w)}><UiIcon name="play" /> target</button>
-                                            {/each}
-                                            {#each ex.faults.slice(0, 3) as w, i (i)}
-                                                <button class="simbut simfail" title={w.error ?? w.item} onclick={() => void playWitness(w)}><UiIcon name="play" /> {w.item}</button>
-                                            {/each}
-                                        {/if}
-                                        {#if sv?.covBusy}<span class="simstat simdim">searching…</span>{/if}
-                                    </div>
-                                {/if}
-                                {#if sim.simRun.has(card.id) && parseSweepConf(card.text).fuzz}
-                                    <!-- The AFL++ campaign — chunked on
-                                         the sweep worker, resumable across
-                                         heap recycles. The bars/badge set
-                                         mirror explore's but the numbers
-                                         climb continuously; ▶ replays a
-                                         find's tape (kind-badged). -->
-                                    {@const fz = sv?.fz}
-                                    <div class="covrow">
-                                        <span class="simtag">fuzz</span>
-                                        {#if fz?.error}
-                                            <span class="simfail">{fz.error}</span>
-                                        {:else if fz}
-                                            {#if fz.report}
-                                                {#each dalBadges(fz.report.summary) as b (b.level)}
-                                                    <span class="dal" class:ok={b.ok} title={b.tip}>DAL {b.level}</span>
-                                                {/each}
-                                                {#each [['stmt', fz.report.summary.stmt], ['branch', fz.report.summary.branch], ['MC/DC', fz.report.summary.mcdc], ['coupling', { hit: fz.report.summary.control.hit + fz.report.summary.data.hit, total: fz.report.summary.control.total + fz.report.summary.data.total }]] as const as [name, r] (name)}
-                                                    <span class="covbar" title={`${name} ${r.hit}/${r.total}`}>
-                                                        <span class="covfill" style:width={`${pct(r)}%`}></span>
-                                                        <span class="covlabel">{name} {pct(r)}%</span>
-                                                    </span>
-                                                {/each}
-                                            {/if}
-                                            <span class="simstat simdim" title="candidate evals · coverage items · state signatures · maxmap slots">
-                                                {fz.evals} evals · {fz.items} items · {fz.states} states{#if fz.slots} · {fz.slots} slots{/if}
-                                            </span>
-                                            {#each fz.faults.slice(0, 3) as w, i (i)}
-                                                <button class="simbut simfail" title={w.error ?? w.item} onclick={() => void playFuzzFind(card, w)}><UiIcon name="play" /> {w.item}</button>
-                                            {/each}
-                                            {#each fz.finds.filter((f: { kind: string }) => f.kind !== 'fault').slice(-4) as w, i (i)}
-                                                <button class="simbut" title={`${w.kind}: ${w.item} — ${w.simtape?.length ?? w.tape.length} ${w.simtape ? 'lines' : 'actions'}`} onclick={() => void playFuzzFind(card, w)}><UiIcon name="play" /> {w.item}</button>
-                                            {/each}
-                                            {#if fz.done}<span class="simstat simdim">budget spent</span>{/if}
-                                        {/if}
-                                        {#if fz?.busy && !fz?.done}<span class="simstat simdim">fuzzing…</span>{/if}
-                                    </div>
-                                {/if}
-                                {#if sv?.watch.length}
-                                    <!-- Every path the search walks,
-                                         live — commit trails, archive
-                                         dots, find rings. The map is
-                                         the solver's own card space:
-                                         `card <x> <y>` lines pick the
-                                         axes. Shared by `explore` and
-                                         the `fuzz` campaign. -->
-                                    <canvas class="simwatch" use:watchCv={sv.watch}></canvas>
-                                {/if}
-                                <div class="simgrid">
-                                    {#if sv}
-                                        {#each [...sv.runs].sort(simTileRank) as r (r.seed)}
-                                            <button
-                                                class="simtile"
-                                                class:fail={!!r.error}
-                                                class:early={!r.error && r.finished}
-                                                class:sel={sim.simSel === `${sv.key}·${r.seed}`}
-                                                title={r.error
-                                                    ? `seed ${r.seed} — fault: ${r.error.split('\n')[0]}`
-                                                    : r.finished
-                                                      ? `seed ${r.seed} — ended after ${r.ticks}f`
-                                                      : `seed ${r.seed} — novel state after ${r.ticks}f`}
-                                                onpointerdown={(e) => e.stopPropagation()}
-                                                onclick={() =>
-                                                    (sim.simSel =
-                                                        sim.simSel === `${sv.key}·${r.seed}`
-                                                            ? null
-                                                            : `${sv.key}·${r.seed}`)}
-                                                ondblclick={(e) => {
-                                                    e.stopPropagation();
-                                                    sim.simSel = `${sv.key}·${r.seed}`;
-                                                    void playSweepRun(card, r);
-                                                }}
-                                            >
-                                                {#if r.detail}{@html simTileSvg(r)}{/if}
-                                                <span class="simseed">
-                                                    {#if r.error}✕{:else if r.finished}◼{/if}
-                                                    {r.seed}
-                                                </span>
-                                            </button>
-                                        {/each}
-                                    {/if}
-                                    {#if sv?.fz}
-                                        <!-- The campaign's finds as
-                                             tiles — kind glyph + tape
-                                             length; ▶ replays like any
-                                             witness. The title carries
-                                             a ready `seed` line:
-                                             paste it to re-fuzz from
-                                             this tape. -->
-                                        {#each [...sv.fz.faults, ...sv.fz.finds.filter((f: { kind: string }) => f.kind !== 'fault')].slice(-16) as w, i (`fz${i}`)}
-                                            <button
-                                                class="simtile fz"
-                                                class:fail={w.kind === 'fault'}
-                                                title={w.simtape?.length
-                                                    ? `${w.kind}: ${w.item} — ${w.simtape.length} schedule lines\n▶ pins it as a // simtape card`
-                                                    : `${w.kind}: ${w.item} — ${w.tape.length} actions\nseed it again: seed ${w.tape.join(',')}`}
-                                                onpointerdown={(e) => e.stopPropagation()}
-                                                onclick={() => void playFuzzFind(card, w)}
-                                            >
-                                                <span class="fzkind">{fzGlyph(w.kind)}</span>
-                                                <span class="simseed">{w.kind} · {w.simtape?.length ?? w.tape.length}{w.simtape ? 'l' : 'a'}</span>
-                                            </button>
-                                        {/each}
-                                    {/if}
-                                    {#if !sv?.runs.length}
-                                        <span class="simempty">
-                                            {sv?.error ? 'the source needs to compile first' : 'warming up…'}
-                                        </span>
-                                    {/if}
-                                </div>
-                                {#if sel?.detail}
-                                    {@const selKey = `${sv!.key}·${sel.seed}`}
-                                    {@const shot = sim.simShot?.sel === selKey ? sim.simShot.shot : null}
-                                    <div class="simdetail">
-                                        <span class="simstat">
-                                            seed {sel.seed} · {sel.ticks}f{#if sel.error}
-                                                · <span class="simfail">{sel.error.split('\n')[0]}</span>
-                                            {:else if sel.finished}· ended early{/if}
-                                        </span>
-                                        {#if !sel.detail.tape?.length}
-                                            <!-- Slim tile — the archive
-                                                 is rebuilding on the
-                                                 worker right now. -->
-                                            <span class="simstat simdim">rebuilding…</span>
-                                        {/if}
-                                        <span class="sp"></span>
-                                        <button
-                                            class="simbut"
-                                            title="replay this run's recorded input on the time panel — against the current source"
-                                            onclick={() => void playSweepRun(card, sel)}
-                                        ><UiIcon name="play" /> replay</button>
-                                        {#if sel.error || sel.finished}
-                                            <button
-                                                class="simbut"
-                                                title="greedy line-deletion shrink → a minimal sim::replay witness, copied to the clipboard"
-                                                onclick={() => void shrinkSweepRun(card, sel)}
-                                            >shrink</button>
-                                        {/if}
-                                        <button
-                                            class="simbut"
-                                            title="pin this run as a `// tape` card on the page"
-                                            onclick={() => void pinSweepRun(card, sel)}
-                                        >pin tape</button>
-                                        <button
-                                            class="simbut"
-                                            title="copy the run's schedule as a sim::replay snippet"
-                                            onclick={() => void copySweepTape(card, sel)}
-                                        >copy tape</button>
-                                    </div>
-                                    <!-- The schedule as lanes — one row
-                                         per node, deliveries crossing as
-                                         arrows, partitions/crashes/holds
-                                         shaded, the raise pinned red.
-                                         The white line is the playhead. -->
-                                    {#if sel.detail.tape?.length}
-                                        {@const at =
-                                            sim.simShot?.sel === selKey ? sim.simShot.pos : sel.ticks}
-                                        <div class="simlanes">{@html lanesSvg(sel.detail.tape, card.w - 20, { at, failAt: sel.error ? sel.ticks : undefined })}</div>
-                                    {/if}
-                                    <!-- The tape scrubber: drag back
-                                         through the run's schedule and
-                                         the worker replays to that
-                                         tick — every node's frame at
-                                         that point, off-thread. -->
-                                    <div class="simscrub">
-                                        <input
-                                            type="range"
-                                            min={0}
-                                            max={sel.ticks}
-                                            value={sim.simShot?.sel === selKey ? sim.simShot.pos : sel.ticks}
-                                            onpointerdown={(e) => e.stopPropagation()}
-                                            oninput={(e) =>
-                                                simScrubTo(card, sel, Number(e.currentTarget.value))}
-                                        />
-                                        <span class="simstat simdim">
-                                            {shot ? `${shot.tick}` : sim.simShot?.sel === selKey ? sim.simShot.pos : sel.ticks}t
-                                        </span>
-                                        {#if shot}
-                                            {#each simShotSvgs(shot) as svg, i (i)}
-                                                <div class="simnode" title={shot.labels[i] ?? `node ${i}`}>
-                                                    {@html svg}
-                                                </div>
-                                            {/each}
-                                            {#if shot.error}
-                                                <span class="simfail">{shot.error.split('\n')[0]}</span>
-                                            {/if}
-                                        {/if}
-                                    </div>
-                                {/if}
-                            </div>
-                        {/if}
-                    {:else if card.kind === 'container'}
-                        <!-- A flowing region: children are ordinary
-                             cards stacked by `reflowContainers` — this
-                             frame is only the visible group + title. -->
-                        <div class="ctframe" class:paged={card.text.startsWith('¶paged')}>
-                            {#if card.text.startsWith('¶paged')}
-                                <!-- pages are the frame -->
-                            {:else if cardEditing(card.id)}
-                                <input
-                                    class="cttitle"
-                                    value={card.text}
-                                    placeholder="section"
-                                    spellcheck="false"
-                                    oninput={(e) => renameSpriteCard(card.id, e.currentTarget.value)}
-                                    onpointerdown={(e) => e.stopPropagation()}
-                                />
-                            {:else if card.text.trim()}
-                                <div class="cttitle ctstatic">{card.text}</div>
                             {/if}
                         </div>
                     {:else if isSimtapeCard(card) && !srcView(card)}
@@ -2964,7 +2565,7 @@
                                 </div>
                             {/if}
                         </div>
-                    {:else if isComicKind(card.kind)}
+                    {:else if faceMode === "skin"}
                         <!-- Comic lettering: the balloon is a shape, but
                              its words are the same editable typeset bake.
                              Editing keeps the balloon and puts the prose
@@ -3225,103 +2826,6 @@
                         {#await import('./TtyCard.svelte') then { default: TtyCard }}
                             <TtyCard {card} />
                         {/await}
-                    {:else if card.kind === 'shell'}
-                        <!-- An embedded nushell session on the eval
-                             worker: `ls`/`open`/`cards`/`hash`/`go`
-                             read the bookshelf; the full filter/format
-                             verb set pipes over them. `card.text` is the
-                             committed inputs, like `repl`. -->
-                        <div class="replframe shellframe" use:shellMount={card}>
-                            <div class="repllog">
-                                {#each crd.shellLogs.get(card.id) ?? [] as line, li (li)}
-                                    {#if line.input}<div class="replin shellin">❯ {line.input}</div>{/if}
-                                    {#if line.out}<pre class="replout">{@render ansi(line.out)}</pre>{/if}
-                                    {#if line.err}<pre class="replerr">{@render ansi(line.err)}</pre>{/if}
-                                    {#if line.fx}<pre class="replout">{@render ansi(line.fx)}</pre>{/if}
-                                {/each}
-                                {#each crd.shellWatches.get(card.id) ?? [] as w (w.src)}
-                                    <!-- `watch` pipelines pinned under the log —
-                                         re-evaled on every doc change. -->
-                                    <div class="replin shellin shellwatch">⟳ {w.src}</div>
-                                    {#if w.out}<pre class="replout">{@render ansi(w.out)}</pre>{/if}
-                                    {#if w.err}<pre class="replerr">{@render ansi(w.err)}</pre>{/if}
-                                {/each}
-                            </div>
-                            <div class="replprompt">
-                                <span class="replgt shellgt">❯</span>
-                                <textarea
-                                    class="replinput"
-                                    rows="1"
-                                    placeholder="nushell over My pages — try ls"
-                                    spellcheck="false"
-                                    onpointerdown={(e) => e.stopPropagation()}
-                                    onkeydown={(e) => shellInputKey(e, card)}
-                                    oninput={(e) => {
-                                        const inp = e.currentTarget;
-                                        inp.style.height = 'auto';
-                                        inp.style.height = `${inp.scrollHeight}px`;
-                                        void shellCompletions(card, inp, true);
-                                    }}
-                                    onblur={() => {
-                                        if (crd.replComp?.id === card.id) crd.replComp = null;
-                                    }}
-                                ></textarea>
-                                {#if crd.replComp?.id === card.id && crd.replComp.opts.length}
-                                    <div class="replcomp" role="presentation" onpointerdown={(e) => e.stopPropagation()}>
-                                        {#each crd.replComp.opts as o, oi (o.label)}
-                                            <!-- svelte-ignore a11y_no_static_element_interactions -->
-                                            <div
-                                                class="replcompopt"
-                                                class:sel={oi === crd.replComp.sel}
-                                                onmousedown={(e) => {
-                                                    e.preventDefault();
-                                                    crd.replComp = { ...crd.replComp!, sel: oi };
-                                                    const inp = cardEls
-                                                        .get(card.id)
-                                                        ?.querySelector<HTMLTextAreaElement>('.replinput');
-                                                    if (inp) replCompAccept(inp);
-                                                }}
-                                            >
-                                                {o.label}{#if o.detail}<span class="replcompdet"
-                                                        >{o.detail}</span
-                                                    >{/if}
-                                            </div>
-                                        {/each}
-                                    </div>
-                                {/if}
-                            </div>
-                        </div>
-                    {:else if card.kind === 'python'}
-                        <!-- An embedded RustPython session on the eval
-                             worker — plain Python with the frozen
-                             stdlib, no bookshelf env or host fx.
-                             `card.text` is the committed inputs, like
-                             `repl`. -->
-                        <div class="replframe shellframe" use:pyMount={card}>
-                            <div class="repllog">
-                                {#each crd.pyLogs.get(card.id) ?? [] as line, li (li)}
-                                    {#if line.input}<div class="replin shellin">&gt;&gt;&gt; {line.input}</div>{/if}
-                                    {#if line.out}<pre class="replout">{line.out}</pre>{/if}
-                                    {#if line.err}<pre class="replerr">{line.err}</pre>{/if}
-                                {/each}
-                            </div>
-                            <div class="replprompt">
-                                <span class="replgt shellgt">&gt;&gt;&gt;</span>
-                                <textarea
-                                    class="replinput"
-                                    rows="1"
-                                    placeholder="python — try print('hello')"
-                                    spellcheck="false"
-                                    onpointerdown={(e) => e.stopPropagation()}
-                                    onkeydown={(e) => pyInputKey(e, card)}
-                                    oninput={(e) => {
-                                        const inp = e.currentTarget;
-                                        inp.style.height = 'auto';
-                                        inp.style.height = `${inp.scrollHeight}px`;
-                                    }}
-                                ></textarea>
-                            </div>
-                        </div>
                     {:else if card.kind === 'device' && !srcView(card)}
                         <!-- A permissioned browser/local device object. The
                              card text names the port; grant and health
@@ -3404,29 +2908,10 @@
                         <!-- a handler on this card faulted (HC1 run model) -->
                         <div class="cardfault" title={cmds.cardFaults[card.id]}>⚠ {cmds.cardFaults[card.id]}</div>
                     {/if}
-                    {#if card.kind === 'goose'}
-                        <!-- What the card compiled to: its kernels as the
-                             page's Nina sees them (`Gpu::name(…)`), or
-                             how many diagnostics the marks above carry. -->
-                        {@const gi = rt.gooseInfo.get(card.id)}
-                        <div class="goosebar" class:gooseerr={!!gi?.errors}>
-                            {#if !card.text.trim()}
-                                goose · write a <code>gpu fn</code>
-                            {:else if !gi}
-                                goose · compiling…
-                            {:else if gi.errors}
-                                ⚠ {gi.errors} error{gi.errors === 1 ? '' : 's'} — hover the underlines
-                            {:else}
-                                {#each gi.kernels as k}
-                                    <span class="goosek" title={k.params.map((p) => (p.kind === 'uniform' ? `${p.name}: ${p.type}` : p.kind === 'texture' ? `${p.name}: texture2d @${p.binding}` : `${p.name}: ${p.kind === 'read' ? 'const ' : ''}${p.elem}[:] @${p.binding}`)).join(', ')}
-                                        >Gpu::{k.name}({[...(k.dispatch === 'pixels' ? ['width', 'height'] : k.dispatch === 'groups' ? ['groups'] : []), ...k.params.map((p) => p.name)].join(', ')})</span
-                                    >
-                                {:else}
-                                    goose · no <code>gpu fn</code> yet
-                                {/each}
-                                {#if gi.warnings}<span class="goosew">{gi.warnings} warning{gi.warnings === 1 ? '' : 's'}</span>{/if}
-                            {/if}
-                        </div>
+                    {#if session?.footer}
+                        {#await session.footer() then { default: Footer }}
+                            <Footer {card} />
+                        {/await}
                     {/if}
                     {#if card.kind === 'bento'}
                         {@const bi = rt.bentoInfo.get(card.id)}
@@ -3511,7 +2996,7 @@
                             {/each}
                         </div>
                     {/if}
-                    {#if (card.kind === 'code' || card.kind === 'cpp') && rt.cardOuts.get(card.id)?.length}
+                    {#if (card.kind === 'code' || session?.includes) && rt.cardOuts.get(card.id)?.length}
                         <div class="cardouts">
                             {#each rt.cardOuts.get(card.id) ?? [] as o (o.name)}
                                 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_mouse_events_have_key_events -->
@@ -3531,7 +3016,7 @@
                             {/each}
                         </div>
                     {/if}
-                    {#if (card.kind === 'code' || card.kind === 'cpp') && codeSketchMarks(card.text).length}
+                    {#if (card.kind === 'code' || session?.includes) && codeSketchMarks(card.text).length}
                         <!-- `/// sketch "name"` markers: the same ink
                              box as prose's #sketch, mounted as a DOM
                              slot under the code — codeSketch measures
@@ -9080,6 +8565,7 @@
        cascade order: later files win ties. */
     @import './app/styles/fonts.css';
     @import './app/styles/theme.css';
+    @import './app/styles/project.css';
     @import './app/styles/boot-veil.css';
     @import './app/styles/agent-talk.css';
     @import './app/styles/boot-gates.css';
@@ -9100,11 +8586,10 @@
     @import './app/styles/cards-comic.css';
     @import './app/styles/cards-markdown.css';
     @import './app/styles/cards-data.css';
-    @import './app/styles/cards-repl.css';
-    @import './app/styles/cards-rendertree.css';
     @import './app/styles/cards-chart.css';
     @import './app/styles/cards-container.css';
     @import './app/styles/cardbar.css';
+    @import "./app/styles/sprite-caption.css";
     @import './app/styles/cards-sprite-level.css';
     @import './app/styles/cards-audio-hw.css';
     @import './app/styles/cards-flip.css';

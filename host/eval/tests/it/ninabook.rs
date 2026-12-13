@@ -1,4 +1,4 @@
-//! The Nina book (`web/lessons/book/*.memex`, docs/nina-book.md) through the
+//! The Nina book (`web/lessons/book/*.memex`, docs/memex-book.memex) through the
 //! real eval path. Unlike the exercise books, every check here must pass:
 //! the book's examples are its claims. What this asserts for each chapter:
 //!

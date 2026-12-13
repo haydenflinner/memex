@@ -1,15 +1,8 @@
 // The two addresses this site names, in one place.
 //
-// SITE is where this static site is served. APP is where the Nina app
-// answers. The app lives under app.vannevar.tech: at
-// first a second name on the same server
-// (docs/proposals/app-on-vannevar-tech.md has the steps, written for
-// another name). The two cannot share one host: the app uses the root
-// path for its own page addresses.
-//
 // scripts/eject.lina copies APP into src/data/book.json, so every app
 // link on the site follows it. astro.config.mjs, scripts/linkcheck.mjs,
-// scripts/pagecheck.mjs and scripts/deployed.mjs read these too. After a
+// scripts/pagecheck.lina and scripts/deployed.lina read these too. After a
 // change here: `npm run eject`, `npm run build`, `npm run linkcheck`.
 export const SITE = 'https://vannevar.tech';
 export const APP = 'https://app.vannevar.tech/';

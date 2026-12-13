@@ -1,5 +1,5 @@
 // node test/books.test.ts. The books (docs/how-to-code.md,
-// docs/nina-book.md, docs/nina-at-work.md) through the real wasm. For each chapter:
+// docs/memex-book.memex, docs/memex-at-work.memex) through the real wasm. For each chapter:
 // - solved (each exercise's answer in its stub's place), it compiles and
 //   every check passes, so each exercise is proved solvable;
 // - as the reader gets it (stubs), it still compiles, and each exercise

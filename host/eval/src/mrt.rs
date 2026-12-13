@@ -25,7 +25,7 @@ pub type Arr<T> = imbl::Vector<T>;
 
 /// `{T}`. Sorted-string map (deterministic iteration; O(1) clone).
 /// String keys only: the VM's `{K: V}` dicts (value keys: ints, tuples,
-/// plain structs; docs/nina-lit.md) have no form here, and `pl`/`bot` use none.
+/// plain structs; docs/lina-memex-reference.memex) have no form here, and `pl`/`bot` use none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MDict<T>(pub indexmap::IndexMap<String, T>);
 

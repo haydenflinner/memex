@@ -31,7 +31,7 @@
 //! and an embed seen twice, an embed loop or a page both imported and
 //! embedded is an error in [`Splice::errors`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::directives::{include_lines, include_sites};
 
@@ -42,12 +42,14 @@ pub const MAX_INCLUDE_PAGES: usize = 256;
 /// compiler, the dataflow pass, the session) shares it.
 pub const MAX_SPLICED_BYTES: usize = 8 * 1024 * 1024;
 
-/// The line that opens a page in a splice: `//# page: name\n` (mimas's
-/// `PAGE_MARK`; the lexer bounds pages at it). A `use "page:name"` names
-/// the same page a bare `use "name"` does — the region drops the `page:`
-/// scheme so `name::f` paths and `fns!` sigs spell it like a kit's.
-pub fn page_mark(name: &str) -> String {
-    format!("//# page: {}\n", name.strip_prefix("page:").unwrap_or(name))
+pub use parse::imports::{child_name, page_mark, page_stem, slice, ImportTarget};
+
+fn identity(name: &str) -> String {
+    if name.ends_with(".lina") {
+        name.trim_start_matches("./").to_lowercase()
+    } else {
+        page_stem(name).to_lowercase()
+    }
 }
 
 /// One run of an included page's text in the splice: `src[at..]` holds
@@ -133,7 +135,7 @@ struct Node {
 struct Walk<'r> {
     resolve: &'r mut dyn FnMut(&str) -> Option<String>,
     /// Pages spliced so far (imports and embeds), lowercase.
-    seen: HashSet<String>,
+    graph: parse::imports::ImportWalk<String>,
     /// Pages embedded, lowercase, to their name as written.
     embedded: HashMap<String, String>,
     missing: Vec<String>,
@@ -146,7 +148,7 @@ impl Walk<'_> {
     /// Count a page against the limits and read its text. `None` when it
     /// is missing or a limit is reached (both reported).
     fn fetch(&mut self, name: &str) -> Option<String> {
-        if self.seen.len() > MAX_INCLUDE_PAGES {
+        if self.graph.count() > MAX_INCLUDE_PAGES {
             self.missing
                 .push(format!("(include limit reached: {MAX_INCLUDE_PAGES} pages)"));
             self.capped = true;
@@ -174,7 +176,7 @@ impl Walk<'_> {
     // r[impl include.order]
     // r[impl include.cycle]
     fn import(&mut self, name: &str, alias: Option<&str>, out: &mut Vec<Import>) {
-        let key = name.to_lowercase();
+        let key = identity(name);
         if self.capped || key.is_empty() {
             return;
         }
@@ -188,17 +190,22 @@ impl Walk<'_> {
             }
             return;
         }
-        let seen_key = match alias {
-            Some(k) => format!("{key} as {k}"),
-            None => key,
-        };
-        if !self.seen.insert(seen_key) {
+        match self.graph.enter(key, alias) {
+            Err(chain) => {
+                self.errors.push(format!("cyclic `use`: {}", chain.join(" -> ")));
+                return;
+            }
+            Ok(false) => return,
+            Ok(true) => {}
+        }
+        let Some(inc) = self.fetch(name) else {
+            self.graph.leave();
             return;
-        }
-        let Some(inc) = self.fetch(name) else { return };
+        };
         for dep in include_lines(&inc) {
-            self.import(&dep.name, dep.alias.as_deref(), out);
+            self.import(&child_name(name, &dep.name), dep.alias.as_deref(), out);
         }
+        self.graph.leave();
         out.push(Import {
             name: name.to_string(),
             alias: alias.map(str::to_string),
@@ -210,11 +217,11 @@ impl Walk<'_> {
     /// embeds that led here, the includer first.
     // r[impl include.embed.loop]
     fn embed(&mut self, name: &str, stack: &mut Vec<String>) -> Option<Node> {
-        let key = name.to_lowercase();
+        let key = identity(name);
         if self.capped || key.is_empty() {
             return None;
         }
-        if let Some(k) = stack.iter().position(|s| s.to_lowercase() == key) {
+        if let Some(k) = stack.iter().position(|s| identity(s) == key) {
             let chain: Vec<&str> = stack[k..]
                 .iter()
                 .map(|s| if s.is_empty() { "this page" } else { s.as_str() })
@@ -232,15 +239,16 @@ impl Walk<'_> {
                 .push(format!("embed \"{name}\" twice: a page is embedded once"));
             return None;
         }
-        if !self.seen.insert(key.clone()) {
+        if self.graph.enter(key.clone(), None) != Ok(true) {
             return None;
         }
+        self.graph.leave();
         self.embedded.insert(key, name.to_string());
         let src = self.fetch(name)?;
         stack.push(name.to_string());
         let mut kids = Vec::new();
         for site in include_sites(&src, 0).into_iter().filter(|s| s.embed) {
-            if let Some(kid) = self.embed(&site.name, stack) {
+            if let Some(kid) = self.embed(&child_name(name, &site.name), stack) {
                 kids.push((site.end.min(src.len()), kid));
             }
         }
@@ -265,7 +273,7 @@ struct Import {
 fn node_uses(node: &Node, out: &mut Vec<(String, Option<String>)>) {
     for site in include_sites(&node.src, 0) {
         if !site.embed {
-            out.push((site.name, site.alias));
+            out.push((child_name(&node.name, &site.name), site.alias));
         }
     }
     for (_, kid) in &node.kids {
@@ -355,7 +363,7 @@ pub fn splice(input: SpliceInput<'_>, mut resolve: impl FnMut(&str) -> Option<St
     let text = input.text;
     let mut w = Walk {
         resolve: &mut resolve,
-        seen: HashSet::new(),
+        graph: parse::imports::ImportWalk::new(),
         embedded: HashMap::new(),
         missing: Vec::new(),
         errors: Vec::new(),
@@ -363,7 +371,7 @@ pub fn splice(input: SpliceInput<'_>, mut resolve: impl FnMut(&str) -> Option<St
         capped: false,
     };
     if !input.selfname.is_empty() {
-        w.seen.insert(input.selfname.to_lowercase());
+        let _ = w.graph.enter(identity(input.selfname), None);
     }
     let sites = include_sites(text, input.pre_len);
     // Embeds first, so an import of an embedded page is caught.

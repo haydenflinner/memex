@@ -376,10 +376,9 @@ pub fn spec_id() -> String {
 /// page's names. Their checks and examples are blanked, byte for byte,
 /// so every line map still holds (`literate_eval::imports`, `use.defs`).
 /// The web host's `compileSourceFor` calls it on every compile.
-#[cfg(feature = "eval")]
 #[wasm_bindgen(js_name = sliceImports)]
 pub fn slice_imports(source: &str) -> String {
-    literate_eval::imports::slice(source)
+    literate_page::splice::slice(source)
 }
 
 /// `{key → {sig, line}}` for every builtin `source` resolves. The
@@ -435,16 +434,25 @@ pub fn capabilities() -> Vec<String> {
     caps
 }
 
+#[wasm_bindgen(js_name = directiveImportTarget)]
+pub fn directive_import_target(name: &str) -> String {
+    let target = literate_page::splice::ImportTarget::new(name);
+    serde_json::json!({ "stem": target.stem, "files": target.files, "page": target.page }).to_string()
+}
+
 /// `[name, …]`: the pages `src` includes (`use "name";` lines, a
 /// `granting { … }` clause allowed, prose islands skipped). The web's
 /// `includeNames` reads this; the parser is
 /// `literate_page::directives`, which eval and the thin body read too.
 // r[impl include.syntax]
 #[wasm_bindgen(js_name = directiveIncludeNames)]
-pub fn directive_include_names(src: &str) -> Vec<String> {
+pub fn directive_include_names(src: &str, parent: Option<String>) -> Vec<String> {
     literate_page::directives::include_lines(src)
         .into_iter()
-        .map(|i| i.name)
+        .map(|i| match parent.as_deref() {
+            Some(p) => literate_page::splice::child_name(p, &i.name),
+            None => i.name,
+        })
         .collect()
 }
 

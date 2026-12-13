@@ -933,9 +933,14 @@ export const PERSONAS: Persona[] = [
             {
                 id: 'curious-live-tour',
                 title: 'Try a sheet without signing up',
-                summary: 'Open a sheet in your browser, drag a slider, edit a line of Lina, or change the GPU shader. You need no account.',
-                detail: 'It all runs in your browser and resets in one click, so you cannot break anything.',
+                summary: 'Drag a slider, edit a line of Lina or change a GPU shader in your browser. One click resets the sheet.',
+                detail: 'To make music, drag across the piano keys or tap a step to change the beat. For the FM-1 synth, press Start in the emulator.',
                 visual: 'curious-sandbox',
+                proof: [
+                    { label: 'Play the FM-1 synth emulator', href: 'https://joakimeriksson.github.io/fm1-emu/?fw=fm1dock' },
+                    { label: 'Play the piano', href: 'https://app.vannevar.tech/~nina/music/piano' },
+                    { label: 'Build a beat in the sequencer', href: 'https://app.vannevar.tech/~nina/music/seq' },
+                ],
             },
             {
                 id: 'curious-share-trail',

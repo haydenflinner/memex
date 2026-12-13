@@ -2,7 +2,7 @@
 //!
 //! The CRDT holds mutable, mergeable state: layer metadata, an append-only ink
 //! list, and source text. Hashed function bodies and raster tiles are
-//! *not* in this document. See `docs/nina-environment.md`.
+//! *not* in this document. See `docs/memex-environment.memex`.
 //!
 //! Chosen for ranged splices: a `LoroText` delete is one op, not one op
 //! per char (the "delete a chunk is slow" bug cost ~25s on an 8k card).
