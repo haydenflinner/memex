@@ -32,7 +32,7 @@ check outer([1, 2, 3]) == 18
     );
     // the help names the mark that acknowledges a walk on purpose, so a
     // reader whose per-item scan is the algorithm finds the fix in the
-    // message (foreman's toy Forth missed it; docs/nina-papercuts.md)
+    // message (foreman's toy Forth missed it; docs/lina-papercuts.memex)
     assert!(
         w.iter().any(|m| m.contains("#[scans]")),
         "loop-call help does not name #[scans]: {w:?}"

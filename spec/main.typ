@@ -1,9 +1,9 @@
-#import "nina-spec.typ": *
+#import "memex-spec.typ": *
 
-#show: spec.with(title: "Nina and Mimas, a specification")
+#show: spec.with(title: "Memex and Lina, a specification")
 
 #cover(
-  title: [Nina and Mimas],
+  title: [Memex and Lina],
   subtitle: [How pages, cells, sync and the language actually work],
   version: "0.1",
   date: "2026-10-30",
@@ -14,9 +14,9 @@
 #pagebreak()
 #outline(title: [Contents], depth: 2)
 
-// Chapters are authored as native Nina `.memex` pages under `chapters/*.memex`
-// and extracted to `build/generated-chapters/*.typ` by `tools/nina spec`
-// (`tools/nina-spec/spec-tool.lina`).
+// Chapters are authored as native Memex `.memex` pages under `chapters/*.memex`
+// and extracted to `build/generated-chapters/*.typ` by `tools/memex spec`
+// (`tools/memex-spec/spec-tool.lina`).
 #include "build/generated-chapters/00-vocabulary.typ"
 #include "build/generated-chapters/01-model.typ"
 #include "build/generated-chapters/02-pages.typ"

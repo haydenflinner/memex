@@ -3,6 +3,7 @@
 // shipped page, every page folds into a shelf, and the front door and
 // the games index list what they should. test/bundleharness.ts loads
 // the bundle in node.
+import { directives } from '../src/directives.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SHELVES, bookTree, leafOf, partsPage, rootOf, shelfPage } from '../src/shelves.ts';
@@ -38,7 +39,8 @@ function claimOf(texts: Text[]): string {
 }
 
 try {
-    await server.ssrLoadModule('/test/bundlelinkdirectives.ts');
+    const { installDirectives } = await server.ssrLoadModule('/src/directives.ts');
+    installDirectives(directives());
     const bundle = await server.ssrLoadModule('/src/bundle.ts');
     const games = await server.ssrLoadModule('/src/games.ts');
     const { readBakedPage } = await server.ssrLoadModule('/test/bakedpage.ts') as typeof import('./bakedpage.ts');

@@ -28,95 +28,51 @@ pub struct IncludeLine {
     pub embed: bool,
 }
 
-/// Whether a raw source line sits inside a ```` ``` ```` prose island:
-/// true on the fence lines and every line they hold. `in_island` carries
-/// the state across a whole-text scan. A line whose content opens with
-/// ```` ``` ```` enters one; once inside, only a line whose whole content
-/// is ```` ``` ```` leaves. The lexer's `line_in_island` and the web's
-/// `lineInIsland` follow the same rule.
-pub fn line_in_island(line: &str, in_island: &mut bool) -> bool {
-    if *in_island {
-        if line.trim() == "```" {
-            *in_island = false;
-        }
-        true
-    } else {
-        *in_island = line.trim_start().starts_with("```");
-        *in_island
-    }
-}
+pub use parse::lex::line_in_island;
 
-/// The include a line declares, if it is exactly a `use "name";` or an
-/// `embed "name";` line (with an optional `granting { … }` clause before
-/// the `;` and an optional `//` comment after it). Any other text on the
-/// line makes it not an include.
+/// A page directive occupies its own line. Let Lina parse the statement
+/// and use the line around its span to place the embed and the newline.
 // r[impl include.syntax]
 // r[impl include.embed.syntax]
-pub fn include_line(line: &str) -> Option<IncludeLine> {
-    let t = line.trim();
-    let (embed, rest) = match t.strip_prefix("use") {
-        Some(rest) => (false, rest),
-        None => (true, t.strip_prefix("embed")?),
-    };
-    if !rest.starts_with([' ', '\t']) {
-        return None;
-    }
-    let quoted = rest.trim_start().strip_prefix('"')?;
-    let (name, tail) = quoted.split_once('"')?;
-    if name.contains('\n') {
-        return None;
-    }
-    let mut tail = tail.trim_start_matches([' ', '\t']);
-    // `use "kit" as k;` (r[impl lina.use.page.as]); an embed has no alias
-    let mut alias = None;
-    if let Some(after) = tail.strip_prefix("as").filter(|a| a.starts_with([' ', '\t'])) {
-        if embed {
+fn directives(src: &str) -> impl Iterator<Item = (IncludeLine, usize, usize)> + '_ {
+    parse::imports::requests(src).into_iter().filter_map(|req| {
+        let before = src.get(..req.span.start)?;
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        if !before[start..].trim().is_empty() {
             return None;
         }
-        let after = after.trim_start_matches([' ', '\t']);
-        let end = after
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .unwrap_or(after.len());
-        let k = &after[..end];
-        if k.is_empty() || k.starts_with(|c: char| c.is_ascii_digit()) {
+        let end = start + src[start..].split_inclusive('\n').next()?.len();
+        let statement = src.get(req.span.start..req.span.end)?;
+        // Recovery gives an unfinished grant the same empty list as
+        // granting {}. Only a closed grant is a dependency.
+        if req.granting.is_some() && !statement.trim_end_matches(';').trim_end().ends_with('}') {
             return None;
         }
-        alias = Some(k.to_string());
-        tail = after[end..].trim_start_matches([' ', '\t']);
-    }
-    let mut granting = None;
-    if let Some(after) = tail.strip_prefix("granting") {
-        if !after.starts_with([' ', '\t', '{']) {
+        let mut tail = src.get(req.span.end..end)?.trim();
+        if !statement.ends_with(';') {
+            tail = tail.strip_prefix(';')?.trim();
+        }
+        if !tail.is_empty() && !tail.starts_with("//") {
             return None;
         }
-        let inner = after.trim_start_matches([' ', '\t']).strip_prefix('{')?;
-        let (body, after) = inner.split_once('}')?;
-        granting = Some(body.trim().to_string());
-        tail = after.trim_start_matches([' ', '\t']);
-    }
-    let tail = tail.strip_prefix(';')?.trim();
-    if !(tail.is_empty() || tail.starts_with("//")) {
-        return None;
-    }
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    Some(IncludeLine {
-        name: name.to_string(),
-        alias,
-        granting,
-        embed,
+        let line = IncludeLine {
+            name: req.name,
+            alias: req.alias,
+            granting: req.granting,
+            embed: req.embed,
+        };
+        Some((line, start, end))
     })
 }
 
-/// Every include `src` declares, in order, skipping prose islands.
+pub fn include_line(line: &str) -> Option<IncludeLine> {
+    let (inc, start, end) = directives(line).next()?;
+    (start == 0 && end == line.len() && parse::inspect_module("<directive>", line).1.is_empty())
+        .then_some(inc)
+}
+
 pub fn include_lines(src: &str) -> Vec<IncludeLine> {
-    let mut in_island = false;
-    src.lines()
-        .filter(|l| !line_in_island(l, &mut in_island))
-        .filter_map(include_line)
-        .collect()
+    directives(src).map(|(inc, _, _)| inc).collect()
 }
 
 /// An include line of a page: where it sits, and whether it imports
@@ -145,28 +101,17 @@ pub struct IncludeSite {
 // r[impl include.import.hoist]
 // r[impl program.assembly.head]
 pub fn include_sites(src: &str, from: usize) -> Vec<IncludeSite> {
-    let mut out = Vec::new();
-    let mut in_island = false;
-    let mut at = 0;
-    for line in src.split_inclusive('\n') {
-        let in_is = line_in_island(line, &mut in_island);
-        let start = at;
-        at += line.len();
-        if start < from || in_is {
-            continue;
-        }
-        if let Some(inc) = include_line(line) {
-            out.push(IncludeSite {
-                name: inc.name,
-                alias: inc.alias,
-                start,
-                end: at,
-                head: !inc.embed,
-                embed: inc.embed,
-            });
-        }
-    }
-    out
+    directives(src)
+        .filter(|(_, start, _)| *start >= from)
+        .map(|(inc, start, end)| IncludeSite {
+            name: inc.name,
+            alias: inc.alias,
+            start,
+            end,
+            head: !inc.embed,
+            embed: inc.embed,
+        })
+        .collect()
 }
 
 /// One `[[name]]` or `[[name|label]]` link in a text: byte offsets of the
@@ -200,7 +145,12 @@ pub fn page_links(text: &str) -> Vec<PageLink> {
         };
         if !name.is_empty() && rest.starts_with("]]") {
             let end = text.len() - rest.len() + 2;
-            out.push(PageLink { start, end, name: name.to_string(), label: label.map(str::to_string) });
+            out.push(PageLink {
+                start,
+                end,
+                name: name.to_string(),
+                label: label.map(str::to_string),
+            });
             from = end;
         } else {
             from = start + 1;
@@ -239,7 +189,10 @@ mod tests {
     #[test]
     fn plain_includes() {
         assert_eq!(name("use \"img\";"), Some("img".into()));
-        assert_eq!(name("  use \"img\";   // the scene vocabulary"), Some("img".into()));
+        assert_eq!(
+            name("  use \"img\";   // the scene vocabulary"),
+            Some("img".into())
+        );
         assert_eq!(name("use \"game-kit\";//tight"), Some("game-kit".into()));
         assert_eq!(name("use \" img \";"), Some("img".into()));
         assert_eq!(name("use \"nope\"; extra()"), None);
@@ -253,13 +206,26 @@ mod tests {
     fn a_granting_clause_is_still_an_include() {
         assert_eq!(
             include_line("use \"kit\" granting { rng, net };"),
-            Some(IncludeLine { name: "kit".into(), alias: None, granting: Some("rng, net".into()), embed: false })
+            Some(IncludeLine {
+                name: "kit".into(),
+                alias: None,
+                granting: Some("rng, net".into()),
+                embed: false
+            })
         );
         assert_eq!(
             include_line("use \"kit\" granting {};  // pure"),
-            Some(IncludeLine { name: "kit".into(), alias: None, granting: Some(String::new()), embed: false })
+            Some(IncludeLine {
+                name: "kit".into(),
+                alias: None,
+                granting: Some(String::new()),
+                embed: false
+            })
         );
-        assert_eq!(name("use \"kit@latest\" granting{rng};"), Some("kit@latest".into()));
+        assert_eq!(
+            name("use \"kit@latest\" granting{rng};"),
+            Some("kit@latest".into())
+        );
         assert_eq!(name("use \"kit\" granting rng;"), None);
         assert_eq!(name("use \"kit\" grantingx { rng };"), None);
         assert_eq!(name("use \"kit\" granting { rng }; more()"), None);
@@ -275,19 +241,29 @@ mod tests {
     // r[verify include.import.hoist]
     #[test]
     fn sites_and_the_card_block() {
-        let own = "// a submission\nuse \"kit\";\nconst WHO = \"fay\";\nuse \"more\";\nembed \"run\";\n";
+        let own =
+            "// a submission\nuse \"kit\";\nconst WHO = \"fay\";\nuse \"more\";\nembed \"run\";\n";
         let sites = include_sites(own, 0);
-        let got: Vec<(&str, bool, bool)> =
-            sites.iter().map(|s| (s.name.as_str(), s.head, s.embed)).collect();
+        let got: Vec<(&str, bool, bool)> = sites
+            .iter()
+            .map(|s| (s.name.as_str(), s.head, s.embed))
+            .collect();
         assert_eq!(
             got,
-            [("kit", true, false), ("more", true, false), ("run", false, true)],
+            [
+                ("kit", true, false),
+                ("more", true, false),
+                ("run", false, true)
+            ],
             "a use after code still imports; only embed lands in place"
         );
         assert_eq!(&own[sites[0].start..sites[0].end], "use \"kit\";\n");
         let text = format!("use \"x\";\n\n{own}");
         let sites = include_sites(&text, "use \"x\";\n\n".len());
-        assert_eq!(sites[0].name, "kit", "lines in the card block are not sites");
+        assert_eq!(
+            sites[0].name, "kit",
+            "lines in the card block are not sites"
+        );
     }
 
     // r[verify lina.use.page.as]
@@ -296,13 +272,20 @@ mod tests {
         let l = include_line("use \"kit-a\" as a;").unwrap();
         assert_eq!((l.name.as_str(), l.alias.as_deref()), ("kit-a", Some("a")));
         let l = include_line("use \"kit\" as k granting { rng };  // the kit").unwrap();
-        assert_eq!((l.alias.as_deref(), l.granting.as_deref()), (Some("k"), Some("rng")));
+        assert_eq!(
+            (l.alias.as_deref(), l.granting.as_deref()),
+            (Some("k"), Some("rng"))
+        );
         assert_eq!(include_line("use \"kit\";").unwrap().alias, None);
         assert_eq!(name("use \"kit\" as ;"), None);
         assert_eq!(name("use \"kit\" as 9k;"), None);
         assert_eq!(name("use \"kit\" as k j;"), None);
         assert_eq!(name("use \"kit\" asx;"), None);
-        assert_eq!(name("embed \"run\" as r;"), None, "an embed lands in place: no module");
+        assert_eq!(
+            name("embed \"run\" as r;"),
+            None,
+            "an embed lands in place: no module"
+        );
         let sites = include_sites("use \"kit-a\" as a;\nuse \"kit-b\";\n", 0);
         assert_eq!(sites[0].alias.as_deref(), Some("a"));
         assert_eq!(sites[1].alias, None);
@@ -313,7 +296,12 @@ mod tests {
     fn an_embed_line() {
         assert_eq!(
             include_line("embed \"slide-2\" granting { rng };  // the demo"),
-            Some(IncludeLine { name: "slide-2".into(), alias: None, granting: Some("rng".into()), embed: true })
+            Some(IncludeLine {
+                name: "slide-2".into(),
+                alias: None,
+                granting: Some("rng".into()),
+                embed: true
+            })
         );
         assert_eq!(name("  embed \"run\";"), Some("run".into()));
         assert_eq!(name("embed(\"run\");"), None);
@@ -334,12 +322,25 @@ mod tests {
 
     #[test]
     fn links() {
-        let l = page_links("go [[adv-hall]] or [[adv-door|step outside]], not [[a]b]] or [[]] [[x|y");
-        let got: Vec<(&str, Option<&str>)> = l.iter().map(|k| (k.name.as_str(), k.label.as_deref())).collect();
-        assert_eq!(got, [("adv-hall", None), ("adv-door", Some("step outside"))]);
+        let l =
+            page_links("go [[adv-hall]] or [[adv-door|step outside]], not [[a]b]] or [[]] [[x|y");
+        let got: Vec<(&str, Option<&str>)> = l
+            .iter()
+            .map(|k| (k.name.as_str(), k.label.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [("adv-hall", None), ("adv-door", Some("step outside"))]
+        );
         let t = "x [[a|b]] y";
         assert_eq!(&t[l_of(t).start..l_of(t).end], "[[a|b]]");
-        assert_eq!(page_links("[[[x]]]").iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["x"]);
+        assert_eq!(
+            page_links("[[[x]]]")
+                .iter()
+                .map(|k| k.name.as_str())
+                .collect::<Vec<_>>(),
+            ["x"]
+        );
     }
 
     fn l_of(t: &str) -> PageLink {

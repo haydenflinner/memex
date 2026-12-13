@@ -14,7 +14,7 @@ mod focus;
 mod install;
 mod journal;
 mod latency_page;
-mod memexwin;
+use memex_mac as memexwin;
 mod orca_route;
 mod hotkeys;
 mod pagewin;
@@ -1554,9 +1554,9 @@ impl CaptureView {
         let dark = cx.theme().is_dark();
         // Put the panel away first so the Memex window takes key status.
         self.hide(window, cx);
-        match memexwin::show(&url, page.is_some(), &title, dark) {
+        memexwin::choose_base(base);
+        match memexwin::show(&url, page.is_some(), &title, vtheme::window_ground(dark)) {
             Ok(shown) => {
-                memexwin::choose_base(base);
                 logline(&format!("memex-window {shown:?} url={url}"));
                 let what = match shown {
                     memexwin::Shown::Opened => "opened the full Memex",

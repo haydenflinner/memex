@@ -203,26 +203,7 @@ fn sweep(
 
 /// `src` with `[start, end)`, and a `;` right after it, turned to
 /// spaces, newlines kept, byte offsets unchanged.
-pub(crate) fn blank(src: &str, start: usize, end: usize) -> String {
-    let rest = &src[end..];
-    let pad = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    let end = if rest[pad..].starts_with(';') {
-        end + pad + 1
-    } else {
-        end
-    };
-    let mut out = String::with_capacity(src.len());
-    out.push_str(&src[..start]);
-    for c in src[start..end].chars() {
-        if c == '\n' {
-            out.push('\n');
-        } else {
-            out.extend(std::iter::repeat(' ').take(c.len_utf8()));
-        }
-    }
-    out.push_str(&src[end..]);
-    out
-}
+pub(crate) use parse::imports::blank;
 
 #[cfg(test)]
 mod tests {

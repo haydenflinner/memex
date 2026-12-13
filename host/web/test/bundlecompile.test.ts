@@ -23,7 +23,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import init, { PageHandle } from '../../wasm/pkg/literate_wasm.js';
 import { assembleSource } from '../src/assemble.ts';
-import { includeNames } from '../src/includes.ts';
+import { importTarget } from '../src/includes.ts';
 import { leafOf } from '../src/shelves.ts';
 import { pickUse } from '../src/usepick.ts';
 import { recorder, server, web, type Card } from './bundleharness.ts';
@@ -91,7 +91,8 @@ try {
     const byLeaf = new Map<string, string>();
     for (const n of pages.keys()) if (!byLeaf.has(leafOf(n))) byLeaf.set(leafOf(n), n);
     const resolve = (name: string): string | null => {
-        const n = name.toLowerCase();
+        const target = importTarget(name);
+        const n = target.stem.toLowerCase();
         const hit = pages.get(n) ?? pages.get(byLeaf.get(leafOf(n)) ?? '');
         if (hit) return hit.own;
         // No loose-file fallback: the live desk answers an include by
@@ -107,8 +108,7 @@ try {
     // A part (a kit whose own code needs its user's names) fails alone
     // and compiles inside each page that uses it: a compile failure on a
     // page that another compiling page splices in, at any depth, passes.
-    // the pages a source splices in, by leaf name, at any depth
-    const splices = (src: string) => [...src.matchAll(/^\/\/# page: (.+)$/gm)].map((m) => leafOf(m[1].trim().toLowerCase()));
+    const includedLeaf = (name: string) => leafOf(importTarget(name).stem.toLowerCase());
     const broken = new Map<string, string>();
     const usedByGood = new Set<string>();
     names.forEach((name, i) => {
@@ -125,7 +125,7 @@ try {
             const current = resolve(picked.kit ?? include);
             return picked.entry?.id === replica.id ? current?.replace('Key::ArrowRight', '"arrowright"') ?? null : current;
         } : resolve;
-        const { src, missing } = assembleSource(p.cards, p.own, resolveInclude);
+        const { src, missing, includedNames } = assembleSource(p.cards, p.own, resolveInclude);
         let rep: { compileError?: string; results?: { ok: boolean; name: string; message?: string }[] };
         try {
             rep = JSON.parse(new PageHandle().runChecksSource(src));
@@ -142,7 +142,7 @@ try {
             return;
         }
         // every page spliced in, at any depth, compiled inside this one
-        for (const leaf of splices(src)) usedByGood.add(leaf);
+        for (const included of includedNames) usedByGood.add(includedLeaf(included));
         const red = (rep.results ?? []).filter((r) => !r.ok);
         const ok = why(RED_OK, name) || (p.meta.get('exercise') ? 'an exercise stub' : '');
         if (!ok) check(`${name}: checks pass`, !red.length, red.slice(0, 4).map((r) => `${r.name}: ${r.message ?? ''}`).join(' | '));
@@ -157,8 +157,8 @@ try {
             if (inShard(names.indexOf(user)) || why(SKIP, user)) return false;
             const p = pages.get(user)!;
             if (!p.own.trim()) return false;
-            const { src } = assembleSource(p.cards, p.own, resolve);
-            if (!splices(src).includes(leaf)) return false;
+            const { src, includedNames } = assembleSource(p.cards, p.own, resolve);
+            if (!includedNames.some(n => includedLeaf(n) === leaf)) return false;
             try {
                 return !JSON.parse(new PageHandle().runChecksSource(src)).compileError;
             } catch {

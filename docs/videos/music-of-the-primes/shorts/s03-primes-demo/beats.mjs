@@ -130,7 +130,7 @@ export const beats = [
             const id = await t.card(80, 140, 640, '', { hold: 0 });
             s.line = id;
             await t.frameFor(id, '2*3*5*7*11', { margin: 0.14 });
-            await t.say('Type one line of Mimas,');
+            await t.say('Type one line of Lina,');
             await t.type(id, '2*3*5*7*11', { cps: 9 });
             await t.say('and the answer lands live beside it.');
             await t.point(id, '2310', { label: 'live', hold: 1.0 });

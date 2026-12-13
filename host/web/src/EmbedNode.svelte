@@ -1,5 +1,8 @@
 <script lang="ts">
     import EmbedNodeView from './EmbedNode.svelte';
+    import MountView from "./MountView.svelte";
+    import { embedMount } from "./mount.gen";
+    import { mountIsolation } from "./ui/embednode.gen.svelte";
     import EmbedProse from './EmbedProse.svelte';
     import { typePrelude } from './typeprelude';
     import { openPageNamed } from './app/pages';
@@ -8,11 +11,12 @@
 
     let props: EmbedNodeProps = $props();
     const m = new EmbedNodeModel(() => props);
-    const isolate = (el: HTMLElement) => m.isolate(el);
 </script>
 
+<MountView owner={"embed:" + props.node.name} projection={embedMount(props.node.name)}>
+{#snippet embedded(scope)}
 <section class="embedded-page" data-embed-page={props.node.name} data-embed-loaded={props.node.page && !props.node.error ? '1' : undefined}
-    aria-label={`Embedded page ${props.node.name}`} use:isolate>
+    aria-label={`Embedded page ${props.node.name}`} use:mountIsolation={scope}>
     <header>
         <button class="fold" aria-expanded={m.open} onclick={() => m.toggle()}>{m.open ? 'Collapse' : 'Expand'}</button>
         <strong>{props.node.page?.title || props.node.name}</strong>
@@ -63,6 +67,8 @@
         {/if}
     {/if}
 </section>
+{/snippet}
+</MountView>
 
 <style>
     .embedded-page { margin: 12px 0; border: 2px solid #6d7e8e; border-radius: 6px; background: #fafbfc; color: #242424; overflow: hidden; font: 14px/1.5 system-ui, sans-serif; }
