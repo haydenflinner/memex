@@ -194,6 +194,7 @@ pub enum Body {
         name: String,
         index: String,
         key: KeyEpoch,
+        #[serde(default)]
         bot: bool,
         controller: Option<String>,
     },
@@ -203,6 +204,7 @@ pub enum Body {
         device: String,
         name: String,
         wrap: String,
+        #[serde(default)]
         bot: bool,
     },
     RemoveDevice {
@@ -297,6 +299,7 @@ pub enum Body {
         exp: u64,
         uses: u32,
         wrap: String,
+        #[serde(default)]
         bot: bool,
     },
     RemoveLink {
@@ -361,8 +364,11 @@ impl Op {
     }
     /// What the next op's `prev` names.
     pub fn hash(&self) -> String {
+        check_sig(self, Mode::Replay).unwrap_or_else(|_| self.hash_bytes(&self.signed_bytes()))
+    }
+    fn hash_bytes(&self, bytes: &[u8]) -> String {
         let mut h = Sha256::new();
-        h.update(self.signed_bytes());
+        h.update(bytes);
         h.update(self.sig.as_bytes());
         hex_lower(&h.finalize())
     }
@@ -535,7 +541,7 @@ impl Roster {
             return refuse("roster id must be 64 hex");
         }
         check_clock(op, mode)?;
-        check_sig(op)?;
+        let head = check_sig(op, mode)?;
         let kind = match &op.body {
             Body::Person { .. } => Kind::Person,
             Body::Group { .. } => Kind::Group,
@@ -648,7 +654,7 @@ impl Roster {
             }
             _ => unreachable!(),
         }
-        ro.head = op.hash();
+        ro.head = head;
         ro.ops.push(op.clone());
         Ok(ro)
     }
@@ -682,7 +688,7 @@ impl Roster {
             return refuse("roster full");
         }
         check_clock(op, mode)?;
-        check_sig(op)?;
+        let head = check_sig(op, mode)?;
         let seq = op.seq;
         match self.kind {
             Kind::Person => self.apply_person(op, seq, r, mode)?,
@@ -690,7 +696,7 @@ impl Roster {
         }
         self.seq = seq;
         self.at = op.at;
-        self.head = op.hash();
+        self.head = head;
         Ok(())
     }
 
@@ -1528,12 +1534,33 @@ fn check_clock(op: &Op, mode: Mode) -> Result<()> {
     Ok(())
 }
 
-fn check_sig(op: &Op) -> Result<()> {
+// Hash exactly the bytes that verified. Older chains name this hash in
+// the next op's prev even after a round trip through current JSON.
+fn check_sig(op: &Op, mode: Mode) -> Result<String> {
     let key = op.signer.key();
     if !is_id(key) {
         return refuse("bad signer key");
     }
-    verify_sig(key, &op.signed_bytes(), &unb64(&op.sig)?)
+    let sig = unb64(&op.sig)?;
+    let mut bytes = op.signed_bytes();
+    if let Err(err) = verify_sig(key, &bytes, &sig) {
+        // Pre-stamp JSON ended before these trailing fields. Never strip
+        // a true stamp or controller, or accept old signatures on live writes.
+        let suffix = match (mode, &op.body) {
+            (Mode::Replay, Body::Person { bot: false, controller: None, .. }) =>
+                br#","bot":false,"controller":null}"#.as_slice(),
+            (Mode::Replay, Body::AddDevice { bot: false, .. } | Body::AddLink { bot: false, .. }) =>
+                br#","bot":false}"#.as_slice(),
+            _ => return Err(err),
+        };
+        if !bytes.ends_with(suffix) {
+            return Err(err);
+        }
+        bytes.truncate(bytes.len() - suffix.len());
+        bytes.push(b'}');
+        verify_sig(key, &bytes, &sig)?;
+    }
+    Ok(op.hash_bytes(&bytes))
 }
 
 fn check_crypto_keys(k: &DeviceCrypto) -> Result<()> {

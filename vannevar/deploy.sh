@@ -32,6 +32,10 @@ case "$MODE" in
   *) echo "usage: ./deploy.sh [assemble|stage|promote]"; exit 1 ;;
 esac
 
+if [ "$MODE" = promote ]; then
+  ../tools/lina run scripts/guestbook.lina -- env
+fi
+
 rm -rf ./deploy
 mkdir -p ./deploy
 
@@ -42,6 +46,9 @@ if [ -z "$NO_CI" ]; then npm ci --silent; fi
 # and names the page). Run the Nina loop, then eject, then deploy.
 ../tools/lina run scripts/sync.lina -- stale >/dev/null || { ../tools/lina run scripts/sync.lina -- stale | grep '"fresh":false'; echo "a page changed after its last Nina pull: push and pull it first"; exit 1; }
 npm run build
+if [ "$MODE" = promote ]; then
+  ../tools/lina run scripts/guestbook.lina -- built
+fi
 
 # Cloudflare reads _headers and serves 404.html for an unknown address
 # (wrangler.jsonc), and crawlers read robots.txt and the sitemap.

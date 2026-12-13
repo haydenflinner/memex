@@ -41,7 +41,7 @@
             aria-label="Brush"
             onclick={() => m.selectTool('brush')}
         >
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.6 2.2 L13.8 4.4 L6.4 11.8 L3.2 12.8 L4.2 9.6 Z" /></svg>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17l1-5L14 2l4 4L8 16zM11 5l4 4M4 12l4 4"/></svg>
         </button>
 
         <AnnoLayers from="studio" />
@@ -53,7 +53,7 @@
             aria-label="Eraser"
             onclick={() => m.selectTool('eraser')}
         >
-            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.8" y="3.4" width="7.2" height="7.2" rx="1.2" transform="rotate(45 8.4 7)" /><path d="M2.6 13.6 H13.4" /></svg>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 17l-5-5L12 2l6 6-9 9H7Zm-1-9 6 6m-3 3h9"/></svg>
         </button>
 
         <button
@@ -127,6 +127,14 @@
                 <button class="st-pop-x" aria-label="Close brush settings" onclick={() => m.closePopover()}>×</button>
             </div>
 
+            <div class="st-weights" role="group" aria-label="Stroke weight">
+                {#each [1, 3, 5, 10] as size}
+                    <button title="Size {size}%" aria-label="Size {size}%" aria-pressed={m.sizePct === size}
+                        onclick={() => m.setBrushSize(size)}>
+                        <svg width="32" height="14" aria-hidden="true"><path d="M6 7h20" stroke="currentColor" stroke-width={size} stroke-linecap="round"/></svg>
+                    </button>
+                {/each}
+            </div>
             <label class="st-slider">
                 <span><span>Size</span><strong>{m.sizePct}%</strong></span>
                 <input
@@ -157,6 +165,8 @@
                     {#each grp.brushes as b (b)}
                         <button
                             class="st-brush-chip"
+                            aria-pressed={pen.brush === b}
+                            title={b}
                             class:active={pen.brush === b}
                             onclick={() => m.chooseBrush(b)}
                         >{b}</button>
@@ -233,7 +243,8 @@
                     <button
                         class="st-dot"
                         aria-label="Color swatch {i + 1}"
-                        aria-pressed={pen.inkColor === color}
+                        title="Color swatch {i + 1}"
+                        aria-pressed={color.every((v, j) => v === pen.inkColor[j])}
                         style:background={`rgb(${to255(displayColor(color)).slice(0, 3).join(' ')})`}
                         onclick={() => m.chooseSwatch(color)}
                     ></button>
@@ -283,6 +294,8 @@
         left: 16px;
         top: 50%;
         transform: translateY(-50%);
+        max-height: calc(100% - 24px);
+        box-sizing: border-box;
         z-index: 26;
         display: flex;
         flex-direction: column;
@@ -341,11 +354,12 @@
     }
 
     .st-tool svg {
-        width: 18px;
-        height: 18px;
+        width: 20px;
+        height: 20px;
+        flex-shrink: 0;
         fill: none;
         stroke: currentColor;
-        stroke-width: 1.75;
+        stroke-width: 1.5;
         stroke-linecap: round;
         stroke-linejoin: round;
     }
@@ -387,7 +401,8 @@
         top: 50%;
         transform: translateY(-50%);
         z-index: 28;
-        width: 252px;
+        width: min(282px, calc(100% - 84px));
+        box-sizing: border-box;
         max-height: calc(100% - 32px);
         overflow-y: auto;
         padding: 14px;
@@ -443,6 +458,23 @@
         color: #ffffff;
     }
 
+    .st-weights {
+        display: flex;
+        padding: 3px;
+        background: var(--input);
+        border-radius: 12px;
+    }
+    .st-weights button {
+        flex: 1;
+        border: 0;
+        border-radius: 9px;
+        min-height: 34px;
+        color: var(--dim);
+        background: transparent;
+        cursor: pointer;
+    }
+    .st-weights button:hover { background: var(--panel); }
+    .st-weights button[aria-pressed='true'] { background: var(--accent-fill); color: var(--on-accent); }
     .st-slider {
         display: flex;
         flex-direction: column;
@@ -648,8 +680,9 @@
     }
 
     .st-dot[aria-pressed='true'] {
-        border-color: var(--accent, #9f0f80);
-        transform: scale(1.12);
+        outline: 2px solid currentColor;
+        outline-offset: 2px;
+        color: inherit;
     }
 
     .st-dark .st-dot {
@@ -761,7 +794,18 @@
         color: #eef1f6;
     }
 
+    @media (max-height: 490px) {
+        .st-pill { overflow-y: auto; }
+        .st-tool, .st-swatch-btn { flex-shrink: 0; }
+    }
     @media (max-width: 640px) {
+        .st-pop {
+            left: 60px;
+            width: min(310px, calc(100% - 72px));
+            top: calc(50% + 20px);
+            max-height: calc(100% - 72px);
+        }
+        .st-brush-chip { padding: 6px 5px; }
         .st-pill {
             left: 10px;
             padding: 6px 4px;

@@ -495,15 +495,28 @@
 >
     {#if ui.drawingFocus && app.doc}
         <div class="drawing-tools" role="group" aria-label="Drawing tools">
-            <button aria-pressed={app.tool === 'draw' && !pen.erase} onclick={() => { pickDraw(); pen.erase = false; }}>Pen</button>
-            <button aria-pressed={app.tool === 'draw' && pen.erase} onclick={() => { pickDraw(); pen.erase = true; }}>Eraser</button>
-            {#each PALETTE as color, i}
-                <button aria-label={`Ink colour ${i + 1}`} aria-pressed={pen.inkColor === color && !pen.erase}
-                    style:--ink={`rgb(${to255(displayColor(color)).slice(0, 3).join(' ')})`}
-                    class="focus-swatch" onclick={() => { pen.inkColor = color; pen.erase = false; pickDraw(); }}></button>
-            {/each}
-            <button disabled={!app.undoDepth} onclick={() => void doUndo()}>Undo</button>
-            <button onclick={() => m.leaveDrawingFocus()}>Open {APP_NAME}</button>
+            <button aria-label="Pen" title="Pen" aria-pressed={app.tool === 'draw' && !pen.erase} onclick={() => { pickDraw(); pen.erase = false; }}>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17l1-5L14 2l4 4L8 16zM11 5l4 4M4 12l4 4"/></svg>
+            </button>
+            <button aria-label="Eraser" title="Eraser" aria-pressed={app.tool === 'draw' && pen.erase} onclick={() => { pickDraw(); pen.erase = true; }}>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 17l-5-5L12 2l6 6-9 9H7Zm-1-9 6 6m-3 3h9"/></svg>
+            </button>
+            <div class="focus-inks">
+                {#each PALETTE as color, i}
+                    <button aria-label={`Ink colour ${i + 1}`} title={`Ink colour ${i + 1}`} aria-pressed={!pen.erase && color.every((v, j) => v === pen.inkColor[j])}
+                        style:--ink={`rgb(${to255(displayColor(color)).slice(0, 3).join(' ')})`}
+                        class="focus-swatch" onclick={() => { pen.inkColor = color; pen.erase = false; pickDraw(); }}></button>
+                {/each}
+            </div>
+            <button aria-label="Undo" title="Undo (Z)" disabled={!app.undoDepth} onclick={() => void doUndo()}>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 4 2 9l5 5M3 9h9q5 0 5 6"/></svg>
+            </button>
+            <button aria-label="Redo" title="Redo (Y)" disabled={!app.redoDepth} onclick={() => void doRedo()}>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m13 4 5 5-5 5m4-5H8q-5 0-5 6"/></svg>
+            </button>
+            <button aria-label="Open {APP_NAME}" title="Open {APP_NAME}" onclick={() => m.leaveDrawingFocus()}>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 3H3v14h14v-5M11 3h6v6m0-6-9 9"/></svg>
+            </button>
         </div>
     {/if}
     <!-- Grant chips, shared by the caps box and the capability
@@ -938,7 +951,7 @@
                         if (!ui.readMode) ghostStart();
                     }}
                 >This page is empty.<br /><span class="bhsub">✎ Edit to write on it</span></button>
-            {:else if !ui.drawingFocus && !ui.guestbookEmbed && game.blankPage && !ui.readMode && !(app.mode === 'edit' && crd.focusedCardId)}
+            {:else if !ui.drawingFocus && !ui.guestbookEmbed && game.blankPage && !ui.readMode && deskmode.desk !== 'studio' && !(app.mode === 'edit' && crd.focusedCardId)}
                 <!-- The "just start typing" affordance: a blank page
                      wears a ghost card where its first card will go —
                      click (or double-click anywhere on the sheet)
@@ -3804,7 +3817,7 @@
 {/if}
 {#if !ui.guestbookEmbed}
 <div class="phone-actions" class:actionrow={ui.mobile && ui.phoneFlow}>
-    {#if !game.gameFullscreen && !desk.paperPick && !ui.cmdMenu && !deskmode.driveOpen && !deskmode.settingsOpen && !deskmode.shareOpen && !(deskmode.desk === 'studio' && deskmode.studioLayersOpen) && deskmode.desk !== 'ide' && !(ui.mobile && (deskmode.desk === 'lounge' || deskmode.desk === 'studio'))}
+    {#if !game.gameFullscreen && !deck.present && !desk.paperPick && !ui.cmdMenu && !deskmode.driveOpen && !deskmode.settingsOpen && !deskmode.shareOpen && !(deskmode.desk === 'studio' && deskmode.studioLayersOpen) && deskmode.desk !== 'ide' && !(ui.mobile && (deskmode.desk === 'lounge' || deskmode.desk === 'studio'))}
         <HeraldDock onopen={() => void openPageNamed(HERALD_PAGE)} />
     {/if}
     {#if deskmode.legacyRail && ui.mobile && !game.gameFullscreen && !acl.wizOpen && (!acl.me || acl.me.keycard) && !game.tour}
@@ -8546,21 +8559,57 @@
         display: flex;
         flex-wrap: wrap;
         justify-content: center;
-        gap: 4px;
-        padding: 5px;
-        border-radius: 14px;
-        background: var(--bg);
-        border: 1px solid var(--text);
+        align-items: center;
+        padding: 6px;
+        border-radius: 24px;
+        background: color-mix(in srgb, var(--panel2) 94%, transparent);
+        backdrop-filter: blur(14px);
+        border: 1px solid var(--border);
+        box-shadow: 0 2px 4px #1707120c, 0 10px 32px #17071220;
     }
     .drawing-tools button {
-        min-height: 44px;
-        padding: 0 9px;
-        border-radius: 8px;
+        display: grid;
+        place-items: center;
+        width: 44px;
+        height: 44px;
+        padding: 0;
+        border: none;
+        border-radius: 50%;
         background: transparent;
         color: var(--text);
+        cursor: pointer;
     }
-    .drawing-tools button[aria-pressed='true'] { outline: 2px solid currentColor; outline-offset: -3px; }
-    .drawing-tools .focus-swatch { width: 44px; background: var(--ink); }
+    .drawing-tools svg {
+        width: 20px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.6;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+    }
+    .drawing-tools button:disabled { opacity: .35; cursor: default; }
+    .drawing-tools button:enabled:hover { background: var(--input); }
+    .drawing-tools > button[aria-pressed='true'] { background: var(--accent-fill); color: var(--on-accent); }
+    .focus-inks {
+        display: flex;
+        width: min(304px, 100%);
+        padding: 0 6px;
+        border-inline: 1px solid var(--border);
+        box-sizing: border-box;
+    }
+    .focus-swatch::before {
+        content: '';
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        background: var(--ink);
+        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 22%, transparent);
+    }
+    .focus-swatch[aria-pressed='true']::before { outline: 2px solid var(--text); outline-offset: 2px; }
+    @media (max-width: 576px) {
+        .drawing-tools { width: 304px; box-sizing: border-box; }
+        .focus-inks { order: -1; border: none; padding: 0; }
+    }
     .drawing-focus :global(.status),
     .drawing-focus :global(.fbchip),
     .drawing-focus :global(.doors),

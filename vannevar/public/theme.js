@@ -1,19 +1,6 @@
-// Theme boot, theme toggle, the phone menu and the film loops. It is a
-// file and not an inline script so the site's CSP can keep script-src
-// 'self'. It loads as a blocking script in <head>: the theme must be set
-// before first paint or a dark reader gets a light flash. The handlers
-// delegate, so the file works whether the buttons exist yet or not.
+// Deferred controls. Head.astro has already selected the theme.
 (function () {
     var root = document.documentElement;
-    var qs = null;
-    try { qs = new URLSearchParams(location.search); } catch (e) {}
-    var t = qs && qs.get('theme');
-    if (t !== 'light' && t !== 'dark') {
-        try { t = localStorage.getItem('theme'); } catch (e) {}
-    }
-    if (t !== 'light' && t !== 'dark') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    root.dataset.theme = t;
-    delete root.dataset.paper;
 
     // a page may show controls that need this file, such as a loop's pause button
     root.classList.add('js');

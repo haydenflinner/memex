@@ -37,8 +37,8 @@ export default defineConfig({
       namespaces: { news: false, xhtml: false, image: false, video: false },
     }),
   ],
-  build: { format: 'file' },
-  // The site's script-src allows only same-origin files, not inline JS.
+  build: { format: 'file', inlineStylesheets: 'always' },
+  // Keep bundled JavaScript external. Only the theme bootstrap has a CSP hash.
   // Preserve Vite's default limit for other assets (fonts, CSS, images).
   vite: { build: { assetsInlineLimit: (filePath) => filePath.endsWith('.js') ? false : undefined } },
   // dev only: a proxied preview (Orca, a tunnel) marks subresource

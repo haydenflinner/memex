@@ -7,7 +7,7 @@
 
 use iroh::{
     endpoint::presets, endpoint::QuicTransportConfig, EndpointAddr, EndpointId, RelayMode,
-    RelayUrl, SecretKey, Signature, Watcher,
+    RelayConfig, RelayUrl, SecretKey, Signature, TransportAddr, Watcher,
 };
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
@@ -30,6 +30,40 @@ fn js_err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
+// iroh joins "relay" to the base URL, dropping its query. Its WASM
+// client appends auth_token to the final WebSocket upgrade URL.
+fn relay_config(url: RelayUrl) -> RelayConfig {
+    let mut config = RelayConfig::from(url);
+    config.auth_token = config.url.query_pairs()
+        .find(|(key, _)| key == "token")
+        .map(|(_, value)| value.into_owned());
+    config
+}
+
+// Pre-cutover tickets still advertise the app host. Keep peer identity
+// and unrelated relays intact, including tickets for other instances.
+fn migrate_ticket(addr: &mut EndpointAddr, home: &RelayUrl) {
+    let mut old = false;
+    addr.addrs.retain(|a| {
+        let TransportAddr::Relay(url) = a else { return true };
+        if !matches!(url.host_str(), Some("app.vannevar.tech" | "relay.vannevar.tech")) {
+            return true;
+        }
+        // A custom origin can also serve the same instance. Match
+        // its capability before substituting it for a ticket address.
+        let retired = home.host_str() == Some("relay.vannevar.tech")
+            || home.query_pairs().any(|(key, token)| {
+                key == "token" && !token.is_empty()
+                    && url.query_pairs().any(|(k, v)| k == key && v == token)
+            });
+        old |= retired;
+        !retired
+    });
+    if old {
+        addr.addrs.insert(TransportAddr::Relay(home.clone()));
+    }
+}
+
 #[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
 fn stun_url(relay: &RelayUrl) -> Option<String> {
     let host = relay.host_str()?;
@@ -40,8 +74,24 @@ fn stun_url(relay: &RelayUrl) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+mod relay_tests {
     use super::*;
+
+    #[test]
+    fn upgrade_token_and_old_ticket() {
+        let url: RelayUrl = "https://relay.vannevar.tech/?stun_port=3479&token=test".parse().unwrap();
+        assert_eq!(relay_config(url.clone()).auth_token.as_deref(), Some("test"));
+        assert_eq!(relay_config("http://localhost:3340/".parse().unwrap()).auth_token, None);
+        let mut addr = EndpointAddr::new(SecretKey::from_bytes(&[7; 32]).public())
+            .with_relay_url("https://app.vannevar.tech/".parse().unwrap());
+        migrate_ticket(&mut addr, &url);
+        assert_eq!(addr.addrs, [TransportAddr::Relay(url.clone())].into_iter().collect());
+        migrate_ticket(&mut addr, &"https://nina.family/?token=other".parse().unwrap());
+        assert_eq!(addr.addrs, [TransportAddr::Relay(url)].into_iter().collect());
+        let custom = "https://custom.example/?token=test".parse().unwrap();
+        migrate_ticket(&mut addr, &custom);
+        assert_eq!(addr.addrs, [TransportAddr::Relay(custom)].into_iter().collect());
+    }
 
     #[test]
     fn stun_uses_its_relay_host_and_configured_port() {
@@ -59,6 +109,7 @@ mod tests {
 #[wasm_bindgen]
 pub struct Endpoint {
     inner: iroh::Endpoint,
+    home: Option<RelayUrl>,
     /// WebRTC-datachannel custom transport state (LAN direct paths).
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     rtc: Arc<webrtc::Tunnel>,
@@ -128,14 +179,15 @@ impl Endpoint {
         {
             builder = builder.alpns(vec![ALPN.to_vec()]);
         }
-        if let Some(url) = relay {
-            builder = builder.relay_mode(RelayMode::custom([url]));
+        if let Some(url) = relay.clone() {
+            builder = builder.relay_mode(RelayMode::Custom([relay_config(url)].into_iter().collect()));
         }
         let inner = builder.bind().await.map_err(js_err)?;
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         rtc.spawn_repair_pump(inner.clone());
         Ok(Endpoint {
             inner,
+            home: relay,
             #[cfg(all(target_family = "wasm", target_os = "unknown"))]
             rtc,
         })
@@ -223,7 +275,7 @@ impl Endpoint {
     /// page load) starts with an empty cache and a full handshake.
     #[wasm_bindgen]
     pub async fn connect(&self, ticket: &str) -> Result<Conn, JsError> {
-        let addr: EndpointAddr = match ticket.parse::<EndpointId>() {
+        let mut addr: EndpointAddr = match ticket.parse::<EndpointId>() {
             Ok(id) => id.into(),
             Err(_) => {
                 let bytes = data_encoding::BASE64URL_NOPAD
@@ -232,6 +284,9 @@ impl Endpoint {
                 postcard::from_bytes(&bytes).map_err(js_err)?
             }
         };
+        if let Some(home) = &self.home {
+            migrate_ticket(&mut addr, home);
+        }
         // Did the peer's addr advertise our WebRTC transport? The ticket
         // carries the `irohwebr` custom addr only when the remote runs it
         // (every browser, a keeper under `--webrtc`). It drives both the
