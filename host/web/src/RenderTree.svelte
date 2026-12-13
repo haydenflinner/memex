@@ -6,7 +6,7 @@
     // dispatch `{ type, action|field, value|payload, phase, event }`
     // through `treeDispatch` and the face's `act` (or the page's `#[on]`
     // handlers) answers.
-    import { renderTreeMount, renderTreeUnmount, treeDispatch } from './app/rendertree';
+    import { renderTreeMount, renderTreeUnmount, treeDispatch, treeTimer } from './app/rendertree';
     import { ansiRuns } from "./ansikit";
 
     let { tree, card, face }: { tree: any; card: any; face: any } = $props();
@@ -154,6 +154,7 @@
                 aria-label={n.aria ?? n.field ?? null}
                 data-testid={n.testid ?? null}
                 min={n.min ?? null}
+                max={n.max ?? null}
                 step={n.step ?? null}
                 spellcheck="false"
                 onpointerdown={(e) => e.stopPropagation()}
@@ -175,6 +176,12 @@
             />
             <span>{n.text ?? ''}</span>
         </label>
+    {:else if n.el === "timer"}
+        <div use:treeTimer={n}><progress class="rt-progress" max="1"></progress><span></span></div>
+    {:else if n.el === "progress"}
+        <progress class={cls(n)} max="1" value={n.value}></progress>
+    {:else if n.el === "alert"}
+        <div class={cls(n)} role="alert">{n.text}</div>
     {:else if n.el === 'table'}
         <div class="rt-scroll"><table class={cls(n)} data-testid={n.testid ?? null}>
             {#if n.head?.length}

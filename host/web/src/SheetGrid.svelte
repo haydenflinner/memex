@@ -214,7 +214,7 @@
         {/if}
     </div>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="gridwrap" onkeydown={m.keydown}>
+    <div class="gridwrap" onkeydown={(e) => m.keydown(e)}>
         <div class="corner"></div>
         <div class="colstrip">
             <div class="colin" style:transform="translateX({-m.scrollL}px)">

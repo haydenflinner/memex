@@ -32,10 +32,6 @@
             </button>
         </header>
 
-        <button class="ss-agent" data-testid="settings-connect-agent" onclick={() => deskmode.openKeycards()}>
-            <span class="ss-agent-key" aria-hidden="true">⚿</span>
-            <span><strong>Connect an agent</strong><br /><small>Mint a scoped keycard for an AI agent, shrink one, or revoke keys.</small></span>
-        </button>
 
         <div class="ss-tabs" role="tablist" aria-label="Settings sections">
             <button class="ss-tab" role="tab" aria-selected={deskmode.settingsTab === 'appearance'} onclick={() => (deskmode.settingsTab = 'appearance')}>Appearance</button>
@@ -91,7 +87,7 @@
 
                 <div class="ss-row">
                     <div>
-                        <div class="ss-label">Paper format</div>
+                        <div class="ss-label">Page setup</div>
                         <p class="ss-hint">Sheet size and orientation for this page.</p>
                     </div>
                     <button
@@ -293,6 +289,10 @@
                     </div>
                 </div>
             {:else}
+                <button class="ss-agent" data-testid="settings-connect-agent" onclick={() => deskmode.openKeycards()}>
+                    <span class="ss-agent-key" aria-hidden="true">⚿</span>
+                    <span><strong>Connect an agent</strong><br /><small>Create or revoke an agent key.</small></span>
+                </button>
                 <div class="ss-row">
                     <div>
                         <div class="ss-label">Show classic tool rail</div>

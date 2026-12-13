@@ -229,7 +229,6 @@ public final class MainActivity extends Activity {
         else startWeb();
         handleShare(getIntent());
         handlePhoneIntent(getIntent());
-        askNotifications();
     }
 
 
@@ -901,9 +900,16 @@ public final class MainActivity extends Activity {
         return getString(R.string.app_name);
     }
 
+    private boolean notifyAfterCallMic;
+
     private void placeCall(String number) {
         if (!deviceGrant(this).allowsNetwork()) return;
-        if (!micPermission()) requestMicPermission();
+        if (!micPermission()) {
+            notifyAfterCallMic = true;
+            requestMicPermission();
+        } else {
+            askNotifications();
+        }
         if (!PhoneDesk.place(this, number)) {
             if (dialer != null) dialer.onState("{\"state\":\"failed\"}");
         }
@@ -1201,6 +1207,10 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == MIC_REQUEST) {
             requestingMic = false;
+            if (notifyAfterCallMic) {
+                notifyAfterCallMic = false;
+                if (micPermission()) askNotifications();
+            }
             if (voice != null) voice.permissionResult(micPermission());
         }
         if (requestCode == WEB_CAPTURE_REQUEST || (requestCode == MIC_REQUEST && !requestingWebCapture)) {
@@ -1272,6 +1282,10 @@ public final class MainActivity extends Activity {
     }
 
     private void goBack() {
+        if ("capture".equals(nativeTab) || "phone".equals(nativeTab)) {
+            showNativeTab("");
+            return;
+        }
         if (web == null) {
             moveTaskToBack(true);
             return;

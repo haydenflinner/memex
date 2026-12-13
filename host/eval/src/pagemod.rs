@@ -565,6 +565,85 @@ fn tree_json(v: &lina::vm::Inspect) -> serde_json::Value {
     }
 }
 
+impl crate::manifest::Widget {
+    fn owns(&self, card: &Card) -> bool {
+        if let Some(kind) = &self.kind { return card.kind == *kind }
+        let Some(name) = &self.binding else { return false };
+        card.kind == "code" && crate::let_rhs(&card.text, name).is_some()
+    }
+
+    // Only solved identifiers enter source. Event data and state travel as VM arguments.
+    fn adapter(&self, index: usize) -> String {
+        let ty = &self.model;
+        let initial = self.binding.clone().unwrap_or_else(|| if self.from_text {
+            format!("{ty}::from_text(me.text)")
+        } else { format!("{ty} {{ }}") });
+        let key = self.binding.as_ref().unwrap_or(ty);
+        if self.canvas {
+            // A diagram drag already updates the binding. The controls share it.
+            return format!(r#"
+fn __widget{index}(_me: page::Card, _ev: page::PageEv, _update: bool) -> ui::View<{ty}> {{
+    {initial}.view()
+}}
+fn __edit{index}(ev: page::PageEv) -> {ty} {{
+    ui::apply({initial}.view(), {initial}, ev.key, ev.value)
+}}
+"#);
+        }
+        // A fence body can change independently of its saved controls.
+        let (read, write) = if self.from_text {
+            (format!(r#"let stored: (str, {ty}) = std::json::decode(raw) absolve |_| (me.text, {initial});
+    let model = if stored.0 == me.text {{ stored.1 }} else {{ {initial} }};"#), "(me.text, next)")
+        } else {
+            (format!("let model: {ty} = std::json::decode(raw) absolve |_| {initial};"), "next")
+        };
+        format!(r#"
+fn __widget{index}(me: page::Card, ev: page::PageEv, update: bool) -> ui::View<{ty}> {{
+    let raw = page::prop(me.id, "ui.{key}") ?? "";
+    {read}
+    let tree = model.view();
+    if update {{
+        let next = ui::apply(tree, model, ev.key, ev.value);
+        let saved = std::json::encode({write}) absolve |_| raw;
+        if saved != raw {{ page::set_prop(me.id, "ui.{key}", saved) }}
+    }}
+    tree
+}}
+"#)
+    }
+}
+
+fn widget_source(source: &str, manifest: &crate::manifest::Manifest) -> String {
+    let mut src = source.to_owned();
+    if !manifest.widgets.is_empty() {
+        src.push_str("\n//# page: \n");
+        for (i, w) in manifest.widgets.iter().enumerate() {
+            src.push_str(&w.adapter(i));
+        }
+    }
+    src
+}
+
+fn widget_tree(mut view: serde_json::Value, path: &str) -> serde_json::Value {
+    let mut node = view["props"].take();
+    if !node.is_object() { return serde_json::Value::Null }
+    let kids: Vec<_> = view["kids"].as_array().into_iter().flatten().enumerate()
+        .map(|(i, child)| widget_tree(child.clone(), &format!("{path}/{i}"))).collect();
+    node["kids"] = kids.into();
+    node["action"] = path.into();
+    node["field"] = path.into();
+    match node["el"].as_str() {
+        Some("toggle") => node["value"] = (node["value"] == "true").into(),
+        Some("slider" | "number") => {
+            node["type"] = if node["el"] == "slider" { "range" } else { "number" }.into();
+            node["step"] = "any".into();
+            node["el"] = "input".into();
+        }
+        _ => {}
+    }
+    node
+}
+
 /// Draw every card whose kind the program defines (H10): compile, run
 /// the top level once, call each kind's face fn with the card, and walk
 /// the value it returns as a picture (structs or dicts with a `kind`, the
@@ -581,10 +660,10 @@ pub fn faces(source: &str, cards: Vec<Card>) -> Faces {
         }
     };
     out.kinds = page_kinds(&manifest);
-    if out.kinds.is_empty() || !cards.iter().any(|c| out.kinds.iter().any(|k| k.kind == c.kind)) {
+    if manifest.widgets.is_empty() && !cards.iter().any(|c| out.kinds.iter().any(|k| k.kind == c.kind)) {
         return out;
     }
-    let mut vm = match crate::compile_page_for_dispatch(source) {
+    let mut vm = match crate::compile_page_for_dispatch(&widget_source(source, &manifest)) {
         Ok(vm) => vm,
         Err(e) => {
             out.fault = Some(e);
@@ -598,6 +677,24 @@ pub fn faces(source: &str, cards: Vec<Card>) -> Faces {
         return out;
     }
     for c in &cards {
+        let mut views = Vec::new();
+        for (i, w) in manifest.widgets.iter().enumerate().filter(|(_, w)| w.owns(c)) {
+            let Some(f) = vm.root().function(&format!("__widget{i}")).cloned() else { continue };
+            vm.set_op_budget(crate::CHECK_OP_BUDGET);
+            match vm.call_function::<Inspected, ()>(&f, (c.clone(), PageEv::default(), false), |_| ()) {
+                Ok((Inspected(v), ())) => {
+                    let mut node = widget_tree(crate::inspect_json(&v), &format!("ui:{i}"));
+                    if let Some(kind) = &w.kind { node["cls"] = kind.clone().into(); }
+                    views.push(node);
+                }
+                Err(e) => out.fault = Some(crate::headline(&format!("{e:?}"))),
+            }
+            take_ops(&vm);
+        }
+        if !views.is_empty() {
+            out.trees.insert(c.id.clone(), serde_json::json!({"el":"vstack", "kids":views, "widget":true}));
+            continue;
+        }
         let Some(k) = out.kinds.iter().find(|k| k.kind == c.kind) else { continue };
         let qualified = format!("{}::{}", k.region, k.face);
         let f = if k.region.is_empty() { None } else { vm.root().functions.get(&qualified).cloned() };
@@ -668,10 +765,19 @@ pub fn dispatch(source: &str, cards: Vec<Card>, msg: &Msg) -> Dispatched {
         .into_iter()
         .map(|m| (m.name.clone(), m.region.clone(), m.line))
         .collect();
-    if path.is_empty() {
+    let ev = msg.ev.clone().unwrap_or_else(|| PageEv { kind: msg.name.clone(), ..PageEv::default() });
+    let action = if msg.name == "input" { &ev.key } else { &msg.name };
+    let widget = action.strip_prefix("ui:").and_then(|s| {
+        let (index, path) = s.split_once('/').unwrap_or((s, ""));
+        let i = index.parse::<usize>().ok()?;
+        let w = manifest.widgets.get(i)?;
+        let card = cards.iter().find(|c| c.id == msg.target && w.owns(c))?;
+        Some((i, path.to_owned(), card.clone()))
+    });
+    if path.is_empty() && widget.is_none() {
         return out;
     }
-    let mut vm = match crate::compile_page_for_dispatch(source) {
+    let mut vm = match crate::compile_page_for_dispatch(&widget_source(source, &manifest)) {
         Ok(vm) => vm,
         Err(e) => {
             out.fault = Some(e);
@@ -686,7 +792,43 @@ pub fn dispatch(source: &str, cards: Vec<Card>, msg: &Msg) -> Dispatched {
     }
     // The top level's own writes are not the message's: drop them.
     take_ops(&vm);
-    let ev = msg.ev.clone().unwrap_or_else(|| PageEv { kind: msg.name.clone(), ..PageEv::default() });
+    if let Some((i, key, card)) = widget {
+        let w = &manifest.widgets[i];
+        if w.canvas {
+            let binding = w.binding.as_deref().unwrap_or_default();
+            let name = format!("__edit{i}");
+            if let Some(f) = vm.root().function(&name).cloned() {
+                vm.set_op_budget(crate::CHECK_OP_BUDGET);
+                let units = crate::field_units(&mut vm, binding);
+                let result = vm.call_function::<Inspected, ()>(&f, (PageEv { key, ..ev },), |_| ())
+                    .map_err(|e| crate::headline(&format!("{e:?}")))
+                    .and_then(|(Inspected(v), ())| {
+                        let (span, literal) = crate::let_rhs(source, binding).ok_or("missing binding")?;
+                        crate::respond_out(binding, &source[span.0..span.1], span, literal, false, &v, &units)
+                    });
+                match result {
+                    Ok(next) => if let Some(((a, b), _)) = crate::let_rhs(&card.text, binding) {
+                        out.ops.push(serde_json::json!({"op":"splice", "card":card.id,
+                            "pos":card.text[..a].encode_utf16().count(),
+                            "del":card.text[a..b].encode_utf16().count(), "text":next.text}));
+                    },
+                    Err(e) => out.fault = Some(e),
+                }
+                out.handled = name;
+            }
+            return out;
+        }
+        let name = format!("__widget{i}");
+        if let Some(f) = vm.root().function(&name).cloned() {
+            vm.set_op_budget(crate::CHECK_OP_BUDGET);
+            if let Err(e) = vm.call_function::<Ignored, ()>(&f, (card, PageEv { key, ..ev }, true), |_| ()) {
+                out.fault = Some(crate::headline(&format!("{e:?}")));
+            }
+            out.handled = name;
+            out.ops = take_ops(&vm);
+        }
+        return out;
+    }
     for (fname, region, line) in path {
         // Since C2 a kit's item is `region::name` (the bare key is the
         // page's own); fall back to the bare name for an older program.

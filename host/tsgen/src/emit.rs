@@ -1432,11 +1432,23 @@ impl<'a> Gen<'a> {
             _ => &a.left,
         };
         let try_body = self.stmt_block(left);
-        let (catch_head, catch_body) = match a.handler.kind() {
+        let (catch_head, catch_body) = self.absolve_handler(a, false);
+        let mut out = vec!["try {".into()];
+        out.extend(indent(try_body));
+        out.push(catch_head);
+        out.extend(indent(catch_body));
+        out.push("}".into());
+        out
+    }
+
+    // Both forms execute the handler in the catch block. An expression
+    // also needs the handler's result as the value of the enclosing IIFE.
+    fn absolve_handler(&mut self, a: &parse::Absolve, value: bool) -> (String, Vec<String>) {
+        match a.handler.kind() {
             ExprKind::Closure(c) => {
                 self.push_scope();
                 let bind = c.parameters.first().and_then(|p| p.left.as_ident()).map(|id| self.declare(id, Ty::Json));
-                let body = self.stmt_block(&c.body);
+                let body = if value { self.tail(&c.body) } else { self.stmt_block(&c.body) };
                 self.pop_scope();
                 let head = match bind {
                     Some(b) if b != "_" => format!("}} catch ({b}) {{"),
@@ -1444,15 +1456,10 @@ impl<'a> Gen<'a> {
                 };
                 (head, body)
             }
+            _ if value => ("} catch {".into(), self.tail(&a.handler)),
             ExprKind::Block(_) => ("} catch {".into(), self.stmt_block(&a.handler)),
             _ => ("} catch {".into(), vec![format!("void {};", self.expr(&a.handler))]),
-        };
-        let mut out = vec!["try {".into()];
-        out.extend(indent(try_body));
-        out.push(catch_head);
-        out.extend(indent(catch_body));
-        out.push("}".into());
-        out
+        }
     }
 
     fn stmt_while(&mut self, w: &parse::While, at: usize) -> Vec<String> {
@@ -1656,8 +1663,9 @@ impl<'a> Gen<'a> {
             ExprKind::Propagate(p) => self.ex(&p.expr),
             ExprKind::Absolve(a) => {
                 let left = self.expr(&a.left);
-                let handler = self.expr(&a.handler);
-                (format!("(() => {{ try {{ return {left}; }} catch {{ return {handler}; }} }})()"), P_POSTFIX)
+                let (head, body) = self.absolve_handler(a, true);
+                let handler = body.join("\n");
+                (format!("(() => {{ try {{ return {left}; {head}\n{handler}\n}} }})()"), P_POSTFIX)
             }
             ExprKind::FString(f) => {
                 let mut text = String::new();

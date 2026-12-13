@@ -5423,10 +5423,8 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failed_append_keeps_its_ops_for_the_next_save() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("lit-fail-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("page.loro");
@@ -5434,9 +5432,16 @@ mod tests {
         page.save_file(&path).unwrap();
         page.splice_source(page.source_len().unwrap(), 0, "\n// lost?\n")
             .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root can write a read-only file. A directory refuses an append
+        // even for root. Restore the original snapshot before retrying.
+        let original = dir.join("original");
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let saved = page.saved_vv.clone();
         assert!(page.save_file(&path).is_err());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(page.saved_vv, saved);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&original, &path).unwrap();
         page.save_file(&path).unwrap();
         assert!(Page::load_file(&path)
             .unwrap()

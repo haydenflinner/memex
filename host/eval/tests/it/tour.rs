@@ -22,10 +22,16 @@ fn tour_programs_compile_run_and_check() {
         "expected the tour's step programs, found {}",
         progs.len()
     );
+    let mut games = 0;
     for (i, src) in progs.iter().enumerate() {
         let report = run_source(src);
         assert!(report.ok(), "tour block {i}: {}", report.summary());
 
+        // The introductory overlap example finishes after its checks.
+        if !src.contains("game::yield_frame()") {
+            continue;
+        }
+        games += 1;
         let mut g = Game::compile(src).unwrap_or_else(|e| panic!("tour block {i}: {e}"));
         let held = Input {
             held: vec![Key::ArrowRight],
@@ -38,4 +44,5 @@ fn tour_programs_compile_run_and_check() {
         }
         assert!(!g.finished, "tour block {i} ended early");
     }
+    assert!(games >= 3, "expected three interactive examples");
 }

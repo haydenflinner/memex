@@ -156,7 +156,7 @@
                     <div class="dp-templates">
                         {#each TEMPLATES as t (t.id)}
                             <button class="dp-tpl-card" onclick={() => void m.createTemplate(t)}>
-                                <span class="dp-tpl-desk">{t.desk}</span>
+                                <span class="dp-tpl-desk">{t.desk === 'ide' ? 'IDE' : t.desk}</span>
                                 <span class="dp-tpl-name">{t.name}</span>
                                 <span class="dp-tpl-desc">{t.desc}</span>
                             </button>

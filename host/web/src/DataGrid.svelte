@@ -215,6 +215,7 @@
         cursor: default;
         user-select: none;
     }
+    .datagrid:not(.store) .datatab td { height: 36px; }
     .datatab td {
         position: relative;
         padding: 1px 10px 1px 8px;

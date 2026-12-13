@@ -181,7 +181,7 @@ fn lit_cells(src: &str) -> String {
     let mut in_code = false;
     for line in src.split('\n') {
         let t = line.trim_end();
-        if !in_code && t == "```lina" || line.trim() == "```lina" {
+        if !in_code && t == "```lina" {
             in_code = true;
             buf.clear();
         } else if in_code && t == "```" {
@@ -198,26 +198,33 @@ fn lit_cells(src: &str) -> String {
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
+        if path.is_symlink() || path.file_name().unwrap().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if path.is_dir() && path.ends_with("node_modules") {
+            continue;
+        }
         if path.is_dir() {
             walk(&path, out);
-        } else if path.extension().is_some_and(|e| e == "mimas" || e == "lit") {
+        } else if path.extension().is_some_and(|e| e == "lina" || e == "memex") {
             out.push(path);
         }
     }
 }
 
-/// Every bundled page, with `use "name";` includes spliced in the way the web
-/// host's `compileSourceFor` does (`splice_includes`); a name resolves to the
-/// `.mimas` file of that stem anywhere under `web/`.
+/// Read the bundled lessons and games with their includes. Keep executable
+/// build scripts, browser drivers and generated app modules out of the VM.
 fn corpus() -> Vec<(String, String)> {
     let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../web"));
     let mut paths = Vec::new();
-    walk(root, &mut paths);
+    for book in ["evalworld", "games", "lessons"] {
+        walk(&root.join(book), &mut paths);
+    }
     paths.sort();
 
     let mut by_stem: HashMap<String, String> = HashMap::new();
     for path in &paths {
-        if path.extension().is_some_and(|e| e == "mimas") {
+        if path.extension().is_some_and(|e| e == "lina") {
             let stem = path.file_stem().unwrap().to_string_lossy().to_lowercase();
             by_stem
                 .entry(stem)
@@ -234,7 +241,7 @@ fn corpus() -> Vec<(String, String)> {
                 .to_string_lossy()
                 .to_string();
             let text = std::fs::read_to_string(path).unwrap();
-            let own = if path.extension().is_some_and(|e| e == "lit") {
+            let own = if path.extension().is_some_and(|e| e == "memex") {
                 lit_cells(&text)
             } else {
                 text
@@ -264,6 +271,26 @@ struct Hit {
 
 #[test]
 fn mangled_pages_error_not_panic() {
+    // A page can call sys::exit even with code zero. Require the worker
+    // to reach the end of the sweep before accepting a successful exit.
+    const DONE: &str = "fuzz worker completed";
+    const WORKER: &str = "LINA_FUZZ_WORKER";
+    if std::env::var_os(WORKER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "panic_fuzz::mangled_pages_error_not_panic", "--nocapture"])
+            .env(WORKER, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        eprint!("{log}");
+        assert!(
+            output.status.success() && log.lines().any(|line| line == DONE),
+            "fuzz worker stopped early ({})\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
     install_quiet_hook();
     let cases: usize = std::env::var("LINA_FUZZ_CASES").or_else(|_| std::env::var("MIMAS_FUZZ_CASES"))
         .ok()
@@ -322,6 +349,7 @@ fn mangled_pages_error_not_panic() {
         picked.push(Page { name, src, toks });
     }
 
+    assert!(total > 0, "no mutations for filter {only:?}");
     // Phase 2, parallel: mangle, then compile+run each source. `attempt`
     // catches panics itself and the hook stashes them thread-locally,
     // so workers can't cross-talk; hits come back in work order.
@@ -356,7 +384,7 @@ fn mangled_pages_error_not_panic() {
         .collect();
     eprintln!(
         "\nfuzz: {} pages × {cases} cases = {total} mutations, {} panic(s) ({} known, {} new)",
-        pages.len(),
+        picked.len(),
         hits.len(),
         hits.len() - new.len(),
         new.len()
@@ -373,4 +401,5 @@ fn mangled_pages_error_not_panic() {
             first.src
         );
     }
+    eprintln!("{DONE}");
 }

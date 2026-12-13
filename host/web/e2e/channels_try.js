@@ -90,7 +90,7 @@ try {
         __lit.annos.pushPoint(10, 10, 0.5, 1);
         __lit.annos.pushPoint(20, 15, 0.5, 2);
         __lit.annos.pushPoint(30, 10, 0.5, 3);
-        __lit.annos.endStroke(${js(roster)})`, true);
+        __lit.annos.endStroke(${js(roster)}, [])`, true);
     ok('a stroke records on my layer', (await A.eval(`__lit.annos.mine(${js(roster)}).length`, true)) === 1);
     ok('…without touching the doc', (await A.eval(`__lit.doc.strokes().length`, true)) === docStrokes0);
 

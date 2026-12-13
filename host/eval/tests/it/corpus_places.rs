@@ -26,7 +26,7 @@ fn distances() -> bool {
     let distances: [int] = [];
     for ci in 0 .. 2 {
         let history: [S] = [];
-        for s in trace_steps(ci) { history.push(s); }
+        for s in trace(ci) { history.push(s); }
         let last = history[history.len() - 1];
         let r = last.dp.len() - 1;
         let c = last.dp[r].len() - 1;
@@ -50,18 +50,17 @@ fn frontier_place_removal_keeps_bfs_dfs_and_shortest_path() {
         r#"
 use "dsa-graph";
 fn visited(front: bool) -> [int] {
-    let parents = [-1 for _ in 8];
     let order: [int] = [];
-    for s in walk(front, parents) { order = s.order; }
+    for s in trace(if front { 0 } else { 1 }) { order = s.order; }
     order
 }
 fn shortest() -> [int] {
     let path: [int] = [];
-    for s in trace_steps(2) { path = s.path; }
+    for s in trace(2) { path = s.path; }
     path
 }
 check visited(true) == [0, 1, 2, 3, 4, 5, 6, 7]
-check visited(false) == [0, 2, 6, 5, 7, 4, 1, 3]
+check visited(false) == [0, 1, 3, 4, 7, 5, 2, 6]
 check shortest() == [0, 1, 4, 7]
 "#,
     ));

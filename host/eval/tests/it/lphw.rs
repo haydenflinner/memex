@@ -40,7 +40,7 @@ fn cards(src: &str) -> Vec<Card> {
     let mut in_fence: Option<Kind> = None;
     for line in src.split('\n') {
         let t = line.trim_end();
-        if in_fence.is_none() && (t == "```lina" || line.trim() == "```lina" || t == "```data" || t == "```shell") {
+        if in_fence.is_none() && matches!(t, "```lina" | "```data" | "```shell") {
             let text = buf.join("\n").trim().to_string();
             if !text.is_empty() {
                 out.push(Card {
@@ -84,7 +84,7 @@ fn lphw_chapters_compile_and_typeset() {
     let mut paths: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "lit"))
+        .filter(|p| p.extension().is_some_and(|e| e == "memex"))
         .collect();
     paths.sort();
     assert!(
