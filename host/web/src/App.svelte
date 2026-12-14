@@ -225,7 +225,8 @@
     import { textLayer } from './app/textlayer';
     import { isComicKind } from './comic';
     import { scanBacklinks, pageLinks } from './app/backlinks';
-    import { followDest, onKeyDown, onKeyUp, releaseGameKeys } from './app/keyboard';
+    import { onKeyDown, onKeyUp, releaseGameKeys } from './app/keyboard';
+    import { followDest } from './app/plan9ux';
     import { dialogFocus, tabArrows } from './app/dialogfocus';
     import { kindActive, kindKey, kindLabel, kindPress, kindPressable } from './app/kindkeys';
     import { readingOrder, typstBlocks } from './a11y';
@@ -1099,7 +1100,7 @@
                                         if (!plainClick(e)) return;
                                         e.preventDefault();
                                         if (performance.now() - gest.pinchStamp < 500) return;
-                                        void openPageNamed(l.dest.slice(9));
+                                        followDest(l.dest);
                                     }}
                                 ></a>
                             {:else}
@@ -1171,7 +1172,7 @@
                                         if (!plainClick(e)) return;
                                         e.preventDefault();
                                         if (performance.now() - gest.pinchStamp < 500) return;
-                                        void openPageNamed(l.dest.slice(9));
+                                        followDest(l.dest);
                                     }}
                                 ></a>
                             {:else}
@@ -2811,7 +2812,7 @@
                                         onclick={(e) => {
                                             if (!plainClick(e)) return;
                                             e.preventDefault();
-                                            void openPageNamed(l.dest.slice(9));
+                                            followDest(l.dest);
                                         }}
                                     ></a>
                                 {:else}
