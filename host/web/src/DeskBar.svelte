@@ -2,7 +2,9 @@
     // DeskBar — unified calm top header bar over `host/web/memex/ui/deskbar.svelte.lina`.
     // Replaces duplicate Read/Edit headers with a single persistent bar:
     // Top-left: Vannevar Home mark + Inline editable Page Title + Shelf pill + Saved status.
-    // Top-right: Desk switcher + unified Read | Edit segmented pill + Share/QR + Settings.
+    // Top-right: Desk switcher + Read | Annotate | Edit segmented pill + Share/QR + Settings.
+    // Chips that do not apply to the open page stay away (sprite lens, sharing layers).
+    // r[impl app.mode.three] r[impl app.chrome.contextual]
     import { APP_NAME } from './brand.ts';
     import { app } from './app/state/app.svelte';
     import { ui } from './app/state/ui.svelte';
@@ -14,7 +16,7 @@
     import { mobilePlay } from './app/gamestart';
     import { toggleGameFullscreen } from './app/gameconsole';
     import { runCommand } from './app/commands';
-    import { enterEdit, enterRead } from './app/readmode';
+    import { enterAnnotate, enterEdit, enterRead } from './app/readmode';
     import { enterPresent } from './app/presentmode';
     import { doUndo, doRedo } from './app/undo';
     import QuickdialDock from './QuickdialDock.gen.svelte';
@@ -266,7 +268,8 @@
 
         <span class="db-div" aria-hidden="true"></span>
 
-        <!-- ONE unified Read | Edit segmented pill (eliminates duplicate Eye + Read button) -->
+        <!-- ONE mode control: Read | Annotate | Edit. Annotate draws on the reader's own
+             notes layer, so it is there on every page; Edit only where this device can write. -->
         <div
             class="db-seg db-mode-seg"
             role="radiogroup"
@@ -278,11 +281,21 @@
                 class="db-seg-btn readbtn"
                 role="radio"
                 data-mode="read"
-                aria-checked={ui.readMode}
-                tabindex={ui.readMode ? 0 : -1}
-                title="Read mode"
+                aria-checked={ui.readMode && !ui.annotate}
+                tabindex={ui.readMode && !ui.annotate ? 0 : -1}
+                title="Read: look at the page. Nothing changes."
                 onclick={() => enterRead()}
             >Read</button>
+            <button
+                class="db-seg-btn annobtn"
+                role="radio"
+                data-mode="annotate"
+                data-testid="mode-annotate"
+                aria-checked={ui.annotate}
+                tabindex={ui.annotate ? 0 : -1}
+                title="Annotate: draw your own notes on top. The page itself does not change."
+                onclick={() => enterAnnotate()}
+            >Annotate</button>
             {#if m.canEdit}
                 <button
                     class="db-seg-btn rb edit"
@@ -291,7 +304,7 @@
                     aria-checked={!ui.readMode}
                     tabindex={!ui.readMode ? 0 : -1}
                     aria-label="Edit"
-                    title="Edit mode"
+                    title="Edit: change the page itself."
                     onclick={() => enterEdit()}
                 >Edit</button>
             {/if}
@@ -329,8 +342,8 @@
             onclick={() => (deskmode.settingsOpen ? deskmode.closeSettings() : deskmode.openSettings())}
         >
             <svg viewBox="0 0 16 16" aria-hidden="true">
-                <circle cx="8" cy="8" r="2.3" />
-                <path d="M8 1.8 V3.4 M8 12.6 V14.2 M1.8 8 H3.4 M12.6 8 H14.2 M3.6 3.6 L4.8 4.8 M11.2 11.2 L12.4 12.4 M12.4 3.6 L11.2 4.8 M4.8 11.2 L3.6 12.4" />
+                <circle cx="8" cy="8" r="2.1" />
+                <path d="M6.88 3.33 L7.16 1.76 L8.84 1.76 L9.12 3.33 L10.51 3.91 L11.82 2.99 L13.01 4.18 L12.09 5.49 L12.67 6.88 L14.24 7.16 L14.24 8.84 L12.67 9.12 L12.09 10.51 L13.01 11.82 L11.82 13.01 L10.51 12.09 L9.12 12.67 L8.84 14.24 L7.16 14.24 L6.88 12.67 L5.49 12.09 L4.18 13.01 L2.99 11.82 L3.91 10.51 L3.33 9.12 L1.76 8.84 L1.76 7.16 L3.33 6.88 L3.91 5.49 L2.99 4.18 L4.18 2.99 L5.49 3.91 Z" />
             </svg>
         </button>
 
@@ -721,6 +734,13 @@
         box-shadow: none;
     }
 
+    /* Annotate reads as a lighter act than Edit: a tint, not a fill. */
+    .db-mode-seg .db-seg-btn.annobtn[aria-checked='true'] {
+        background: color-mix(in srgb, var(--accent) 14%, var(--panel2));
+        color: var(--accent);
+        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 34%, transparent);
+    }
+
     .deskbar.studio-dark .db-seg-btn {
         color: #a9b2c3;
     }
@@ -738,6 +758,12 @@
     .deskbar.studio-dark .db-mode-seg .db-seg-btn.edit[aria-checked='true'] {
         background: var(--bloom, #f385d1);
         color: #170712;
+    }
+
+    .deskbar.studio-dark .db-mode-seg .db-seg-btn.annobtn[aria-checked='true'] {
+        background: rgba(243, 133, 209, 0.18);
+        color: var(--bloom, #f385d1);
+        box-shadow: inset 0 0 0 1px rgba(243, 133, 209, 0.42);
     }
 
     .db-div {
@@ -990,8 +1016,15 @@
             flex-wrap: wrap;
             justify-content: space-between;
         }
-        .db-mode-seg .db-seg-btn[aria-checked="true"],
         .db-right :global(.anno-mode) { display: none; }
+        /* r[impl app.chrome.contextual] Three mode words, the desk, a
+           lens chip, History, Share and Settings must fit one 390 px row
+           on a game page. The words stay; the padding goes. */
+        .db-right { gap: 1px; }
+        .db-mode-seg { gap: 0; }
+        .db-mode-seg .db-seg-btn { padding: 0 4px; font-size: 12px; }
+        .db-right > .db-pill { padding: 0 5px; }
+        .db-right > .db-icon { width: 28px; }
         .db-desk-mobile .db-pill { gap: 1px; }
         .db-left .db-pill { padding: 0 5px; }
         .db-desk-mobile .db-pill { padding: 0 4px; }
