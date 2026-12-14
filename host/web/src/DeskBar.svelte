@@ -132,6 +132,17 @@
                 </svg>
                 <span>{m.copyFirst ? 'Make a copy that is yours' : m.privacyLabel}</span>
             </button>
+            {#if m.guestRole}
+                <!-- r[impl app.share.role-badge] -->
+                <span
+                    class="db-role"
+                    data-testid="page-role"
+                    data-role={m.guestRole}
+                    title={m.guestRole === 'view'
+                        ? 'You can view this page and add your own notes with Annotate. You cannot change it. Make a copy to edit.'
+                        : 'You can edit this page. People on it see your changes at once.'}
+                >{m.guestRole === 'view' ? 'View only' : 'Can edit'}</span>
+            {/if}
             {#if ui.editLocked}
                 <span class="db-anno-note" data-testid="anno-stay-note">Your marks stay on this device</span>
             {/if}
@@ -603,8 +614,45 @@
         padding: 0 4px;
     }
 
+    .db-role {
+        display: inline-flex;
+        align-items: center;
+        height: 22px;
+        padding: 0 8px;
+        border-radius: 999px;
+        font-size: 11.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        flex: none;
+        color: var(--dim);
+        background: var(--input);
+        border: 1px solid var(--border2);
+    }
+
+    .db-role[data-role='edit'] {
+        color: var(--ok);
+        border-color: color-mix(in srgb, var(--ok) 32%, var(--border2));
+        background: color-mix(in srgb, var(--ok) 8%, var(--panel));
+    }
+
+    .deskbar.studio-dark .db-role {
+        color: #c6cedd;
+        background: #232833;
+        border-color: #3a4152;
+    }
+
     .deskbar.studio-dark .db-anno-note {
         color: #9da6b8;
+    }
+
+    /* With the role badge and the copy pill in the row, the note has no
+       room below this width and the row cut it to "Your marks s". The
+       notes bar and the Private chip say the same thing, so the note
+       goes and the badge stays. */
+    @media (max-width: 1440px) {
+        .db-role + .db-anno-note {
+            display: none;
+        }
     }
 
     .db-privacy {

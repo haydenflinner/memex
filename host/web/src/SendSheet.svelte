@@ -223,7 +223,7 @@
                         <button class="act agentkey-go" data-testid="sendsheet-connect-agent" onclick={() => deskmode.openKeycards()}><UiIcon name="robot" /> Connect an agent (keycard)</button>
                     </div>
                     <div class="row">
-                        <button class="act agentinvite-go" disabled={m.agentBusy} onclick={() => void m.inviteAgent()}><UiIcon name="robot" /> {m.agentText ? 'Copy agent invite again' : m.agentBusy ? 'Minting…' : 'One-use live invite to this page'}</button>
+                        <button class="act agentinvite-go" disabled={m.agentBusy} onclick={() => void m.inviteAgent()}><UiIcon name="robot" /> {m.agentText ? 'Copy agent invite again' : m.agentBusy ? 'Minting…' : 'Invite an AI agent to this page for one use'}</button>
                         {#if m.agentLink}<button class="ghost agentinvite-revoke" title="revoke this invite and remove the agent that used it" onclick={() => void m.revokeAgent()}>revoke</button>{/if}
                     </div>
                     {#if m.agentText}
