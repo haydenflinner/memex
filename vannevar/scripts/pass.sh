@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # pass.sh: one pass of the loop over the vannevar book.
 #
 # It pushes every leaf that `sync.mjs stale` names, checks every leaf,
