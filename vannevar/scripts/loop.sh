@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # loop.sh VERB [leaf ...]
 #
 # Run `sync.mjs VERB` (push, pull, check or links) one leaf at a time.

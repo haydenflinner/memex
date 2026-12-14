@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # Deploy script for vannevar.tech.
 # Builds the Astro site (npm run build, ./dist) into ./deploy/.
