@@ -5,7 +5,7 @@
         OperatorDialerModel,
         type OperatorDialerProps,
     } from './operator0.gen.svelte';
-    import type { OperatorMode } from './operator0.gen';
+    import { callBadge, type OperatorMode } from './operator0.gen';
 
     let props: OperatorDialerProps = $props();
     const m = new OperatorDialerModel(() => props);
@@ -54,10 +54,11 @@
             m.phase = 'live_group';
             m.statusLine = operator0.liveCallStatus || `In Group Call on #${operator0.liveCallExt || m.activeExt}`;
             m.startCallClock();
-        } else if (lp === 'ringing' && m.phase === 'idle') {
+        } else if (lp === 'ringing' && (m.phase === 'idle' || m.phase === 'calling')) {
+            // A device of the callee acknowledged the ring.
             m.phase = 'ringing';
             m.statusLine = operator0.liveCallStatus;
-        } else if (lp === 'idle' && (m.phase === 'ringing' || m.phase === 'live_direct' || m.phase === 'live_group')) {
+        } else if (lp === 'idle' && (m.phase === 'calling' || m.phase === 'ringing' || m.phase === 'live_direct' || m.phase === 'live_group')) {
             if (operator0.lastDeclineToVoicemail) {
                 operator0.lastDeclineToVoicemail = false;
                 m.openVoicemailComposer();
@@ -537,7 +538,7 @@
                 </section>
 
                 <!-- Active Call / Voicemail / Keypad Panel -->
-                {#if m.phase === 'ringing' || m.phase === 'live_direct' || m.phase === 'live_group' || m.phase === 'connecting'}
+                {#if m.phase === 'calling' || m.phase === 'ringing' || m.phase === 'live_direct' || m.phase === 'live_group' || m.phase === 'connecting'}
                     <section class="op0-incall" data-testid="operator0-active-call" data-phase={m.phase}>
                         <div class="op0-incall-badge" data-testid="operator0-incall-badge">
                             {#if m.phase === 'live_group'}
@@ -545,7 +546,7 @@
                             {:else if m.phase === 'live_direct'}
                                 Connected · Encrypted WebRTC Audio
                             {:else}
-                                Ringing {isOpZero ? 'the Operator' : `#${m.activeExt}`}…
+                                {callBadge(m.phase, m.activeExt)}
                             {/if}
                         </div>
                         <div class="op0-incall-clock">{m.formatClock(m.callElapsedSec)}</div>
@@ -621,6 +622,9 @@
                                 <h2>Leave a Voicemail</h2>
                                 <span class="op0-vm-limit">Max {m.formatClock(operator0.config.maxVoicemailSec)}</span>
                             </div>
+                            {#if m.statusLine}
+                                <p class="op0-footnote" role="status" data-testid="operator0-vm-status">{m.statusLine}</p>
+                            {/if}
 
                             <label class="op0-field">
                                 <span>Who's calling? <em class="op0-opt">(optional)</em></span>
@@ -843,6 +847,21 @@
                             </button>
                         {/if}
                     </div>
+
+                    {#if isOpZero && operator0.isAdmin && !m.activeDir}
+                        <div class="op0-section" data-testid="operator0-publish-line">
+                            <h3>No Operator line on this network yet</h3>
+                            <p class="op0-empty">This device holds the keeper's own person. Publish #0 so that callers reach it.</p>
+                            <div class="op0-btn-row">
+                                <button type="button" class="op0-primary" data-testid="operator0-publish-line-btn" onclick={() => void m.ownerPublishOperatorLine()}>
+                                    Publish the Operator line
+                                </button>
+                            </div>
+                            {#if m.ownerStatus}
+                                <p class="op0-owner-status" role="status">{m.ownerStatus}</p>
+                            {/if}
+                        </div>
+                    {/if}
 
                     {#if !canManageActiveExt && operator0.myNumbers.length > 0}
                         <div class="op0-switch-owned">
