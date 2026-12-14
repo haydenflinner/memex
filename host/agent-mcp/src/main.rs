@@ -8,6 +8,7 @@
 //! tool calls to the bound bridge's /agent/issue and promotes to the
 //! bridge when the holder dies — agent-mcp.ts's tryBind/proxy split.
 
+use literate_agent_mcp::auth::{Auth, KEY_ENV};
 use literate_agent_mcp::inspect::get_json;
 use literate_agent_mcp::mcp::{self, Mcp};
 use literate_agent_mcp::state::Bridge;
@@ -23,16 +24,24 @@ fn arg(flag: &str) -> Option<String> {
 /// exits 2: any flag this binary does not know must not fall through to
 /// a server on 4311, the production pin port.
 // r[impl app.agent-mcp.help]
-const USAGE: &str = "usage: literate-agent-mcp [--port N]
+const USAGE: &str = "usage: literate-agent-mcp [--port N] [--dev-no-auth]
 
 The live-app agent bridge. It serves the /agent HTTP surface on
 127.0.0.1:N and speaks MCP (JSON-RPC, one message per line) on stdio.
 The app attaches from http://localhost:5173/?agent=N.
 
-  --port N    port to serve (default: $NINA_AGENT_PORT, else 4311, the
-              production pin; use 0 for a free port, a test bridge
-              must not meet another checkout's bridge)
-  -h, --help  print this and exit
+  --port N       port to serve (default: $NINA_AGENT_PORT, else 4311, the
+                 production pin; use 0 for a free port, a test bridge
+                 must not meet another checkout's bridge)
+  --dev-no-auth  serve without keycards: local development and tests
+                 only (the same as MEMEX_DEV_NO_AUTH=1)
+  -h, --help     print this and exit
+
+Every caller shows a keycard, minted with `tools/memex key mint`. An
+MCP client sets MEMEX_KEY in this process's environment. An HTTP caller
+sends `authorization: Bearer <key>`. The bridge verifies the key against
+$MEMEX_KEYCARDS_DIR (default ~/.memex/keycards) and refuses an op the
+key's scope or powers do not cover.
 
 A second instance on a held port becomes a stdio proxy: it forwards
 tool calls to the bound bridge's /agent/issue and takes the port over
@@ -50,6 +59,7 @@ fn usage_exit(argv: &[String]) -> Option<i32> {
                 return Some(0);
             }
             "--port" => i += 2,
+            "--dev-no-auth" => i += 1,
             other => {
                 eprintln!("literate-agent-mcp: unknown argument {other:?}\n\n{USAGE}");
                 return Some(2);
@@ -79,6 +89,8 @@ async fn main() {
         .or_else(|| std::env::var("NINA_AGENT_PORT").ok())
         .and_then(|s| s.parse().ok())
         .unwrap_or(literate_agent_mcp::DEFAULT_PORT);
+    let auth = Auth::from_env(argv.iter().any(|a| a == "--dev-no-auth"));
+    let key = std::env::var(KEY_ENV).ok();
 
     match try_bind(port).await {
         Some(listener) => {
@@ -92,9 +104,9 @@ async fn main() {
             // bridge under nohup (the society bodies) serves the port
             // after stdin's EOF. Exiting on EOF would kill the body.
             let bridge = Bridge::new(port);
-            let mcp = Arc::new(Mcp::new(Some(bridge.clone()), port));
+            let mcp = Arc::new(Mcp::new(Some(bridge.clone()), port, auth.clone(), key));
             tokio::spawn(mcp::run(mcp));
-            if let Err(e) = literate_agent_mcp::serve(listener, bridge).await {
+            if let Err(e) = literate_agent_mcp::serve(listener, bridge, auth).await {
                 eprintln!("[agent-mcp] serve: {e}");
             }
         }
@@ -106,7 +118,7 @@ async fn main() {
             // Proxy: MCP calls forward over /agent/issue. A dead holder
             // promotes us to the bridge — this loop watches for it, and
             // issue_op promotes on a refused conn itself.
-            let mcp = Arc::new(Mcp::new(None, port));
+            let mcp = Arc::new(Mcp::new(None, port, auth, key));
             {
                 let mcp = mcp.clone();
                 tokio::spawn(async move {

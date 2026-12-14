@@ -34,8 +34,13 @@ function bridgeBinary() {
 /// `[agent-mcp] :N bound` line (pass port 0 for a free one), and rejects
 /// when this instance became a stdio proxy to another checkout's bridge
 /// on a fixed port: that bridge would answer for a different app.
-export function spawnBridge(port, { timeoutMs = 60_000 } = {}) {
-    const proc = spawn(bridgeBinary(), ['--port', String(port)], { stdio: ['pipe', 'pipe', 'pipe'] });
+///
+/// The suites drive a throwaway profile, so the bridge serves without
+/// keycards (`--dev-no-auth`). Pass `keyed: true` for a suite that tests
+/// the keycard gate: that bridge refuses a call without `MEMEX_KEY`.
+export function spawnBridge(port, { timeoutMs = 60_000, keyed = false } = {}) {
+    const args = ['--port', String(port), ...(keyed ? [] : ['--dev-no-auth'])];
+    const proc = spawn(bridgeBinary(), args, { stdio: ['pipe', 'pipe', 'pipe'] });
     const ready = new Promise((resolve, reject) => {
         let err = '';
         const t = setTimeout(() => reject(new Error(`agent bridge did not bind in ${timeoutMs} ms:\n${err}`)), timeoutMs);

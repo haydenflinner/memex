@@ -14,6 +14,7 @@
     import BrushPanel from './BrushPanel.svelte';
     import ColorPick from './ColorPick.svelte';
     import AnnoLayers from './AnnoLayers.svelte';
+    import SpriteLensOverlay from './SpriteLensOverlay.gen.svelte';
     import { StudioDeskModel } from './ui/studiodesk.gen.svelte';
     import { brushPages } from './brushpages.gen.svelte';
 
@@ -45,6 +46,7 @@
         </button>
 
         <AnnoLayers from="studio" />
+        <SpriteLensOverlay mode="chip" from="studio" />
 
         <button
             class="st-tool"

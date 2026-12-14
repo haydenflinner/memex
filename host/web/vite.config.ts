@@ -1,3 +1,5 @@
+import * as eventFs from "node:fs";
+import { eventRoute } from "./src/usereventdev.gen.ts";
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vite';
 import { fileURLToPath } from 'node:url';
@@ -1773,7 +1775,7 @@ export default defineConfig(({ command, mode }) => {
         // wasmGzip must precede cspPlugin — cspPlugin's generateBundle
         // emits `_headers`, which folds in the br headers wasmGzip's
         // generateBundle just produced.
-        plugins: [e2eIdleShutdown, wasmGzServe, ttyBridge, frozenBodies, docsPlugin(command === 'serve'), featuresPlugin(command === 'serve'), buildHealth, alsoPreview(localLibrary), noLibrary, alsoPreview(models404), evalgameServe, alsoPreview(fetchProxy), alsoPreview(pageSnap), alsoPreview(pushProxy), mlxProxy, diffProxy, mapanyProxy, bbWake, diffBuild, wasmFresh, wasmRestart, stylesRebuild, svelteStylesRebuild, tsgenWatch, ...(lit ? [wasmGzip] : []), { name: 'app-brand', transformIndexHtml: (html) => brandIndex(html, brand) }, cspPlugin(csp, base), svelte(), publicSansModels(outDir, brand, process.env.LIT_BRAND !== undefined), ...(lit ? [wasmPreload()] : [])],
+        plugins: [{ name: "user-event", configureServer(server) { server.middlewares.use(eventRoute(eventFs, Buffer)); } }, e2eIdleShutdown, wasmGzServe, ttyBridge, frozenBodies, docsPlugin(command === 'serve'), featuresPlugin(command === 'serve'), buildHealth, alsoPreview(localLibrary), noLibrary, alsoPreview(models404), evalgameServe, alsoPreview(fetchProxy), alsoPreview(pageSnap), alsoPreview(pushProxy), mlxProxy, diffProxy, mapanyProxy, bbWake, diffBuild, wasmFresh, wasmRestart, stylesRebuild, svelteStylesRebuild, tsgenWatch, ...(lit ? [wasmGzip] : []), { name: 'app-brand', transformIndexHtml: (html) => brandIndex(html, brand) }, cspPlugin(csp, base), svelte(), publicSansModels(outDir, brand, process.env.LIT_BRAND !== undefined), ...(lit ? [wasmPreload()] : [])],
         // Worker chunks are a separate build that gets *no* user plugins
         // by default — a `.svelte.ts` module pulled in through a worker
         // (evalworker → wasmload → bootload.svelte) would ship raw

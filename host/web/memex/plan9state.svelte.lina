@@ -1,0 +1,856 @@
+// Plan 9 workspace controller for the live Memex app:
+//   1. Venti + Fossil `page@<hash>` immutable snapshots, `/dump/YYYY/MMDD/<page>`
+//      paths, live card/line diffs, and non-destructive restore (`venti.lina`).
+//   2. Private namespace + union overlay (`bind -b`) sandbox on the active page:
+//      try real card edits on top of a frozen read-only base, inspect live
+//      `ns.diff("/page")`, and `Promote` or `Discard` (`ns9.lina`).
+//   3. `factotum` capability vault boundary: root secret sealed inside closure
+//      memory, exposing only public key fingerprints and scoped, expiring,
+//      monotonically shrinkable, cascade-revocable grants (`factotum.lina`).
+//
+// r[impl ns9.union.settle] r[impl venti.diff-ux] r[impl factotum.boundary] r[impl factotum.perform] r[impl factotum.shrink-revoke]
+
+use "./ns9";
+use "./venti";
+use "./factotum";
+
+#[ts(import, "./app/state/app.svelte")]
+const app: JsAny = null;
+
+#[ts(import, "./app/state/desk.svelte")]
+const desk: JsAny = null;
+
+#[ts(import, "./app/state/ui.svelte")]
+const ui: JsAny = null;
+
+#[ts(import, "./profiles.ts")]
+fn profileLsKey(_p0: str, _p1: str) -> str { "" }
+
+#[ts(import, "./app/sharepage")]
+fn clipboardWrite(_p0: str) -> Promise<bool> { null }
+
+#[ts(import, "./app/cards")]
+fn syncCards() -> () {}
+
+#[ts(import, "./app/layers")]
+fn refreshLayers() -> () {}
+
+#[ts(import, "./app/undo")]
+fn resyncSerial() -> Promise<()> { null }
+
+#[ts(import, "./app/live")]
+fn refreshLive(_p0: JsAny | Undef) -> Promise<()> { null }
+
+#[ts(import, "./cardsize")]
+fn estCardHeight(_p0: str, _p1: str) -> float { 0.0 }
+
+/// Serialized row persisted in `localStorage` per page for Venti snapshots.
+struct StoredSnapRow {
+    hash: str,
+    short_hash: str,
+    dump_path: str,
+    date_ymd: str,
+    cards: [VentiCard],
+}
+
+/// Summary row shown in the Venti Snapshots tab.
+struct VentiSnapView {
+    ref_text: str,
+    hash: str,
+    short_hash: str,
+    dump_path: str,
+    card_count: int,
+    is_current: bool,
+}
+
+/// Summary row shown in the Factotum Vault tab (zero secret material).
+struct VaultGrantView {
+    grant_id: str,
+    parent_id: str,
+    label: str,
+    scope: str,
+    ops_label: str,
+    state_label: str,
+    ttl_label: str,
+    active: bool,
+    revoked: bool,
+}
+
+#[ts(private)]
+fn today_iso() -> str {
+    Date::new().toISOString().slice(0, 10)
+}
+
+#[ts(private)]
+fn now_unix_sec() -> int {
+    (date_now() / 1000).floor()
+}
+
+#[ts(private)]
+fn clean_page_slug(raw: str) -> str {
+    let s = raw.trim();
+    if s == "" {
+        return "untitled";
+    }
+    let parts = s.split("/").map(|p: str| p.trim()).filter(|p: str| p != "" and p != "." and p != "..");
+    if parts.len() == 0 {
+        return "untitled";
+    }
+    parts.join("/").replace(re"/[@\\s\\\\]+/g", "-")
+}
+
+#[ts(private)]
+fn encode_card_entry(kind: str, text: str) -> str {
+    kind + "\n" + text
+}
+
+#[ts(private)]
+fn decode_card_entry(raw: str) -> (str, str) {
+    let cut = raw.split_once("\n");
+    if cut == null {
+        return ("prose", raw);
+    }
+    let pair = cut ?? ("prose", "");
+    (pair.0, pair.1)
+}
+
+#[ts(private)]
+fn fresh_device_vault() -> FactotumVault {
+    // Ephemeral CSPRNG device secret: passed once into `enroll_key` and never
+    // stored anywhere outside `FactotumVault`'s private closure scope.
+    let secret = crypto.randomUUID() + "-" + crypto.randomUUID();
+    factotum_empty().enroll_key("device-vault", secret)
+}
+
+#[ts(private)]
+fn venti_storage_key(page_id: str) -> str {
+    profileLsKey("nina:venti:v1", page_id)
+}
+
+#[ts(private)]
+fn load_venti_archive_for(page_id: str, page_slug: str) -> VentiArchive {
+    if not page_id {
+        return venti_empty();
+    }
+    ({
+        if js_typeof(localStorage) == "undefined" {
+            return venti_empty();
+        }
+        let raw = localStorage.getItem(venti_storage_key(page_id));
+        if not raw {
+            return venti_empty();
+        }
+        let rows: [StoredSnapRow] = js_as(json_parse(raw), "StoredSnapRow[]");
+        let arch = venti_empty();
+        for r in rows {
+            let draft = fossil_new(page_slug, r.cards);
+            let snapped = arch.snap(draft, r.date_ymd);
+            arch = snapped.archive;
+        }
+        return arch;
+    }) absolve |_err| {
+        return venti_empty();
+    }
+}
+
+#[ts(private)]
+fn save_venti_archive_for(page_id: str, arch: VentiArchive) -> () {
+    if not page_id {
+        return;
+    }
+    ({
+        if js_typeof(localStorage) == "undefined" {
+            return;
+        }
+        let rows: [StoredSnapRow] = [];
+        for d in arch.dumps {
+            // Persist primary and numbered dumps in order without duplicating identical paths.
+            let cards_opt = arch.checkout_cards(d.hash);
+            if cards_opt != null {
+                rows.push(StoredSnapRow {
+                    hash: d.hash,
+                    short_hash: d.short_hash,
+                    dump_path: d.path,
+                    date_ymd: d.date_ymd,
+                    cards: cards_opt ?? [],
+                });
+            }
+        }
+        localStorage.setItem(venti_storage_key(page_id), json_stringify(rows));
+    }) absolve |_err| {
+    }
+}
+
+#[ts(private)]
+fn doc_venti_cards() -> [VentiCard] {
+    let cards_src: [JsAny] = if app.doc { app.doc.cards() } else { (app.cards ?? []) };
+    let out: [VentiCard] = [];
+    for c in cards_src {
+        out.push(VentiCard {
+            id: str_of(c.id),
+            kind: str_of(c.kind ?? "prose"),
+            text: str_of(c.text ?? ""),
+        });
+    }
+    out
+}
+
+#[ts(private)]
+fn apply_cards_to_doc(target_cards: [VentiCard]) -> () {
+    let d = app.doc;
+    if not d {
+        return;
+    }
+    let existing: [JsAny] = d.cards();
+    let keep_ids: Set<str> = set_of(target_cards.map(|c: VentiCard| c.id));
+    for cur in existing {
+        let cid = str_of(cur.id);
+        if not keep_ids.has(cid) {
+            d.deleteCard(cid);
+        }
+    }
+    let after_del: [JsAny] = d.cards();
+    let bottom = 48.0;
+    for cur in after_del {
+        let h: float = (cur.h or estCardHeight(str_of(cur.kind), str_of(cur.text)));
+        let b: float = cur.y + h;
+        if b > bottom {
+            bottom = b;
+        }
+    }
+    for tc in target_cards {
+        let cur = js_find(after_del, |x: JsAny| str_of(x.id) == tc.id);
+        if cur {
+            let old_text = str_of(cur.text ?? "");
+            if old_text != tc.text {
+                d.spliceCard(tc.id, 0, old_text.utf16_len(), tc.text);
+            }
+            if str_of(cur.kind ?? "") != tc.kind {
+                d.setCardKind(tc.id, tc.kind);
+            }
+        } else {
+            bottom += 20.0;
+            d.addCard(48, bottom, 680, tc.kind, tc.text);
+            bottom += estCardHeight(tc.kind, tc.text);
+        }
+    }
+    d.dirty();
+    syncCards();
+    refreshLayers();
+    let _ = refreshLive(undefined);
+}
+
+#[ts(class)]
+struct Plan9DeskModel {
+    open: bool,
+    from: str,
+    tab: str,
+    ver: int,
+    notice: str,
+    selectedRef: str,
+    // Overlay sandbox backing state
+    overlayActive: bool,
+    overlayPageId: str,
+    overlayBaseStore: BackingStore,
+    overlayBaseBytes: Bytes?,
+    // Factotum vault state
+    vault: FactotumVault,
+    lastVaultOutput: str,
+    lastVaultOk: bool,
+    // Derived views for Svelte templates
+    canEdit: bool,
+    pageSlug: str,
+    liveHash: str,
+    liveShortHash: str,
+    liveRef: str,
+    snaps: [VentiSnapView],
+    activeDiff: VentiDiffReport?,
+    overlayNs: Namespace,
+    overlayDiffs: [OverlayDiffEntry],
+    mountedPrefixes: [str],
+    vaultFingerprint: str,
+    vaultGrants: [VaultGrantView],
+}
+
+impl Plan9DeskModel {
+    #[ts(field_init, "open")]
+    fn __init_open() -> JsAny { sv_state(false) }
+
+    #[ts(field_init, "from")]
+    fn __init_from() -> JsAny { sv_state("") }
+
+    #[ts(field_init, "tab")]
+    fn __init_tab() -> JsAny { sv_state("venti") }
+
+    #[ts(field_init, "ver")]
+    fn __init_ver() -> JsAny { sv_state(0) }
+
+    #[ts(field_init, "notice")]
+    fn __init_notice() -> JsAny { sv_state("") }
+
+    #[ts(field_init, "selectedRef")]
+    fn __init_selectedRef() -> JsAny { sv_state("") }
+
+    #[ts(field_init, "overlayActive")]
+    fn __init_overlayActive() -> JsAny { sv_state(false) }
+
+    #[ts(field_init, "overlayPageId")]
+    fn __init_overlayPageId() -> JsAny { sv_state("") }
+
+    #[ts(field_init, "overlayBaseStore")]
+    fn __init_overlayBaseStore() -> JsAny { sv_state(empty_store("base-page")) }
+
+    #[ts(field_init, "overlayBaseBytes")]
+    fn __init_overlayBaseBytes() -> JsAny { sv_state(null) }
+
+    #[ts(field_init, "vault")]
+    fn __init_vault() -> JsAny { sv_state(fresh_device_vault()) }
+
+    #[ts(field_init, "lastVaultOutput")]
+    fn __init_lastVaultOutput() -> JsAny { sv_state("") }
+
+    #[ts(field_init, "lastVaultOk")]
+    fn __init_lastVaultOk() -> JsAny { sv_state(true) }
+
+    #[ts(field_init, "canEdit")]
+    fn __init_canEdit() -> JsAny {
+        sv_derived(((not (not app.doc)) and (not app.doc.readOnly)) and (not ui.editLocked))
+    }
+
+    #[ts(field_init, "pageSlug")]
+    fn __init_pageSlug() -> JsAny {
+        sv_derived_by(|| {
+            let _ = self.ver;
+            let raw = str_of(desk.pageName or desk.pageLabelCur or "untitled");
+            clean_page_slug(raw)
+        })
+    }
+
+    #[ts(field_init, "liveHash")]
+    fn __init_liveHash() -> JsAny {
+        sv_derived_by(|| {
+            let _ = self.ver;
+            let _ = app.saveTick;
+            let _ = app.cards;
+            let _ = desk.pageId;
+            venti_page_hash(doc_venti_cards())
+        })
+    }
+
+    #[ts(field_init, "liveShortHash")]
+    fn __init_liveShortHash() -> JsAny {
+        sv_derived(venti_short_hash(self.liveHash))
+    }
+
+    #[ts(field_init, "liveRef")]
+    fn __init_liveRef() -> JsAny {
+        sv_derived(format_venti_ref(self.pageSlug, self.liveHash))
+    }
+
+    #[ts(field_init, "snaps")]
+    fn __init_snaps() -> JsAny {
+        sv_derived_by(|| {
+            let _ = self.ver;
+            let pid = str_of(desk.pageId or (app.doc?.id ?? ""));
+            let slug = self.pageSlug;
+            let cur_h = self.liveHash;
+            let arch = load_venti_archive_for(pid, slug);
+            let out: [VentiSnapView] = [];
+            let i = arch.dumps.len() - 1;
+            while i >= 0 {
+                let d_opt = arch.dumps.get(i);
+                if d_opt != null {
+                    let d = d_opt ?? DumpEntry { path: "", page: "", date_ymd: "", hash: "", short_hash: "" };
+                    let snap_opt = arch.resolve(d.hash);
+                    let cnt = if snap_opt != null {
+                        (snap_opt ?? VentiSnapshot { hash: "", short_hash: "", block_hashes: [], card_ids: [] }).block_hashes.len()
+                    } else {
+                        0
+                    };
+                    out.push(VentiSnapView {
+                        ref_text: format_venti_ref(slug, d.hash),
+                        hash: d.hash,
+                        short_hash: d.short_hash,
+                        dump_path: d.path,
+                        card_count: cnt,
+                        is_current: d.hash == cur_h,
+                    });
+                }
+                i -= 1;
+            }
+            out
+        })
+    }
+
+    #[ts(field_init, "activeDiff")]
+    fn __init_activeDiff() -> JsAny {
+        sv_derived_by(|| {
+            let _ = self.ver;
+            let _ = app.saveTick;
+            let _ = app.cards;
+            let ref_sel = self.selectedRef;
+            if ref_sel == "" {
+                return null;
+            }
+            let pid = str_of(desk.pageId or (app.doc?.id ?? ""));
+            let slug = self.pageSlug;
+            let arch = load_venti_archive_for(pid, slug);
+            let draft = fossil_new(slug, doc_venti_cards());
+            let rep = venti_diff(draft, arch, ref_sel);
+            if rep.found { rep } else { null }
+        })
+    }
+
+    #[ts(field_init, "overlayNs")]
+    fn __init_overlayNs() -> JsAny {
+        sv_derived_by(|| {
+            let _ = self.ver;
+            let _ = app.saveTick;
+            let _ = app.cards;
+            let pid = str_of(desk.pageId or (app.doc?.id ?? ""));
+            let shelf_store = store_from_entries("shelf-ro", [
+                StoreEntry { path: "current", body: self.pageSlug },
+            ]);
+            let tools_store = store_from_entries("tools-ro", [
+                StoreEntry { path: "venti", body: "sha256" },
+                StoreEntry { path: "factotum", body: "hmac-sha256" },
+            ]);
+            if not self.overlayActive or self.overlayPageId != pid {
+                let cur_entries = doc_venti_cards().map(|c: VentiCard| StoreEntry {
+                    path: "cards/" + c.id,
+                    body: encode_card_entry(c.kind, c.text),
+                });
+                let live_base = store_from_entries("base-page", cur_entries);
+                return empty_namespace("page-ns")
+                    .mount("/page", live_base, MountMode::ReadOnly)
+                    .mount("/shelf", shelf_store, MountMode::ReadOnly)
+                    .mount("/tools", tools_store, MountMode::ReadOnly);
+            }
+            // Active union mount: `/page` has `overlayBaseStore` (`ReadOnly`)
+            // beneath `scratch-overlay` (`ReadWrite`, `bind -b`).
+            let ns = empty_namespace("overlay-sandbox")
+                .mount("/page", self.overlayBaseStore, MountMode::ReadOnly)
+                .mount("/shelf", shelf_store, MountMode::ReadOnly)
+                .mount("/tools", tools_store, MountMode::ReadOnly)
+                .bind_before("/page", empty_store("scratch-overlay"), MountMode::ReadWrite);
+            let cur_cards = doc_venti_cards();
+            let cur_paths: Set<str> = set_of(cur_cards.map(|c: VentiCard| "cards/" + c.id));
+            for c in cur_cards {
+                let rel = "cards/" + c.id;
+                let encoded = encode_card_entry(c.kind, c.text);
+                let base_val = store_get(self.overlayBaseStore, rel);
+                if base_val == null or (base_val ?? "") != encoded {
+                    ns = ns.write("/page/" + rel, encoded).ns;
+                }
+            }
+            for base_e in self.overlayBaseStore.entries {
+                if not cur_paths.has(base_e.path) {
+                    ns = ns.remove("/page/" + base_e.path).ns;
+                }
+            }
+            ns
+        })
+    }
+
+    #[ts(field_init, "overlayDiffs")]
+    fn __init_overlayDiffs() -> JsAny {
+        sv_derived_by(|| {
+            let pid = str_of(desk.pageId or (app.doc?.id ?? ""));
+            if not self.overlayActive or self.overlayPageId != pid {
+                return (js_as([], "OverlayDiffEntry[]"));
+            }
+            self.overlayNs.diff("/page")
+        })
+    }
+
+    #[ts(field_init, "mountedPrefixes")]
+    fn __init_mountedPrefixes() -> JsAny {
+        sv_derived(self.overlayNs.mounted_prefixes())
+    }
+
+    #[ts(field_init, "vaultFingerprint")]
+    fn __init_vaultFingerprint() -> JsAny {
+        sv_derived_by(|| {
+            let _ = self.ver;
+            let keys = self.vault.keys_info();
+            let first = keys.get(0);
+            if first != null {
+                (first ?? VaultKeyInfo { key_id: "", public_fingerprint: "" }).public_fingerprint
+            } else {
+                "fk-uninitialized"
+            }
+        })
+    }
+
+    #[ts(field_init, "vaultGrants")]
+    fn __init_vaultGrants() -> JsAny {
+        sv_derived_by(|| {
+            let _ = self.ver;
+            let now_s = now_unix_sec();
+            let raw = self.vault.grants();
+            let out: [VaultGrantView] = [];
+            let i = raw.len() - 1;
+            while i >= 0 {
+                let g_opt = raw.get(i);
+                if g_opt != null {
+                    let g = g_opt ?? CapabilityGrant {
+                        grant_id: "",
+                        parent_id: "",
+                        key_id: "",
+                        key_fingerprint: "",
+                        label: "",
+                        scope: "",
+                        ops: [],
+                        issued_at: 0,
+                        expires_at: 0,
+                        revoked: true,
+                    };
+                    let expired = now_s >= g.expires_at;
+                    let is_active = (not g.revoked) and (not expired);
+                    let rem_min = (((g.expires_at - now_s) / 60)).max(0).round();
+                    let state_lbl = if g.revoked {
+                        "Revoked"
+                    } else if expired {
+                        "Expired"
+                    } else {
+                        "Active"
+                    };
+                    let ttl_lbl = if g.revoked {
+                        "revoked"
+                    } else if expired {
+                        "expired"
+                    } else {
+                        str_of(rem_min) + "m left"
+                    };
+                    out.push(VaultGrantView {
+                        grant_id: g.grant_id,
+                        parent_id: g.parent_id,
+                        label: g.label,
+                        scope: g.scope,
+                        ops_label: g.ops.map(|o: CapOp| cap_op_name(o)).join(", "),
+                        state_label: state_lbl,
+                        ttl_label: ttl_lbl,
+                        active: is_active,
+                        revoked: g.revoked,
+                    });
+                }
+                i -= 1;
+            }
+            out
+        })
+    }
+
+    fn toggle(self, from: str) -> () {
+        if self.open and self.from == from {
+            self.open = false;
+        } else {
+            self.open = true;
+            self.from = from;
+            self.notice = "";
+        }
+    }
+
+    fn openTab(self, tab_id: str, from: str) -> () {
+        self.tab = tab_id;
+        self.open = true;
+        self.from = from;
+        self.notice = "";
+    }
+
+    fn close(self) -> () {
+        self.open = false;
+    }
+
+    fn setTab(self, tab_id: str) -> () {
+        self.tab = tab_id;
+        self.notice = "";
+    }
+
+    /// Snap the active page into an immutable Venti `page@<short-hash>` record,
+    /// persist it, and copy the canonical pin to the clipboard.
+    // r[impl venti.diff-ux]
+    async fn snapNow(self) -> str {
+        let d = app.doc;
+        if not d {
+            return "";
+        }
+        d.flush();
+        let pid = str_of(desk.pageId or d.id);
+        let slug = self.pageSlug;
+        let arch = load_venti_archive_for(pid, slug);
+        let draft = fossil_new(slug, doc_venti_cards());
+        let receipt = arch.snap(draft, today_iso());
+        save_venti_archive_for(pid, receipt.archive);
+        self.selectedRef = receipt.ref_text;
+        self.ver += 1;
+        let copied = (await clipboardWrite(receipt.ref_text));
+        let note = if receipt.deduplicated {
+            "Deduplicated existing snapshot " + receipt.ref_text + " (" + receipt.dump_path + ")"
+        } else if copied {
+            "Pinned " + receipt.ref_text + " (copied) · " + receipt.dump_path
+        } else {
+            "Pinned " + receipt.ref_text + " · " + receipt.dump_path
+        };
+        self.notice = note;
+        app.status = note;
+        return receipt.ref_text;
+    }
+
+    async fn copyRef(self, ref_text: str) -> () {
+        let ok = (await clipboardWrite(ref_text));
+        self.notice = if ok { "Copied " + ref_text } else { "Pin: " + ref_text };
+        app.status = self.notice;
+    }
+
+    fn selectDiff(self, ref_text: str) -> () {
+        if self.selectedRef == ref_text {
+            self.selectedRef = "";
+        } else {
+            self.selectedRef = ref_text;
+        }
+        self.ver += 1;
+    }
+
+    fn restoreSnap(self, ref_text: str) -> () {
+        if not self.canEdit {
+            self.notice = "This page is read-only.";
+            return;
+        }
+        let pid = str_of(desk.pageId or (app.doc?.id ?? ""));
+        let arch = load_venti_archive_for(pid, self.pageSlug);
+        let cards_opt = arch.checkout_cards(ref_text);
+        if cards_opt == null {
+            self.notice = "Snapshot " + ref_text + " could not be resolved.";
+            return;
+        }
+        apply_cards_to_doc(cards_opt ?? []);
+        self.ver += 1;
+        self.notice = "Restored working draft to " + ref_text + " (earlier snapshots stay frozen).";
+        app.status = self.notice;
+    }
+
+    /// Start a Plan 9 union overlay (`bind -b`) on the active editable page.
+    // r[impl ns9.union.settle]
+    fn startOverlay(self) -> bool {
+        let d = app.doc;
+        if not d or not self.canEdit {
+            self.notice = "Open an editable page to start a union overlay.";
+            return false;
+        }
+        d.flush();
+        let pid = str_of(desk.pageId or d.id);
+        let entries = doc_venti_cards().map(|c: VentiCard| StoreEntry {
+            path: "cards/" + c.id,
+            body: encode_card_entry(c.kind, c.text),
+        });
+        self.overlayBaseStore = store_from_entries("base-page", entries);
+        let saved_bytes: Bytes? = null;
+        ({
+            saved_bytes = d.page.save().slice();
+        }) absolve |_err| {
+            saved_bytes = null;
+        }
+        self.overlayBaseBytes = saved_bytes;
+        self.overlayPageId = pid;
+        self.overlayActive = true;
+        self.ver += 1;
+        self.notice = "Overlay mounted with bind -b on /page. Edit cards freely, then Promote or Discard.";
+        app.status = self.notice;
+        return true;
+    }
+
+    /// Fold (`promote`) the active union overlay onto the page and clear the overlay layer.
+    // r[impl ns9.union.settle]
+    fn promoteOverlay(self) -> bool {
+        if not self.overlayActive {
+            return false;
+        }
+        let promoted = self.overlayNs.promote("/page", self.overlayBaseStore);
+        self.overlayActive = false;
+        self.overlayPageId = "";
+        self.overlayBaseBytes = null;
+        self.overlayBaseStore = promoted.promoted_target;
+        self.ver += 1;
+        let msg = "Promoted " + str_of(promoted.applied) + " overlay change(s) onto /page.";
+        self.notice = msg;
+        app.status = msg;
+        return true;
+    }
+
+    /// Discard (`drop`) the union overlay and restore the untouched base page.
+    // r[impl ns9.union.settle]
+    async fn discardOverlay(self) -> bool {
+        let d = app.doc;
+        if not self.overlayActive or not d {
+            return false;
+        }
+        let _dropped_ns = self.overlayNs.drop("/page");
+        let base_bytes = self.overlayBaseBytes;
+        let base_store = self.overlayBaseStore;
+        self.overlayActive = false;
+        self.overlayPageId = "";
+        self.overlayBaseBytes = null;
+
+        let restored_via_bytes = false;
+        if base_bytes != null {
+            d.flush();
+            restored_via_bytes = (await d.restoreBytes(base_bytes).catch(|| false));
+            if restored_via_bytes {
+                (await resyncSerial().catch(|_e: JsAny| {}));
+                syncCards();
+                refreshLayers();
+                let _ = refreshLive(undefined);
+            }
+        }
+        if not restored_via_bytes {
+            let base_cards: [VentiCard] = base_store.entries.map(|e: StoreEntry| {
+                let cid = e.path.strip_prefix("cards/") ?? e.path;
+                let (k, t) = decode_card_entry(e.body);
+                VentiCard { id: cid, kind: k, text: t }
+            });
+            apply_cards_to_doc(base_cards);
+        }
+        self.ver += 1;
+        let msg = "Discarded union overlay — read-only base restored untouched.";
+        self.notice = msg;
+        app.status = msg;
+        return true;
+    }
+
+    /// Mint a scoped, 60-minute capability grant for `/page/<slug>` inside `factotum`.
+    // r[impl factotum.boundary] r[impl factotum.shrink-revoke]
+    fn mintPageGrant(self) -> str {
+        let scope = "/page/" + self.pageSlug;
+        let now_s = now_unix_sec();
+        let res = self.vault.mint_grant(
+            "device-vault",
+            "Page " + self.pageSlug,
+            scope,
+            [CapOp::Read, CapOp::Sign, CapOp::MintLink, CapOp::Publish],
+            now_s,
+            now_s + 3600,
+        );
+        if not res.ok {
+            self.lastVaultOk = false;
+            self.lastVaultOutput = "Mint refused: " + res.reason;
+            return "";
+        }
+        self.vault = res.vault;
+        let gid = (res.grant ?? CapabilityGrant {
+            grant_id: "",
+            parent_id: "",
+            key_id: "",
+            key_fingerprint: "",
+            label: "",
+            scope: "",
+            ops: [],
+            issued_at: 0,
+            expires_at: 0,
+            revoked: true,
+        }).grant_id;
+        self.lastVaultOk = true;
+        self.lastVaultOutput = "Minted " + gid + " scoped to " + scope + " (60m TTL).";
+        self.ver += 1;
+        return gid;
+    }
+
+    /// Derive a strictly narrower read-only sub-grant (`shrink_ops`) with a 15-minute TTL.
+    // r[impl factotum.shrink-revoke]
+    fn shrinkGrant(self, grant_id: str) -> str {
+        let g_opt = self.vault.get_grant(grant_id);
+        if g_opt == null {
+            self.lastVaultOk = false;
+            self.lastVaultOutput = "Grant not found.";
+            return "";
+        }
+        let g = g_opt ?? CapabilityGrant {
+            grant_id: "",
+            parent_id: "",
+            key_id: "",
+            key_fingerprint: "",
+            label: "",
+            scope: "",
+            ops: [],
+            issued_at: 0,
+            expires_at: 0,
+            revoked: true,
+        };
+        let narrow_scope = if g.scope.ends_with("/readonly") { g.scope } else { g.scope + "/readonly" };
+        let now_s = now_unix_sec();
+        let target_exp = (now_s + 900).min(g.expires_at);
+        let res = self.vault.shrink_ops(grant_id, narrow_scope, [CapOp::Read], target_exp);
+        if not res.ok {
+            self.lastVaultOk = false;
+            self.lastVaultOutput = "Shrink refused: " + res.reason;
+            return "";
+        }
+        self.vault = res.vault;
+        let cid = (res.grant ?? g).grant_id;
+        self.lastVaultOk = true;
+        self.lastVaultOutput = "Derived attenuated read-only grant " + cid + " for " + narrow_scope + ".";
+        self.ver += 1;
+        return cid;
+    }
+
+    /// Ask `factotum` to sign/attest the current page's Venti digest under `grant_id`.
+    // r[impl factotum.perform]
+    fn performGrant(self, grant_id: str) -> PerformResult {
+        let g_opt = self.vault.get_grant(grant_id);
+        let target = if g_opt != null {
+            (g_opt ?? CapabilityGrant {
+                grant_id: "",
+                parent_id: "",
+                key_id: "",
+                key_fingerprint: "",
+                label: "",
+                scope: "",
+                ops: [],
+                issued_at: 0,
+                expires_at: 0,
+                revoked: true,
+            }).scope
+        } else {
+            "/page/" + self.pageSlug
+        };
+        let use_op = if g_opt != null and (g_opt ?? CapabilityGrant {
+            grant_id: "",
+            parent_id: "",
+            key_id: "",
+            key_fingerprint: "",
+            label: "",
+            scope: "",
+            ops: [],
+            issued_at: 0,
+            expires_at: 0,
+            revoked: true,
+        }).ops.contains(CapOp::Sign) {
+            CapOp::Sign
+        } else {
+            CapOp::Read
+        };
+        let res = self.vault.perform(
+            grant_id,
+            OpRequest { op: use_op, target: target, payload: self.liveHash },
+            now_unix_sec(),
+        );
+        self.lastVaultOk = res.ok;
+        self.lastVaultOutput = if res.ok {
+            res.output
+        } else {
+            "Refused (" + str_of(res.status) + "): " + res.reason
+        };
+        self.ver += 1;
+        return res;
+    }
+
+    /// Immediately revoke `grant_id` and cascade revocation to every derived sub-grant.
+    // r[impl factotum.shrink-revoke]
+    fn revokeGrant(self, grant_id: str) -> () {
+        self.vault = self.vault.revoke(grant_id);
+        self.lastVaultOk = true;
+        self.lastVaultOutput = "Revoked " + grant_id + " and all derived sub-grants.";
+        self.ver += 1;
+    }
+}
+
+const plan9Desk = Plan9DeskModel::new();

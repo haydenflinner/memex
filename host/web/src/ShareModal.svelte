@@ -88,6 +88,10 @@
                     <span>{m.pinMode ? 'Switch back to live link' : 'Pin link to this exact version'}</span>
                     <span class="sm-meta">{m.pinMode ? 'Pinned' : 'Snapshot'}</span>
                 </button>
+                <button class="sm-row" data-testid="share-venti-snap" disabled={m.busy} onclick={() => void m.snapVentiPin()}>
+                    <span>Archive immutable Venti page@hash pin</span>
+                    <span class="sm-meta">Venti</span>
+                </button>
                 {#if !m.guest}
                     <button class="sm-row" data-testid="share-assign" disabled={m.busy} onclick={() => void m.assignHomework()}>
                         <span>Create student homework copy link</span>

@@ -139,8 +139,79 @@ pub(super) unsafe fn file_menu(target: *mut AnyObject, mods: usize) -> *mut AnyO
     }
 }
 
+// r[impl app.userevent.stream]
+// Finder need not have opened a project. The caller supplies no paths.
+fn user_event(req: &Value) -> io::Result<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let dir = std::env::home_dir()
+        .ok_or_else(|| io::Error::other("Missing home directory"))?
+        .join(".config/memex");
+    let log = dir.join("user-event.jsonl");
+    let mut event = req["event"].clone();
+    if event.is_null() {
+        if !log.exists() {
+            return Ok(json!(""));
+        }
+        let mut file = fs::File::open(log)?;
+        file.seek(SeekFrom::Start(req["offset"].as_u64().unwrap_or(0)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        return Ok(json!(String::from_utf8_lossy(&bytes[..end])));
+    }
+    let id = event["id"].as_str().unwrap_or_default();
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || !matches!(
+            event["kind"].as_str(),
+            Some("ask" | "ack" | "status" | "done" | "error")
+        )
+    {
+        return Err(io::Error::other("Invalid user event"));
+    }
+    let private = |p: &PathBuf| {
+        DirBuilder::new().recursive(true).mode(0o700).create(p)?;
+        fs::set_permissions(p, Permissions::from_mode(0o700))
+    };
+    private(&dir)?;
+    if let Some(url) = event["ink_snapshot"].as_str() {
+        let bytes = url
+            .strip_prefix("data:image/png;base64,")
+            .and_then(|s| STANDARD.decode(s).ok())
+            .filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"))
+            .ok_or_else(|| io::Error::other("Invalid ink PNG"))?;
+        let ink = dir.join("user-event-ink");
+        private(&ink)?;
+        let path = ink.join(format!("{id}.png"));
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(&bytes)?;
+        event["ink_snapshot"] = json!(path);
+    }
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log)?;
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    file.write_all(format!("{event}\n").as_bytes())?;
+    Ok(json!(""))
+}
+
 fn handle(req: &Value, receiver: &AnyObject) -> io::Result<Value> {
     match req["op"].as_str() {
+        Some("userEvent") => return user_event(req),
         Some("pick") => choose(receiver, sel!(openProject:), null_mut()),
         Some("cancel") => {
             PENDING.with(|p| p.take());

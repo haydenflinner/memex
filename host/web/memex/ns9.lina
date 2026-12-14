@@ -1,0 +1,1008 @@
+// Plan 9 private namespaces (`rfork(RFNAMEG)`) and union mounts (`bind -b`,
+// `bind -a`, `unmount`) for Memex pages, shelves, and agent sandboxes.
+//
+// Capability-by-naming invariant: a namespace resolves only virtual prefixes
+// present in its explicit mount table (`/page`, `/shelf`, `/tools`, `/devices`).
+// Any unmounted prefix, relative path, or `..` parent traversal resolves to
+// `NotFound`. Child namespaces cloned and attenuated from a parent can drop
+// mounts or downgrade read-write slots to read-only, and can never regain
+// write authority or add unmounted prefixes.
+//
+// Pure Lina (`host/web/memex/ns9.lina`), run directly by `tools/lina` and
+// ejected by `tools/tsgen` to `host/web/src/ns9.gen.ts` and
+// `host/web/test/ns9.gen.test.ts`.
+// r[impl ns9.unnameable] r[impl ns9.attenuate] r[impl ns9.union.overlay] r[impl ns9.union.settle]
+
+#[ts(string_union, snake_case)]
+enum MountMode { ReadOnly, ReadWrite }
+
+#[ts(string_union, snake_case)]
+enum LookupTag { Found, NotFound }
+
+#[ts(string_union, snake_case)]
+enum WriteTag { Ok, ReadOnlyDenied, NotFound }
+
+#[ts(string_union, snake_case)]
+enum DiffKind { Added, Modified, Deleted }
+
+/// One key-value entry inside a backing store. `path` is relative to the
+/// store root (for example `"cards/intro"`), with no leading slash.
+struct StoreEntry {
+    path: str,
+    body: str,
+}
+
+/// An immutable-value backing store for one layer of a mount slot.
+/// `whiteouts` holds relative paths deleted in an overlay layer so reads
+/// stop before consulting lower base layers.
+struct BackingStore {
+    id: str,
+    entries: [StoreEntry],
+    whiteouts: [str],
+}
+
+/// One layer in a union mount stack (`layers[0]` is top, last is bottom).
+struct MountLayer {
+    store: BackingStore,
+    mode: MountMode,
+}
+
+/// One virtual prefix in a private namespace. `ceiling` bounds the maximum
+/// mode any future `bind_before` or `bind_after` on this slot can hold, so an
+/// attenuated child namespace cannot re-escalate by binding a writable layer.
+struct MountSlot {
+    prefix: str,
+    ceiling: MountMode,
+    layers: [MountLayer],
+}
+
+/// Result of resolving and reading a path inside a `Namespace`.
+struct LookupResult {
+    tag: LookupTag,
+    value: str,
+    layer_id: str,
+}
+
+/// Result of writing or deleting a path inside a `Namespace`.
+struct WriteResult {
+    tag: WriteTag,
+    ns: Namespace,
+    message: str,
+}
+
+/// One changed path in the top overlay layer relative to the lower base stack.
+struct OverlayDiffEntry {
+    path: str,
+    kind: DiffKind,
+    before: str,
+    after: str,
+}
+
+/// Result of folding the top overlay onto a mutable target `BackingStore`.
+struct OverlayPromoteResult {
+    ok: bool,
+    ns: Namespace,
+    promoted_target: BackingStore,
+    applied: int,
+}
+
+/// A private Plan 9 namespace (`rfork(RFNAMEG)`). When `sealed_mounts` is
+/// true (set on attenuated child sandboxes), new top-level prefixes not
+/// already present in `mounts` cannot be added.
+#[ts(class)]
+struct Namespace {
+    name: str,
+    sealed_mounts: bool,
+    mounts: [MountSlot],
+}
+
+/// Normalize a virtual mount prefix such as `"/page"` or `"/shelf"`.
+/// Returns `null` if the prefix is empty, lacks a leading `"/"`, or contains
+/// `"."`, `".."`, empty interior segments, or backslashes.
+// r[impl ns9.unnameable]
+fn normalize_prefix(raw: str) -> str? {
+    let s = raw.trim();
+    if not s.starts_with("/") or s.contains("\\") {
+        return null;
+    }
+    if s == "/" {
+        return "/";
+    }
+    let parts = s.slice_from(1).split("/");
+    let clean: [str] = [];
+    for p in parts {
+        if p == "" or p == "." or p == ".." {
+            return null;
+        }
+        clean.push(p);
+    }
+    if clean.len() == 0 {
+        return null;
+    }
+    "/" + clean.join("/")
+}
+
+/// Normalize a full virtual path. Rejects relative paths, `"."`, `".."`,
+/// empty segments, and backslashes so parent-traversal escapes fail closed.
+// r[impl ns9.unnameable]
+fn normalize_path(raw: str) -> str? {
+    normalize_prefix(raw)
+}
+
+/// Normalize a store-relative key (`"cards/c1"`). Rejects leading slashes,
+/// empty keys, `"."`, `".."`, and backslashes.
+fn normalize_rel(raw: str) -> str? {
+    let s = raw.trim();
+    if s == "" or s.starts_with("/") or s.contains("\\") {
+        return null;
+    }
+    let parts = s.split("/");
+    for p in parts {
+        if p == "" or p == "." or p == ".." {
+            return null;
+        }
+    }
+    parts.join("/")
+}
+
+/// Meet of two mount modes: `ReadWrite` only when both allow writes.
+// r[impl ns9.attenuate]
+fn meet_mode(a: MountMode, b: MountMode) -> MountMode {
+    if a == MountMode::ReadWrite and b == MountMode::ReadWrite {
+        MountMode::ReadWrite
+    } else {
+        MountMode::ReadOnly
+    }
+}
+
+/// True when `prefix` equals `scope` or sits strictly inside `scope + "/"`.
+fn prefix_within(scope: str, prefix: str) -> bool {
+    if scope == "/" {
+        prefix.starts_with("/")
+    } else {
+        prefix == scope or prefix.starts_with(scope + "/")
+    }
+}
+
+/// Build a fresh `BackingStore` from `(rel_path, body)` pairs, keeping only
+/// valid normalized relative keys and deduplicating by last write.
+fn store_from_entries(id: str, pairs: [StoreEntry]) -> BackingStore {
+    let kept: [StoreEntry] = [];
+    for item in pairs {
+        let rel_opt = normalize_rel(item.path);
+        if rel_opt != null {
+            let rel = rel_opt ?? "";
+            let next: [StoreEntry] = [];
+            let replaced = false;
+            for cur in kept {
+                if cur.path == rel {
+                    next.push(StoreEntry { path: rel, body: item.body });
+                    replaced = true;
+                } else {
+                    next.push(StoreEntry { path: cur.path, body: cur.body });
+                }
+            }
+            if not replaced {
+                next.push(StoreEntry { path: rel, body: item.body });
+            }
+            kept = next;
+        }
+    }
+    BackingStore { id: id, entries: kept, whiteouts: [] }
+}
+
+/// Build an empty `BackingStore` with the given identifier.
+fn empty_store(id: str) -> BackingStore {
+    BackingStore { id: id, entries: [], whiteouts: [] }
+}
+
+/// Deep copy a `BackingStore` so base stores never share mutable arrays.
+fn clone_store(s: BackingStore) -> BackingStore {
+    let entries = s.entries.map(|e: StoreEntry| StoreEntry { path: e.path, body: e.body });
+    let whiteouts = s.whiteouts.map(|w: str| w);
+    BackingStore { id: s.id, entries: entries, whiteouts: whiteouts }
+}
+
+/// Look up `rel` inside a single `BackingStore` (ignoring whiteouts).
+fn store_get(s: BackingStore, rel: str) -> str? {
+    let hit = s.entries.find(|e: StoreEntry| e.path == rel);
+    match hit {
+        null => null,
+        e? => e.body,
+    }
+}
+
+/// True when `s` carries a whiteout tombstone for `rel`.
+fn store_has_whiteout(s: BackingStore, rel: str) -> bool {
+    s.whiteouts.contains(rel)
+}
+
+/// Return a new `BackingStore` with `rel` set to `body` and any whiteout cleared.
+#[scans]
+fn store_put(s: BackingStore, rel: str, body: str) -> BackingStore {
+    let out: [StoreEntry] = [];
+    let found = false;
+    for e in s.entries {
+        if e.path == rel {
+            out.push(StoreEntry { path: rel, body: body });
+            found = true;
+        } else {
+            out.push(StoreEntry { path: e.path, body: e.body });
+        }
+    }
+    if not found {
+        out.push(StoreEntry { path: rel, body: body });
+    }
+    let clean_wo = s.whiteouts.filter(|w: str| w != rel);
+    BackingStore { id: s.id, entries: out, whiteouts: clean_wo }
+}
+
+/// Return a new `BackingStore` with `rel` removed. When `record_whiteout` is
+/// true, records a whiteout tombstone so lower union layers stay masked.
+fn store_delete(s: BackingStore, rel: str, record_whiteout: bool) -> BackingStore {
+    let out = s.entries.filter(|e: StoreEntry| e.path != rel);
+    let wos = s.whiteouts.filter(|w: str| w != rel);
+    let next_wos = if record_whiteout { [wos, [rel]].flatten() } else { wos };
+    BackingStore { id: s.id, entries: out, whiteouts: next_wos }
+}
+
+/// Structural equality on two `BackingStore` values (order-independent on keys).
+fn stores_equal(a: BackingStore, b: BackingStore) -> bool {
+    if a.id != b.id or a.entries.len() != b.entries.len() or a.whiteouts.len() != b.whiteouts.len() {
+        return false;
+    }
+    for e in a.entries {
+        if store_get(b, e.path) != e.body {
+            return false;
+        }
+    }
+    for w in a.whiteouts {
+        if not b.whiteouts.contains(w) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read `rel` from an ordered layer stack (`layers[0]` first), honoring whiteouts.
+// r[impl ns9.union.overlay]
+#[scans]
+fn read_layers(layers: [MountLayer], rel: str) -> LookupResult {
+    for layer in layers {
+        if store_has_whiteout(layer.store, rel) {
+            return LookupResult { tag: LookupTag::NotFound, value: "", layer_id: layer.store.id };
+        }
+        let found_body = store_get(layer.store, rel);
+        if found_body != null {
+            return LookupResult { tag: LookupTag::Found, value: found_body ?? "", layer_id: layer.store.id };
+        }
+    }
+    LookupResult { tag: LookupTag::NotFound, value: "", layer_id: "" }
+}
+
+/// Collect all visible relative keys in `layers` (sorted lexicographically).
+fn visible_rels_in_layers(layers: [MountLayer]) -> [str] {
+    let candidates: [str] = [];
+    for layer in layers {
+        for e in layer.store.entries {
+            if not candidates.contains(e.path) {
+                candidates.push(e.path);
+            }
+        }
+        for w in layer.store.whiteouts {
+            if not candidates.contains(w) {
+                candidates.push(w);
+            }
+        }
+    }
+    let visible: [str] = [];
+    for rel in candidates.sorted() {
+        if read_layers(layers, rel).tag == LookupTag::Found {
+            visible.push(rel);
+        }
+    }
+    visible
+}
+
+/// Find the best-matching (longest prefix) `MountSlot` index for a normalized
+/// virtual path, plus the store-relative tail. Returns `(-1, "")` when unmounted
+/// or when `path` equals the mount prefix itself without a file path below it.
+fn match_mount_slot(mounts: [MountSlot], norm_path: str) -> (int, str) {
+    let best_idx = -1;
+    let best_len = -1;
+    let best_rel = "";
+    for (i, slot) in mounts.enumerate() {
+        if slot.prefix == "/" {
+            let tail_opt = norm_path.strip_prefix("/");
+            let tail = tail_opt ?? "";
+            if tail != "" and 0 > best_len {
+                best_idx = i;
+                best_len = 0;
+                best_rel = tail;
+            }
+        } else {
+            let tail_opt = norm_path.strip_prefix(slot.prefix + "/");
+            if tail_opt != null {
+                let tail = tail_opt ?? "";
+                let depth = slot.prefix.split("/").len();
+                if tail != "" and depth > best_len {
+                    best_idx = i;
+                    best_len = depth;
+                    best_rel = tail;
+                }
+            }
+        }
+    }
+    (best_idx, best_rel)
+}
+
+fn clone_slot(slot: MountSlot) -> MountSlot {
+    let layers = slot.layers.map(|l: MountLayer| MountLayer { store: clone_store(l.store), mode: l.mode });
+    MountSlot { prefix: slot.prefix, ceiling: slot.ceiling, layers: layers }
+}
+
+/// Create an empty private namespace (`rfork(RFNAMEG)` with an empty mount table).
+fn empty_namespace(name: str) -> Namespace {
+    Namespace { name: name, sealed_mounts: false, mounts: [] }
+}
+
+impl Namespace {
+    /// Plan 9 `rfork(RFNAMEG)`: deep-clone the mount table so child mutations,
+    /// unmounts, or attenuations never affect the parent namespace.
+    // r[impl ns9.attenuate]
+    fn clone(self) -> Namespace {
+        let mounts = self.mounts.map(|s: MountSlot| clone_slot(s));
+        Namespace { name: self.name, sealed_mounts: self.sealed_mounts, mounts: mounts }
+    }
+
+    /// Rename a cloned namespace for diagnostics and UI badges.
+    fn named(self, next_name: str) -> Namespace {
+        let c = self.clone();
+        Namespace { name: next_name, sealed_mounts: c.sealed_mounts, mounts: c.mounts }
+    }
+
+    /// Mount `store` at `prefix` (replacing any prior stack on `prefix` when
+    /// allowed). In a `sealed_mounts` namespace, unmounted prefixes are refused
+    /// and existing prefixes clamp `mode` to the slot's monotonic `ceiling`.
+    fn mount(self, prefix: str, store: BackingStore, mode: MountMode) -> Namespace {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => self.clone(),
+            norm? => {
+                let out: [MountSlot] = [];
+                let matched = false;
+                for slot in self.mounts {
+                    if slot.prefix == norm {
+                        matched = true;
+                        let eff = meet_mode(slot.ceiling, mode);
+                        out.push(MountSlot {
+                            prefix: norm,
+                            ceiling: slot.ceiling,
+                            layers: [MountLayer { store: clone_store(store), mode: eff }],
+                        });
+                    } else {
+                        out.push(clone_slot(slot));
+                    }
+                }
+                if not matched and not self.sealed_mounts {
+                    out.push(MountSlot {
+                        prefix: norm,
+                        ceiling: mode,
+                        layers: [MountLayer { store: clone_store(store), mode: mode }],
+                    });
+                }
+                Namespace { name: self.name, sealed_mounts: self.sealed_mounts, mounts: out }
+            }
+        }
+    }
+
+    /// Plan 9 `bind -b`: layer `overlay` in front of existing layers at `prefix`.
+    /// Reads consult `overlay` first; writes target `overlay` when its effective
+    /// mode (clamped by `slot.ceiling`) is `ReadWrite`. On an unmounted prefix,
+    /// `bind_before` mounts `overlay` only if `sealed_mounts` is false.
+    // r[impl ns9.union.overlay]
+    fn bind_before(self, prefix: str, overlay: BackingStore, mode: MountMode) -> Namespace {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => self.clone(),
+            norm? => {
+                let out: [MountSlot] = [];
+                let matched = false;
+                for slot in self.mounts {
+                    if slot.prefix == norm {
+                        matched = true;
+                        let eff = if self.sealed_mounts { meet_mode(slot.ceiling, mode) } else { mode };
+                        let next_ceiling = if self.sealed_mounts {
+                            slot.ceiling
+                        } else if eff == MountMode::ReadWrite {
+                            MountMode::ReadWrite
+                        } else {
+                            slot.ceiling
+                        };
+                        let head = [MountLayer { store: clone_store(overlay), mode: eff }];
+                        let rest = slot.layers.map(|l: MountLayer| MountLayer { store: clone_store(l.store), mode: l.mode });
+                        out.push(MountSlot {
+                            prefix: norm,
+                            ceiling: next_ceiling,
+                            layers: [head, rest].flatten(),
+                        });
+                    } else {
+                        out.push(clone_slot(slot));
+                    }
+                }
+                if not matched and not self.sealed_mounts {
+                    out.push(MountSlot {
+                        prefix: norm,
+                        ceiling: mode,
+                        layers: [MountLayer { store: clone_store(overlay), mode: mode }],
+                    });
+                }
+                Namespace { name: self.name, sealed_mounts: self.sealed_mounts, mounts: out }
+            }
+        }
+    }
+
+    /// Plan 9 `bind -a`: append `fallback` behind existing layers at `prefix`.
+    // r[impl ns9.union.overlay]
+    fn bind_after(self, prefix: str, fallback: BackingStore, mode: MountMode) -> Namespace {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => self.clone(),
+            norm? => {
+                let out: [MountSlot] = [];
+                let matched = false;
+                for slot in self.mounts {
+                    if slot.prefix == norm {
+                        matched = true;
+                        let eff = if self.sealed_mounts { meet_mode(slot.ceiling, mode) } else { mode };
+                        let cur = slot.layers.map(|l: MountLayer| MountLayer { store: clone_store(l.store), mode: l.mode });
+                        let tail = [MountLayer { store: clone_store(fallback), mode: eff }];
+                        out.push(MountSlot {
+                            prefix: norm,
+                            ceiling: slot.ceiling,
+                            layers: [cur, tail].flatten(),
+                        });
+                    } else {
+                        out.push(clone_slot(slot));
+                    }
+                }
+                if not matched and not self.sealed_mounts {
+                    out.push(MountSlot {
+                        prefix: norm,
+                        ceiling: mode,
+                        layers: [MountLayer { store: clone_store(fallback), mode: mode }],
+                    });
+                }
+                Namespace { name: self.name, sealed_mounts: self.sealed_mounts, mounts: out }
+            }
+        }
+    }
+
+    /// Plan 9 `unmount`: remove `prefix` entirely from the mount table, or
+    /// remove a single bound layer by `store_id` when `layer_id` is non-empty.
+    fn unmount(self, prefix: str, layer_id: str) -> Namespace {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => self.clone(),
+            norm? => {
+                let out: [MountSlot] = [];
+                for slot in self.mounts {
+                    if slot.prefix != norm {
+                        out.push(clone_slot(slot));
+                    } else if layer_id != "" {
+                        let kept = slot.layers
+                            .filter(|l: MountLayer| l.store.id != layer_id)
+                            .map(|l: MountLayer| MountLayer { store: clone_store(l.store), mode: l.mode });
+                        if kept.len() > 0 {
+                            out.push(MountSlot { prefix: slot.prefix, ceiling: slot.ceiling, layers: kept });
+                        }
+                    }
+                }
+                Namespace { name: self.name, sealed_mounts: self.sealed_mounts, mounts: out }
+            }
+        }
+    }
+
+    /// Monotonically narrow authority on `prefix` (and any sub-mounts inside
+    /// `prefix`) to `meet(existing, max_mode)`, and seal the mount table so
+    /// no unmounted prefix can be added afterward. Never widens rights and
+    /// never adds missing mounts.
+    // r[impl ns9.attenuate]
+    fn attenuate(self, prefix: str, max_mode: MountMode) -> Namespace {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => {
+                let c = self.clone();
+                Namespace { name: c.name, sealed_mounts: true, mounts: c.mounts }
+            }
+            norm? => {
+                let out: [MountSlot] = [];
+                for slot in self.mounts {
+                    if prefix_within(norm, slot.prefix) {
+                        let next_ceiling = meet_mode(slot.ceiling, max_mode);
+                        let layers = slot.layers.map(|l: MountLayer| MountLayer {
+                            store: clone_store(l.store),
+                            mode: meet_mode(l.mode, next_ceiling),
+                        });
+                        out.push(MountSlot { prefix: slot.prefix, ceiling: next_ceiling, layers: layers });
+                    } else {
+                        out.push(clone_slot(slot));
+                    }
+                }
+                Namespace { name: self.name, sealed_mounts: true, mounts: out }
+            }
+        }
+    }
+
+    /// Drop every mount outside `allowed_prefixes` and seal the child namespace.
+    // r[impl ns9.attenuate]
+    fn restrict_to(self, allowed_prefixes: [str]) -> Namespace {
+        let norms: [str] = [];
+        for raw in allowed_prefixes {
+            let p_opt = normalize_prefix(raw);
+            if p_opt != null {
+                norms.push(p_opt ?? "");
+            }
+        }
+        let out: [MountSlot] = [];
+        for slot in self.mounts {
+            if norms.any(|a: str| prefix_within(a, slot.prefix)) {
+                out.push(clone_slot(slot));
+            }
+        }
+        Namespace { name: self.name, sealed_mounts: true, mounts: out }
+    }
+
+    /// Resolve and read `path` through the union mount table. Any unmounted
+    /// prefix or `..` escape returns `LookupTag::NotFound`.
+    // r[impl ns9.unnameable] r[impl ns9.union.overlay]
+    fn read(self, path: str) -> LookupResult {
+        let norm_opt = normalize_path(path);
+        match norm_opt {
+            null => LookupResult { tag: LookupTag::NotFound, value: "", layer_id: "" },
+            norm? => {
+                let (idx, rel) = match_mount_slot(self.mounts, norm);
+                let slot_opt = if idx < 0 { null } else { self.mounts.get(idx) };
+                match slot_opt {
+                    null => LookupResult { tag: LookupTag::NotFound, value: "", layer_id: "" },
+                    slot? => read_layers(slot.layers, rel),
+                }
+            }
+        }
+    }
+
+    /// List all visible full paths mounted under `prefix` in sorted order.
+    fn list(self, prefix: str) -> [str] {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => [],
+            norm? => {
+                let hit = self.mounts.find(|s: MountSlot| s.prefix == norm);
+                match hit {
+                    null => [],
+                    slot? => {
+                        let base = if slot.prefix == "/" { "" } else { slot.prefix };
+                        visible_rels_in_layers(slot.layers).map(|r: str| base + "/" + r)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write `body` at `path`. Writes land strictly in the top layer of the
+    /// matching mount slot when that top layer is `ReadWrite`; lower layers
+    /// are never modified.
+    // r[impl ns9.union.overlay]
+    fn write(self, path: str, body: str) -> WriteResult {
+        let norm_opt = normalize_path(path);
+        match norm_opt {
+            null => WriteResult { tag: WriteTag::NotFound, ns: self.clone(), message: "unnameable path" },
+            norm? => {
+                let (idx, rel) = match_mount_slot(self.mounts, norm);
+                let slot_opt = if idx < 0 { null } else { self.mounts.get(idx) };
+                match slot_opt {
+                    null => WriteResult { tag: WriteTag::NotFound, ns: self.clone(), message: "prefix not mounted" },
+                    slot? => {
+                        let top_opt = slot.layers.get(0);
+                        match top_opt {
+                            null => WriteResult { tag: WriteTag::NotFound, ns: self.clone(), message: "empty mount slot" },
+                            top? => {
+                                if top.mode != MountMode::ReadWrite or slot.ceiling != MountMode::ReadWrite {
+                                    return WriteResult { tag: WriteTag::ReadOnlyDenied, ns: self.clone(), message: "top layer is read-only" };
+                                }
+                                let updated_top = MountLayer {
+                                    store: store_put(top.store, rel, body),
+                                    mode: top.mode,
+                                };
+                                let next_mounts: [MountSlot] = [];
+                                for (i, s) in self.mounts.enumerate() {
+                                    if i == idx {
+                                        let tail = s.layers.slice_from(1).map(|l: MountLayer| MountLayer { store: clone_store(l.store), mode: l.mode });
+                                        next_mounts.push(MountSlot {
+                                            prefix: s.prefix,
+                                            ceiling: s.ceiling,
+                                            layers: [[updated_top], tail].flatten(),
+                                        });
+                                    } else {
+                                        next_mounts.push(clone_slot(s));
+                                    }
+                                }
+                                WriteResult {
+                                    tag: WriteTag::Ok,
+                                    ns: Namespace { name: self.name, sealed_mounts: self.sealed_mounts, mounts: next_mounts },
+                                    message: "ok",
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Delete `path` in the top writable layer. When a lower layer still holds
+    /// `path`, records a whiteout tombstone in the top overlay so reads return
+    /// `NotFound` without mutating any lower layer.
+    // r[impl ns9.union.overlay]
+    fn remove(self, path: str) -> WriteResult {
+        let norm_opt = normalize_path(path);
+        match norm_opt {
+            null => WriteResult { tag: WriteTag::NotFound, ns: self.clone(), message: "unnameable path" },
+            norm? => {
+                let (idx, rel) = match_mount_slot(self.mounts, norm);
+                let slot_opt = if idx < 0 { null } else { self.mounts.get(idx) };
+                match slot_opt {
+                    null => WriteResult { tag: WriteTag::NotFound, ns: self.clone(), message: "prefix not mounted" },
+                    slot? => {
+                        let top_opt = slot.layers.get(0);
+                        match top_opt {
+                            null => WriteResult { tag: WriteTag::NotFound, ns: self.clone(), message: "empty mount slot" },
+                            top? => {
+                                if top.mode != MountMode::ReadWrite or slot.ceiling != MountMode::ReadWrite {
+                                    return WriteResult { tag: WriteTag::ReadOnlyDenied, ns: self.clone(), message: "top layer is read-only" };
+                                }
+                                if read_layers(slot.layers, rel).tag == LookupTag::NotFound {
+                                    return WriteResult { tag: WriteTag::NotFound, ns: self.clone(), message: "path does not exist" };
+                                }
+                                let lower = slot.layers.slice_from(1);
+                                let exists_below = read_layers(lower, rel).tag == LookupTag::Found;
+                                let updated_top = MountLayer {
+                                    store: store_delete(top.store, rel, exists_below),
+                                    mode: top.mode,
+                                };
+                                let next_mounts: [MountSlot] = [];
+                                for (i, s) in self.mounts.enumerate() {
+                                    if i == idx {
+                                        let tail = lower.map(|l: MountLayer| MountLayer { store: clone_store(l.store), mode: l.mode });
+                                        next_mounts.push(MountSlot {
+                                            prefix: s.prefix,
+                                            ceiling: s.ceiling,
+                                            layers: [[updated_top], tail].flatten(),
+                                        });
+                                    } else {
+                                        next_mounts.push(clone_slot(s));
+                                    }
+                                }
+                                WriteResult {
+                                    tag: WriteTag::Ok,
+                                    ns: Namespace { name: self.name, sealed_mounts: self.sealed_mounts, mounts: next_mounts },
+                                    message: "ok",
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compute the exact diff (`Added`, `Modified`, `Deleted`) introduced by
+    /// the top overlay at `prefix` relative to the lower base layers.
+    // r[impl ns9.union.settle]
+    fn diff(self, prefix: str) -> [OverlayDiffEntry] {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => [],
+            norm? => {
+                let hit = self.mounts.find(|s: MountSlot| s.prefix == norm);
+                match hit {
+                    null => [],
+                    slot? => {
+                        if slot.layers.len() < 2 {
+                            return [];
+                        }
+                        let lower = slot.layers.slice_from(1);
+                        let top_layer_opt = slot.layers.get(0);
+                        match top_layer_opt {
+                            null => [],
+                            top_layer? => {
+                                let top = top_layer.store;
+                                let keys: [str] = [];
+                                for e in top.entries {
+                                    if not keys.contains(e.path) {
+                                        keys.push(e.path);
+                                    }
+                                }
+                                for w in top.whiteouts {
+                                    if not keys.contains(w) {
+                                        keys.push(w);
+                                    }
+                                }
+                                let base_prefix = if slot.prefix == "/" { "" } else { slot.prefix };
+                                let diffs: [OverlayDiffEntry] = [];
+                                for rel in keys.sorted() {
+                                    let now_hit = read_layers(slot.layers, rel);
+                                    let base_hit = read_layers(lower, rel);
+                                    let full = base_prefix + "/" + rel;
+                                    if base_hit.tag == LookupTag::NotFound and now_hit.tag == LookupTag::Found {
+                                        diffs.push(OverlayDiffEntry {
+                                            path: full,
+                                            kind: DiffKind::Added,
+                                            before: "",
+                                            after: now_hit.value,
+                                        });
+                                    } else if base_hit.tag == LookupTag::Found and now_hit.tag == LookupTag::Found {
+                                        if base_hit.value != now_hit.value {
+                                            diffs.push(OverlayDiffEntry {
+                                                path: full,
+                                                kind: DiffKind::Modified,
+                                                before: base_hit.value,
+                                                after: now_hit.value,
+                                            });
+                                        }
+                                    } else if base_hit.tag == LookupTag::Found and now_hit.tag == LookupTag::NotFound {
+                                        diffs.push(OverlayDiffEntry {
+                                            path: full,
+                                            kind: DiffKind::Deleted,
+                                            before: base_hit.value,
+                                            after: "",
+                                        });
+                                    }
+                                }
+                                diffs
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Discard (`drop`) the top overlay at `prefix`, returning to the lower
+    /// base stack untouched. No-op when `prefix` has fewer than two layers.
+    // r[impl ns9.union.settle]
+    fn drop(self, prefix: str) -> Namespace {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => self.clone(),
+            norm? => {
+                let out: [MountSlot] = [];
+                for slot in self.mounts {
+                    if slot.prefix == norm and slot.layers.len() >= 2 {
+                        let tail = slot.layers.slice_from(1).map(|l: MountLayer| MountLayer {
+                            store: clone_store(l.store),
+                            mode: l.mode,
+                        });
+                        let any_rw = tail.any(|l: MountLayer| l.mode == MountMode::ReadWrite);
+                        let next_ceiling = if self.sealed_mounts {
+                            slot.ceiling
+                        } else if any_rw {
+                            MountMode::ReadWrite
+                        } else {
+                            MountMode::ReadOnly
+                        };
+                        out.push(MountSlot { prefix: slot.prefix, ceiling: next_ceiling, layers: tail });
+                    } else {
+                        out.push(clone_slot(slot));
+                    }
+                }
+                Namespace { name: self.name, sealed_mounts: self.sealed_mounts, mounts: out }
+            }
+        }
+    }
+
+    /// Fold (`promote`) the top overlay at `prefix` onto a mutable `target`
+    /// store, returning the promoted store copy and the namespace with the
+    /// scratch overlay dropped.
+    // r[impl ns9.union.settle]
+    fn promote(self, prefix: str, target: BackingStore) -> OverlayPromoteResult {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => OverlayPromoteResult { ok: false, ns: self.clone(), promoted_target: clone_store(target), applied: 0 },
+            norm? => {
+                let hit = self.mounts.find(|s: MountSlot| s.prefix == norm);
+                match hit {
+                    null => OverlayPromoteResult { ok: false, ns: self.clone(), promoted_target: clone_store(target), applied: 0 },
+                    slot? => {
+                        if slot.layers.len() < 2 {
+                            return OverlayPromoteResult { ok: false, ns: self.clone(), promoted_target: clone_store(target), applied: 0 };
+                        }
+                        let changes = self.diff(norm);
+                        let base_prefix = if slot.prefix == "/" { "/" } else { slot.prefix + "/" };
+                        let next_target = clone_store(target);
+                        for d in changes {
+                            let rel = d.path.strip_prefix(base_prefix) ?? d.path;
+                            if d.kind == DiffKind::Added or d.kind == DiffKind::Modified {
+                                next_target = store_put(next_target, rel, d.after);
+                            } else {
+                                next_target = store_delete(next_target, rel, false);
+                            }
+                        }
+                        let dropped = self.drop(norm);
+                        OverlayPromoteResult {
+                            ok: true,
+                            ns: dropped,
+                            promoted_target: next_target,
+                            applied: changes.len(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// True when `prefix` currently carries a union overlay (`>= 2` layers)
+    /// whose top layer is writable.
+    fn has_active_overlay(self, prefix: str) -> bool {
+        let norm_opt = normalize_prefix(prefix);
+        match norm_opt {
+            null => false,
+            norm? => {
+                let hit = self.mounts.find(|s: MountSlot| s.prefix == norm);
+                match hit {
+                    null => false,
+                    slot? => {
+                        let top_opt = slot.layers.get(0);
+                        match top_opt {
+                            null => false,
+                            top? => slot.layers.len() >= 2 and top.mode == MountMode::ReadWrite,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// List mounted virtual prefixes in this namespace.
+    fn mounted_prefixes(self) -> [str] {
+        self.mounts.map(|s: MountSlot| s.prefix)
+    }
+}
+
+// ── checks ───────────────────────────────────────────────────────────
+
+let ns9_base_page = store_from_entries("base-page", [
+    StoreEntry { path: "cards/intro", body: "= Plan 9 notes" },
+    StoreEntry { path: "cards/code", body: "let x = 1" },
+    StoreEntry { path: "cards/obsolete", body: "old draft" },
+]);
+let ns9_base_shelf = store_from_entries("base-shelf", [
+    StoreEntry { path: "index", body: "learn,work" },
+]);
+let ns9_base_tools = store_from_entries("base-tools", [
+    StoreEntry { path: "check", body: "lina-check-v1" },
+]);
+let ns9_root = empty_namespace("root")
+    .mount("/page", ns9_base_page, MountMode::ReadOnly)
+    .mount("/shelf", ns9_base_shelf, MountMode::ReadWrite)
+    .mount("/tools", ns9_base_tools, MountMode::ReadOnly);
+
+// 1. Capability-by-naming and path-escape rejection (`..`, relative, unmounted).
+// r[verify ns9.unnameable]
+check ns9_root.read("/page/cards/intro").tag == LookupTag::Found
+check ns9_root.read("/page/cards/intro").value == "= Plan 9 notes"
+check ns9_root.read("/devices/audio").tag == LookupTag::NotFound
+check ns9_root.read("/etc/passwd").tag == LookupTag::NotFound
+check ns9_root.read("page/cards/intro").tag == LookupTag::NotFound
+check ns9_root.read("/page/../shelf/index").tag == LookupTag::NotFound
+check ns9_root.read("/page/cards/../../shelf/index").tag == LookupTag::NotFound
+check ns9_root.read("/page/./cards/intro").tag == LookupTag::NotFound
+check ns9_root.read("/page2/cards/intro").tag == LookupTag::NotFound
+check ns9_root.write("/devices/audio", "on").tag == WriteTag::NotFound
+check ns9_root.write("/page/../shelf/index", "pwn").tag == WriteTag::NotFound
+
+// 2. Read-only base enforcement and `rfork` monotonic attenuation.
+// r[verify ns9.attenuate]
+check ns9_root.write("/page/cards/code", "let x = 99").tag == WriteTag::ReadOnlyDenied
+check ns9_root.write("/shelf/index", "learn").tag == WriteTag::Ok
+let ns9_agent = ns9_root
+    .clone()
+    .named("agent-sandbox")
+    .restrict_to(["/page", "/shelf"])
+    .attenuate("/shelf", MountMode::ReadOnly);
+check ns9_agent.mounted_prefixes() == ["/page", "/shelf"]
+check ns9_agent.read("/tools/check").tag == LookupTag::NotFound
+check ns9_agent.write("/shelf/index", "mutated").tag == WriteTag::ReadOnlyDenied
+// Parent keeps its own `/tools` mount and `/shelf` write power untouched.
+check ns9_root.read("/tools/check").value == "lina-check-v1"
+check ns9_root.write("/shelf/index", "learn,work,play").tag == WriteTag::Ok
+// Attempting to re-escalate an attenuated child via `attenuate(..., ReadWrite)`,
+// `mount` on an unmounted prefix, or `bind_before(..., ReadWrite)` fails closed.
+let ns9_escalate_try = ns9_agent
+    .attenuate("/shelf", MountMode::ReadWrite)
+    .mount("/devices", empty_store("evil-dev"), MountMode::ReadWrite)
+    .bind_before("/shelf", empty_store("evil-ov"), MountMode::ReadWrite);
+check ns9_escalate_try.read("/devices/mic").tag == LookupTag::NotFound
+check ns9_escalate_try.write("/shelf/index", "hijack").tag == WriteTag::ReadOnlyDenied
+
+// 3. Union mounts (`bind -b`), read precedence, whiteout deletes, and base immutability.
+// r[verify ns9.union.overlay]
+let ns9_overlay_start = ns9_root.bind_before("/page", empty_store("scratch-overlay"), MountMode::ReadWrite);
+check ns9_overlay_start.has_active_overlay("/page")
+let ns9_w1 = ns9_overlay_start.write("/page/cards/code", "let x = 42");
+check ns9_w1.tag == WriteTag::Ok
+let ns9_w2 = ns9_w1.ns.write("/page/cards/new_card", "check x == 42");
+check ns9_w2.tag == WriteTag::Ok
+let ns9_w3 = ns9_w2.ns.remove("/page/cards/obsolete");
+check ns9_w3.tag == WriteTag::Ok
+let ns9_union = ns9_w3.ns;
+
+// Top overlay shadows modified entry, serves added entry, whiteouts deleted entry,
+// and falls through to base for untouched `/page/cards/intro`.
+check ns9_union.read("/page/cards/code").value == "let x = 42"
+check ns9_union.read("/page/cards/code").layer_id == "scratch-overlay"
+check ns9_union.read("/page/cards/new_card").value == "check x == 42"
+check ns9_union.read("/page/cards/obsolete").tag == LookupTag::NotFound
+check ns9_union.read("/page/cards/intro").value == "= Plan 9 notes"
+check ns9_union.read("/page/cards/intro").layer_id == "base-page"
+check ns9_union.list("/page") == ["/page/cards/code", "/page/cards/intro", "/page/cards/new_card"]
+
+// Re-creating a previously whited-out path in the overlay clears its tombstone.
+let ns9_revived = ns9_union.write("/page/cards/obsolete", "revived text").ns;
+check ns9_revived.read("/page/cards/obsolete").value == "revived text"
+
+// Base store and root namespace remain 100% untouched.
+check store_get(ns9_base_page, "cards/code") == "let x = 1"
+check store_get(ns9_base_page, "cards/new_card") == null
+check store_get(ns9_base_page, "cards/obsolete") == "old draft"
+check ns9_root.read("/page/cards/code").value == "let x = 1"
+check ns9_root.read("/page/cards/obsolete").value == "old draft"
+
+// `bind_after` (`bind -a`) places fallback behind base so base wins on collisions.
+let ns9_fallback = store_from_entries("fallback-page", [
+    StoreEntry { path: "cards/intro", body: "shadowed fallback" },
+    StoreEntry { path: "cards/appendix", body: "extra appendix" },
+]);
+let ns9_after = ns9_root.bind_after("/page", ns9_fallback, MountMode::ReadOnly);
+check ns9_after.read("/page/cards/intro").value == "= Plan 9 notes"
+check ns9_after.read("/page/cards/appendix").value == "extra appendix"
+check ns9_after.unmount("/page", "fallback-page").read("/page/cards/appendix").tag == LookupTag::NotFound
+
+// 4. Overlay `diff()`, `drop()` round-trip, and `promote()` round-trip laws.
+// r[verify ns9.union.settle]
+let ns9_diffs = ns9_union.diff("/page");
+check ns9_diffs.len() == 3
+check ns9_diffs[0].path == "/page/cards/code"
+check ns9_diffs[0].kind == DiffKind::Modified
+check ns9_diffs[0].before == "let x = 1"
+check ns9_diffs[0].after == "let x = 42"
+check ns9_diffs[1].path == "/page/cards/new_card"
+check ns9_diffs[1].kind == DiffKind::Added
+check ns9_diffs[2].path == "/page/cards/obsolete"
+check ns9_diffs[2].kind == DiffKind::Deleted
+
+// `drop` discards the overlay cleanly and restores exact base reads.
+let ns9_dropped = ns9_union.drop("/page");
+check not ns9_dropped.has_active_overlay("/page")
+check ns9_dropped.diff("/page").len() == 0
+check ns9_dropped.read("/page/cards/code").value == "let x = 1"
+check ns9_dropped.read("/page/cards/new_card").tag == LookupTag::NotFound
+check ns9_dropped.read("/page/cards/obsolete").value == "old draft"
+check ns9_dropped.list("/page") == ["/page/cards/code", "/page/cards/intro", "/page/cards/obsolete"]
+
+// `promote` folds the overlay onto a mutable target store so the target
+// matches the pre-promote union view key for key, while `ns9_base_page` stays untouched.
+let ns9_promoted = ns9_union.promote("/page", ns9_base_page);
+check ns9_promoted.ok
+check ns9_promoted.applied == 3
+check not ns9_promoted.ns.has_active_overlay("/page")
+check store_get(ns9_promoted.promoted_target, "cards/intro") == "= Plan 9 notes"
+check store_get(ns9_promoted.promoted_target, "cards/code") == "let x = 42"
+check store_get(ns9_promoted.promoted_target, "cards/new_card") == "check x == 42"
+check store_get(ns9_promoted.promoted_target, "cards/obsolete") == null
+check store_get(ns9_base_page, "cards/code") == "let x = 1"
+let ns9_remounted = empty_namespace("post-promote").mount("/page", ns9_promoted.promoted_target, MountMode::ReadWrite);
+check ns9_remounted.list("/page") == ns9_union.list("/page")
+check ns9_remounted.read("/page/cards/code").value == ns9_union.read("/page/cards/code").value
+check ns9_remounted.read("/page/cards/new_card").value == ns9_union.read("/page/cards/new_card").value
+check ns9_remounted.read("/page/cards/obsolete").tag == LookupTag::NotFound

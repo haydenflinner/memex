@@ -1,0 +1,964 @@
+/// tools/memex-page/page.lina — make, read, change and share a Memex page
+/// from a terminal. An agent uses these commands instead of a mouse.
+///
+///   memex new <file.memex|name> [--template blank|doc|app|deck|sketch] [--title T] [--from FILE]
+///   memex open <file.memex|name>
+///   memex see <file.memex|name> [--shot FILE.png]
+///   memex act <file.memex|name> <add|edit|remove|set|check|reload> [--card C] [--kind K] [--text T] [--name N --value V]
+///   memex link <name> --access read|write [--expires 2h|24h|7d|never] [--out FILE] | --revoke LINK
+///   memex share <name> --to "Close Friends"|Friends|<circle>|@handle [--role read|write] [--remove]
+///   memex publish <name> [--as NAME] [--discover] [--live] [--off]
+///
+/// Every command takes `--json`. A target that ends in `.memex` or `.lina`
+/// is a file on disk: the command reads and writes it through
+/// `host/web/scripts/pair.ts`, and a Memex window that has the folder open
+/// follows the file. Any other target is the name of a page in a running
+/// Memex window. The command reaches it through the agent bridge
+/// (`--bridge PORT`, else `$MEMEX_AGENT_PORT`, else 4311) and shows the
+/// keycard in `$MEMEX_KEY` (or `--key-file`). Mint one with
+/// `tools/memex key mint`. Link, share and publish need a live page and a
+/// key minted with `--delegate`.
+///
+/// Self-test: `tools/lina run tools/memex-page/page.lina -- --self-test`.
+// r[impl app.cli.page]
+
+use std::fs;
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+use std::sys;
+use std::time;
+use "../lib/bridge" as bridge;
+use "../lib/json";
+
+const USAGE: str = "memex <new|open|see|act|link|share|publish> <file.memex|page name> [flags]
+
+  new <target> [--template blank|doc|app|deck|sketch] [--title T] [--from FILE.memex]
+  open <target>
+  see <target> [--shot FILE.png]
+  act <target> add    --text T [--kind prose|code|data|…] [--after C]
+  act <target> edit   --card C --text T
+  act <target> remove --card C
+  act <target> set    --name N --value V
+  act <target> check
+  act <target> reload
+  link <page> --access read|write [--expires 2h|24h|7d|1mo|never] [--out FILE]
+  link <page> --revoke LINK
+  share <page> --to \"Close Friends\"|Friends|<circle>|@handle [--role read|write] [--remove]
+  publish <page> [--as NAME] [--discover] [--live] [--off]
+
+A target that ends in .memex or .lina is a file on disk. Any other target is
+a page in a running Memex window, reached through the agent bridge.
+Flags for a live page: --bridge PORT (else $MEMEX_AGENT_PORT, else 4311),
+--key-file FILE (else $MEMEX_KEY). Every command takes --json.
+--text @FILE reads the text from FILE.
+";
+
+// ---- small values ---------------------------------------------------------
+
+fn vs(s: str) -> Value { Value::String(s) }
+fn vn(n: int) -> Value { Value::Number(n.to_float()) }
+fn vb(b: bool) -> Value { Value::Bool(b) }
+
+fn is_null(v: Value) -> bool {
+    (parse::to_json(v) absolve |_| "null") == "null"
+}
+
+fn fail(msg: str, code: int) -> () {
+    sys::eprint(f"memex: {msg}\n");
+    sys::exit(code);
+}
+
+/// One command line: the positionals, the flags with a value, the bare flags.
+struct Args {
+    pos: [str],
+    vals: {str},
+    flags: [str],
+}
+
+const BARE_FLAGS: [str] = ["json", "discover", "live", "off", "remove", "self-test", "help", "person", "circle"];
+
+fn parse_args(argv: [str]) -> Args! {
+    let a = Args { pos = [], vals = dict::new(), flags = [] };
+    let i = 0;
+    while i < argv.len() {
+        let w = argv[i];
+        if w.starts_with("--") && w.len() > 2 {
+            let body = w.slice_from(2);
+            let eq = body.split("=");
+            if eq.len() > 1 {
+                a.vals[eq[0]] = body.slice_from(eq[0].len() + 1);
+            } else if BARE_FLAGS.contains(body) {
+                a.flags.push(body);
+            } else {
+                if i + 1 >= argv.len() {
+                    raise f"--{body} needs a value";
+                }
+                a.vals[body] = argv[i + 1];
+                i += 1;
+            }
+        } else {
+            a.pos.push(w);
+        }
+        i += 1;
+    }
+    a
+}
+
+impl Args {
+    fn val(self, k: str) -> str { self.vals.get(k) ?? "" }
+    fn has(self, k: str) -> bool { self.flags.contains(k) }
+}
+
+/// A target that names a file on disk.
+// r[impl app.cli.page]
+fn is_file_target(t: str) -> bool {
+    t.ends_with(".memex") || t.ends_with(".lina")
+}
+
+/// `--text @FILE` reads FILE. `@@x` is the literal text `@x`.
+fn text_arg(raw: str) -> str! {
+    if raw.starts_with("@@") {
+        return raw.slice_from(1);
+    }
+    if raw.starts_with("@") {
+        return fs::read(raw.slice_from(1))?;
+    }
+    raw
+}
+
+// ---- link expiry ----------------------------------------------------------
+
+/// The unix ms at which a link made `now_ms` with lifetime `words` ends, 0
+/// for a link that holds until it is revoked. The words are the ones
+/// `tools/memex key mint --expires` takes: 30m, 2h, 24h, 7d, 2w, 1mo, never.
+// r[impl app.cli.page]
+fn expiry_ms(words: str, now_ms: int) -> int! {
+    let w = words.trim().to_lower();
+    if w == "" || w == "never" {
+        return 0;
+    }
+    let caps = re"^([0-9]+)\s*(m|min|h|d|w|mo)$".captures(w);
+    if caps.len() < 3 {
+        raise f"--expires {words}: write a number and a unit: 30m, 2h, 24h, 7d, 2w, 1mo, or never";
+    }
+    let n = caps[1].to_int() ?? 0;
+    if n <= 0 {
+        raise f"--expires {words}: the number must be above zero";
+    }
+    let unit = caps[2];
+    let ms = if unit == "m" || unit == "min" { 60000 }
+        else if unit == "h" { 3600000 }
+        else if unit == "d" { 86400000 }
+        else if unit == "w" { 604800000 }
+        else { 2592000000 };
+    now_ms + n * ms
+}
+
+fn two(n: int) -> str {
+    if n < 10 { f"0{n}" } else { f"{n}" }
+}
+
+/// The UTC minute of a unix ms, as `2026-12-13 14:05 UTC`.
+fn utc_minute(ms: int) -> str {
+    let mins = ms ~/ 60000;
+    let days = mins ~/ 1440;
+    let rem = mins mod 1440;
+    // Civil date from a day count (days since 1970-01-01).
+    let z = days + 719468;
+    let era = z ~/ 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe ~/ 1460 + doe ~/ 36524 - doe ~/ 146096) ~/ 365;
+    let doy = doe - (365 * yoe + yoe ~/ 4 - yoe ~/ 100);
+    let mp = (5 * doy + 2) ~/ 153;
+    let d = doy - (153 * mp + 2) ~/ 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 });
+    f"{y}-{two(m)}-{two(d)} {two(rem ~/ 60)}:{two(rem mod 60)} UTC"
+}
+
+// ---- templates ------------------------------------------------------------
+
+/// One card of a page: its kind and its text.
+struct Card {
+    kind: str,
+    text: str,
+}
+
+fn card(kind: str, text: str) -> Card { Card { kind, text } }
+
+const TEMPLATES: [str] = ["blank", "doc", "app", "deck", "sketch"];
+
+/// The cards a new page starts with.
+// r[impl app.cli.page]
+fn template_cards(name: str, title: str) -> [Card]! {
+    let head = card("prose", f"= {title}");
+    if name == "blank" {
+        return [head];
+    }
+    if name == "doc" {
+        return [
+            head,
+            card("prose", "Write here. The text is Typst: `*bold*`, `_emphasis_`, `== A heading`."),
+            card("code", "let answer = 6 * 7\n\ncheck answer == 42"),
+        ];
+    }
+    if name == "app" {
+        return [
+            head,
+            card("prose", "Change `count` and the page follows. `memex act` with `set --name count --value 5` does the same from a terminal."),
+            card("code", "let count = 3\nlet doubled = count * 2\n\ncheck doubled == count * 2"),
+        ];
+    }
+    if name == "deck" {
+        return [
+            head,
+            card("prose", "== First slide\n\nOne idea for this slide."),
+            card("notes", "What to say on the first slide."),
+            card("prose", "== Second slide\n\nThe next idea."),
+            card("notes", "What to say on the second slide."),
+        ];
+    }
+    if name == "sketch" {
+        return [
+            head,
+            card("prose", "Pick the ink pen (`b`) and draw on the sheet. Code cards are optional."),
+        ];
+    }
+    raise f"no template `{name}`. Choose one of: {TEMPLATES.join(", ")}";
+}
+
+/// The `.memex` text of a list of cards: prose is bare, a code card is a
+/// `lina` fence, any other kind is a fence of its own name.
+fn memex_text(cards: [Card]) -> str {
+    let parts: [str] = [];
+    for c in cards {
+        let t = c.text.trim();
+        if t == "" {
+            continue;
+        }
+        if c.kind == "prose" {
+            parts.push(t);
+        } else {
+            let fence = if c.kind == "code" { "lina" } else { c.kind };
+            parts.push("```" + fence + "\n" + t + "\n```");
+        }
+    }
+    parts.join("\n\n") + "\n"
+}
+
+/// A title from a file path or page name: `notes/my-garden.memex` is `My garden`.
+fn title_of(target: str) -> str {
+    let leaf = target.split("/")[target.split("/").len() - 1];
+    let stem = leaf.sed("\\.(memex|lina)$", "").replace("-", " ").replace("_", " ").trim();
+    if stem == "" {
+        return "Untitled";
+    }
+    stem.slice(0, 1).to_upper() + stem.slice_from(1)
+}
+
+// ---- set: one top-level binding -------------------------------------------
+
+/// Are the brackets and quotes of one line of Lina closed?
+fn closed(src: str) -> bool {
+    let depth = 0;
+    let quote = false;
+    let prev = " ";
+    for c in src.chars() {
+        if quote {
+            if c == "\"" && prev != "\\" {
+                quote = false;
+            }
+        } else if c == "\"" {
+            quote = true;
+        } else if c == "(" || c == "[" || c == "{" {
+            depth += 1;
+        } else if c == ")" || c == "]" || c == "}" {
+            depth -= 1;
+        }
+        prev = if prev == "\\" && c == "\\" { " " } else { c };
+    }
+    depth == 0 && !quote
+}
+
+/// `text` with the top-level `let name = …` or `const name = …` line given
+/// `value`, or null when no line binds `name`. The same rule as the
+/// bridge's `memex_act set` (host/agent-mcp/src/tools.rs `set_binding`).
+// r[impl app.cli.page]
+fn set_binding(text: str, name: str, value: str) -> str?! {
+    if value.contains("\n") || !closed(value) {
+        raise f"set: the value for `{name}` must be one closed line of Lina";
+    }
+    if !re"^[A-Za-z_][A-Za-z0-9_-]*$".is_match(name) {
+        raise f"set: `{name}` is not a name";
+    }
+    let lines = text.split("\n");
+    let pat = binding_pattern(name);
+    for (i, line) in lines.enumerate() {
+        let caps = regex::captures(pat, line) absolve |_| [];
+        if caps.len() < 3 {
+            continue;
+        }
+        let old = caps[2].trim();
+        if !closed(old) {
+            raise f"set: `{name}` is bound over several lines. Change that card with `act edit`";
+        }
+        let semi = if old.ends_with(";") { ";" } else { "" };
+        let v = value.trim().sed(";+$", "");
+        lines[i] = caps[1] + " " + v + semi;
+        return lines.join("\n");
+    }
+    null
+}
+
+/// Matches `let NAME [: type] =` at the start of a line. Group 1 is the
+/// line up to and including `=`, group 2 the old value. `==` never matches.
+fn binding_pattern(name: str) -> str {
+    "^((?:let|const)\\s+" + name + "\\s*(?::[^=]*)?=)((?:[^=].*)?)$"
+}
+
+// ---- file mode ------------------------------------------------------------
+
+/// The repo root: two folders up from this script's folder.
+fn repo_root() -> str {
+    let parts = sys::file().split("/");
+    parts.slice(0, parts.len() - 3).join("/")
+}
+
+fn abs_path(p: str) -> str {
+    if p.starts_with("/") {
+        return p;
+    }
+    (fs::cwd() absolve |_| ".") + "/" + p
+}
+
+/// Run one `pair.ts` op on a page file. Answers (exit code, stdout, stderr).
+fn pair(file: str, op: str, rest: [str]) -> (int, str, str) {
+    let argv = ["-c", "cd \"$1\" && shift && exec node scripts/pair.ts \"$@\"", "_", repo_root() + "/host/web", abs_path(file), op] + rest;
+    let out = process::output("sh", argv) absolve |why| process::Output { code = -1, stdout = "", stderr = f"{why}" };
+    (out.code, out.stdout, out.stderr)
+}
+
+/// A `pair.ts` op that answers JSON. A failed op raises its stderr.
+fn pair_json(file: str, op: str, rest: [str]) -> Value! {
+    let (code, out, err) = pair(file, op, rest);
+    let v = parse::from_json(out) absolve |_| Value::Null;
+    if is_null(v) {
+        raise f"{op} {file}: {if err.trim() != "" { err.trim() } else { f"exit {code}" }}";
+    }
+    v
+}
+
+/// The file's cards as `pair read` lists them.
+fn file_cards(file: str) -> [Value]! {
+    (pair_json(file, "read", [])?).get("cards").as_array() ?? []
+}
+
+/// The index of the card `--card` names in a file: a number, or `#n`.
+fn file_index(file: str, raw: str) -> int! {
+    let n = raw.sed("^#", "").to_int() ?? -1;
+    let have = (file_cards(file)?).len();
+    if n < 0 || n >= have {
+        raise f"--card {raw}: this file has cards 0 to {have - 1}. `memex see {file}` lists them";
+    }
+    n
+}
+
+fn file_see(file: str) -> Value! {
+    if !fs::is_file(file) {
+        raise f"no file {file}. Make it with `memex new {file}`";
+    }
+    let read = pair_json(file, "read", [])?;
+    let check = pair_json(file, "check", ["--json"])?;
+    let live = pair_json(file, "live", []) absolve |e| parse::from_json("{\"error\":" + (parse::to_json(vs(f"{e}")) absolve |_| "\"\"") + "}") absolve |_| Value::Null;
+    let out: {Value} = dict::new();
+    out["mode"] = vs("file");
+    out["page"] = vs(file);
+    out["cards"] = read.get("cards");
+    out["missing"] = read.get("missing");
+    out["check"] = check;
+    out["live"] = live;
+    // A file on disk has no roster: nobody else can open it.
+    let share: {Value} = dict::new();
+    share["audience"] = vs("local: a file on this machine. Nobody else can open it.");
+    share["published"] = vs("no");
+    out["share"] = Value::Object(share);
+    Value::Object(out)
+}
+
+// ---- live mode ------------------------------------------------------------
+
+/// The bridge a live command talks to.
+struct Live {
+    port: int,
+    key: str,
+}
+
+fn live_from(a: Args) -> Live! {
+    let port = if a.val("bridge") != "" { a.val("bridge").to_int() ?? 0 }
+        else { ((sys::env("MEMEX_AGENT_PORT") ?? (sys::env("NINA_AGENT_PORT") ?? "4311")).to_int() ?? 0) };
+    if port <= 0 {
+        raise "--bridge needs a port number";
+    }
+    let key = if a.val("key-file") != "" { (fs::read(a.val("key-file"))?).trim() } else { (sys::env("MEMEX_KEY") ?? "").trim() };
+    if key != "" && !re"^[A-Za-z0-9._-]+$".is_match(key) {
+        raise "the keycard holds a character a keycard never has. Check $MEMEX_KEY or --key-file";
+    }
+    Live { port, key }
+}
+
+impl Live {
+    fn headers(self) -> [str] {
+        let h = bridge::headers(self.port).filter(|x| !x.starts_with("x-memex-key:"));
+        if self.key != "" {
+            h.push("x-memex-key: " + self.key);
+        }
+        h
+    }
+
+    /// Run one app op. A refusal raises the bridge's or the app's own words.
+    fn issue(self, op: str, args: {Value}) -> Value! {
+        let payload: {Value} = dict::new();
+        payload["op"] = vs(op);
+        payload["args"] = Value::Object(args);
+        payload["by"] = vs("memex-cli");
+        payload["mode"] = vs("full");
+        payload["ms"] = vn(60000);
+        let body = parse::to_json(Value::Object(payload))?;
+        let url = f"http://127.0.0.1:{self.port}/agent/issue";
+        let (status, text) = http::post(url, body, self.headers(), 70000) absolve |e| (-1, f"{e}");
+        if status < 0 {
+            raise f"no agent bridge answers on port {self.port} ({text}). Start one with `literate-agent-mcp --port {self.port}` and open Memex with `?agent={self.port}`";
+        }
+        let j = parse::from_json(text) absolve |_| Value::Null;
+        if status < 200 || status >= 300 || !j.get("ok").bool_or(false) {
+            let why = j.get("error").str_or(f"bridge HTTP {status}");
+            raise f"{op}: {why}";
+        }
+        let r = j.get("result");
+        // The app answers a refusal as a result with ok:false.
+        if !is_null(r.get("ok")) && !r.get("ok").bool_or(true) && r.get("error").str_or("") != "" {
+            raise f"{op}: {r.get("error").str_or("")}";
+        }
+        r
+    }
+}
+
+fn page_args(page: str) -> {Value} {
+    let d: {Value} = dict::new();
+    d["page"] = vs(page);
+    d
+}
+
+/// The card value an app op takes: a number stays a number, `#3` and ids pass as text.
+fn card_ref(raw: str) -> Value {
+    match raw.to_int() {
+        null => vs(raw),
+        n => vn(n!),
+    }
+}
+
+fn live_see(l: Live, page: str, shot: str) -> Value! {
+    let read = l.issue("readpage", page_args(page))?;
+    let check = l.issue("check", page_args(page))?;
+    let live = l.issue("live", page_args(page)) absolve |e| vs(f"{e}");
+    let sa = page_args(page);
+    sa["op"] = vs("state");
+    let share = l.issue("share", sa) absolve |e| vs(f"{e}");
+    let out: {Value} = dict::new();
+    out["mode"] = vs("live");
+    out["page"] = vs(page);
+    out["cards"] = read.get("cards");
+    out["check"] = check;
+    out["live"] = live;
+    out["share"] = share;
+    if shot != "" {
+        let va = page_args(page);
+        va["target"] = vs("page");
+        let img = l.issue("see", va)?;
+        let data = img.get("__image").get("data").str_or("");
+        if data == "" {
+            raise "see: the app sent no picture";
+        }
+        fs::write_bytes(shot, std::bytes::from_base64(data)?)?;
+        let pic: {Value} = dict::new();
+        pic["file"] = vs(shot);
+        pic["w"] = img.get("w");
+        pic["h"] = img.get("h");
+        pic["box"] = img.get("meta").get("box");
+        out["picture"] = Value::Object(pic);
+    }
+    Value::Object(out)
+}
+
+// ---- printing -------------------------------------------------------------
+
+fn one_line(s: str, max: int) -> str {
+    let flat = re"\s+".replace_all(s, " ").trim();
+    let cs = flat.chars();
+    if cs.len() <= max {
+        return flat;
+    }
+    cs.slice(0, max).join("") + "…"
+}
+
+fn emit(a: Args, v: Value, human: str) -> () {
+    if a.has("json") {
+        print(json_pretty(v, 2, ["ok", "mode", "page", "cards", "check", "live", "share"]));
+    } else {
+        print(human);
+    }
+}
+
+/// The human form of a `see` answer: cards, checks, drawings, audience.
+fn see_text(v: Value) -> str {
+    let lines: [str] = [];
+    let cards = v.get("cards").as_array() ?? [];
+    lines.push(f"{v.get("page").str_or("")}  ({v.get("mode").str_or("")}, {cards.len()} cards)");
+    for (i, c) in cards.enumerate() {
+        let id = c.get("id").str_or("");
+        let tag = if id != "" { f" {id.chars().slice(0, 8).join("")}" } else { "" };
+        lines.push(f"  #{i}{tag} {c.get("kind").str_or("?")}: {one_line(c.get("text").str_or(""), 72)}");
+    }
+    let missing = v.get("missing").as_array() ?? [];
+    if missing.len() > 0 {
+        lines.push("missing includes: " + missing.map(|m| m.str_or("")).join(", "));
+    }
+    let ck = v.get("check");
+    let err = ck.get("compileError").str_or("");
+    let results = ck.get("results").as_array() ?? [];
+    let diags = ck.get("diagnostics").as_array() ?? [];
+    if err != "" {
+        lines.push("check: does not compile: " + one_line(err, 160));
+    } else if results.len() > 0 {
+        let bad = results.filter(|r| !r.get("ok").bool_or(false) && !r.get("notReached").bool_or(false));
+        lines.push(f"check: {results.len() - bad.len()} of {results.len()} pass");
+        for r in bad {
+            lines.push("  ✗ " + one_line(r.get("src").str_or(r.get("name").str_or("")) + " " + r.get("message").str_or(""), 160));
+        }
+    } else if !is_null(ck.get("error_count")) {
+        lines.push(f"check: {ck.get("error_count").int_or(0)} errors, {ck.get("warning_count").int_or(0)} warnings");
+        for d in diags {
+            lines.push("  ✗ " + one_line(d.get("message").str_or(""), 160));
+        }
+    } else {
+        lines.push("check: no check lines");
+    }
+    let scenes = v.get("live").get("scenes").as_array() ?? [];
+    if scenes.len() > 0 {
+        lines.push("draws: " + scenes.map(|s| {
+            let n = s.get("prims").as_array();
+            let count = if n == null { s.get("prims").int_or(0) } else { (n!).len() };
+            f"{s.get("name").str_or("?")} ({count} shapes)"
+        }).join(", "));
+    }
+    let sh = v.get("share");
+    if sh.get("audience").str_or("") != "" {
+        lines.push("audience: " + sh.get("audience").str_or(""));
+    } else if !is_null(sh.get("access")) {
+        let members = sh.get("members").as_array() ?? [];
+        let circles = sh.get("circles").as_array() ?? [];
+        let links = sh.get("links").as_array() ?? [];
+        lines.push(f"audience: {members.len()} members, {circles.len()} circles, {links.len()} live links, anyone: {sh.get("access").str_or("none")}");
+        for c in circles {
+            lines.push(f"  circle {c.get("name").str_or("a circle")} ({c.get("role").str_or("")})");
+        }
+        let p = sh.get("published");
+        let line = p.get("line").str_or("");
+        lines.push("published: " + (if line != "" { line } else { "no" }));
+    } else if sh.str_or("") != "" {
+        lines.push("audience: not read (" + one_line(sh.str_or(""), 120) + ")");
+    }
+    if v.get("picture").get("file").str_or("") != "" {
+        lines.push("picture: " + v.get("picture").get("file").str_or(""));
+    }
+    lines.join("\n")
+}
+
+// ---- commands -------------------------------------------------------------
+
+fn need_live(cmd: str, target: str) -> ()! {
+    if is_file_target(target) {
+        raise f"{cmd} needs a page in a Memex window, and {target} is a file on disk. Put it in the window first: `memex new NAME --from {target}`";
+    }
+    return;
+}
+
+fn cmd_new(a: Args, target: str) -> ()! {
+    let title = if a.val("title") != "" { a.val("title") } else { title_of(target) };
+    let template = if a.val("template") != "" { a.val("template") } else { "blank" };
+    let cards = template_cards(template, title)?;
+    let from = a.val("from");
+    if is_file_target(target) {
+        if fs::exists(target) {
+            raise f"{target} exists. `memex see {target}` reads it";
+        }
+        let text = if from != "" { fs::read(from)? } else { memex_text(cards) };
+        let parts = abs_path(target).split("/");
+        fs::make_dir(parts.slice(0, parts.len() - 1).join("/"))?;
+        fs::write(target, text)?;
+        let out: {Value} = dict::new();
+        out["ok"] = vb(true);
+        out["mode"] = vs("file");
+        out["page"] = vs(target);
+        out["template"] = vs(if from != "" { "from " + from } else { template });
+        emit(a, Value::Object(out), f"made {target} ({if from != "" { "copied from " + from } else { template }}). A Memex window with this folder open as a project shows it.");
+        return;
+    }
+    let l = live_from(a)?;
+    if from != "" {
+        cards = [];
+        for c in file_cards(from)? {
+            cards.push(card(c.get("kind").str_or("prose"), c.get("text").str_or("")));
+        }
+    }
+    let ca: {Value} = dict::new();
+    ca["name"] = vs(target);
+    let made = l.issue("create", ca)?;
+    let page = made.get("page").str_or(target);
+    let ids: [Value] = [];
+    for c in cards {
+        let ia = page_args(page);
+        ia["kind"] = vs(c.kind);
+        ia["text"] = vs(c.text);
+        ids.push((l.issue("insert", ia)?).get("id"));
+    }
+    let out: {Value} = dict::new();
+    out["ok"] = vb(true);
+    out["mode"] = vs("live");
+    out["page"] = vs(page);
+    out["template"] = vs(if from != "" { "from " + from } else { template });
+    out["cards"] = Value::Array(ids);
+    out["roster"] = made.get("roster");
+    emit(a, Value::Object(out), f"made page {page} ({cards.len()} cards). It is open in the Memex window, and only you can open it.");
+    return;
+}
+
+fn cmd_open(a: Args, target: str) -> ()! {
+    if is_file_target(target) {
+        let v = file_see(target)?;
+        emit(a, v, see_text(v) + "\nA Memex window with this folder open as a project shows this file and follows each edit on disk.");
+        return;
+    }
+    let l = live_from(a)?;
+    let ga: {Value} = dict::new();
+    ga["name"] = vs(target);
+    let r = l.issue("goto", ga)?;
+    emit(a, r, f"opened {r.get("page").str_or(target)} in the Memex window");
+    return;
+}
+
+fn cmd_see(a: Args, target: str) -> ()! {
+    let v = if is_file_target(target) { file_see(target)? } else { live_see(live_from(a)?, target, a.val("shot"))? };
+    emit(a, v, see_text(v));
+    return;
+}
+
+fn cmd_act(a: Args, target: str) -> ()! {
+    let verb = if a.pos.len() > 2 { a.pos[2] } else { "" };
+    if !["add", "edit", "remove", "set", "check", "reload"].contains(verb) {
+        raise "act needs a verb: add, edit, remove, set, check or reload";
+    }
+    let text = text_arg(a.val("text"))?;
+    let file = is_file_target(target);
+    let did: {Value} = dict::new();
+    did["op"] = vs(verb);
+    did["page"] = vs(target);
+    if file {
+        if !fs::is_file(target) {
+            raise f"no file {target}. Make it with `memex new {target}`";
+        }
+        if verb == "add" {
+            if text == "" { raise "act add needs --text"; }
+            let kind = if a.val("kind") != "" { a.val("kind") } else { "prose" };
+            let at = if a.val("after") != "" { f"{file_index(target, a.val("after"))? + 1}" } else { "-1" };
+            did["result"] = pair_json(target, "insert", [at, kind, text])?;
+        } else if verb == "edit" {
+            if a.val("card") == "" || text == "" { raise "act edit needs --card and --text"; }
+            did["result"] = pair_json(target, "write", [f"{file_index(target, a.val("card"))?}", text])?;
+        } else if verb == "remove" {
+            if a.val("card") == "" { raise "act remove needs --card"; }
+            did["result"] = pair_json(target, "delete", [f"{file_index(target, a.val("card"))?}"])?;
+        } else if verb == "set" {
+            if a.val("name") == "" || a.val("value") == "" { raise "act set needs --name and --value"; }
+            let done = false;
+            for (i, c) in (file_cards(target)?).enumerate() {
+                if c.get("kind").str_or("") != "code" { continue; }
+                let next = set_binding(c.get("text").str_or(""), a.val("name"), a.val("value"))?;
+                if next != null {
+                    did["result"] = pair_json(target, "write", [f"{i}", next!])?;
+                    did["card"] = vn(i);
+                    done = true;
+                    break;
+                }
+            }
+            if !done { raise f"set: no code card binds `{a.val("name")}` at the top level (`let {a.val("name")} = …`)"; }
+        }
+        // `reload` has nothing to do for a file: the window follows the disk.
+        did["check"] = pair_json(target, "check", ["--json"])?;
+    } else {
+        let l = live_from(a)?;
+        if verb == "add" {
+            if text == "" { raise "act add needs --text"; }
+            let ia = page_args(target);
+            ia["kind"] = vs(if a.val("kind") != "" { a.val("kind") } else { "prose" });
+            ia["text"] = vs(text);
+            if a.val("after") != "" { ia["after"] = card_ref(a.val("after")); }
+            did["result"] = l.issue("insert", ia)?;
+        } else if verb == "edit" {
+            if a.val("card") == "" || text == "" { raise "act edit needs --card and --text"; }
+            let wa = page_args(target);
+            wa["card"] = card_ref(a.val("card"));
+            wa["text"] = vs(text);
+            did["result"] = l.issue("write", wa)?;
+        } else if verb == "remove" {
+            if a.val("card") == "" { raise "act remove needs --card"; }
+            let da = page_args(target);
+            da["card"] = card_ref(a.val("card"));
+            did["result"] = l.issue("delete", da)?;
+        } else if verb == "set" {
+            if a.val("name") == "" || a.val("value") == "" { raise "act set needs --name and --value"; }
+            let read = l.issue("readpage", page_args(target))?;
+            let done = false;
+            for c in (read.get("cards").as_array() ?? []) {
+                if c.get("kind").str_or("") != "code" { continue; }
+                let next = set_binding(c.get("text").str_or(""), a.val("name"), a.val("value"))?;
+                if next != null {
+                    let wa = page_args(target);
+                    wa["card"] = c.get("id");
+                    wa["text"] = vs(next!);
+                    did["result"] = l.issue("write", wa)?;
+                    did["card"] = c.get("id");
+                    done = true;
+                    break;
+                }
+            }
+            if !done { raise f"set: no code card binds `{a.val("name")}` at the top level (`let {a.val("name")} = …`)"; }
+        } else if verb == "reload" {
+            let ga: {Value} = dict::new();
+            ga["name"] = vs(target);
+            did["result"] = l.issue("goto", ga)?;
+        }
+        did["check"] = l.issue("check", page_args(target))?;
+    }
+    did["ok"] = vb(true);
+    let v = Value::Object(did);
+    let shown: {Value} = dict::new();
+    shown["page"] = vs(target);
+    shown["mode"] = vs(if file { "file" } else { "live" });
+    shown["cards"] = Value::Array([]);
+    shown["check"] = v.get("check");
+    let tail = see_text(Value::Object(shown)).split("\n").filter(|l| l.starts_with("check") || l.starts_with("  ✗")).join("\n");
+    emit(a, v, f"{verb} done on {target}\n{tail}");
+    return;
+}
+
+fn cmd_link(a: Args, target: str) -> ()! {
+    need_live("link", target)?;
+    let l = live_from(a)?;
+    let sa = page_args(target);
+    if a.val("revoke") != "" {
+        sa["op"] = vs("revoke");
+        // A whole link url carries the id nowhere, so revoke takes the id.
+        sa["link"] = vs(a.val("revoke"));
+        let r = l.issue("share", sa)?;
+        emit(a, r, f"revoked link {a.val("revoke")} on {target}. It opens nothing now.");
+        return;
+    }
+    let access = a.val("access");
+    if access != "read" && access != "write" {
+        raise "link needs --access read or --access write";
+    }
+    let exp = expiry_ms(a.val("expires"), time::now_ms())?;
+    sa["op"] = vs("link");
+    sa["role"] = vs(access);
+    if exp > 0 { sa["exp"] = vn(exp); }
+    let r = l.issue("share", sa)?;
+    let url = r.get("url").str_or(r.get("ticket").str_or(""));
+    if url == "" {
+        raise "link: the app made no link";
+    }
+    let id = r.get("link").str_or("");
+    let ends = if exp > 0 { "ends " + utc_minute(exp) } else { "holds until you revoke it" };
+    let out_file = a.val("out");
+    if out_file != "" {
+        // The link is a secret: the file is made 0600 before the link goes in.
+        process::run("sh", ["-c", "umask 077 && : > \"$1\" && chmod 600 \"$1\"", "_", out_file], null, null)?;
+        fs::write(out_file, url + "\n")?;
+        let o: {Value} = dict::new();
+        o["ok"] = vb(true);
+        o["page"] = vs(target);
+        o["access"] = vs(access);
+        o["link"] = vs(id);
+        o["exp"] = vn(exp);
+        o["file"] = vs(out_file);
+        emit(a, Value::Object(o), f"{access} link to {target} written to {out_file} (mode 0600). It {ends}. Revoke it with: memex link {target} --revoke {id}");
+        return;
+    }
+    let o: {Value} = dict::new();
+    o["ok"] = vb(true);
+    o["page"] = vs(target);
+    o["access"] = vs(access);
+    o["link"] = vs(id);
+    o["exp"] = vn(exp);
+    o["url"] = vs(url);
+    emit(a, Value::Object(o), f"{url}\n{access} link to {target}. It {ends}. Anyone who holds it gets in. Revoke it with: memex link {target} --revoke {id}");
+    return;
+}
+
+/// Does `--to` name a person: an @handle or a 64-hex person id?
+fn is_person(to: str) -> bool {
+    to.starts_with("@") || re"^[0-9a-f]{64}$".is_match(to)
+}
+
+fn cmd_share(a: Args, target: str) -> ()! {
+    need_live("share", target)?;
+    let to = a.val("to").trim();
+    if to == "" {
+        raise "share needs --to: \"Close Friends\", Friends, a circle of yours, or @handle";
+    }
+    let role = if a.val("role") != "" { a.val("role") } else { "read" };
+    let l = live_from(a)?;
+    let sa = page_args(target);
+    let person = (is_person(to) || a.has("person")) && !a.has("circle");
+    if person {
+        if a.has("remove") {
+            // The roster names a person by id, so find theirs by label.
+            let ma = page_args(target);
+            ma["op"] = vs("members");
+            let rows = (l.issue("share", ma)?).get("members").as_array() ?? [];
+            let hit = "";
+            for m in rows {
+                let label = m.get("label").str_or("");
+                let pr = m.get("principal").str_or("");
+                if label == to || label == to.sed("^@", "") || pr == "p:" + to { hit = pr; }
+            }
+            if hit == "" { raise f"{to} is not on {target}"; }
+            sa["op"] = vs("unshare");
+            sa["principal"] = vs(hit);
+        } else {
+            sa["op"] = vs("share");
+            sa["who"] = vs(to);
+            sa["role"] = vs(role);
+        }
+    } else {
+        sa["op"] = vs(if a.has("remove") { "uncircle" } else { "circle" });
+        sa["to"] = vs(to);
+        if !a.has("remove") { sa["role"] = vs(role); }
+    }
+    let r = l.issue("share", sa)?;
+    let who = r.get("circle").str_or(to);
+    emit(a, r, if a.has("remove") { f"took {target} back from {who}" } else { f"sent {target} to {who} ({role})" });
+    return;
+}
+
+fn cmd_publish(a: Args, target: str) -> ()! {
+    need_live("publish", target)?;
+    let l = live_from(a)?;
+    let sa = page_args(target);
+    sa["op"] = vs("publish");
+    if a.val("as") != "" { sa["name"] = vs(a.val("as")); }
+    if a.has("off") {
+        sa["on"] = vb(false);
+    } else {
+        // A publish freezes a copy unless --live asks for the page itself.
+        sa["frozen"] = vb(!a.has("live"));
+        if a.has("discover") { sa["discover"] = vb(true); }
+    }
+    let r = l.issue("share", sa)?;
+    let name = r.get("name").str_or(target);
+    let human = if a.has("off") { f"unpublished {name}" }
+        else if r.get("frozen").bool_or(false) { f"published a frozen copy of {target} as {name}. Readers see the page as it is now. Later edits stay private until you publish again." }
+        else { f"published {target} as {name}. Readers see each edit." };
+    let note = r.get("discover").str_or("");
+    emit(a, r, if note != "" { human + "\nDiscover: " + note } else { human });
+    return;
+}
+
+// ---- self-test ------------------------------------------------------------
+
+fn self_test() -> int {
+    let fails: [str] = [];
+    let ok = |name: str, cond: bool| {
+        if cond { print(f"ok   {name}"); } else { print(f"FAIL {name}"); fails.push(name); }
+    };
+    ok("a .memex target is a file", is_file_target("notes/garden.memex") && is_file_target("kit.lina"));
+    ok("a name is a live page", !is_file_target("garden") && !is_file_target("@maya/garden"));
+    ok("title from a path", title_of("notes/my-garden.memex") == "My garden" && title_of("plan") == "Plan");
+    let now = 1000;
+    ok("expiry words", (expiry_ms("2h", now) absolve |_| -1) == now + 7200000 && (expiry_ms("7d", now) absolve |_| -1) == now + 604800000 && (expiry_ms("1mo", now) absolve |_| -1) == now + 2592000000);
+    ok("never ends at 0", (expiry_ms("never", now) absolve |_| -1) == 0 && (expiry_ms("", now) absolve |_| -1) == 0);
+    ok("an expiry prints as a UTC minute", utc_minute(1709251199987) == "2024-02-29 23:59 UTC" && utc_minute(0) == "1970-01-01 00:00 UTC");
+    ok("bad expiry refuses", (expiry_ms("soon", now) absolve |_| -1) == -1 && (expiry_ms("0h", now) absolve |_| -1) == -1);
+    for t in TEMPLATES {
+        let cards = template_cards(t, "T") absolve |_| [];
+        ok(f"template {t} starts with its title", cards.len() > 0 && cards[0].text == "= T");
+    }
+    ok("an unknown template refuses", (template_cards("zine", "T") absolve |_| []).len() == 0);
+    ok("page text: prose bare, code fenced", memex_text([card("prose", "= T"), card("code", "let a = 1"), card("notes", "say")]) == "= T\n\n```lina\nlet a = 1\n```\n\n```notes\nsay\n```\n");
+    let src = "let count = 3\nlet doubled = count * 2;\n  let count = 9\ncheck count == 3";
+    ok("set rewrites the top-level binding", (set_binding(src, "count", "5") absolve |_| null) == "let count = 5\nlet doubled = count * 2;\n  let count = 9\ncheck count == 3");
+    ok("set keeps a semicolon", (set_binding(src, "doubled", "count * 4") absolve |_| null) == "let count = 3\nlet doubled = count * 4;\n  let count = 9\ncheck count == 3");
+    ok("set keeps a type", (set_binding("const N: int = 2", "N", "7") absolve |_| null) == "const N: int = 7");
+    ok("set misses an unknown name", (set_binding(src, "coun", "5") absolve |_| "raised") == null);
+    ok("set refuses an open value", (set_binding(src, "count", "[1, 2") absolve |_| "raised") == "raised");
+    ok("set leaves a comparison alone", (set_binding("let a == 2", "a", "5") absolve |_| "raised") == null);
+    ok("a person is a handle or an id", is_person("@maya") && !is_person("Close Friends") && !is_person("Friends"));
+    let shown: {Value} = dict::new();
+    shown["page"] = vs("p");
+    shown["mode"] = vs("file");
+    shown["cards"] = parse::from_json("[{\"kind\":\"code\",\"text\":\"let a = 1\"}]") absolve |_| Value::Null;
+    shown["check"] = parse::from_json("{\"results\":[{\"ok\":true},{\"ok\":false,\"src\":\"check a == 2\"}]}") absolve |_| Value::Null;
+    let text = see_text(Value::Object(shown));
+    ok("see lists cards and failed checks", text.contains("#0 code: let a = 1") && text.contains("check: 1 of 2 pass") && text.contains("✗ check a == 2"));
+    if fails.len() > 0 {
+        print(f"{fails.len()} failed");
+        return 1;
+    }
+    print("memex page: all ok");
+    0
+}
+
+// ---- main -----------------------------------------------------------------
+
+fn run(argv: [str]) -> ()! {
+    let a = parse_args(argv)?;
+    if a.has("self-test") {
+        sys::exit(self_test());
+    }
+    if a.has("help") || a.pos.len() == 0 {
+        print(USAGE);
+        if a.pos.len() == 0 && !a.has("help") { sys::exit(2); }
+        return;
+    }
+    let cmd = a.pos[0];
+    if !["new", "open", "see", "act", "link", "share", "publish"].contains(cmd) {
+        raise f"no command `{cmd}`.\n{USAGE}";
+    }
+    if a.pos.len() < 2 {
+        raise f"{cmd} needs a page: a file that ends in .memex, or a page name";
+    }
+    let target = a.pos[1];
+    if cmd == "new" { cmd_new(a, target)?; }
+    else if cmd == "open" { cmd_open(a, target)?; }
+    else if cmd == "see" { cmd_see(a, target)?; }
+    else if cmd == "act" { cmd_act(a, target)?; }
+    else if cmd == "link" { cmd_link(a, target)?; }
+    else if cmd == "share" { cmd_share(a, target)?; }
+    else { cmd_publish(a, target)?; }
+    return;
+}
+
+run(sys::args()) absolve |e| {
+    let wants_json = sys::args().contains("--json");
+    if wants_json {
+        let o: {Value} = dict::new();
+        o["ok"] = vb(false);
+        o["error"] = vs(f"{e}");
+        print(parse::to_json(Value::Object(o)) absolve |_| "{\"ok\":false}");
+        sys::exit(1);
+    }
+    fail(f"{e}", 1);
+};

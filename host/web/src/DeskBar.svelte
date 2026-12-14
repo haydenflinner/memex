@@ -19,6 +19,8 @@
     import { doUndo, doRedo } from './app/undo';
     import QuickdialDock from './QuickdialDock.gen.svelte';
     import AnnoLayers from './AnnoLayers.svelte';
+    import Plan9Desk from './Plan9Desk.gen.svelte';
+    import SpriteLensOverlay from './SpriteLensOverlay.gen.svelte';
     import { DeskBarModel } from './ui/deskbar.gen.svelte';
 
     const m = new DeskBarModel();
@@ -295,7 +297,9 @@
             {/if}
         </div>
 
+        <SpriteLensOverlay mode="chip" from="desk" />
         <AnnoLayers from="desk" />
+        <Plan9Desk from="desk" />
 
         <!-- Clean Beam QR / Share button -->
         <button
@@ -697,7 +701,7 @@
 
     .db-desk-seg .db-seg-btn { height: 36px; line-height: 15px; }
     .db-desk-seg small { display: block; font-size: 10px; }
-    @media (max-width: 1120px) {
+    @media (max-width: 1360px) {
         .setup-name { display: none; }
     }
     .db-seg-btn:hover {
@@ -933,14 +937,19 @@
         display: inline-flex;
     }
 
-    @media (max-width: 1440px) {
+    @media (max-width: 1600px) {
         .db-status {
             display: none;
         }
     }
 
-    @media (max-width: 1360px) {
+    @media (max-width: 1520px) {
         .db-shelf { display: none; }
+        .db-desk-seg, .db-div { display: none; }
+        .db-desk-mobile { display: inline-flex; }
+    }
+    @media (max-width: 1250px) {
+        .db-privacy span, .db-btn-label, .db-qd { display: none; }
     }
     @media (max-width: 980px) {
         .db-privacy {
@@ -949,16 +958,6 @@
     }
 
     @media (max-width: 880px) {
-        .db-desk-seg,
-        .db-div {
-            display: none;
-        }
-        .db-desk-mobile {
-            display: inline-flex;
-        }
-        .db-btn-label {
-            display: none;
-        }
         .db-share-btn {
             padding: 0 8px;
         }
@@ -977,25 +976,29 @@
     }
 
     @media (max-width: 600px) {
-        .deskbar { overflow-x: auto; scrollbar-width: none; }
+        .deskbar {
+            flex-wrap: wrap;
+            height: auto;
+            padding: calc(env(safe-area-inset-top, 0px) + 5px) 6px 5px;
+            gap: 4px 2px;
+        }
+        .db-left, .db-right {
+            flex: 0 0 100%;
+            gap: 2px;
+        }
+        .db-right {
+            flex-wrap: wrap;
+            justify-content: space-between;
+        }
         .db-mode-seg .db-seg-btn[aria-checked="true"],
         .db-right :global(.anno-mode) { display: none; }
         .db-desk-mobile .db-pill { gap: 1px; }
-        .db-left, .db-right { gap: 2px; }
         .db-left .db-pill { padding: 0 5px; }
         .db-desk-mobile .db-pill { padding: 0 4px; }
-        .deskbar {
-            padding: env(safe-area-inset-top, 0px) 8px 0;
-            gap: 4px;
+        .db-title, .db-title-static {
+            width: 100%;
         }
-        .db-left {
-            flex: 0 0 auto;
-        }
-        .db-identity,
-        .db-shelf,
-        .db-title,
-        .db-title-static,
-        .db-qd,
+        .db-anno-note { display: none; }
         .db-flowseg {
             display: none;
         }
@@ -1004,7 +1007,7 @@
             font-size: 12.5px;
         }
         .db-pill {
-            padding: 0 8px;
+            padding: 0 6px;
             font-size: 12.5px;
         }
     }

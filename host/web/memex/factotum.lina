@@ -1,0 +1,935 @@
+// Plan 9 `factotum(4)` capability vault boundary for Memex.
+//
+// Root keys and secrets live strictly inside `FactotumVault` and never cross
+// the API boundary. Callers hold opaque, scoped, expiring `CapabilityGrant`
+// records (`scope`, `ops: Read | Sign | MintLink | Publish`, `expires_at`,
+// `revoked`), exercise authority via `vault.perform(grant_id, req, now)`,
+// derive strictly narrower sub-grants via `vault.shrink(...)`, and revoke
+// grants with immediate cascading revocation across all derived descendants.
+//
+// Pure Lina (`host/web/memex/factotum.lina`), run directly by `tools/lina`
+// and ejected by `tools/tsgen` to `host/web/src/factotum.gen.ts` and
+// `host/web/test/factotum.gen.test.ts`.
+// r[impl factotum.boundary] r[impl factotum.perform] r[impl factotum.shrink-revoke]
+
+use "./venti";
+
+#[ts(string_union, snake_case)]
+enum CapOp { Read, Sign, MintLink, Publish }
+
+#[ts(string_union, snake_case)]
+enum PerformStatus {
+    Allowed,
+    UnknownGrant,
+    Revoked,
+    Expired,
+    ScopeDenied,
+    OpDenied,
+    MissingKey,
+}
+
+#[ts(string_union, snake_case)]
+enum ShrinkStatus {
+    Minted,
+    UnknownGrant,
+    Revoked,
+    ScopeWidened,
+    OpsWidened,
+    ExpiryExtended,
+}
+
+/// Isolated `factotum(4)` capability vault. Root secret bytes live strictly
+/// inside the opaque `signer` closure scope and never sit in any readable
+/// or serializable field on `FactotumVault`.
+// r[impl factotum.boundary]
+#[ts(class)]
+struct FactotumVault {
+    key_registry: [VaultKeyInfo],
+    signer: (str, [int]) -> str?,
+    grant_records: [CapabilityGrant],
+    next_seq: int,
+}
+
+/// Public, secret-free capability grant descriptor safe to display and pass across boundaries.
+// r[impl factotum.boundary]
+struct CapabilityGrant {
+    grant_id: str,
+    parent_id: str,
+    key_id: str,
+    key_fingerprint: str,
+    label: str,
+    scope: str,
+    ops: [CapOp],
+    issued_at: int,
+    expires_at: int,
+    revoked: bool,
+}
+
+/// Public summary of an enrolled key inside the vault (fingerprint only, zero secret material).
+struct VaultKeyInfo {
+    key_id: str,
+    public_fingerprint: str,
+}
+
+/// Request passed to `vault.perform(grant_id, req, now)`.
+struct OpRequest {
+    op: CapOp,
+    target: str,
+    payload: str,
+}
+
+/// Output returned by `vault.perform(...)`: carries only the performed output
+/// and HMAC-SHA-256 attestation signature, never raw key bytes.
+// r[impl factotum.boundary]
+struct PerformResult {
+    ok: bool,
+    status: PerformStatus,
+    grant_id: str,
+    op: CapOp,
+    target: str,
+    signature: str,
+    output: str,
+    reason: str,
+}
+
+/// Output returned when minting or shrinking a capability grant.
+struct ShrinkResult {
+    ok: bool,
+    status: ShrinkStatus,
+    vault: FactotumVault,
+    grant: CapabilityGrant?,
+    reason: str,
+}
+
+/// RFC 2104 HMAC-SHA-256 over `msg_bytes` keyed by `key_bytes`, returning 64 lowercase hex characters.
+#[ts(private)]
+fn factotum_hmac_bytes(key_bytes: [int], msg_bytes: [int]) -> str {
+    let norm_key: [int] = if key_bytes.len() > 64 {
+        let hashed_hex = venti_sha256_bytes(key_bytes);
+        hex_to_bytes(hashed_hex)
+    } else {
+        key_bytes.map(|b: int| b & 255)
+    };
+    let padded: [int] = norm_key.map(|b: int| b);
+    while padded.len() < 64 {
+        padded.push(0);
+    }
+    let ipad: [int] = padded.map(|b: int| (b xor 0x36) & 255);
+    let opad: [int] = padded.map(|b: int| (b xor 0x5c) & 255);
+    let inner_hex = venti_sha256_bytes([ipad, msg_bytes].flatten());
+    let inner_bytes = hex_to_bytes(inner_hex);
+    venti_sha256_bytes([opad, inner_bytes].flatten())
+}
+
+/// RFC 2104 HMAC-SHA-256 over UTF-8 strings (used internally by the vault and verified against RFC 4231).
+fn factotum_hmac_sha256(key: str, msg: str) -> str {
+    factotum_hmac_bytes(venti_utf8_bytes(key), venti_utf8_bytes(msg))
+}
+
+#[ts(private)]
+fn hex_val(ch: str) -> int {
+    let ord_opt: int? = ch.ord();
+    let cp = ord_opt ?? 0;
+    if cp >= 48 and cp <= 57 {
+        cp - 48
+    } else if cp >= 97 and cp <= 102 {
+        cp - 87
+    } else if cp >= 65 and cp <= 70 {
+        cp - 55
+    } else {
+        0
+    }
+}
+
+#[ts(private)]
+fn hex_to_bytes(hex: str) -> [int] {
+    let chars = hex.chars();
+    let out: [int] = [];
+    let pairs = chars.len() ~/ 2;
+    for i in 0..pairs {
+        let hi = hex_val(chars.get(i * 2) ?? "0");
+        let lo = hex_val(chars.get(i * 2 + 1) ?? "0");
+        out.push(((hi << 4) | lo) & 255);
+    }
+    out
+}
+
+/// Canonicalize a capability scope or target path (`"/page/notes"`, `"/"`).
+/// Rejects empty strings, relative paths, `"."`, `".."`, and backslashes.
+fn normalize_cap_scope(raw: str) -> str? {
+    let s = raw.trim();
+    if not s.starts_with("/") or s.contains("\\") {
+        return null;
+    }
+    if s == "/" {
+        return "/";
+    }
+    let parts = s.slice_from(1).split("/");
+    let clean: [str] = [];
+    for p in parts {
+        if p == "" or p == "." or p == ".." {
+            return null;
+        }
+        clean.push(p);
+    }
+    if clean.len() == 0 {
+        return null;
+    }
+    "/" + clean.join("/")
+}
+
+/// True when `parent_scope` covers `child_or_target` along exact path segment boundaries.
+// r[impl factotum.perform] r[impl factotum.shrink-revoke]
+fn scope_allows(parent_scope: str, child_or_target: str) -> bool {
+    let p_opt = normalize_cap_scope(parent_scope);
+    let c_opt = normalize_cap_scope(child_or_target);
+    if p_opt == null or c_opt == null {
+        return false;
+    }
+    let p = p_opt ?? "";
+    let c = c_opt ?? "";
+    if p == "/" {
+        true
+    } else {
+        c == p or c.starts_with(p + "/")
+    }
+}
+
+/// Human-readable operation label.
+fn cap_op_name(op: CapOp) -> str {
+    if op == CapOp::Read {
+        "read"
+    } else if op == CapOp::Sign {
+        "sign"
+    } else if op == CapOp::MintLink {
+        "mint_link"
+    } else {
+        "publish"
+    }
+}
+
+#[ts(private)]
+fn deduplicate_ops(ops: [CapOp]) -> [CapOp] {
+    let out: [CapOp] = [];
+    for op in ops {
+        if not out.contains(op) {
+            out.push(op);
+        }
+    }
+    out
+}
+
+#[ts(private)]
+fn clone_grant(g: CapabilityGrant) -> CapabilityGrant {
+    CapabilityGrant {
+        grant_id: g.grant_id,
+        parent_id: g.parent_id,
+        key_id: g.key_id,
+        key_fingerprint: g.key_fingerprint,
+        label: g.label,
+        scope: g.scope,
+        ops: g.ops.map(|o: CapOp| o),
+        issued_at: g.issued_at,
+        expires_at: g.expires_at,
+        revoked: g.revoked,
+    }
+}
+
+#[ts(private)]
+fn clone_key_info(k: VaultKeyInfo) -> VaultKeyInfo {
+    VaultKeyInfo {
+        key_id: k.key_id,
+        public_fingerprint: k.public_fingerprint,
+    }
+}
+
+#[ts(private)]
+#[scans]
+fn find_grant(grants: [CapabilityGrant], id: str) -> CapabilityGrant? {
+    grants.find(|g: CapabilityGrant| g.grant_id == id)
+}
+
+#[ts(private)]
+#[scans]
+fn grant_chain_revoked(grants: [CapabilityGrant], start_id: str) -> bool {
+    let cur_id = start_id;
+    let guard = 0;
+    while cur_id != "" and guard < 64 {
+        let g_opt = find_grant(grants, cur_id);
+        if g_opt == null {
+            return true;
+        }
+        let g = g_opt ?? CapabilityGrant {
+            grant_id: "",
+            parent_id: "",
+            key_id: "",
+            key_fingerprint: "",
+            label: "",
+            scope: "",
+            ops: [],
+            issued_at: 0,
+            expires_at: 0,
+            revoked: true,
+        };
+        if g.revoked {
+            return true;
+        }
+        cur_id = g.parent_id;
+        guard += 1;
+    }
+    false
+}
+
+/// True when `candidate_id` equals `ancestor_id` or derives from `ancestor_id`.
+#[ts(private)]
+#[scans]
+fn grant_descends_from(grants: [CapabilityGrant], candidate_id: str, ancestor_id: str) -> bool {
+    let cur_id = candidate_id;
+    let guard = 0;
+    while cur_id != "" and guard < 64 {
+        if cur_id == ancestor_id {
+            return true;
+        }
+        let g_opt = find_grant(grants, cur_id);
+        if g_opt == null {
+            return false;
+        }
+        let g = g_opt ?? CapabilityGrant {
+            grant_id: "",
+            parent_id: "",
+            key_id: "",
+            key_fingerprint: "",
+            label: "",
+            scope: "",
+            ops: [],
+            issued_at: 0,
+            expires_at: 0,
+            revoked: false,
+        };
+        cur_id = g.parent_id;
+        guard += 1;
+    }
+    false
+}
+
+/// Create an empty `FactotumVault`.
+fn factotum_empty() -> FactotumVault {
+    let empty_signer = |_kid: str, _msg: [int]| -> str? { null };
+    FactotumVault {
+        key_registry: [],
+        signer: empty_signer,
+        grant_records: [],
+        next_seq: 1,
+    }
+}
+
+impl FactotumVault {
+    fn clone(self) -> FactotumVault {
+        FactotumVault {
+            key_registry: self.key_registry.map(|k: VaultKeyInfo| clone_key_info(k)),
+            signer: self.signer,
+            grant_records: self.grant_records.map(|g: CapabilityGrant| clone_grant(g)),
+            next_seq: self.next_seq,
+        }
+    }
+
+    /// Enroll or rotate a root secret inside the vault. Captures secret bytes
+    /// strictly inside an unexportable closure and stores only a one-way public
+    /// fingerprint (`fk-...`) in `key_registry`.
+    // r[impl factotum.boundary]
+    fn enroll_key(self, key_id: str, raw_secret: str) -> FactotumVault {
+        let kid = key_id.trim();
+        if kid == "" or raw_secret == "" {
+            return self.clone();
+        }
+        let sbytes = venti_utf8_bytes(raw_secret);
+        let pub_tag = factotum_hmac_bytes(sbytes, venti_utf8_bytes("factotum-public-fingerprint/1:" + kid));
+        let fp = "fk-" + pub_tag.slice(0, 12);
+        let next_keys: [VaultKeyInfo] = [];
+        let replaced = false;
+        for info in self.key_registry {
+            if info.key_id == kid {
+                next_keys.push(VaultKeyInfo { key_id: kid, public_fingerprint: fp });
+                replaced = true;
+            } else {
+                next_keys.push(clone_key_info(info));
+            }
+        }
+        if not replaced {
+            next_keys.push(VaultKeyInfo { key_id: kid, public_fingerprint: fp });
+        }
+        let prev_signer = self.signer;
+        let next_signer = |ask_kid: str, msg_bytes: [int]| -> str? {
+            if ask_kid == kid {
+                factotum_hmac_bytes(sbytes, msg_bytes)
+            } else {
+                prev_signer(ask_kid, msg_bytes)
+            }
+        };
+        FactotumVault {
+            key_registry: next_keys,
+            signer: next_signer,
+            grant_records: self.grant_records.map(|g: CapabilityGrant| clone_grant(g)),
+            next_seq: self.next_seq,
+        }
+    }
+
+    /// List enrolled key descriptors (public fingerprints only, never secrets).
+    // r[impl factotum.boundary]
+    fn keys_info(self) -> [VaultKeyInfo] {
+        self.key_registry.map(|k: VaultKeyInfo| clone_key_info(k))
+    }
+
+    /// List all capability grants (public descriptors only, never secrets).
+    // r[impl factotum.boundary]
+    fn grants(self) -> [CapabilityGrant] {
+        self.grant_records.map(|g: CapabilityGrant| clone_grant(g))
+    }
+
+    /// Look up one capability grant by `grant_id`.
+    fn get_grant(self, grant_id: str) -> CapabilityGrant? {
+        let hit = find_grant(self.grant_records, grant_id);
+        if hit == null {
+            null
+        } else {
+            clone_grant(hit ?? CapabilityGrant {
+                grant_id: "",
+                parent_id: "",
+                key_id: "",
+                key_fingerprint: "",
+                label: "",
+                scope: "",
+                ops: [],
+                issued_at: 0,
+                expires_at: 0,
+                revoked: true,
+            })
+        }
+    }
+
+    /// Mint a root capability grant against an enrolled `key_id`.
+    // r[impl factotum.boundary]
+    fn mint_grant(self, key_id: str, label: str, scope: str, ops: [CapOp], issued_at: int, expires_at: int) -> ShrinkResult {
+        let info_opt = self.key_registry.find(|k: VaultKeyInfo| k.key_id == key_id);
+        if info_opt == null {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::UnknownGrant,
+                vault: self.clone(),
+                grant: null,
+                reason: "unknown key_id",
+            };
+        }
+        let norm_opt = normalize_cap_scope(scope);
+        if norm_opt == null {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::ScopeWidened,
+                vault: self.clone(),
+                grant: null,
+                reason: "invalid capability scope",
+            };
+        }
+        let clean_ops = deduplicate_ops(ops);
+        if clean_ops.len() == 0 {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::OpsWidened,
+                vault: self.clone(),
+                grant: null,
+                reason: "grant must carry at least one operation",
+            };
+        }
+        if expires_at <= issued_at {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::ExpiryExtended,
+                vault: self.clone(),
+                grant: null,
+                reason: "expires_at must exceed issued_at",
+            };
+        }
+        let info = info_opt ?? VaultKeyInfo { key_id: "", public_fingerprint: "" };
+        let norm_scope = norm_opt ?? "/";
+        let seq = self.next_seq;
+        let sign_fn = self.signer;
+        let token_tag = sign_fn(
+            key_id,
+            venti_utf8_bytes(f"factotum-grant/1|{seq}|{key_id}|{norm_scope}|{expires_at}"),
+        ) ?? "0000000000";
+        let gid = f"cap_{seq}_" + token_tag.slice(0, 10);
+        let grant = CapabilityGrant {
+            grant_id: gid,
+            parent_id: "",
+            key_id: info.key_id,
+            key_fingerprint: info.public_fingerprint,
+            label: label,
+            scope: norm_scope,
+            ops: clean_ops,
+            issued_at: issued_at,
+            expires_at: expires_at,
+            revoked: false,
+        };
+        let next_grants = [self.grant_records.map(|g: CapabilityGrant| clone_grant(g)), [clone_grant(grant)]].flatten();
+        let next_vault = FactotumVault {
+            key_registry: self.key_registry.map(|k: VaultKeyInfo| clone_key_info(k)),
+            signer: self.signer,
+            grant_records: next_grants,
+            next_seq: seq + 1,
+        };
+        ShrinkResult {
+            ok: true,
+            status: ShrinkStatus::Minted,
+            vault: next_vault,
+            grant: grant,
+            reason: "",
+        }
+    }
+
+    /// Monotonically derive an attenuated sub-grant with narrower scope,
+    /// subset operations, and an equal-or-earlier expiry (`<= parent.expires_at`).
+    // r[impl factotum.shrink-revoke]
+    fn shrink_ops(self, grant_id: str, narrower_scope: str, narrower_ops: [CapOp], earlier_expiry: int) -> ShrinkResult {
+        let parent_opt = find_grant(self.grant_records, grant_id);
+        if parent_opt == null {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::UnknownGrant,
+                vault: self.clone(),
+                grant: null,
+                reason: "parent grant not found",
+            };
+        }
+        let parent = parent_opt ?? CapabilityGrant {
+            grant_id: "",
+            parent_id: "",
+            key_id: "",
+            key_fingerprint: "",
+            label: "",
+            scope: "",
+            ops: [],
+            issued_at: 0,
+            expires_at: 0,
+            revoked: true,
+        };
+        if grant_chain_revoked(self.grant_records, parent.grant_id) {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::Revoked,
+                vault: self.clone(),
+                grant: null,
+                reason: "parent grant is revoked",
+            };
+        }
+        if not scope_allows(parent.scope, narrower_scope) {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::ScopeWidened,
+                vault: self.clone(),
+                grant: null,
+                reason: "child scope exceeds parent scope",
+            };
+        }
+        let norm_scope = normalize_cap_scope(narrower_scope) ?? parent.scope;
+        let clean_ops = deduplicate_ops(narrower_ops);
+        if clean_ops.len() == 0 or clean_ops.any(|op: CapOp| not parent.ops.contains(op)) {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::OpsWidened,
+                vault: self.clone(),
+                grant: null,
+                reason: "child operations exceed parent operations",
+            };
+        }
+        if earlier_expiry > parent.expires_at or earlier_expiry <= parent.issued_at {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::ExpiryExtended,
+                vault: self.clone(),
+                grant: null,
+                reason: "child expiry exceeds parent window",
+            };
+        }
+        let seq = self.next_seq;
+        let sign_fn = self.signer;
+        let token_tag = sign_fn(
+            parent.key_id,
+            venti_utf8_bytes(f"factotum-subgrant/1|{seq}|{parent.grant_id}|{norm_scope}|{earlier_expiry}"),
+        ) ?? "0000000000";
+        let gid = f"cap_{seq}_" + token_tag.slice(0, 10);
+        let child = CapabilityGrant {
+            grant_id: gid,
+            parent_id: parent.grant_id,
+            key_id: parent.key_id,
+            key_fingerprint: parent.key_fingerprint,
+            label: parent.label + " (attenuated)",
+            scope: norm_scope,
+            ops: clean_ops,
+            issued_at: parent.issued_at,
+            expires_at: earlier_expiry,
+            revoked: false,
+        };
+        let next_grants = [self.grant_records.map(|g: CapabilityGrant| clone_grant(g)), [clone_grant(child)]].flatten();
+        let next_vault = FactotumVault {
+            key_registry: self.key_registry.map(|k: VaultKeyInfo| clone_key_info(k)),
+            signer: self.signer,
+            grant_records: next_grants,
+            next_seq: seq + 1,
+        };
+        ShrinkResult {
+            ok: true,
+            status: ShrinkStatus::Minted,
+            vault: next_vault,
+            grant: child,
+            reason: "",
+        }
+    }
+
+    /// Monotonically shrink `grant_id` to `narrower_scope` and `earlier_expiry`,
+    /// keeping the parent grant's allowed operations.
+    // r[impl factotum.shrink-revoke]
+    fn shrink(self, grant_id: str, narrower_scope: str, earlier_expiry: int) -> ShrinkResult {
+        let parent_opt = find_grant(self.grant_records, grant_id);
+        if parent_opt == null {
+            return ShrinkResult {
+                ok: false,
+                status: ShrinkStatus::UnknownGrant,
+                vault: self.clone(),
+                grant: null,
+                reason: "parent grant not found",
+            };
+        }
+        let parent = parent_opt ?? CapabilityGrant {
+            grant_id: "",
+            parent_id: "",
+            key_id: "",
+            key_fingerprint: "",
+            label: "",
+            scope: "",
+            ops: [],
+            issued_at: 0,
+            expires_at: 0,
+            revoked: true,
+        };
+        self.shrink_ops(grant_id, narrower_scope, parent.ops, earlier_expiry)
+    }
+
+    /// Immediately revoke `grant_id` and cascade revocation to every derived
+    /// child, grandchild, and deeper descendant grant.
+    // r[impl factotum.shrink-revoke]
+    fn revoke(self, grant_id: str) -> FactotumVault {
+        let next_grants = self.grant_records.map(|g: CapabilityGrant| {
+            let should_revoke = g.revoked or grant_descends_from(self.grant_records, g.grant_id, grant_id);
+            CapabilityGrant {
+                grant_id: g.grant_id,
+                parent_id: g.parent_id,
+                key_id: g.key_id,
+                key_fingerprint: g.key_fingerprint,
+                label: g.label,
+                scope: g.scope,
+                ops: g.ops.map(|o: CapOp| o),
+                issued_at: g.issued_at,
+                expires_at: g.expires_at,
+                revoked: should_revoke,
+            }
+        });
+        FactotumVault {
+            key_registry: self.key_registry.map(|k: VaultKeyInfo| clone_key_info(k)),
+            signer: self.signer,
+            grant_records: next_grants,
+            next_seq: self.next_seq,
+        }
+    }
+
+    /// Perform `req` inside the vault boundary using `grant_id` at clock `now`.
+    /// Validates revocation chain, expiry, operation, and target path scope,
+    /// returning only the signed/performed output and never raw secret material.
+    // r[impl factotum.boundary] r[impl factotum.perform]
+    fn perform(self, grant_id: str, req: OpRequest, now: int) -> PerformResult {
+        let g_opt = find_grant(self.grant_records, grant_id);
+        if g_opt == null {
+            return PerformResult {
+                ok: false,
+                status: PerformStatus::UnknownGrant,
+                grant_id: grant_id,
+                op: req.op,
+                target: req.target,
+                signature: "",
+                output: "",
+                reason: "unknown capability grant",
+            };
+        }
+        let g = g_opt ?? CapabilityGrant {
+            grant_id: "",
+            parent_id: "",
+            key_id: "",
+            key_fingerprint: "",
+            label: "",
+            scope: "",
+            ops: [],
+            issued_at: 0,
+            expires_at: 0,
+            revoked: true,
+        };
+        if grant_chain_revoked(self.grant_records, g.grant_id) {
+            return PerformResult {
+                ok: false,
+                status: PerformStatus::Revoked,
+                grant_id: grant_id,
+                op: req.op,
+                target: req.target,
+                signature: "",
+                output: "",
+                reason: "capability grant is revoked",
+            };
+        }
+        if now >= g.expires_at {
+            return PerformResult {
+                ok: false,
+                status: PerformStatus::Expired,
+                grant_id: grant_id,
+                op: req.op,
+                target: req.target,
+                signature: "",
+                output: "",
+                reason: "capability grant has expired",
+            };
+        }
+        if not g.ops.contains(req.op) {
+            return PerformResult {
+                ok: false,
+                status: PerformStatus::OpDenied,
+                grant_id: grant_id,
+                op: req.op,
+                target: req.target,
+                signature: "",
+                output: "",
+                reason: "operation not permitted by grant",
+            };
+        }
+        if not scope_allows(g.scope, req.target) {
+            return PerformResult {
+                ok: false,
+                status: PerformStatus::ScopeDenied,
+                grant_id: grant_id,
+                op: req.op,
+                target: req.target,
+                signature: "",
+                output: "",
+                reason: "target outside grant scope",
+            };
+        }
+        let norm_target = normalize_cap_scope(req.target) ?? req.target;
+        let op_str = cap_op_name(req.op);
+        let payload_digest = venti_sha256(req.payload);
+        let msg = f"factotum-op/1|{g.grant_id}|{op_str}|{norm_target}|{payload_digest}|{now}|{g.expires_at}";
+        let sign_fn = self.signer;
+        let sig_opt = sign_fn(g.key_id, venti_utf8_bytes(msg));
+        if sig_opt == null {
+            return PerformResult {
+                ok: false,
+                status: PerformStatus::MissingKey,
+                grant_id: grant_id,
+                op: req.op,
+                target: norm_target,
+                signature: "",
+                output: "",
+                reason: "backing key slot missing",
+            };
+        }
+        let sig = sig_opt ?? "";
+        let short_sig = sig.slice(0, 24);
+        let out_str = if req.op == CapOp::Read {
+            f"read-attestation:{norm_target}@sig:{short_sig}"
+        } else if req.op == CapOp::Sign {
+            f"attest:sha256:{payload_digest.slice(0, 16)}:hmac:{sig}"
+        } else if req.op == CapOp::MintLink {
+            f"#t={short_sig}&scope={norm_target}&exp={g.expires_at}"
+        } else {
+            f"publish-receipt:{norm_target}@exp:{g.expires_at}:sig:{short_sig}"
+        };
+        PerformResult {
+            ok: true,
+            status: PerformStatus::Allowed,
+            grant_id: g.grant_id,
+            op: req.op,
+            target: norm_target,
+            signature: sig,
+            output: out_str,
+            reason: "",
+        }
+    }
+}
+
+// ── checks ───────────────────────────────────────────────────────────
+
+// 1. RFC 4231 Test Case 2 HMAC-SHA-256 vector + vault secret boundary proof.
+// r[verify factotum.boundary]
+check factotum_hmac_sha256("Jefe", "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+let f_raw_secret = "ULTRA_SECRET_ED25519_SEED_NEVER_EXPORT_998877";
+let f_v0 = factotum_empty().enroll_key("owner-root", f_raw_secret);
+check f_v0.keys_info().len() == 1
+check f_v0.keys_info()[0].key_id == "owner-root"
+check f_v0.keys_info()[0].public_fingerprint.starts_with("fk-")
+check not f_v0.keys_info()[0].public_fingerprint.contains(f_raw_secret)
+
+let f_root_mint = f_v0.mint_grant(
+    "owner-root",
+    "Studio publisher",
+    "/page/studio",
+    [CapOp::Read, CapOp::Sign, CapOp::MintLink, CapOp::Publish],
+    1000,
+    5000,
+);
+check f_root_mint.ok
+let f_v1 = f_root_mint.vault;
+let f_root = f_root_mint.grant ?? CapabilityGrant {
+    grant_id: "",
+    parent_id: "",
+    key_id: "",
+    key_fingerprint: "",
+    label: "",
+    scope: "",
+    ops: [],
+    issued_at: 0,
+    expires_at: 0,
+    revoked: true,
+};
+check not f_root.grant_id.contains(f_raw_secret)
+check not f_root.key_fingerprint.contains(f_raw_secret)
+
+// 2. Scope, operation, and expiry enforcement on `vault.perform(...)`.
+// r[verify factotum.perform]
+let f_ok_sign = f_v1.perform(
+    f_root.grant_id,
+    OpRequest { op: CapOp::Sign, target: "/page/studio/plan9", payload: "venti-root-hash" },
+    1500,
+);
+check f_ok_sign.ok
+check f_ok_sign.status == PerformStatus::Allowed
+check f_ok_sign.signature.chars().len() == 64
+check not f_ok_sign.output.contains(f_raw_secret)
+check not f_ok_sign.signature.contains(f_raw_secret)
+
+// Out-of-scope paths and `..` traversal attempts fail closed (`ScopeDenied`).
+check f_v1.perform(
+    f_root.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/private", payload: "" },
+    1500,
+).status == PerformStatus::ScopeDenied
+check f_v1.perform(
+    f_root.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio-other", payload: "" },
+    1500,
+).status == PerformStatus::ScopeDenied
+check f_v1.perform(
+    f_root.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio/../private", payload: "" },
+    1500,
+).status == PerformStatus::ScopeDenied
+
+// Expired timestamps (`now >= expires_at`) fail closed (`Expired`).
+check f_v1.perform(
+    f_root.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio/plan9", payload: "" },
+    5000,
+).status == PerformStatus::Expired
+check f_v1.perform(
+    f_root.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio/plan9", payload: "" },
+    6500,
+).status == PerformStatus::Expired
+
+// 3. Monotonic `shrink(...)` / `shrink_ops(...)` and cascading `revoke(...)`.
+// r[verify factotum.shrink-revoke]
+// Cannot widen scope, add operations, or extend expiry past parent's 5000.
+check f_v1.shrink(f_root.grant_id, "/page", 3000).status == ShrinkStatus::ScopeWidened
+check f_v1.shrink(f_root.grant_id, "/shelf/work", 3000).status == ShrinkStatus::ScopeWidened
+check f_v1.shrink(f_root.grant_id, "/page/studio/plan9", 5001).status == ShrinkStatus::ExpiryExtended
+
+// Valid attenuation to `/page/studio/plan9`, ops `[Read, Sign]`, expiry `3000`.
+let f_child_mint = f_v1.shrink_ops(
+    f_root.grant_id,
+    "/page/studio/plan9",
+    [CapOp::Read, CapOp::Sign],
+    3000,
+);
+check f_child_mint.ok
+check f_child_mint.status == ShrinkStatus::Minted
+let f_v2 = f_child_mint.vault;
+let f_child = f_child_mint.grant ?? f_root;
+
+// Child cannot exercise `Publish` (dropped during shrink) or widen back to `/page/studio/other`
+// or shrink to an op (`Publish`) it no longer holds.
+check f_v2.perform(
+    f_child.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio/plan9/card1", payload: "" },
+    2000,
+).status == PerformStatus::Allowed
+check f_v2.perform(
+    f_child.grant_id,
+    OpRequest { op: CapOp::Publish, target: "/page/studio/plan9", payload: "" },
+    2000,
+).status == PerformStatus::OpDenied
+check f_v2.perform(
+    f_child.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio/other", payload: "" },
+    2000,
+).status == PerformStatus::ScopeDenied
+check f_v2.shrink_ops(f_child.grant_id, "/page/studio/plan9", [CapOp::Publish], 2500).status == ShrinkStatus::OpsWidened
+
+// Grandchild derived from child (`[Read]`, expiry `2200`), plus an independent sibling root.
+let f_grand_mint = f_v2.shrink_ops(
+    f_child.grant_id,
+    "/page/studio/plan9/public",
+    [CapOp::Read],
+    2200,
+);
+check f_grand_mint.ok
+let f_grand = f_grand_mint.grant ?? f_root;
+let f_sib_mint = f_grand_mint.vault.mint_grant(
+    "owner-root",
+    "Independent reader",
+    "/page/docs",
+    [CapOp::Read],
+    1000,
+    9000,
+);
+check f_sib_mint.ok
+let f_sib = f_sib_mint.grant ?? f_root;
+let f_v3 = f_sib_mint.vault;
+
+check f_v3.perform(
+    f_grand.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio/plan9/public", payload: "" },
+    2100,
+).status == PerformStatus::Allowed
+
+// Revoking `f_root` immediately cascades to `f_child` AND `f_grand`, while `f_sib` stays active!
+let f_v4 = f_v3.revoke(f_root.grant_id);
+check f_v4.perform(
+    f_root.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio/plan9", payload: "" },
+    2100,
+).status == PerformStatus::Revoked
+check f_v4.perform(
+    f_child.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio/plan9", payload: "" },
+    2100,
+).status == PerformStatus::Revoked
+check f_v4.perform(
+    f_grand.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/studio/plan9/public", payload: "" },
+    2100,
+).status == PerformStatus::Revoked
+check (f_v4.get_grant(f_child.grant_id) ?? f_root).revoked
+check (f_v4.get_grant(f_grand.grant_id) ?? f_root).revoked
+// Revoked grant cannot spawn new sub-grants.
+check f_v4.shrink(f_child.grant_id, "/page/studio/plan9/public", 2050).status == ShrinkStatus::Revoked
+// Unrelated sibling grant continues working.
+check f_v4.perform(
+    f_sib.grant_id,
+    OpRequest { op: CapOp::Read, target: "/page/docs/intro", payload: "" },
+    2100,
+).status == PerformStatus::Allowed

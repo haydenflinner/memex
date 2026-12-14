@@ -1,4 +1,5 @@
 <script lang="ts">
+    import AskAgentBar from "./AskAgentBar.svelte";
     // App — thin Svelte 5 view over `host/web/memex/ui/App.svelte.lina`.
     // r[impl app.a11y.live] r[impl app.phone.flow.face] r[impl app.guide] r[impl app.guide.book] r[impl app.guide.done] r[impl app.edit.focused-card.leave] r[impl app.phone.flow.fold] r[impl app.code-drag] r[impl ink.layer.blend] r[impl ink.layer.mask] r[impl ink.layer.filter] r[impl ink.lasso] r[impl cardgeo] r[impl app.pages.menu-fast.worker] r[impl game.save.edit] r[impl game.io] r[impl scan.card] r[impl atproto.offered] r[impl nav.addr.site-owner] r[impl nav.boot.deep-link] r[impl site.name.migrate] r[impl include.ship.skip] r[impl ink.size-guard]
     import UiIcon from './UiIcon.svelte';
@@ -30,6 +31,7 @@
     import { describeTrigger, triggersOf } from './triggers';
     import DeskBar from './DeskBar.svelte';
     import GuestbookBar from './GuestbookBar.svelte';
+    import SpriteLensOverlay from './SpriteLensOverlay.gen.svelte';
     import { requestEdit } from './app/readmode';
     import DiagLine from './DiagLine.svelte';
     import { knownFailure } from './diag';
@@ -72,6 +74,7 @@
     import ArrivalsPill from './ArrivalsPill.svelte';
     import GuestBar from './GuestBar.gen.svelte';
     import CopyBar from './CopyBar.gen.svelte';
+    import Plan9Desk from './Plan9Desk.gen.svelte';
     import UpstreamPullModal from './UpstreamPullModal.svelte';
     import { upstream } from './app/upstream.gen.svelte';
     import { parseDialRoute, type ParsedDialRoute } from './operator0.gen';
@@ -152,7 +155,7 @@
     import { helpOff, fbToggle, fbSend } from './app/feedback';
     import { libraryTakeOver, connectJoin, connectToggle, connectBeam, beamNfc, connectBeamStop, connectText } from './app/connect';
     import { libraryKeyOf } from './app/library';
-    import { setListed, openShareSheet, EYE_W, EYE_H, deleteHistory, eyeDown, eyeMove, eyeUp } from './app/access';
+    import { setListed, openShareSheet, EYE_W, EYE_H, deleteHistory, eyeDown, eyeMove, eyeUp, pagePublished, publishCopy, unpublishCopy } from './app/access';
     import { isAndroidShell, requestPinSetup } from './app/androidpin';
     import { stageSet, stageRewind, personCreate, personClaim, personRemoveDevice, dockShowOffer, appIntent, wizLandChoices, wizRecover, personRelease, personKeycardSaved, personRotateCard, keycardTicket } from './app/person';
     import { openTicket, joinAccept, joinDecline, pageLink, shareRole, libraryCopyPage } from './app/share';
@@ -493,6 +496,7 @@
     class:helpmode={soc.helpMode}
     use:applyFilter={fx.tick >= 0 ? activeAppPrint() : null}
 >
+    <AskAgentBar />
     {#if ui.drawingFocus && app.doc}
         <div class="drawing-tools" role="group" aria-label="Drawing tools">
             <button aria-label="Pen" title="Pen" aria-pressed={app.tool === 'draw' && !pen.erase} onclick={() => { pickDraw(); pen.erase = false; }}>
@@ -1367,6 +1371,7 @@
                     {/if}
                 </div>
             {/if}
+            <SpriteLensOverlay mode="plane" />
             <!-- r[impl app.save.fork-editors] Key the card layer by (pageId, cardId)
                  and isolate per-page mounts via {#key app.cardsDoc} so switching pages or
                  forking a template (which preserves card ids) can never reuse another page's
@@ -3858,6 +3863,7 @@
 <FlightPill />
 <GuestBar />
 <CopyBar />
+<Plan9Desk from="bar" />
 <UpstreamPullModal />
 {#if acl.joinAsk}
     {#await import('./JoinSheet.svelte') then { default: JoinSheet }}
@@ -4526,6 +4532,9 @@
                     onLink={pageLink}
                     onHandOver={handOver}
                     onListed={(l) => setListed(l)}
+                    published={pagePublished()}
+                    onPublish={publishCopy}
+                    onUnpublish={unpublishCopy}
                     onCopyPage={() => {
                         acl.sendOpen = false;
                         void libraryCopyPage();

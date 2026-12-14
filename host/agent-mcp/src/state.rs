@@ -41,8 +41,18 @@ impl Cmd {
     pub fn noop() -> Self {
         Cmd { seq: 0, op: "noop".into(), args: json!({}) }
     }
+    /// What the app's poll reads. The keycard stamp moves from the args
+    /// to the envelope's `key`: a caller writes the args, and only the
+    /// bridge writes the envelope, so the app trusts `key` alone.
+    // r[impl app.agent-mcp.keycard.delegate]
     pub fn json(&self) -> Value {
-        json!({"seq": self.seq, "op": self.op, "args": self.args})
+        let mut args = self.args.clone();
+        let key = args.as_object_mut().and_then(|o| o.remove("__key"));
+        let mut out = json!({"seq": self.seq, "op": self.op, "args": args});
+        if let Some(k) = key {
+            out["key"] = k;
+        }
+        out
     }
 }
 
