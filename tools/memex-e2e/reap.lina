@@ -1,0 +1,197 @@
+/// tools/memex-e2e/reap.lina — stop the processes that browser test runs leave behind.
+///
+/// Usage:
+///   tools/memex e2e reap --tag TAG        stop every process of one runner tag
+///   tools/memex e2e reap --checkout       stop this checkout's standing pools and warm vite
+///   tools/memex e2e reap --checkout --dry-run
+///   tools/memex e2e reap --self-test
+///   tools/memex e2e reap --watch PID --tag TAG   wait until PID is gone, then stop TAG
+///
+/// `--tag` is exact: `tools/memex nightly-e2e` uses it between suites and at
+/// the end of a run. `--checkout` is for the leftovers of an older or a killed
+/// run. It finds a pool daemon by the path of its script, so it works when the
+/// state file of the pool is lost. Exit status 1 means a process is still
+/// alive after TERM and KILL.
+
+use std::Path;
+use std::fs;
+use std::process;
+use std::process::Child;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+use "../lib/cli" as cli;
+use "./reaplib";
+
+fn repo_root() -> str {
+    let root = Path::here().parent()!.parent()!;
+    (root.resolve() absolve |_| root).to_string()
+}
+
+fn report(what: str, done: Reaped) -> int {
+    if done.found.len() == 0 {
+        print(f"e2e reap: {what}: nothing to stop");
+        return 0;
+    }
+    print(f"e2e reap: {what}: stopped {done.found.len() - done.left.len()} of {done.found.len()} process(es)");
+    for p in done.left { print(f"  still alive: {brief(p)}"); }
+    if done.left.len() == 0 { 0 } else { 1 }
+}
+
+// ── Self-test: real processes, real signals ──────────────────────────────────
+
+/// The self-test's stand-in for a suite helper: this script again, asleep.
+/// macOS hides the environment of Apple's own binaries (`/bin/sh`,
+/// `/bin/sleep`), so a shell would not show its tag there. `lina` shows it,
+/// as node, Chrome and the cargo-built servers of a real suite do.
+fn hold(args: [str]) {
+    let ms = args[1].to_int() ?? 1000;
+    if args.contains("--ignore-term") { sys::trap_signals(["SIGTERM"]) absolve |_why| {}; }
+    if args.contains("--fork") {
+        // A plain child: it inherits the tag through the fork.
+        let opts = SpawnOpts::new().stdin("ignore").stdout("ignore").stderr("ignore");
+        process::spawn(lina_bin(), ["run", sys::file(), "--", "--hold", f"{ms}"], opts) absolve |_why| Child { id = -1 };
+    }
+    let until = time::now_ms() + ms;
+    while time::now_ms() < until { time::sleep_ms(200); }
+}
+
+fn lina_bin() -> str { repo_root() + "/tools/lina" }
+
+fn tagged_holder(tag: str, extra: [str]) -> Child! {
+    let opts = SpawnOpts::new().detached(true).stdin("ignore").stdout("ignore").stderr("ignore")
+        .env({ "LIT_E2E_RUN": tag });
+    let args = ["run", sys::file(), "--", "--hold", "300000"];
+    for a in extra { args.push(a); }
+    process::spawn(lina_bin(), args, opts)
+}
+
+fn wait_for_strays(tag: str, want: int) -> int! {
+    let until = time::now_ms() + 15000;
+    let n = 0;
+    while time::now_ms() < until {
+        n = strays(ps_table()?, tag, sys::pid(), []).len();
+        if n >= want { return n; }
+        time::sleep_ms(100);
+    }
+    n
+}
+
+fn expect(ok: bool, what: str) -> int {
+    print(if ok { f"  ok   {what}" } else { f"  FAIL {what}" });
+    if ok { 0 } else { 1 }
+}
+
+fn self_test() -> int! {
+    let bad = 0;
+    let tag = f"selftest-{time::now_ms()}-{sys::pid()}";
+    let profile = fs::mkdtemp("literate-e2e-selftest-")?;
+
+    // Four detached helpers, each in its own session: one with a child, a
+    // "browser" with a test profile, one that ignores TERM, and the group
+    // that a run keeps between suites.
+    let _tree = tagged_holder(tag, ["--fork"])?;
+    let _browser = tagged_holder(tag, [f"--user-data-dir={profile}"])?;
+    let _stubborn = tagged_holder(tag, ["--ignore-term"])?;
+    let kept = tagged_holder(tag, [])?;
+
+    let before = wait_for_strays(tag, 5)?;
+    bad += expect(before == 5, f"the helpers and the forked child carry the tag ({before} of 5)");
+    bad += expect(strays(ps_table()?, tag + "0", sys::pid(), []).len() == 0, "a longer tag matches none of them");
+    // The stubborn helper must have its trap in place before TERM arrives.
+    time::sleep_ms(500);
+
+    let me = sys::pid();
+    let first = reap_where(|procs| strays(procs, tag, me, [kept.pid()]), 600)?;
+    bad += expect(first.found.len() == 4, f"a reap between suites finds all but the kept group ({first.found.len()} of 4)");
+    bad += expect(first.left.len() == 0, "TERM then KILL stops them, the one that ignores TERM too");
+    bad += expect(process::pid_alive(kept.pid()), "the kept process group stays");
+    bad += expect(!fs::is_dir(profile), "the test profile of the stopped browser is deleted");
+    let rest = strays(ps_table()?, tag, sys::pid(), []);
+    bad += expect(rest.len() == 1 && rest[0].pgid == kept.pid(), "only the kept group still carries the tag");
+
+    let last = reap_tag(tag, "", 600)?;
+    bad += expect(last.found.len() == 1 && last.left.len() == 0, "the last reap stops the kept group");
+    bad += expect(strays(ps_table()?, tag, sys::pid(), []).len() == 0, "no process carries the tag afterward");
+    let again = reap_tag(tag, "", 600)?;
+    bad += expect(again.found.len() == 0, "a second reap finds nothing");
+
+    // The watcher: an owner dies by KILL, and its tagged helper is stopped.
+    let quiet = SpawnOpts::new().detached(true).stdin("ignore").stdout("ignore").stderr("ignore");
+    let owner = process::spawn(lina_bin(), ["run", sys::file(), "--", "--hold", "300000"], quiet)?;
+    let orphan_tag = tag + "-w";
+    let _watcher = process::spawn(lina_bin(), ["run", sys::file(), "--", "--watch", f"{owner.pid()}", "--tag", orphan_tag, "--grace-ms", "600"], quiet)?;
+    let _orphan = tagged_holder(orphan_tag, [])?;
+    bad += expect(wait_for_strays(orphan_tag, 1)? == 1, "a helper of the owner is alive while the owner is");
+    time::sleep_ms(1200);
+    bad += expect(strays(ps_table()?, orphan_tag, sys::pid(), []).len() == 1, "the watcher stops nothing while the owner is alive");
+    process::kill_pid(owner.pid(), "SIGKILL") absolve |_gone| false;
+    let until = time::now_ms() + 10000;
+    let orphans = 1;
+    while orphans > 0 && time::now_ms() < until {
+        time::sleep_ms(200);
+        orphans = strays(ps_table()?, orphan_tag, sys::pid(), []).len();
+    }
+    bad += expect(orphans == 0, "the watcher stops the helper after the owner is killed");
+
+    print(if bad == 0 { "e2e reap self-test: all ok" } else { f"e2e reap self-test: {bad} failed" });
+    bad
+}
+
+fn main() {
+    let raw = sys::args();
+    if raw.len() >= 2 && raw[0] == "--hold" {
+        hold(raw);
+        return;
+    }
+    let p = cli::parse_or_exit(cli::spec("e2e reap", "Stop the processes that browser test runs leave behind", [
+        cli::opt("tag", "", "", "Stop every process that carries LIT_E2E_RUN=TAG"),
+        cli::flag("checkout", "", "Stop the standing browser pools and the warm vite of this checkout"),
+        cli::flag("dry-run", "", "With --checkout: list the processes and stop none"),
+        cli::int_opt("grace-ms", "", 3000, "Time between TERM and KILL"),
+        cli::int_opt("watch", "", 0, "With --tag: wait until this pid is gone, then stop the tag"),
+        cli::flag("self-test", "", "Start tagged processes, stop them, and check that none is left"),
+    ]), raw);
+    if p.bool("self-test") {
+        let bad = self_test() absolve |why| { print(f"e2e reap self-test: {why}"); 1 };
+        sys::exit(if bad == 0 { 0 } else { 1 });
+    }
+    let root = repo_root();
+    let grace = p.int("grace-ms");
+    let owner = p.int("watch");
+    if owner > 1 {
+        // The runner's last line of defence: it cannot clean up after SIGKILL.
+        while process::pid_alive(owner) { time::sleep_ms(500); }
+    }
+    let rc = 0;
+    let did = false;
+    if p.given("tag") {
+        did = true;
+        let tag = p.str("tag");
+        if tag.sed("[A-Za-z0-9._-]+", "") != "" || tag == "" {
+            print("e2e reap: a tag holds letters, digits, '.', '_' and '-' only");
+            sys::exit(2);
+        }
+        let done = reap_tag(tag, "", grace) absolve |why| { print(f"e2e reap: {why}"); sys::exit(1) };
+        rc += report(f"tag {tag}", done);
+    }
+    if p.bool("checkout") {
+        did = true;
+        if p.bool("dry-run") {
+            let procs = ps_table() absolve |why| { print(f"e2e reap: {why}"); sys::exit(1) };
+            let hits = checkout_procs(procs, root, recorded_vites(root), true);
+            print(f"e2e reap: {hits.len()} process(es) of {root} would stop");
+            for q in hits { print(f"  {brief(q)}"); }
+        } else {
+            let done = reap_checkout(root, true, grace) absolve |why| { print(f"e2e reap: {why}"); sys::exit(1) };
+            rc += report(f"checkout {root}", done);
+        }
+    }
+    if !did {
+        print("e2e reap: pass --tag TAG, --checkout or --self-test");
+        sys::exit(2);
+    }
+    sys::exit(if rc == 0 { 0 } else { 1 });
+}
+
+main();

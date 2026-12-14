@@ -1,0 +1,464 @@
+/// tools/memex-e2e/nightly.lina — run the GUI browser matrix and leave no process behind.
+///
+/// Usage:
+///   tools/memex nightly-e2e                      every suite in tools/gui-e2e-list.txt
+///   tools/memex nightly-e2e --only share_sheet_try --only network_try
+///   tools/memex nightly-e2e --check-list         check the list and start no browser
+///   tools/memex nightly-e2e --self-test          run two stand-in suites, no browser
+///
+/// The runner starts the suites one at a time. Each suite takes its own
+/// `tools/build-lock` hold, so no suite runs beside another heavy job and no
+/// suite holds the lock longer than the hold limit. Do not wrap the runner in
+/// a second build-lock: one hold would then cover the whole matrix.
+///
+/// Teardown is by tag, not by parent. A suite starts a standing Chrome pool,
+/// a warm vite and sometimes a devnet. All of them are detached, and a failed
+/// suite never stops them. The runner sets `LIT_E2E_RUN=<tag>` for each suite.
+/// After a suite it stops every process that carries the tag, except the warm
+/// vite, which the next suite uses again. At the end it stops the vite too
+/// and checks that no tagged process is alive. A watcher does the same when
+/// the runner dies without a chance to clean up.
+///
+/// Results go to `--out` (default `host/web/.devnet/nightly-e2e`): one log per
+/// suite, `summary.md`, and one line per run in `runs.jsonl`. Exit status 0
+/// means every suite passed and no process was left.
+
+use std::Path;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+use "../lib/cli" as cli;
+use "./reaplib";
+
+struct SuiteResult {
+    suite: str,
+    /// `pass`, `fail`, `timed out`, `not run` or `missing`.
+    status: str,
+    exit_code: int,
+    ms: int,
+    /// The suite's own count, for example `12/12 ok`.
+    tally: str,
+    fails: [str],
+    /// Helper processes the runner stopped after the suite.
+    stopped: int,
+    /// Processes still alive after TERM and KILL. Not 0 is a failed run.
+    left: int,
+}
+
+// ── Pure rules ───────────────────────────────────────────────────────────────
+
+/// The suite names in a list file: one per line, `#` starts a comment.
+fn list_suites(text: str) -> [str] {
+    text.split("\n").each(|l| l.trim()).where(|l| l != "" && !l.starts_with("#"))
+}
+
+/// A suite name holds no path and no shell syntax.
+fn valid_suite(name: str) -> bool {
+    name != "" && !name.starts_with(".") && !name.starts_with("-") && name.sed("[A-Za-z0-9._-]+", "") == ""
+}
+
+/// `e2e/share_sheet_try.js` and `share_sheet_try.js` name the same suite.
+fn bare_suite(name: str) -> str {
+    if name.starts_with("e2e/") { name.slice(4, name.len()) } else { name }
+}
+
+/// The file of suite `name` among `files`: the name as given, else the Lina
+/// suite, else the JavaScript suite. "" when there is none.
+fn pick_file(name: str, files: [str]) -> str {
+    for cand in [name, name + ".lina", name + ".js"] {
+        if (cand.ends_with(".lina") || cand.ends_with(".js")) && files.contains(cand) { return cand; }
+    }
+    ""
+}
+
+/// The suite name with no extension. It names the log of the suite.
+fn stem(file: str) -> str {
+    if file.ends_with(".lina") { file.slice(0, file.len() - 5) } else if file.ends_with(".js") { file.slice(0, file.len() - 3) } else { file }
+}
+
+/// The words that start `file` under the build lock, from `host/web`.
+fn suite_command(file: str) -> [str] {
+    if file.ends_with(".lina") { ["../../tools/lina", "run", f"e2e/{file}"] } else { ["node", f"e2e/{file}"] }
+}
+
+fn status_of(code: int, over_time: bool) -> str {
+    if over_time || code == 124 { "timed out" } else if code == 0 { "pass" } else if code == 75 { "not run" } else { "fail" }
+}
+
+/// The suite's last count of its own checks, or "".
+fn tally_of(lines: [str]) -> str {
+    let hits = lines.grep("[0-9]+/[0-9]+ (ok|passed)|all ok");
+    let last = hits.last() ?? "";
+    if last == "" { return ""; }
+    if last.grep("[0-9]+/[0-9]+ (ok|passed)").len() == 0 { return "all ok"; }
+    last.sed(".*?([0-9]+/[0-9]+ (ok|passed)).*", "$1")
+}
+
+fn fail_lines(lines: [str]) -> [str] {
+    lines.grep("^\\s*(FAIL|❌)").each(|l| l.trim().slice(0, 200)).slice(0, 5)
+}
+
+fn secs(ms: int) -> str {
+    let tenths = (ms + 50) div 100;
+    f"{tenths div 10}.{tenths mod 10} s"
+}
+
+fn total_time(ms: int) -> str {
+    let s = (ms + 500) div 1000;
+    if s < 60 { f"{s} s" } else { f"{s div 60} min {s mod 60} s" }
+}
+
+fn cell(s: str, width: int) -> str { s.pad_end(width, " ") }
+
+/// The per-suite table: result, time, the suite's own count, and teardown.
+fn result_table(results: [SuiteResult]) -> str {
+    let wide = 5;
+    for r in results {
+        if r.suite.len() > wide { wide = r.suite.len(); }
+    }
+    let rows = [f"{cell("suite", wide)}  {cell("result", 9)}  {cell("time", 8)}  {cell("checks", 12)}  {cell("stopped", 7)}  left"];
+    for r in results {
+        rows.push(f"{cell(r.suite, wide)}  {cell(r.status, 9)}  {cell(secs(r.ms), 8)}  {cell(if r.tally == "" { "-" } else { r.tally }, 12)}  {cell(f"{r.stopped}", 7)}  {r.left}");
+    }
+    rows.join("\n")
+}
+
+fn passed(results: [SuiteResult]) -> int { results.where(|r| r.status == "pass").len() }
+
+fn leaked(results: [SuiteResult]) -> int {
+    let n = 0;
+    for r in results { n += r.left; }
+    n
+}
+
+fn clean_run(results: [SuiteResult], left_at_end: int) -> bool {
+    results.len() > 0 && passed(results) == results.len() && leaked(results) == 0 && left_at_end == 0
+}
+
+fn verdict(results: [SuiteResult], left_at_end: int, total_ms: int) -> str {
+    let ok = passed(results);
+    f"{results.len()} suite(s): {ok} pass, {results.len() - ok} not pass, in {total_time(total_ms)}. Processes left after teardown: {leaked(results) + left_at_end}."
+}
+
+fn summary_md(at: str, commit: str, results: [SuiteResult], left_at_end: int, total_ms: int) -> str {
+    let out = [f"# GUI E2E run {at}", "", f"Checkout at `{commit}`. {verdict(results, left_at_end, total_ms)}", "", "```", result_table(results), "```", ""];
+    for r in results.where(|r| r.fails.len() > 0) {
+        out.push(f"`{r.suite}`:");
+        for f in r.fails { out.push(f"- {f}"); }
+        out.push("");
+    }
+    out.join("\n")
+}
+
+fn result_value(r: SuiteResult) -> Value {
+    let d: {Value} = dict::new();
+    d["suite"] = Value::String(r.suite);
+    d["status"] = Value::String(r.status);
+    d["exit"] = Value::Number(r.exit_code.to_float());
+    d["ms"] = Value::Number(r.ms.to_float());
+    d["tally"] = Value::String(r.tally);
+    d["stopped"] = Value::Number(r.stopped.to_float());
+    d["left"] = Value::Number(r.left.to_float());
+    Value::Object(d)
+}
+
+fn demo(suite: str, status: str, ms: int, tally: str, left: int) -> SuiteResult {
+    SuiteResult { suite, status, exit_code = if status == "pass" { 0 } else { 1 }, ms, tally, fails = [], stopped = 14, left }
+}
+
+check list_suites("# GUI\n\nshare_sheet_try.js\n  network_try.js  \n# end\n") == ["share_sheet_try.js", "network_try.js"]
+check valid_suite("share_sheet_try.js") && valid_suite("annotate_mode_try")
+check !valid_suite("../x.js") && !valid_suite("a b") && !valid_suite("x;rm") && !valid_suite("") && !valid_suite("-x")
+check bare_suite("e2e/network_try.js") == "network_try.js" && bare_suite("network_try") == "network_try"
+check pick_file("readmode_try", ["readmode_try.js", "readmode_try.lina"]) == "readmode_try.lina"
+check pick_file("network_try", ["network_try.js"]) == "network_try.js"
+check pick_file("network_try.js", ["network_try.js", "network_try.lina"]) == "network_try.js"
+check pick_file("absent", ["network_try.js"]) == "" && pick_file("drive", ["drive"]) == ""
+check stem("a_try.lina") == "a_try" && stem("a_try.js") == "a_try" && stem("a") == "a"
+check suite_command("a.lina") == ["../../tools/lina", "run", "e2e/a.lina"]
+check suite_command("a.js") == ["node", "e2e/a.js"]
+check status_of(0, false) == "pass" && status_of(1, false) == "fail" && status_of(124, false) == "timed out"
+check status_of(75, false) == "not run" && status_of(0, true) == "timed out"
+check tally_of(["boot", "  3/4 ok", "later: 11/12 ok (1 failed)"]) == "11/12 ok"
+check tally_of(["7/7 passed"]) == "7/7 passed" && tally_of(["all ok"]) == "all ok" && tally_of(["no count"]) == ""
+check fail_lines(["ok a", "  FAIL the sheet says local", "not a FAIL line", "❌ chip"]) == ["FAIL the sheet says local", "❌ chip"]
+check secs(41234) == "41.2 s" && secs(0) == "0.0 s" && secs(999) == "1.0 s"
+check total_time(59400) == "59 s" && total_time(372000) == "6 min 12 s"
+check result_table([demo("a_try.js", "pass", 1500, "3/3 ok", 0)]).split("\n")[1] == "a_try.js  pass       1.5 s     3/3 ok        14       0"
+check clean_run([demo("a", "pass", 1, "", 0)], 0)
+// A leak fails the run when every suite passed.
+check !clean_run([demo("a", "pass", 1, "", 1)], 0) && !clean_run([demo("a", "pass", 1, "", 0)], 2)
+check !clean_run([demo("a", "fail", 1, "", 0)], 0) && !clean_run([], 0)
+check verdict([demo("a", "pass", 1, "", 0), demo("b", "fail", 1, "", 1)], 2, 61000) == "2 suite(s): 1 pass, 1 not pass, in 1 min 1 s. Processes left after teardown: 3."
+
+// ── Running ──────────────────────────────────────────────────────────────────
+
+fn say(msg: str) { print(f"[gui-e2e] {msg}"); }
+
+fn repo_root() -> Path {
+    let root = Path::here().parent()!.parent()!;
+    root.resolve() absolve |_| root
+}
+
+fn names_in(dir: Path) -> [str] {
+    (dir.list_dir() absolve |_| []).each(|p| p.name())
+}
+
+/// What the run needs to start and to stop one suite.
+struct Run {
+    root: Path,
+    web: Path,
+    out: Path,
+    tag: str,
+    /// The words that start a suite. The self-test swaps in a stand-in.
+    lock: [str],
+    limit_ms: int,
+}
+
+/// Stops what the run started so far and exits. A signal ends the run here.
+fn stop_run(run: Run, ch: Child, why: str) {
+    say(f"{why}: stopping the suite and its helpers");
+    ch.kill("SIGTERM") absolve |_gone| {};
+    time::sleep_ms(500);
+    let done = reap_tag(run.tag, "", 2000) absolve |_why| Reaped { found = [], left = [] };
+    say(f"stopped {done.found.len() - done.left.len()} helper process(es), {done.left.len()} left");
+    sys::exit(130);
+}
+
+#[scans]
+fn run_suite(run: Run, file: str) -> SuiteResult {
+    let words = suite_command(file);
+    let args = run.lock.slice(1, run.lock.len());
+    for w in words { args.push(w); }
+    let shots = (run.out / "shots").to_string();
+    let opts = SpawnOpts::new().cwd(run.web).stdin("ignore").stdout("pipe").stderr("pipe").env({
+        "LIT_E2E_RUN": run.tag,
+        // A pool of its own: no suite of another checkout can attach to it,
+        // and this run never leans on a pool that it cannot stop.
+        "LIT_E2E_POOL_DIR": (run.out / "pool").to_string(),
+        "LIT_WASM_REBUILD": "0",
+        "LIT_SHOTS": shots,
+        "SHOTS": shots,
+    });
+    let t0 = time::now_ms();
+    let lines: [str] = [];
+    let code = -1;
+    let over_time = false;
+    let failed_start = "";
+    let ch = process::spawn(run.lock[0], args, opts) absolve |why| {
+        failed_start = f"{why}";
+        Child { id = -1 }
+    };
+    if ch.id < 0 {
+        lines.push(f"could not start: {failed_start}");
+        code = 127;
+    }
+    let done = ch.id < 0;
+    while !done {
+        if time::now_ms() - t0 >= run.limit_ms {
+            lines.push(f"gui-e2e: stopped after {total_time(run.limit_ms)}, the limit for one suite");
+            ch.kill("SIGTERM") absolve |_gone| {};
+            over_time = true;
+            break;
+        }
+        for ev in process::poll_events([ch], 250) {
+            match ev {
+                ProcEvent::Stdout { id: _, line } => { lines.push(line); }
+                ProcEvent::Stderr { id: _, line } => { lines.push(line); }
+                ProcEvent::Exited { id: _, code: c, signal: _ } => {
+                    code = c ?? 1;
+                    done = true;
+                }
+                ProcEvent::Signal { name } => { stop_run(run, ch, f"got {name}"); }
+            }
+        }
+    }
+    let ms = time::now_ms() - t0;
+    // The helpers of this suite stop here. The warm vite stays for the next one.
+    let reaped = reap_tag(run.tag, run.root.to_string(), 3000) absolve |why| {
+        lines.push(f"gui-e2e: teardown could not read the process table: {why}");
+        Reaped { found = [], left = [Proc { pid = 0, ppid = 0, pgid = 0, line = "unknown" }] }
+    };
+    for p in reaped.left { lines.push(f"gui-e2e: still alive after KILL: {brief(p)}"); }
+    (run.out / f"{stem(file)}.log").write_text(lines.join("\n") + "\n") absolve |_why| {};
+    SuiteResult {
+        suite = file,
+        status = status_of(code, over_time),
+        exit_code = code,
+        ms,
+        tally = tally_of(lines),
+        fails = fail_lines(lines),
+        stopped = reaped.found.len() - reaped.left.len(),
+        left = reaped.left.len(),
+    }
+}
+
+/// Runs `files` in order, then stops everything the run started. Returns the
+/// results and the count of processes still alive at the end.
+fn run_all(run: Run, files: [str]) -> ([SuiteResult], int) {
+    let results: [SuiteResult] = [];
+    for file in files {
+        say(f"run {file}");
+        let r = run_suite(run, file);
+        let count = if r.tally == "" { "" } else { f" {r.tally}" };
+        say(f"{r.status} {file} exit={r.exit_code}{count} in {secs(r.ms)}; stopped {r.stopped} helper(s), {r.left} left");
+        for f in r.fails { print(f"    {f}"); }
+        results.push(r);
+    }
+    let last = reap_tag(run.tag, "", 3000) absolve |why| {
+        say(f"teardown could not read the process table: {why}");
+        Reaped { found = [], left = [Proc { pid = 0, ppid = 0, pgid = 0, line = "unknown" }] }
+    };
+    for p in last.left { say(f"still alive after KILL: {brief(p)}"); }
+    if last.found.len() > 0 { say(f"end of run: stopped {last.found.len() - last.left.len()} more process(es), the warm vite among them"); }
+    (results, last.left.len())
+}
+
+/// Starts the watcher that stops the run's processes when the runner dies
+/// without cleanup (SIGKILL, a lost ssh session). It ends on its own when the
+/// runner ends.
+fn start_watcher(run: Run) {
+    let opts = SpawnOpts::new().cwd(run.root).detached(true).stdin("ignore").stdout("ignore").stderr("ignore");
+    let reap = (run.root / "tools" / "memex-e2e" / "reap.lina").to_string();
+    process::spawn((run.root / "tools" / "lina").to_string(), ["run", reap, "--", "--watch", f"{sys::pid()}", "--tag", run.tag], opts)
+        absolve |why| { say(f"no watcher: {why}"); Child { id = -1 } };
+}
+
+fn write_reports(run: Run, results: [SuiteResult], left_at_end: int, total_ms: int) {
+    let at = time::utc_iso();
+    let head = process::output("git", ["-C", run.root.to_string(), "rev-parse", "--short", "HEAD"]) absolve |_why| process::Output { code = 1, stdout = "", stderr = "" };
+    let commit = if head.code == 0 { head.stdout.trim() } else { "unknown" };
+    (run.out / "summary.md").write_text(summary_md(at, commit, results, left_at_end, total_ms)) absolve |_why| {};
+    let d: {Value} = dict::new();
+    d["at"] = Value::String(at);
+    d["commit"] = Value::String(commit);
+    d["ms"] = Value::Number(total_ms.to_float());
+    d["left"] = Value::Number((leaked(results) + left_at_end).to_float());
+    d["results"] = Value::Array(results.each(|r| result_value(r)));
+    let line = parse::to_json(Value::Object(d)) absolve |_why| "{}";
+    (run.out / "runs.jsonl").append_text(line + "\n") absolve |_why| {};
+}
+
+// ── Self-test: the whole loop with stand-in suites and no browser ────────────
+
+/// Runs two stand-in suites through the real loop. The first one passes and
+/// leaves a detached helper behind, as a pool daemon would. The second one
+/// fails. The run must report both, stop the helper and leave nothing.
+fn self_test(root: Path) -> int {
+    let out = Path::mkdtemp("gui-e2e-selftest-") absolve |_why| Path::temp();
+    let hold = (root / "tools" / "memex-e2e" / "reap.lina").to_string();
+    let lina = (root / "tools" / "lina").to_string();
+    // The stand-in ignores the suite words that the loop appends: `sh -c`
+    // takes them as positional arguments.
+    let leaves_helper = f"({lina} run {hold} -- --hold 300000 </dev/null >/dev/null 2>&1 &) ; echo '2/2 ok'; exit 0";
+    let fails = "echo '  FAIL the stand-in check'; echo '1/2 ok'; exit 1";
+    let tag = f"selftest-{time::now_ms()}-{sys::pid()}";
+    let bad = 0;
+    let results: [SuiteResult] = [];
+    for script in [leaves_helper, fails] {
+        let run = Run { root, web = root / "host" / "web", out, tag, lock = ["sh", "-c", script, "stand-in"], limit_ms = 60000 };
+        results.push(run_suite(run, "stand_in.lina"));
+    }
+    let a = results[0];
+    let b = results[1];
+    bad += expect(a.status == "pass" && a.tally == "2/2 ok", f"a passing suite reports pass and its count ({a.status}, {a.tally})");
+    bad += expect(a.stopped >= 1 && a.left == 0, f"the helper it left is stopped after the suite ({a.stopped} stopped, {a.left} left)");
+    bad += expect(b.status == "fail" && b.exit_code == 1 && b.tally == "1/2 ok", f"a failing suite reports fail and its count ({b.status}, {b.tally})");
+    bad += expect(b.fails == ["FAIL the stand-in check"], "the failed check line is kept");
+    bad += expect(!clean_run(results, 0), "one failed suite fails the run");
+    let after = (ps_table() absolve |_why| []).where(|p| carries(p, RUN_VAR, tag) && p.pid != sys::pid());
+    bad += expect(after.len() == 0, f"no process carries the run tag afterward ({after.len()})");
+    bad += expect((out / "stand_in.log").is_file(), "each suite leaves a log");
+    fs::remove_dir(out.to_string()) absolve |_gone| {};
+    print(if bad == 0 { "gui-e2e self-test: all ok" } else { f"gui-e2e self-test: {bad} failed" });
+    bad
+}
+
+fn expect(ok: bool, what: str) -> int {
+    print(if ok { f"  ok   {what}" } else { f"  FAIL {what}" });
+    if ok { 0 } else { 1 }
+}
+
+fn main() {
+    let root = repo_root();
+    let p = cli::parse_or_exit(cli::spec("nightly-e2e", "Run the GUI browser matrix, one build-lock hold per suite, and stop every process it started", [
+        cli::list_opt("only", "", "Run this suite (repeat for more); it need not be in the list"),
+        cli::opt("list", "", "tools/gui-e2e-list.txt", "The list of suites, relative to the checkout"),
+        cli::opt("out", "", "", "Where logs and the summary go (default host/web/.devnet/nightly-e2e)"),
+        cli::int_opt("suite-limit-s", "", 1800, "Stop one suite after this long, lock wait included"),
+        cli::flag("check-list", "", "Check that each listed suite exists once, and exit"),
+        cli::flag("self-test", "", "Run two stand-in suites through the loop with no browser"),
+    ]), sys::args());
+    if p.bool("self-test") {
+        sys::exit(if self_test(root) == 0 { 0 } else { 1 });
+    }
+
+    let web = root / "host" / "web";
+    let have = names_in(web / "e2e");
+    let listed = list_suites((root / p.str("list")).read_text() absolve |_why| "");
+    let wanted = if p.list("only").len() > 0 { p.list("only") } else { listed };
+    let files: [str] = [];
+    let problems: [str] = [];
+    for raw in wanted {
+        let name = bare_suite(raw);
+        let file = if valid_suite(name) { pick_file(name, have) } else { "" };
+        if file == "" {
+            problems.push(f"no suite '{raw}' under host/web/e2e");
+        } else if files.any(|f| stem(f) == stem(file)) {
+            problems.push(f"'{raw}' is listed twice");
+        } else {
+            files.push(file);
+        }
+    }
+    if wanted.len() == 0 { problems.push(f"no suite selected: {p.str("list")} is empty or missing"); }
+    if problems.len() > 0 {
+        for line in problems { print(f"nightly-e2e: {line}"); }
+        sys::exit(2);
+    }
+    if p.bool("check-list") {
+        print(f"Found {files.len()} GUI suites.");
+        sys::exit(0);
+    }
+    if (sys::env("DSA_LOCK_INSIDE") ?? "") == "1" {
+        print("nightly-e2e: do not run it inside tools/build-lock. The runner takes one hold per suite; an outer hold would end the whole matrix at the hold limit.");
+        sys::exit(2);
+    }
+
+    let out = if p.str("out") != "" { Path(p.str("out")) } else { web / ".devnet" / "nightly-e2e" };
+    (out / "shots").mkdir() absolve |why| { print(f"nightly-e2e: cannot make {out}: {why}"); sys::exit(2) };
+    (out / "pool").mkdir() absolve |_why| {};
+    let run = Run {
+        root,
+        web,
+        out,
+        tag = f"gui-{time::now_ms()}-{sys::pid()}",
+        lock = [(root / "tools" / "build-lock").to_string()],
+        limit_ms = p.int("suite-limit-s") * 1000,
+    };
+    sys::trap_signals(["SIGINT", "SIGTERM", "SIGHUP"]) absolve |why| { say(f"signals are not trapped: {why}"); };
+    start_watcher(run);
+
+    // A warm vite from an earlier run carries no tag of this run. Stop it, so
+    // the vite that the first suite starts is one that this run can stop.
+    let stale = reap_checkout(root.to_string(), false, 3000) absolve |why| { say(f"cannot read the process table: {why}"); sys::exit(1) };
+    if stale.found.len() > 0 { say(f"stopped {stale.found.len() - stale.left.len()} process(es) of an earlier warm vite"); }
+
+    say(f"{files.len()} suite(s), tag {run.tag}, logs in {out}");
+    let t0 = time::now_ms();
+    let (results, left_at_end) = run_all(run, files);
+    let total_ms = time::now_ms() - t0;
+    write_reports(run, results, left_at_end, total_ms);
+    print("");
+    print(result_table(results));
+    print("");
+    print(verdict(results, left_at_end, total_ms));
+    sys::exit(if clean_run(results, left_at_end) { 0 } else { 1 });
+}
+
+main();
