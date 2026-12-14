@@ -51,7 +51,7 @@
         {/if}
         {#if m.localOnly && !acl.me}
             <p>Join to send pages to people. Until then this page stays on this device.</p>
-            <button class="sm-copy onaccent" onclick={() => { deskmode.closeShare(); acl.wizOpen = true; }}>Join to share</button>
+            <button class="sm-copy onaccent" data-testid="share-join" onclick={() => { deskmode.closeShare(); acl.wizGoal = 'share'; acl.wizOpen = true; }}>Join to share</button>
         {:else}
         <div class="sm-link-row">
             <input
@@ -74,9 +74,19 @@
         {/if}
         {#if m.pinNote}
             <p class="sm-note" data-testid="share-note">{m.pinNote}</p>
+        {:else if m.shareUrl}
+            <!-- r[impl app.share.says-what] -->
+            <p class="sm-note" data-testid="share-can">People who open this link can view the page and draw their own notes on it. They cannot change it.</p>
         {/if}
 
         <div class="sm-actions">
+            {#if !m.guest && acl.me && !m.localOnly}
+                <!-- r[impl app.share.says-what] The way to an edit link is in Share, not only behind the privacy chip. -->
+                <button class="sm-row" data-testid="share-who" onclick={() => m.openSend()}>
+                    <span>Let a friend edit, or choose who can see it</span>
+                    <span class="sm-meta">People</span>
+                </button>
+            {/if}
             {#if m.guest}
                 <button class="sm-row" data-testid="share-copy-for-me" onclick={() => void m.copyForMe()}>
                     <span>Make a copy that is yours</span>
@@ -89,8 +99,8 @@
                     <span class="sm-meta">{m.pinMode ? 'Pinned' : 'Snapshot'}</span>
                 </button>
                 <button class="sm-row" data-testid="share-venti-snap" disabled={m.busy} onclick={() => void m.snapVentiPin()}>
-                    <span>Archive immutable Venti page@hash pin</span>
-                    <span class="sm-meta">Venti</span>
+                    <span title="An unchangeable page@hash copy (venti pin)">Save a snapshot and copy its link</span>
+                    <span class="sm-meta">History</span>
                 </button>
                 {#if !m.guest}
                     <button class="sm-row" data-testid="share-assign" disabled={m.busy} onclick={() => void m.assignHomework()}>

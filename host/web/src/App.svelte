@@ -4466,9 +4466,19 @@
                     onPin={requestPinSetup}
                     onLand={(name) => {
                         acl.wizOpen = false;
+                        acl.wizGoal = '';
                         void openPageNamed(name);
                     }}
-                    onClose={() => (acl.wizOpen = false)}
+                    onClose={() => ((acl.wizOpen = false), (acl.wizGoal = ''))}
+                    goal={acl.wizGoal ? 'back to sharing' : ''}
+                    onGoal={() => {
+                        // r[impl app.share.join-returns]
+                        const goal = acl.wizGoal;
+                        acl.wizOpen = false;
+                        acl.wizGoal = '';
+                        if (goal === 'send') openShareSheet();
+                        else deskmode.openShare();
+                    }}
                 />
             {/await}
         {/if}
@@ -4525,6 +4535,7 @@
                     places={sendPlaces()}
                     onJoin={() => {
                         acl.sendOpen = false;
+                        acl.wizGoal = 'send';
                         acl.wizOpen = true;
                     }}
                     onSend={sendTo}

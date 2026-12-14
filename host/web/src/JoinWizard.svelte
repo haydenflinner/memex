@@ -64,7 +64,7 @@
             <input bind:value={m.handle} placeholder="handle…" maxlength="48" onkeydown={(e) => e.key === 'Enter' && void m.claim()} />
             {#if m.err}<p class="err">{m.err}</p>{/if}
             <div class="wizrow">
-                <button onclick={() => (m.step = 'tour')}>skip</button>
+                <button onclick={() => m.afterHandle()}>{props.goal ? `skip, ${props.goal}` : 'skip'}</button>
                 <button class="go" disabled={m.busy || !m.handle.trim()} onclick={() => void m.claim()}>{m.busy ? 'claiming…' : 'Claim it'}</button>
             </div>
 
