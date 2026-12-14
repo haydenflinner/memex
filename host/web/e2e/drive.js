@@ -532,11 +532,20 @@ export class Driver {
                   return `uncaught JS exception during boot:\n${stack}`;
               }
             : null;
-        return this.waitFor(`!!(window.__lit && __lit.cards !== undefined)`, {
-            timeout,
-            label: 'app booted (__lit.cards)',
-            abortWhen,
-        });
+        try {
+            return await this.waitFor(`!!(window.__lit && __lit.cards !== undefined)`, {
+                timeout,
+                label: 'app booted (__lit.cards)',
+                abortWhen,
+            });
+        } catch (e) {
+            // A boot that hangs must say what the page showed.
+            const page = await this.eval(
+                `JSON.stringify({ href: location.href, ready: document.readyState, lit: typeof window.__lit, app: typeof window.__ninaApp, boot: document.querySelector('.nina-boot')?.textContent.trim().slice(0, 120) ?? null, text: (document.body?.innerText ?? '').replace(/\\s+/g, ' ').slice(0, 200), loaded: performance.getEntriesByType('resource').length })`,
+            ).catch((x) => `no page state: ${x?.message ?? x}`);
+            e.message += `\n  page: ${page}\n  console: ${(this.consoleErrors ?? []).slice(-4).join(' | ')}`;
+            throw e;
+        }
     }
 
     /** The dev boot's background bundle mint (`pubBundle({dryRun,

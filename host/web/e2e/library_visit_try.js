@@ -1,16 +1,16 @@
 // A real library visit: the keeper's person publishes a page; a
 // visitor boots `?yard` against the keeper, mounts its yard, and opens
-// the page — the doc takes the `library-<host>-` id, which turns on the
-// visitor-only affordances desk boots never render (the "fork" chip,
-// the yard→desk hop, visit status). Then the same checks at phone
-// size, where the rail once clipped the fork chip off its right edge.
+// the page. The doc takes the `library-<host>-` id, which makes the
+// visitor a guest: the lock pill and Share offer a copy that is theirs.
+// Then a phone visitor: the folded bar fits a 390 px screen and Share
+// offers the same copy.
 //
 //     node e2e/library_visit_try.js
 //
 // Needs the keeper debug build and current wasm packages, same as
 // network_try.js.
 //
-// r[verify nav.catalog-ns] r[verify app.phone.tray]
+// r[verify nav.catalog-ns] r[verify app.share.copy-first] r[verify app.phone.reader]
 import { spawnSync } from 'node:child_process';
 import { keeperBin } from './relay.js';
 import { startNet } from './livenet.js';
@@ -48,6 +48,8 @@ try {
     console.log('[host] yard-page published by the keeper person');
 
     // ── visitor, desktop: visiting mode + catalog + fork affordance ──
+    // A desktop window: the bar hides the lock pill under 880 px.
+    await V.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     await V.boot(visit);
     await V.waitFor(`__lit.network().connected`, { timeout: 120000, label: 'V linked to the host' });
     ok('a ?yard boot is visiting mode', await V.eval(`__lit.network().visiting`, true));
@@ -65,22 +67,26 @@ try {
     const libDoc = await V.eval(`__lit.doc.id`, true);
     ok('the doc takes the library-prefixed id', /^library-/.test(libDoc), libDoc);
 
-    // Rail open: the fork chip and the yard↔desk hop appear for a
-    // visitor — both are absent on a plain desk boot.
-    await V.eval(`document.querySelector(".chromeedge")?.click()`, true);
-    await new Promise((r) => setTimeout(r, 600));
-    const desk = await V.eval(`(() => {
-        const a = document.querySelector('aside');
-        const chips = [...a.querySelectorAll('.patchchip')].map((c) => c.textContent.trim());
-        const hop = [...a.querySelectorAll('button')].map((b) => b.textContent.trim()).filter((t) => /yard|desk/.test(t));
-        return { chips, hop };
+    // The bar offers the visitor a copy: the lock pill is the copy offer,
+    // and Share has the same row. The old rail showed a "my copy" chip;
+    // the rail is off now (`deskmode.legacyRail`).
+    await V.waitFor(`document.querySelector('[data-testid=privacy-status-pill]')?.dataset.copyFirst === '1'`, { timeout: 30000, label: 'the copy offer' }).catch(() => {});
+    const pill = await V.eval(`(() => {
+        const e = document.querySelector('[data-testid=privacy-status-pill]');
+        return { text: e?.textContent.trim() ?? null, shown: !!e?.offsetParent };
     })()`, true);
-    console.log('visitor rail:', JSON.stringify(desk));
-    ok("the fork chip renders for a visitor's library page", desk.chips.some((t) => t === 'my copy'), desk.chips.join(','));
-    ok('the rail offers the desk↔yard hop', desk.hop.length > 0, JSON.stringify(desk.hop));
+    ok('the lock pill offers the visitor a copy of the library page', pill.text === 'Make a copy that is yours' && pill.shown, JSON.stringify(pill));
+    await V.clickQuery(`document.querySelector('[data-testid=share-qr-btn]')`);
+    await V.waitFor(`!!document.querySelector('[data-testid=share-modal]')`, { timeout: 10000, label: 'Share opens' });
+    const row = await V.eval(`document.querySelector('[data-testid=share-copy-for-me]')?.textContent.replace(/\\s+/g, ' ').trim() ?? null`, true);
+    ok('Share offers the visitor the same copy', /^Make a copy that is yours/.test(row ?? ''), String(row));
+    ok('Share offers a guest no homework link', !(await V.eval(`!!document.querySelector('[data-testid=share-assign]')`, true)));
+    await V.key('Escape');
 
-    // ── visitor, phone: the fork chip must fit inside the rail ────
-    const [P] = await net.browsers(1);
+    // ── visitor, phone: the bar fits the screen ───────────────────
+    // A phone visitor is a reader. The reader keeps the bar, folded, and
+    // it must fit a 390 px screen with no sideways scroll.
+    const [P] = await net.browsers(1, { reader: true });
     await P.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await P.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await P.boot(visit);
@@ -88,27 +94,28 @@ try {
     await P.waitFor(`(__lit.network().catalog ?? []).some((p) => p.name === 'yard-page')`, { timeout: 120000, label: 'P sees the catalog' });
     await P.openPage('yard-page');
     await P.waitFor(`__lit.cards.length > 0`, { timeout: 60000, label: 'P reads the page' });
-    await P.eval(`document.querySelector(".chromeedge")?.click()`, true);
-    await new Promise((r) => setTimeout(r, 700));
-    const phone = await P.eval(`(() => {
-        const a = document.querySelector('aside');
-        const ar = a.getBoundingClientRect();
-        const chip = [...a.querySelectorAll('.patchchip')].find((c) => c.textContent.trim() === 'my copy');
-        const r = chip?.getBoundingClientRect();
-        return {
-            client: a.clientWidth, scroll: a.scrollWidth, railL: Math.round(ar.left), railR: Math.round(ar.right),
-            fork: r ? { l: Math.round(r.left), r: Math.round(r.right), w: Math.round(r.width) } : null,
-        };
-    })()`, true);
-    console.log('phone rail:', JSON.stringify(phone));
-    ok('phone: the fork chip renders', !!phone.fork);
-    if (phone.fork)
-        ok(
-            'phone: the fork chip fits inside the rail',
-            phone.fork.l >= phone.railL - 1 && phone.fork.r <= phone.railR + 1,
-            `chip [${phone.fork.l},${phone.fork.r}] vs rail [${phone.railL},${phone.railR}]`,
-        );
-    ok('phone: no horizontal rail overflow', phone.scroll <= phone.client + 1, `${phone.scroll} > ${phone.client}`);
+    ok('phone: the visit opens the library page', /^library-/.test(await P.eval(`__lit.doc.id`, true)));
+    await P.waitFor(`!!document.querySelector('.deskbar [data-testid=share-qr-btn]')?.offsetParent`, { timeout: 10000, label: 'the phone bar shows Share' });
+    const fit = `(() => {
+        const W = innerWidth;
+        const box = (e) => { const r = e.getBoundingClientRect(); return { t: (e.getAttribute('data-testid') ?? e.className.split(' ').slice(0, 2).join('.')), l: Math.round(r.left), r: Math.round(r.right), w: Math.round(r.width) }; };
+        const bar = [...document.querySelectorAll('.deskbar button, .deskbar input')].map(box).filter((x) => x.w > 0);
+        const modal = document.querySelector('[data-testid=share-modal]');
+        return { W, scroll: document.documentElement.scrollWidth, bar: bar.length, out: bar.filter((x) => x.l < -1 || x.r > W + 1), modal: modal ? box(modal) : null };
+    })()`;
+    const bar = await P.eval(fit, true);
+    console.log('phone bar:', JSON.stringify(bar));
+    ok('phone: the folded bar fits the screen', bar.bar > 0 && bar.out.length === 0, JSON.stringify(bar.out));
+    ok('phone: no sideways scroll', bar.scroll <= bar.W + 1, `${bar.scroll} > ${bar.W}`);
+    // The folded bar hides the lock pill, so Share is the phone visitor's
+    // way to a copy.
+    await P.tapEl('.deskbar [data-testid=share-qr-btn]');
+    await P.waitFor(`!!document.querySelector('[data-testid=share-copy-for-me]')`, { timeout: 10000, label: 'Share opens on the phone' });
+    const sheet = await P.eval(fit, true);
+    console.log('phone share:', JSON.stringify(sheet.modal));
+    ok('phone: Share offers the visitor a copy', (await P.eval(`document.querySelector('[data-testid=share-copy-for-me]')?.textContent ?? ''`)).includes('Make a copy that is yours'));
+    ok('phone: the Share sheet fits the screen', !!sheet.modal && sheet.modal.l >= -1 && sheet.modal.r <= sheet.W + 1, JSON.stringify(sheet.modal));
+    await P.key('Escape');
 } catch (e) {
     ok('suite ran to the end', false, e?.stack ?? String(e));
     for (const [n, d] of [['E', E], ['V', V]]) {

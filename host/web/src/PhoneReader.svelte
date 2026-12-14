@@ -1,6 +1,5 @@
 <script lang="ts">
     // PhoneReader — thin Svelte 5 view over `host/web/memex/ui/phonereader.svelte.lina`.
-    // r[impl app.phone.reader]
     import UiIcon from './UiIcon.svelte';
     import { desk } from './app/state/desk.svelte';
     import { ui } from './app/state/ui.svelte';
