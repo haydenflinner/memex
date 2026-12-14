@@ -21,11 +21,15 @@ final class Dialer {
         void call(String number);
         void endCall();
         void showWeb();
+        void standby(boolean enable);
     }
 
     private final LinearLayout panel;
     private final TextView digits;
     private final TextView status;
+    private final android.widget.Switch standby;
+    void refreshStandby() { standby.setChecked(OperatorCalls.state.standby); }
+
     private String number = "";
 
     Dialer(Context ctx, Host host, int fg, int mark, int bg) {
@@ -36,6 +40,13 @@ final class Dialer {
         int pad = dp(24);
         panel.setPadding(pad, pad, pad, pad);
 
+        standby = new android.widget.Switch(ctx);
+        standby.setText("Operator standby   ");
+        standby.setTextColor(fg);
+        standby.setMinHeight(dp(48));
+        standby.setOnClickListener(v -> host.standby(standby.isChecked()));
+        refreshStandby();
+        panel.addView(standby);
         digits = new TextView(ctx);
         digits.setTextColor(fg);
         digits.setTextSize(34);

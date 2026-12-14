@@ -16,6 +16,29 @@ final class Links {
 
     private Links() {}
 
+    // r[impl host.android.files]
+    static boolean document(String scheme, String name) {
+        return "content".equals(scheme) && name != null && name.endsWith(".memex") && !name.contains("/");
+    }
+
+    static String route(String scheme, String host, String path, String fragment) {
+        if ("memex".equals(scheme)) {
+            if ("dial".equals(host) && path != null && path.matches("/[0-9]+")) return "#/dial" + path;
+            if (host != null && !host.isEmpty()) {
+                String page = host + (path == null ? "" : path);
+                if (host.startsWith("~")) path = "/" + page;
+                else if (fragment == null) {
+                    String decoded = decodeComponent(page);
+                    return decoded == null ? "" : "#/" + encodeComponent(decoded);
+                }
+            }
+        } else if (!"https".equals(scheme) || !("app.vannevar.tech".equals(host) || "nina.family".equals(host))) {
+            return "";
+        }
+        if (path != null && path.matches("/dial/[0-9]+")) return "#" + path;
+        return requestFragment(null, path, fragment);
+    }
+
     /**
      * `#t=…` when `text` is exactly one Nina link carrying a ticket (a
      * pairing, keycard or page-share link), else null. Any host: the
