@@ -101,7 +101,7 @@
 {/if}
 
 {#if ui.phoneEditGuide}
-    <div class="prscrim" role="presentation" onclick={cancelPhoneEdit}></div>
+    <div class="prscrim" role="presentation" onpointerdown={() => m.scrimDown()} onclick={() => m.scrimClick()}></div>
     <div class="phoneeditguide" role="dialog" aria-modal="true" aria-labelledby="pegtitle" tabindex="-1" use:dialogFocus onkeydown={(e) => e.key === 'Escape' && cancelPhoneEdit()}>
         <h2 id="pegtitle">Leave reading and edit?</h2>
         <p>
