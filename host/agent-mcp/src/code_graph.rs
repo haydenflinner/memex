@@ -1,4 +1,4 @@
-//! Local code knowledge graph MCP tools (`nina_code_search`, `nina_code_affected`, `nina_code_map`).
+//! Local code knowledge graph MCP tools (`memex_code_search`, `memex_code_affected`, `memex_code_map`).
 //!
 //! Backed by `literate-code-graph`'s persistent SQLite FTS5 + cross-language graph database.
 //! Works with or without a connected browser tab, auto-updating incrementally when stale.
@@ -13,12 +13,12 @@ const DEFAULT_STALE_MS: u64 = 2_000;
 
 /// Tool names handled locally by this module before browser `route()`.
 pub const CODE_GRAPH_TOOLS: &[&str] = &[
-    "nina_code_search",
-    "nina_code_affected",
-    "nina_code_map",
-    "nina_code_dupes",
-    "nina_code_drift",
-    "nina_code_suggest_spec",
+    "memex_code_search",
+    "memex_code_affected",
+    "memex_code_map",
+    "memex_code_dupes",
+    "memex_code_drift",
+    "memex_code_suggest_spec",
 ];
 
 fn resolve_repo(args: &Value) -> PathBuf {
@@ -65,13 +65,13 @@ fn run_sync(name: &str, args: &Value) -> Result<Value, String> {
     let refreshed = graph.ensure_fresh(stale_ms)?;
 
     match name {
-        "nina_code_search" => {
+        "memex_code_search" => {
             let query = args
                 .get("query")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "nina_code_search requires a non-empty `query` string".to_string())?;
+                .ok_or_else(|| "memex_code_search requires a non-empty `query` string".to_string())?;
             let lang = args
                 .get("lang")
                 .and_then(Value::as_str)
@@ -107,14 +107,14 @@ fn run_sync(name: &str, args: &Value) -> Result<Value, String> {
                 "hits": report.hits,
             }))
         }
-        "nina_code_affected" => {
+        "memex_code_affected" => {
             let target = args
                 .get("target")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    "nina_code_affected requires a non-empty `target` (symbol, file path, or spec rule)"
+                    "memex_code_affected requires a non-empty `target` (symbol, file path, or spec rule)"
                         .to_string()
                 })?;
             let depth = args
@@ -140,7 +140,7 @@ fn run_sync(name: &str, args: &Value) -> Result<Value, String> {
                 "nodes": report.nodes,
             }))
         }
-        "nina_code_map" => {
+        "memex_code_map" => {
             let subsystem = args
                 .get("subsystem")
                 .and_then(Value::as_str)
@@ -170,7 +170,7 @@ fn run_sync(name: &str, args: &Value) -> Result<Value, String> {
                 "spec_chapters": report.spec_chapters,
             }))
         }
-        "nina_code_dupes" => {
+        "memex_code_dupes" => {
             let min_sim = args
                 .get("min_sim")
                 .and_then(Value::as_f64)
@@ -188,7 +188,7 @@ fn run_sync(name: &str, args: &Value) -> Result<Value, String> {
             let report = graph.dupes(min_sim, cross_lang, limit)?;
             serde_json::to_value(report).map_err(|e| format!("serialize dupes: {e}"))
         }
-        "nina_code_drift" => {
+        "memex_code_drift" => {
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -202,7 +202,7 @@ fn run_sync(name: &str, args: &Value) -> Result<Value, String> {
             let report = graph.drift(limit, god_loc)?;
             serde_json::to_value(report).map_err(|e| format!("serialize drift: {e}"))
         }
-        "nina_code_suggest_spec" => {
+        "memex_code_suggest_spec" => {
             let chapter = args
                 .get("chapter")
                 .and_then(Value::as_str)
@@ -298,9 +298,9 @@ export const merged = () => mergeFrontier(1, 2);
         let repo_s = root.to_string_lossy().to_string();
         let db_s = db.to_string_lossy().to_string();
 
-        // 1. nina_code_search builds the index automatically on first call.
+        // 1. memex_code_search builds the index automatically on first call.
         let search_res = maybe_call(
-            "nina_code_search",
+            "memex_code_search",
             &json!({"query": "mergeFrontier", "repo": repo_s, "db": db_s, "limit": 5}),
         )
         .await
@@ -313,9 +313,9 @@ export const merged = () => mergeFrontier(1, 2);
             "host/web/memex/sync_state.lina"
         );
 
-        // 2. nina_code_affected traces cross-language Mimas -> tsgen -> TS -> Svelte + Spec.
+        // 2. memex_code_affected traces cross-language Mimas -> tsgen -> TS -> Svelte + Spec.
         let aff_res = maybe_call(
-            "nina_code_affected",
+            "memex_code_affected",
             &json!({"target": "host/web/memex/sync_state.lina", "depth": 3, "repo": repo_s, "db": db_s}),
         )
         .await
@@ -332,9 +332,9 @@ export const merged = () => mergeFrontier(1, 2);
         assert!(node_ids.contains(&"host/web/src/App.svelte"));
         assert!(node_ids.contains(&"sync.frontier"));
 
-        // 3. nina_code_map rolls up subsystems, boundaries, and spec coverage.
+        // 3. memex_code_map rolls up subsystems, boundaries, and spec coverage.
         let map_res = maybe_call(
-            "nina_code_map",
+            "memex_code_map",
             &json!({"repo": repo_s, "db": db_s}),
         )
         .await
@@ -346,7 +346,7 @@ export const merged = () => mergeFrontier(1, 2);
 
         // 4. Vector-space tools: dupes, drift, suggest_spec.
         let dupes_res = maybe_call(
-            "nina_code_dupes",
+            "memex_code_dupes",
             &json!({"min_sim": 0.75, "repo": repo_s, "db": db_s}),
         )
         .await
@@ -355,7 +355,7 @@ export const merged = () => mergeFrontier(1, 2);
         assert!(dupes_res["manifest"].is_object());
 
         let drift_res = maybe_call(
-            "nina_code_drift",
+            "memex_code_drift",
             &json!({"repo": repo_s, "db": db_s}),
         )
         .await
@@ -364,7 +364,7 @@ export const merged = () => mergeFrontier(1, 2);
         assert!(drift_res["outliers"].is_array());
 
         let spec_sug = maybe_call(
-            "nina_code_suggest_spec",
+            "memex_code_suggest_spec",
             &json!({"repo": repo_s, "db": db_s}),
         )
         .await
@@ -379,7 +379,7 @@ export const merged = () => mergeFrontier(1, 2);
         )
         .unwrap();
         let fresh_res = maybe_call(
-            "nina_code_search",
+            "memex_code_search",
             &json!({"query": "fresh_mcp_symbol", "repo": repo_s, "db": db_s, "refresh": true}),
         )
         .await

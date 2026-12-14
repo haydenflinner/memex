@@ -444,11 +444,11 @@ async fn bound_subscription_pushes_notifications() {
     child.kill().await.unwrap();
 }
 
-/// `nina_status` over stdio, through the real binary: the app's whole
+/// `memex_status` over stdio, through the real binary: the app's whole
 /// page list (2,150 names on a dev tab, 112 KB) reaches the agent as a
 /// count, the first 20 names and a pointer to the rest.
 #[tokio::test]
-async fn nina_status_cuts_the_page_list() {
+async fn memex_status_cuts_the_page_list() {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -491,7 +491,7 @@ async fn nina_status_cuts_the_page_list() {
     assert!(connected, "the fake app never attached to :{port}");
     for msg in [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nina_status","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memex_status","arguments":{}}}),
     ] {
         stdin.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
     }
@@ -505,7 +505,7 @@ async fn nina_status_cuts_the_page_list() {
         }
     })
     .await
-    .expect("no nina_status reply within 20 s");
+    .expect("no memex_status reply within 20 s");
     let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{reply}"));
     let status: Value = serde_json::from_str(text).unwrap();
     assert_eq!(status["connected"], true, "{status}");
@@ -514,7 +514,7 @@ async fn nina_status_cuts_the_page_list() {
     assert_eq!(app["pages"].as_array().map(Vec::len), Some(literate_agent_mcp::tools::STATUS_PAGES), "{app}");
     assert!(app["pagesMore"].as_str().unwrap_or("").contains("nina://pages"), "{app}");
     assert_eq!(app["self"]["own"], false);
-    assert!(text.len() < 4_000, "nina_status answered {} bytes", text.len());
+    assert!(text.len() < 4_000, "memex_status answered {} bytes", text.len());
     child.kill().await.unwrap();
 }
 

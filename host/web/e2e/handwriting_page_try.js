@@ -1,6 +1,6 @@
 // Whole-page handwriting OCR through the real agent bridge: a foilboard
 // sketch and its dimension labels are written inline as real pen input,
-// then `nina_see read_ink` reads the page with no handwriting card and the
+// then `memex_see read_ink` reads the page with no handwriting card and the
 // agent recovers the five dimensions from positioned text.
 //
 //     node e2e/handwriting_page_try.js
@@ -56,11 +56,11 @@ try {
     await mcp.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hwr-page-e2e', version: '0' } });
     await d.boot(`${BASE}?agent=${MCP_PORT}`);
     await d.waitFor(`__lit && __lit.doc`, { timeout: 90000, label: 'app up' });
-    const status = await mcp.call('nina_status');
+    const status = await mcp.call('memex_status');
     check('the agent bridge attaches', status.connected === true, clip(status));
 
     const PAGE = `hwr-page-${Date.now() % 1000000}`;
-    const nav = await mcp.call('nina_nav', { op: 'goto', name: PAGE, create: true });
+    const nav = await mcp.call('memex_nav', { op: 'goto', name: PAGE, create: true });
     check('a fresh foil page opens', !nav.error, clip(nav));
     await d.eval(`(()=>{ for (const c of __lit.doc.cards()) __lit.doc.deleteCard(c.id); __lit.doc.dirty(); __lit.syncCards(); return 1 })()`, true);
     // `__lit` appears before the wasm view matrices do. Until then p2s
@@ -108,7 +108,7 @@ try {
     // Ninety landed strokes means the drawing and every label mass are
     // present, while a broad input failure still stops here.
     check('the drawing and label ink mass is on the page', strokes >= 90, String(strokes));
-    const cards = await mcp.call('nina_read', {});
+    const cards = await mcp.call('memex_read', {});
     check('no handwriting card is involved', Array.isArray(cards.cards) && !cards.cards.some((c) => c.kind === 'handwriting'), clip(cards.cards?.map((c) => c.kind) ?? cards));
 
     // r[verify app.agent-ink-ocr.settled]
@@ -118,7 +118,7 @@ try {
     // text gathered from a different ink state. The OCR cache then makes
     // the proving read below cheap even though the first read refused.
     const raceT = Date.now();
-    const racing = mcp.call('nina_see', { op: 'read_ink', page: PAGE, limit: 8 }, 300000);
+    const racing = mcp.call('memex_see', { op: 'read_ink', page: PAGE, limit: 8 }, 300000);
     await d.waitFor(`__lit.mod('hwr').then((m) => m.hwr.active > 0)`, { timeout: 120000, label: 'handwriting model occupied' });
     const raceMap = await planeToScreen();
     const [rx, ry] = raceMap([1160, 680]);
@@ -127,9 +127,9 @@ try {
     console.log(`  racing read settled in ${((Date.now() - raceT) / 1000).toFixed(1)}s`);
     check('a read refuses ink moving under the model', /ink changed while reading/.test(String(raced.error ?? raced ?? '')), clip(raced));
 
-    console.log('reading the whole page through nina_see read_ink…');
+    console.log('reading the whole page through memex_see read_ink…');
     const readT = Date.now();
-    const read = await mcp.call('nina_see', { op: 'read_ink', page: PAGE, limit: 8 }, 300000);
+    const read = await mcp.call('memex_see', { op: 'read_ink', page: PAGE, limit: 8 }, 300000);
     console.log(`  proving read answered in ${((Date.now() - readT) / 1000).toFixed(1)}s: reads=${read.reads} cached=${read.cached} device=${read.device}`);
     check('read_ink answers', !read.error && read.ok === true, clip(read));
     const rows = read.clusters ?? [];
@@ -164,7 +164,7 @@ try {
 
     // A scoped read is part of the primitive: the board label's rect reads
     // that label and does not make the agent pay for the rest of the page.
-    const scoped = await mcp.call('nina_see', { op: 'read_ink', page: PAGE, view: { x0: 470, y0: 230, x1: 730, y1: 380 } }, 120000);
+    const scoped = await mcp.call('memex_see', { op: 'read_ink', page: PAGE, view: { x0: 470, y0: 230, x1: 730, y1: 380 } }, 120000);
     check('a view rect scopes the read', !scoped.error && (scoped.clusters ?? []).length >= 1 && squash((scoped.clusters ?? []).map((r) => r.text).join(' ')).includes('BO'), clip(scoped));
 } catch (e) {
     check('run', false, String(e?.stack ?? e).slice(0, 800));

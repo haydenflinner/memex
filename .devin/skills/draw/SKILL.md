@@ -1,13 +1,13 @@
 ---
 name: draw
-description: Draw on a Nina page — ink strokes through nina_draw, vector scenes through Mimas code cards (live*/show_* fns, the `use "img"` Img tree), and sprite cards. Use for sketching, illustration, annotation, game art, or any task that ends with "look at it, then fix it." Triggers: draw, sketch, ink, illustrate, sprite, paint on the page, diagram.
+description: Draw on a Nina page — ink strokes through memex_draw, vector scenes through Mimas code cards (live*/show_* fns, the `use "img"` Img tree), and sprite cards. Use for sketching, illustration, annotation, game art, or any task that ends with "look at it, then fix it." Triggers: draw, sketch, ink, illustrate, sprite, paint on the page, diagram.
 ---
 
 # Draw on a Nina page
 
 A page is one A4 sheet in page-plane units — portrait 1654×2339 (landscape
 2339×1654, phone 1080×2340). **Sheet space is y-down**: x grows right, y
-grows down, and card `x`/`y` from `nina_read` is the same frame as ink points.
+grows down, and card `x`/`y` from `memex_read` is the same frame as ink points.
 
 Two ways to put marks down, and they compose: ink strokes (raster, in the
 document, what a pen would leave) and Mimas scenes (vector prims a code card
@@ -18,19 +18,19 @@ another card's art.
 
 ## The loop
 
-1. **Look.** `nina_read` for the cards and their rects; `nina_see` `op:
+1. **Look.** `memex_read` for the cards and their rects; `memex_see` `op:
    snapshot` returns a PNG — actually open it and look, don't guess.
-2. **Change.** `nina_draw` for ink, `nina_edit` for a code card's scene.
+2. **Change.** `memex_draw` for ink, `memex_edit` for a code card's scene.
 3. **Check.** Snapshot again after every pass. For code, compile before it
-   lands: `nina_run` `op: checksrc` compiles arbitrary `src` with `use`
+   lands: `memex_run` `op: checksrc` compiles arbitrary `src` with `use`
    lines resolving against the workspace; `op: live` returns the page's
    emitted scenes as JSON when you need the machine-readable list.
-4. **Undo freely.** `nina_edit` `op: undo` — ink and card edits are document
+4. **Undo freely.** `memex_edit` `op: undo` — ink and card edits are document
    edits: undoable, synced, and the user sees them land live.
 
 Keep snapshots cheap: one look per pass, not one per stroke.
 
-## Ink: `nina_draw`
+## Ink: `memex_draw`
 
 `strokes` is a list of polylines, each a list of `[x, y]` page-plane points.
 One call can hold many strokes — batch related marks. `color` is `#rrggbb`
@@ -59,7 +59,7 @@ like a hand would:
   contour where another shape covers the join and run a little past it.
 - A straight line wants a slight bow — offset interior points a few units
   off the chord, less at the ends.
-- Vary width stroke to stroke (separate `nina_draw` calls with different
+- Vary width stroke to stroke (separate `memex_draw` calls with different
   `size`), heavier on the shadow side and the silhouette, lighter inside.
 - Resample long paths to ~8–16 points with uneven spacing (closer where the
   curvature is high). Overlapping back-to-front order is free — later
@@ -141,7 +141,7 @@ and `page.hero.frame(i)` is the same ref inside the handle. `Img::Sprite`
 places it in a scene; `Img::Tile` repeats it. A name resolves most-
 explicit-first: a `sprite`/`image`/`plate` card, then a `live_<name>` fn,
 then a page named it — `page.hero` beats the string because a typo is a
-compile error, not a silent no-draw. Workflow: `nina_edit` `op: insert` a
+compile error, not a silent no-draw. Workflow: `memex_edit` `op: insert` a
 `sprite` card at x/y, draw inside its rect (ink or a scene), and the bake
 follows the next render. This is how a one-off sketch becomes an asset a
 game or scene reuses.
@@ -170,18 +170,18 @@ peak at the focus? is there a mix of edges? one strong accent?
 
 ## Pitfalls
 
-- **Two y conventions.** Ink and `nina_read` rects are y-down; `Img` scenes
+- **Two y conventions.** Ink and `memex_read` rects are y-down; `Img` scenes
   and game code are y-up — and a scene's space is its own picture rect
   anchored beside its card, not the sheet's frame. Don't transcribe a point
   between them by formula; keep each drawing in one space and check the
   landing spot with a snapshot.
-- **`nina_draw` `size` is brush units, not px.** The dab is about
+- **`memex_draw` `size` is brush units, not px.** The dab is about
   `size`×512 px, clamped to 0.01–4. A small `size` gives a fine line —
   0.02–0.06 reads as pen or pencil. `size` ≥ 0.5 is a ~256+ px blob,
   almost never what you want.
 - **Pressure is fixed.** Ink points carry 0.5 — taper and weight come from
   stroke decomposition and `size`, not gesture.
-- **No brush or layer choice.** `nina_draw` uses the pen's current brush on
+- **No brush or layer choice.** `memex_draw` uses the pen's current brush on
   the `canvas` layer. The `__lit` handle (see the chrome-repl skill) is the
   escape hatch: `__lit.doc.page.beginStroke(layer, r,g,b,a, size, brush,
   erase, style)` + `pushPoint`/`endStroke` + `__lit.doc.dirty()` drives any
@@ -197,6 +197,6 @@ peak at the focus? is there a mix of edges? one strong accent?
   page write would surface as a broken card; write the card after it
   compiles clean.
 - **It's live and shared.** Strokes and edits broadcast to collaborators
-  as you make them — draft in a scratch page (`nina_nav` `op: goto` with
+  as you make them — draft in a scratch page (`memex_nav` `op: goto` with
   `create: true`) when the page isn't yours to scribble on, then move or
   redraw the result.

@@ -1,11 +1,7 @@
 //! The MCP tool table and `route()` — grouped tools whose `op` maps
 //! onto the app's granular ops.
 //!
-//! One vocabulary: every tool is `memex_<group>`. The earlier names
-//! answer as aliases and are not listed: `nina_<group>` (the same tool),
-//! `lit_<op>` (the file-mode names of `tools/memex page mcp`), and the
-//! one-op-per-tool names in LEGACY. `canonical()` folds an alias into
-//! its `memex_*` call before `route()` sees it.
+//! Each tool uses the memex_ prefix. Grouped tools select an operation with op.
 // r[impl app.agent-mcp.names]
 
 use serde_json::{json, Value};
@@ -36,104 +32,13 @@ const SELF_OPS: &[&str] = &["status", "become", "claim", "keycard"];
 /// agent did anything. `memex_read` with `uri: "nina://pages"` lists all.
 pub const STATUS_PAGES: usize = 20;
 
-/// Set to `1` to list the `nina_*` names beside the `memex_*` ones, for
-/// a client that only calls tools it was listed. Every alias answers a
-/// call whether it is listed or not.
-pub const LEGACY_NAMES_ENV: &str = "MEMEX_MCP_LEGACY_NAMES";
-
-/// The file-mode tool names (`tools/memex page mcp`) and the live call
-/// each one means: `(lit name, memex tool, op to set)`.
-const LIT_ALIASES: &[(&str, &str, Option<&str>)] = &[
-    ("lit_read", "memex_read", None),
-    ("lit_source", "memex_run", Some("source")),
-    ("lit_check", "memex_run", Some("check")),
-    ("lit_checksrc", "memex_run", Some("checksrc")),
-    ("lit_hash", "memex_run", Some("hash")),
-    ("lit_env", "memex_run", Some("env")),
-    ("lit_live", "memex_run", Some("live")),
-    ("lit_typeset", "memex_run", Some("typeset")),
-    ("lit_write", "memex_edit", Some("write")),
-    ("lit_insert", "memex_edit", Some("insert")),
-    ("lit_rekind", "memex_edit", Some("rekind")),
-    ("lit_delete", "memex_edit", Some("delete")),
-];
-
-/// Fold an alias into its canonical `memex_*` call. `nina_x` is
-/// `memex_x`. `lit_x` names one op of a grouped tool, and its file-mode
-/// `index` is the live tool's `card`. `memex_check` is `memex_run`: the
-/// name the file-mode surface and the CLI use for the same checks. Any
-/// other name passes through for `route()` to judge.
-// r[impl app.agent-mcp.names]
-pub fn canonical(name: &str, args: &Value) -> (String, Value) {
-    let mut a = args.clone();
-    if let Some((_, tool, op)) = LIT_ALIASES.iter().find(|(lit, _, _)| *lit == name) {
-        if let Some(op) = op {
-            a["op"] = json!(op);
-        }
-        if a.get("card").is_none() {
-            if let Some(i) = a.get("index").cloned() {
-                a["card"] = i;
-            }
-        }
-        return (tool.to_string(), a);
-    }
-    let name = match name.strip_prefix("nina_") {
-        Some(rest) => format!("memex_{rest}"),
-        None => name.to_string(),
-    };
-    if name == "memex_check" {
-        if a.get("op").is_none() && a.get("what").is_none() {
-            a["op"] = json!("check");
-        }
-        return ("memex_run".into(), a);
-    }
-    (name, a)
-}
-
-/// The `nina_*` spelling of a `memex_*` name: what the code-graph module
-/// still calls its tools.
-pub fn legacy_name(name: &str) -> String {
-    match name.strip_prefix("memex_") {
-        Some(rest) => format!("nina_{rest}"),
-        None => name.to_string(),
-    }
-}
-
 /// The tools the code graph answers without the app.
 pub fn is_code_tool(name: &str) -> bool {
     name.starts_with("memex_code_")
 }
 
-/// What `tools/list` answers: the `memex_*` table, and the `nina_*`
-/// names after it when `$MEMEX_MCP_LEGACY_NAMES` is `1`.
-pub fn listed() -> Value {
-    let mut list = tools().as_array().cloned().unwrap_or_default();
-    if std::env::var(LEGACY_NAMES_ENV).map(|v| v == "1").unwrap_or(false) {
-        let aliases: Vec<Value> = list
-            .iter()
-            .filter_map(|t| {
-                let name = t["name"].as_str()?;
-                let rest = name.strip_prefix("memex_")?;
-                let mut alias = t.clone();
-                alias["name"] = json!(format!("nina_{rest}"));
-                alias["description"] = json!(format!("Alias of {name}. Use {name}."));
-                Some(alias)
-            })
-            .collect();
-        list.extend(aliases);
-    }
-    Value::Array(list)
-}
-
 pub fn tools() -> Value {
     json!([
-        {
-            "name": "run",
-            "description": "Run Lina source in the app's persistent agent REPL — computing, not editing. Inside it, `ws::call` dispatches an app op {op, args} under this body's session, so `run` reaches everything the grouped tools below do. It needs a keycard with `edit` on scope `all`.",
-            "inputSchema": { "type": "object", "required": ["src"], "properties": {
-                "src": str("Lina source to evaluate"),
-            }},
-        },
         {
             "name": "memex_status",
             "description": "Bridge + app health: whether a live Memex window is attached, what this agent's keycard covers (`keycard`: id, scope, powers, expiry), the open page, mode, who the agent is acting as, and the workspace's pages: `pageCount` and the first 20 names in `pages` (`memex_read` with uri nina://pages lists them all). Call first — everything else needs a connected app (open http://localhost:5173/?agent=4311).",
@@ -186,7 +91,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "memex_run",
-            "description": "Run or inspect Lina (`memex_check` is this tool with `op: check`). `op` (old name `what`, still accepted): check (compile the open page + run its checks — the in-app ▶) | checksrc (checks on arbitrary `src`, `use` lines resolving against this workspace; `name` names the pseudo-page) | live (the page's live fns: scenes, prints, errors) | env (top-level bindings) | source (the assembled program) | eval (`src` in a persistent agent REPL — computing, not editing) | hash (BLAKE3 of `text`) | typeset (`markup` through Typst at width `w`).",
+            "description": "Run or inspect Lina. `op` (old name `what`, still accepted): check (compile the open page + run its checks — the in-app ▶) | checksrc (checks on arbitrary `src`, `use` lines resolving against this workspace; `name` names the pseudo-page) | live (the page's live fns: scenes, prints, errors) | env (top-level bindings) | source (the assembled program) | eval (`src` in a persistent agent REPL — computing, not editing) | hash (BLAKE3 of `text`) | typeset (`markup` through Typst at width `w`).",
             "inputSchema": {
                 "type": "object", "required": ["op"],
                 "properties": {
@@ -640,14 +545,6 @@ pub fn status_for_mcp(mut app: Value) -> Value {
     app
 }
 
-/// The pre-grouping one-op-per-tool names.
-const LEGACY: &[&str] = &[
-    "pages", "source", "peek", "check", "checksrc", "hash", "live", "env", "eval", "write", "insert",
-    "rekind", "delete", "move", "goto", "typeset", "view", "atlas", "splice", "focus", "peers", "record",
-    "social", "messages", "send", "friend", "invite", "presence", "note", "inbox", "ack",
-    "strokes", "delete_strokes", "export",
-];
-
 /// A grouped tool call → the app op (and args) that runs it.
 pub fn route(name: &str, a: &Value) -> Result<(String, Value), String> {
     // `cell` was the card param's name, old agents still send it.
@@ -667,7 +564,6 @@ pub fn route(name: &str, a: &Value) -> Result<(String, Value), String> {
     };
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
     match name {
-        "run" => Ok(("eval".into(), json!({"src": a.get("src").cloned().unwrap_or(Value::Null)}))),
         "memex_read" => Ok(if a.get("uri").is_some() {
             ("resource".into(), json!({"uri": a["uri"], "data": true}))
         } else {
@@ -811,14 +707,7 @@ pub fn route(name: &str, a: &Value) -> Result<(String, Value), String> {
             pick(SELF_OPS, "identity")?;
             Ok(("self".into(), a))
         }
-        _ => {
-            let legacy = name.strip_prefix("memex_").or_else(|| name.strip_prefix("nina_")).unwrap_or(name);
-            if LEGACY.contains(&legacy) {
-                Ok((legacy.to_string(), a))
-            } else {
-                Err(format!("no tool {name}"))
-            }
-        }
+        _ => Err(format!("no tool {name}")),
     }
 }
 
@@ -832,70 +721,34 @@ mod tests {
 
     // r[verify app.agent-mcp.names]
     #[test]
-    fn every_listed_tool_is_named_memex_and_the_old_names_still_route() {
+    fn every_listed_tool_is_named_memex() {
         let all = tools();
         let names: Vec<&str> = all.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         for n in &names {
-            assert!(*n == "run" || n.starts_with("memex_"), "{n} is listed under another name");
+            assert!(n.starts_with("memex_"), "{n} is listed under another name");
         }
         for want in ["memex_status", "memex_read", "memex_edit", "memex_act", "memex_run", "memex_see", "memex_share", "memex_watch"] {
             assert!(names.contains(&want), "{want} is not listed");
         }
-        // Each `nina_*` name is the `memex_*` tool, with the same args.
-        for n in names.iter().filter(|n| n.starts_with("memex_")) {
-            let old = n.replacen("memex_", "nina_", 1);
-            let args = json!({"op": "probe", "page": "p"});
-            assert_eq!(canonical(&old, &args), (n.to_string(), args.clone()), "{old}");
-            assert_eq!(legacy_name(n), old);
-        }
-        let (name, a) = canonical("nina_edit", &json!({"op": "write", "page": "p", "card": 0, "text": "x"}));
-        assert_eq!(route(&name, &a).unwrap().0, "write");
-        // The one-op names under either prefix, and bare.
-        for n in ["nina_peek", "memex_peek", "peek"] {
-            let (name, a) = canonical(n, &json!({"page": "p"}));
-            assert_eq!(route(&name, &a).unwrap().0, "peek", "{n}");
-        }
+        assert_eq!(names.len(), names.iter().collect::<std::collections::HashSet<_>>().len());
     }
 
     // r[verify app.agent-mcp.names]
     #[test]
-    fn the_file_mode_names_reach_the_same_live_ops() {
-        for (lit, op) in [
-            ("lit_read", "readpage"),
-            ("lit_source", "source"),
-            ("lit_check", "check"),
-            ("lit_checksrc", "checksrc"),
-            ("lit_hash", "hash"),
-            ("lit_env", "env"),
-            ("lit_live", "live"),
-            ("lit_typeset", "typeset"),
-            ("lit_write", "write"),
-            ("lit_insert", "insert"),
-            ("lit_rekind", "rekind"),
-            ("lit_delete", "delete"),
-        ] {
-            let (name, a) = canonical(lit, &json!({"page": "p", "index": 2, "text": "x"}));
-            assert!(name.starts_with("memex_"), "{lit} folds into {name}");
-            let (got, args) = route(&name, &a).unwrap_or_else(|e| panic!("{lit}: {e}"));
-            assert_eq!(got, op, "{lit}");
-            if matches!(op, "write" | "insert" | "rekind" | "delete") {
-                assert_eq!(args["card"], 2, "{lit}: the file-mode `index` is the live `card`");
-            }
+    fn reject_noncanonical_names() {
+        for name in ["nina_edit", "lit_write", "run", "write", "memex_write"] {
+            let error = route(name, &json!({"op": "write"})).unwrap_err();
+            assert_eq!(error, format!("no tool {name}"));
         }
-        // `memex_check` is the checks, by the name the CLI uses.
-        let (name, a) = canonical("memex_check", &json!({"page": "p"}));
-        assert_eq!(route(&name, &a).unwrap(), ("check".to_string(), json!({"page": "p"})));
-        assert_eq!(canonical("nina_check", &json!({})).0, "memex_run");
     }
 
-    // r[verify app.agent-mcp.names]
     #[test]
-    fn the_alias_listing_is_opt_in() {
-        // No test here sets the variable, so the default listing is the table.
-        let listed = listed();
-        let names: Vec<&str> = listed.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert!(!names.iter().any(|n| n.starts_with("nina_") || n.starts_with("lit_")), "{names:?}");
-        assert_eq!(names.len(), tools().as_array().unwrap().len());
+    fn grouped_run_accepts_source_and_checks() {
+        for op in ["eval", "checksrc"] {
+            let (target, args) = route("memex_run", &json!({"op": op, "src": "check true"})).unwrap();
+            assert_eq!(target, op);
+            assert_eq!(args, json!({"src": "check true"}));
+        }
     }
 
     #[test]
@@ -1146,13 +999,13 @@ mod tests {
 
     // r[verify app.agent-mcp.export]
     #[test]
-    fn export_is_a_tool_and_a_legacy_name() {
+    fn export_uses_the_canonical_name() {
         let t = tool("memex_export");
         assert!(t.is_object(), "memex_export is listed");
         assert!(t["inputSchema"]["properties"]["page"].is_object());
         assert_eq!(route("memex_export", &json!({"page": "work/ohio-birds"})).unwrap(), ("export".to_string(), json!({"page": "work/ohio-birds"})));
         assert_eq!(route("memex_export", &json!({})).unwrap(), ("export".to_string(), json!({"page": null})));
-        assert_eq!(route("export", &json!({"page": "p"})).unwrap().0, "export");
+        assert!(route("export", &json!({})).is_err());
         assert_eq!(route("memex_export_typo", &json!({})).unwrap_err(), "no tool memex_export_typo");
     }
 

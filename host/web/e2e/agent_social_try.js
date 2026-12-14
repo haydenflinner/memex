@@ -2,7 +2,7 @@
 // an MCP client, browser A on ?agent=PORT, browser B a person on the
 // same keeper. The agent befriends @bob (after the user says yes, and
 // is refused when they say no), messages him, hears his reply through
-// nina_watch `social` events, sets A's status, and reads trophies.
+// memex_watch `social` events, sets A's status, and reads trophies.
 //
 //     node e2e/agent_social_try.js
 import { spawnBridge } from './mcpclient.js';
@@ -68,60 +68,60 @@ try {
         if (err) throw new Error(`claim ${n}: ${err}`);
     }
     for (const d of [A, B]) await d.waitFor(`__lit.social().ready`, { timeout: 60000, label: 'social page' });
-    const st = await call('nina_status');
+    const st = await call('memex_status');
     ok('the agent is attached to A', st.connected === true, js(st).slice(0, 200));
 
     // The world tool reaches the app (it used to be an unknown op).
-    const w = await call('nina_world', { action: 'state' });
-    ok('nina_world reaches the app', /no `world`/.test(w.error ?? '') || !w.error, js(w));
+    const w = await call('memex_world', { action: 'state' });
+    ok('memex_world reaches the app', /no `world`/.test(w.error ?? '') || !w.error, js(w));
 
     // Declined: the act errors and nothing happens.
-    const no = await asked('nina_people', { op: 'add', who: '@bob' }, 'no');
+    const no = await asked('memex_people', { op: 'add', who: '@bob' }, 'no');
     ok("a declined prompt stops the act", /didn't allow/.test(no.error ?? ''), js(no));
     ok('…and bob hears nothing', !(await B.eval(`__lit.social().toasts().some((t) => t.kind === 'request')`)));
 
     // Allowed for the session.
-    const add = await asked('nina_people', { op: 'add', who: '@bob' }, 'allow this session');
+    const add = await asked('memex_people', { op: 'add', who: '@bob' }, 'allow this session');
     ok('allowed, the agent sends a friend request', add.ok === true && add.state === 'out', js(add));
     await B.waitFor(`__lit.social().toasts().some((t) => t.kind === 'request')`, { timeout: 30000, label: 'bob gets it' });
     await B.eval(`__lit.social().actOn('request', 'accept')`, true);
     await A.waitFor(`__lit.social().friends().some((f) => f.state === 'friend')`, { timeout: 30000, label: 'friends' });
-    const soc = await call('nina_people', { op: 'list' });
+    const soc = await call('memex_people', { op: 'list' });
     const bob = soc.friends?.find((f) => f.who === '@bob');
-    ok('nina_people list shows @bob as a friend', bob?.state === 'friend', js(soc).slice(0, 300));
+    ok('memex_people list shows @bob as a friend', bob?.state === 'friend', js(soc).slice(0, 300));
 
     // A message out (no prompt now, allowed this session) …
-    const sent = await call('nina_chat', { op: 'send', with: '@bob', text: 'hello from the agent' });
-    ok('nina_chat send', sent.ok === true, js(sent));
+    const sent = await call('memex_chat', { op: 'send', with: '@bob', text: 'hello from the agent' });
+    ok('memex_chat send', sent.ok === true, js(sent));
     await B.waitFor(
         `__lit.social().threads().some((t) => __lit.social().messages(t.roster).some((m) => m.text === 'hello from the agent'))`,
         { timeout: 30000, label: 'bob reads it' },
     );
     ok('bob receives it', true);
     // … and the reply in, through the watch feed.
-    const cur = (await call('nina_watch', { kinds: 'social', timeout_ms: 100 })).cursor ?? 0;
+    const cur = (await call('memex_watch', { kinds: 'social', timeout_ms: 100 })).cursor ?? 0;
     await B.eval(`__lit.social().send(${js(sent.thread)}, 'hi agent')`, true);
     // Change nudges (`kind: changed`) ride the same feed, watch on
     // until the message's own event comes by.
     let heard = null;
     for (let after = cur, t0 = Date.now(); !heard && Date.now() - t0 < 30_000; ) {
-        const ev = await call('nina_watch', { kinds: 'social', after, timeout_ms: 10000 }, 20_000);
+        const ev = await call('memex_watch', { kinds: 'social', after, timeout_ms: 10000 }, 20_000);
         after = ev.cursor ?? after;
         heard = ev.events?.find((e) => e.kind === 'msg' && /hi agent/.test(e.body ?? '')) ?? null;
     }
-    ok('nina_watch hears the reply as a social event', !!heard);
-    const msgs = await call('nina_chat', { op: 'read', with: '@bob' });
-    ok('nina_chat read', msgs.messages?.some((m) => m.from === '@bob' && m.text === 'hi agent'), js(msgs).slice(0, 300));
+    ok('memex_watch hears the reply as a social event', !!heard);
+    const msgs = await call('memex_chat', { op: 'read', with: '@bob' });
+    ok('memex_chat read', msgs.messages?.some((m) => m.from === '@bob' && m.text === 'hi agent'), js(msgs).slice(0, 300));
 
     // Status the friends see.
-    const pr = await call('nina_people', { op: 'presence', shown: 'busy', msg: 'pairing with an agent' });
-    ok('nina_people presence sets it', pr.s === 'busy', js(pr));
+    const pr = await call('memex_people', { op: 'presence', shown: 'busy', msg: 'pairing with an agent' });
+    ok('memex_people presence sets it', pr.s === 'busy', js(pr));
     const pa = await A.eval(`__lit.network().person`);
     await B.waitFor(`__lit.social().presence(${js(pa)}).st?.msg === 'pairing with an agent'`, { timeout: 20000, label: 'bob sees it' });
     ok('…and bob sees it', true);
 
-    const tro = await call('nina_trophies', { verify: true });
-    ok('nina_trophies answers', Array.isArray(tro.trophies) && Array.isArray(tro.boards), js(tro).slice(0, 200));
+    const tro = await call('memex_trophies', { verify: true });
+    ok('memex_trophies answers', Array.isArray(tro.trophies) && Array.isArray(tro.boards), js(tro).slice(0, 200));
 } catch (e) {
     ok('run', false, String(e).slice(0, 500));
     for (const [n, d] of [['A', A], ['B', B]]) {

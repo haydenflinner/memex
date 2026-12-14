@@ -59,44 +59,46 @@ try {
     // after the bridge's POLL_MS (20s) or the first real command. Send
     // the command; its answer is what flips the state.
     await d.waitFor('__lit.agent === "connecting" || __lit.agent === "live"', { timeout: 10000, label: 'agent channel dialing' });
-    const st = await callText('nina_status');
+    const st = await callText('memex_status');
     await d.waitFor('__lit.agent === "live"', { timeout: 5000, label: 'agent channel live' });
     check('status connected', st.connected === true, JSON.stringify(st).slice(0, 200));
 
-    const pages = await callText('nina_pages');
+    const pages = await callText('memex_read', { uri: 'nina://pages' });
     check('pages listed', Array.isArray(pages), JSON.stringify(pages).slice(0, 200));
     const target = pages.find((p) => p.current) ?? pages[0];
     check('a page is open', !!target, JSON.stringify(pages).slice(0, 200));
 
-    const before = await callText('nina_read', { page: target.name });
+    const before = await callText('memex_read', { page: target.name });
     check('read cards', Array.isArray(before.cards), JSON.stringify(before).slice(0, 200));
 
-    const ins = await callText('nina_insert', {
+    const ins = await callText('memex_edit', {
+        op: 'insert',
         kind: 'code',
         text: 'let agent_was_here = 42',
     });
     check('insert returned', ins.ok === true || !!ins.id, JSON.stringify(ins).slice(0, 200));
 
     // r[verify app.agent-prompt-reply]
-    const promptIns = await callText('nina_insert', {
+    const promptIns = await callText('memex_edit', {
+        op: 'insert',
         kind: 'prompt',
         text: 'thread: thr_test\nstatus: working\n\nwhat color?\n',
     });
-    const promptReply = await callText('nina_prompt', {
+    const promptReply = await callText('memex_prompt', {
         op: 'reply',
         card: promptIns.id,
         text: 'blue',
     });
-    check('nina_prompt reply ok', promptReply.ok === true, JSON.stringify(promptReply).slice(0, 200));
-    const promptRead = await callText('nina_prompt', { op: 'read', card: promptIns.id });
+    check('memex_prompt reply ok', promptReply.ok === true, JSON.stringify(promptReply).slice(0, 200));
+    const promptRead = await callText('memex_prompt', { op: 'read', card: promptIns.id });
     check(
-        'nina_prompt wrote status+reply',
+        'memex_prompt wrote status+reply',
         promptRead.status === 'done' && String(promptRead.reply ?? '').includes('blue'),
         JSON.stringify(promptRead).slice(0, 300),
     );
-    await callText('nina_delete', { card: promptIns.id });
+    await callText('memex_edit', { op: 'delete', card: promptIns.id });
 
-    const after = await callText('nina_read', { page: target.name });
+    const after = await callText('memex_read', { page: target.name });
     const found = (after.cards ?? []).some((c) => (c.text ?? '').includes('agent_was_here'));
     check('card visible through the doc', found);
 
@@ -104,21 +106,21 @@ try {
     const inApp = await d.eval(`__lit.cards.some(c => c.text.includes('agent_was_here'))`);
     check('card visible in __lit.cards', inApp === true);
 
-    const gone = await callText('nina_delete', { card: ins.id ?? after.cards.at(-1).id });
+    const gone = await callText('memex_edit', { op: 'delete', card: ins.id ?? after.cards.at(-1).id });
     check('delete returned', gone.ok === true, JSON.stringify(gone).slice(0, 200));
 
     // peek reads a page's source WITHOUT navigating, the
     // gradebook's read move.
-    const other = (await callText('nina_pages')).find((p) => !p.current) ?? target;
-    const pk = await callText('nina_peek', { page: other.name });
-    check('peek returns src', typeof pk.src === 'string', JSON.stringify(pk).slice(0, 200));
+    const other = (await callText('memex_read', { uri: 'nina://pages' })).find((p) => !p.current) ?? target;
+    const pk = await callText('memex_read', { page: other.name });
+    check('peek returns src', typeof pk.own === 'string', JSON.stringify(pk).slice(0, 200));
     const stillHere = await d.eval('__lit.doc.name()');
     check('peek did not navigate', stillHere === target.name, `open: ${stillHere}, peeked: ${pk.page}`);
 
     // checksrc runs checks on arbitrary source, no file, no nav.
-    const cs = await callText('nina_checksrc', { src: 'check 1 + 1 == 2' });
+    const cs = await callText('memex_run', { op: 'checksrc', src: 'check 1 + 1 == 2' });
     check('checksrc ok result', cs.results?.[0]?.ok === true, JSON.stringify(cs).slice(0, 200));
-    const csMissing = await callText('nina_checksrc', { src: 'use "definitely-no-page";\ncheck true' });
+    const csMissing = await callText('memex_run', { op: 'checksrc', src: 'use "definitely-no-page";\ncheck true' });
     check(
         'checksrc reports missing includes',
         (csMissing.missing ?? []).includes('definitely-no-page'),
@@ -126,7 +128,7 @@ try {
     );
 
     // hash, blake3 parity with host::hash.
-    const h = await callText('nina_hash', { text: 'hello' });
+    const h = await callText('memex_run', { op: 'hash', text: 'hello' });
     check(
         'hash matches blake3',
         h.hash === 'ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f',

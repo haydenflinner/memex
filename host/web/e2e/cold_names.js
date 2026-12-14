@@ -64,7 +64,7 @@ try {
     // The acceptance: within 60 s of the reload the goto binds or
     // reports hydration — the one thing it may never say is "no page".
     const left = () => 60_000 - (Date.now() - t0);
-    let go = await moose.call('nina_nav', { op: 'goto', name: '@devon/market' }, Math.max(60_000, left() + 15_000));
+    let go = await moose.call('memex_nav', { op: 'goto', name: '@devon/market' }, Math.max(60_000, left() + 15_000));
     ok(
         'goto @devon/market mid-flood never says "no page"',
         !/no page/.test(js(go)),
@@ -78,7 +78,7 @@ try {
     let landed = go.ok === true;
     for (let i = 0; !landed && i < 20; i++) {
         await sleep(Math.min(go?.retry_ms ?? 3000, 5000));
-        go = await moose.call('nina_nav', { op: 'goto', name: '@devon/market' }, 60000);
+        go = await moose.call('memex_nav', { op: 'goto', name: '@devon/market' }, 60000);
         if (/no page/.test(js(go))) break;
         landed = go.ok === true;
     }
@@ -88,7 +88,7 @@ try {
 
     // A settled body's true miss still says "no page" — hydration is
     // an answer for unsettled evidence, not a tarp over absent names.
-    const miss = await moose.call('nina_nav', { op: 'goto', name: '@devon/no-such-page' }, 90000);
+    const miss = await moose.call('memex_nav', { op: 'goto', name: '@devon/no-such-page' }, 90000);
     ok('a real miss still answers "no page"', /no page/.test(js(miss)), js(miss).slice(0, 200));
 } catch (e) {
     ok('suite', false, e.message);

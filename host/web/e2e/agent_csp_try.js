@@ -51,7 +51,7 @@ try {
     const t0 = Date.now();
     while (!refusals(closed).length && Date.now() - t0 < 20000) await sleep(250);
     ok(`the CSP refuses the dial to ${closed}`, refusals(closed).length > 0, js(A.consoleErrors.slice(0, 4)));
-    const down = await shut.call('nina_status');
+    const down = await shut.call('memex_status');
     ok('…so that bridge has no tab', down.connected === false, js(down).slice(0, 300));
     ok('…and the tab says its bridge is down', (await A.eval('__lit.agent')) === 'down');
 
@@ -61,15 +61,15 @@ try {
     // the bridge first: it counts a parked poll as an attached tab.
     let st = {};
     for (const t1 = Date.now(); !st.connected && Date.now() - t1 < 30000; ) {
-        st = await user.call('nina_status');
+        st = await user.call('memex_status');
         if (!st.connected) await sleep(500);
     }
     ok(`a tab attaches to the bridge on ${AGENT_PORT}`, st.connected === true, js(st).slice(0, 300));
-    const go = await user.call('nina_nav', { op: 'goto', name: 'agent-csp', create: true });
-    ok('nina_nav goto', go.ok === true, js(go));
+    const go = await user.call('memex_nav', { op: 'goto', name: 'agent-csp', create: true });
+    ok('memex_nav goto', go.ok === true, js(go));
     const text = 'reached through the CSP';
-    const ins = await user.call('nina_edit', { op: 'insert', page: 'agent-csp', kind: 'prose', text });
-    ok('nina_edit insert answers', !!ins.id, js(ins));
+    const ins = await user.call('memex_edit', { op: 'insert', page: 'agent-csp', kind: 'prose', text });
+    ok('memex_edit insert answers', !!ins.id, js(ins));
     await A.waitFor(`(__lit.cards ?? []).some((c) => c.text === ${js(text)})`, { timeout: 15000, label: 'card on the page' });
     ok('…and the card is on the tab’s page', true);
     ok('the tab says its channel is live', (await A.eval('__lit.agent')) === 'live');
