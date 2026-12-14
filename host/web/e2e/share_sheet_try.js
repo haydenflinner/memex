@@ -44,6 +44,9 @@ const closeSheet = async (d) => {
 };
 
 try {
+    // A desktop window. The bar hides the audience chip under 880 px
+    // (`.deskbar.compact .db-privacy`), and this suite is about that chip.
+    for (const d of [A, B, C]) await d.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     for (const d of [A, B, C]) await d.boot(net.url);
     for (const d of [A, B, C]) await until(d, N('.connected'), 'linked to the host', 120000);
     const names = ['alice', 'bob', 'carol'];

@@ -3,7 +3,7 @@
 // library's default export was undefined in dev, and the dialog showed
 // no error. Real presses on a real keeper and relay.
 //
-//   Join → I'm new here → name → Next → the keycard QR draws → "I saved
+//   Edit → Join → I'm new here → name → Next → the keycard QR draws → "I saved
 //   my keycard" → saved — next → handle → Claim it → "You're in, @jordan".
 //   The name typed in step 1 stays the display name after the claim, and
 //   presence uses it.
@@ -38,9 +38,14 @@ const press = async (sel, label = null) => {
 const h2 = () => d.eval(`document.querySelector('.wizcard h2')?.textContent.trim() ?? null`);
 
 try {
+    // A desktop window: the corner join door and the mode bar need the room.
+    await d.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     await d.boot(url);
     await d.waitFor(`__lit.network().connected`, { timeout: 120000, label: 'linked to the host' });
 
+    // A new device reads first, and the reading view hides the corner
+    // doors. Edit in the bar brings them back, the join door among them.
+    await press('.db-mode-seg .rb.edit');
     await press('.famjoin');
     await press('.wizcard button', "I'm new here");
     await d.waitFor(`document.querySelector('.wizcard h2')?.textContent.includes('call you')`, { timeout: 10000, label: 'name step' });
@@ -68,6 +73,10 @@ try {
     ok('suite ran to the end', false, e?.stack ?? String(e));
     try {
         console.log(`status: ${await d.eval('__lit.status')}`);
+        const door = `JSON.stringify({ w: innerWidth, shell: document.querySelector('.shell')?.className, doors: !!document.querySelector('.doors'),
+            doorsShown: !!document.querySelector('.doors')?.offsetParent, join: [...document.querySelectorAll('.famjoin')].map((e) => !!e.offsetParent),
+            wizard: !!document.querySelector('.wizcard'), library: __lit.network().libraryConnected ?? null, person: __lit.network().person ?? null })`;
+        console.log(`door: ${await d.eval(door)}`);
         for (const l of (d.consoleErrors ?? []).slice(-6)) console.log(`! ${l}`);
     } catch {}
 } finally {

@@ -48,6 +48,8 @@ const value = (b, sel) => b.eval(`document.querySelector(${js(sel)})?.value ?? n
 try {
     const T = await launch('T');
     const S = await launch('S');
+    // A desktop window: the lock pill is hidden in a narrow bar.
+    for (const b of [T, S]) await b.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     for (const b of [T, S]) await b.boot(url);
     for (const b of [T, S]) await connected(b);
     await T.eval(net(`.create('alexta')`), true);
@@ -62,13 +64,16 @@ try {
     // ── the Share sheet: no dead local link ────────────────────────────
     await T.clickQuery(`document.querySelector('[data-testid=share-qr-btn]')`);
     await T.waitFor(`!!document.querySelector('[data-testid=share-modal]')`, { timeout: 10000, label: 'share sheet opens' });
-    await T.waitFor(`!!document.querySelector('[data-testid=share-local-only]')`, { timeout: 10000, label: 'local-only notice' }).catch(() => {});
     const box = await value(T, '.sm-link');
     ok('a page only on this device puts no #/name address in the link box', !/#\//.test(box ?? ''), js(box));
-    ok('the sheet says the page is only on this device', !!(await text(T, '[data-testid=share-local-only]')));
+    ok('the sheet says the page is only on this device', (await text(T, '[data-testid=share-modal] .sm-sub')) === 'Only this device holds this page.',
+        await text(T, '[data-testid=share-modal] .sm-sub'));
     ok('the copy button offers to make a link', (await text(T, '[data-testid=share-copy]')) === 'Make a link', await text(T, '[data-testid=share-copy]'));
 
     // ── Assign: a capability homework link with a QR ───────────────────
+    // Assign is under More options.
+    await T.clickQuery(`document.querySelector('[data-testid=share-modal] details > summary')`);
+    await T.waitFor(`!!document.querySelector('[data-testid=share-assign]')?.offsetParent`, { timeout: 5000, label: 'More options opens' });
     await T.clickQuery(`document.querySelector('[data-testid=share-assign]')`);
     await T.waitFor(`/[?&]assign/.test(document.querySelector('.sm-link')?.value ?? '')`, { timeout: 30000, label: 'homework link made' }).catch(() => {});
     const assignLink = await value(T, '.sm-link');
