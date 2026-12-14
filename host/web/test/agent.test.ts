@@ -126,20 +126,19 @@ async function main() {
     check(
         'tools listed',
         // Grouped: one tool per domain, an `op` inside. The list names
-        // every tool `memex_*`. The `nina_*` names below are aliases: a
-        // call under one still runs, and the list leaves them out.
+        // The live server lists only the grouped names.
         ['memex_status', 'memex_read', 'memex_edit', 'memex_nav', 'memex_run', 'memex_act'].every((n) => names.includes(n)) &&
             !names.includes('memex_write') &&
-            !names.some((n: string) => n.startsWith('nina_')),
+            names.every((n: string) => n.startsWith('memex_')),
         names.join(','),
     );
 
     // No app yet, status reports disconnected instead of hanging.
-    const off = await callText('nina_status');
+    const off = await callText('memex_status');
     check('status: disconnected', off.connected === false);
 
     // And a real tool fails fast with the connect hint.
-    const noApp = await call('nina_read', {}, 15_000);
+    const noApp = await call('memex_read', {}, 15_000);
     check(
         'no app: fast error with hint',
         !!noApp.error?.message?.includes('no app connected'),
@@ -172,8 +171,8 @@ async function main() {
             c.text = c.text.slice(0, pos) + String(args.text) + c.text.slice(pos + del);
             return { ok: true, id: c.id, pos, len: c.text.length };
         }
-        if (op === 'focus') return { card: 'c1', kind: 'code', head: 9, srcLine: 1 };
-        if (op === 'peers') return { self: { id: 'me' }, peers: [{ name: 'amber-fox', card: 'c1' }] };
+        if (op === 'resource' && args.uri === 'nina://focus') return { card: 'c1', kind: 'code', head: 9, srcLine: 1 };
+        if (op === 'resource' && args.uri === 'nina://peers') return { self: { id: 'me' }, peers: [{ name: 'amber-fox', card: 'c1' }] };
         throw new Error(`unknown op ${op}`);
     });
     // The app counts as attached once its first long-poll reaches the
@@ -181,32 +180,32 @@ async function main() {
     // took longer than the 300 ms sleep that stood here.
     let on: any;
     for (const until = Date.now() + 10_000; Date.now() < until; await sleep(50)) {
-        on = await callText('nina_status');
+        on = await callText('memex_status');
         if (on.connected) break;
     }
     check('status: connected', on.connected === true && on.app?.page === 'test-page', JSON.stringify(on));
 
-    const read = await callText('nina_read');
+    const read = await callText('memex_read');
     check('read: cards round-trip', read.cards?.length === 2 && read.cards[0].text === 'let x = 1');
 
     // Long batch work keeps the command poll open. Before the app loop
     // changed, this failed as "no app connected" at the bridge's ten-second
     // attach check even though the fake app was healthy.
-    const slow = await callText('nina_run', { op: 'eval', src: 'slow' }, 25_000);
+    const slow = await callText('memex_run', { op: 'eval', src: 'slow' }, 25_000);
     check('an 11s op stays connected', slow.ok === true && slow.slow === true, JSON.stringify(slow).slice(0, 200));
 
     // The grouped name and the old one-verb name reach the same op.
-    const wr = await callText('nina_edit', { op: 'write', card: 0, text: 'let x = 2' });
+    const wr = await callText('memex_edit', { op: 'write', card: 0, text: 'let x = 2' });
     check('write: applied by the app', wr.ok === true && page.cards[0].text === 'let x = 2');
 
     // App-side errors come back as tool errors, not hangs.
-    const boom = await call('nina_write', { card: 0, text: 'BOOM' }, 15_000);
+    const boom = await call('memex_edit', { op: 'write', card: 0, text: 'BOOM' }, 15_000);
     check(
         'dispatch error surfaces as tool error',
         !!boom.error?.message?.includes('dispatch exploded'),
         JSON.stringify(boom).slice(0, 200),
     );
-    const bad = await rpc('tools/call', { name: 'nina_nope', arguments: {} });
+    const bad = await rpc('tools/call', { name: 'memex_nope', arguments: {} });
     check('unknown tool errors', !!bad.error?.message?.includes('no tool'));
 
     // -- the new type-ahead surface ------------------------------------
@@ -218,17 +217,17 @@ async function main() {
         names2.join(','),
     );
 
-    const sp = await callText('nina_splice', { card: 0, pos: 9, text: ' + 1' });
+    const sp = await callText('memex_edit', { op: 'splice', card: 0, pos: 9, text: ' + 1' });
     check('splice: app applied at pos', page.cards[0].text === 'let x = 2 + 1' && sp.len === 13, JSON.stringify(sp));
 
-    const fo = await callText('nina_focus');
+    const fo = await callText('memex_read', { uri: 'nina://focus' });
     check('focus: caret + card round-trip', fo.card === 'c1' && fo.srcLine === 1, JSON.stringify(fo));
 
-    const pr = await callText('nina_peers');
+    const pr = await callText('memex_read', { uri: 'nina://peers' });
     check('peers: roster round-trip', pr.peers?.[0]?.name === 'amber-fox', JSON.stringify(pr));
 
-    // Event feed: app POSTs, a held nina_watch wakes with it.
-    const watchP = callText('nina_watch', { after: 0, timeout_ms: 5000 }, 10_000);
+    // Event feed: app POSTs, a held memex_watch wakes with it.
+    const watchP = callText('memex_watch', { after: 0, timeout_ms: 5000 }, 10_000);
     await sleep(150);
     await fetch(`${base}/agent/event`, {
         method: 'POST',
@@ -244,7 +243,7 @@ async function main() {
 
     // `after` resumes, the same event doesn't repeat, an empty page
     // is a valid beat.
-    const w2 = await callText('nina_watch', { after: 1, timeout_ms: 400 }, 5_000);
+    const w2 = await callText('memex_watch', { after: 1, timeout_ms: 400 }, 5_000);
     check('watch: timeout returns empty page', w2.events?.length === 0 && w2.cursor === 1, JSON.stringify(w2));
 
     // Filters: kinds + card narrow the replay.
@@ -256,7 +255,7 @@ async function main() {
             { type: 'edit', card: 'c2', text: 'library' },
         ] }),
     });
-    const w3 = await callText('nina_watch', { after: 1, kinds: 'edit', card: 'c2', timeout_ms: 400 }, 5_000);
+    const w3 = await callText('memex_watch', { after: 1, kinds: 'edit', card: 'c2', timeout_ms: 400 }, 5_000);
     check(
         'watch: kinds+card filter',
         w3.events?.length === 1 && w3.events[0].card === 'c2',

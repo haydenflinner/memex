@@ -6728,7 +6728,7 @@
                             <button
                                 class="botpopbtn"
                                 class:on={net.pageBots.length > 0}
-                                title="copy the agent-tab URL (?agent={ASSISTANT_AGENT_PORT}) — open it in another Chrome profile, then nina_self become"
+                                title="copy the agent-tab URL (?agent={ASSISTANT_AGENT_PORT}) — open it in another Chrome profile, then memex_self become"
                                 onclick={() => void copyAssistantSummon()}>summon</button
                             >
                             <button

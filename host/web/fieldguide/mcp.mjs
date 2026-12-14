@@ -3,8 +3,8 @@
 // its port (a held port turns it into a stdio proxy), `initialize`,
 // `tools/call`, print the JSON result.
 //
-//   node fieldguide/mcp.mjs [--port 4391] nina_edit '{"op":"insert",...}'
-//   node fieldguide/mcp.mjs nina_edit @args.json
+//   node fieldguide/mcp.mjs [--port 4391] memex_edit '{"op":"insert",...}'
+//   node fieldguide/mcp.mjs memex_edit @args.json
 //
 // Every call is appended to fieldguide/journal.jsonl (tool, args with
 // long text clipped, ok, ms), the authoring log for the devlog.

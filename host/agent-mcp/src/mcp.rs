@@ -1,6 +1,6 @@
 //! The MCP stdio half — JSON-RPC over stdin/stdout, one message per
 //! line. initialize/ping/tools/list/tools/call, resources list+read+
-//! subscribe (the push form of nina_watch over the bound bridge's
+//! subscribe (the push form of memex_watch over the bound bridge's
 //! /agent/watch when this instance is a proxy).
 
 use crate::auth::{self, Auth};
@@ -23,7 +23,7 @@ Read pages with memex_read (no navigation) or subscribe to nina:// resources; me
 same changes. Edits land live and undoable (memex_edit undo). memex_see snapshot shows you the page as
 an image. memex_share mints links, sends a page to a circle and publishes a frozen snapshot. A key scoped
 below `all` names the page in every call. Social acts (messages, friend requests, party, status) speak as
-the user and need a key with scope all. The older nina_* and lit_* tool names still answer.";
+the user and need a key with scope all.";
 
 const RESOURCES: &[(&str, &str, &str, &str)] = &[
     ("nina://pages", "pages", "Pages", "The workspace's pages (name, id, open)."),
@@ -410,7 +410,7 @@ pub async fn run(mcp: Arc<Mcp>) {
                 }));
             }
             "ping" => reply(json!({})),
-            "tools/list" => reply(json!({"tools": tools::listed()})),
+            "tools/list" => reply(json!({"tools": tools::tools()})),
             "resources/list" => {
                 let mut list: Vec<Value> = RESOURCES
                     .iter()
@@ -473,16 +473,13 @@ pub async fn run(mcp: Arc<Mcp>) {
 }
 
 async fn tool_call(mcp: &Arc<Mcp>, name: &str, args: &Value) -> Result<Value, String> {
-    // One surface: `memex_*` is the name, `nina_*` and `lit_*` answer too.
-    let (canon, args) = tools::canonical(name, args);
-    let (name, args) = (canon.as_str(), &args);
     if tools::is_code_tool(name) {
         // The code graph reads the repository, not the app. A bound
         // bridge still asks for a live key; a proxy has no gate of its own.
         if mcp.bridge().await.is_some() {
             mcp.auth.verify(mcp.key.as_deref()).map_err(|r| r.message)?;
         }
-        if let Some(res) = crate::code_graph::maybe_call(&tools::legacy_name(name), args).await {
+        if let Some(res) = crate::code_graph::maybe_call(name, args).await {
             return res.map(|v| tool_content(&v));
         }
     }
