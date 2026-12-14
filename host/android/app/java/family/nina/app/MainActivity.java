@@ -67,7 +67,20 @@ public final class MainActivity extends Activity {
     private static final int SENSOR_REQUEST = 733;
     private static final int ATTACH_REQUEST = 734;
 
+    AndroidHost androidHost;
     private WebView web;
+    boolean unlocked() { return pinOverlay == null && (!pinLock.isSet() || pinLock.unlocked()); }
+
+    private void operatorStandby(boolean enable) {
+        if (enable && Build.VERSION.SDK_INT >= 33 && !hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 752);
+            return;
+        }
+        if (enable && !androidHost.calls.notifications()) {
+            android.widget.Toast.makeText(this, "Allow Operator call notifications in Settings.", android.widget.Toast.LENGTH_LONG).show();
+        } else androidHost.calls.standby(enable);
+        dialer.refreshStandby();
+    }
     private Assets assets;
     private VoiceCapture voice;
     private TripSensors sensors;
@@ -174,6 +187,8 @@ public final class MainActivity extends Activity {
             @Override public void voiceQueued() { ui.post(MainActivity.this::kickOutbox); }
         }, voiceJournal);
         sensors = new TripSensors(this);
+        androidHost = new AndroidHost(this);
+        androidHost.view(getIntent());
         web = buildWebView();
 
         LinearLayout root = new LinearLayout(this);
@@ -189,6 +204,7 @@ public final class MainActivity extends Activity {
         View navLine = new View(this);
         navLine.setBackgroundColor(getColor(R.color.line));
         dialer = new Dialer(this, new Dialer.Host() {
+            @Override public void standby(boolean enable) { operatorStandby(enable); }
             @Override public void call(String number) { placeCall(number); }
             @Override public void endCall() { MainActivity.this.endCall(); }
             @Override public void showWeb() { showNativeTab(""); }
@@ -375,6 +391,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (restrict) {
+            androidHost.close();
             alive = false;
             endCall();
             PhoneDesk.setListener(null);
@@ -485,6 +502,7 @@ public final class MainActivity extends Activity {
             startWeb();
             maybeOpenKeypad();
             pinEvent("unlocked");
+            androidHost.calls.resume();
         });
     }
 
@@ -654,7 +672,22 @@ public final class MainActivity extends Activity {
      * the bottom bar, the dialer, the capture panel, the journal and a
      * recording in flight all survive a renderer death. */
     private WebView buildWebView() {
-        WebView w = new WebView(this);
+        WebView w = new WebView(this) {
+            private boolean pen;
+            @Override public boolean onTouchEvent(android.view.MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == android.view.MotionEvent.ACTION_DOWN) {
+                    pen = event.getToolType(0) == android.view.MotionEvent.TOOL_TYPE_STYLUS;
+                    if (pen && getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                }
+                boolean handled = super.onTouchEvent(event);
+                if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) pen = false;
+                return handled;
+            }
+            @Override public boolean performLongClick() { return pen || super.performLongClick(); }
+        };
+        w.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        androidHost.install(w);
         // The theme ground until the page paints: no white flash at night,
         // no black flash by day.
         w.setBackgroundColor(getColor(R.color.bg));
@@ -673,7 +706,8 @@ public final class MainActivity extends Activity {
         w.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onConsoleMessage(ConsoleMessage m) {
-                Native.log("js " + m.messageLevel() + " " + m.message() + " @" + m.sourceId() + ":" + m.lineNumber());
+                if (BuildConfig.DEBUG) Native.log("js " + m.messageLevel() + " "
+                    + m.message().replaceAll("([?&]token=)[^&\\s]+", "$1…") + ":" + m.lineNumber());
                 return true;
             }
 
@@ -717,6 +751,8 @@ public final class MainActivity extends Activity {
 
     private void swapWebView(WebView dead) {
         if (dead == null) return;
+        androidHost.calls.close();
+        dialer.refreshStandby();
         if (webHolder != null) webHolder.removeView(dead);
         else rootLayout.removeView(dead);
         dead.destroy();
@@ -904,6 +940,11 @@ public final class MainActivity extends Activity {
 
     private void placeCall(String number) {
         if (!deviceGrant(this).allowsNetwork()) return;
+        if ("0".equals(number)) {
+            showNativeTab("");
+            sendView("operator");
+            return;
+        }
         if (!micPermission()) {
             notifyAfterCallMic = true;
             requestMicPermission();
@@ -1159,12 +1200,9 @@ public final class MainActivity extends Activity {
     }
 
     private String webCapturePermission(PermissionRequest request, String resource) {
+        if (!trusted(request.getOrigin())) return null;
         if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) return Manifest.permission.CAMERA;
-        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
-            Uri origin = request.getOrigin();
-            if ("https".equals(origin.getScheme()) && HOST.equals(origin.getHost())
-                    && (origin.getPort() == -1 || origin.getPort() == 443)) return Manifest.permission.RECORD_AUDIO;
-        }
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) return Manifest.permission.RECORD_AUDIO;
         return null;
     }
 
@@ -1205,6 +1243,11 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 752 && androidHost != null) {
+            if (hasPermission(Manifest.permission.POST_NOTIFICATIONS)) operatorStandby(true);
+            else dialer.refreshStandby();
+            return;
+        }
         if (requestCode == MIC_REQUEST) {
             requestingMic = false;
             if (notifyAfterCallMic) {
@@ -1309,7 +1352,7 @@ public final class MainActivity extends Activity {
             web.evaluateJavascript("window.dispatchEvent(new Event('pagehide'))", null);
             // A live Nina call is the page's: its microphone and playout
             // must keep running while the call UI or another app is on top.
-            if (NinaConnectionService.live == null) web.onPause();
+            if (NinaConnectionService.live == null && !OperatorCalls.state.standby) web.onPause();
         }
         super.onPause();
     }
@@ -1325,6 +1368,7 @@ public final class MainActivity extends Activity {
         backgroundedAt = 0;
         if (pinLock != null && pinLock.isSet() && !pinLock.unlocked() && pinOverlay == null) showPinUnlock();
         if (web != null) web.onResume();
+        if (androidHost != null) androidHost.calls.resume();
         if (voiceJournal != null) ui.postDelayed(this::kickOutbox, 300);
     }
 
@@ -1352,6 +1396,9 @@ public final class MainActivity extends Activity {
         super.onNewIntent(intent);
         if (!deviceGrant(this).allowsNetwork()) return;
         setIntent(intent);
+        androidHost.calls.intent(intent);
+        androidHost.view(intent);
+        if ("content".equals(intent.getScheme()) || "answer".equals(intent.getStringExtra(OperatorCalls.ACTION))) showNativeTab("");
         launchKeypad = false;
         rememberLibrary(intent, getSharedPreferences("nina", MODE_PRIVATE));
         String frag = fragmentOf(intent);
@@ -1380,6 +1427,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (androidHost != null) androidHost.close();
         alive = false;
         if (web != null) {
             web.destroy();
@@ -1445,6 +1493,10 @@ public final class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == AndroidHost.PICK && androidHost != null) {
+            androidHost.picked(resultCode, data);
+            return;
+        }
         if (requestCode != ATTACH_REQUEST || resultCode != RESULT_OK || data == null) return;
         ArrayList<Uri> uris = new ArrayList<>();
         if (data.getClipData() != null) {
@@ -1538,11 +1590,9 @@ public final class MainActivity extends Activity {
     private static String fragmentOf(Intent intent) {
         if (intent == null) return "";
         Uri u = intent.getData();
-        return Links.requestFragment(
-            intent.getStringExtra("hash"),
-            u == null ? null : u.getEncodedPath(),
-            u == null ? null : u.getEncodedFragment()
-        );
+        String hash = intent.getStringExtra("hash");
+        if (hash != null || u == null) return Links.requestFragment(hash, null, null);
+        return Links.route(u.getScheme(), u.getHost(), u.getEncodedPath(), u.getEncodedFragment());
     }
 
     private static String jsString(String s) {
@@ -1719,11 +1769,15 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static boolean trusted(Uri u) {
+        return "https".equals(u.getScheme()) && HOST.equals(u.getHost()) && (u.getPort() == -1 || u.getPort() == 443);
+    }
+
     private final class Client extends WebViewClient {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
             Uri u = req.getUrl();
-            if (!HOST.equals(u.getHost())) return null;
+            if (!trusted(u)) return null;
             return assets.serve(u.getPath());
         }
 
@@ -1731,7 +1785,8 @@ public final class MainActivity extends Activity {
         @Override
         public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
             Uri u = req.getUrl();
-            if (HOST.equals(u.getHost())) return false;
+            if (trusted(u)) return false;
+            if (!req.isForMainFrame() || !("https".equals(u.getScheme()) || "http".equals(u.getScheme()))) return true;
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, u));
             } catch (Exception e) {
@@ -1754,7 +1809,7 @@ public final class MainActivity extends Activity {
         /** A reload starts a new page: the old page's endpoints go. */
         @Override
         public void onPageStarted(WebView v, String url, Bitmap icon) {
-            Native.log("page start " + url + " " + Native.callSync("{\"op\":\"reset\"}"));
+            Native.log("page start " + Native.callSync("{\"op\":\"reset\"}"));
         }
     }
 }

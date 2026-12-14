@@ -42,6 +42,7 @@ android {
 
     defaultConfig {
         applicationId = if (isNina) "family.nina.app" else "tech.vannevar.app"
+        testInstrumentationRunner = "family.nina.app.OperatorSmoke"
         minSdk = 31
         targetSdk = 35
         ndk { abiFilters += "arm64-v8a" }
@@ -56,7 +57,13 @@ android {
         val developerMode = localProps.getProperty("mwdat_developer_mode", "true").toBoolean()
         manifestPlaceholders["mwdat_application_id"] = if (developerMode) "0" else localProps.getProperty("mwdat_application_id", "0")
         manifestPlaceholders["mwdat_client_token"] = if (developerMode) "0" else localProps.getProperty("mwdat_client_token", "0")
-        buildConfigField("String", "NINA_RELAY_URL", "\"" + localProps.getProperty("nina_relay_url", "") + "\"")
+        buildConfigField("String", "NINA_RELAY_URL", "\"" + localProps.getProperty("nina_relay_url", "https://relay.vannevar.tech") + "\"")
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (project.hasProperty("isolatedDebug")) applicationIdSuffix = ".sandbox"
+        }
     }
 
     sourceSets {
@@ -80,6 +87,9 @@ android {
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
 dependencies {
+    implementation("androidx.webkit:webkit:1.14.0")
+    implementation("androidx.documentfile:documentfile:1.1.0")
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.activity:activity:1.10.1")
     implementation("com.meta.wearable:mwdat-core:1.1.0")
     implementation("com.meta.wearable:mwdat-camera:1.1.0")

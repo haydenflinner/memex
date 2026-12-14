@@ -48,6 +48,7 @@ final class Assets {
 
     WebResourceResponse serve(String path) {
         if (path == null || path.isEmpty() || path.equals("/")) path = "/index.html";
+        if (!safePath(path)) return respond(404, "Not Found", "text/plain", new ByteArrayInputStream(new byte[0]));
         if (path.equals("/library.json")) return libraryJson();
         if (path.equals("/dial.json")) return dialJson();
         // ACTION_SEND and voice-memo intake are byte cache, not bundled
@@ -57,7 +58,7 @@ final class Assets {
                 String inbox = path.startsWith("/share-inbox/") ? "/share-inbox/" : "/voice-inbox/";
                 File base = new File(ctx.getCacheDir(), inbox.substring(1, inbox.length() - 1));
                 File f = new File(base, path.substring(inbox.length()));
-                if (!f.getCanonicalPath().startsWith(base.getCanonicalPath()) || !f.isFile()) throw new IOException("bad inbox file");
+                if (!f.getCanonicalPath().startsWith(base.getCanonicalPath() + File.separator) || !f.isFile()) throw new IOException("bad inbox file");
                 return respond(200, "OK", mime(path), new FileInputStream(f));
             } catch (IOException e) {
                 return respond(404, "Not Found", "text/plain", new ByteArrayInputStream(new byte[0]));
@@ -114,6 +115,15 @@ final class Assets {
             body = kept;
         }
         if (body == null) body = "{}";
+        if (url.equals("https://app.vannevar.tech/library.json") || url.equals("https://nina.family/library.json")) {
+            try {
+                org.json.JSONObject config = new org.json.JSONObject(body);
+                config.put("relay", relay(BuildConfig.NINA_RELAY_URL, config.optString("relay")));
+                body = config.toString();
+            } catch (org.json.JSONException malformed) {
+                body = "{}";
+            }
+        }
         return respond(200, "OK", "application/json", new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)));
     }
 
@@ -155,10 +165,29 @@ final class Assets {
         }
     }
 
-    private static WebResourceResponse respond(int code, String why, String mime, InputStream in) {
+    // r[impl host.android.bundle]
+    static String relay(String base, String original) {
+        int query = original.indexOf('?');
+        return query < 0 || base.contains("?") ? base : base + original.substring(query);
+    }
+
+    // WebResourceRequest.getUrl().getPath() already decoded the path.
+    static boolean safePath(String path) {
+        return path.startsWith("/") && !path.contains("\\") && !path.contains("\0")
+            && !java.util.Arrays.asList(path.split("/")).contains("..");
+    }
+
+    static Map<String, String> headers() {
         Map<String, String> h = new HashMap<>();
+        h.put("Cross-Origin-Opener-Policy", "same-origin");
+        h.put("Cross-Origin-Embedder-Policy", "require-corp");
         h.put("Cache-Control", "no-cache");
         h.put("Access-Control-Allow-Origin", MainActivity.ORIGIN);
+        return h;
+    }
+
+    private static WebResourceResponse respond(int code, String why, String mime, InputStream in) {
+        Map<String, String> h = headers();
         String enc = mime.startsWith("text/") || mime.endsWith("javascript") || mime.endsWith("json") ? "utf-8" : null;
         return new WebResourceResponse(mime, enc, code, why, h, in);
     }
