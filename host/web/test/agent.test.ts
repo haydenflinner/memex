@@ -48,7 +48,7 @@ const listening = new Promise<number>((resolve, reject) => {
 
 let dead = false;
 let appTask: Promise<void> | null = null;
-const seen: { op: string; args: unknown }[] = [];
+const operations: string[] = [];
 
 function fakeApp(dispatch: (op: string, args: any) => Promise<unknown>) {
     let work: Promise<void> = Promise.resolve();
@@ -153,7 +153,7 @@ async function main() {
         ],
     };
     fakeApp(async (op, args) => {
-        seen.push({ op, args });
+        operations.push(op === 'resource' ? args.uri : op);
         if (op === 'eval' && args.src === 'slow') {
             await sleep(11_000);
             return { ok: true, slow: true };
@@ -268,8 +268,8 @@ async function main() {
 
     check(
         'ops reached the app in order',
-        seen.map((s) => s.op).join(',') === 'status,readpage,eval,write,write,splice,focus,peers',
-        JSON.stringify(seen.map((s) => s.op)),
+        operations.join(',') === 'status,readpage,eval,write,write,splice,nina://focus,nina://peers',
+        JSON.stringify(operations),
     );
 }
 
