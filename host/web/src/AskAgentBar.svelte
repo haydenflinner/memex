@@ -12,14 +12,14 @@
         {#if bar.open}
             <header>
                 <strong>Ask agent</strong>
-                <span>{bar.title}</span>
-                {#if bar.ink}<b>Ink captured</b>{/if}
-                <button onclick={closeAsk} aria-label="Dismiss">Esc</button>
+                <span title="The agent gets this page with your request">about {bar.title}</span>
+                {#if bar.ink}<b title="A picture of the drawing on this page goes with your request">Drawing attached</b>{/if}
+                <button onclick={closeAsk} aria-label="Dismiss" title="Close without sending (Esc)">Esc</button>
             </header>
             <textarea data-ask aria-label="Request" rows="2" placeholder="Type or dictate a request…"
                 bind:value={bar.text} use:focusInput></textarea>
             <footer>
-                <button onclick={() => bar.recent = !bar.recent} aria-expanded={bar.recent}>/user/event</button>
+                <button onclick={() => bar.recent = !bar.recent} aria-expanded={bar.recent} title="Each request is logged to /user/event">{bar.recent ? 'Hide recent' : 'Recent requests'}</button>
                 <span>Shift ↵ New line</span>
                 <strong>↵ Send</strong>
             </footer>

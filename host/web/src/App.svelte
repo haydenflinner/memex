@@ -725,6 +725,7 @@
             class="cards"
             class:editing={ui.showCardChrome && app.tool === 'cursor'}
             class:inking={app.tool === 'draw'}
+            class:notes={ui.annotate}
             class:codelens={(ui.lens === 'code' || deskmode.desk === 'ide') && app.tool === 'cursor'}
             class:proselens={(ui.lens === 'prose' || deskmode.desk === 'document') && app.tool === 'cursor'}
             class:agelens={ui.lens === 'age'}
@@ -1077,7 +1078,7 @@
                             aria-hidden="true"
                             style:width="{rt.liveProseBmp[p.key].w}px"
                             style:height="{rt.liveProseBmp[p.key].h}px"
-                            use:textLayer={{ svg: rt.liveProseBmp[p.key].svg ?? '', sr: rt.liveProseBmp[p.key].sr ?? '', on: ui.readMode }}
+                            use:textLayer={{ svg: rt.liveProseBmp[p.key].svg ?? '', sr: rt.liveProseBmp[p.key].sr ?? '', on: ui.readMode && !(ui.annotate && app.tool === 'draw') }}
                         >{@html rt.liveProseBmp[p.key].svg}</div>
                         {#each rt.liveProseBmp[p.key].links as l}
                             {#if l.dest.startsWith('lit-page:')}
@@ -1149,7 +1150,7 @@
                             aria-hidden="true"
                             style:width="{b.w}px"
                             style:height="{b.h}px"
-                            use:textLayer={{ svg: b.svg ?? '', sr: b.sr ?? '', on: ui.readMode }}
+                            use:textLayer={{ svg: b.svg ?? '', sr: b.sr ?? '', on: ui.readMode && !(ui.annotate && app.tool === 'draw') }}
                         >{@html b.svg}</div>
                         {#each b.links as l}
                             {#if l.dest.startsWith('lit-page:')}
@@ -2616,7 +2617,7 @@
                                     aria-hidden="true"
                                     style:width="{rt.proseBmp[card.id].w}px"
                                     style:height="{rt.proseBmp[card.id].h}px"
-                                    use:textLayer={{ svg: rt.proseBmp[card.id].svg ?? '', sr: rt.proseBmp[card.id].sr ?? '', on: ui.readMode }}
+                                    use:textLayer={{ svg: rt.proseBmp[card.id].svg ?? '', sr: rt.proseBmp[card.id].sr ?? '', on: ui.readMode && !(ui.annotate && app.tool === 'draw') }}
                                 >{@html rt.proseBmp[card.id].svg}</div>
                             {:else}
                                 <!-- Tape ditties bake to a canvas. -->
