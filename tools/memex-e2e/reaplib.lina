@@ -1,0 +1,286 @@
+/// tools/memex-e2e/reaplib.lina — find and stop what a browser test run leaves behind.
+///
+/// A suite starts helpers that outlive it on purpose: a standing Chrome pool
+/// daemon, a warm vite, a devnet. Each helper is detached, so neither the
+/// parent link nor the process group leads back to the run. The environment
+/// does. A child inherits the environment of its parent through every fork,
+/// setsid and exec. The runner sets `LIT_E2E_RUN=<tag>` for each suite, and
+/// `strays` finds every process that still carries the tag.
+///
+/// `ps` prints the environment after the command line on macOS (`-E`) and on
+/// Linux (`e`), so one table answers who carries a tag, who the parent is and
+/// which process group a process leads.
+
+use std::Path;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::sys;
+use std::time;
+
+/// The environment variable that marks one run of the runner.
+const RUN_VAR: str = "LIT_E2E_RUN";
+
+/// One row of the process table.
+struct Proc {
+    pid: int,
+    ppid: int,
+    pgid: int,
+    /// The command line, with the environment after it.
+    line: str,
+}
+
+/// What one reap did. `left` is empty when every stray is gone.
+struct Reaped {
+    found: [Proc],
+    left: [Proc],
+}
+
+/// Reads `ps` output with the columns pid, ppid, pgid and the command.
+fn parse_ps(text: str) -> [Proc] {
+    let out: [Proc] = [];
+    for raw in text.split("\n") {
+        let words = raw.trim().split(" ").where(|w| w != "");
+        if words.len() < 4 { continue; }
+        let pid = words[0].to_int() ?? 0;
+        if pid <= 0 { continue; }
+        let ppid = words[1].to_int() ?? 0;
+        let pgid = words[2].to_int() ?? 0;
+        out.push(Proc { pid, ppid, pgid, line = words.slice(3, words.len()).join(" ") });
+    }
+    out
+}
+
+/// Does `p` hold the whole word `name=value` after its command?
+fn carries(p: Proc, name: str, value: str) -> bool {
+    let want = f" {name}={value}";
+    p.line.ends_with(want) || p.line.contains(want + " ")
+}
+
+/// The parent of each process, keyed by pid.
+fn parents(procs: [Proc]) -> {int} {
+    let up: {int} = dict::new();
+    for p in procs { up[f"{p.pid}"] = p.ppid; }
+    up
+}
+
+/// `pid` and each of its ancestors in `up`, nearest first.
+#[scans]
+fn line_up(up: {int}, pid: int) -> [int] {
+    let out: [int] = [];
+    let cur = pid;
+    while cur > 1 && !out.contains(cur) && out.len() < 64 {
+        out.push(cur);
+        cur = up[f"{cur}"] ?? 0;
+    }
+    out
+}
+
+fn lineage(procs: [Proc], pid: int) -> [int] { line_up(parents(procs), pid) }
+
+/// Is `p` the caller, an ancestor of the caller, or the `ps` child that made
+/// the table? A reap must never stop the process that asked for it.
+fn is_self(p: Proc, mine: [int], me: int) -> bool {
+    mine.contains(p.pid) || (p.ppid == me && p.line.starts_with("ps "))
+}
+
+/// The processes to stop for `tag`: each one that carries it, minus the
+/// caller's own line and the process groups in `keep_groups`.
+fn strays(procs: [Proc], tag: str, me: int, keep_groups: [int]) -> [Proc] {
+    let mine = lineage(procs, me);
+    procs.where(|p| carries(p, RUN_VAR, tag) && !is_self(p, mine, me) && !keep_groups.contains(p.pgid))
+}
+
+/// Each process that has one of `heads` in its ancestry, and the heads.
+fn families(procs: [Proc], heads: [int]) -> [Proc] {
+    let up = parents(procs);
+    procs.where(|p| line_up(up, p.pid).any(|a| heads.contains(a)))
+}
+
+/// The standing browser pool daemons that `root` started, with the browsers
+/// they keep. A daemon names the path of its script, so the checkout is known.
+fn checkout_pools(procs: [Proc], root: str) -> [Proc] {
+    let script = f"{root}/host/web/e2e/chrome-pool.js --daemon";
+    families(procs, procs.where(|p| p.line.contains(script)).each(|p| p.pid))
+}
+
+/// The profile directory of a test browser, or "" for any other process.
+/// Only a directory that a test driver made (`literate-e2e-...`) counts.
+fn test_profile(p: Proc) -> str {
+    for w in p.line.split(" ") {
+        if w.starts_with("--user-data-dir=") {
+            let dir = w.slice(16, w.len());
+            let name = dir.split("/").last() ?? "";
+            return if name.starts_with("literate-e2e-") { dir } else { "" };
+        }
+    }
+    ""
+}
+
+/// The live process table, with each environment. Raises when `ps` fails: an
+/// empty table must not read as "no strays".
+fn ps_table() -> [Proc]! {
+    let args = if sys::os() == "macos" {
+        ["-axEww", "-o", "pid=,ppid=,pgid=,command="]
+    } else {
+        ["axeww", "-o", "pid=,ppid=,pgid=,args="]
+    };
+    let o = process::output("ps", args)?;
+    if o.code != 0 { raise t"ps failed with {o.code}: {o.stderr.trim()}"; }
+    let procs = parse_ps(o.stdout);
+    if procs.len() == 0 { raise t"ps printed no process"; }
+    procs
+}
+
+#[scans]
+fn signal_all(procs: [Proc], sig: str) {
+    for p in procs {
+        process::kill_pid(p.pid, sig) absolve |_| false;
+    }
+}
+
+/// Stops `pick(table)` and waits until a fresh table shows none of them:
+/// TERM first, KILL after `grace_ms`. TERM lets a pool daemon stop its
+/// browser and delete the profile. Profiles of killed test browsers are
+/// deleted after the processes are gone.
+fn reap_where(pick: ([Proc]) -> [Proc], grace_ms: int) -> Reaped! {
+    let found = pick(ps_table()?);
+    if found.len() == 0 { return Reaped { found, left = [] }; }
+    let profiles = found.each(|p| test_profile(p)).where(|d| d != "").unique();
+    signal_all(found, "SIGTERM");
+    let left = found;
+    let soft = time::now_ms() + grace_ms;
+    while left.len() > 0 && time::now_ms() < soft {
+        time::sleep_ms(100);
+        left = pick(ps_table()?);
+    }
+    let hard = time::now_ms() + 5000;
+    while left.len() > 0 && time::now_ms() < hard {
+        signal_all(left, "SIGKILL");
+        time::sleep_ms(100);
+        left = pick(ps_table()?);
+    }
+    for dir in profiles {
+        if fs::is_dir(dir) { fs::remove_dir(dir) absolve |_gone| {}; }
+    }
+    Reaped { found, left }
+}
+
+/// The pids that `root` recorded for its warm vite servers in `host/web/.devnet`.
+/// A record can be stale, and its pid can belong to another program by now.
+fn recorded_vites(root: str) -> [int] {
+    let dir = Path(root) / "host" / "web" / ".devnet";
+    let out: [int] = [];
+    for f in (dir.glob("e2e-vite-*.json") absolve |_| []) {
+        let rec = parse::from_json(f.read_text() absolve |_| "") absolve |_| Value::Null;
+        let pid = rec.get("pid").int_or(0);
+        if pid > 1 { out.push(pid); }
+    }
+    out
+}
+
+/// The recorded pids that are a vite of `root` in `procs`. A warm vite leads
+/// its own process group, so each pid is also a group id. The command line
+/// is checked: a reused pid must never put another program on the list.
+fn vite_groups(procs: [Proc], root: str, recorded: [int]) -> [int] {
+    let script = f"{root}/host/web/node_modules/vite/bin/vite.js";
+    procs.where(|p| recorded.contains(p.pid) && p.line.contains(script)).each(|p| p.pid)
+}
+
+/// Stops every process of run `tag`. With `keep_vite_of` set to a checkout,
+/// the warm vite of that checkout stays, for the next suite of the run.
+fn reap_tag(tag: str, keep_vite_of: str, grace_ms: int) -> Reaped! {
+    let me = sys::pid();
+    let recorded = if keep_vite_of == "" { [] } else { recorded_vites(keep_vite_of) };
+    reap_where(|procs| strays(procs, tag, me, vite_groups(procs, keep_vite_of, recorded)), grace_ms)
+}
+
+/// The processes of `root` that a checkout sweep stops: its warm vite and,
+/// with `pools`, its standing browser pools.
+fn checkout_procs(procs: [Proc], root: str, recorded: [int], pools: bool) -> [Proc] {
+    let out = if pools { checkout_pools(procs, root) } else { [] };
+    let groups = vite_groups(procs, root, recorded);
+    for p in procs.where(|p| groups.contains(p.pgid)) {
+        if !out.any(|o| o.pid == p.pid) { out.push(p); }
+    }
+    out
+}
+
+/// Stops the warm vite that `root` started, tagged or not, and drops the
+/// stale warm-vite records. With `pools` it also stops the standing browser
+/// pools that `root` started. Use it for what an older or a killed run left
+/// behind. On a machine where worktrees share one pool, a suite of another
+/// worktree can be using a pool that this checkout started, so the runner
+/// leaves `pools` off and gives its suites a private pool.
+fn reap_checkout(root: str, pools: bool, grace_ms: int) -> Reaped! {
+    let recorded = recorded_vites(root);
+    let done = reap_where(|procs| checkout_procs(procs, root, recorded, pools), grace_ms)?;
+    let live = vite_groups(ps_table()?, root, recorded);
+    let dir = Path(root) / "host" / "web" / ".devnet";
+    for f in (dir.glob("e2e-vite-*.json") absolve |_| []) {
+        let rec = parse::from_json(f.read_text() absolve |_| "") absolve |_| Value::Null;
+        if !live.contains(rec.get("pid").int_or(0)) { f.remove() absolve |_gone| {}; }
+    }
+    done
+}
+
+/// One line for a process in a report: its pid and the start of its command.
+fn brief(p: Proc) -> str {
+    let cmd = p.line.split(" ").slice(0, 4).join(" ");
+    f"{p.pid} {cmd}"
+}
+
+// ── Checks ───────────────────────────────────────────────────────────────────
+
+fn demo_table() -> [Proc] {
+    parse_ps([
+        "    1     0     1 /sbin/init",
+        "  100     1   100 /bin/zsh -l HOME=/root",
+        "  200   100   200 lina run tools/memex-e2e/nightly.lina HOME=/root",
+        "  300   200   300 ps axeww -o pid=,ppid=,pgid=,args= HOME=/root LIT_E2E_RUN=r1",
+        "  400     1   400 node /lane/host/web/e2e/chrome-pool.js --daemon --kind chrome HOME=/root LIT_E2E_RUN=r1 TERM=xterm",
+        "  401   400   401 chromium --headless=new --user-data-dir=/tmp/x/literate-e2e-pool-chrome-Ab12 about:blank LIT_E2E_RUN=r1",
+        "  402   401   401 chromium --type=renderer LIT_E2E_RUN=r1",
+        "  500     1   500 node /lane/host/web/node_modules/vite/bin/vite.js --port 35225 --strictPort LIT_E2E_RUN=r1",
+        "  501   500   500 esbuild --service=0.25 LIT_E2E_RUN=r1",
+        "  600     1   600 node /other/host/web/e2e/chrome-pool.js --daemon --kind chrome LIT_E2E_RUN=r10",
+        "  700     1   700 chromium --user-data-dir=/home/me/.config/chromium LIT_E2E_RUN=other",
+        "",
+    ].join("\n"))
+}
+
+fn pids(procs: [Proc]) -> [int] { procs.each(|p| p.pid) }
+
+check demo_table().len() == 11
+check demo_table()[4].pgid == 400 && demo_table()[4].ppid == 1
+check carries(demo_table()[4], RUN_VAR, "r1")
+check carries(demo_table()[3], RUN_VAR, "r1")
+// A tag is a whole word: run r1 does not own the processes of run r10.
+check !carries(demo_table()[9], RUN_VAR, "r1")
+check lineage(demo_table(), 300) == [300, 200, 100]
+check lineage(demo_table(), 402) == [402, 401, 400]
+// The caller's `ps` child carries the tag when the caller does. It is not a stray.
+check pids(strays(demo_table(), "r1", 200, [])) == [400, 401, 402, 500, 501]
+// Between suites the warm vite group stays.
+check pids(strays(demo_table(), "r1", 200, [500])) == [400, 401, 402]
+check pids(strays(demo_table(), "r10", 200, [])) == [600]
+check strays(demo_table(), "absent", 200, []).len() == 0
+// A caller that carries the tag never selects itself or its ancestors.
+check !pids(strays(parse_ps("10 1 10 sh LIT_E2E_RUN=r1\n20 10 20 lina LIT_E2E_RUN=r1\n30 20 30 node x LIT_E2E_RUN=r1"), "r1", 20, [])).contains(10)
+check pids(strays(parse_ps("10 1 10 sh LIT_E2E_RUN=r1\n20 10 20 lina LIT_E2E_RUN=r1\n30 20 30 node x LIT_E2E_RUN=r1"), "r1", 20, [])) == [30]
+check pids(families(demo_table(), [400, 500])) == [400, 401, 402, 500, 501]
+check pids(checkout_pools(demo_table(), "/lane")) == [400, 401, 402]
+check pids(checkout_pools(demo_table(), "/other")) == [600]
+check checkout_pools(demo_table(), "/nowhere").len() == 0
+check test_profile(demo_table()[5]) == "/tmp/x/literate-e2e-pool-chrome-Ab12"
+// A person's own browser profile is never a test profile.
+check test_profile(demo_table()[10]) == ""
+check test_profile(demo_table()[4]) == ""
+check brief(demo_table()[7]) == "500 node /lane/host/web/node_modules/vite/bin/vite.js --port 35225"
+// A stale record whose pid now belongs to another program keeps nothing and stops nothing.
+check vite_groups(demo_table(), "/lane", [500, 700, 100]) == [500]
+check vite_groups(demo_table(), "/other", [500]) == []
+check pids(checkout_procs(demo_table(), "/lane", [500, 700], false)) == [500, 501]
+check pids(checkout_procs(demo_table(), "/lane", [700], true)) == [400, 401, 402]
+check pids(checkout_procs(demo_table(), "/lane", [500], true)) == [400, 401, 402, 500, 501]

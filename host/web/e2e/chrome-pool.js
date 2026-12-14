@@ -16,8 +16,11 @@ import { admission } from '../scripts/machine-admit.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** Where the standing pool of `kind` records itself. `LIT_E2E_POOL_DIR`
+ *  gives one run a pool of its own (`tools/memex nightly-e2e`): no other
+ *  checkout attaches to it, and the run can stop all of it. */
 export function poolStatePath(kind) {
-    return join(tmpdir(), `literate-e2e-pool-${kind}.json`);
+    return join(process.env.LIT_E2E_POOL_DIR || tmpdir(), `literate-e2e-pool-${kind}.json`);
 }
 
 function pidAlive(pid) {
@@ -147,25 +150,6 @@ export async function openPooledTarget({ kind, chromeBin }) {
     }
 }
 
-export async function stopPooledBrowsers() {
-    const stopped = [];
-    for (const kind of ['chrome', 'shell']) {
-        const file = poolStatePath(kind);
-        if (!existsSync(file)) continue;
-        try {
-            const entry = JSON.parse(readFileSync(file, 'utf8'));
-            for (const pid of [entry.chromePid, entry.keeperPid]) {
-                try { if (pid) process.kill(-pid, 'SIGKILL'); } catch {}
-                try { if (pid) process.kill(pid, 'SIGKILL'); } catch {}
-            }
-            if (entry.profile) rmSync(entry.profile, { recursive: true, force: true });
-            rmSync(file, { force: true });
-            stopped.push(kind);
-        } catch {}
-    }
-    return stopped;
-}
-
 // ── Daemon entrypoint ───────────────────────────────────────────────────────
 async function runDaemon() {
     const arg = (name, def = null) => {
@@ -256,7 +240,7 @@ async function runDaemon() {
             const mt = statSync(stateFile).mtimeMs;
             if (mt > lastActive) lastActive = mt;
         } catch {
-            // State file removed externally (e.g. tools/e2e-vite stop)
+            // State file removed externally
             cleanup();
             process.exit(0);
         }
