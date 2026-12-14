@@ -28,8 +28,8 @@ try {
     ok('an unknown version gets the server’s own', /^20\d\d-\d\d-\d\d$/.test(old.result.protocolVersion), js(old.result));
     const tools = (await user.rpc('tools/list')).result.tools.map((t) => t.name);
     ok(
-        'nineteen grouped tools, nina_export among them',
-        tools.length === 19 && tools.includes('nina_edit') && tools.includes('nina_prompt') && tools.includes('nina_export') && !tools.includes('nina_insert'),
+        'grouped memex tools, memex_export and memex_act among them, no old names listed',
+        tools.includes('memex_edit') && tools.includes('memex_prompt') && tools.includes('memex_export') && tools.includes('memex_act') && !tools.includes('memex_insert') && !tools.some((t) => t.startsWith('nina_')),
         js(tools),
     );
 

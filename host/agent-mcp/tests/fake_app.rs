@@ -3,7 +3,7 @@
 //! no real time (tokio test time) except where marked.
 
 use literate_agent_mcp::state::{Bridge, Cmd, ATTACH_MS, CMD_MS, POLL_MS};
-use literate_agent_mcp::serve;
+use literate_agent_mcp::{serve, Auth};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -15,7 +15,9 @@ async fn up() -> (u16, Bridge, tokio::task::JoinHandle<std::io::Result<()>>) {
     let port = listener.local_addr().unwrap().port();
     let b = Bridge::new(port);
     let b2 = b.clone();
-    let j = tokio::spawn(async move { serve(listener, b2).await });
+    // The gate has its own tests (src/auth.rs, src/lib.rs); these drive
+    // the long-poll protocol, so the bridge serves in development mode.
+    let j = tokio::spawn(async move { serve(listener, b2, Auth::Open).await });
     (port, b, j)
 }
 
@@ -381,6 +383,8 @@ async fn bound_subscription_pushes_notifications() {
     };
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_literate-agent-mcp"))
         .args(["--port", &port.to_string()])
+        // These tests drive ops, not the gate: serve without keycards.
+        .env("MEMEX_DEV_NO_AUTH", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -415,7 +419,7 @@ async fn bound_subscription_pushes_notifications() {
     )
     .await;
     let init = lines.next_line().await.unwrap().unwrap();
-    assert!(init.contains("nina-agent"), "{init}");
+    assert!(init.contains("\"name\":\"memex\""), "{init}");
     send(
         &mut stdin,
         json!({"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"nina://pages"}}),
@@ -452,6 +456,8 @@ async fn nina_status_cuts_the_page_list() {
     };
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_literate-agent-mcp"))
         .args(["--port", &port.to_string()])
+        // These tests drive ops, not the gate: serve without keycards.
+        .env("MEMEX_DEV_NO_AUTH", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -523,6 +529,8 @@ async fn bridge_outlives_stdin_eof() {
     };
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_literate-agent-mcp"))
         .args(["--port", &port.to_string()])
+        // These tests drive ops, not the gate: serve without keycards.
+        .env("MEMEX_DEV_NO_AUTH", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -550,6 +558,49 @@ async fn bridge_outlives_stdin_eof() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(health_ok(port).await, "bridge died on stdin EOF");
     child.kill().await.unwrap();
+}
+
+/// Started with no flag and no dev variable, the binary serves keyed: it
+/// says so on health, and it queues nothing for a caller without a key.
+// r[verify app.agent-mcp.keycard]
+#[tokio::test]
+async fn the_binary_asks_for_a_keycard_unless_started_for_development() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let store = std::env::temp_dir().join(format!("memex-bridge-binary-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store);
+    std::fs::create_dir_all(&store).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_literate-agent-mcp"))
+        .args(["--port", &port.to_string()])
+        .env_remove("MEMEX_DEV_NO_AUTH")
+        .env_remove("MEMEX_KEY")
+        .env("MEMEX_KEYCARDS_DIR", &store)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut health = Value::Null;
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            let (code, h) = req(port, "GET", "/agent/health", None).await;
+            if code == 200 {
+                health = h;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(health["auth"], "keycard", "{health}");
+    let (code, r) = req(port, "POST", "/agent/issue", Some(&json!({"op": "status", "args": {}}))).await;
+    assert_eq!((code, &r["code"]), (401, &json!("key_required")), "{r}");
+    let (code, r) = req(port, "GET", "/agent/cmd?s=thief", None).await;
+    assert_eq!((code, &r["code"]), (401, &json!("key_required")), "{r}");
+    child.kill().await.unwrap();
+    let _ = std::fs::remove_dir_all(&store);
 }
 
 /// `--help` prints usage and exits; it must never fall through to a

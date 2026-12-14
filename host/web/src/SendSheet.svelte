@@ -248,11 +248,31 @@
             <button class="act" onclick={() => props.onCopyPage()}><UiIcon name="copy" /> Make a copy that is yours</button>
             <button class="act" onclick={() => props.onAudit()}><UiIcon name="shield" /> Who exactly can open this</button>
             {#if props.audience.mine === 'admin'}
-                <!-- r[impl share.listed-toggle] Listing is its own switch. -->
-                <label class="check" title="list this page under your name — never changes who can open it">
-                    <input type="checkbox" checked={props.page.listed} onchange={(e) => void m.listedToggle(e)} />
-                    <span>List under my name <span class="muted">(never changes who can open it)</span></span>
-                </label>
+                <!-- r[impl share.publish.state] The published copy, and whether the page moved past it. -->
+                <div class="publish" data-state={props.published.state}>
+                    {#if props.published.state === 'no'}
+                        <button class="act publish-go" disabled={m.publishing} onclick={() => void m.publishGo()}><UiIcon name="globe" /> {m.publishing ? 'Publishing…' : 'Publish a copy under my name'}</button>
+                        <p class="muted">Anyone can read the copy. Your later edits stay private until you publish again.</p>
+                    {:else}
+                        <p class="publish-line" class:behind={props.published.state === 'changed'}>{props.published.line}</p>
+                        <div class="row">
+                            {#if props.published.state === 'changed'}
+                                <button class="act publish-again" disabled={m.publishing} onclick={() => void m.publishGo()}><UiIcon name="globe" /> {m.publishing ? 'Publishing…' : 'Publish again'}</button>
+                            {:else if props.published.state === 'live'}
+                                <button class="act publish-go" disabled={m.publishing} title="readers stop seeing each edit; they see the copy until you publish again" onclick={() => void m.publishGo()}><UiIcon name="globe" /> {m.publishing ? 'Publishing…' : 'Publish a frozen copy instead'}</button>
+                            {/if}
+                            {#if props.published.state !== 'live'}<button class="ghost publish-off" disabled={m.publishing} title="take the copy down; it stays on your shelf, private" onclick={() => void m.unpublishGo()}>unpublish</button>{/if}
+                        </div>
+                    {/if}
+                    {#if m.publishErr}<p class="err" role="alert">{m.publishErr}</p>{/if}
+                </div>
+                {#if props.published.state === 'no' || props.published.state === 'live'}
+                    <!-- r[impl share.listed-toggle] Listing is its own switch. -->
+                    <label class="check" title="list this page under your name — never changes who can open it">
+                        <input type="checkbox" checked={props.page.listed} onchange={(e) => void m.listedToggle(e)} />
+                        <span>List under my name <span class="muted">(never changes who can open it)</span></span>
+                    </label>
+                {/if}
                 <details class="more">
                     <summary>More</summary>
                     {#if props.atpHere && props.onAtpSpace}
@@ -521,6 +541,24 @@
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+    }
+    .publish {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+    }
+    .publish p {
+        margin: 0;
+    }
+    .publish-line.behind {
+        font-weight: 600;
+    }
+    .publish .row {
+        margin-top: 0;
+    }
+    .publish .row .act {
+        flex: 1;
+        width: auto;
     }
     .release {
         margin-top: 8px;

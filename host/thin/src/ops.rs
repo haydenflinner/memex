@@ -873,7 +873,16 @@ async fn self_op(ops: &Ops, a: &Value) -> Result<Value, String> {
             // r[impl sync.model.name]
             let pg = arg_str(a, "page")
                 .ok_or_else(|| format!("name the page: page: \"@owner/name\" (publish {name} binds that page)"))?;
-            let roster = roster_for(ops, &pg).await?;
+            // `frozen: true` publishes a snapshot: a new doc seeded from
+            // the page as it is now. The name binds the snapshot, so a
+            // later edit of the page stays where it was made until the
+            // next publish. Without it the name binds the live page, as
+            // a shared board needs.
+            // r[impl share.publish.frozen]
+            let frozen = a.get("frozen").and_then(Value::as_bool).unwrap_or(false);
+            let source = roster_for(ops, &pg).await?;
+            let snapshot = if frozen { Some(freeze_for_publish(ops, &pg, &name).await?) } else { None };
+            let roster = snapshot.as_ref().map(|s| s.1.clone()).unwrap_or_else(|| source.clone());
             let me = ops.core.lock().await.who.name.clone();
             // Publishing means "others may read this", as it does in the
             // browser (publishing.ts stamps a public floor on a page that
@@ -913,6 +922,12 @@ async fn self_op(ops: &Ops, a: &Value) -> Result<Value, String> {
             let canon = name.trim().to_lowercase();
             let mut r = json!({"ok": true, "name": canon, "roster": roster, "access": access,
                       "share": if me.is_empty() { json!(null) } else { json!(format!("@{me}/{canon}")) }});
+            if let Some((snap_name, _, retired)) = &snapshot {
+                r["frozen"] = json!(true);
+                r["source"] = json!(source);
+                r["snapshot"] = json!(snap_name);
+                r["retired"] = json!(retired);
+            }
             if defaulted && !devnet && access == "none" {
                 r["why"] = json!("this host is not a devnet: the page is members-only; pass access:\"read\" to open it");
             }
@@ -4063,16 +4078,22 @@ async fn page_label(ops: &Ops, roster: &str, asked: &str) -> String {
 async fn share_op(ops: &Ops, a: &Value) -> Result<Value, String> {
     let sub = arg_str(a, "op").unwrap_or_else(|| "members".into());
     match sub.as_str() {
-        "members" => {
+        // `state` adds the roster's live links. A thin holds no circle
+        // names and no publish record, so those stay the app's to say.
+        "members" | "state" => {
             let (page, roster) = roster_arg(ops, a).await?;
             Core::roster_known(&ops.core, &roster).await;
             let v = {
                 let c = ops.core.lock().await;
                 serde_json::from_str::<Value>(&c.kr.view(&roster).map_err(|e| e)?).map_err(|e| e.to_string())?
             };
-            Ok(json!({"ok": true, "page": page, "roster": roster,
+            let mut out = json!({"ok": true, "page": page, "roster": roster,
                       "access": v.get("access").cloned().unwrap_or(Value::Null),
-                      "members": v.get("members").cloned().unwrap_or(json!([]))}))
+                      "members": v.get("members").cloned().unwrap_or(json!([]))});
+            if sub == "state" {
+                out["links"] = v.get("links").cloned().unwrap_or(json!([]));
+            }
+            Ok(out)
         }
         "share" => {
             let (page, roster) = roster_arg(ops, a).await?;
@@ -4125,14 +4146,35 @@ async fn share_op(ops: &Ops, a: &Value) -> Result<Value, String> {
                 .ok_or("share public needs `access`: none|read|write")?;
             access_op(ops, &json!({"page": a.get("page").cloned().unwrap_or(Value::Null), "anyone": acc})).await
         }
-        "link" => self_op(ops, &json!({"op": "yield", "page": a.get("page").cloned().unwrap_or(Value::Null),
-                                      "role": a.get("role").cloned().unwrap_or(json!("read"))})).await,
+        // `exp` (unix ms) ends the link; `uses` caps how many may redeem it.
+        "link" => {
+            let mut na = json!({"op": "yield", "page": a.get("page").cloned().unwrap_or(Value::Null),
+                                "role": a.get("role").cloned().unwrap_or(json!("read"))});
+            for k in ["exp", "uses"] {
+                if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
+                    na[k] = v.clone();
+                }
+            }
+            self_op(ops, &na).await
+        }
         "publish" => {
             let mut na = a.clone();
             na["op"] = json!("publish");
             self_op(ops, &na).await
         }
-        other => Err(format!("share op: members|share|unshare|public|link|publish — got '{other}'")),
+        // Circles ride the person's social record, which the app keeps
+        // and a thin does not hold. Say so by name.
+        "circles" | "circle" | "uncircle" => Err(format!(
+            "share {sub}: circles live in the app (Close Friends, Friends and your own). Send to a circle from a Memex window, or share with each person: op share"
+        )),
+        "revoke" => {
+            let mut na = a.clone();
+            na["op"] = json!("revoke");
+            self_op(ops, &na).await
+        }
+        other => Err(format!(
+            "share op: members|state|share|unshare|public|link|revoke|circles|circle|uncircle|publish — got '{other}'"
+        )),
     }
 }
 
@@ -4164,6 +4206,86 @@ pub(crate) async fn access_op(ops: &Ops, a: &Value) -> Result<Value, String> {
         .await?;
     }
     Ok(json!({"ok": true, "page": page, "roster": roster, "access": want, "was": had}))
+}
+
+/// The shelf name of the `n`th frozen snapshot published as `name`.
+pub(crate) fn snapshot_name(name: &str, n: usize) -> String {
+    format!("{} (published {n})", name.trim().to_lowercase())
+}
+
+/// Is `shelf_name` a snapshot of `name`? Answers its number.
+pub(crate) fn snapshot_number(name: &str, shelf_name: &str) -> Option<usize> {
+    let head = format!("{} (published ", name.trim().to_lowercase());
+    shelf_name.strip_prefix(&head)?.strip_suffix(')')?.parse().ok()
+}
+
+/// Make the snapshot a frozen publish binds: a new doc this body owns,
+/// seeded from the page's saved bytes. Each publish makes a new one, so
+/// a reader who holds an older snapshot never merges two histories.
+/// The older snapshots of the same name lose their public floor and
+/// stay on the shelf, private, as the record of what was published.
+/// Answers `(shelf name, roster, retired shelf names)`.
+// r[impl share.publish.frozen]
+async fn freeze_for_publish(ops: &Ops, page: &str, name: &str) -> Result<(String, String, Vec<String>), String> {
+    let (src_local, _) = resolve(ops, page, false).await?;
+    let bytes = with_doc(ops, &src_local, |_, d| Ok(d.page.save())).await?;
+    let older: Vec<(usize, String, String)> = {
+        let sh = docs::shelf(&ops.core).await;
+        sh.names
+            .iter()
+            .filter_map(|(local, v)| {
+                let shelf_name = v.as_str()?;
+                Some((snapshot_number(name, shelf_name)?, local.clone(), shelf_name.to_string()))
+            })
+            .collect()
+    };
+    let n = older.iter().map(|o| o.0).max().unwrap_or(0) + 1;
+    let snap = snapshot_name(name, n);
+    let local = format!("p-{}", crate::rand_hex(8));
+    let roster = docs::birth_named(&ops.core, &local, &snap).await?;
+    {
+        let mut c = ops.core.lock().await;
+        let d = c.docs.get_mut(&local).ok_or("publish: the snapshot has no doc")?;
+        d.page = Page::load(&bytes).unwrap_or_else(|_| Page::bare());
+        let _ = d.page.set_name(&snap);
+        c.save_doc(&local);
+        c.persist();
+    }
+    // Nobody edits a snapshot, so no later write would carry its cards
+    // to the keeper. Send them now, or a reader opens an empty page.
+    push_or_err(ops, &local).await?;
+    let mut retired = Vec::new();
+    for (_, old_local, old_name) in older {
+        let old_roster = {
+            let c = ops.core.lock().await;
+            c.docs
+                .get(&old_local)
+                .map(|d| d.roster.clone())
+                .filter(|r| !r.is_empty())
+                .or_else(|| c.by_roster.iter().find(|(_, l)| **l == old_local).map(|(r, _)| r.clone()))
+                .unwrap_or_default()
+        };
+        if old_roster.is_empty() {
+            continue;
+        }
+        let public = {
+            let c = ops.core.lock().await;
+            c.kr.view(&old_roster)
+                .ok()
+                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+                .and_then(|v| v.get("access").and_then(Value::as_str).map(|a| a != "none"))
+                .unwrap_or(false)
+        };
+        if public {
+            Core::append_with(&ops.core, |c| {
+                let op = c.kr.set_public(&old_roster, "none", now_ms())?;
+                serde_json::from_str(&op).map_err(|e| e.to_string())
+            })
+            .await?;
+        }
+        retired.push(old_name);
+    }
+    Ok((snap, roster, retired))
 }
 
 /// `copy {page, name}` — "make a copy" as a bot verb: a new doc you
@@ -5644,6 +5766,17 @@ mod tests {
     fn canned_answer_is_labelled_and_exact() {
         assert_eq!(canned_answer("say exactly: resumed-42"), "resumed-42");
         assert!(canned_answer("what is the total?").starts_with("canned: "));
+    }
+
+    // r[verify share.publish.frozen]
+    #[test]
+    fn snapshot_names_count_up_and_never_match_another_page() {
+        assert_eq!(snapshot_name(" Garden ", 1), "garden (published 1)");
+        assert_eq!(snapshot_number("garden", "garden (published 12)"), Some(12));
+        assert_eq!(snapshot_number("Garden", "garden (published 3)"), Some(3));
+        for other in ["garden", "garden (published)", "garden (published x)", "garden-2 (published 1)", "my garden (published 1)"] {
+            assert_eq!(snapshot_number("garden", other), None, "{other}");
+        }
     }
 
     // r[verify door.publish.default]

@@ -861,3 +861,82 @@ async fn batch_applies_writes_in_order_with_provisional_ids() {
     let bad = net.run(0, "batch", json!({"page": "stack", "ops": [{"op": "goto", "page": "x"}]})).await;
     assert!(bad.unwrap_err().contains("batch takes"));
 }
+
+/// A frozen publish binds the name to a snapshot, not to the page. The
+/// owner keeps editing the page; a reader who opens the published name
+/// gets the page as it was when it was published. The next publish makes
+/// a new snapshot, binds the name to it, and closes the one before.
+// r[verify share.publish.frozen]
+#[tokio::test(flavor = "current_thread")]
+async fn an_edit_after_a_frozen_publish_stays_out_of_the_snapshot() {
+    let mut net = Net::new(&["devon", "reader"]);
+    net.become_person(0).await;
+    net.become_person(1).await;
+    let source = net.ok(0, "create", json!({"name": "garden"})).await["roster"].as_str().unwrap().to_string();
+    net.ok(0, "insert", json!({"page": "garden", "text": "tomatoes: 4"})).await;
+    let first = net
+        .ok(0, "self", json!({"op": "publish", "name": "garden", "page": "garden", "frozen": true, "access": "read"}))
+        .await;
+    let snap1 = first["roster"].as_str().unwrap().to_string();
+    assert_eq!(first["frozen"], true);
+    assert_eq!(first["source"], source.as_str(), "the receipt names the page the snapshot came from");
+    assert_eq!(first["snapshot"], "garden (published 1)");
+    assert_ne!(snap1, source, "the name binds a new doc, not the page");
+
+    // The owner writes a private note after publishing.
+    let note = net.ok(0, "insert", json!({"page": "garden", "text": "private: the gate code is 4417"})).await;
+    let note_id = note["id"].as_str().expect("insert names the card it made").to_string();
+    net.pump().await;
+    assert!(net.texts(0, &source).await.contains(&"private: the gate code is 4417".to_string()));
+
+    // The reader opens the published name and gets the snapshot.
+    net.ok(1, "goto", json!({"page": "@devon/garden"})).await;
+    net.pump().await;
+    let seen = net.texts(1, &snap1).await;
+    assert_eq!(seen, vec!["tomatoes: 4".to_string()], "the reader sees the page as published");
+    assert!(net.texts(1, &source).await.is_empty(), "the reader never opened the owner's page");
+    // The page itself has no public floor: the publish opened the snapshot only.
+    let own = net.ok(0, "share", json!({"op": "state", "page": "garden"})).await;
+    assert_eq!(own["access"], "none", "the publish opened the owner's page: {own}");
+    let copy = net.ok(0, "share", json!({"op": "state", "page": "garden (published 1)"})).await;
+    assert_eq!(copy["access"], "read", "the snapshot is the page readers open: {copy}");
+
+    // Publishing again carries the page as it is now, in a new snapshot.
+    net.ok(0, "delete", json!({"page": "garden", "card": note_id})).await;
+    net.ok(0, "insert", json!({"page": "garden", "text": "peppers: 2"})).await;
+    let second = net
+        .ok(0, "self", json!({"op": "publish", "name": "garden", "page": "garden", "frozen": true, "access": "read"}))
+        .await;
+    let snap2 = second["roster"].as_str().unwrap().to_string();
+    assert_eq!(second["snapshot"], "garden (published 2)");
+    assert_eq!(second["retired"], json!(["garden (published 1)"]));
+    assert!(snap2 != snap1 && snap2 != source);
+    net.pump().await;
+    // The first snapshot did not change under the reader.
+    assert_eq!(net.texts(1, &snap1).await, vec!["tomatoes: 4".to_string()]);
+    // The name now resolves to the second snapshot.
+    net.ok(1, "goto", json!({"page": "@devon/garden"})).await;
+    net.pump().await;
+    let now = net.texts(1, &snap2).await;
+    assert_eq!(now, vec!["peppers: 2".to_string(), "tomatoes: 4".to_string()], "the second publish carries the new card");
+    assert!(!now.iter().any(|t| t.contains("gate code")), "a deleted private note reached the snapshot: {now:?}");
+}
+
+/// Without `frozen`, the name binds the live page, as a shared board
+/// needs: every later card reaches its readers.
+// r[verify share.publish.frozen]
+#[tokio::test(flavor = "current_thread")]
+async fn a_live_publish_still_follows_the_page() {
+    let mut net = Net::new(&["devon", "reader"]);
+    net.become_person(0).await;
+    net.become_person(1).await;
+    let source = net.ok(0, "create", json!({"name": "board"})).await["roster"].as_str().unwrap().to_string();
+    net.ok(0, "insert", json!({"page": "board", "text": "first"})).await;
+    let r = net.ok(0, "self", json!({"op": "publish", "name": "board", "page": "board", "access": "read"})).await;
+    assert_eq!(r["roster"], source.as_str());
+    assert!(r.get("frozen").is_none());
+    net.ok(1, "goto", json!({"page": "@devon/board"})).await;
+    net.ok(0, "insert", json!({"page": "board", "text": "second"})).await;
+    net.pump().await;
+    assert_eq!(net.texts(1, &source).await, vec!["first".to_string(), "second".to_string()]);
+}

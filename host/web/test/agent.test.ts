@@ -19,7 +19,9 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // other's commands.
 const bridge: ChildProcess = spawn(
     'cargo',
-    ['run', '--quiet', '-p', 'literate-agent-mcp', '--', '--port', '0'],
+    // The fake app here is no browser tab, so the bridge serves without
+    // keycards. host/agent-mcp tests the gate itself.
+    ['run', '--quiet', '-p', 'literate-agent-mcp', '--', '--port', '0', '--dev-no-auth'],
     {
         cwd: new URL('../..', import.meta.url).pathname,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -118,14 +120,17 @@ async function main() {
     base = `http://127.0.0.1:${await listening}`;
 
     const init = await rpc('initialize');
-    check('initialize', init.result?.serverInfo?.name === 'nina-agent');
+    check('initialize', init.result?.serverInfo?.name === 'memex');
     const tools = await rpc('tools/list');
     const names = (tools.result?.tools ?? []).map((t: any) => t.name);
     check(
         'tools listed',
-        // Grouped: one tool per domain, an `op` inside.
-        ['nina_status', 'nina_read', 'nina_edit', 'nina_nav', 'nina_run'].every((n) => names.includes(n)) &&
-            !names.includes('nina_write'),
+        // Grouped: one tool per domain, an `op` inside. The list names
+        // every tool `memex_*`. The `nina_*` names below are aliases: a
+        // call under one still runs, and the list leaves them out.
+        ['memex_status', 'memex_read', 'memex_edit', 'memex_nav', 'memex_run', 'memex_act'].every((n) => names.includes(n)) &&
+            !names.includes('memex_write') &&
+            !names.some((n: string) => n.startsWith('nina_')),
         names.join(','),
     );
 
@@ -209,7 +214,7 @@ async function main() {
     const names2 = (tools2.result?.tools ?? []).map((t: any) => t.name);
     check(
         'type-ahead tools listed',
-        ['nina_edit', 'nina_read', 'nina_watch'].every((n) => names2.includes(n)),
+        ['memex_edit', 'memex_read', 'memex_watch'].every((n) => names2.includes(n)),
         names2.join(','),
     );
 

@@ -14,7 +14,7 @@ export const web = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 /// Return only this file. The outer splice owns the dependency graph.
 export function litResolver(extraDirs: string[] = []) {
-    const dirs = [...extraDirs, 'lessons', 'lessons/env', 'games', 'story', 'mel'].map((d) =>
+    const dirs = [...extraDirs, 'lessons', 'lessons/env', 'games', 'memex', 'story', 'mel'].map((d) =>
         d.startsWith('/') ? d : join(web, d),
     );
     return (name: string): string | null => {

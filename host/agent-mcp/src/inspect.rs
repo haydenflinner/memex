@@ -123,7 +123,7 @@ pub async fn req_json(method: &str, url: &str, body: Option<&Value>, timeout_ms:
     let rest = url.strip_prefix("http://").ok_or("only http:// urls")?;
     let (hostport, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
     let payload = body.map(serde_json::to_vec).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
-    let tok = bridge_token_header(hostport);
+    let tok = format!("{}{}", bridge_token_header(hostport), keycard_header(&path));
     let head = match body {
         Some(_) => format!(
             "{method} {path} HTTP/1.1\r\nhost: {hostport}\r\ncontent-type: application/json\r\n{tok}content-length: {}\r\nconnection: close\r\n\r\n",
@@ -186,6 +186,23 @@ pub fn bridge_token_header(hostport: &str) -> String {
         return String::new();
     }
     format!("x-nina-bridge-token: {tok}\r\n")
+}
+
+/// The keycard this process holds (`$MEMEX_KEY`), as one header line for
+/// a request to a bound bridge's `/agent/` surface. Empty for any other
+/// path: `req_json` also reads Chrome's `/json/list`, which must not see
+/// the key.
+pub fn keycard_header(path: &str) -> String {
+    if !path.starts_with("/agent/") {
+        return String::new();
+    }
+    let key = std::env::var(crate::auth::KEY_ENV).unwrap_or_default();
+    let key = key.trim();
+    let safe = key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if key.is_empty() || !safe {
+        return String::new();
+    }
+    format!("authorization: Bearer {key}\r\n")
 }
 
 /// Undo HTTP/1.1 chunked framing: `hex\r\n<data>\r\n` runs ended by a

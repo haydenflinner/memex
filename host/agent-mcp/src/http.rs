@@ -31,6 +31,15 @@ impl Req {
     pub fn json(&self) -> Result<Value, String> {
         serde_json::from_slice(&self.body).map_err(|e| e.to_string())
     }
+    /// The keycard a request carries: `authorization: Bearer <key>`, or
+    /// `x-memex-key: <key>`. Never a query parameter: a URL reaches logs.
+    pub fn key(&self) -> Option<&str> {
+        let bearer = self.header("authorization").and_then(|v| {
+            let (scheme, rest) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+        });
+        bearer.or_else(|| self.header("x-memex-key")).map(str::trim).filter(|k| !k.is_empty())
+    }
 }
 
 /// Read one request. `None` on a clean close before any bytes.
@@ -147,6 +156,7 @@ pub async fn write_body(
         200 => "200 OK",
         204 => "204 No Content",
         400 => "400 Bad Request",
+        401 => "401 Unauthorized",
         403 => "403 Forbidden",
         404 => "404 Not Found",
         _ => "500 Internal Server Error",
@@ -154,7 +164,7 @@ pub async fn write_body(
     let head = format!(
         "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
          access-control-allow-origin: *\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\n\
-         access-control-allow-headers: content-type\r\nconnection: close\r\n\r\n",
+         access-control-allow-headers: content-type, authorization, x-memex-key\r\nconnection: close\r\n\r\n",
         body.len()
     );
     w.write_all(head.as_bytes()).await?;

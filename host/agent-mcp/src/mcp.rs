@@ -3,6 +3,7 @@
 //! subscribe (the push form of nina_watch over the bound bridge's
 //! /agent/watch when this instance is a proxy).
 
+use crate::auth::{self, Auth};
 use crate::inspect::get_json;
 use crate::state::Bridge;
 use crate::tools;
@@ -16,11 +17,13 @@ use tokio::sync::Mutex;
 /// Protocol versions this server speaks (agent-mcp.ts VERSIONS).
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Nina is a live notebook/canvas app running in the user's browser; these tools act inside it.
-Start with nina_status. Read pages with nina_read (no navigation) or subscribe to nina:// resources;
-nina_watch long-polls the same changes. Edits land live and undoable (nina_edit undo). nina_see
-snapshot shows you the page as an image. Social acts (messages, friend requests, party, status,
-sharing) speak as the user and ask them first — unless nina_self says this tab is your own person.";
+const INSTRUCTIONS: &str = "Memex is a live page app running in the user's window; these tools act inside it.
+Start with memex_status: it says whether a window is attached and what your keycard (MEMEX_KEY) covers.
+Read pages with memex_read (no navigation) or subscribe to nina:// resources; memex_watch long-polls the
+same changes. Edits land live and undoable (memex_edit undo). memex_see snapshot shows you the page as
+an image. memex_share mints links, sends a page to a circle and publishes a frozen snapshot. A key scoped
+below `all` names the page in every call. Social acts (messages, friend requests, party, status) speak as
+the user and need a key with scope all. The older nina_* and lit_* tool names still answer.";
 
 const RESOURCES: &[(&str, &str, &str, &str)] = &[
     ("nina://pages", "pages", "Pages", "The workspace's pages (name, id, open)."),
@@ -48,15 +51,21 @@ pub struct Mcp {
     pub subscribed: Mutex<HashSet<String>>,
     /// Proxy-mode: notify subscriptions by following /agent/watch.
     pub following: std::sync::atomic::AtomicBool,
+    /// The keycard gate this process serves with.
+    pub auth: Auth,
+    /// This agent's keycard (`$MEMEX_KEY`): every tool call runs under it.
+    pub key: Option<String>,
     /// Coalesced dirty uris → the stdout writer task.
     notify_tx: tokio::sync::mpsc::UnboundedSender<Value>,
     notify_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Value>>>,
 }
 
 impl Mcp {
-    pub fn new(bridge: Option<Bridge>, port: u16) -> Self {
+    pub fn new(bridge: Option<Bridge>, port: u16, auth: Auth, key: Option<String>) -> Self {
         let (notify_tx, notify_rx) = tokio::sync::mpsc::unbounded_channel();
         Mcp {
+            auth,
+            key: key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
             bridge: Mutex::new(bridge),
             port,
             started_unix_ms: std::time::SystemTime::now()
@@ -94,8 +103,9 @@ impl Mcp {
         *guard = Some(b.clone());
         drop(guard);
         eprintln!("[agent-mcp] :{} bound — promoted from proxy to bridge", self.port);
+        let auth = self.auth.clone();
         tokio::spawn(async move {
-            let _ = crate::serve(listener, b).await;
+            let _ = crate::serve(listener, b, auth).await;
         });
         true
     }
@@ -122,9 +132,10 @@ impl Mcp {
     /// bound bridge's /agent/issue when we're a proxy. A refused conn
     /// means the holder died: take the port and serve the call, same
     /// as agent-mcp.ts's issueOp.
+    // r[impl app.agent-mcp.keycard]
     pub async fn issue_op(self: &Arc<Self>, op: &str, args: Value, ms: Option<u64>) -> Result<Value, String> {
         if let Some(b) = self.bridge().await {
-            return b.issue(op, args, ms).await;
+            return self.issue_bound(&b, op, args, ms).await;
         }
         let url = format!("http://127.0.0.1:{}/agent/issue", self.port);
         let (status, r) = match crate::inspect::req_json(
@@ -140,7 +151,7 @@ impl Mcp {
                 // Refused or timed out — the bound bridge may be dead.
                 if self.try_promote().await {
                     if let Some(b) = self.bridge().await {
-                        return b.issue(op, args, ms).await;
+                        return self.issue_bound(&b, op, args, ms).await;
                     }
                 }
                 return Err(e);
@@ -157,11 +168,31 @@ impl Mcp {
             ));
         }
         if !(200..300).contains(&status) {
-            return Err(format!("bridge :{} HTTP {status}", self.port));
+            // A keycard refusal is 401 or 403 with its reason in `error`.
+            return Err(match r.get("error").and_then(Value::as_str) {
+                Some(why) => why.to_string(),
+                None => format!("bridge :{} HTTP {status}", self.port),
+            });
         }
         match r.get("ok").and_then(Value::as_bool) {
             Some(true) => Ok(r.get("result").cloned().unwrap_or(Value::Null)),
             _ => Err(r.get("error").and_then(Value::as_str).unwrap_or("bridge refused").to_string()),
+        }
+    }
+
+    /// Issue against our own bridge: the stdio half is a caller like any
+    /// other, so its key passes the same gate the HTTP half serves.
+    async fn issue_bound(&self, b: &Bridge, op: &str, mut args: Value, ms: Option<u64>) -> Result<Value, String> {
+        let pass = self.auth.authorize(self.key.as_deref(), op, &args).map_err(|r| r.message)?;
+        auth::stamp_args(&mut args, &pass);
+        b.issue(op, args, ms).await
+    }
+
+    /// What `memex_status` says about the gate and this agent's key.
+    fn key_report(&self) -> Value {
+        match self.auth.verify(self.key.as_deref()) {
+            Ok(pass) => json!({"auth": self.auth.mode(), "key": pass.stamp()}),
+            Err(r) => json!({"auth": self.auth.mode(), "key": Value::Null, "refused": r.message}),
         }
     }
 
@@ -332,7 +363,13 @@ pub async fn run(mcp: Arc<Mcp>) {
             loop {
                 let r = b.watch(after, 30_000, None, None).await;
                 after = r.get("cursor").and_then(Value::as_u64).unwrap_or(after);
-                let events = r.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut events = r.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+                // A notification says which page changed: only for pages
+                // this agent's key can read.
+                match m.auth.verify(m.key.as_deref()) {
+                    Ok(pass) => events.retain(|e| pass.sees_event(e)),
+                    Err(_) => events.clear(),
+                }
                 if !events.is_empty() {
                     m.note_events(&events).await;
                 }
@@ -368,12 +405,12 @@ pub async fn run(mcp: Arc<Mcp>) {
                 reply(json!({
                     "protocolVersion": if VERSIONS.contains(&want) { want } else { VERSIONS[1] },
                     "capabilities": { "tools": {}, "resources": { "subscribe": true, "listChanged": true } },
-                    "serverInfo": { "name": "nina-agent", "title": "Nina", "version": crate::VERSION },
+                    "serverInfo": { "name": "memex", "title": "Memex", "version": crate::VERSION },
                     "instructions": INSTRUCTIONS,
                 }));
             }
             "ping" => reply(json!({})),
-            "tools/list" => reply(json!({"tools": tools::tools()})),
+            "tools/list" => reply(json!({"tools": tools::listed()})),
             "resources/list" => {
                 let mut list: Vec<Value> = RESOURCES
                     .iter()
@@ -436,10 +473,20 @@ pub async fn run(mcp: Arc<Mcp>) {
 }
 
 async fn tool_call(mcp: &Arc<Mcp>, name: &str, args: &Value) -> Result<Value, String> {
-    if let Some(res) = crate::code_graph::maybe_call(name, args).await {
-        return res.map(|v| tool_content(&v));
+    // One surface: `memex_*` is the name, `nina_*` and `lit_*` answer too.
+    let (canon, args) = tools::canonical(name, args);
+    let (name, args) = (canon.as_str(), &args);
+    if tools::is_code_tool(name) {
+        // The code graph reads the repository, not the app. A bound
+        // bridge still asks for a live key; a proxy has no gate of its own.
+        if mcp.bridge().await.is_some() {
+            mcp.auth.verify(mcp.key.as_deref()).map_err(|r| r.message)?;
+        }
+        if let Some(res) = crate::code_graph::maybe_call(&tools::legacy_name(name), args).await {
+            return res.map(|v| tool_content(&v));
+        }
     }
-    if name == "nina_status" {
+    if name == "memex_status" {
         // Disconnected is an answer, not a wait; only issue the
         // app-side status when a tab is actually live. A proxy reports
         // the bound bridge's pid/uptime so a stale holder is killable.
@@ -469,10 +516,11 @@ async fn tool_call(mcp: &Arc<Mcp>, name: &str, args: &Value) -> Result<Value, St
             "session": if live { sess } else { Value::Null },
             "proxy": mcp.bridge().await.is_none(),
             "bridge": bridge,
+            "keycard": mcp.key_report(),
             "app": app,
         })));
     }
-    if name == "nina_watch" {
+    if name == "memex_watch" {
         let after = args.get("after").and_then(Value::as_u64).unwrap_or(0);
         let ms = args
             .get("timeout_ms")
@@ -489,7 +537,14 @@ async fn tool_call(mcp: &Arc<Mcp>, name: &str, args: &Value) -> Result<Value, St
             .and_then(Value::as_str)
             .map(str::to_string);
         let data = match mcp.bridge().await {
-            Some(b) => b.watch(after, ms, kinds, card).await,
+            Some(b) => {
+                let pass = mcp.auth.verify(mcp.key.as_deref()).map_err(|r| r.message)?;
+                let mut r = b.watch(after, ms, kinds, card).await;
+                if let Some(evs) = r.get_mut("events").and_then(Value::as_array_mut) {
+                    evs.retain(|e| pass.sees_event(e));
+                }
+                r
+            }
             None => {
                 let mut url = format!("http://127.0.0.1:{}/agent/watch?after={after}&ms={ms}", mcp.port);
                 if let Some(k) = &kinds {
@@ -507,7 +562,12 @@ async fn tool_call(mcp: &Arc<Mcp>, name: &str, args: &Value) -> Result<Value, St
                     Err(e) => {
                         if mcp.try_promote().await {
                             if let Some(b) = mcp.bridge().await {
-                                return Ok(tool_content(&b.watch(after, ms, kinds, card).await));
+                                let pass = mcp.auth.verify(mcp.key.as_deref()).map_err(|r| r.message)?;
+                                let mut r = b.watch(after, ms, kinds, card).await;
+                                if let Some(evs) = r.get_mut("events").and_then(Value::as_array_mut) {
+                                    evs.retain(|e| pass.sees_event(e));
+                                }
+                                return Ok(tool_content(&r));
                             }
                         }
                         json!({"cursor": after, "events": [], "error": format!("bridge :{} {e} — stale holder?", mcp.port)})
@@ -517,7 +577,46 @@ async fn tool_call(mcp: &Arc<Mcp>, name: &str, args: &Value) -> Result<Value, St
         };
         return Ok(tool_content(&data));
     }
+    if name == "memex_act" {
+        return act(mcp, args).await.map(|v| tool_content(&v));
+    }
     let (op, op_args) = tools::route(name, args)?;
     let result = mcp.issue_op(&op, op_args, None).await?;
     Ok(tool_content(&result))
+}
+
+/// `memex_act`: one change, then the page's check report, so a single
+/// call edits and verifies. `set` reads the page, rewrites the one line
+/// that binds the name, and writes that card back.
+async fn act(mcp: &Arc<Mcp>, a: &Value) -> Result<Value, String> {
+    let op = a.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+    let page = a
+        .get("page")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or("memex_act: name the page: page: \"name\"")?
+        .to_string();
+    let (first, first_args) = tools::route("memex_act", a)?;
+    let done = if op == "set" {
+        let read = mcp.issue_op(&first, first_args, None).await?;
+        let value = match a.get("value") {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) if !v.is_null() => v.to_string(),
+            _ => String::new(),
+        };
+        let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let (card, text) = tools::set_binding(&read, name, &value)?;
+        mcp.issue_op("write", json!({"page": page, "card": card, "text": text}), None).await?
+    } else {
+        mcp.issue_op(&first, first_args, None).await?
+    };
+    if op == "check" {
+        return Ok(done);
+    }
+    let check = mcp
+        .issue_op("check", json!({"page": page}), None)
+        .await
+        .unwrap_or_else(|e| json!({"error": e}));
+    Ok(json!({"ok": true, "op": op, "page": page, "result": done, "check": check}))
 }

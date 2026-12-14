@@ -6,6 +6,7 @@
     import { ui } from './app/state/ui.svelte';
     import { DocumentDeskModel } from './ui/documentdesk.gen.svelte';
     import AnnoLayers from './AnnoLayers.svelte';
+    import SpriteLensOverlay from './SpriteLensOverlay.gen.svelte';
 
     const m = new DocumentDeskModel();
 </script>
@@ -292,6 +293,7 @@
             {/if}
             <!-- Right-aligned quiet helpers -->
             <div class="df-right">
+                <SpriteLensOverlay mode="chip" from="doc" />
                 <AnnoLayers from="doc" />
                 <button
                     type="button"

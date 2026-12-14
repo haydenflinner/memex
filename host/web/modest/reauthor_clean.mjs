@@ -33,7 +33,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 function spawnBridge() {
-    const proc = spawn(bridgeBin, ['--port', '0'], { stdio: ['pipe', 'ignore', 'pipe'] });
+    const proc = spawn(bridgeBin, ['--port', '0', '--dev-no-auth'], { stdio: ['pipe', 'ignore', 'pipe'] });
     const ready = new Promise((resolve, reject) => {
         let err = '';
         const timer = setTimeout(() => reject(new Error(`agent bridge did not bind:\n${err}`)), 30000);

@@ -64,4 +64,4 @@ tools/lina run path/to/script.lina
 
 Dual-licensed under your choice of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (see [LICENSE](LICENSE)).
 
-Lina began as a fork of [Mimas](https://github.com/imlazyeye/mimas) ([mim.as](https://mim.as)) by Gabe Weiner (`MIT OR Apache-2.0`). Vannevar Memex also builds on [Loro](https://loro.dev/), [Typst](https://typst.app/), [Polars](https://pola.rs/), [Shokado and Bento](https://github.com/shokado/shokado), and open-source libraries listed in [Credits](host/web/lessons/credits.memex) and [License inventory](docs/open-source/LICENCES.memex).
+Lina began as a fork of [Mimas](https://github.com/imlazyeye/mimas) ([mim.as](https://mim.as)) by Gabe Weiner (`MIT OR Apache-2.0`). Vannevar Memex also builds on [Loro](https://loro.dev/), [Typst](https://typst.app/), [Polars](https://pola.rs/), [Shokado and Bento](https://github.com/shokado/shokado), ideas from [Plan 9 from Bell Labs](https://9p.io/plan9/), and open-source libraries listed in [Credits](host/web/lessons/credits.memex) and [License inventory](docs/open-source/LICENCES.memex).
