@@ -222,6 +222,8 @@ pub struct MimasKernelEntry {
     #[serde(skip)]
     pub dxil_blob: Vec<u8>,
     pub bindings: Vec<BindingReflection>,
+    /// In declaration order, before narrow lanes become WGSL words.
+    pub column_formats: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -343,6 +345,7 @@ fn parse_scalar_ann(ann: &Annotation) -> Result<ScalarTy, String> {
 fn parse_param_ann(ann: &Annotation) -> Result<ParamKind, String> {
     match ann {
         Annotation::Array(inner, _) => match inner.as_ref() {
+            Annotation::Ty(name) if name.lexeme == "u1" => Ok(ParamKind::Storage(ScalarTy::U32, 1)),
             Annotation::Ty(name) if name.lexeme == "u8" => Ok(ParamKind::Storage(ScalarTy::U32, 8)),
             Annotation::Ty(name) if name.lexeme == "u16" => Ok(ParamKind::Storage(ScalarTy::U32, 16)),
             _ => Ok(ParamKind::Storage(parse_scalar_ann(inner)?, 32)),
@@ -391,6 +394,7 @@ struct Lowerer {
     fns: HashMap<String, FnSig>,
     scopes: Vec<HashMap<String, LocalSlot>>,
     storage_params: HashMap<String, StorageBinding>,
+    column_formats: HashMap<String, Vec<String>>,
     lifted_lane: Option<SkdIrbVal>,
     uniform_params: HashMap<String, UniformField>,
     current_ret_ty: ScalarTy,
@@ -405,6 +409,7 @@ impl Lowerer {
             fns: HashMap::new(),
             scopes: Vec::new(),
             storage_params: HashMap::new(),
+            column_formats: HashMap::new(),
             lifted_lane: None,
             uniform_params: HashMap::new(),
             current_ret_ty: ScalarTy::Void,
@@ -629,6 +634,14 @@ impl Lowerer {
                 .ok_or_else(|| format!("kernel `{fname}` parameter `{pname}` needs a type annotation"))?;
             match parse_param_ann(ann)? {
                 ParamKind::Storage(elem_ty, bits) => {
+                    let format = match elem_ty {
+                        ScalarTy::U32 => format!("u{bits}"),
+                        ScalarTy::I32 => "i32".into(),
+                        ScalarTy::F32 => "f32".into(),
+                        ScalarTy::B32 => "b32".into(),
+                        ScalarTy::Void => return Err("void storage element".into()),
+                    };
+                    self.column_formats.entry(fname.to_owned()).or_default().push(format);
                     let b = *next_binding;
                     *next_binding += 1;
                     let gid = unsafe {
@@ -911,7 +924,7 @@ impl Lowerer {
 
             // r[impl lina.array.lift]
             // f(g(buffer))[lane] passes only scalars to the helper calls.
-            ExprKind::Access(Access::Square { left, key, .. }) if matches!(left.kind(), ExprKind::Call(_)) => {
+            ExprKind::Access(Access::Square { left, key, .. }) if matches!(left.kind(), ExprKind::Call(_) | ExprKind::Evaluation(_) | ExprKind::Grouping(_) | ExprKind::Unary(_)) => {
                 let (index, ty) = self.lower_expr(key, Some(ScalarTy::U32))?;
                 let lane = self.convert(index, ty, ScalarTy::U32)?;
                 let previous = self.lifted_lane.replace(lane);
@@ -1547,6 +1560,7 @@ unsafe extern "C" fn on_mimas_spv(
                 air_blob: Vec::new(),
                 dxil_blob: Vec::new(),
                 bindings,
+                column_formats: Vec::new(),
             });
         }
         Err(err) => {
@@ -1624,6 +1638,7 @@ pub fn lower_lina_to_shokado(source: &str, name: &str) -> MimasLowerResult {
     };
 
     for entry in &mut collector.entries {
+        entry.column_formats = lowerer.column_formats.remove(&entry.name).unwrap_or_default();
         if let Some(blob) = collector
             .native_blobs
             .remove(&(entry.name.clone(), "air".to_string()))

@@ -359,3 +359,12 @@ mod tests {
 /// One eval's op budget. A `loop {}` typed at the prompt dies here
 /// instead of taking the worker (and its watchdog respawn) down.
 const REPL_OP_BUDGET: u64 = 20_000_000;
+
+// r[impl lina.array.resident]
+pub use lina::vm::ColumnVm;
+
+pub fn column_vm(source: &str) -> Result<ColumnVm, String> {
+    let mut vm = Repl::compile(source)?;
+    vm.run().map_err(|e| e.to_string())?;
+    Ok(ColumnVm::new(vm))
+}

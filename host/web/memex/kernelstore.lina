@@ -1,0 +1,247 @@
+// r[impl lina.array.resident]
+// A handle names a snapshot. Only this module holds its writable views.
+struct ColumnHandle { kind: str, length: int }
+#[ts(private)]
+const stores = js_new_typed("WeakMap", "ColumnHandle, any");
+
+fn kernelSession(device: GPUDevice?, threshold: int) -> JsAny {
+    return { device: device, threshold: threshold, uploads: 0, hits: 0, reads: 0, passes: 0 };
+}
+
+#[ts(private)]
+fn snapshot(kind: str, length: int, cpu: JsAny, gpu: JsAny, owner: JsAny) -> ColumnHandle {
+    let h = ColumnHandle { kind, length };
+    stores.set(h, { cpu: cpu, gpu: gpu, owner: owner });
+    Object.freeze(h);
+    return h;
+}
+
+#[ts(private)]
+fn sequenceInput(values: JsAny) -> bool {
+    return Array.isArray(values) || (ArrayBuffer.isView(values) && not js_instanceof(values, DataView));
+}
+
+fn kernelColumn(kind: str, values: JsAny) -> ColumnHandle {
+    if not sequenceInput(values) {
+        raise error_new("expected a list or typed array");
+    }
+    let n = values.length;
+    if kind == "u1" {
+        let words = u32_array(Math.ceil(n / 32));
+        for i in 0..n {
+            let x = js_at(values, i);
+            if x != true && x != false && x != 0 && x != 1 { raise error_new("expected a flag"); }
+            if x { words[i >> 5] |= 1 << (i & 31); }
+        }
+        return snapshot(kind, n, words, null, null);
+    }
+    if kind == "f32" { return snapshot(kind, n, f32_array(values), null, null); }
+    let data: JsAny = null;
+    if kind == "u8" { data = u8_array(values); }
+    else if kind == "u16" { data = u16_array(values); }
+    else if kind == "u32" { data = u32_array(values); }
+    else if kind == "i32" { data = i32_array(values); }
+    else { raise error_new("unknown storage format"); }
+    for i in 0..n {
+        if js_at(data, i) != js_at(values, i) { raise error_new("integer does not fit the column"); }
+    }
+    return snapshot(kind, n, data, null, null);
+}
+
+#[ts(private)]
+fn storageBuffer(dev: GPUDevice, size: int) -> GPUBuffer {
+    return dev.createBuffer({ size: size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+}
+
+#[ts(private)]
+fn stateOf(h: ColumnHandle) -> JsAny {
+    let state = js_get(stores, h);
+    if not state { raise error_new("released column"); }
+    return state;
+}
+
+fn releaseColumn(h: ColumnHandle) -> () {
+    stateOf(h).gpu?.destroy();
+    stores.delete(h);
+}
+
+#[ts(private)]
+fn resident(session: JsAny, h: ColumnHandle) -> GPUBuffer {
+    let state = stateOf(h);
+    if state.gpu {
+        if state.owner != session { raise error_new("column belongs to another session"); }
+        session.hits += 1;
+        return state.gpu;
+    }
+    let data = state.cpu;
+    let size = Math.ceil(data.byteLength / 4) * 4;
+    let gpu = storageBuffer(session.device, size);
+    if size == data.byteLength {
+        session.device.queue.writeBuffer(gpu, 0, data);
+    } else {
+        let padded = bytes_new(size);
+        padded.set(bytes_new(data.buffer));
+        session.device.queue.writeBuffer(gpu, 0, padded);
+    }
+    state.owner = session;
+    state.gpu = gpu;
+    session.uploads += 1;
+    return gpu;
+}
+
+async fn readColumn(h: ColumnHandle) -> JsAny {
+    let state = stateOf(h);
+    if not state.cpu {
+        let session = state.owner;
+        let dev = session.device;
+        let size = h.length * 4;
+        let stage = dev.createBuffer({ size: size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        let encoder = dev.createCommandEncoder();
+        encoder.copyBufferToBuffer(state.gpu, 0, stage, 0, size);
+        dev.queue.submit([encoder.finish()]);
+        (await stage.mapAsync(GPUMapMode.READ));
+        let buf = stage.getMappedRange().slice(0);
+        stage.destroy();
+        state.cpu = (if h.kind == "f32" { f32_array(buf) } else if h.kind == "i32" { i32_array(buf) } else { u32_array(buf) });
+        session.reads += 1;
+    }
+    if h.kind == "u1" {
+        let bits: [bool] = [];
+        for i in 0..h.length { bits.push((js_at(state.cpu, i >> 5) & (1 << (i & 31))) != 0); }
+        return bits;
+    }
+    return state.cpu.slice();
+}
+
+// ABI: inputs in declaration order, one full-word output, then length.
+async fn dispatchColumns(session: JsAny, kernel: JsAny, sources: [JsAny], cpu: JsAny) -> ColumnHandle {
+    let formats = kernel.column_formats;
+    if sources.len() == 0 || formats.length != sources.len() + 1 {
+        raise error_new("kernel signature does not match columns");
+    }
+    let kind = js_at(formats, sources.len());
+    let inputs: [ColumnHandle] = [];
+    for source in sources {
+        let fmt = js_at(formats, inputs.len());
+        if stores.has(source) {
+            if source.kind != fmt { raise error_new("column format mismatch"); }
+            inputs.push(source);
+        } else {
+            inputs.push(kernelColumn(fmt, source));
+        }
+    }
+    let n = inputs[0].length;
+    if (kind != "u32" && kind != "f32" && kind != "i32") { raise error_new("kernel output needs a full word"); }
+    for h in inputs {
+        if h.length != n { raise error_new("column length mismatch"); }
+    }
+    let dev = session.device;
+    if n == 0 || n < session.threshold || not dev {
+        let args: [JsAny] = [];
+        for h in inputs { args.push((await readColumn(h))); }
+        let result = cpu(args);
+        if result.length != n { raise error_new("CPU kernel length mismatch"); }
+        return kernelColumn(kind, result);
+    }
+    let slots: [int] = [];
+    let uniformSlot = -1;
+    for b in kernel.bindings {
+        if b.kind == "uniform" {
+            if b.fields.length != 1 { raise error_new("expected a length uniform"); }
+            uniformSlot = b.binding;
+        }
+        else { slots.push(b.binding); }
+    }
+    js_method(slots, "sort", |a: int, b: int| a - b);
+    if slots.len() != inputs.len() + 1 || uniformSlot < 0 { raise error_new("kernel bindings do not match columns"); }
+    for b in kernel.bindings {
+        if b.kind != "uniform" {
+            let expected = if b.binding == slots[inputs.len()] { "storage_read_write" } else { "storage_read" };
+            if b.kind != expected { raise error_new("expected read-only inputs and a final output"); }
+        }
+    }
+    let shader = dev.createShaderModule({ code: kernel.wgsl });
+    let pipe = (await dev.createComputePipelineAsync({ layout: "auto", compute: { module: shader } }));
+    let entries: [JsAny] = [];
+    for h in inputs { entries.push({ binding: slots[entries.len()], resource: { buffer: resident(session, h) } }); }
+    let out = storageBuffer(dev, n * 4);
+    entries.push({ binding: slots[entries.len()], resource: { buffer: out } });
+    let params = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    dev.queue.writeBuffer(params, 0, u32_array([n, 0, 0, 0]));
+    entries.push({ binding: uniformSlot, resource: { buffer: params } });
+    let group = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: entries });
+    let encoder = dev.createCommandEncoder();
+    let pass = encoder.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(Math.ceil(n / js_at(kernel.workgroup_size, 0)));
+    pass.end();
+    dev.queue.submit([encoder.finish()]);
+    params.destroy();
+    session.passes += 1;
+    return snapshot(kind, n, null, out, session);
+}
+
+// r[impl lina.array.resident]
+// The VM supplies immutable bytes in declaration order. Session-local
+// handles retain uploaded inputs even when the caller passes only names.
+#[ts(private)]
+const vmColumns = js_new_typed("WeakMap", "object, WeakMap<object, Map<string, ColumnHandle>>");
+
+#[ts(private)]
+fn vmInput(session: JsAny, vm: JsAny, name: str, kind: str) -> ColumnHandle {
+    let machines = js_get(vmColumns, session);
+    if not machines {
+        machines = js_new_typed("WeakMap", "object, Map<string, ColumnHandle>");
+        vmColumns.set(session, machines);
+    }
+    let cache = js_get(machines, vm);
+    if not cache {
+        cache = js_new_typed("Map", "string, ColumnHandle");
+        machines.set(vm, cache);
+    }
+    let desc = json_parse(vm.snapshot(name, kind));
+    let key = name + ":" + kind;
+    let prev = js_get(cache, key);
+    if prev && stores.has(prev) && stateOf(prev).generation == desc.id { return prev; }
+    let buf = vm.bytes(desc.id).buffer;
+    let data: JsAny = null;
+    if kind == "u8" { data = u8_array(buf); }
+    else if kind == "u16" { data = u16_array(buf); }
+    else if kind == "u1" || kind == "u32" { data = u32_array(buf); }
+    else if kind == "i32" { data = i32_array(buf); }
+    else if kind == "f32" { data = f32_array(buf); }
+    else { raise error_new("unknown VM column format"); }
+    let h = snapshot(kind, desc.length, data, null, null);
+    stateOf(h).generation = desc.id;
+    cache.set(key,h);
+    return h;
+}
+
+// Pass a lowered #[kernel] entry, VM binding names and previous results.
+// A string denotes a binding. Results stay on the device until read.
+async fn dispatchKernel(session: JsAny, vm: JsAny, kernel: JsAny, sources: [JsAny], cpu: JsAny) -> ColumnHandle {
+    let inputs: [JsAny] = [];
+    for source in sources {
+        if js_typeof(source) == "string" {
+            inputs.push(vmInput(session, vm, source, js_at(kernel.column_formats, inputs.len())));
+        } else {
+            inputs.push(source);
+        }
+    }
+    return (await dispatchColumns(session, kernel, inputs, cpu));
+}
+
+// Bind the compiler and VM once. Each call then needs only an entry name,
+// its arguments and the fallback to use below the session threshold.
+fn kernelProgram(session: JsAny, vm: JsAny, compiler: JsAny, source: str) -> JsAny {
+    let lowered = json_parse(compiler.shokado_lower_lina(source, "columns.lina"));
+    if not lowered.ok { raise error_new(json_stringify(lowered.diagnostics)); }
+    let entries = js_new_typed("Map", "string, any");
+    for entry in lowered.entries { entries.set(entry.name, entry); }
+    return |name: str, inputs: [JsAny], cpu: JsAny| {
+        let kernel = js_get(entries, name);
+        if not kernel { raise error_new("unknown kernel"); }
+        return dispatchKernel(session, vm, kernel, inputs, cpu);
+    };
+}

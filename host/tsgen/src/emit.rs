@@ -112,6 +112,8 @@ pub struct Gen<'a> {
     pub in_check: bool,
     /// Loop nesting depth (allows `continue`/`break` inside `for`/`while`/`loop`).
     loop_depth: usize,
+    range_reads: BTreeSet<u64>,
+    dependent: Option<u64>,
     /// Emit `export` before top-level declarations (`true` for `.gen.ts`, `false` inside Svelte `<script>`).
     pub exported_items: bool,
     /// Current class name when emitting methods of a `#[ts(class)]` or `#[svelte(store)]`.
@@ -142,6 +144,8 @@ impl<'a> Gen<'a> {
             block_tys: BTreeMap::new(),
             in_check: false,
             loop_depth: 0,
+            range_reads: BTreeSet::new(),
+            dependent: None,
             exported_items: true,
             current_class: None,
             closure_depth: 0,
@@ -1516,11 +1520,99 @@ impl<'a> Gen<'a> {
             let op = if r.inclusive { "<=" } else { "<" };
             self.push_scope();
             let var_ts = self.declare(var, Ty::Int);
+            let saved = std::mem::take(&mut self.range_reads);
+            let mut slow = None;
+            let header = format!("for (let {var_ts} = {start}; {var_ts} {op} {end}; {var_ts}++) {{");
+            if !r.inclusive && !self.mutated.contains(&var.lexeme)
+                && matches!(r.start.kind(), ExprKind::Literal(Literal::Int(n)) if *n >= 0) {
+                if let Some(xs) = length_receiver(&r.end) && xs != var.lexeme {
+                    range_prefix(&f.body, xs, &var.lexeme, &mut self.range_reads);
+                } else if let Some(limit) = r.end.as_ident()
+                    && let Some((xs, key)) = stable_read(&f.body, &var.lexeme, &limit.lexeme)
+                    && matches!(self.prove(xs), Ty::List(_) | Ty::TypedArray(_) | Ty::Bytes)
+                {
+                    // Keep the original checked loop on the slow edge. A trap
+                    // there must still observe all earlier accumulator writes.
+                    let guard = format!("{end} <= {}.length", self.expr(xs));
+                    self.loop_depth += 1;
+                    slow = Some((guard, self.stmt_block(&f.body)));
+                    self.loop_depth -= 1;
+                    self.range_reads.insert(key.id().index());
+                }
+            }
+            let outer = self.dependent.take();
+            let mut body = vec![];
+            let mut preflight = None;
+            if let Some((left, key, src, i)) = first_dependent(&f.body)
+                && self.range_reads.contains(&i.id().index())
+                && self.prove(key) == Ty::Int
+                && matches!(self.prove(left), Ty::Bytes | Ty::List(_) | Ty::TypedArray(_))
+            {
+                let k = self.expr(key);
+                let xs = self.expr(left);
+                body.push(format!("const $index = {k};"));
+                let bad = if matches!(self.prove(src), Ty::TypedArray(ref t) if matches!(t.as_str(), "Int32Array" | "Uint32Array" | "Uint16Array" | "Uint8Array")) {
+                    let signed = matches!(self.prove(src), Ty::TypedArray(ref t) if t == "Int32Array");
+                    let bound = if signed { format!("Math.min({xs}.length, 2147483648)") } else { format!("{xs}.length") };
+                    if matches!(self.prove(left), Ty::TypedArray(_) | Ty::Bytes)
+                        && let Some(dest) = stable_scatter(&f.body, key, i)
+                        && matches!(self.prove(dest), Ty::TypedArray(_) | Ty::Bytes)
+                    {
+                        // The destination is disjoint or is the exact same
+                        // view: ascending stores then touch only consumed
+                        // indices. Offset aliases and shared memory stay slow.
+                        let indices = self.expr(src);
+                        let output = self.expr(dest);
+                        let safe = if output == indices { "true".to_string() } else {
+                            format!("{indices}.buffer !== {output}.buffer")
+                        };
+                        preflight = Some((indices, signed, bound.clone(), safe, key.id().index()));
+                    }
+                    format!("($index >>> 0) >= {bound}")
+                } else {
+                    if matches!(self.prove(left),Ty::List(_)) {
+                        format!("($index >>> 0) !== $index || $index >= {xs}.length")
+                    } else {
+                        format!("!Number.isInteger($index) || $index < 0 || $index >= {xs}.length")
+                    }
+                };
+                body.push(format!("if ({bad}) throw new RangeError();"));
+                self.dependent = Some(i.id().index());
+            }
             self.loop_depth += 1;
-            let body = self.stmt_block(&f.body);
+            body.extend(self.stmt_block(&f.body));
+            let fast = preflight.map(|(indices, signed, bound, safe, key)| {
+                self.dependent = None;
+                self.range_reads.insert(key);
+                (indices, signed, bound, safe, self.stmt_block(&f.body))
+            });
+            self.dependent = outer;
+            self.range_reads = saved;
             self.loop_depth -= 1;
             self.pop_scope();
-            return [vec![format!("for (let {var_ts} = {start}; {var_ts} {op} {end}; {var_ts}++) {{")], indent(body), vec!["}".into()]].concat();
+            let emit_loop = |body| [vec![header.clone()], indent(body), vec!["}".into()]].concat();
+            if let Some((indices, signed, bound, safe, direct)) = fast {
+                // With a signed key and 0 <= limit <= 2^31, either the
+                // key or (limit - 1 - key) has the sign bit set on failure.
+                // Preserve the first fault by replaying the original loop.
+                let scan = if signed {
+                    "let bad = 0; for (let j = begin; j < ids.length; ++j) { const x = ids[j]; bad |= x | (last - x); } return bad >= 0;"
+                } else {
+                    "for (let j = begin; j < ids.length; ++j) if (ids[j] > last) return false; return true;"
+                };
+                let lines = [
+                    vec![format!("function $fits(ids: ArrayLike<number>, begin: number, last: number) {{ {scan} }}"),
+                         format!("if ({indices}.buffer instanceof ArrayBuffer && {safe} && $fits({indices}, {start}, {bound} - 1)) {{")],
+                    indent(emit_loop(direct)), vec!["} else {".into()],
+                    indent(emit_loop(body)), vec!["}".into()],
+                ].concat();
+                return [vec!["{".into()], indent(lines), vec!["}".into()]].concat();
+            }
+            if let Some((guard, fallback)) = slow {
+                return [vec![format!("if ({guard}) {{")], indent(emit_loop(body)),
+                        vec!["} else {".into()], indent(emit_loop(fallback)), vec!["}".into()]].concat();
+            }
+            return emit_loop(body);
         }
 
         let iter_ty = self.prove(&f.iterator).unwrap_nullish();
@@ -2266,7 +2358,90 @@ impl<'a> Gen<'a> {
         (out, P_POSTFIX)
     }
 
+    // r[impl lina.array.lane-tree]
+    // Only parameter arithmetic can cross a pass boundary. Hoist shape
+    // joins before writing any lane. A length of zero beats a singleton.
+    fn lane_tree(&mut self, root: &Call) -> Option<String> {
+        if !root.arguments.iter().any(|a| matches!(a.value.kind(), ExprKind::Call(_) | ExprKind::Access(Access::Square { .. }))) {
+            return None;
+        }
+        struct Input { text: String, rank: usize, gather: Option<String> }
+        fn scalar(g: &mut Gen<'_>, c: &Call, inputs: &mut Vec<Input>) -> Option<String> {
+            let name = &c.left.as_ident()?.lexeme;
+            let f = g.decls.fns.get(name)?;
+            if g.lookup(name).is_some() || !f.lane_arithmetic() || f.parameters.len() != c.arguments.len()
+                || !f.parameters.iter().all(|p| p.annotation.as_ref().is_some_and(|a| g.decls.ty(a).is_number()))
+                || !g.decls.ty(f.return_type.as_ref()?).is_number() { return None }
+            let mut args = vec![];
+            for arg in &c.arguments {
+                if arg.name.is_some() { return None }
+                let (e, gather) = match arg.value.kind() {
+                    ExprKind::Call(nested) => {
+                        args.push(scalar(g, nested, inputs)?);
+                        continue;
+                    }
+                    ExprKind::Ident(_) | ExprKind::Literal(Literal::Int(_) | Literal::Float(_)) => (&arg.value, None),
+                    ExprKind::Access(Access::Square { left, key, kind: AccessKind::Direct })
+                        if inputs.is_empty() && left.as_ident().is_some() && key.as_ident().is_some()
+                        && matches!(g.prove(left), Ty::List(t) if t.is_number())
+                        && matches!(g.prove(key), Ty::List(t) if *t == Ty::Int)
+                        => (key, Some(g.expr(left))),
+                    _ => return None,
+                };
+                let mut ty = g.prove(e);
+                let mut rank = 0;
+                while let Ty::List(inner) = ty { rank += 1; ty = *inner; }
+                if matches!(ty, Ty::Bytes | Ty::TypedArray(_)) { rank += 1 }
+                else if !ty.is_number() { return None }
+                let text = g.expr(e);
+                if rank == 0 { args.push(text); continue }
+                let j = inputs.iter().position(|a| a.text == text && a.gather == gather)
+                    .unwrap_or_else(|| { inputs.push(Input { text, rank, gather }); inputs.len()-1 });
+                let value = format!("$a{j}_1[$a{j}_1.length === 1 ? 0 : $i1]");
+                args.push(if inputs[j].gather.is_some() { format!("$src[{value}]") } else { value });
+            }
+            g.note_value_use(name);
+            Some(format!("{}({})", names::camel(name), args.join(", ")))
+        }
+        let mut inputs = vec![];
+        let body = scalar(self, root, &mut inputs)?;
+        let rank = inputs.iter().map(|x| x.rank).max()?;
+        let mut code = String::new();
+        let mut params = vec![];
+        let mut args = vec![];
+        for (j,x) in inputs.iter().enumerate() {
+            let mut ty = "number".to_string();
+            for _ in 0..x.rank { ty = format!("ArrayLike<{ty}>"); }
+            params.push(format!("$a{j}_{}: {ty}",x.rank));
+            args.push(x.text.clone());
+            if let Some(src) = &x.gather {
+                params.push("$src: ArrayLike<number>".into());
+                args.push(src.clone());
+                code.push_str("for (let $k = 0; $k < $a0_1.length; ++$k) { const $id = $a0_1[$k]; if (!Number.isInteger($id) || $id < 0 || $id >= $src.length) throw new RangeError(); } ");
+            }
+        }
+        for d in (1..=rank).rev() {
+            let axis = inputs.iter().enumerate().filter(|(_,x)| x.rank >= d).map(|(j,_)| format!("$a{j}_{d}")).collect::<Vec<_>>();
+            code.push_str(&format!("let $n{d} = {}.length; ",axis[0]));
+            for x in &axis[1..] {
+                code.push_str(&format!("if ($n{d} === 1) $n{d} = {x}.length; else if ({x}.length !== 1 && {x}.length !== $n{d}) throw new RangeError(); "));
+            }
+            code.push_str(&format!("const $out{d} = new Array<number{}>($n{d}); for (let $i{d} = 0; $i{d} < $n{d}; ++$i{d}) {{ ","[]".repeat(d-1)));
+            if d > 1 {
+                for (j,x) in inputs.iter().enumerate() {
+                    if x.rank >= d {
+                        code.push_str(&format!("const $a{j}_{} = $a{j}_{d}[$a{j}_{d}.length === 1 ? 0 : $i{d}]; ",d-1));
+                    }
+                }
+            }
+        }
+        code.push_str(&format!("$out1[$i1] = {body}; }} "));
+        for d in 2..=rank { code.push_str(&format!("$out{d}[$i{d}] = $out{}; }} ",d-1)); }
+        Some(format!("(({}) => {{ {code}return $out{rank}; }})({})", params.join(", "),args.join(", ")))
+    }
+
     fn call(&mut self, call: &Call, at: usize) -> (String, u8) {
+        if let Some(tree) = self.lane_tree(call) { return (tree, P_POSTFIX) }
         if let Some((rank, _)) = self.broadcast_pair(call) {
             let name = &call.left.as_ident().unwrap().lexeme;
             self.note_value_use(name);
@@ -3760,7 +3935,12 @@ impl<'a> Gen<'a> {
             Access::Square { left, key, kind: AccessKind::Direct } => match self.prove(left) {
                 Ty::Dict(_) => (format!("({} ?? null)", self.dict_get(left, key)), P_PRIMARY),
                 Ty::Any => (format!("{}[{}]", self.wrap(left, P_POSTFIX), self.expr(key)), P_POSTFIX),
-                Ty::List(_) if self.in_check && self.prove(key) == Ty::Int => {
+                Ty::List(_) if matches!((left.kind(), key.kind()),
+                    (ExprKind::Literal(Literal::Array(items)), ExprKind::Literal(Literal::Int(i)))
+                        if *i >= 0 && (*i as usize) < items.len()) => {
+                    (format!("{}[{}]", self.wrap(left, P_POSTFIX), self.expr(key)), P_POSTFIX)
+                }
+                Ty::List(_) | Ty::TypedArray(_) | Ty::Bytes if self.range_reads.contains(&key.id().index()) => {
                     (format!("{}[{}]", self.wrap(left, P_POSTFIX), self.expr(key)), P_POSTFIX)
                 }
                 // r[impl lina.array.indices]
@@ -3768,6 +3948,11 @@ impl<'a> Gen<'a> {
                     let xs = self.expr_arg(left);
                     let k = self.expr_arg(key);
                     let ty = t.ts().unwrap_or_else(|| "any[]".into());
+                    if let ExprKind::Access(Access::Square { key: i, .. }) = key.kind()
+                        && self.dependent == Some(i.id().index())
+                    {
+                        return (format!("{xs}[$index]"), P_POSTFIX);
+                    }
                     match self.prove(key) {
                         Ty::Int if matches!(&t, Ty::TypedArray(_) | Ty::Bytes)
                             || matches!(&t, Ty::List(v) if matches!(**v, Ty::Int | Ty::Float | Ty::Bool | Ty::Str)) => {
@@ -3856,6 +4041,114 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+    }
+}
+
+// A single store back to the indexed numeric buffer cannot detach or
+// resize it. Reject calls, extra statements and computed destinations.
+fn stable_scatter<'a>(body: &'a Expr, key: &Expr, i: &Expr) -> Option<&'a Expr> {
+    let ExprKind::Block(b) = body.kind() else { return None };
+    if b.body.len() != 1 || b.yielded_expr.is_some() { return None }
+    let StmtKind::Assignment(a) = b.body[0].kind() else { return None };
+    let ExprKind::Access(Access::Square { left, key: idx, kind: AccessKind::Direct }) = a.left.kind() else { return None };
+    if left.as_ident().is_none() || idx.as_ident()?.lexeme != i.as_ident()?.lexeme { return None }
+    let mut e = &a.right;
+    while let ExprKind::Evaluation(v) = e.kind() {
+        if !matches!(v.right.kind(), ExprKind::Literal(Literal::Int(_) | Literal::Float(_))) { return None }
+        e = &v.left;
+    }
+    matches!(e.kind(), ExprKind::Access(Access::Square { key: k, .. }) if k.id() == key.id()).then_some(left)
+}
+
+// A scalar fold cannot resize a source or change the loop limit.
+fn stable_read<'a>(body: &'a Expr, index: &str, limit: &str) -> Option<(&'a Expr, &'a Expr)> {
+    let ExprKind::Block(b) = body.kind() else { return None };
+    if b.body.len() != 1 || b.yielded_expr.is_some() || limit == index { return None }
+    let StmtKind::Assignment(a) = b.body[0].kind() else { return None };
+    let dest = &a.left.as_ident()?.lexeme;
+    let ExprKind::Access(Access::Square { left, key, kind: AccessKind::Direct }) = a.right.kind() else { return None };
+    let xs = &left.as_ident()?.lexeme;
+    (xs != dest && xs != index && dest != limit && dest != index && key.as_ident()?.lexeme == index)
+        .then_some((left, key))
+}
+
+// Only lift a guard from the first unconditionally evaluated operand.
+fn first_dependent(body: &Expr) -> Option<(&Expr, &Expr, &Expr, &Expr)> {
+    let ExprKind::Block(b) = body.kind() else { return None };
+    let mut e = match b.body.first().map(|s| s.kind()) {
+        Some(StmtKind::Assignment(a)) if a.left.as_ident().is_some() || matches!(a.left.kind(),
+            ExprKind::Access(Access::Square { left, key, .. }) if left.as_ident().is_some() && key.as_ident().is_some()) => &a.right,
+        Some(StmtKind::Let(l)) => &l.right,
+        Some(StmtKind::Expr(e)) => e,
+        None => b.yielded_expr.as_ref()?,
+        _ => return None,
+    };
+    if let ExprKind::Call(c) = e.kind() {
+        if !matches!(c.left.kind(), ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Direct })
+            if left.as_ident().is_some() && right.as_ident()?.lexeme == "push") { return None }
+        e = &c.arguments.first()?.value;
+    }
+    while let ExprKind::Evaluation(v) = e.kind() { e = &v.left; }
+    let ExprKind::Access(Access::Square { left, key, kind: AccessKind::Direct }) = e.kind() else { return None };
+    let ExprKind::Access(Access::Square { left: src, key: i, kind: AccessKind::Direct }) = key.kind() else { return None };
+    left.as_ident()?;
+    src.as_ident()?;
+    i.as_ident()?;
+    Some((left, key, src, i))
+}
+
+fn length_receiver(e: &Expr) -> Option<&str> {
+    let (path, field) = match e.kind() {
+        ExprKind::Call(c) if c.arguments.is_empty() => (&c.left, "len"),
+        _ => (e, "length"),
+    };
+    let ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Direct }) = path.kind() else { return None };
+    (right.as_ident()?.lexeme == field).then_some(left.as_ident()?.lexeme.as_str())
+}
+
+// r[impl lina.array.range-read]
+// The loop condition rechecks length each trip. Follow evaluation order
+// up to the first possible effect, including calls through another alias.
+// Never carry a fact into a closure, a new binding or a nested loop.
+fn range_prefix(body: &Expr, xs: &str, index: &str, reads: &mut BTreeSet<u64>) {
+    let ExprKind::Block(b) = body.kind() else { return };
+    let mut visit = |e: &Expr| prefix_expr(e, xs, index, reads);
+    for stmt in &b.body {
+        match stmt.kind() {
+            StmtKind::Expr(e) => if !visit(e) { return },
+            StmtKind::Let(l) => { visit(&l.right); return }
+            StmtKind::Assignment(a) => {
+                if visit(&a.left) { visit(&a.right); }
+                return
+            }
+            _ => return,
+        }
+    }
+    if let Some(e) = &b.yielded_expr { visit(e); }
+}
+
+fn prefix_expr(e: &Expr, xs: &str, index: &str, reads: &mut BTreeSet<u64>) -> bool {
+    match e.kind() {
+        ExprKind::Ident(_) | ExprKind::Literal(Literal::Int(_)) => true,
+        ExprKind::Evaluation(v) => prefix_expr(&v.left, xs, index, reads) && prefix_expr(&v.right, xs, index, reads),
+        ExprKind::Grouping(g) => prefix_expr(&g.inner, xs, index, reads),
+        ExprKind::Access(Access::Square { left, key, kind: AccessKind::Direct }) if left.as_ident().is_some() => {
+            if left.as_ident().unwrap().lexeme == xs && key.as_ident().is_some_and(|i| i.lexeme == index) {
+                reads.insert(key.id().index());
+            }
+            prefix_expr(key, xs, index, reads)
+        }
+        ExprKind::Call(c) => {
+            if c.left.as_ident().is_some() || matches!(c.left.kind(),
+                ExprKind::Access(Access::Dot { left, right, .. }) if left.as_ident().is_some() && right.as_ident().is_some_and(|i| i.lexeme == "push"))
+            {
+                for a in &c.arguments {
+                    if !prefix_expr(&a.value, xs, index, reads) { break }
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
