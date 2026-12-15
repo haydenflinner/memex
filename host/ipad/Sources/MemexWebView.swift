@@ -63,7 +63,9 @@ final class Scene: UIResponder, UIWindowSceneDelegate {
   }
 }
 
-final class MemexWebView: UIViewController, WKNavigationDelegate, UIDocumentPickerDelegate {
+final class MemexWebView: UIViewController, WKNavigationDelegate, WKUIDelegate,
+  UIDocumentPickerDelegate
+{
   let server = MemexServer(root: Bundle.main.bundleURL.appendingPathComponent("dist"))
   lazy var project = ProjectFsBridge(events: server.events)
   private let pencil = PencilBridge()
@@ -82,8 +84,18 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, UIDocumentPick
       handler, contentWorld: .page, name: "memexProject")
     configuration.userContentController.addScriptMessageHandler(
       handler, contentWorld: .page, name: "ipadShare")
+    #if DEBUG
+      // A simulator check can drive the page: `simctl spawn <device> defaults
+      // write tech.vannevar.memex.ipad editorScript '<js>'`. The simulator has
+      // no taps from the command line.
+      if let script = UserDefaults.standard.string(forKey: "editorScript"), !script.isEmpty {
+        configuration.userContentController.addUserScript(
+          WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+      }
+    #endif
     web = WKWebView(frame: .zero, configuration: configuration)
     web.navigationDelegate = self
+    web.uiDelegate = self
     web.allowsBackForwardNavigationGestures = false
     web.allowsLinkPreview = false
     web.scrollView.contentInsetAdjustmentBehavior = .never
@@ -162,6 +174,21 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, UIDocumentPick
         }
       }
     }
+  }
+
+  // The editor page asks for the camera to scan a QR code or to film a
+  // page or a call. Its own main frame gets it without a second WebKit
+  // prompt; iPadOS still asks the person once, with NSCameraUsageDescription.
+  // r[impl app.join.scan-qr.camera]
+  func webView(
+    _ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+    initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+    decisionHandler: @escaping (WKPermissionDecision) -> Void
+  ) {
+    let editor =
+      frame.isMainFrame && origin.protocol == "http" && origin.host == "127.0.0.1"
+      && origin.port == server.origin?.port
+    decisionHandler(editor ? .grant : .deny)
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
