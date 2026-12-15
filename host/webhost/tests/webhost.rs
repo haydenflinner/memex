@@ -694,7 +694,8 @@ async fn dogfood_vannevar_schema_and_ejected_site() {
 
         let forms = host.send(LocalRequest::get("/forms")).await;
         assert_eq!(forms.status, 200);
-        assert!(forms.text().contains("One form. One inbox."));
+        assert!(forms.text().contains("id=\"forms-h\""));
+        assert!(forms.text().contains("action=\"/api/waitlist\""));
 
         let missing = host.send(LocalRequest::get("/does-not-exist")).await;
         assert_eq!(missing.status, 404);

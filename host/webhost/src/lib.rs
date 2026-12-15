@@ -20,6 +20,7 @@ pub mod assets;
 pub mod bridge;
 pub mod cron;
 pub mod federation;
+mod model_db;
 pub mod page_core;
 pub mod ro_mount;
 pub mod routing;
