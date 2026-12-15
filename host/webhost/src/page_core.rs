@@ -129,6 +129,11 @@ pub struct CompiledPageInfo {
 }
 
 enum Cmd {
+    Vox {
+        name: String,
+        frame: Option<(String, String, i64)>,
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
     HandleLegacy {
         req: PageRequest,
         reply: tokio::sync::oneshot::Sender<Result<PageTurn, String>>,
@@ -191,6 +196,15 @@ impl PageEngine {
 
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
+                        Cmd::Vox { name, frame, reply } => {
+                            let result = match frame {
+                                None => page.call::<String>("vox_mode", &[Arg::Str(&name)]),
+                                Some((body, prior, index)) => page.call::<String>("vox_call", &[
+                                    Arg::Str(&name), Arg::Str(&body), Arg::Str(&prior), Arg::Int(index),
+                                ]),
+                            };
+                            let _ = reply.send(result);
+                        }
                         Cmd::HandleLegacy { req, reply } => {
                             let res = run_handle_legacy(&mut page, &req);
                             let _ = reply.send(res);
@@ -281,6 +295,17 @@ impl PageEngine {
     /// Run the generated admin, `handle_admin(req_json: str) -> WebTurn`.
     pub async fn handle_admin_json(&self, req_json: String) -> Result<PageTurn, String> {
         self.call_json_entrypoint("handle_admin", req_json).await
+    }
+
+    pub(crate) async fn vox(
+        &self,
+        name: String,
+        frame: Option<(String, String, i64)>,
+    ) -> Result<String, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx.send(Cmd::Vox { name, frame, reply })
+            .map_err(|_| "VM stopped".to_owned())?;
+        rx.await.map_err(|_| "VM dropped reply".to_owned())?
     }
 
     async fn call_json_entrypoint(
