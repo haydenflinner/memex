@@ -170,7 +170,7 @@
     import { ageGradient, ageT, AGE_TICKS } from './agescale';
     import { screenInkMount, screenInkDown, screenInkMove, screenInkUp, screenInkClear } from './app/screenink';
     import { toggleMobileEdit, srcView, cardEditing, arranging } from './app/editmode';
-    import { displayColor, themeLabel, to255, fmtSize } from './app/theme';
+    import { displayColor, displayTextColor, rgbaHex, themeLabel, to255, fmtSize } from './app/theme';
     import { cmCard, trackCardEl } from './app/cardeditorlazy.gen.svelte';
     import { focusNow, focusSel, focusNaming, openCmdMenu, runCmd } from './app/cmdmenu';
     import { peekPanel, peekDrag } from './app/peek';
@@ -1136,6 +1136,7 @@
                 {@const oy = b ? (b.baseline ?? b.h - t.size * 0.25) : 0}
                 <div
                     class="liveprose pagetext"
+                    style:color={rgbaHex(displayTextColor(t.color))}
                     data-tid={t.id}
                     style:order={ui.flowRank?.get(`text:${t.id}`)}
                     style:zoom={ui.flowRank ? flowTextZoom(b?.w ?? 200, ui.flowColPx) : undefined}

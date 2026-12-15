@@ -5918,3 +5918,31 @@ while !game::quitting() {
         assert!(slot.borrow().is_some());
     }
 }
+
+// r[impl lina.array.resident]
+#[cfg(feature = "eval")]
+#[wasm_bindgen]
+pub struct ColumnVm(literate_eval::repl::ColumnVm);
+
+#[cfg(feature = "eval")]
+#[wasm_bindgen]
+impl ColumnVm {
+    #[wasm_bindgen(constructor)]
+    pub fn new(source: &str) -> Result<ColumnVm, JsError> {
+        literate_eval::repl::column_vm(source).map(ColumnVm).map_err(err)
+    }
+
+    pub fn invoke(&mut self, name: &str) -> Result<(), JsError> {
+        self.0.invoke(name).map_err(err)
+    }
+
+    pub fn snapshot(&mut self, name: &str, kind: &str) -> Result<String, JsError> {
+        let (id, length) = self.0.snapshot(name, kind).map_err(err)?;
+        Ok(serde_json::json!({"id": id.to_string(), "length": length}).to_string())
+    }
+
+    pub fn bytes(&self, id: &str) -> Result<Vec<u8>, JsError> {
+        self.0.bytes(id.parse::<u64>().map_err(err)?)
+            .map(<[u8]>::to_vec).ok_or_else(|| err("unknown column generation"))
+    }
+}
