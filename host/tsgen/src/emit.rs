@@ -1390,6 +1390,23 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Access(Access::Square { left, key, kind: AccessKind::Direct }) => {
                 match self.prove(left) {
+                    Ty::List(_) | Ty::Bytes | Ty::TypedArray(_) if matches!(self.prove(key), Ty::List(_) | Ty::TypedArray(_) | Ty::Bytes) => {
+                        let op = match a.op {
+                            AssignmentOp::Identity => "=",
+                            AssignmentOp::PlusEqual => "+=",
+                            _ => return vec![self.refuse(at, "scatter", "use = or +=")],
+                        };
+                        let positions = if matches!(self.prove(key), Ty::List(t) if *t == Ty::Bool) {
+                            "if (k.length !== x.length) throw new RangeError(); const p = k.flatMap((b: boolean, i: number) => b ? [i] : []);"
+                        } else {
+                            "const p = Array.from(k);"
+                        };
+                        let kt = self.prove(key).ts().unwrap_or_else(|| "number[]".into());
+                        let x = self.expr_arg(left);
+                        let k = self.expr_arg(key);
+                        let v = self.expr_arg(&a.right);
+                        return vec![format!("((x: any, k: {kt}, v: ArrayLike<any>) => {{ {positions} if (p.length !== v.length || p.some(i => !Number.isInteger(i) || i < 0 || i >= x.length)) throw new RangeError(); const values = Array.from(v); for (let j = 0; j < p.length; j++) x[p[j]] {op} values[j]; }})({x}, {k}, {v});")];
+                    }
                     Ty::Dict(_) | Ty::List(_) | Ty::Bytes | Ty::TypedArray(_) | Ty::Struct(_) | Ty::Any | Ty::Json | Ty::Unknown | Ty::Opt(_) => {
                         format!("{}[{}]", self.wrap(left, P_POSTFIX), self.expr(key))
                     }
@@ -3350,6 +3367,11 @@ impl<'a> Gen<'a> {
                     let idx = self.expr(&args[0].value);
                     return (format!("({r}[{idx}] ?? null)"), P_PRIMARY);
                 }
+                ("where", 0) if elem == Some(Ty::Bool) => return (format!("{r}.flatMap((b, i) => b ? [i] : [])"), P_POSTFIX),
+                ("replicate", 1) => {
+                    let counts = self.expr_arg(&args[0].value);
+                    return (format!("(<T,>(x: T[], c: number[]) => {{ if (x.length !== c.length) throw new RangeError(); return x.flatMap((v,i) => Array<T>(c[i]).fill(v)); }})({r}, {counts})"), P_POSTFIX);
+                }
                 ("pop", 0) => return (format!("({r}.pop() ?? null)"), P_PRIMARY),
                 ("shift", 0) => return (format!("({r}.shift() ?? null)"), P_PRIMARY),
                 ("unshift", 1) => return (format!("{r}.unshift({})", self.expr(&args[0].value)), P_POSTFIX),
@@ -3660,7 +3682,31 @@ impl<'a> Gen<'a> {
                 Ty::List(_) if self.in_check && self.prove(key) == Ty::Int => {
                     (format!("{}[{}]", self.wrap(left, P_POSTFIX), self.expr(key)), P_POSTFIX)
                 }
-                Ty::List(_) => (self.refuse(at, "list index", "out of range it faults in Nina and reads undefined in TypeScript; use `.get(i)` or index in a check only"), P_POSTFIX),
+                // r[impl lina.array.indices]
+                t @ (Ty::List(_) | Ty::TypedArray(_) | Ty::Bytes) => {
+                    let xs = self.expr_arg(left);
+                    let k = self.expr_arg(key);
+                    let ty = t.ts().unwrap_or_else(|| "any[]".into());
+                    match self.prove(key) {
+                        Ty::Int if matches!(&t, Ty::TypedArray(_) | Ty::Bytes)
+                            || matches!(&t, Ty::List(v) if matches!(**v, Ty::Int | Ty::Float | Ty::Bool | Ty::Str)) => {
+                            // No valid lane here is null or undefined. The common
+                            // path is one native load, with a cold bounds trap.
+                            (format!("(({xs})[{k}] ?? (() => {{ throw new RangeError(); }})())"), P_PRIMARY)
+                        }
+                        Ty::Int => (format!("((x: {ty}, i: number) => {{ if (!Number.isInteger(i) || i < 0 || i >= x.length) throw new RangeError(); return x[i]; }})({xs}, {k})"), P_POSTFIX),
+                        Ty::List(inner) if *inner == Ty::Bool => (format!("((x: {ty}, k: boolean[]) => {{ if (x.length !== k.length) throw new RangeError(); return x.filter((_, i) => k[i]); }})({xs}, {k})"), P_POSTFIX),
+                        Ty::List(_) | Ty::Bytes | Ty::TypedArray(_) => {
+                            let alloc = match t {
+                                Ty::TypedArray(name) => format!("new {name}(k.length)"),
+                                Ty::Bytes => "new Uint8Array(k.length)".into(),
+                                _ => "new Array<typeof x[number]>(k.length)".into(),
+                            };
+                            (format!("((x: {ty}, k: ArrayLike<number>) => {{ const y = {alloc}; for (let j = 0; j < k.length; j++) {{ const i = k[j]; if (!Number.isInteger(i) || i < 0 || i >= x.length) throw new RangeError(); y[j] = x[i]; }} return y; }})({xs}, {k})"), P_POSTFIX)
+                        }
+                        _ => (self.refuse(at, "list index", "use an integer, indices or a mask"), P_POSTFIX),
+                    }
+                }
                 _ => (self.refuse(at, "index", "the declared types do not prove whether this is a list or a dict"), P_POSTFIX),
             },
             Access::DoubleColon { left, right } => {
