@@ -1358,6 +1358,11 @@ fn agg_chess(games: [u32], counts: [u32], n_games: u32, min_elo: u32, stride: u3
     if total_ply_b > 0 { atomic_add(counts, 4, total_ply_b); }
 }
 "#;
+        let indices = lower_lina_to_shokado(include_str!("../tests/indices.lina"), "indices.lina");
+        assert!(indices.ok, "index kernel diagnostics: {:?}", indices.diagnostics);
+        let index_shader = &indices.entries[0].wgsl;
+        assert!(index_shader.contains("@compute"), "index shader: {index_shader}");
+        eprintln!("Index kernel WGSL\n{index_shader}");
         let res = lower_lina_to_shokado(mimas_src, "chess.lina");
         assert!(res.ok, "lowering diagnostics: {:?}\nIR:\n{}", res.diagnostics, res.ir);
         assert!(!res.ir.is_empty(), "expected non-empty Shokado IR dump");

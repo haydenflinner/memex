@@ -261,7 +261,7 @@ impl ScalarTy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParamKind {
     Scalar(ScalarTy),
-    Storage(ScalarTy),
+    Storage(ScalarTy, u32),
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +281,32 @@ struct LocalSlot {
 struct StorageBinding {
     global_id: i32,
     elem_ty: ScalarTy,
+    bits: u32,
+}
+
+impl StorageBinding {
+    // r[impl lina.array.packed]
+    // Narrow columns occupy little-endian lanes of a u32 storage word.
+    fn read(&self, irb: *mut SkdIrb, index: SkdIrbVal) -> SkdIrbVal {
+        let constant = |x| unsafe { skd_irb_const_u32(irb, x) };
+        let binary = |op, a, b| unsafe { skd_irb_binary(irb, op, SKD_IRB_U32, SKD_IRB_U32, a, b) };
+        let word = if self.bits == 32 {
+            index
+        } else {
+            binary(SKD_IRB_OP_SHR, index, constant((32 / self.bits).trailing_zeros()))
+        };
+        let value = unsafe {
+            let ptr = skd_irb_storage_elem_ptr(irb, self.global_id, word, self.elem_ty.tag());
+            skd_irb_load(irb, ptr, self.elem_ty.tag())
+        };
+        if self.bits == 32 {
+            return value;
+        }
+        let pos = binary(SKD_IRB_OP_BAND, index, constant(32 / self.bits - 1));
+        let shift = binary(SKD_IRB_OP_MUL, pos, constant(self.bits));
+        let lane = binary(SKD_IRB_OP_SHR, value, shift);
+        binary(SKD_IRB_OP_BAND, lane, constant((1 << self.bits) - 1))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -316,7 +342,11 @@ fn parse_scalar_ann(ann: &Annotation) -> Result<ScalarTy, String> {
 
 fn parse_param_ann(ann: &Annotation) -> Result<ParamKind, String> {
     match ann {
-        Annotation::Array(inner, _) => Ok(ParamKind::Storage(parse_scalar_ann(inner)?)),
+        Annotation::Array(inner, _) => match inner.as_ref() {
+            Annotation::Ty(name) if name.lexeme == "u8" => Ok(ParamKind::Storage(ScalarTy::U32, 8)),
+            Annotation::Ty(name) if name.lexeme == "u16" => Ok(ParamKind::Storage(ScalarTy::U32, 16)),
+            _ => Ok(ParamKind::Storage(parse_scalar_ann(inner)?, 32)),
+        },
         Annotation::Inout(_, inner) => parse_param_ann(inner),
         other => Ok(ParamKind::Scalar(parse_scalar_ann(other)?)),
     }
@@ -361,6 +391,7 @@ struct Lowerer {
     fns: HashMap<String, FnSig>,
     scopes: Vec<HashMap<String, LocalSlot>>,
     storage_params: HashMap<String, StorageBinding>,
+    lifted_lane: Option<SkdIrbVal>,
     uniform_params: HashMap<String, UniformField>,
     current_ret_ty: ScalarTy,
     terminated: bool,
@@ -374,6 +405,7 @@ impl Lowerer {
             fns: HashMap::new(),
             scopes: Vec::new(),
             storage_params: HashMap::new(),
+            lifted_lane: None,
             uniform_params: HashMap::new(),
             current_ret_ty: ScalarTy::Void,
             terminated: false,
@@ -596,7 +628,7 @@ impl Lowerer {
                 .as_ref()
                 .ok_or_else(|| format!("kernel `{fname}` parameter `{pname}` needs a type annotation"))?;
             match parse_param_ann(ann)? {
-                ParamKind::Storage(elem_ty) => {
+                ParamKind::Storage(elem_ty, bits) => {
                     let b = *next_binding;
                     *next_binding += 1;
                     let gid = unsafe {
@@ -612,7 +644,7 @@ impl Lowerer {
                         return Err(format!("failed to bind storage buffer `{pname}`"));
                     }
                     self.storage_params
-                        .insert(pname, StorageBinding { global_id: gid, elem_ty });
+                        .insert(pname, StorageBinding { global_id: gid, elem_ty, bits });
                 }
                 ParamKind::Scalar(sty) => {
                     uniform_fields.push((pname, sty));
@@ -760,6 +792,7 @@ impl Lowerer {
                             .get(bname)
                             .cloned()
                             .ok_or_else(|| format!("unknown storage buffer `{bname}`"))?;
+                        if sb.bits != 32 { return Err("packed storage columns are read-only".into()); }
                         let (idx_v, idx_t) = self.lower_expr(key, Some(ScalarTy::U32))?;
                         let idx_u32 = self.convert(idx_v, idx_t, ScalarTy::U32)?;
                         let ptr = unsafe {
@@ -870,9 +903,22 @@ impl Lowerer {
                     };
                     return Ok((v, uf.ty));
                 }
+                if let (Some(lane), Some(sb)) = (self.lifted_lane, self.storage_params.get(&id.lexeme)) {
+                    return Ok((sb.read(self.irb,lane), sb.elem_ty));
+                }
                 Err(format!("unknown identifier `{}` in Shokado IR lowering", id.lexeme))
             }
 
+            // r[impl lina.array.lift]
+            // f(g(buffer))[lane] passes only scalars to the helper calls.
+            ExprKind::Access(Access::Square { left, key, .. }) if matches!(left.kind(), ExprKind::Call(_)) => {
+                let (index, ty) = self.lower_expr(key, Some(ScalarTy::U32))?;
+                let lane = self.convert(index, ty, ScalarTy::U32)?;
+                let previous = self.lifted_lane.replace(lane);
+                let result = self.lower_expr(left, expected);
+                self.lifted_lane = previous;
+                result
+            }
             ExprKind::Access(Access::Square { left, key, .. }) => {
                 let bname = left
                     .as_ident()
@@ -886,11 +932,7 @@ impl Lowerer {
                     .ok_or_else(|| format!("unknown storage buffer `{bname}`"))?;
                 let (idx_v, idx_t) = self.lower_expr(key, Some(ScalarTy::U32))?;
                 let idx_u32 = self.convert(idx_v, idx_t, ScalarTy::U32)?;
-                let ptr = unsafe {
-                    skd_irb_storage_elem_ptr(self.irb, sb.global_id, idx_u32, sb.elem_ty.tag())
-                };
-                let v = unsafe { skd_irb_load(self.irb, ptr, sb.elem_ty.tag()) };
-                Ok((v, sb.elem_ty))
+                Ok((sb.read(self.irb,idx_u32), sb.elem_ty))
             }
 
             ExprKind::Unary(u) => {
@@ -1308,7 +1350,7 @@ impl Lowerer {
                     .get(bname)
                     .cloned()
                     .ok_or_else(|| format!("atomic_add: unknown storage buffer `{bname}`"))?;
-                if sb.elem_ty != ScalarTy::U32 {
+                if sb.elem_ty != ScalarTy::U32 || sb.bits != 32 {
                     return Err("atomic_add currently requires a [u32] storage buffer".into());
                 }
                 let (idx_v, idx_t) =
