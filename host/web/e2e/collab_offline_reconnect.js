@@ -23,6 +23,17 @@ const js = JSON.stringify;
 const net = await startCollab();
 const PAGE = 'or-room';
 const hasCard = (d, id) => d.eval(`__lit.doc.cards().some((c) => c.id === ${js(id)})`);
+// The title the header shows: the field when the page is editable, the
+// plain label while it is read-only (after an offline reload the page is
+// read-only until the room's roster loads). The header can draw a frame
+// after the doc opens, so wait a short time for `want`, then report what
+// is shown and in which element.
+const SHOWN_TITLE = `(() => { const i = document.querySelector('.db-title'); if (i) return { el: 'field', title: i.value };` +
+    ` const s = document.querySelector('.db-title-static'); return s ? { el: 'label', title: s.textContent.trim() } : { el: 'none', title: null }; })()`;
+const shownTitle = async (d, want) => {
+    await d.waitFor(`${SHOWN_TITLE}.title === ${js(want)}`, { timeout: 5000, label: 'header shows the title' }).catch(() => {});
+    return d.eval(SHOWN_TITLE);
+};
 
 try {
     const [A, B] = await net.people(['alice', 'bob']);
@@ -72,7 +83,8 @@ try {
     });
     await B.eval(`__lit.mode = 'edit'`);
     check('after an offline reload bob\'s page is exactly as he left it', (await fingerprint(B)) === bobBefore);
-    check('his offline title is kept', (await B.eval(`document.querySelector('.db-title')?.value ?? null`)) === 'Bob Offline Notes');
+    const bobTitle = await shownTitle(B, 'Bob Offline Notes');
+    check('his offline title is kept', bobTitle.title === 'Bob Offline Notes', bobTitle);
     const bobOff = JSON.parse(await identity(B));
     check('his handle is still bob with no network', bobOff.handle === 'bob', bobOff);
     check('his person and presence name are unchanged', bobOff.person === bobWho.person && bobOff.name === bobWho.name, { before: bobWho, after: bobOff });
@@ -89,7 +101,8 @@ try {
     check('every edit from both sides is in the shared card exactly once', want.every((s) => t.split(s).length === 2), t);
     check('both new cards are on both sides', fp.cards.some((c) => c[0] === fromA) && fp.cards.some((c) => c[0] === fromB));
     await A.waitFor(`__lit.doc.page.metaGet('title') === 'Bob Offline Notes'`, { timeout: 30000, label: 'alice gets bob\'s title' });
-    check('bob\'s offline title reaches alice', (await A.eval(`document.querySelector('.db-title')?.value ?? null`)) === 'Bob Offline Notes');
+    const aliceTitle = await shownTitle(A, 'Bob Offline Notes');
+    check('bob\'s offline title reaches alice', aliceTitle.title === 'Bob Offline Notes', aliceTitle);
 
     // ── after relinking, the keeper's answer keeps the handle ──
     await B.eval(`__lit.network().refreshMe()`, true);
