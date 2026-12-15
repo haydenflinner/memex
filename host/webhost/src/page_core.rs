@@ -20,6 +20,12 @@ pub const VANNEVAR_SITE_MIMAS: &str = include_str!("../pages/vannevar-site.lina"
 /// Bundled val.town-style instadeploy demo page exercising all wired Laravel pillars.
 pub const FULL_PLATFORM_DEMO_MIMAS: &str = include_str!("../pages/full-platform-demo.lina");
 
+/// The schema IR kit (`use "schema-kit";`), the same file the browser runs.
+pub const SCHEMA_KIT_LINA: &str = include_str!("../../web/lessons/schema-kit.lina");
+
+/// The form rule kit (`use "form-kit";`), the same file the browser admin runs.
+pub const FORM_KIT_LINA: &str = include_str!("../../web/lessons/form-kit.lina");
+
 /// Default VM op budget per HTTP/job/cron/WS turn so a bad edit cannot wedge the server.
 pub const DEFAULT_CALL_BUDGET: u64 = 4_000_000;
 
@@ -39,6 +45,12 @@ pub struct PageCapabilities {
     pub has_handle_job: bool,
     pub has_handle_cron: bool,
     pub has_handle_ws: bool,
+    /// `handle_middleware(mw_json: str) -> WebTurn`: the page's handler for
+    /// route middleware tags the host does not know (`role:admin`).
+    pub has_handle_middleware: bool,
+    /// `handle_admin(req_json: str) -> WebTurn`: the generated admin and
+    /// its form checks (`web-kit` defines it).
+    pub has_handle_admin: bool,
 }
 
 /// Plain-value legacy HTTP request snapshot handed into a mounted Nina page's `handle(...)`.
@@ -260,6 +272,17 @@ impl PageEngine {
         self.call_json_entrypoint("handle_ws", ws_json).await
     }
 
+    /// Run `handle_middleware(mw_json: str) -> WebTurn` for a custom route
+    /// tag. `pass()` (status 0) lets the request through.
+    pub async fn handle_middleware_json(&self, mw_json: String) -> Result<PageTurn, String> {
+        self.call_json_entrypoint("handle_middleware", mw_json).await
+    }
+
+    /// Run the generated admin, `handle_admin(req_json: str) -> WebTurn`.
+    pub async fn handle_admin_json(&self, req_json: String) -> Result<PageTurn, String> {
+        self.call_json_entrypoint("handle_admin", req_json).await
+    }
+
     async fn call_json_entrypoint(
         &self,
         entrypoint: &'static str,
@@ -312,11 +335,20 @@ impl PageEngine {
     }
 }
 
+/// The source of a kit the host builds into every page: `web-kit`,
+/// `schema-kit` or `form-kit`. Pass it to `splice_includes` to check a page
+/// the way the host compiles it.
+pub fn kit_source(name: &str) -> Option<String> {
+    default_includes().remove(name)
+}
+
 fn default_includes() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     map.insert("web-kit".to_owned(), WEB_KIT_MIMAS.to_owned());
-    map.insert("schema-kit".to_owned(), include_str!("../../web/lessons/schema-kit.lina").to_owned());
-    map.insert("form-kit".to_owned(), include_str!("../../web/lessons/form-kit.lina").to_owned());
+    // r[impl forms.one-source]
+    // The same files the browser admin runs: one rule source.
+    map.insert("schema-kit".to_owned(), SCHEMA_KIT_LINA.to_owned());
+    map.insert("form-kit".to_owned(), FORM_KIT_LINA.to_owned());
     map
 }
 
@@ -353,6 +385,19 @@ fn compile_and_probe(
     let has_handle_job = probe_fn_exists(&mut page, "handle_job");
     let has_handle_cron = probe_fn_exists(&mut page, "handle_cron");
     let has_handle_ws = probe_fn_exists(&mut page, "handle_ws");
+    let has_handle_middleware = probe_fn_exists(&mut page, "handle_middleware");
+    let has_handle_admin = probe_fn_exists(&mut page, "handle_admin");
+
+    // r[impl webhost.middleware.fail-closed]
+    // A tag the host does not know needs the page's own handler. Without
+    // one the page does not mount, so a typo cannot open a route.
+    if !has_handle_middleware {
+        if let Some((at, tag)) = manifest.custom_middleware().into_iter().next() {
+            return Err(format!(
+                "{at} uses middleware `{tag}`, which the host does not know, and the page has no handle_middleware(mw_json: str) -> WebTurn"
+            ));
+        }
+    }
 
     let info = CompiledPageInfo {
         hash: source_hash(source),
@@ -363,6 +408,8 @@ fn compile_and_probe(
             has_handle_job,
             has_handle_cron,
             has_handle_ws,
+            has_handle_middleware,
+            has_handle_admin,
         },
     };
     Ok((page, info))

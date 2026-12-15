@@ -171,6 +171,11 @@ pub struct WebHostConfig {
     /// Queue job visibility/lease duration in milliseconds before a crashed worker's
     /// claimed job becomes eligible for atomic reclaim (default: `30_000` = 30s).
     pub queue_lease_ms: u64,
+    /// The account secret that signs admin keycards (`vcap_1...`). With
+    /// `None` the generated admin at `/_admin` is off and answers 404.
+    pub admin_keycard_secret: Option<String>,
+    /// Keycard ids the owner revoked; a chain naming one is refused.
+    pub admin_revoked: Vec<String>,
 }
 
 impl Default for WebHostConfig {
@@ -198,6 +203,8 @@ impl Default for WebHostConfig {
             max_sse_channels: DEFAULT_MAX_SSE_CHANNELS,
             session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
             queue_lease_ms: DEFAULT_QUEUE_LEASE_MS,
+            admin_keycard_secret: None,
+            admin_revoked: Vec::new(),
         }
     }
 }
@@ -758,6 +765,8 @@ struct HostState {
     app_url: String,
     session_ttl_secs: u64,
     queue_lease_ms: u64,
+    admin_secret: Option<String>,
+    admin_revoked: std::collections::BTreeSet<String>,
 }
 
 /// Durable Laravel Queue job dispatched when a Nina page emits `eff_enqueue(...)`.
@@ -1005,6 +1014,8 @@ impl WebHost {
             app_url: app_url_for_state,
             session_ttl_secs: cfg.session_ttl_secs.max(1),
             queue_lease_ms: cfg.queue_lease_ms.max(50),
+            admin_secret: cfg.admin_keycard_secret.clone().filter(|s| !s.is_empty()),
+            admin_revoked: cfg.admin_revoked.iter().cloned().collect(),
         };
 
         let captured_mail = Arc::new(Mutex::new(Vec::<CapturedEmail>::new()));
@@ -2611,6 +2622,10 @@ async fn dispatch_request(MaybeWs(ws_upgrade): MaybeWs, request: Request) -> Res
     let client_ip = resolve_client_ip(&state, raw_peer_ip, &request);
     let is_https = is_request_https(&state, raw_peer_ip, &request);
 
+    if path == "/_admin" || path.starts_with("/_admin/") {
+        return dispatch_admin_request(&state, &request, &method, &path, &query, &client_ip).await;
+    }
+
     let page_info = state
         .page_info
         .read()
@@ -2629,6 +2644,7 @@ async fn dispatch_request(MaybeWs(ws_upgrade): MaybeWs, request: Request) -> Res
         let (session, _, _) = load_session_and_cookies(&state, &request).await;
         let mut mw_headers = Vec::new();
         if let Some(rej) = enforce_middleware(
+            &state,
             &ws_route.middleware,
             &ws_route.path,
             &method,
@@ -2667,6 +2683,7 @@ async fn dispatch_request(MaybeWs(ws_upgrade): MaybeWs, request: Request) -> Res
             let (session, _, _) = load_session_and_cookies(&state, &request).await;
             let mut mw_headers = Vec::new();
             if let Some(rej) = enforce_middleware(
+                &state,
                 &sse_route.middleware,
                 &sse_route.path,
                 &method,
@@ -2788,8 +2805,60 @@ async fn dispatch_request(MaybeWs(ws_upgrade): MaybeWs, request: Request) -> Res
     build_http_response(final_resp, &extra_headers, &extra_cookies)
 }
 
+/// A middleware tag the host does not know, such as `role:admin`. The page's
+/// `handle_middleware(mw_json)` decides: `pass()` lets the request through,
+/// any other response goes back to the client. With no handler, or when the
+/// handler fails, the request gets 403 (fail closed).
+async fn run_custom_middleware(
+    state: &HostState,
+    tag: &str,
+    pattern: &str,
+    method: &str,
+    request: &Request,
+    session: &SessionState,
+) -> Option<Response> {
+    let deny = |why: &str| {
+        Some(
+            Response::new(serde_json::json!({ "error": why }).to_string())
+                .with_status(StatusCode::FORBIDDEN)
+                .with_header("content-type", "application/json; charset=utf-8"),
+        )
+    };
+    let has_handler = state
+        .page_info
+        .read()
+        .map(|g| g.capabilities.has_handle_middleware)
+        .unwrap_or(false);
+    if !has_handler {
+        return deny(&format!("route middleware `{tag}` has no handler"));
+    }
+    let mw_json = serde_json::json!({
+        "tag": tag,
+        "route": pattern,
+        "method": method,
+        "path": request.path(),
+        "session": {
+            "user_id": session.user_id,
+            "role": session.role,
+        },
+    })
+    .to_string();
+    match state.engine.handle_middleware_json(mw_json).await {
+        Ok(turn) if turn.resp.status == 0 => None,
+        Ok(turn) if turn.resp.status == STATUS_NEED_HOST => {
+            deny(&format!("route middleware `{tag}` asked for host work, which middleware cannot do"))
+        }
+        Ok(turn) => Some(build_http_response(turn.resp, &[], &[])),
+        Err(err) => {
+            tracing::error!(error = %err, tag, "handle_middleware failed");
+            deny(&format!("route middleware `{tag}` failed"))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn enforce_middleware(
+    state: &HostState,
     middleware: &[String],
     pattern: &str,
     method: &str,
@@ -2896,7 +2965,14 @@ async fn enforce_middleware(
                     }
                 }
             }
-            MiddlewareTag::Custom(_) => {}
+            // r[impl webhost.middleware.fail-closed]
+            // A tag the host does not know goes to the page's own
+            // `handle_middleware`. Without one the request fails closed.
+            MiddlewareTag::Custom(tag) => {
+                if let Some(rej) = run_custom_middleware(state, &tag, pattern, method, request, session).await {
+                    return Some(rej);
+                }
+            }
         }
     }
     None
@@ -3161,6 +3237,7 @@ async fn dispatch_v2_request(
 
     // 3. Enforce declarative middleware tags (`throttle`, `auth`, `guest`, `csrf`).
     if let Some(rej) = enforce_middleware(
+        state,
         &middleware,
         &pattern,
         method,
@@ -3307,6 +3384,214 @@ async fn dispatch_v2_request(
     }
 
     build_http_response(final_resp, &extra_headers, &extra_cookies)
+}
+
+fn admin_json(status: StatusCode, body: serde_json::Value) -> Response {
+    Response::new(body.to_string())
+        .with_status(status)
+        .with_header("content-type", "application/json; charset=utf-8")
+        .with_header("cache-control", "no-store")
+}
+
+/// `CREATE TABLE` text of each table a read-only mount lets the admin
+/// read: the allowlist, or every user table when the list is empty.
+fn mount_schema_sql(cfg: &RoMountConfig) -> String {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&cfg.path, flags) else {
+        return String::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL",
+    ) else {
+        return String::new();
+    };
+    let allowed: Vec<String> = cfg.allowed_tables.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+    let mut out = String::new();
+    if let Ok(rows) = rows {
+        for (name, sql) in rows.flatten() {
+            if allowed.is_empty() || allowed.contains(&name.to_ascii_lowercase()) {
+                out.push_str(&sql);
+                out.push_str(";\n");
+            }
+        }
+    }
+    out
+}
+
+// r[impl admin.server]
+/// The generated admin: `/_admin` lists the tables, and
+/// `/_admin/<db>/<table>[/<key>|/check|/delete]` lists, checks, adds,
+/// changes and deletes rows. A keycard (`Authorization: Bearer vcap_1...`)
+/// signed with the host's admin secret gates each call by its powers on
+/// `sqlite:<db>:<table>`: GET and check need read, add needs append,
+/// change and delete need edit. The rows and rules live in `web-kit`'s
+/// `handle_admin`, which checks each row with `form-kit`.
+async fn dispatch_admin_request(
+    state: &HostState,
+    request: &Request,
+    method: &str,
+    path: &str,
+    query: &str,
+    client_ip: &str,
+) -> Response {
+    use literate_seal::keycard;
+    let Some(secret) = state.admin_secret.clone() else {
+        return Response::new("Not found.\n").with_status(StatusCode::NOT_FOUND);
+    };
+    // A bounded rate per client IP slows guessing at tokens.
+    let limit = Limit::per(240, 60_i64.seconds());
+    if let Ok(Err(_)) = rate_limit::attempt(&format!("admin:{client_ip}"), limit).await {
+        return admin_json(StatusCode::TOO_MANY_REQUESTS, serde_json::json!({ "error": "Too many admin requests. Wait a minute." }));
+    }
+    let token = request
+        .header("authorization")
+        .and_then(|h| h.strip_prefix("Bearer ").map(|t| t.trim().to_owned()))
+        .unwrap_or_default();
+    if token.is_empty() {
+        return admin_json(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": "The admin needs a keycard: Authorization: Bearer vcap_1..." }));
+    }
+    let k = match keycard::verify(&token, &secret, &state.admin_revoked, unix_ms() as u64) {
+        Ok(k) => k,
+        Err(e) => return admin_json(StatusCode::UNAUTHORIZED, serde_json::json!({ "error": format!("keycard refused: {}", e.0) })),
+    };
+    if !k.guards().is_empty() {
+        return admin_json(StatusCode::FORBIDDEN, serde_json::json!({ "error": "This keycard has a guard, and the admin cannot run guards. Mint one without a guard." }));
+    }
+
+    let page_info = state.page_info.read().map(|g| g.clone()).unwrap_or_else(|_| CompiledPageInfo {
+        hash: String::new(),
+        manifest: PageManifest::default(),
+        capabilities: Default::default(),
+    });
+    if !page_info.capabilities.has_handle_admin {
+        return Response::new("Not found.\n").with_status(StatusCode::NOT_FOUND);
+    }
+    let app_db = if page_info.manifest.app_name.is_empty() { "app".to_owned() } else { page_info.manifest.app_name.clone() };
+    let mounts: Vec<RoMountConfig> = state.ro_mounts.read().map(|m| m.values().cloned().collect()).unwrap_or_default();
+
+    // The route: which table, which action, which keycard power.
+    let parts: Vec<&str> = path.trim_start_matches("/_admin").split('/').filter(|p| !p.is_empty()).collect();
+    let (op, db_name, table, key, power) = match (method, parts.as_slice()) {
+        ("GET", []) => ("tables", String::new(), String::new(), String::new(), "read"),
+        ("GET", [db, t]) => ("list", db.to_string(), t.to_string(), String::new(), "read"),
+        ("POST", [db, t]) => ("create", db.to_string(), t.to_string(), String::new(), "append"),
+        ("POST", [db, t, "check"]) => ("check", db.to_string(), t.to_string(), String::new(), "read"),
+        ("POST", [db, t, "delete"]) => ("bulk_delete", db.to_string(), t.to_string(), String::new(), "edit"),
+        ("PUT" | "PATCH", [db, t, key]) => ("update", db.to_string(), t.to_string(), pct_decode(key), "edit"),
+        ("DELETE", [db, t, key]) => ("delete", db.to_string(), t.to_string(), pct_decode(key), "edit"),
+        _ => return admin_json(StatusCode::NOT_FOUND, serde_json::json!({ "error": "No such admin action." })),
+    };
+    let mount_names: Vec<&str> = mounts.iter().map(|m| m.name.as_str()).collect();
+    if op != "tables" {
+        if db_name != app_db && !mount_names.contains(&db_name.as_str()) {
+            return admin_json(StatusCode::NOT_FOUND, serde_json::json!({ "error": "No such database." }));
+        }
+        // r[impl admin.keycard-scope]
+        // r[impl admin.powers]
+        let target = format!("sqlite:{db_name}:{table}");
+        if !keycard::allows(&k, power, &target) {
+            return admin_json(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": format!("This keycard does not give {power} on {target}.") }),
+            );
+        }
+        if power != "read" && db_name != app_db {
+            // r[impl admin.mounts]
+            return admin_json(StatusCode::FORBIDDEN, serde_json::json!({ "error": "This mounted SQLite file is read-only." }));
+        }
+    }
+    // For the table list: per database, "*" or the tables the keycard reads.
+    let mut readable = serde_json::Map::new();
+    for db in std::iter::once(app_db.as_str()).chain(mount_names.iter().copied()) {
+        match k.sqlite_tables(db) {
+            Ok(None) => {
+                readable.insert(db.to_owned(), serde_json::json!("*"));
+            }
+            Ok(Some(ts)) => {
+                readable.insert(db.to_owned(), serde_json::json!(ts.into_iter().collect::<Vec<_>>()));
+            }
+            Err(_) => {}
+        }
+    }
+    let schema_sql: String = page_info.manifest.migrations.iter().map(|m| format!("{};\n", m.sql)).collect();
+    let mount_json: Vec<serde_json::Value> = {
+        let cfgs = mounts.clone();
+        let schemas = tokio::task::spawn_blocking(move || {
+            cfgs.iter().map(|c| (c.name.clone(), mount_schema_sql(c))).collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        schemas.into_iter().map(|(name, sql)| serde_json::json!({ "name": name, "schema_sql": sql })).collect()
+    };
+    let raw_body = request.content().and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default().to_owned();
+    let query_map: BTreeMap<String, String> = form_urlencoded_parse(query.as_bytes()).into_iter().collect();
+
+    let mut resume_state = String::new();
+    let mut results = serde_json::Map::new();
+    let mut session = SessionState::default();
+    let mut session_dirty = false;
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    let mut extra_cookies: Vec<String> = Vec::new();
+    for step in 0..MAX_HOST_ROUNDS {
+        let payload = serde_json::json!({
+            "method": method,
+            "path": path,
+            "query_map": query_map,
+            "body": raw_body,
+            "step": step,
+            "state": resume_state,
+            "results": results,
+            "admin": {
+                "op": op,
+                "db": app_db,
+                "db_name": db_name,
+                "table": table,
+                "key": key,
+                "schema_sql": schema_sql,
+                "mounts": mount_json,
+                "readable": readable,
+            },
+        });
+        let turn = match state.engine.handle_admin_json(payload.to_string()).await {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::error!(error = %err, path = %path, "handle_admin failed");
+                return admin_json(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({ "error": "The admin failed." }));
+            }
+        };
+        if turn.resp.status != STATUS_NEED_HOST {
+            return build_http_response(turn.resp, &[("cache-control".to_owned(), "no-store".to_owned())], &[]);
+        }
+        resume_state = turn.resp.body;
+        results.clear();
+        for eff in turn.effects {
+            // The admin reads and writes rows, nothing else.
+            if !matches!(eff.kind.as_str(), "db_query" | "db_exec" | "mount_query") {
+                continue;
+            }
+            if eff.kind == "db_exec" && power == "read" {
+                continue;
+            }
+            let handle = eff.a.clone();
+            let outcome = execute_effect_or_op(
+                state,
+                client_ip,
+                &mut session,
+                &mut session_dirty,
+                &mut extra_headers,
+                &mut extra_cookies,
+                eff,
+            )
+            .await;
+            if let Some(val) = outcome.op_result {
+                if !handle.is_empty() {
+                    results.insert(handle, val);
+                }
+            }
+        }
+    }
+    admin_json(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({ "error": "The admin ran out of query rounds." }))
 }
 
 fn serve_static_or_404(state: &HostState, method: &str, path: &str) -> Response {

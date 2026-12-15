@@ -1103,9 +1103,7 @@ async fn phase3_db_queue_retry_dead_letter_cron_cache_storage_auth_and_rich_mail
 #[tokio::test]
 async fn phase4_full_platform_demo_page_end_to_end() {
     // 1. Static Mimas checks on `full-platform-demo.mimas` pass with 0 errors and 0 warnings.
-    let spliced = literate_eval::splice_includes(webhost::FULL_PLATFORM_DEMO_MIMAS, |name| {
-        (name == "web-kit").then(|| webhost::WEB_KIT_MIMAS.to_owned())
-    })
+    let spliced = literate_eval::splice_includes(webhost::FULL_PLATFORM_DEMO_MIMAS, webhost::kit_source)
     .expect("splice web-kit into full-platform-demo");
     let report = literate_eval::run_source(&spliced);
     assert!(

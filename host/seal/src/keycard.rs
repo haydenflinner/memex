@@ -282,9 +282,9 @@ pub fn check_grant(g: &Grant) -> Result<(), KeycardError> {
     if powers != g.powers {
         return err("powers are not canonical");
     }
-    if scope_kind(&g.scope) == "sqlite" && powers != "read" {
-        return err("mounted SQLite is read-only: a sqlite key carries read only");
-    }
+    // r[impl admin.keycard-scope]
+    // A sqlite key may carry append or edit: a server's own tables take
+    // writes. A read-only mount refuses them, whatever the key says.
     let fx = norm_fx(&g.fx)?;
     if fx != g.fx {
         return err("effects are not canonical");
@@ -783,5 +783,25 @@ mod tests {
         assert_eq!(sql.sqlite_tables("analytics").unwrap(), Some(["orders".to_string()].into()));
         assert!(sql.sqlite_tables("other").is_err());
         assert!(page.sqlite_tables("analytics").is_err());
+    }
+
+    // r[verify admin.keycard-scope]
+    // A sqlite key may carry edit for a server's own tables. It still
+    // opens only the tables it names.
+    #[test]
+    fn a_sqlite_key_may_edit_its_tables() {
+        let g = grant("k_db", "", "sqlite:shop:orders,customers", "read,append,edit", false, "24h", NOW + 86_400_000);
+        check_grant(&g).unwrap();
+        let tok = mint(SECRET, &g).unwrap();
+        let k = verify(&tok, SECRET, &none(), NOW).unwrap();
+        assert!(allows(&k, "edit", "sqlite:shop:orders"));
+        assert!(allows(&k, "append", "sqlite:shop:customers"));
+        assert!(!allows(&k, "edit", "sqlite:shop:payroll"));
+        assert!(!allows(&k, "edit", "sqlite:other:orders"));
+        let reader = mint(SECRET, &grant("k_r", "", "sqlite:shop:*", "read", false, "24h", NOW + 86_400_000)).unwrap();
+        let r = verify(&reader, SECRET, &none(), NOW).unwrap();
+        assert!(allows(&r, "read", "sqlite:shop:payroll"));
+        assert!(!allows(&r, "edit", "sqlite:shop:payroll"));
+        assert!(!allows(&r, "append", "sqlite:shop:payroll"));
     }
 }

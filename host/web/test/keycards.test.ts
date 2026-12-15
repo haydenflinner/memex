@@ -88,7 +88,7 @@ const lab = await K.kcMint(SECRET, { ...K.kcAsk('Lab', 'shelf:lab', 'read', '7d'
 ok('inference cap widening refused', (await throwsWith(() => K.kcShrink(lab, { ...K.kcAsk('x', 'shelf:lab', 'read', '24h'), fx: 'inference', budget: 1000 }, NOW), 'inference cap widens')) === '');
 const cheap = await K.kcShrink(lab, { ...K.kcAsk('x', 'shelf:lab', 'read', '24h'), fx: 'inference', budget: 50 }, NOW);
 ok('a lower inference cap passes', K.kcAtoms(await K.kcVerify(cheap, SECRET, [], NOW)).includes('+Inference($0.50)'));
-ok('a sqlite key cannot edit', (await throwsWith(() => K.kcMint(SECRET, K.kcAsk('x', 'sqlite:db:a', 'edit', '2h'), NOW, 'n'), 'read-only')) === '');
+ok('a sqlite key can carry edit for its tables', (await K.kcVerify(await K.kcMint(SECRET, K.kcAsk('x', 'sqlite:db:a', 'edit', '2h'), NOW, 'n'), SECRET, [], NOW)).scope === 'sqlite:db:a');
 
 // A holder who appends a wider block by hand (they have the tag) still fails.
 {

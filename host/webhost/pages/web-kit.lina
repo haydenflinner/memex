@@ -15,6 +15,7 @@ operation and resumes the page with `results` populated.
 
 use std::parse;
 use std::parse::Value;
+use "form-kit";
 
 /// An HTTP response returned by a Nina page.
 /// `status == 0` means "unhandled: let the host fall through to static assets or 404".
@@ -485,6 +486,285 @@ fn eff_str(t: WebTurn, i: int, field: str) -> str {
 }
 
 fn eff_int(t: WebTurn, i: int) -> int { t.outs[i].n }
+
+
+# The generated admin (`/_admin`)
+
+/// One table the admin serves: the page's own tables come from its
+/// migrations, and each read-only mount's from its file.
+struct AdminTable {
+    db: str,
+    writable: bool,
+    table: Table,
+}
+
+fn admin_text(v: Value) -> str {
+    match v {
+        Value::String(s) => s,
+        Value::Number(n) => if n == n.floor() && n.abs() < 1.0e15 { f"{n.to_int()}" } else { f"{n}" },
+        Value::Bool(b) => if b { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+/// The admin's tables. A later `CREATE TABLE` for a name replaces an
+/// earlier one, the way a later migration does.
+fn admin_tables(ctx: Value) -> [AdminTable] {
+    let a = ctx.get("admin")
+    let db = a.get("db").str_or("app")
+    let out: [AdminTable] = []
+    for t in parse_schema(a.get("schema_sql").str_or("")) {
+        let kept = for x in out if x.table.name.to_lower() != t.name.to_lower() collect x
+        out = kept + [AdminTable { db, writable: true, table: t }]
+    }
+    for m in a.get("mounts").as_array() ?? [] {
+        let name = m.get("name").str_or("")
+        for t in parse_schema(m.get("schema_sql").str_or("")) {
+            out.push(AdminTable { db: name, writable: false, table: t })
+        }
+    }
+    out
+}
+
+/// May the keycard read table `t`? The host passes, for each database,
+/// "*" or the list of tables the keycard opens.
+fn admin_readable(ctx: Value, t: AdminTable) -> bool {
+    let r = ctx.get("admin").get("readable").get(t.db)
+    if r.str_or("") == "*" { return true }
+    (r.as_array() ?? []).any(|v: Value| v.str_or("").to_lower() == t.table.name.to_lower())
+}
+
+fn admin_json(status: int, body: str) -> WebTurn { status_json(status, body) }
+
+fn admin_error(status: int, msg: str) -> WebTurn { status_json(status, f"{{\"error\":{json_str(msg)}}}") }
+
+fn q(name: str) -> str { "\"" + name.replace("\"", "\"\"") + "\"" }
+
+/// The column a row is addressed by: the one-column primary key, else rowid.
+fn admin_key(t: Table) -> str {
+    let pks = for c in t.columns if c.pk collect c.name
+    if pks.len() == 1 { pks[0] } else { "rowid" }
+}
+
+/// SQL parameters; a `null` entry binds SQL NULL.
+fn admin_params(vals: [str?]) -> str {
+    let out: [Value] = []
+    for v in vals {
+        if let s? = v { out.push(Value::String(s)) } else { out.push(Value::Null) }
+    }
+    parse::to_json(Value::Array(out)) absolve |_e| { "[]" }
+}
+
+/// The row a request body holds, by the form's fields. A value the
+/// body leaves out comes from `stored`, the row as it is now; on a new
+/// row `stored` is null and the value is "".
+fn admin_row(form: Form, body: Value, stored: Value) -> {str: str} {
+    let row: {str: str} = {:}
+    for f in form.fields {
+        let v = body.get(f.name)
+        row[f.name] = match v {
+            Value::Null => admin_text(stored.get(f.name)),
+            _ => admin_text(v),
+        }
+    }
+    clean_row(form, row)
+}
+
+fn admin_find(ctx: Value, tables: [AdminTable]) -> AdminTable? {
+    let a = ctx.get("admin")
+    let db = a.get("db_name").str_or("")
+    let name = a.get("table").str_or("").to_lower()
+    tables.find(|t: AdminTable| t.db == db && t.table.name.to_lower() == name)
+}
+
+fn admin_query_effect(t: AdminTable, handle: str, sql: str, params: str) -> WebEffect {
+    if t.writable { eff_db_query(handle, sql, params) } else { eff_mount_query(handle, t.db, sql, params) }
+}
+
+/// The lookups a write needs: for each UNIQUE field, does another row
+/// hold the value; for each reference, does the referenced row exist.
+fn admin_lookup_effects(t: AdminTable, form: Form, row: {str: str}, key: str) -> [WebEffect] {
+    let out: [WebEffect] = []
+    let kc = admin_key(t.table)
+    for f in form.fields {
+        let v = row[f.name] ?? ""
+        if v == "" { continue }
+        if f.unique {
+            let not_me = if key == "" { "" } else { " AND " + q(kc) + " <> ?" }
+            let one: [str?] = [v]
+            let two: [str?] = [v, key]
+            let params = if key == "" { admin_params(one) } else { admin_params(two) }
+            out.push(admin_query_effect(t, "u:" + f.name, "SELECT 1 AS hit FROM " + q(t.table.name) + " WHERE " + q(f.name) + " = ?" + not_me + " LIMIT 1", params))
+        }
+        if f.fk_table != "" {
+            let col = if f.fk_column != "" { f.fk_column } else { "rowid" }
+            let one: [str?] = [v]
+            out.push(admin_query_effect(t, "r:" + f.name, "SELECT 1 AS hit FROM " + q(f.fk_table) + " WHERE " + q(col) + " = ? LIMIT 1", admin_params(one)))
+        }
+    }
+    out
+}
+
+fn admin_hit(ctx: Value, handle: str) -> bool {
+    ctx.get("results").get(handle).get("rows").at(0).get("hit").int_or(0) == 1
+}
+
+fn admin_lookup(ctx: Value, form: Form, row: {str: str}) -> Lookup {
+    let taken: [(str, [str])] = []
+    let refs: [(str, [str])] = []
+    for f in form.fields {
+        let v = row[f.name] ?? ""
+        if v == "" { continue }
+        if f.unique { taken.push((f.name, if admin_hit(ctx, "u:" + f.name) { [v] } else { [] })) }
+        if f.fk_table != "" { refs.push((f.name, if admin_hit(ctx, "r:" + f.name) { [v] } else { [] })) }
+    }
+    Lookup { taken, refs }
+}
+
+fn admin_fields_json(t: AdminTable, form: Form) -> str {
+    let w = if t.writable { "true" } else { "false" }
+    "{\"db\":" + json_str(t.db) + ",\"table\":" + json_str(t.table.name) + ",\"writable\":" + w + ",\"key\":" + json_str(admin_key(t.table)) + ",\"fields\":" + fields_json(form) + "}"
+}
+
+// r[impl admin.server]
+/// The generated admin on the host. The host has checked the keycard
+/// for this table and action before it calls; this function checks the
+/// row with `form-kit`, the same rules the browser admin runs.
+fn handle_admin(req_json: str) -> WebTurn {
+    let ctx = json_doc(req_json)
+    let a = ctx.get("admin")
+    let op = a.get("op").str_or("")
+    let step = req_step(ctx)
+    let tables = admin_tables(ctx)
+
+    if op == "tables" {
+        let shown = for t in tables if admin_readable(ctx, t) collect admin_fields_json(t, form_for(t.table))
+        return ok_json("{\"tables\":[" + shown.join(",") + "]}")
+    }
+
+    let t? = admin_find(ctx, tables) else { return admin_error(404, "No such table.") }
+    let form = form_for(t.table)
+    let kc = admin_key(t.table)
+    let key = a.get("key").str_or("")
+    let body = req_json_body(ctx)
+
+    // r[impl admin.list]
+    if op == "list" {
+        if step == 0 {
+            let qtext = req_query(ctx, "q").trim()
+            let col = req_query(ctx, "col")
+            let val = req_query(ctx, "val")
+            let sort = req_query(ctx, "sort")
+            let desc = req_query(ctx, "desc") == "1"
+            let per = (req_query(ctx, "per").to_int() ?? 20).clamp(1, 200)
+            let page_no = (req_query(ctx, "page").to_int() ?? 0).max(0)
+            let names = for f in form.fields collect f.name
+            let wheres: [str] = []
+            let params: [str?] = []
+            if qtext != "" {
+                let likes = for n in names collect "CAST(" + q(n) + " AS TEXT) LIKE ?"
+                wheres.push("(" + likes.join(" OR ") + ")")
+                for _n in names { params.push("%" + qtext + "%") }
+            }
+            if col != "" && names.contains(col) {
+                wheres.push(q(col) + " = ?")
+                params.push(val)
+            }
+            let where_sql = if wheres.len() == 0 { "" } else { " WHERE " + wheres.join(" AND ") }
+            let order = if sort != "" && names.contains(sort) { " ORDER BY " + q(sort) + (if desc { " DESC" } else { "" }) } else { "" }
+            let key_sel = if kc == "rowid" { "rowid AS _key, " } else { q(kc) + " AS _key, " }
+            let cols = (for n in names collect q(n)).join(", ")
+            let limit: [str?] = [per.to_str(), (page_no * per).to_str()]
+            let page_params = params + limit
+            let from_sql = " FROM " + q(t.table.name) + where_sql
+            return need_host(page_no.to_str() + "|" + per.to_str(), [
+                admin_query_effect(t, "rows", "SELECT " + key_sel + cols + from_sql + order + " LIMIT ? OFFSET ?", admin_params(page_params)),
+                admin_query_effect(t, "n", "SELECT count(*) AS n" + from_sql, admin_params(params)),
+            ])
+        }
+        let st = req_state(ctx).split("|")
+        let rows = ctx.get("results").get("rows")
+        if !rows.get("ok").bool_or(false) { return admin_error(500, rows.get("error").str_or("The list query failed.")) }
+        let n = ctx.get("results").get("n").get("rows").at(0).get("n").int_or(0)
+        let per = st[1].to_int() ?? 20
+        let rows_json = parse::to_json(rows.get("rows")) absolve |_e| { "[]" }
+        let pages = (n + per - 1) ~/ per
+        return ok_json("{\"meta\":" + admin_fields_json(t, form) + ",\"rows\":" + rows_json + ",\"total\":" + n.to_str() + ",\"page\":" + st[0] + ",\"pages\":" + pages.to_str() + "}")
+    }
+
+    if op == "check" || op == "create" || op == "update" {
+        if (op == "create" || op == "update") && !t.writable { return admin_error(403, "This mounted SQLite file is read-only.") }
+        // A change first reads the stored row, so a field the body leaves
+        // out keeps its value. Each round asks for the row again, because
+        // the host gives only the last round's results.
+        let read_back: [str?] = [key]
+        let stored_effect = eff_db_query("cur", "SELECT * FROM " + q(t.table.name) + " WHERE " + q(kc) + " = ? LIMIT 1", admin_params(read_back))
+        if op == "update" && step == 0 { return need_host("stored", [stored_effect]) }
+        let stored = if op == "update" { ctx.get("results").get("cur").get("rows").at(0) } else { Value::Null }
+        if op == "update" && req_state(ctx) != "saved" && stored == Value::Null { return admin_error(404, "No such row.") }
+        let row = admin_row(form, body, stored)
+        let skip = if op == "update" { key } else { "" }
+        let first = req_state(ctx) == "" || req_state(ctx) == "stored"
+        if first {
+            let looks = admin_lookup_effects(t, form, row, skip)
+            if op == "update" { looks.push(stored_effect) }
+            if looks.len() > 0 { return need_host("looked", looks) }
+        }
+        if first || req_state(ctx) == "looked" {
+            // r[impl forms.server-enforced]
+            let errs = validate(form, row, admin_lookup(ctx, form, row))
+            if errs.len() > 0 { return admin_json(422, "{\"errors\":" + errors_json(errs) + "}") }
+            if op == "check" { return ok_json("{\"errors\":{}}") }
+            let names: [str] = []
+            let vals: [str?] = []
+            for f in form.fields {
+                if f.readonly { continue }
+                let v = row[f.name] ?? ""
+                if op == "create" && v == "" && f.default_value != "" { continue }
+                names.push(f.name)
+                vals.push(if v == "" && !f.required { null } else { v })
+            }
+            if op == "create" {
+                let cols = (for n in names collect q(n)).join(", ")
+                let marks = (for _n in names collect "?").join(", ")
+                return need_host("saved", [eff_db_exec("w", "INSERT INTO " + q(t.table.name) + " (" + cols + ") VALUES (" + marks + ")", admin_params(vals))])
+            }
+            let sets = (for n in names collect q(n) + " = ?").join(", ")
+            let with_key: [str?] = [key]
+            return need_host("saved", [eff_db_exec("w", "UPDATE " + q(t.table.name) + " SET " + sets + " WHERE " + q(kc) + " = ?", admin_params(vals + with_key))])
+        }
+        let w = ctx.get("results").get("w")
+        if !w.get("ok").bool_or(false) {
+            let why = w.get("error").str_or("")
+            return admin_json(422, "{\"errors\":{},\"error\":" + json_str("The database refused the row: " + why) + "}")
+        }
+        if op == "update" && w.get("rows_affected").int_or(0) == 0 { return admin_error(404, "No such row.") }
+        let new_key = if op == "create" && kc != "rowid" { row[kc] ?? "" } else if op == "create" { w.get("last_insert_rowid").int_or(0).to_str() } else { key }
+        return admin_json(if op == "create" { 201 } else { 200 }, "{\"ok\":true,\"key\":" + json_str(new_key) + "}")
+    }
+
+    if op == "delete" || op == "bulk_delete" {
+        if !t.writable { return admin_error(403, "This mounted SQLite file is read-only.") }
+        let keys = if op == "delete" { [key] } else { for v in body.get("keys").as_array() ?? [] collect admin_text(v) }
+        if keys.len() == 0 { return admin_error(400, "Name the rows to delete.") }
+        // r[impl admin.bulk-confirm]
+        if op == "bulk_delete" && !body.get("confirm").bool_or(false) {
+            let n = keys.len()
+            return admin_json(409, "{\"error\":" + json_str("Deleting " + n.to_str() + " rows needs \"confirm\": true.") + ",\"count\":" + n.to_str() + "}")
+        }
+        if step == 0 {
+            let marks = (for _k in keys collect "?").join(", ")
+            let key_params: [str?] = []
+            for k in keys { key_params.push(k) }
+            return need_host("gone", [eff_db_exec("d", "DELETE FROM " + q(t.table.name) + " WHERE " + q(kc) + " IN (" + marks + ")", admin_params(key_params))])
+        }
+        let d = ctx.get("results").get("d")
+        if !d.get("ok").bool_or(false) { return admin_error(409, "The database refused the delete: " + d.get("error").str_or("")) }
+        return ok_json("{\"ok\":true,\"deleted\":" + d.get("rows_affected").int_or(0).to_str() + "}")
+    }
+
+    admin_error(404, "No such admin action.")
+}
 
 check valid_email("person@example.test", 254)
 check !valid_email("no", 254)

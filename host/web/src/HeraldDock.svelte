@@ -64,6 +64,12 @@
         max-width: min(380px, calc(100vw - 24px));
         font-family: Inter, system-ui, sans-serif;
         color: var(--text);
+        /* The box is wider than the bubble. Its empty part must not take
+           a tap that belongs to the page under it. */
+        pointer-events: none;
+    }
+    .herald > * {
+        pointer-events: auto;
     }
     .heraldbubble {
         display: flex;

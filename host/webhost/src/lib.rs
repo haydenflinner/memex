@@ -35,7 +35,7 @@ pub use federation::{
 };
 pub use literate_seal::pqhybrid::{HybridSignature, HybridVerifyingKey, PqSealedBox};
 pub use page_core::{
-    encode_form_lines, CompiledPageInfo, PageCapabilities, PageEngine, PageRequest, PageTurn,
+    encode_form_lines, kit_source, CompiledPageInfo, PageCapabilities, PageEngine, PageRequest, PageTurn,
     WebEffect, WebResp, DEFAULT_CALL_BUDGET, FULL_PLATFORM_DEMO_MIMAS, MAX_HOST_ROUNDS,
     STATUS_NEED_HOST, VANNEVAR_SITE_MIMAS, WEB_KIT_MIMAS,
 };
