@@ -738,6 +738,7 @@ impl WsHub {
 /// Shared state stored in the Laravel service container.
 #[derive(Clone)]
 struct HostState {
+    model_db: Option<crate::model_db::ModelDb>,
     engine: PageEngine,
     page_info: Arc<RwLock<CompiledPageInfo>>,
     assets_dir: Option<PathBuf>,
@@ -984,6 +985,7 @@ impl WebHost {
         let trusted_proxy_nets = parse_trusted_proxies(&cfg.trusted_proxies);
         let app_url_for_state = cfg.app_url.clone();
         let state = HostState {
+            model_db: crate::model_db::ModelDb::configured().await.map_err(WebHostError::Boot)?,
             engine,
             page_info: Arc::new(RwLock::new(initial_info.clone())),
             assets_dir: cfg.assets_dir,
@@ -3204,6 +3206,9 @@ async fn dispatch_v2_request(
 
     for step in 0..MAX_HOST_ROUNDS {
         let req_payload = serde_json::json!({
+            "dialect": state.model_db.as_ref().map(|db| db.dialect),
+            "now": unix_ms() / 1000,
+            "model_edit": crate::model_db::can_edit(form_map.get("keycard").or_else(|| session.data.get("model_key")).map(String::as_str).unwrap_or(""), unix_ms() as u64),
             "method": method,
             "path": path,
             "query": query,
@@ -3567,6 +3572,18 @@ async fn execute_effect_or_op(
                 "ok": true,
                 "valid": ok,
             }))
+        }
+        "model_batch" => {
+            let Some(db) = &state.model_db else {
+                return EffectOutcome::result(serde_json::json!({"ok":false}));
+            };
+            match db.run(&eff.b).await {
+                Ok(result) => EffectOutcome::result(result),
+                Err(e) => {
+                    tracing::error!(error = %e, "model batch failed");
+                    EffectOutcome::result(serde_json::json!({"ok":false}))
+                }
+            }
         }
         "db_query" => {
             let params = parse_json_params(&eff.c);

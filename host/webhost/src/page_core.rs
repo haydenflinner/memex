@@ -315,6 +315,8 @@ impl PageEngine {
 fn default_includes() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     map.insert("web-kit".to_owned(), WEB_KIT_MIMAS.to_owned());
+    map.insert("schema-kit".to_owned(), include_str!("../../web/lessons/schema-kit.lina").to_owned());
+    map.insert("form-kit".to_owned(), include_str!("../../web/lessons/form-kit.lina").to_owned());
     map
 }
 
@@ -328,7 +330,8 @@ fn compile_and_probe(
     includes: &BTreeMap<String, String>,
     call_budget: u64,
 ) -> Result<(HostPage, CompiledPageInfo), String> {
-    let mut page = HostPage::compile(source, |name| includes.get(name).cloned())?;
+    let program = model_page(source)?;
+    let mut page = HostPage::compile(&program, |name| includes.get(name).cloned())?;
     page.set_call_budget(call_budget);
 
     let (has_manifest, manifest) = match page.call::<String>("web_manifest", &[]) {
@@ -363,6 +366,22 @@ fn compile_and_probe(
         },
     };
     Ok((page, info))
+}
+
+// A model page keeps its checked structs in the first Lina card. Feed the
+// same declarations to the schema reader and compiler on every reload.
+// r[impl orm.polls]
+fn model_page(source: &str) -> Result<String, String> {
+    let Some((intro, rest)) = source.split_once("\n```webhost\n") else {
+        return Ok(source.to_owned());
+    };
+    let card = |s: &str| s.split_once("\n```").map(|(body, _)| body.to_owned())
+        .ok_or_else(|| "Unclosed card".to_owned());
+    let models = card(intro.split_once("\n```lina\n").ok_or("Missing Lina models")?.1)?;
+    let app = card(rest)?;
+    let orm = include_str!("../../web/lessons/orm-kit.lina").trim_start_matches("use \"./schema-kit\";");
+    let text = serde_json::to_string(&models).map_err(|e| e.to_string())?;
+    Ok(format!("use \"schema-kit\";\n{orm}\n{models}\nconst MODEL_TEXT = {text};\n{app}"))
 }
 
 /// Probe whether a function taking a single `str` argument is defined on `page`
