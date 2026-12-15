@@ -742,6 +742,8 @@ impl WsHub {
     }
 }
 
+mod vox;
+
 /// Shared state stored in the Laravel service container.
 #[derive(Clone)]
 struct HostState {
@@ -1696,7 +1698,7 @@ impl WebHost {
         let actual = listener
             .local_addr()
             .map_err(|e| WebHostError::Bind(e.to_string()))?;
-        let router = self.app.into_router();
+        let router = vox::mount(self.app.into_router(), self.state);
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _ = laravel::axum::serve(
@@ -1735,7 +1737,7 @@ impl WebHost {
             .local_addr()
             .map_err(|e| WebHostError::Bind(e.to_string()))?;
 
-        let router = self.app.into_router();
+        let router = vox::mount(self.app.into_router(), self.state);
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
 
         let task = tokio::spawn(async move {
