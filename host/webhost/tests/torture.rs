@@ -839,3 +839,51 @@ async fn torture_ro_mount_concurrency_bytes_and_deadline() {
         }),
     );
 }
+
+/// A job whose lease another worker takes while it runs. The page's own
+/// `db_exec` hands the lease to "other-worker", as a reclaim would.
+const FENCE_PAGE: &str = r#"
+use "web-kit";
+fn web_manifest() -> str {
+    """{ "app_name": "fence", "routes": [] }"""
+}
+fn handle_req(_req_json: str) -> WebTurn { ok_text("") }
+fn handle_job(job_json: str) -> WebTurn {
+    let ctx = json_doc(job_json)
+    if req_step(ctx) == 0 {
+        return need_host("stolen", [eff_db_exec("x", "UPDATE nina_jobs SET lease_token = 'other-worker', lease_expires_at = 9999999999999 WHERE job_key = 'fence'", "[]")])
+    }
+    ok_json("{\"done\":true}")
+}
+"#;
+
+// A worker that lost its lease MUST NOT write its outcome: the row stays
+// with the new owner, and no job log row records a run.
+#[tokio::test]
+async fn torture_queue_lease_fencing_after_a_reclaim() {
+    let host = WebHost::build(WebHostConfig {
+        page_source: FENCE_PAGE.to_owned(),
+        enable_background_workers: false,
+        ..WebHostConfig::default()
+    })
+    .await
+    .expect("fence page mounts");
+    host.enqueue_job("default", "work", "fence", "p", 3).await.unwrap();
+    assert!(host.process_one_queued_job().await.unwrap(), "the job is claimed and run");
+    let status = host
+        .sql_scalar_str("SELECT status FROM nina_jobs WHERE job_key = 'fence'")
+        .await
+        .unwrap();
+    assert_eq!(status.as_deref(), Some("running"), "the old worker must not mark the job done");
+    let owner = host
+        .sql_scalar_str("SELECT lease_token FROM nina_jobs WHERE job_key = 'fence'")
+        .await
+        .unwrap();
+    assert_eq!(owner.as_deref(), Some("other-worker"), "the new owner keeps its lease");
+    let logged = host
+        .sql_scalar_i64("SELECT count(*) FROM nina_job_log WHERE job_key = 'fence'")
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(logged, 0, "a fenced-out worker writes no job log row");
+}

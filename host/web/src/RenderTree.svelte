@@ -8,6 +8,7 @@
     // handlers) answers.
     import { renderTreeMount, renderTreeUnmount, treeDispatch, treeTimer } from './app/rendertree';
     import { ansiRuns } from "./ansikit";
+    import { followDest } from './app/plan9ux';
 
     let { tree, card, face }: { tree: any; card: any; face: any } = $props();
 
@@ -218,7 +219,9 @@
             {@render kids(n)}
         </details>
     {:else if n.el === 'link'}
-        <a class={cls(n)} href={n.href} target="_blank" rel="noreferrer" title={n.title ?? null} onpointerdown={(e) => e.stopPropagation()}>{n.text ?? n.href}</a>
+        <!-- `lit-card:` and `lit-page:` stay in the app: they focus a card or open a page -->
+        <a class={cls(n)} href={n.href} target="_blank" rel="noreferrer" title={n.title ?? null} onpointerdown={(e) => e.stopPropagation()}
+            onclick={(e) => { if (String(n.href ?? '').startsWith('lit-')) { e.preventDefault(); followDest(n.href); } }}>{n.text ?? n.href}</a>
     {:else}
         <!-- an unknown node degrades to a container: page-authored trees
              keep their children instead of vanishing -->

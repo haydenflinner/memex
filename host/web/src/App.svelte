@@ -192,7 +192,7 @@
     import { atpConnect, atpDisconnect, atpSpaceSet } from './app/atproto';
     import { copySpriteCall, spriteInputValue, renameSpriteCard, renameImageCard, spriteGripDown, spriteGripMove, spriteGripUp } from './app/sprites';
     import { roomQrInsert, onDragOver } from './app/imagecards';
-    import { tableAsk, dataCardWrite, compactDataCard, commitDataName, openDataQuery, freeShowName, emitDataCard, dataLoadClick, dataFileChosen } from './app/datacards';
+    import { tableAsk, dataCardWrite, compactDataCard, commitDataName, openDataQuery, openTableAdmin, freeShowName, emitDataCard, dataLoadClick, dataFileChosen } from './app/datacards';
     import { wbCellWrite, wbMeasure, figMeasure } from './app/widgets';
     import { structuredFace } from './app/structuredfaces';
     import { renderTreeFor, renderTreeBuild } from './app/rendertree';
@@ -2280,7 +2280,12 @@
                                                     class="databtn"
                                                     title="query builder — pick columns, filters and a sort; emit a query card"
                                                     onclick={(e) => openDataQuery(e, card)}>ƒ</button
-                                                >{/if}</span
+                                                >{/if}<button
+                                                class="databtn"
+                                                data-testid="data-admin"
+                                                title="admin — browse, search and edit this table in a generated form"
+                                                onclick={() => openTableAdmin(card.id)}>Admin</button
+                                            ></span
                                         >{/if}</div>
                                 {#if dd?.variant === 'token'}
                                     <span class="densityvoid" aria-hidden="true"></span>

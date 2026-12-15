@@ -12,6 +12,8 @@
 //!   SALT / WEBHOST_SALT     Secret salt for daily IP-hash rate limiting
 //!   FORM_TO / FORM_FROM     Owner notification recipient and sender addresses
 //!   MAIL_MAILER             Laravel mailer (`log`, `resend`, `ses`; default `log`)
+//!   WEBHOST_KEYCARD_SECRET  Account secret that signs admin keycards; turns on `/_admin`
+//!   WEBHOST_KEYCARD_REVOKED Comma-separated keycard ids the owner revoked
 //!   NINA_BRIDGE_URL         Optional `thin` bridge base URL for page write-back
 //!   NINA_BRIDGE_TOKEN       Bearer token for the `thin` bridge
 //!   NINA_WAITLIST_PAGE      Target Nina page name for waitlist `table_append`
@@ -196,6 +198,13 @@ async fn main() {
         federation,
         ro_mounts,
         storage_dir,
+        admin_keycard_secret: std::env::var("WEBHOST_KEYCARD_SECRET").ok().filter(|s| !s.is_empty()),
+        admin_revoked: std::env::var("WEBHOST_KEYCARD_REVOKED")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
         ..WebHostConfig::default()
     };
 

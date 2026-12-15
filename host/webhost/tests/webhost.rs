@@ -50,7 +50,9 @@ fn assert_waitlist_anchor(resp: &webhost::LocalResponse, expected: &str) {
 
 #[test]
 fn bundled_mimas_pages_pass_checks_cleanly() {
-    let kit_report = literate_eval::run_source(WEB_KIT_MIMAS);
+    // web-kit uses form-kit and schema-kit: check it as the host builds it.
+    let kit = literate_eval::splice_includes(WEB_KIT_MIMAS, webhost::kit_source).expect("splice form-kit into web-kit");
+    let kit_report = literate_eval::run_source(&kit);
     assert!(
         kit_report.compile_error.is_none(),
         "web-kit compile error: {:?}",
@@ -66,9 +68,7 @@ fn bundled_mimas_pages_pass_checks_cleanly() {
         assert!(r.ok, "web-kit check failed on line {}: {:?}", r.check.line, r.message);
     }
 
-    let spliced = literate_eval::splice_includes(VANNEVAR_SITE_MIMAS, |name| {
-        (name == "web-kit").then(|| WEB_KIT_MIMAS.to_owned())
-    })
+    let spliced = literate_eval::splice_includes(VANNEVAR_SITE_MIMAS, webhost::kit_source)
     .expect("splice web-kit");
     let report = literate_eval::run_source(&spliced);
     assert!(

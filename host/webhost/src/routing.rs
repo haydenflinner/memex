@@ -23,6 +23,32 @@ pub struct PageManifest {
     pub ws: Vec<PageWsRoute>,
 }
 
+impl PageManifest {
+    /// Every middleware tag the host does not know, as (where, tag): the
+    /// route, SSE stream or WebSocket path that names it. Each needs the
+    /// page's `handle_middleware`, else the request fails closed.
+    pub fn custom_middleware(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut scan = |at: String, tags: &[String]| {
+            for t in tags {
+                if let MiddlewareTag::Custom(tag) = MiddlewareTag::parse(t) {
+                    out.push((at.clone(), tag));
+                }
+            }
+        };
+        for r in &self.routes {
+            scan(format!("route {} {}", r.method, r.pattern), &r.middleware);
+        }
+        for r in &self.sse {
+            scan(format!("SSE stream {}", r.path), &r.middleware);
+        }
+        for r in &self.ws {
+            scan(format!("WebSocket {}", r.path), &r.middleware);
+        }
+        out
+    }
+}
+
 /// One versioned, idempotent SQL DDL migration declared by a Nina page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageMigration {
