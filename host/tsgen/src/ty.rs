@@ -196,6 +196,7 @@ impl Decls {
             Annotation::Ty(name) if name.lexeme == "Bytes" => Ty::Bytes,
             Annotation::Ty(name) if name.lexeme == "F32Array" => Ty::TypedArray("Float32Array".into()),
             Annotation::Ty(name) if name.lexeme == "F64Array" => Ty::TypedArray("Float64Array".into()),
+            Annotation::Ty(name) if name.lexeme == "U8Array" => Ty::TypedArray("Uint8Array".into()),
             Annotation::Ty(name) if name.lexeme == "I32Array" => Ty::TypedArray("Int32Array".into()),
             Annotation::Ty(name) if name.lexeme == "U32Array" => Ty::TypedArray("Uint32Array".into()),
             Annotation::Ty(name) if name.lexeme == "U16Array" => Ty::TypedArray("Uint16Array".into()),
@@ -308,6 +309,7 @@ impl Gen<'_> {
             Annotation::Ty(name) if name.lexeme == "Bytes" => "Uint8Array".into(),
             Annotation::Ty(name) if name.lexeme == "F32Array" => "Float32Array".into(),
             Annotation::Ty(name) if name.lexeme == "F64Array" => "Float64Array".into(),
+            Annotation::Ty(name) if name.lexeme == "U8Array" => "Uint8Array".into(),
             Annotation::Ty(name) if name.lexeme == "I32Array" => "Int32Array".into(),
             Annotation::Ty(name) if name.lexeme == "U32Array" => "Uint32Array".into(),
             Annotation::Ty(name) if name.lexeme == "U16Array" => "Uint16Array".into(),
@@ -577,7 +579,8 @@ impl Gen<'_> {
                 Some(c) => c.annotation.as_ref().map_or(Ty::Unknown, |a| self.decls.ty(a)),
                 None => self.named(e),
             },
-            ExprKind::Access(Access::Square { left, kind: AccessKind::Direct | AccessKind::Option, .. }) => match self.prove(left) {
+            ExprKind::Access(Access::Square { left, key, kind: AccessKind::Direct | AccessKind::Option }) => match self.prove(left) {
+                t @ (Ty::List(_) | Ty::TypedArray(_) | Ty::Bytes) if matches!(self.prove(key), Ty::List(_) | Ty::TypedArray(_) | Ty::Bytes) => t,
                 Ty::List(inner) => *inner,
                 Ty::Dict(inner) => Ty::Opt(inner),
                 Ty::Bytes => Ty::Int,
