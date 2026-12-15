@@ -369,7 +369,7 @@ fn compile_and_probe(
 }
 
 // A model page keeps its checked structs in the first Lina card. Feed the
-// same declarations to the schema reader and compiler on every reload.
+// declarations to the compiler once. The app reads fields! metadata.
 // r[impl orm.polls]
 fn model_page(source: &str) -> Result<String, String> {
     let Some((intro, rest)) = source.split_once("\n```webhost\n") else {
@@ -380,8 +380,7 @@ fn model_page(source: &str) -> Result<String, String> {
     let models = card(intro.split_once("\n```lina\n").ok_or("Missing Lina models")?.1)?;
     let app = card(rest)?;
     let orm = include_str!("../../web/lessons/orm-kit.lina").trim_start_matches("use \"./schema-kit\";");
-    let text = serde_json::to_string(&models).map_err(|e| e.to_string())?;
-    Ok(format!("use \"schema-kit\";\n{orm}\n{models}\nconst MODEL_TEXT = {text};\n{app}"))
+    Ok(format!("use \"schema-kit\";\n{orm}\n{models}\n{app}"))
 }
 
 /// Probe whether a function taking a single `str` argument is defined on `page`
