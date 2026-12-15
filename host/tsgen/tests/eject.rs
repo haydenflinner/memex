@@ -1082,3 +1082,25 @@ fn two_block_fixtures_may_reuse_a_name() {
     let tests = eject(src, &WITH_TESTS).unwrap_or_else(|r| panic!("refused: {r:?}")).tests.unwrap();
     assert_eq!(tests.matches("const n = one();").count(), 2, "{tests}");
 }
+
+#[test]
+fn a_local_closure_call_has_the_closure_return_type() {
+    let src = "fn f(xs: [int]) -> float {\n    let at = |i: int| -> int { xs.get(i) ?? 0 };\n    at(0).to_float() / 2.0\n}\n";
+    let out = module(src);
+    assert!(!out.contains("to_float"), "{out}");
+    assert!(out.contains("return at(0) / 2;"), "{out}");
+}
+
+#[test]
+fn a_fold_has_the_type_of_its_start_value() {
+    let src = "fn f(xs: [int]) -> float {\n    let total = xs.fold(0, |a, b| a + b);\n    total.to_float() / 2.0\n}\n";
+    let out = module(src);
+    assert!(!out.contains("to_float"), "{out}");
+}
+
+#[test]
+fn to_float_keeps_a_coalesced_receiver_whole() {
+    let src = "fn f(xs: [int], x: int) -> float {\n    x.to_float() - (xs.get(4) ?? 0).to_float() - 1.0\n}\n";
+    let out = module(src);
+    assert!(out.contains("x - (xs[4] ?? 0) - 1"), "{out}");
+}
