@@ -115,6 +115,23 @@ public final class MainActivity extends Activity {
     private volatile boolean alive;
     /** Between onStart and onStop. The shell's own timers run only then. */
     private volatile boolean shown;
+    /** The running activity, for the push service (which has no page of its own). */
+    private static java.lang.ref.WeakReference<MainActivity> live = new java.lang.ref.WeakReference<>(null);
+
+    /** Whether the app is on screen: a ring push then rings through the page. */
+    static boolean inFront() {
+        MainActivity a = live.get();
+        return a != null && a.alive && a.shown;
+    }
+
+    /** Tell the page that the push endpoint changed, so it registers it again. */
+    static void pushEndpointChanged() {
+        MainActivity a = live.get();
+        if (a == null || !a.alive) return;
+        a.runOnUiThread(() -> {
+            if (a.web != null) a.web.evaluateJavascript("window.dispatchEvent(new Event('nina-push-endpoint'))", null);
+        });
+    }
     /** Held for a few seconds around data from the core while the app is in the background. */
     private PowerManager.WakeLock dataWake;
     private PrivateDrawing privateDrawing;
@@ -240,6 +257,7 @@ public final class MainActivity extends Activity {
 
         alive = true;
         shown = true;
+        live = new java.lang.ref.WeakReference<>(this);
         Thread pump = new Thread(this::pump, "nina-pump");
         pump.setDaemon(true);
         pump.start();
@@ -1380,6 +1398,7 @@ public final class MainActivity extends Activity {
             ui.post(this::pollNav);
             ui.post(this::outboxTick);
         }
+        Native.lean(false);
         if (web != null) web.evaluateJavascript("window.dispatchEvent(new Event('nina-foreground'))", null);
     }
 
@@ -1421,6 +1440,7 @@ public final class MainActivity extends Activity {
         backgroundedAt = System.currentTimeMillis();
         shown = false;
         if (web != null) web.evaluateJavascript("window.dispatchEvent(new Event('nina-background'))", null);
+        if (NinaConnectionService.live == null && (androidHost == null || !androidHost.calls.ringing())) Native.lean(true);
         if (voice != null) {
             try {
                 if (new JSONObject(voice.stateJson()).optBoolean("recording")) voice.stop();

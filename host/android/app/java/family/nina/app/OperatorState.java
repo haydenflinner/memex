@@ -13,6 +13,8 @@ final class OperatorState {
         return true;
     }
 
+    boolean ringing() { return call != null; }
+
     boolean matches(String token) { return actions != null && actions.token.equals(token); }
     String token() { return actions.token; }
 

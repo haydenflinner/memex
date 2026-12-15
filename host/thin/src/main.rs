@@ -3202,6 +3202,7 @@ async fn link_once(
             host: None,
             devnet: false,
             crypto: Some(literate_seal::suite::CryptoHello::current()),
+            push: None,
         },
     )
     .await

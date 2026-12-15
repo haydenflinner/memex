@@ -193,9 +193,10 @@ fn reset_forgets_every_handle() {
 }
 
 /// QUIC PING frames one bridge sent on its link to the other in `secs`
-/// seconds, after both set `lean` (or not). The baseline starts 6 s later:
-/// noq lets a keep-alive timer that was armed before the change fire once.
-fn pings_over(lean: bool, secs: u64) -> u64 {
+/// seconds, after both set `lean` (or not), each endpoint by its handle or,
+/// with `all`, every endpoint at once. The baseline starts 6 s later: noq
+/// lets a keep-alive timer that was armed before the change fire once.
+fn pings_over(lean: bool, secs: u64, all: bool) -> u64 {
     let mut a = Shim::new();
     let mut b = Shim::new();
     let ea = a.ask(json!({"op": "bind", "relay": NO_RELAY, "secret": ""})).unwrap();
@@ -205,8 +206,13 @@ fn pings_over(lean: bool, secs: u64) -> u64 {
     let conn_a = a.ask(json!({"op": "connect", "h": h(&ea), "ticket": ticket})).unwrap();
     assert_eq!(a.ask(json!({"op": "settled", "h": h(&conn_a)})).unwrap(), json!(true));
     b.wait(accept).unwrap();
-    assert_eq!(a.sync(json!({"op": "lean", "h": h(&ea), "on": lean})).unwrap(), json!(lean));
-    assert_eq!(b.sync(json!({"op": "lean", "h": h(&eb), "on": lean})).unwrap(), json!(lean));
+    if all {
+        assert_eq!(a.sync(json!({"op": "lean-all", "on": lean})).unwrap(), json!(1));
+        assert_eq!(b.sync(json!({"op": "lean-all", "on": lean})).unwrap(), json!(1));
+    } else {
+        assert_eq!(a.sync(json!({"op": "lean", "h": h(&ea), "on": lean})).unwrap(), json!(lean));
+        assert_eq!(b.sync(json!({"op": "lean", "h": h(&eb), "on": lean})).unwrap(), json!(lean));
+    }
     let conn = match a.b.shared.objs.lock().unwrap().map.get(&h(&conn_a)).cloned() {
         Some(Obj::Conn(c)) => c,
         _ => panic!("no conn"),
@@ -223,6 +229,15 @@ fn pings_over(lean: bool, secs: u64) -> u64 {
 // r[verify net.heartbeat.lean]
 #[test]
 fn lean_endpoints_send_no_keep_alive() {
-    assert!(pings_over(false, 7) >= 1, "a default endpoint keeps its path alive");
-    assert_eq!(pings_over(true, 7), 0, "a lean endpoint sent a keep-alive");
+    assert!(pings_over(false, 7, false) >= 1, "a default endpoint keeps its path alive");
+    assert_eq!(pings_over(true, 7, false), 0, "a lean endpoint sent a keep-alive");
+}
+
+/// The shell sets every endpoint lean in one call and fast again in
+/// another, without the page.
+// r[verify host.android.lean-shell]
+#[test]
+fn the_shell_sets_every_endpoint_lean() {
+    assert_eq!(pings_over(true, 7, true), 0, "an endpoint the shell set lean sent a keep-alive");
+    assert!(pings_over(false, 7, true) >= 1, "an endpoint the shell set fast stayed quiet");
 }

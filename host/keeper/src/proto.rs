@@ -114,6 +114,10 @@ pub enum Frame {
         /// implements. Absent means a pre-agility endpoint, not no crypto.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         crypto: Option<literate_seal::suite::CryptoHello>,
+        /// The host's own hi only: its VAPID public key (base64url), the
+        /// application server key a browser subscribes to Web Push with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push: Option<String>,
     },
     /// Roster ops. Client → host: ops to append, in order, to roster
     /// `id` (the first may be its genesis). Host → client: ops of a
@@ -556,6 +560,11 @@ pub enum Frame {
         at: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
+        /// Host → client: the stored object is a ring that no device of
+        /// the owner hears live, so the keeper sent it as a ring push. The
+        /// caller then waits longer for the woken device to answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pushed: bool,
     },
     /// Client → host (v6): subscribe this link to these channels,
     /// every object stored to one while the link is up arrives as an

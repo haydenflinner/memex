@@ -280,6 +280,7 @@ async fn dial(
         },
         host: None,
         devnet: false,
+        push: None,
         crypto: None,
     })
     .unwrap();

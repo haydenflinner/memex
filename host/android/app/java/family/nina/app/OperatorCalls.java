@@ -16,7 +16,7 @@ final class OperatorCalls {
     static final String TOKEN = "operator.token";
     static final String ACTION = "operator.action";
     static final int ID = 7002;
-    private static final String CHANNEL = "operator-ring";
+    static final String CHANNEL = "operator-ring";
     private final MainActivity host;
     private final NotificationManager manager;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -37,6 +37,11 @@ final class OperatorCalls {
     OperatorCalls(MainActivity host) {
         this.host = host;
         manager = host.getSystemService(NotificationManager.class);
+        channel(manager);
+    }
+
+    /** The ring channel, made by a live ring or a push ring, whichever comes first. */
+    static void channel(NotificationManager manager) {
         NotificationChannel channel = new NotificationChannel(CHANNEL, "Operator calls", NotificationManager.IMPORTANCE_HIGH);
         channel.enableVibration(true);
         channel.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
@@ -69,10 +74,16 @@ final class OperatorCalls {
     }
 
     void ring(String id, String caller, Consumer<String> callback) {
+        // The owner already answered this ring on the push screen.
+        // r[impl push.ring.android]
+        if (PushRing.takeAnswer()) { callback.accept("answer"); return; }
+        PushRing.end(host);
         if (!state.start(id)) { callback.accept("stop"); return; }
         active = new java.lang.ref.WeakReference<>(this);
         call = id;
         reply = callback;
+        // r[impl app.lean.call-hold]
+        Native.lean(false);
         String token = state.token();
         // r[impl host.android.lean-standby]
         if (ringWake == null) {
@@ -83,21 +94,38 @@ final class OperatorCalls {
         ringWake.acquire(RING_MS + 5000);
         handler.postDelayed(() -> respond("decline", token), RING_MS);
         if (notifications()) {
-            PendingIntent show = action("show");
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(host, CHANNEL)
-                .setSmallIcon(android.R.drawable.sym_call_incoming)
-                .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setContentTitle("Operator 0").setContentText(caller)
-                .setContentIntent(show).setOngoing(true).setTimeoutAfter(RING_MS)
-                .addAction(0, "Decline", action("decline")).addAction(0, "Answer", action("answer"));
-            if (Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent()) builder.setFullScreenIntent(show, true);
-            Notification n = builder.build();
-            n.flags |= Notification.FLAG_INSISTENT;
-            manager.notify(ID, n);
+            manager.notify(ID, ringNotification(host, manager, "Operator 0", caller,
+                action("show"), action("decline"), action("answer")));
         }
         if (host.hasWindowFocus()) showPrompt();
+    }
+
+    /**
+     * A ring's notification in the system call style: the caller, a red
+     * Decline and a green Answer. The call style needs the full-screen
+     * screen; without that permission the ring keeps plain actions.
+     */
+    static Notification ringNotification(Context ctx, NotificationManager manager, String title, String text,
+            PendingIntent show, PendingIntent decline, PendingIntent answer) {
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL)
+            .setSmallIcon(R.drawable.ic_call)
+            .setColor(ctx.getColor(R.color.mark_fill))
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentTitle(title).setContentText(text)
+            .setContentIntent(show).setOngoing(true).setTimeoutAfter(RING_MS);
+        if (Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent()) {
+            builder.setFullScreenIntent(show, true);
+            androidx.core.app.Person caller = new androidx.core.app.Person.Builder()
+                .setName(title).setImportant(true).build();
+            builder.setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, decline, answer));
+        } else {
+            builder.addAction(R.drawable.ic_call_end, "Decline", decline).addAction(R.drawable.ic_call, "Answer", answer);
+        }
+        Notification n = builder.build();
+        n.flags |= Notification.FLAG_INSISTENT;
+        return n;
     }
 
     void showPrompt() {
@@ -145,7 +173,11 @@ final class OperatorCalls {
         reply = null;
         call = null;
         callback.accept(command);
+        if (!command.equals("answer") && !MainActivity.inFront() && NinaConnectionService.live == null) Native.lean(true);
     }
+
+    /** Whether a call rings now. */
+    boolean ringing() { return call != null; }
 
     void close() {
         stop(call);

@@ -294,6 +294,7 @@ async fn main() {
             let at = dir.clone();
             r.set_disk_probe(Box::new(move || disk_space(&at)));
             r.set_devnet(devnet_on);
+            literate_keeper::push::allow_private_http(devnet_on);
             r.set_welcome(welcome);
             r
         }
@@ -573,12 +574,36 @@ async fn main() {
     {
         let links = links.clone();
         let world = world.clone();
+        let dir = dir.clone();
+        let subject = std::env::var("KEEPER_PUSH_SUBJECT").unwrap_or_else(|_| "https://nina.family/".into());
         tokio::spawn(async move {
             let mut n = 0u32;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                let outs = world.lock().await.tick();
+                let (outs, rings) = {
+                    let mut w = world.lock().await;
+                    (w.tick(), w.take_ring_pushes())
+                };
                 route(outs, &links).await;
+                // A ring the owner's devices cannot hear live wakes them by
+                // push. The log names the device and the result, never the
+                // endpoint or the token.
+                for job in rings {
+                    let dir = dir.clone();
+                    let subject = subject.clone();
+                    tokio::spawn(async move {
+                        for s in literate_keeper::ringpush::send_ring(&dir, &job, &subject).await {
+                            eprintln!(
+                                "keeper: ring push #{} {} {}: {}{}",
+                                job.ext,
+                                &s.device[..s.device.len().min(8)],
+                                s.kind,
+                                if s.ok { "sent" } else { "failed" },
+                                if s.ok { String::new() } else { format!(" ({})", s.why) },
+                            );
+                        }
+                    });
+                }
                 n += 1;
                 if n % 50 == 0 {
                     world.lock().await.flush();
@@ -2054,6 +2079,7 @@ mod tests {
             },
             host: None,
             devnet: false,
+            push: None,
             crypto: None,
         };
         write_raw(&mut send, &encode_bounded(&hi).unwrap())
@@ -2144,6 +2170,7 @@ mod tests {
             who: Who { tab: "t".into(), name: "t".into(), hue: 0.0 },
             host: None,
             devnet: false,
+            push: None,
             crypto: None,
         };
         write_raw(&mut send, &encode_bounded(&hi).unwrap()).await.unwrap();
@@ -2185,6 +2212,7 @@ mod tests {
             },
             host: None,
             devnet: false,
+            push: None,
             crypto: None,
         };
 
