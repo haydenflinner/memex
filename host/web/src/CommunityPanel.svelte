@@ -1,6 +1,7 @@
 <script lang="ts">
     import { hueOf } from './social';
     import UiIcon from './UiIcon.svelte';
+    import QrScan from './QrScan.svelte';
     import type { Notify, Role } from './communities';
     import { CommunityPanelModel, type CommunityPanelProps } from './ui/communitypanel.gen.svelte';
 
@@ -41,6 +42,7 @@
                 <input bind:value={m.joinText} placeholder="paste an invite link" />
                 <button disabled={!m.joinText.trim() || !!m.busy} onclick={() => m.joinCommunity()}>join</button>
             </div>
+            <div class="row"><QrScan kinds={['invite']} onLink={(url) => m.joinLink(url)} /></div>
         {:else}
             {@const c = m.v.c}
             <header>

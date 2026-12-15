@@ -1,6 +1,7 @@
 <script lang="ts">
     // ConnectSheet — thin Svelte 5 view over `host/web/memex/ui/connectsheet.svelte.lina`.
     import UiIcon from './UiIcon.svelte';
+    import QrScan from './QrScan.svelte';
     import {
         CONNECT_SIGNAL_TEXT,
         CONNECT_WHO,
@@ -119,6 +120,7 @@
         />
         <button class="go" disabled={!m.joinText.trim()} onclick={() => m.join()}>join</button>
         <button class="names" title="your names" onclick={() => props.onNames()}>names</button>
+        <div class="footscan"><QrScan onLink={(url) => m.joinLink(url)} /></div>
     </div>
 </div>
 
@@ -325,9 +327,18 @@
     }
     .foot {
         display: flex;
+        flex-wrap: wrap;
         gap: 6px;
         padding: 8px 10px 10px;
         border-top: 1px solid var(--border, #d8d2c4);
+    }
+    .footscan {
+        flex: 1 0 100%;
+    }
+    .footscan :global(.qrscan-btn) {
+        width: 100%;
+        min-height: 36px;
+        padding: 5px 10px;
     }
     .foot input {
         flex: 1;

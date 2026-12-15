@@ -1,6 +1,7 @@
 <script lang="ts">
     // JoinWizard — thin Svelte 5 view over `host/web/memex/ui/joinwizard.svelte.lina`.
     import { APP_NAME } from './brand.ts';
+    import QrScan from './QrScan.svelte';
     import { JoinWizardModel, type JoinWizardProps } from './ui/joinwizard.gen.svelte';
 
     let props: JoinWizardProps = $props();
@@ -78,9 +79,10 @@
 
         {:else if m.step === 'restore'}
             <h2>Welcome back</h2>
-            <p>Best: paste a device link from a device that is already you. A saved keycard works too.</p>
-            <p class="dim">On your other device: Connect → show code, then copy or photograph its QR. A device link adds this phone without copying the master keycard.</p>
-            <input type="file" accept="image/*" onchange={(e) => void m.restoreFile(e)} />
+            <p>Best: scan or paste a device link from a device that is already you. A saved keycard works too.</p>
+            <p class="dim">On your other device, open Connect and tap "show code". Scan its QR code here, or copy its link. A device link adds this device and does not copy your keycard.</p>
+            <div class="wizscan"><QrScan kinds={['keycard', 'link']} onLink={(url) => void m.restore(url)} /></div>
+            <label class="wizfile">Or pick a photo of the code<input type="file" accept="image/*" onchange={(e) => void m.restoreFile(e)} /></label>
             <textarea bind:value={m.recText} placeholder="https://…#t=link.… or keycard.…" rows="2" spellcheck="false"></textarea>
             {#if m.err}<p class="err">{m.err}</p>{/if}
             <div class="wizrow">
@@ -235,7 +237,35 @@
     }
     .wizcard input[type='file'] {
         font-size: 14px;
+        margin-top: 4px;
+        display: block;
+    }
+    .wizscan {
+        margin-top: 10px;
+    }
+    .wizscan :global(.qrscan-btn) {
+        width: 100%;
+        font-weight: 600;
+    }
+    .wizfile {
+        display: inline-block;
         margin-top: 8px;
+        font-size: 13px;
+        color: var(--wc-dim);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+        cursor: pointer;
+    }
+    .wizfile:hover,
+    .wizfile:focus-within {
+        color: inherit;
+    }
+    .wizfile input {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+        overflow: hidden;
     }
     .qr {
         display: block;
