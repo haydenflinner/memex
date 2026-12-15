@@ -22,6 +22,7 @@
 //
 // Cells are `parse::Value`s: `Number` for int64 and float64, `String` for utf8.
 
+use "../../host/web/lessons/binary-struct";
 use std::bytes;
 use std::bytes::Bytes;
 use std::http;
@@ -61,9 +62,23 @@ struct QueryResult {
 
 fn par1() -> Bytes { bytes::from_utf8("PAR1") }
 
+struct ParquetTail {
+    #[bytes(4)] #[endian(le)] length: int,
+    #[magic("PAR1")] signature: Bytes,
+}
+
 // ── Value helpers ─────────────────────────────────────────────────────
 
 fn num(v: Value) -> float { v.float_or(0.0) }
+
+// JSON stores numbers as floats. Reject a fractional size before converting it.
+fn wire_count(v: Value) -> int! {
+    let x = v.float_or(-1.0);
+    if x < 0.0 || x > 9007199254740991.0 || x.to_int().to_float() != x {
+        raise "Expected a nonnegative integer size";
+    }
+    x.to_int()
+}
 
 /// -1, 0 or 1 for two numbers or two strings; `null` when the kinds differ (never matches).
 fn value_cmp(a: Value, b: Value) -> int? {
@@ -101,70 +116,73 @@ fn fields_of(v: Value) -> [Field] {
 /// One column of `values` as a little-endian buffer plus its min/max stats.
 /// utf8 layout: [u32 count][u32 offsets[count+1]][utf8 payload bytes].
 fn encode_column_chunk(ty: str, values: [Value]) -> ChunkOut! {
-    let n = values.len();
     let mn = Value::Null;
     let mx = Value::Null;
     for v in values {
         if mn == Value::Null || (value_cmp(v, mn) ?? 0) < 0 { mn = v; }
         if mx == Value::Null || (value_cmp(v, mx) ?? 0) > 0 { mx = v; }
     }
-    if ty == "int64" {
-        let parts: [Bytes] = [];
-        for v in values { parts.push(bytes::i64_le(num(v).to_int())); }
-        return ChunkOut { buf = bytes::join(parts), min = mn, max = mx };
-    }
-    if ty == "float64" {
-        let parts: [Bytes] = [];
-        for v in values { parts.push(bytes::f64_le(num(v))); }
-        return ChunkOut { buf = bytes::join(parts), min = mn, max = mx };
-    }
-    if ty == "utf8" {
-        let offsets: [Bytes] = [bytes::u32_le(n)?];
-        let payload: [Bytes] = [];
-        let cursor = 0;
-        for v in values {
-            let b = bytes::from_utf8(v.str_or(""));
-            offsets.push(bytes::u32_le(cursor)?);
-            payload.push(b);
-            cursor += b.len();
-        }
-        offsets.push(bytes::u32_le(cursor)?);
-        return ChunkOut { buf = bytes::concat(bytes::join(offsets), bytes::join(payload)), min = mn, max = mx };
-    }
-    raise f"Unsupported column type: {ty}";
+    ChunkOut { buf = column_bytes(ty, values, true)?, min = mn, max = mx }
 }
 
-/// A raw column chunk back into cells.
-fn decode_column_chunk(ty: str, buf: Bytes, row_count: int) -> [Value]! {
-    let out: [Value] = [];
+// Parquet prefixes its string offsets with a count. Flight carries it in metadata.
+fn column_bytes(ty: str, values: [Value], counted: bool) -> Bytes! {
+    let w = bin_writer();
     if ty == "int64" {
-        let i = 0;
-        while i < row_count { out.push(Value::Number((buf.read_i64_le(i * 8)?).to_float())); i += 1; }
-        return out;
-    }
-    if ty == "float64" {
-        let i = 0;
-        while i < row_count { out.push(Value::Number(buf.read_f64_le(i * 8)?)); i += 1; }
-        return out;
-    }
-    if ty == "utf8" {
-        let n = buf.read_u32_le(0)?;
-        let data_start = 4 + (n + 1) * 4;
-        let i = 0;
-        while i < n {
-            let s = buf.read_u32_le(4 + i * 4)?;
-            let e = buf.read_u32_le(4 + (i + 1) * 4)?;
-            out.push(Value::String((buf.slice(data_start + s, data_start + e).to_utf8()?)));
-            i += 1;
+        for v in values { w.u64(num(v).to_int(), true)?; }
+    } else if ty == "float64" {
+        for v in values { w.f64(num(v), true)?; }
+    } else if ty == "utf8" {
+        if counted { w.u32(values.len(), true)?; }
+        let payload: [Bytes] = [];
+        let offset = 0;
+        w.u32(0, true)?;
+        for v in values {
+            let b = bytes::from_utf8(v.str_or(""));
+            payload.push(b);
+            offset += b.len();
+            w.u32(offset, true)?;
         }
-        return out;
-    }
-    raise f"Unsupported column type: {ty}";
+        for b in payload { w.put(b)?; }
+    } else { raise f"Unsupported column type: {ty}"; }
+    w.finish()?
+}
+
+fn decode_column_chunk(ty: str, buf: Bytes, row_count: int) -> [Value]! {
+    read_column(ty, buf, row_count, true)?
+}
+
+fn read_column(ty: str, buf: Bytes, rows: int, counted: bool) -> [Value]! {
+    let out: [Value] = [];
+    let r = bin_reader(buf, BinMode::Complete);
+    if rows < 0 { raise "Negative row count"; }
+    if ty == "int64" || ty == "float64" {
+        if rows != r.left() div 8 || r.left() mod 8 != 0 { raise "Invalid numeric column length"; }
+        for _i in 0..rows {
+            let value = if ty == "int64" { (r.u64(true)?).to_float() } else { r.f64(true)? };
+            out.push(Value::Number(value));
+        }
+    } else if ty == "utf8" {
+        if counted && r.u32(true)? != rows { raise "Wrong row count"; }
+        if rows >= r.left() div 4 { raise "Missing string offsets"; }
+        let offsets = bin_reader(r.take((rows + 1) * 4)?, BinMode::Complete);
+        let start = offsets.u32(true)?;
+        if start != 0 { raise "Wrong first offset"; }
+        for _i in 0..rows {
+            let end = offsets.u32(true)?;
+            let cell = r.take(end - start)?;
+            out.push(Value::String(cell.to_utf8()?));
+            start = end;
+        }
+        if r.left() != 0 { raise "Extra string data"; }
+    } else { raise f"Unsupported column type: {ty}"; }
+    out
 }
 
 /// A Parquet-framed object with several row groups. Each row group maps a
 /// column name to its cells; every column of a group has the same length.
 fn build_parquet_object(schema: [Field], row_groups: [{[Value]}]) -> ParquetObject! {
+    if schema.len() == 0 { raise "A row group needs at least one column"; }
     let parts: [Bytes] = [par1()];
     let offset = 4;
     let rg_metas: [Value] = [];
@@ -203,8 +221,8 @@ fn build_parquet_object(schema: [Field], row_groups: [{[Value]}]) -> ParquetObje
     });
     let footer = bytes::from_utf8(parse::to_json(metadata)?);
     parts.push(footer);
-    parts.push(bytes::u32_le(footer.len())?);
-    parts.push(par1());
+    let tail = ParquetTail { length = footer.len(), signature = par1() };
+    parts.push(bin_encode!(ParquetTail, tail)?);
     ParquetObject { buffer = bytes::join(parts), metadata }
 }
 
@@ -265,8 +283,9 @@ fn probe_parquet_footer(url: str) -> FooterProbe! {
     if total < 12 { raise f"Invalid Content-Length: {total}"; }
     // the last 8 bytes: [u32 LE footer length]["PAR1"]
     let tail = range_get(url, total - 8, total - 1)?;
-    if tail.slice(4, 8) != par1() { raise f"Invalid Parquet trailer magic: {tail.slice(4, 8).to_hex()}"; }
-    let footer_len = tail.read_u32_le(0)?;
+    let r = bin_reader(tail, BinMode::Complete);
+    let footer_len = (bin_decode!(ParquetTail, r)?).length;
+    if footer_len < 1 || footer_len > total - 12 { raise "Invalid footer length"; }
     let footer = range_get(url, total - 8 - footer_len, total - 9)?;
     FooterProbe { total_bytes = total, footer_bytes = 8 + footer_len, metadata = parse::from_json(footer.to_utf8()?)? }
 }
@@ -297,12 +316,20 @@ fn query_parquet_range_pushdown(url: str, columns: [str], preds: [Pred]) -> Quer
     for rg in groups {
         if !row_group_may_match(rg, preds) { pruned += 1; continue; }
         scanned += 1;
-        let rows = rg.get("numRows").int_or(0);
+        let rows = wire_count(rg.get("numRows"))?;
+        if rows > probe.total_bytes { raise "Invalid row group size"; }
+        if fetch.len() == 0 { continue; }
         let decoded: {[Value]} = dict::new();
         for c in fetch {
             let chunk = rg.get("columns").get(c);
-            let off = chunk.get("offset").int_or(0);
-            let len = chunk.get("length").int_or(0);
+            let off = wire_count(chunk.get("offset"))?;
+            let len = wire_count(chunk.get("length"))?;
+            let limit = probe.total_bytes - probe.footer_bytes;
+            if off < 4 || off > limit || len > limit - off {
+                raise "Column falls outside the data section";
+            }
+            if len == 0 && rows == 0 { decoded[c] = []; continue; }
+            if len == 0 { raise "Missing column data"; }
             let body = range_get(url, off, off + len - 1)?;
             data_bytes += body.len();
             ranges += 1;
