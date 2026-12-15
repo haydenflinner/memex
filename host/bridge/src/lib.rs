@@ -62,9 +62,18 @@ impl PathSelector for RelayOnLoopbackAlias {
 const ALPN: &[u8] = b"lit/page-sync/1";
 /// The frame ceiling, the same as literate-net's and the keeper's.
 const MAX_FRAME: u32 = 16 * 1024 * 1024;
-/// The same conn idle timeout as literate-net (the keeper negotiates
-/// the minimum of both sides).
-const CONN_MAX_IDLE: Duration = Duration::from_secs(150);
+/// Conn-level idle timeout. Negotiated min against the peer, so the
+/// keeper sets the same value. 600s lives through two missed beats of the
+/// keeper's 240s keep-alive, which is the only beat a lean client hears,
+/// and through a backgrounded tab's once-a-minute timer throttle.
+const CONN_MAX_IDLE: Duration = Duration::from_secs(600);
+/// The conn-wide QUIC keep-alive. Longer than `CONN_MAX_IDLE`, so it never
+/// fires: path keep-alives beat in the foreground (iroh's 5s), and a lean
+/// endpoint relies on the keeper's beat (`Heartbeat`).
+const CONN_KEEP_ALIVE: Duration = Duration::from_secs(3600);
+/// How long a lean endpoint waits, with nothing from the relay, before
+/// it pings the relay itself.
+const LEAN_BEAT: Duration = Duration::from_secs(270);
 /// The relay value that turns the relay off and skips address lookup.
 /// Only tests use it: two bridges on one machine dial by direct address.
 pub const NO_RELAY: &str = "-";
@@ -279,6 +288,16 @@ impl Shared {
                 Ok(Value::String(BASE64URL_NOPAD.encode(&bytes)))
             }
             "sign" => Ok(b64(&self.ep(v)?.secret_key().sign(&bytes_of(v)?).to_bytes())),
+            // r[impl net.heartbeat.lean]
+            "lean" => {
+                let lean = v.get("on").and_then(Value::as_bool).unwrap_or(false);
+                self.ep(v)?.set_heartbeat(if lean {
+                    iroh::endpoint::Heartbeat::Lean(LEAN_BEAT)
+                } else {
+                    iroh::endpoint::Heartbeat::Default
+                });
+                Ok(Value::Bool(lean))
+            }
             "remote" => {
                 let c = self.conn(v)?;
                 Ok(Value::String(c.state().remote_id(c.remote_hint).to_string()))
@@ -395,6 +414,7 @@ impl Shared {
         };
         let transport = QuicTransportConfig::builder()
             .max_idle_timeout(Some(CONN_MAX_IDLE.try_into().map_err(err)?))
+            .keep_alive_interval(CONN_KEEP_ALIVE)
             .build();
         let ep = if relay == NO_RELAY {
             iroh::Endpoint::builder(presets::Minimal)

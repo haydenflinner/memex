@@ -20,6 +20,9 @@ final class OperatorCalls {
     private final MainActivity host;
     private final NotificationManager manager;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    /** Held while a call rings, with a timeout, so the CPU stays up for the answer. */
+    private PowerManager.WakeLock ringWake;
+    static final long RING_MS = 30000;
     private Consumer<String> reply;
     private static java.lang.ref.WeakReference<OperatorCalls> active = new java.lang.ref.WeakReference<>(null);
 
@@ -71,7 +74,14 @@ final class OperatorCalls {
         call = id;
         reply = callback;
         String token = state.token();
-        handler.postDelayed(() -> respond("decline", token), 30000);
+        // r[impl host.android.lean-standby]
+        if (ringWake == null) {
+            ringWake = host.getSystemService(PowerManager.class).newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, host.getPackageName() + ":ring");
+            ringWake.setReferenceCounted(false);
+        }
+        ringWake.acquire(RING_MS + 5000);
+        handler.postDelayed(() -> respond("decline", token), RING_MS);
         if (notifications()) {
             PendingIntent show = action("show");
             NotificationCompat.Builder builder = new NotificationCompat.Builder(host, CHANNEL)
@@ -80,7 +90,7 @@ final class OperatorCalls {
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setContentTitle("Operator 0").setContentText(caller)
-                .setContentIntent(show).setOngoing(true).setTimeoutAfter(30000)
+                .setContentIntent(show).setOngoing(true).setTimeoutAfter(RING_MS)
                 .addAction(0, "Decline", action("decline")).addAction(0, "Answer", action("answer"));
             if (Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent()) builder.setFullScreenIntent(show, true);
             Notification n = builder.build();
@@ -124,6 +134,7 @@ final class OperatorCalls {
 
     private void finish(String command) {
         manager.cancel(ID);
+        if (ringWake != null && ringWake.isHeld()) ringWake.release();
         handler.removeCallbacksAndMessages(null);
         if (prompt != null) prompt.dismiss();
         prompt = null;

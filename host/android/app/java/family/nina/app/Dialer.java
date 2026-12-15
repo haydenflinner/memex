@@ -41,7 +41,7 @@ final class Dialer {
         panel.setPadding(pad, pad, pad, pad);
 
         standby = new android.widget.Switch(ctx);
-        standby.setText("Operator standby   ");
+        standby.setText("Keep a live connection (uses more battery)   ");
         standby.setTextColor(fg);
         standby.setMinHeight(dp(48));
         standby.setOnClickListener(v -> host.standby(standby.isChecked()));
