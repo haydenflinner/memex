@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.text.InputType;
 import android.view.View;
 import android.view.WindowInsets;
@@ -112,6 +113,10 @@ public final class MainActivity extends Activity {
     private final HashMap<String, Button> phoneButtons = new HashMap<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean alive;
+    /** Between onStart and onStop. The shell's own timers run only then. */
+    private volatile boolean shown;
+    /** Held for a few seconds around data from the core while the app is in the background. */
+    private PowerManager.WakeLock dataWake;
     private PrivateDrawing privateDrawing;
     private boolean launchKeypad;
     private boolean onboardingLocked = true;
@@ -234,6 +239,7 @@ public final class MainActivity extends Activity {
         fitInsets(root);
 
         alive = true;
+        shown = true;
         Thread pump = new Thread(this::pump, "nina-pump");
         pump.setDaemon(true);
         pump.start();
@@ -1001,8 +1007,9 @@ public final class MainActivity extends Activity {
         web.evaluateJavascript(js, r -> updateNavState(unjs(r)));
     }
 
+    // r[impl host.android.lean-standby]
     private void pollNav() {
-        if (!alive) return;
+        if (!alive || !shown) return;
         if (web != null) {
             web.evaluateJavascript("(window.__ninaViewState?JSON.stringify(window.__ninaViewState()):'')", r -> updateNavState(unjs(r)));
         }
@@ -1138,7 +1145,7 @@ public final class MainActivity extends Activity {
 
     /** While anything is queued, look for due entries every two seconds. */
     private void outboxTick() {
-        if (!alive) return;
+        if (!alive || !shown) return;
         try {
             if (voiceJournal.pending() > 0) kickOutbox();
         } catch (Exception e) {
@@ -1278,11 +1285,18 @@ public final class MainActivity extends Activity {
         return (int) (v * android.content.res.Resources.getSystem().getDisplayMetrics().density);
     }
 
-    /** Answers from the Rust core go to the page in batches, on the UI thread. */
+    /**
+     * Answers from the Rust core go to the page in batches, on the UI thread.
+     * The wait is long: the core wakes it when data arrives. In the
+     * background the CPU may sleep between two batches, so each batch holds
+     * a short wakelock while the page handles it (a ring, a call signal).
+     */
+    // r[impl host.android.lean-standby]
     private void pump() {
         while (alive) {
-            String batch = Native.next(1000);
+            String batch = Native.next(60000);
             if (batch == null) continue;
+            if (!shown) holdForData();
             final String js = "window.__ninaNative&&window.__ninaNative.reply(" + batch + ")";
             ui.post(() -> {
                 if (web != null) web.evaluateJavascript(js, null);
@@ -1345,6 +1359,30 @@ public final class MainActivity extends Activity {
      * app's flush (every held page's write transaction opens at once), and
      * a frozen process cannot finish a 400 ms debounce.
      */
+    private void holdForData() {
+        if (dataWake == null) {
+            dataWake = getSystemService(PowerManager.class).newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, getPackageName() + ":data");
+            dataWake.setReferenceCounted(false);
+        }
+        dataWake.acquire(DATA_WAKE_MS);
+    }
+
+    /** How long the page may take to handle data from the core while the app is in the background. */
+    static final long DATA_WAKE_MS = 5000;
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        boolean was = shown;
+        shown = true;
+        if (!was && alive) {
+            ui.post(this::pollNav);
+            ui.post(this::outboxTick);
+        }
+        if (web != null) web.evaluateJavascript("window.dispatchEvent(new Event('nina-foreground'))", null);
+    }
+
     @Override
     protected void onPause() {
         if (privateDrawing != null) privateDrawing.finishStroke();
@@ -1381,6 +1419,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         backgroundedAt = System.currentTimeMillis();
+        shown = false;
+        if (web != null) web.evaluateJavascript("window.dispatchEvent(new Event('nina-background'))", null);
         if (voice != null) {
             try {
                 if (new JSONObject(voice.stateJson()).optBoolean("recording")) voice.stop();

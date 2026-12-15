@@ -83,7 +83,8 @@ fn alias_rewrites_ticket_addrs() {
     let a = alias_addr(addr, Some("10.0.2.2".parse().unwrap()));
     let got: Vec<String> = a.addrs.iter().map(|t| format!("{t:?}")).collect();
     assert!(got.iter().any(|s| s.contains("10.0.2.2:4000")), "{got:?}");
-    assert!(got.iter().any(|s| s.contains("192.168.1.66:4000")), "{got:?}");
+    // The emulator cannot reach the host's LAN, so loopback mode drops LAN paths.
+    assert!(!got.iter().any(|s| s.contains("192.168.1.66")), "{got:?}");
     assert!(got.iter().any(|s| s.contains("http://10.0.2.2:60610/")), "{got:?}");
     assert!(!got.iter().any(|s| s.contains("127.0.0.1") || s.contains("localhost")), "{got:?}");
 }
@@ -189,4 +190,39 @@ fn reset_forgets_every_handle() {
     assert_eq!(a.sync(json!({"op": "reset"})).unwrap(), json!(1));
     assert!(a.sync(json!({"op": "ticket", "h": h(&ep)})).unwrap_err().contains("gone"));
     assert_eq!(a.sync(json!({"op": "reset"})).unwrap(), json!(0));
+}
+
+/// QUIC PING frames one bridge sent on its link to the other in `secs`
+/// seconds, after both set `lean` (or not). The baseline starts 6 s later:
+/// noq lets a keep-alive timer that was armed before the change fire once.
+fn pings_over(lean: bool, secs: u64) -> u64 {
+    let mut a = Shim::new();
+    let mut b = Shim::new();
+    let ea = a.ask(json!({"op": "bind", "relay": NO_RELAY, "secret": ""})).unwrap();
+    let eb = b.ask(json!({"op": "bind", "relay": NO_RELAY, "secret": ""})).unwrap();
+    let ticket = b.sync(json!({"op": "ticket", "h": h(&eb)})).unwrap();
+    let accept = b.start(json!({"op": "accept", "h": h(&eb)}));
+    let conn_a = a.ask(json!({"op": "connect", "h": h(&ea), "ticket": ticket})).unwrap();
+    assert_eq!(a.ask(json!({"op": "settled", "h": h(&conn_a)})).unwrap(), json!(true));
+    b.wait(accept).unwrap();
+    assert_eq!(a.sync(json!({"op": "lean", "h": h(&ea), "on": lean})).unwrap(), json!(lean));
+    assert_eq!(b.sync(json!({"op": "lean", "h": h(&eb), "on": lean})).unwrap(), json!(lean));
+    let conn = match a.b.shared.objs.lock().unwrap().map.get(&h(&conn_a)).cloned() {
+        Some(Obj::Conn(c)) => c,
+        _ => panic!("no conn"),
+    };
+    let ConnState::Live(c) = conn.state() else { panic!("conn not live") };
+    std::thread::sleep(Duration::from_secs(6));
+    let before = c.stats().frame_tx.ping;
+    std::thread::sleep(Duration::from_secs(secs));
+    c.stats().frame_tx.ping - before
+}
+
+/// A lean endpoint sends no keep-alive of its own: two default endpoints
+/// on loopback ping each other every few seconds, two lean ones never.
+// r[verify net.heartbeat.lean]
+#[test]
+fn lean_endpoints_send_no_keep_alive() {
+    assert!(pings_over(false, 7) >= 1, "a default endpoint keeps its path alive");
+    assert_eq!(pings_over(true, 7), 0, "a lean endpoint sent a keep-alive");
 }

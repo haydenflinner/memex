@@ -70,6 +70,16 @@ fn frame_tag(body: &[u8]) -> String {
 /// client stopped reading. The link drops.
 const WRITE_STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The keeper's QUIC keep-alive on every path. A phone in the background
+/// sends nothing of its own, so this is its only beat: under the common
+/// 5-minute idle timeout of carrier NATs and of the relay's reverse proxy.
+const KEEPER_BEAT: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// A connection lives through two missed beats. The client ends set the
+/// same (literate-net and literate-bridge `CONN_MAX_IDLE`); QUIC takes the
+/// smaller of the two.
+const CONN_MAX_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+
 type Links = Arc<Mutex<HashMap<String, (u64, LinkTx)>>>;
 /// Per-link unsent-byte tallies, readable without an await. The
 /// world's backlog probe (sealed-log pacing) reads it under its own
@@ -338,13 +348,14 @@ async fn main() {
         vec![ALPN.to_vec()]
     };
     // Conn-level idle timeout, QUIC takes the min of both ends, and the
-    // browser end raises its own (literate-net CONN_MAX_IDLE): a parked
+    // client ends raise their own (literate-net CONN_MAX_IDLE): a parked
     // tab's heartbeat stalls to ~once a minute under Chrome throttling,
-    // so the default 30s used to reap every backgrounded visitor.
+    // and a phone in the background beats once in minutes, so the
+    // default 30s used to reap every backgrounded visitor.
+    // r[impl keeper.heartbeat.lean]
     let transport = QuicTransportConfig::builder()
-        .max_idle_timeout(Some(
-            std::time::Duration::from_secs(150).try_into().unwrap(),
-        ))
+        .max_idle_timeout(Some(CONN_MAX_IDLE.try_into().unwrap()))
+        .keep_alive_interval(KEEPER_BEAT)
         .build();
     let ep = if no_relay {
         // Minimal, not Empty: bind() requires a crypto provider and Empty
@@ -378,6 +389,11 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // The keeper is the one slow beat for every client. A client in the
+    // foreground keeps its own paths alive every few seconds; a phone in
+    // the background beats with nothing, and this beat (with the phone's
+    // ACK) keeps its relay path and the relay link alive.
+    ep.set_heartbeat(iroh::endpoint::Heartbeat::Server(KEEPER_BEAT));
     lap("bind", &mut t);
 
     {
@@ -536,7 +552,6 @@ async fn main() {
     tokio::spawn(stun::serve(stun_port));
 
     // Accept loop, one task per connection carrying one framed stream.
-    let conns_hb = conns.clone();
     {
         let links = links.clone();
         let world = world.clone();
@@ -552,11 +567,9 @@ async fn main() {
         });
     }
 
-    // Fan-out tick + periodic flush + the inbound-liveness beat,
-    // clients declare a link dead on ~3min of inbound silence, so an
-    // otherwise-idle conn needs bytes flowing out to stay provably
-    // alive. 'k' is the client's own heartbeat byte; receivers ignore
-    // unknown datagrams.
+    // Fan-out tick + periodic flush. A client that wants proof of
+    // life sends `k` and gets `k` back (see `serve_conn`), so the client
+    // sets the beat and the keeper sends nothing on its own timer.
     {
         let links = links.clone();
         let world = world.clone();
@@ -569,11 +582,6 @@ async fn main() {
                 n += 1;
                 if n % 50 == 0 {
                     world.lock().await.flush();
-                }
-                if n % 200 == 0 {
-                    for (_, (_, c)) in conns_hb.lock().await.iter() {
-                        let _ = c.send_datagram(bytes::Bytes::from_static(b"k"));
-                    }
                 }
             }
         });
@@ -1242,6 +1250,11 @@ async fn serve_conn(
                 match dg {
                     Ok(bytes) => {
                         note_inbound();
+                        // r[impl keeper.heartbeat.echo]
+                        if bytes.as_ref() == b"k" {
+                            let _ = conn.send_datagram(bytes::Bytes::from_static(b"k"));
+                            continue;
+                        }
                         let targets = world.lock().await.on_datagram(&remote_id, &bytes);
                         if !targets.is_empty() {
                             let cs = conns.lock().await;
@@ -2085,6 +2098,64 @@ mod tests {
             "link desynced or closed: {f:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One slow beat: the keeper's keep-alive is 240 s, a link lives
+    /// through 600 s of silence, and each relay we deploy waits longer
+    /// than one beat before it pings a client.
+    // r[verify keeper.heartbeat.lean]
+    #[test]
+    fn the_keeper_beat_is_slow_and_the_relays_wait_for_it() {
+        assert_eq!(KEEPER_BEAT, std::time::Duration::from_secs(240));
+        assert_eq!(CONN_MAX_IDLE, std::time::Duration::from_secs(600));
+        assert!(CONN_MAX_IDLE >= KEEPER_BEAT * 2, "a link lives through two missed beats");
+        for toml in [include_str!("../../deploy/relay.toml"), include_str!("../../deploy/vannevar/relay.toml")] {
+            let secs: u64 = toml
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("client_ping_secs"))
+                .and_then(|r| r.trim_start_matches([' ', '=']).trim().parse().ok())
+                .expect("client_ping_secs in the relay config");
+            assert!(secs >= KEEPER_BEAT.as_secs(), "the relay pings after {secs} s");
+        }
+    }
+
+    /// The client sets the pace of its heartbeat: a `k` datagram comes
+    /// straight back, and the keeper sends none on its own.
+    // r[verify keeper.heartbeat.echo]
+    #[tokio::test]
+    async fn heartbeat_k_is_answered_not_broadcast() {
+        let network = TestNetwork::new();
+        let server = mem_endpoint(&network).await;
+        let client = mem_endpoint(&network).await;
+        let links: Links = Arc::new(Mutex::new(HashMap::new()));
+        let conns: Conns = Arc::new(Mutex::new(HashMap::new()));
+        let backlogs: Backlogs = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let dir = tmpdir();
+        let world = Arc::new(Mutex::new(World::open(&dir, "keeper").unwrap()));
+        let server_id = server.id();
+        tokio::spawn(async move {
+            serve_conn(server.accept().await.unwrap(), links, conns, backlogs, world, None).await
+        });
+        let conn = client.connect(mem_addr(server_id), ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hi = Frame::Hi {
+            v: 5,
+            who: Who { tab: "t".into(), name: "t".into(), hue: 0.0 },
+            host: None,
+            devnet: false,
+            crypto: None,
+        };
+        write_raw(&mut send, &encode_bounded(&hi).unwrap()).await.unwrap();
+        assert!(matches!(read_frame(&mut recv).await, Ok(Some(Frame::Hi { .. }))));
+        let quiet = tokio::time::timeout(std::time::Duration::from_secs(2), conn.read_datagram()).await;
+        assert!(quiet.is_err(), "the keeper sent a datagram nobody asked for");
+        conn.send_datagram(bytes::Bytes::from_static(b"k")).unwrap();
+        let back = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_datagram())
+            .await
+            .expect("no answer to k")
+            .unwrap();
+        assert_eq!(back.as_ref(), b"k");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
