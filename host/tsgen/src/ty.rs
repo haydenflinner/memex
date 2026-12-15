@@ -764,6 +764,8 @@ impl Gen<'_> {
                         (Some("min" | "max"), Ty::List(inner)) if inner.is_number() => Ty::Opt(inner),
                         (Some("map" | "flat_map"), Ty::List(_)) => Ty::List(Box::new(Ty::Unknown)),
                         (Some("reduce"), Ty::List(_)) => Ty::Any,
+                        // `xs.fold(init, f)` is the type of its start value.
+                        (Some("fold"), Ty::List(_)) => call.arguments.first().map_or(Ty::Unknown, |a| self.prove(&a.value)),
                         (Some("flatten"), Ty::List(inner)) => match *inner {
                             inner @ Ty::List(_) => inner,
                             _ => Ty::List(Box::new(Ty::Unknown)),

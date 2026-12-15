@@ -1230,9 +1230,17 @@ impl<'a> Gen<'a> {
         if is_rec_closure {
             if let Some(name) = l.left.as_ident() {
                 if name.lexeme != "_" {
-                    let (ty, note) = match &l.annotation {
-                        Some(a) => (self.decls.ty(a), format!(": {}", self.ts_type(a, at))),
-                        None => (Ty::Any, String::new()),
+                    let (ty, note) = match (&l.annotation, l.right.kind()) {
+                        (Some(a), _) => (self.decls.ty(a), format!(": {}", self.ts_type(a, at))),
+                        // `let f = |i: int| -> int { … }` types its calls by the
+                        // closure's own signature, so `f(i).to_float()` ejects
+                        // like any other int.
+                        (None, ExprKind::Closure(c)) if c.return_type.is_some() => {
+                            let params = c.parameters.iter().map(|p| p.annotation.as_ref().map_or(Ty::Unknown, |a| self.decls.ty(a))).collect();
+                            let ret = c.return_type.as_ref().map_or(Ty::Unknown, |a| if *a == parse::components::Annotation::Unit { Ty::Null } else { self.decls.ty(a) });
+                            (Ty::Fn(params, Box::new(ret)), String::new())
+                        }
+                        (None, _) => (Ty::Any, String::new()),
                     };
                     let kw = if self.mutated.contains(&name.lexeme) { "let" } else { "const" };
                     let ts_name = self.declare(name, ty);
@@ -2952,6 +2960,9 @@ impl<'a> Gen<'a> {
                 "to_radix" if args.len() == 1 => (format!("{recv_ts}.toString({})", args_ts[0]), P_POSTFIX),
                 "to_str" if args.is_empty() => (format!("String({recv_ts})"), P_POSTFIX),
                 "to_int" if args.is_empty() => (format!("Math.trunc({recv_ts})"), P_POSTFIX),
+                // A number is already a float in TypeScript; `.to_float()`
+                // was emitted as a call that does not exist.
+                "to_float" if args.is_empty() => (recv_ts, P_POSTFIX),
                 "floor" | "ceil" | "round" | "abs" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "trunc" | "exp" | "log2" | "log10" | "cbrt" | "fround" | "clz32" if args.is_empty() => {
                     (format!("Math.{m}({recv_ts})"), P_POSTFIX)
                 }
@@ -3033,7 +3044,9 @@ impl<'a> Gen<'a> {
                 ("fround", 0) => return (format!("Math.fround({r})"), P_POSTFIX),
                 ("clz32", 0) => return (format!("Math.clz32({r})"), P_POSTFIX),
                 ("imul", 1) => return (format!("Math.imul({r}, {})", a0().unwrap()), P_POSTFIX),
-                ("to_float", 0) => return (r, P_PRIMARY),
+                // The number itself, kept whole: `(a ?? 0).to_float() - b`
+                // must not eject as `a ?? 0 - b`.
+                ("to_float", 0) => return (r_wrap, P_POSTFIX),
                 ("to_str", 0) => return (format!("String({r})"), P_POSTFIX),
                 ("to_fixed", 1) => return (format!("{r_wrap}.toFixed({})", a0().unwrap()), P_POSTFIX),
                 ("to_radix", 1) => return (format!("{r_wrap}.toString({})", a0().unwrap()), P_POSTFIX),
