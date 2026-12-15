@@ -31,11 +31,13 @@ const TRACK_LINKS = `(() => {
     };
     if (window.WebSocket) window.WebSocket = keep(window.WebSocket);
     if (window.RTCPeerConnection) window.RTCPeerConnection = keep(window.RTCPeerConnection);
+    // vite's own socket stays: its reconnect reloads the page
+    const app = (s) => !(s instanceof WebSocket && new URL(s.url).host === location.host);
+    window.__collabOpen = () => [...live].filter((s) => app(s) && (s instanceof WebSocket ? s.readyState === 1 : s.connectionState === 'connected')).length;
     window.__collabCut = () => {
         let n = 0;
         for (const s of live) {
-            // vite's own socket stays: its reconnect reloads the page
-            if (s instanceof WebSocket && new URL(s.url).host === location.host) continue;
+            if (!app(s)) continue;
             if (s instanceof WebSocket ? s.readyState <= 1 : s.connectionState !== 'closed') n++;
             try { s.close(); } catch {}
             live.delete(s);
@@ -46,10 +48,17 @@ const TRACK_LINKS = `(() => {
 
 /// Cut `d` off the network for real, or bring it back: CDP offline mode
 /// for the tab and its worker, and every open link of the page closed.
+/// Returns how many links were open when the cut began: offline mode
+/// can end a link before the close below sees it.
 export async function cut(d, off) {
-    await d.setOffline(off);
-    if (off) return d.eval('window.__collabCut ? window.__collabCut() : -1');
-    return 0;
+    if (!off) {
+        await d.setOffline(false);
+        return 0;
+    }
+    const open = await d.eval('window.__collabOpen ? window.__collabOpen() : -1');
+    await d.setOffline(true);
+    const closed = await d.eval('window.__collabCut ? window.__collabCut() : -1');
+    return Math.max(open, closed);
 }
 
 export async function startCollab({ keeperEnv = {} } = {}) {

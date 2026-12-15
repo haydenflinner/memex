@@ -59,6 +59,9 @@ try {
     await converged([A, B], 'after the reload');
 
     // ── the cut is real ──
+    // Right after a reload the relay link can be between two connects.
+    // Cut only once bob has an open link, so the cut has one to close.
+    await B.waitFor(`window.__collabOpen() > 0`, { timeout: 30000, label: 'bob has an open link' }).catch(() => {});
     const closed = await cut(B, true);
     check('the cut closed bob\'s open links', closed > 0, closed);
     const fromA = await ops.add(A, 420, 60, 'code', '// alice, while bob is away\n');
