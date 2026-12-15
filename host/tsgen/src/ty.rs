@@ -378,6 +378,109 @@ impl Gen<'_> {
         }
     }
 
+    pub(crate) fn broadcast_pair(&self, c: &parse::Call) -> Option<([usize; 2], Ty)> {
+        let name = &c.left.as_ident()?.lexeme;
+        if self.lookup(name).is_some() {
+            return None;
+        }
+        let f = self.decls.fns.get(name)?;
+        let [x, y] = c.arguments.as_slice() else {
+            return None;
+        };
+        if f.parameters.len() != 2
+            || !f.parameters.iter().all(|p| {
+                matches!(
+                    p.annotation.as_ref().map(|a| self.decls.ty(a)),
+                    Some(Ty::Int | Ty::Float | Ty::Bool)
+                )
+            })
+        {
+            return None;
+        }
+        if x.name.is_some() || y.name.is_some() {
+            return None;
+        }
+        let ranks = [x, y].map(|a| {
+            let mut ty = self.prove(&a.value);
+            let mut depth = 0;
+            while let Ty::List(inner) = ty {
+                depth += 1;
+                ty = *inner;
+            }
+            depth + usize::from(matches!(ty, Ty::Bytes | Ty::TypedArray(_)))
+        });
+        let depth = ranks[0].max(ranks[1]);
+        if depth == 0 {
+            return None;
+        }
+        let mut result = self.decls.ty(f.return_type.as_ref()?);
+        for _ in 0..depth {
+            result = Ty::List(Box::new(result));
+        }
+        Some((ranks, result))
+    }
+
+    // r[impl lina.array.lift]
+    // Peel nested unary calls without building a list at each level.
+    pub(crate) fn lifted<'b>(&self, mut c: &'b parse::Call) -> Option<(&'b Expr, Vec<String>, Ty, usize)> {
+        let mut names = Vec::new();
+        let mut output = None;
+        loop {
+            let name = &c.left.as_ident()?.lexeme;
+            if self.lookup(name).is_some() {
+                return None;
+            }
+            let f = self.decls.fns.get(name)?;
+            let [param] = f.parameters.as_slice() else {
+                return None;
+            };
+            let [arg] = c.arguments.as_slice() else {
+                return None;
+            };
+            let ty = self.decls.ty(param.annotation.as_ref()?);
+            if !matches!(ty, Ty::Int | Ty::Float | Ty::Bool) || arg.name.is_some() {
+                return None;
+            }
+            output.get_or_insert(self.decls.ty(f.return_type.as_ref()?));
+            names.push(name.clone());
+            let base = &arg.value;
+            if let ExprKind::Call(next) = base.kind()
+                && let Some(id) = next.left.as_ident()
+                && let Some(g) = self.decls.fns.get(&id.lexeme)
+                && next.arguments.len() == 1
+                && g.parameters.len() == 1
+                && matches!(
+                    g.parameters[0].annotation.as_ref().map(|a| self.decls.ty(a)),
+                    Some(Ty::Int | Ty::Float | Ty::Bool)
+                )
+                && matches!(
+                    g.return_type.as_ref().map(|a| self.decls.ty(a)),
+                    Some(Ty::Int | Ty::Float | Ty::Bool)
+                )
+            {
+                c = next;
+                continue;
+            }
+            let mut current = self.prove(base);
+            let mut rank = 0;
+            while let Ty::List(inner) = current {
+                rank += 1;
+                current = *inner;
+            }
+            if rank == 0 && matches!(current, Ty::Bytes | Ty::TypedArray(_)) {
+                return Some((base, names, Ty::List(Box::new(output?)), 1));
+            }
+            if rank == 0 {
+                return None;
+            }
+            let mut result = output?;
+            for _ in 0..rank {
+                result = Ty::List(Box::new(result));
+            }
+            return Some((base, names, result, rank));
+        }
+    }
+
     /// What the declared types say `e` is.
     pub fn prove(&self, e: &Expr) -> Ty {
         match e.kind() {
@@ -654,6 +757,7 @@ impl Gen<'_> {
                         "f64_array" => return Ty::TypedArray("Float64Array".into()),
                         "i32_array" => return Ty::TypedArray("Int32Array".into()),
                         "u32_array" => return Ty::TypedArray("Uint32Array".into()),
+                        "u8_array" => return Ty::TypedArray("Uint8Array".into()),
                         "u16_array" => return Ty::TypedArray("Uint16Array".into()),
                         "map_new" | "map_of" => return Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown)),
                         "set_new" => return Ty::Set(Box::new(Ty::Unknown)),
@@ -667,7 +771,9 @@ impl Gen<'_> {
                         _ => {}
                     }
                     match self.decls.fns.get(&f.lexeme) {
-                        Some(f) => f.return_type.as_ref().map_or(Ty::Unknown, |a| self.decls.ty(a)),
+                        Some(f) => self.lifted(call).map(|(_,_,ty,_)| ty)
+                            .or_else(|| self.broadcast_pair(call).map(|(_,ty)|ty))
+                            .unwrap_or_else(|| f.return_type.as_ref().map_or(Ty::Unknown, |a| self.decls.ty(a))),
                         None if self.decls.imported.contains_key(&f.lexeme) || self.decls.globals.contains_key(&f.lexeme) => Ty::Any,
                         None => self.named(&call.left),
                     }
@@ -748,7 +854,11 @@ impl Gen<'_> {
                         (Some("index_of" | "last_index_of" | "utf16_len" | "char_code_at" | "code_point_at" | "locale_compare"), Ty::Str) => Ty::Int,
                         (Some("pad_start" | "pad_end" | "char_at" | "trim_start" | "trim_end"), Ty::Str) => Ty::Str,
                         (Some("match_all"), Ty::Str) => Ty::List(Box::new(Ty::List(Box::new(Ty::Str)))),
-                        (Some("index_of" | "last_index_of" | "find_index"), Ty::List(_)) => Ty::Int,
+                        (Some("index_of"), Ty::List(_)) if call.arguments.first().is_some_and(|a| matches!(self.prove(&a.value), Ty::List(_))) => Ty::List(Box::new(Ty::Int)),
+                        (Some("key" | "where"), Ty::List(_)) if call.arguments.is_empty() => Ty::List(Box::new(Ty::Int)),
+                        (Some("integrate" | "sum_before" | "unique" | "replicate" | "segmented_scan" | "segmented_reduce"), recv @ Ty::List(_)) => recv,
+                        (Some("membership"), Ty::List(_)) => Ty::List(Box::new(Ty::Bool)),
+                        (Some("index_of" | "last_index_of" | "find_index" | "searchsorted"), Ty::List(_)) => Ty::Int,
                         (Some("at"), Ty::List(inner)) => Ty::Opt(inner),
                         (Some("is_integer"), Ty::Int | Ty::Float) => Ty::Bool,
                         (Some("to_fixed" | "to_radix"), Ty::Int | Ty::Float) => Ty::Str,

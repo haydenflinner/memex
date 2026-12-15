@@ -2267,6 +2267,56 @@ impl<'a> Gen<'a> {
     }
 
     fn call(&mut self, call: &Call, at: usize) -> (String, u8) {
+        if let Some((rank, _)) = self.broadcast_pair(call) {
+            let name = &call.left.as_ident().unwrap().lexeme;
+            self.note_value_use(name);
+            let f = names::camel(name);
+            let axes = rank[0].max(rank[1]);
+            let mut value = format!("{f}(a1[a1.length === 1 ? 0 : i1], b1[b1.length === 1 ? 0 : i1])");
+            for d in 1..=axes {
+                let [a, b] = [0, 1].map(|i| {
+                    let x = if d == axes {
+                        let arg = &call.arguments[i].value;
+                        self.expr_arg(arg)
+                    } else {
+                        let outer = d + 1;
+                        let v = if i == 0 { "a" } else { "b" };
+                        format!("{v}{outer}[{v}{outer}.length === 1 ? 0 : i{outer}]")
+                    };
+                    if rank[i] < d { format!("[{x}]") } else { x }
+                });
+                let [ta, tb] = [0, 1].map(|i| {
+                    format!(
+                        "ArrayLike<Parameters<typeof {f}>[{i}]{}>",
+                        "[]".repeat(rank[i].min(d - 1))
+                    )
+                });
+                value = format!(
+                    "((a{d}: {ta}, b{d}: {tb}) => {{ if (a{d}.length !== b{d}.length && a{d}.length !== 1 && b{d}.length !== 1) throw new RangeError(); const n = a{d}.length === 1 ? b{d}.length : a{d}.length; return Array.from({{length:n}}, (_,i{d}) => {value}); }})({a}, {b})"
+                );
+            }
+            return (value, P_POSTFIX);
+        }
+        if let Some((base, names, _, rank)) = self.lifted(call) {
+            let mut body = format!("__lane{rank}");
+            for name in names.iter().rev() {
+                self.note_value_use(name);
+                body = format!("{}({body})", names::camel(name));
+            }
+            for depth in (1..=rank).rev() {
+                let parent = if depth == 1 {
+                    self.wrap(base, P_POSTFIX)
+                } else {
+                    format!("__lane{}", depth - 1)
+                };
+                body = if depth == 1 && matches!(self.prove(base), Ty::Bytes | Ty::TypedArray(_)) {
+                    format!("Array.from({parent}, __lane{depth} => {body})")
+                } else {
+                    format!("{parent}.map(__lane{depth} => {body})")
+                };
+            }
+            return (body, P_POSTFIX);
+        }
         if let Some(named) = call.arguments.iter().find_map(|a| a.name.as_ref()) {
             return (self.refuse(named.span().start(), "named argument", "pass arguments in order"), P_POSTFIX);
         }
@@ -2881,6 +2931,9 @@ impl<'a> Gen<'a> {
                     "u32_array" if call.arguments.len() == 1 => {
                         return (format!("new Uint32Array({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
                     }
+                    "u8_array" if call.arguments.len() == 1 => {
+                        return (format!("new Uint8Array({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
+                    }
                     "u16_array" if call.arguments.len() == 1 => {
                         return (format!("new Uint16Array({})", self.expr(&call.arguments[0].value)), P_POSTFIX);
                     }
@@ -3366,6 +3419,34 @@ impl<'a> Gen<'a> {
                 ("get", 1) => {
                     let idx = self.expr(&args[0].value);
                     return (format!("({r}[{idx}] ?? null)"), P_PRIMARY);
+                }
+                // r[impl lina.array.prefix]
+                ("integrate" | "sum_before", 0) if elem == Some(Ty::Int) => {
+                    let first = if m == "sum_before" { "0" } else { "" };
+                    return (format!("((xs: number[]) => {{ const result: number[] = [{first}]; let n = 0; for (const x of xs) {{ n += x; result.push(n); }} return result; }})({r})"), P_POSTFIX);
+                }
+                ("slice", 3) => {
+                    let [a,b,d] = [0,1,2].map(|i| self.expr_arg(&args[i].value));
+                    return (format!("(<T,>(xs: T[], a: number, b: number, step: number) => {{ if (step < 1) throw new RangeError(); const l = xs.length; const start = Math.max(0,a); const end = Math.min(b,l); const out: T[] = []; for (let i=start; i<end; i+=step) out.push(xs[i]); return out; }})({r}, {a}, {b}, {d})"), P_POSTFIX);
+                }
+                // r[impl lina.array.search]
+                ("unique", 0) => return (format!("Array.from(new Set({r}))"), P_POSTFIX),
+                ("key", 0) => return (format!("(<T,>(xs: T[]) => {{ const ids = new Map<T, number>(); return xs.map(x => {{ if (!ids.has(x)) ids.set(x, ids.size); return ids.get(x)!; }}); }})({r})"), P_POSTFIX),
+                ("membership", 1) | ("index_of", 1) if matches!(self.prove(&args[0].value), Ty::List(_)) => {
+                    let probes = self.expr_arg(&args[0].value);
+                    let lookup = if m == "membership" { "idx.has(x)" } else { "idx.get(x) ?? xs.length" };
+                    return (format!("(<T,>(xs: T[], ys: T[]) => {{ const idx = new Map<T, number>(); xs.forEach((x,i) => {{ if (!idx.has(x)) idx.set(x,i); }}); return ys.map(x => {lookup}); }})({r}, {probes})"), P_POSTFIX);
+                }
+                ("searchsorted", 1) => {
+                    let probe = self.expr_arg(&args[0].value);
+                    return (format!("(<T,>(xs: T[], x: T) => {{ let l = 0, h = xs.length; while (l < h) {{ const i = l + Math.floor((h-l)/2); if (xs[i] < x) l = i+1; else h = i; }} return l; }})({r}, {probe})"), P_POSTFIX);
+                }
+                // r[impl lina.array.segments]
+                ("segmented_scan" | "segmented_reduce", 2) => {
+                    let flags = self.expr_arg(&args[0].value);
+                    let f = self.expr_arg(&args[1].value);
+                    let emit = if m == "segmented_reduce" { "if (i+1 === xs.length || heads[i+1]) " } else { "" };
+                    return (format!("(<T,>(xs: T[], heads: boolean[], f: (a:T,b:T)=>T) => {{ if (heads.length !== xs.length) throw new RangeError(); const out: T[] = []; let acc = xs[0]; for (let i=0; i<xs.length; ++i) {{ acc = i===0 || heads[i] ? xs[i] : f(acc,xs[i]); {emit}out.push(acc); }} return out; }})({r}, {flags}, {f})"), P_POSTFIX);
                 }
                 ("where", 0) if elem == Some(Ty::Bool) => return (format!("{r}.flatMap((b, i) => b ? [i] : [])"), P_POSTFIX),
                 ("replicate", 1) => {
