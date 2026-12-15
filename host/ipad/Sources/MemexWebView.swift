@@ -2,7 +2,17 @@ import UIKit
 import WebKit
 
 @main
-final class App: UIResponder, UIApplicationDelegate {}
+final class App: UIResponder, UIApplicationDelegate {
+  // PushKit must have its delegate before launch ends: iOS starts the app
+  // in the background to deliver a VoIP push.
+  func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
+  ) -> Bool {
+    CallPush.shared.start()
+    return true
+  }
+}
 
 // r[impl host.ipad.files]
 enum Route: Equatable {
@@ -42,6 +52,8 @@ final class Scene: UIResponder, UIWindowSceneDelegate {
     let window = UIWindow(windowScene: scene)
     self.window = window
     window.rootViewController = editor
+    CallPush.shared.open = { [weak editor] url in editor?.open(url) }
+    CallPush.shared.tokenChanged = { [weak editor] in editor?.event("nina-push-endpoint") }
     var initial = options.urlContexts.first?.url ?? options.userActivities.first?.webpageURL
     #if DEBUG
       if initial == nil, let route = UserDefaults.standard.string(forKey: "editorURL"),
@@ -122,6 +134,11 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, WKUIDelegate,
         }
       }
     }
+  }
+
+  /// Tell the page about a change it registers again (the push token).
+  func event(_ name: String) {
+    web?.evaluateJavaScript("window.dispatchEvent(new Event('\(name)'))")
   }
 
   private func show(_ error: Error) {
@@ -292,6 +309,9 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, WKUIDelegate,
       }
       let args = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? Object
       switch args?["op"] as? String {
+      case "pushToken":
+        // r[impl push.reg.ipad]
+        reply(CallPush.shared.registration ?? "null", nil)
       case "pencilOnly":
         editor.togglePencilMode()
         reply("null", nil)

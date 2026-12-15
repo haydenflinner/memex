@@ -62,6 +62,19 @@ final class AndroidHost {
                         calls.stop(args.getString("call"));
                     } else if (!host.unlocked()) {
                         throw new IllegalStateException("Unlock the app first.");
+                    } else if (op.equals("pushRegister")) {
+                        // Pick the user's distributor (or the embedded FCM one) and
+                        // register for the keeper's VAPID key. The endpoint may come
+                        // later: the page hears `nina-push-endpoint` and asks again.
+                        // r[impl push.reg.android]
+                        String vapid = args.getString("vapid");
+                        org.unifiedpush.android.connector.UnifiedPush.tryUseCurrentOrDefaultDistributor(host, ok -> {
+                            if (ok) RingPushService.register(host, vapid, false);
+                            return kotlin.Unit.INSTANCE;
+                        });
+                        JSONObject at = RingPushService.endpoint(host);
+                        reply.send(at == null ? null : at.toString(), null);
+                        return;
                     } else if (op.equals("share")) {
                         String url = args.getString("url");
                         if (!"https".equals(Uri.parse(url).getScheme())) throw new IllegalArgumentException("Invalid link.");

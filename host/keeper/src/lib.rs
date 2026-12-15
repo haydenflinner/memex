@@ -35,6 +35,7 @@ pub mod mls;
 pub mod names;
 pub mod proto;
 pub mod push;
+pub mod ringpush;
 pub mod sealed;
 pub mod sealedlog;
 pub mod split;
@@ -555,6 +556,9 @@ struct Peer {
     /// re-dials has two conns for a moment, and only the newest one's
     /// leave may end the entry.
     link: u64,
+    /// When this link last sent a frame (ms). A ring goes out as a push
+    /// too unless one of the owner's links was heard lately.
+    heard: i64,
 }
 
 /// One in-flight `blob` part assembly: pieces in order, joined at the
@@ -781,6 +785,16 @@ pub struct World {
     /// live `dial.ext.<N>` record holds it. Rebuilt from `objects` at
     /// open; the first stored claim wins.
     dial_owners: BTreeMap<String, String>,
+    /// The VAPID public key a device subscribes to Web Push with, from
+    /// `vapid.key` in the state dir (made at open when absent).
+    vapid_public: Option<String>,
+    /// Ring pushes owed, drained by the IO shell (`take_ring_pushes`).
+    ring_pushes: Vec<ringpush::RingPush>,
+    /// Per owner, when the last ring pushes went out (rate cap).
+    ring_sent: HashMap<String, VecDeque<i64>>,
+    /// Per ring record (caller, id), when it was last pushed, so a
+    /// caller that refreshes its ring does not push again.
+    ring_seen: HashMap<(String, String), i64>,
     /// Key-transparency chain tip and length, replayed from `keytrans`
     /// at open and advanced only after the object's store transaction commits.
     keytrans_tip: String,
@@ -1126,6 +1140,10 @@ impl World {
             obj_seqs: BTreeMap::new(),
             obj_counts: HashMap::new(),
             dial_owners: BTreeMap::new(),
+            vapid_public: push::vapid_load_or_create(dir).ok().map(|v| v.public),
+            ring_pushes: Vec::new(),
+            ring_sent: HashMap::new(),
+            ring_seen: HashMap::new(),
             keytrans_tip: keytrans::ZERO_HASH.to_string(),
             keytrans_seq: 0,
             posts: PostCount::default(),
@@ -2207,6 +2225,8 @@ impl World {
             devnet: self.devnet,
             // r[impl sec.suite.hello]
             crypto: Some(literate_seal::suite::CryptoHello::current()),
+            // r[impl push.reg.key]
+            push: self.vapid_public.clone(),
         }
     }
 
@@ -2266,6 +2286,7 @@ impl World {
                         dgram_tokens: DGRAM_BURST,
                         source: String::new(),
                         link: 0,
+                        heard: now_ms(),
                     },
                 );
             }
@@ -2431,8 +2452,9 @@ impl World {
         // only mean a teardown ghosted us (`on_link_leave` keeps that from
         // happening). Refuse loudly: the client drops the link and dials
         // again on this deny (spec `sync.host.deny-redial`), healing it.
-        if !self.peers.contains_key(remote_id) {
-            return deny(remote_id, "", "not connected");
+        match self.peers.get_mut(remote_id) {
+            Some(p) => p.heard = now_ms(),
+            None => return deny(remote_id, "", "not connected"),
         }
         // A banned person's links are refused every frame.
         // r[impl keeper.ban]
@@ -4323,6 +4345,7 @@ impl World {
                     seq,
                     at,
                     tag: tag.clone(),
+                    pushed: false,
                 },
             )]
         };
@@ -4366,6 +4389,15 @@ impl World {
             },
         ) {
             return answer(&rec.id, false, Some(why), None, None);
+        }
+        // A push registration names where the device can be woken. The
+        // keeper keeps it in its own table and never serves it on a
+        // channel, the endpoint and its keys let anyone push to the device.
+        if ringpush::is_reg_id(&rec.id) {
+            return match self.on_push_reg(&rec, now) {
+                Ok(seq) => answer(&rec.id, true, None, Some(seq), Some(now)),
+                Err((why, seq)) => answer(&rec.id, false, Some(why), seq, None),
+            };
         }
         // A dial directory record is unique across persons: the first
         // claim holds the number, reserved numbers are the host's.
@@ -4470,11 +4502,16 @@ impl World {
                 self.dial_owners.remove(&ext);
             }
         }
+        let pushed = !rec.gone && self.note_ring(remote_id, &rec, now);
         let mut out = if tag.is_some() {
             answer(&rec.id, true, None, Some(rec.seq), Some(rec.at))
         } else {
             vec![]
         };
+        // r[impl push.ring.wait]
+        if let Some(Out { frame: Frame::ObjOk { pushed: p, .. }, .. }) = out.first_mut() {
+            *p = pushed;
+        }
         // Live push to every link tuning one of its channels, the
         // sender's own ok already tells it the put landed.
         let rec_kt = self.key_inclusion(&rec);
@@ -4494,6 +4531,101 @@ impl World {
             }
         }
         out
+    }
+
+    /// Store or revoke a device's `push.<device>` registration. The
+    /// signature and the device's roster membership are already checked.
+    /// `Ok(seq)`: the registration now held. `Err((why, held seq))`.
+    // r[impl push.reg.record] r[impl push.reg.revoke]
+    fn on_push_reg(&mut self, rec: &Obj, now: i64) -> Result<u64, (&'static str, Option<u64>)> {
+        let held = ringpush::held(&self.db, &rec.person, &rec.device).map_err(|_| ("store", None))?;
+        if let Some(h) = held.filter(|h| h.seq >= rec.seq) {
+            // The same registration again is a replay. Anything else at
+            // or under the held seq is stale, `seq` names the winner.
+            let same = !rec.gone
+                && h.seq == rec.seq
+                && ringpush::check_reg(&rec.id, &rec.device, &rec.value).is_ok_and(|r| r == h.reg);
+            return if same { Ok(h.seq) } else { Err(("stale", Some(h.seq))) };
+        }
+        if rec.gone {
+            ringpush::revoke(&self.db, &rec.person, &rec.device, rec.seq).map_err(|_| ("store", None))?;
+            return Ok(rec.seq);
+        }
+        if !rec.to.is_empty() {
+            return Err(("push registration must be plaintext", None));
+        }
+        let reg = ringpush::check_reg(&rec.id, &rec.device, &rec.value).map_err(|why| (why, None))?;
+        match ringpush::upsert(&self.db, &rec.person, &rec.device, rec.seq, &reg, now) {
+            Ok(_) => Ok(rec.seq),
+            Err(e) if e.contains("too many") => Err(("too many push devices", None)),
+            Err(_) => Err(("store", None)),
+        }
+    }
+
+    /// A ring on `dial:ring:<N>` that no device of the number's owner
+    /// heard lately becomes a ring push to the owner's registered
+    /// devices. Operator 0 with no claim belongs to the keeper's person.
+    /// Whether the ring became a ring push.
+    // r[impl push.ring.when]
+    fn note_ring(&mut self, from: &str, rec: &Obj, now: i64) -> bool {
+        let Some(ext) = rec
+            .chans
+            .iter()
+            .find_map(|c| c.strip_prefix(ringpush::RING_CHAN_PREFIX))
+            .and_then(dial::canon_ext)
+        else {
+            return false;
+        };
+        let owner = match self.dial_owners.get(&ext) {
+            Some(p) => p.clone(),
+            None if ext == dial::OPERATOR_EXT && !self.person.is_empty() => self.person.clone(),
+            None => return false,
+        };
+        let chan = format!("{}{ext}", ringpush::RING_CHAN_PREFIX);
+        let live = self.peers.iter().any(|(id, p)| {
+            id != from
+                && p.person.as_deref() == Some(owner.as_str())
+                && p.tunes.contains(&chan)
+                && now - p.heard < ringpush::LIVE_MS
+        });
+        if live {
+            return false;
+        }
+        self.ring_seen.retain(|_, at| now - *at < ringpush::RING_DEDUPE_MS);
+        let key = (rec.person.clone(), rec.id.clone());
+        if self.ring_seen.contains_key(&key) {
+            return false;
+        }
+        let sent = self.ring_sent.entry(owner.clone()).or_default();
+        while sent.front().is_some_and(|t| now - *t >= 60_000) {
+            sent.pop_front();
+        }
+        if sent.len() >= ringpush::RINGS_PER_MIN {
+            return false;
+        }
+        let roster = self.rosters.get(&owner);
+        let devices: Vec<ringpush::Device> = ringpush::devices_of(&self.db, &owner)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| roster.is_some_and(|r| r.has_device(&d.device)))
+            .collect();
+        if devices.is_empty() {
+            return false;
+        }
+        sent.push_back(now);
+        self.ring_seen.insert(key, now);
+        self.ring_pushes.push(ringpush::RingPush {
+            payload: ringpush::ring_payload(&ext, now),
+            owner,
+            ext,
+            devices,
+        });
+        true
+    }
+
+    /// Ring pushes owed since the last call, for the IO shell to send.
+    pub fn take_ring_pushes(&mut self) -> Vec<ringpush::RingPush> {
+        std::mem::take(&mut self.ring_pushes)
     }
 
     /// Subscribe this link to channels and backfill each: every stored

@@ -27,4 +27,15 @@ final class Native {
 
     /** A logcat line under the tag "nina". */
     static native void log(String msg);
+
+    /**
+     * Set every endpoint of the core lean, or back to its normal pace. The
+     * shell does this itself because the page can be frozen in the
+     * background before it hears that it is hidden.
+     */
+    // r[impl host.android.lean-shell]
+    static void lean(boolean on) {
+        String r = callSync("{\"op\":\"lean-all\",\"on\":" + on + "}");
+        if (r.startsWith("{\"err\"") && !r.contains("not initialized")) log("lean " + on + ": " + r);
+    }
 }

@@ -141,6 +141,19 @@ pub fn create(db: &Connection) -> rusqlite::Result<()> {
              cap_exp  INTEGER NOT NULL DEFAULT 0
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS push_subs_page ON push_subs (page);
+         CREATE TABLE IF NOT EXISTS push_devices (
+             person   TEXT NOT NULL,
+             device   TEXT NOT NULL,
+             kind     TEXT NOT NULL,
+             endpoint TEXT NOT NULL DEFAULT '',
+             p256dh   TEXT NOT NULL DEFAULT '',
+             auth     TEXT NOT NULL DEFAULT '',
+             token    TEXT NOT NULL DEFAULT '',
+             topic    TEXT NOT NULL DEFAULT '',
+             seq      INTEGER NOT NULL,
+             at       INTEGER NOT NULL,
+             PRIMARY KEY (person, device)
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS cap_uses (
              use_key TEXT PRIMARY KEY,
              spent  INTEGER NOT NULL
@@ -161,6 +174,25 @@ pub fn create(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// A development keeper (`--devnet`) also takes plain http push endpoints
+/// on private and tailnet addresses: a self-hosted push server on the LAN.
+static DEVNET_HTTP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn allow_private_http(on: bool) {
+    DEVNET_HTTP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // RFC 1918, and the 100.64/10 shared range a tailnet uses.
+            v4.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 fn endpoint_ok(endpoint: &str) -> bool {
     if endpoint.len() > 2048 {
         return false;
@@ -174,10 +206,13 @@ fn endpoint_ok(endpoint: &str) -> bool {
     // The scripted round-trip uses a loopback mock push service. Real
     // browser endpoints are https; plain http off-loopback is never a
     // subscription we should POST bearer keys to.
+    let devnet = DEVNET_HTTP.load(std::sync::atomic::Ordering::Relaxed);
     u.scheme() == "http"
         && u.host_str().is_some_and(|h| {
-            h.parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback() || (devnet && private_ip(ip)))
                 || h == "localhost"
         })
 }
@@ -448,6 +483,19 @@ pub fn build_request(
     payload: &[u8],
     subject: &str,
 ) -> Result<PushRequest, String> {
+    build_request_with(vapid, sub, payload, subject, 300, None)
+}
+
+/// [`build_request`] with a TTL in seconds and an RFC 8030 `Topic`: a newer
+/// message with the same topic replaces one the push service still holds.
+pub fn build_request_with(
+    vapid: &Vapid,
+    sub: &Subscription,
+    payload: &[u8],
+    subject: &str,
+    ttl: u32,
+    topic: Option<&str>,
+) -> Result<PushRequest, String> {
     validate_subscription(sub)?;
     let body = encrypt_payload(&sub.keys.p256dh, &sub.keys.auth, payload)?;
     let now = std::time::SystemTime::now()
@@ -455,10 +503,8 @@ pub fn build_request(
         .map_err(|e| e.to_string())?
         .as_secs();
     let jwt = vapid_jwt(vapid, &sub.endpoint, subject, now)?;
-    Ok(PushRequest {
-        endpoint: sub.endpoint.clone(),
-        headers: vec![
-            ("TTL", "300".to_string()),
+    let mut headers = vec![
+            ("TTL", ttl.to_string()),
             ("Urgency", "high".to_string()),
             ("Content-Encoding", "aes128gcm".to_string()),
             ("Content-Type", "application/octet-stream".to_string()),
@@ -466,7 +512,13 @@ pub fn build_request(
                 "Authorization",
                 format!("vapid t={jwt}, k={}", vapid.public),
             ),
-        ],
+        ];
+    if let Some(t) = topic {
+        headers.push(("Topic", t.to_string()));
+    }
+    Ok(PushRequest {
+        endpoint: sub.endpoint.clone(),
+        headers,
         body,
     })
 }
@@ -487,6 +539,19 @@ pub async fn send_one(
     payload: &[u8],
     subject: &str,
 ) -> PushResult {
+    send_one_with(client, vapid, sub, payload, subject, 300, None).await
+}
+
+/// [`send_one`] with a TTL and a topic, see [`build_request_with`].
+pub async fn send_one_with(
+    client: &reqwest::Client,
+    vapid: &Vapid,
+    sub: &Subscription,
+    payload: &[u8],
+    subject: &str,
+    ttl: u32,
+    topic: Option<&str>,
+) -> PushResult {
     let fail = |status: u16, gone: bool, error: String| PushResult {
         endpoint: sub.endpoint.clone(),
         ok: false,
@@ -494,7 +559,7 @@ pub async fn send_one(
         gone,
         error,
     };
-    let req = match build_request(vapid, sub, payload, subject) {
+    let req = match build_request_with(vapid, sub, payload, subject, ttl, topic) {
         Ok(r) => r,
         Err(e) => return fail(0, false, e),
     };
@@ -525,7 +590,7 @@ pub async fn send_one(
                 )
             }
         }
-        Err(e) => fail(0, false, format!("push POST failed: {e}")),
+        Err(e) => fail(0, false, format!("push POST failed: {}", e.without_url())),
     }
 }
 

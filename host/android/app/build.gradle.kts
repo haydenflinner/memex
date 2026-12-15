@@ -90,7 +90,25 @@ dependencies {
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.documentfile:documentfile:1.1.0")
     testImplementation("junit:junit:4.13.2")
+    // The real org.json (public domain) for JVM tests: android.jar only stubs it.
+    testImplementation("org.json:json:20250517")
     implementation("androidx.activity:activity:1.10.1")
+    // Push wake for calls. Both Apache-2.0: the UnifiedPush connector (it
+    // decrypts RFC 8291 Web Push) and the embedded FCM distributor (a Web Push
+    // endpoint from Google Play services when no other distributor is installed).
+    implementation("org.unifiedpush.android:connector:3.3.6")
+    implementation("org.unifiedpush.android:embedded-fcm-distributor:3.1.0")
     implementation("com.meta.wearable:mwdat-core:1.1.0")
     implementation("com.meta.wearable:mwdat-camera:1.1.0")
+}
+
+// The UnifiedPush connector depends on Tink for the JVM, and another library
+// brings Tink for Android: the same classes twice. Use the Android build of
+// the connector's version (Apache-2.0).
+configurations.all {
+    resolutionStrategy.dependencySubstitution {
+        substitute(module("com.google.crypto.tink:tink"))
+            .using(module("com.google.crypto.tink:tink-android:1.24.0"))
+            .because("one Tink on Android")
+    }
 }

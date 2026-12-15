@@ -298,6 +298,31 @@ impl Shared {
                 });
                 Ok(Value::Bool(lean))
             }
+            // The shell's own switch for every endpoint, because a page in
+            // the background can be frozen before it hears that it is hidden.
+            // r[impl host.android.lean-shell]
+            "lean-all" => {
+                let lean = v.get("on").and_then(Value::as_bool).unwrap_or(false);
+                let eps: Vec<iroh::Endpoint> = self
+                    .objs
+                    .lock()
+                    .unwrap()
+                    .map
+                    .values()
+                    .filter_map(|o| match o {
+                        Obj::Ep(e) => Some(e.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                for ep in &eps {
+                    ep.set_heartbeat(if lean {
+                        iroh::endpoint::Heartbeat::Lean(LEAN_BEAT)
+                    } else {
+                        iroh::endpoint::Heartbeat::Default
+                    });
+                }
+                Ok(Value::from(eps.len()))
+            }
             "remote" => {
                 let c = self.conn(v)?;
                 Ok(Value::String(c.state().remote_id(c.remote_hint).to_string()))

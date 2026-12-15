@@ -3934,3 +3934,167 @@ mod erase;
 mod atproto;
 mod linkgen;
 mod dial;
+
+// ── push wake ──────────────────────────────────────────────────────
+
+/// A Web Push registration value with a real P-256 key (the test keeper's
+/// own VAPID key serves) and a 16-byte auth secret.
+fn webpush_reg(endpoint: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("keeper-push-reg-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = push::vapid_load_or_create(&dir).unwrap().public;
+    let _ = std::fs::remove_dir_all(&dir);
+    serde_json::json!({
+        "kind": "webpush",
+        "endpoint": endpoint,
+        "p256dh": key,
+        "auth": "BwcHBwcHBwcHBwcHBwcHBw",
+    })
+    .to_string()
+}
+
+fn push_obj(me: &Me, seq: u64, gone: bool, value: &str) -> Obj {
+    Obj::sign(
+        &me.id(),
+        &format!("push.{}", me.dev_id()),
+        &["push".into()],
+        "",
+        0,
+        seq,
+        gone,
+        value,
+        &me.dev,
+        me.ro.seq(),
+    )
+}
+
+fn put_obj(w: &mut World, me: &Me, rec: Obj) -> (Vec<Out>, Option<(bool, Option<String>, Option<u64>)>) {
+    let id = rec.id.clone();
+    let out = w.on_frame(&me.dev_id(), Frame::Obj { rec, tag: Some("t".into()), kt: None });
+    let ok = obj_ok(&out, &me.dev_id()).or_else(|| obj_ok(&out, &id));
+    (out, ok)
+}
+
+/// A device's `push.<device>` registration lands in the keeper's own
+/// table, never on the channel it names, and a higher seq replaces it.
+/// r[verify push.reg.record]
+#[test]
+fn push_registration_is_kept_private() {
+    let (_t, mut w) = host();
+    let alice = person(&mut w, "alice");
+    let bob = person(&mut w, "bob");
+    w.on_frame(&bob.dev_id(), Frame::Tune { chans: vec!["push".into()], from: BTreeMap::new() });
+
+    let (out, ok) = put_obj(&mut w, &alice, push_obj(&alice, 1, false, &webpush_reg("https://push.example/a")));
+    assert_eq!(ok.map(|o| o.0), Some(true), "{out:?}");
+    assert!(objs_of(&out, &bob.dev_id()).is_empty(), "a tuned link never sees a registration");
+    let n: i64 = w.db.query_row("SELECT COUNT(*) FROM objects WHERE id LIKE 'push.%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0, "not stored as a channel object");
+    let held = ringpush::devices_of(&w.db, &alice.id()).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].device, alice.dev_id());
+    assert_eq!(held[0].reg.endpoint, "https://push.example/a");
+
+    // A new endpoint at a higher seq replaces it; the same seq with other
+    // content is stale and names the held seq.
+    let (_, ok) = put_obj(&mut w, &alice, push_obj(&alice, 2, false, &webpush_reg("https://push.example/b")));
+    assert_eq!(ok.map(|o| o.0), Some(true));
+    assert_eq!(ringpush::devices_of(&w.db, &alice.id()).unwrap()[0].reg.endpoint, "https://push.example/b");
+    let (_, ok) = put_obj(&mut w, &alice, push_obj(&alice, 2, false, &webpush_reg("https://push.example/c")));
+    assert_eq!(ok, Some((false, Some("stale".into()), Some(2))));
+
+    // A bad endpoint or a sealed value is refused.
+    let (_, ok) = put_obj(&mut w, &alice, push_obj(&alice, 3, false, &webpush_reg("http://push.example/plain")));
+    assert_eq!(ok.map(|o| o.0), Some(false));
+}
+
+/// The `gone` record removes the registration; an older `gone` does not.
+/// r[verify push.reg.revoke]
+#[test]
+fn push_registration_is_revoked_by_gone() {
+    let (_t, mut w) = host();
+    let alice = person(&mut w, "alice");
+    put_obj(&mut w, &alice, push_obj(&alice, 5, false, &webpush_reg("https://push.example/a")));
+    let (_, ok) = put_obj(&mut w, &alice, push_obj(&alice, 4, true, ""));
+    assert_eq!(ok.map(|o| o.0), Some(false), "an older gone is stale");
+    assert_eq!(ringpush::devices_of(&w.db, &alice.id()).unwrap().len(), 1);
+    let (_, ok) = put_obj(&mut w, &alice, push_obj(&alice, 6, true, ""));
+    assert_eq!(ok.map(|o| o.0), Some(true));
+    assert!(ringpush::devices_of(&w.db, &alice.id()).unwrap().is_empty());
+}
+
+/// The keeper's own `hi` names its VAPID key, the same key it signs with.
+/// r[verify push.reg.key]
+#[test]
+fn hello_names_the_push_key() {
+    let (t, w) = host();
+    let key = push::vapid_load_or_create(t.path()).unwrap().public;
+    assert!(matches!(w.hello(), Frame::Hi { push: Some(k), .. } if k == key));
+}
+
+/// A ring that no device of the owner hears live becomes one ring push to
+/// the owner's registered devices: once per ring record, never with the
+/// caller in it, and not at all while the owner's link was heard lately.
+/// The caller's put answer says when its ring went out as a push.
+/// r[verify push.ring.when]
+/// r[verify push.ring.payload]
+/// r[verify push.ring.wait]
+#[test]
+fn a_ring_nobody_hears_becomes_a_push() {
+    let (_t, mut w) = host();
+    let alice = person(&mut w, "alice");
+    let bob = person(&mut w, "bob");
+    // Alice holds #42 and registers her device.
+    let claim = Obj::sign(
+        &alice.id(),
+        "dial.ext.42",
+        &[crate::dial::DIR_CHAN.into(), crate::dial::ext_chan("42")],
+        "",
+        0,
+        1,
+        false,
+        "{}",
+        &alice.dev,
+        alice.ro.seq(),
+    );
+    let (out, ok) = put_obj(&mut w, &alice, claim);
+    assert_eq!(ok.map(|o| o.0), Some(true), "{out:?}");
+    put_obj(&mut w, &alice, push_obj(&alice, 1, false, &webpush_reg("https://push.example/a")));
+    let ring = |seq: u64, id: &str| {
+        Obj::sign(&bob.id(), id, &["dial:ring:42".into()], "", 0, seq, false, "sealed", &bob.dev, bob.ro.seq())
+    };
+
+    // Alice's link tunes the ring channel and was heard just now: no push.
+    let pushed = |out: &[Out]| {
+        out.iter().any(|o| matches!(&o.frame, Frame::ObjOk { ok: true, pushed: true, .. }))
+    };
+    w.on_frame(&alice.dev_id(), Frame::Tune { chans: vec!["dial:ring:42".into()], from: BTreeMap::new() });
+    let (out, _) = put_obj(&mut w, &bob, ring(1, "dial.call.a"));
+    assert!(w.take_ring_pushes().is_empty(), "a live owner hears the ring");
+    assert!(!pushed(&out), "a live ring is not a push: {out:?}");
+
+    // Alice's link has gone quiet: the ring pushes, once.
+    w.peers.get_mut(&alice.dev_id()).unwrap().heard -= ringpush::LIVE_MS + 1;
+    let (out, _) = put_obj(&mut w, &bob, ring(1, "dial.call.b"));
+    assert!(pushed(&out), "the caller learns its ring went out as a push: {out:?}");
+    let jobs = w.take_ring_pushes();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].owner, alice.id());
+    assert_eq!(jobs[0].ext, "42");
+    assert_eq!(jobs[0].devices.len(), 1);
+    let payload: serde_json::Value = serde_json::from_slice(&jobs[0].payload).unwrap();
+    let keys: std::collections::BTreeSet<&str> = payload.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["at", "body", "ext", "t", "tag", "title", "url"].into_iter().collect());
+    assert_eq!(payload["url"], "/#/dial/42");
+    let text = String::from_utf8(jobs[0].payload.clone()).unwrap();
+    assert!(!text.contains(&bob.id()) && !text.contains("sealed"), "no caller, no ring body");
+
+    // The caller writes the same ring again: no second push.
+    let (out, _) = put_obj(&mut w, &bob, ring(2, "dial.call.b"));
+    assert!(w.take_ring_pushes().is_empty());
+    assert!(!pushed(&out));
+
+    // A later ring while Alice is still quiet pushes again.
+    put_obj(&mut w, &bob, ring(1, "dial.call.c"));
+    assert_eq!(w.take_ring_pushes().len(), 1);
+}

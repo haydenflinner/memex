@@ -6,10 +6,30 @@
         type OperatorDialerProps,
     } from './operator0.gen.svelte';
     import { callBadge, type OperatorMode } from './operator0.gen';
+    import { browserPushSupported, ringWhenClosedOn } from './pushwake.gen';
 
     let props: OperatorDialerProps = $props();
     const m = new OperatorDialerModel(() => props);
     onDestroy(() => m.destroy());
+
+    // The owner's closed-tab ring: a Web Push subscription the keeper rings.
+    const canRingClosed = browserPushSupported();
+    let ringClosedOn = $state(false);
+    let ringClosedBusy = $state(false);
+    let ringClosedNote = $state('');
+    $effect(() => {
+        if (canRingClosed && operator0.isAdmin) void ringWhenClosedOn().then((on) => (ringClosedOn = on));
+    });
+    async function toggleRingClosed() {
+        ringClosedBusy = true;
+        try {
+            ringClosedNote = await operator0.ringWhenClosed(!ringClosedOn);
+        } catch (e) {
+            ringClosedNote = 'Could not change it: ' + ((e as Error)?.message ?? String(e));
+        }
+        ringClosedOn = await ringWhenClosedOn();
+        ringClosedBusy = false;
+    }
 
     let lastAppliedMode: OperatorMode | undefined = undefined;
     let lastAppliedOwner = false;
@@ -46,6 +66,16 @@
     // Keep dialer call phase synchronized with live WS call state (accept, group join, hangup, voicemail)
     $effect(() => {
         const lp = operator0.liveCallPhase;
+        // An answered call shows the call, not the owner's controls over it.
+        // On a phone the call card comes first and scrolls into view.
+        if ((lp === 'connecting' || lp === 'live_direct') && operator0.liveCallRole === 'answerer') {
+            m.ownerDrawerOpen = false;
+            if (matchMedia('(max-width: 860px)').matches) {
+                requestAnimationFrame(() =>
+                    document.querySelector('[data-testid="operator0-active-call"]')?.scrollIntoView({ block: 'start' })
+                );
+            }
+        }
         if (lp === 'live_direct' && m.phase !== 'live_direct') {
             m.phase = 'live_direct';
             m.statusLine = operator0.liveCallStatus || `Connected live on #${operator0.liveCallExt || m.activeExt}`;
@@ -920,6 +950,31 @@
                                     {/each}
                                 </div>
                             </div>
+
+                            {#if isOpZero && operator0.isAdmin && canRingClosed}
+                                <div class="op0-section" data-testid="operator0-ring-closed">
+                                    <h3>Ring when this tab is closed</h3>
+                                    <p class="op0-empty">
+                                        {ringClosedOn
+                                            ? 'On. A call to the Operator shows a notification on this computer, even with every tab closed.'
+                                            : 'Off. A call rings here only while this tab is open.'}
+                                    </p>
+                                    <div class="op0-btn-row">
+                                        <button
+                                            type="button"
+                                            class={ringClosedOn ? 'op0-secondary sm' : 'op0-primary'}
+                                            data-testid="operator0-ring-closed-btn"
+                                            disabled={ringClosedBusy}
+                                            onclick={() => void toggleRingClosed()}
+                                        >
+                                            {ringClosedOn ? 'Turn off' : 'Turn on'}
+                                        </button>
+                                    </div>
+                                    {#if ringClosedNote}
+                                        <p class="op0-owner-status" role="status">{ringClosedNote}</p>
+                                    {/if}
+                                </div>
+                            {/if}
 
                             {#if m.activeMode === 'live_group'}
                                 <div class="op0-section">
@@ -2484,6 +2539,10 @@
         .op0-frame.has-drawer .op0-body,
         .op0-claim-form {
             grid-template-columns: 1fr;
+        }
+        /* A live call is the first thing on a phone screen. */
+        .op0-incall {
+            order: -1;
         }
         .op0-owner {
             order: -1;

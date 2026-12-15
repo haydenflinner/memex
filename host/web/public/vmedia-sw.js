@@ -254,12 +254,19 @@ self.addEventListener('push', (e) => {
         const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
         for (const c of wins) c.postMessage({ t: 'nina-push', data });
         const icon = new URL('icon-192.png', self.registration.scope).pathname;
+        // A ring stays on screen until it is answered or dismissed, and
+        // its `/#/dial/<N>` opens under this app's own path.
+        // r[impl push.ring.browser]
+        const ring = data.t === 'ring';
         await self.registration.showNotification(title, {
             body,
             icon,
             badge: icon,
             tag: typeof data.tag === 'string' ? data.tag : 'nina-test',
-            data: { url, page: data.page ?? null },
+            data: { url: ring && url.startsWith('/#') ? new URL(url.slice(1), self.registration.scope).href : url, page: data.page ?? null },
+            requireInteraction: ring,
+            renotify: ring,
+            vibrate: ring ? [400, 200, 400, 200, 400] : undefined,
         });
     })());
 });

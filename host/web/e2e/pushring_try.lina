@@ -1,0 +1,261 @@
+/// A ring push to a closed tab: the service worker shows a call that stays
+/// on screen, and its link opens the dialer.
+///
+/// The suite boots the app, grants notifications, registers the app's
+/// service worker, closes the tab and sends the keeper's ring payload
+/// through CDP `ServiceWorker.deliverPushMessage`. It then reads the
+/// worker's notifications and opens the notification's link in a new tab.
+/// Headless Chrome has no notification to click, so the click itself is
+/// not driven.
+///
+/// Usage: LIT_BASE=... tools/lina run host/web/e2e/pushring_try.lina
+// r[verify push.ring.browser]
+use "drive";
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::sys;
+use std::time;
+use std::ws;
+use std::ws::WsConn;
+
+/// The ring the keeper sends for a call to 0 (`ringpush::ring_payload`).
+const RING: str = "{\"t\":\"ring\",\"ext\":\"0\",\"at\":1,\"title\":\"Operator 0\",\"body\":\"Incoming call\",\"url\":\"/#/dial/0\",\"tag\":\"ring-0\"}";
+
+/// The CDP socket of a target: the browser itself, or a page by its id.
+fn target_ws(port: int, kind: str, id: str) -> str! {
+    if kind == "browser" {
+        let v = parse::from_json(http::get_text(f"http://127.0.0.1:{port}/json/version", [], 3000)?)?;
+        return v.get("webSocketDebuggerUrl").str_or("");
+    }
+    let list = parse::from_json(http::get_text(f"http://127.0.0.1:{port}/json/list", [], 3000)?)?;
+    for t in list.as_array() ?? [] {
+        if t.get("type").str_or("") == kind && (id == "" || t.get("id").str_or("") == id) {
+            return t.get("webSocketDebuggerUrl").str_or("");
+        }
+    }
+    raise t"no {kind} target {id}";
+}
+
+/// The id of the first page target whose URL starts with `prefix`.
+fn page_id(port: int, prefix: str) -> str! {
+    let list = parse::from_json(http::get_text(f"http://127.0.0.1:{port}/json/list", [], 3000)?)?;
+    for t in list.as_array() ?? [] {
+        if t.get("type").str_or("") == "page" && t.get("url").str_or("").starts_with(prefix) {
+            return t.get("id").str_or("");
+        }
+    }
+    raise t"no page at {prefix}";
+}
+
+/// Sends one CDP call on `conn` and waits for its answer, skipping events.
+fn call(conn: WsConn, id: int, method: str, params: {Value}) -> Value! {
+    let m = cdp_obj();
+    m["id"] = vnum(id);
+    m["method"] = vstr(method);
+    m["params"] = Value::Object(params);
+    ws::send_text(conn, parse::to_json(Value::Object(m))?)?;
+    let deadline = time::now_ms() + 30000;
+    loop {
+        let left = deadline - time::now_ms();
+        if left <= 0 { raise t"CDP {method} timed out"; }
+        match ws::recv(conn, left)? {
+            null => { raise t"CDP {method} timed out"; },
+            t => {
+                let msg = parse::from_json(t!)?;
+                if msg.get("id").int_or(-1) == id {
+                    let err = msg.get("error");
+                    if err.as_dict() != null {
+                        raise t"CDP {method}: {err.get("message").str_or("error")}";
+                    }
+                    return msg.get("result");
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates `expr` (awaited) on a CDP socket and returns its value.
+fn eval_in(conn: WsConn, id: int, expr: str) -> Value! {
+    let p = cdp_obj();
+    p["expression"] = vstr(expr);
+    p["awaitPromise"] = vbool(true);
+    p["returnByValue"] = vbool(true);
+    let r = call(conn, id, "Runtime.evaluate", p)?;
+    r.get("result").get("value")
+}
+
+/// The socket of the active service worker whose registration has `scope`.
+fn worker_for(port: int, scope: str) -> WsConn! {
+    let deadline = time::now_ms() + 15000;
+    let seen = "";
+    while time::now_ms() < deadline {
+        let list = parse::from_json(http::get_text(f"http://127.0.0.1:{port}/json/list", [], 3000)?)?;
+        seen = "";
+        for t in list.as_array() ?? [] {
+            if t.get("type").str_or("") == "service_worker" {
+                let conn = ws::connect(t.get("webSocketDebuggerUrl").str_or(""), 5000)?;
+                let got = eval_in(conn, 1, "self.registration.scope + '|' + (self.serviceWorker ? self.serviceWorker.state : 'activated')")?;
+                let v = got.str_or("");
+                if v == scope + "|activated" { return conn; }
+                seen = seen + " " + v;
+            }
+        }
+        time::sleep_ms(300);
+    }
+    raise t"no active worker for {scope}; workers:{seen}"
+}
+
+/// Waits for the first `method` event on `conn`.
+fn event(conn: WsConn, method: str, timeout_ms: int) -> Value! {
+    let deadline = time::now_ms() + timeout_ms;
+    loop {
+        let left = deadline - time::now_ms();
+        if left <= 0 { raise t"no {method} event"; }
+        match ws::recv(conn, left)? {
+            null => { raise t"no {method} event"; },
+            t => {
+                let msg = parse::from_json(t!)?;
+                if msg.get("method").str_or("") == method { return msg.get("params"); }
+            }
+        }
+    }
+}
+
+/// Evaluates `expr` in the service worker and returns its value. Each
+/// call is one poll, so a wait loop calls it once per pass.
+#[scans]
+fn in_worker(d: Drive, expr: str) -> Value! {
+    let p = cdp_obj();
+    p["expression"] = vstr(expr);
+    p["awaitPromise"] = vbool(true);
+    p["returnByValue"] = vbool(true);
+    let r = d.sw_send("Runtime.evaluate", p)?;
+    r.get("result").get("value")
+}
+
+fn run(d: Drive, base: str, ok: Checks) -> ()! {
+    d.boot(base, true, 120000)?;
+    let origin = d.eval_str("location.origin")?;
+    let port = d.cdp.port;
+    let browser = ws::connect(target_ws(port, "browser", "")?, 5000)?;
+    let n = 0;
+
+    let grant = cdp_obj();
+    grant["origin"] = vstr(origin);
+    grant["permissions"] = Value::Array([vstr("notifications")]);
+    n += 1;
+    call(browser, n, "Browser.grantPermissions", grant)?;
+
+    // The same registration `ensureWorker` makes: under the app's base,
+    // not the page's own path (the app opens on a page such as `~nina/welcome`).
+    let scope = d.eval_str(f"navigator.serviceWorker.register(new URL('vmedia-sw.js', '{base}').href, {{ type: 'module', scope: new URL('./', '{base}').pathname }}).then(() => navigator.serviceWorker.ready).then(r => r.scope)")?;
+    ok.expect("the app has a service worker", scope.starts_with(origin), scope);
+    let perm = d.eval_str("Notification.permission")?;
+    ok.expect("notifications are allowed", perm == "granted", perm);
+
+    // Open a blank tab, then close the app's tab: no window of the app is left.
+    let blank = cdp_obj();
+    blank["url"] = vstr("about:blank");
+    n += 1;
+    let made = call(browser, n, "Target.createTarget", blank)?;
+    let blank_id = made.get("targetId").str_or("");
+    let app_id = page_id(port, origin)?;
+    let close = cdp_obj();
+    close["targetId"] = vstr(app_id);
+    n += 1;
+    call(browser, n, "Target.closeTarget", close)?;
+    let wins = 1;
+    let deadline = time::now_ms() + 10000;
+    while wins > 0 && time::now_ms() < deadline {
+        let w = in_worker(d, "self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(c => c.length)")?;
+        wins = w.int_or(-1);
+        if wins > 0 { time::sleep_ms(200); }
+    }
+    ok.expect("the app's tab is closed", wins == 0, f"{wins} windows");
+
+    // Deliver the ring through the blank tab's CDP session.
+    let page = ws::connect(target_ws(port, "page", blank_id)?, 5000)?;
+    let m = 0;
+    m += 1;
+    call(page, m, "ServiceWorker.enable", cdp_obj())?;
+    let reg = "";
+    let deadline2 = time::now_ms() + 10000;
+    while reg == "" && time::now_ms() < deadline2 {
+        let ev = event(page, "ServiceWorker.workerRegistrationUpdated", 10000)?;
+        for r in ev.get("registrations").as_array() ?? [] {
+            if r.get("scopeURL").str_or("") == scope && !r.get("isDeleted").bool_or(false) {
+                reg = r.get("registrationId").str_or("");
+            }
+        }
+    }
+    ok.expect("the worker's registration is found", reg != "", scope);
+    // Talk to the worker that gets the push: the active version of this
+    // registration. Another worker (an old version, or another scope) can
+    // still be listed, so pick by scope and state, not by order.
+    let sw = worker_for(port, scope)?;
+    let k = 0;
+    // Headless Chrome may keep no shown notifications, so the worker also
+    // records each showNotification call it makes, with any error.
+    k += 1;
+    eval_in(sw, k, "(() => { const r = self.registration; if (!self.__shown) { self.__shown = []; const show = r.showNotification.bind(r); r.showNotification = (title, o) => { self.__shown.push({ title, tag: o && o.tag, stays: !!(o && o.requireInteraction), url: o && o.data && o.data.url }); return show(title, o).catch((e) => { self.__shown.push({ error: String(e) }); }); }; self.__pushes = 0; self.addEventListener('push', () => { self.__pushes += 1; }); } return true; })()")?;
+    let push = cdp_obj();
+    push["origin"] = vstr(origin);
+    push["registrationId"] = vstr(reg);
+    push["data"] = vstr(RING);
+    m += 1;
+    call(page, m, "ServiceWorker.deliverPushMessage", push)?;
+
+    let shown = Value::Null;
+    let deadline3 = time::now_ms() + 10000;
+    while (shown.as_array() ?? []).len() == 0 && time::now_ms() < deadline3 {
+        k += 1;
+        shown = eval_in(sw, k, "self.registration.getNotifications().then(ns => ns.length ? ns.map(n => ({ title: n.title, tag: n.tag, stays: n.requireInteraction, url: n.data && n.data.url })) : (self.__shown || []))")?;
+        if (shown.as_array() ?? []).len() == 0 { time::sleep_ms(200); }
+    }
+    let list = shown.as_array() ?? [];
+    // When nothing shows, say whether the push reached this worker at all.
+    k += 1;
+    let seen = eval_in(sw, k, "JSON.stringify({ pushes: self.__pushes ?? null, hooked: Array.isArray(self.__shown), scope: self.registration.scope })") absolve |_| Value::Null;
+    ok.expect("one call notification is shown", list.len() == 1 && list[0].get("error").str_or("") == "", f"{list.len()} shown: {shown}; worker: {seen}");
+    if list.len() == 0 { return; }
+    let note = list[0];
+    let url = note.get("url").str_or("");
+    ok.expect("its title names the Operator", note.get("title").str_or("") == "Operator 0", note.get("title").str_or(""));
+    ok.expect("it carries the ring's tag", note.get("tag").str_or("") == "ring-0", note.get("tag").str_or(""));
+    ok.expect("it stays until the user acts", note.get("stays").bool_or(false), "requireInteraction");
+    ok.expect("its link is the dial page under the app's path", url == scope + "#/dial/0", url);
+
+    // The notification's link opens the dialer.
+    let go = cdp_obj();
+    go["url"] = vstr(url);
+    m += 1;
+    call(page, m, "Page.navigate", go)?;
+    let found = false;
+    let deadline4 = time::now_ms() + 60000;
+    while !found && time::now_ms() < deadline4 {
+        let ev = cdp_obj();
+        ev["expression"] = vstr("location.hash === '#/dial/0' && !!document.querySelector('[data-testid=operator0-dialer]')");
+        ev["returnByValue"] = vbool(true);
+        m += 1;
+        let r = call(page, m, "Runtime.evaluate", ev) absolve |_| Value::Null;
+        found = r.get("result").get("value").bool_or(false);
+        if !found { time::sleep_ms(300); }
+    }
+    ok.expect("the link opens the dialer on 0", found, url);
+    ws::close(page) absolve |_| {};
+    ws::close(browser) absolve |_| {};
+    return;
+}
+
+fn main() {
+    let base = e2e_base() absolve |e| { print(f"pushring: {e}"); sys::exit(2); };
+    let d = Drive::launch(DriveOpts::default()) absolve |e| { print(f"pushring: browser launch failed: {e}"); sys::exit(1); };
+    let ok = Checks::new();
+    run(d, base, ok) absolve |e| ok.expect("the suite runs", false, f"{e}");
+    d.close();
+    print(if ok.ok { f"pushring: ok ({ok.secs()})" } else { f"pushring: FAIL ({ok.secs()})" });
+    sys::exit(if ok.ok { 0 } else { 1 });
+}
+
+main();
