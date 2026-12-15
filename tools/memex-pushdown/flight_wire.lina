@@ -11,6 +11,7 @@
 // object store reads under it are real HTTP Range requests.
 
 use "pushdown";
+use "../../host/web/lessons/binary-struct";
 use std::bytes;
 use std::bytes::Bytes;
 use std::parse;
@@ -137,39 +138,25 @@ fn align8(n: int) -> int { (n + 7) div 8 * 8 }
 
 fn pad8(b: Bytes) -> Bytes { b.concat(bytes::zeros(align8(b.len()) - b.len())) }
 
-/// One column's buffer, unpadded: int64 and float64 as 8-byte little-endian
-/// values, utf8 as u32 offsets[rows + 1] then the UTF-8 payload.
-fn column_raw(f: Field, vals: [Value]) -> Bytes! {
-    if f.ty == "int64" {
-        let parts: [Bytes] = [];
-        for v in vals { parts.push(bytes::i64_le(num(v).to_int())); }
-        return bytes::join(parts);
-    }
-    if f.ty == "float64" {
-        let parts: [Bytes] = [];
-        for v in vals { parts.push(bytes::f64_le(num(v))); }
-        return bytes::join(parts);
-    }
-    if f.ty == "utf8" {
-        let offsets: [Bytes] = [];
-        let data: [Bytes] = [];
-        let cursor = 0;
-        for v in vals {
-            let b = bytes::from_utf8(v.str_or(""));
-            offsets.push(bytes::u32_le(cursor)?);
-            data.push(b);
-            cursor += b.len();
-        }
-        offsets.push(bytes::u32_le(cursor)?);
-        return bytes::concat(bytes::join(offsets), bytes::join(data));
-    }
-    raise f"Unsupported Arrow IPC column type: {f.ty}";
+struct IpcHeader {
+    #[magic(4294967295)] #[bytes(4)] #[endian(le)] marker: int,
+    #[bytes(4)] #[endian(le)] size: int,
+}
+
+fn ipc_header(size: int) -> Bytes! {
+    bin_encode!(IpcHeader, IpcHeader { marker = ARROW_IPC_CONTINUATION, size })?
+}
+
+fn ipc_length(r: BinReader) -> int! {
+    let header = bin_decode!(IpcHeader, r)?;
+    header.size
 }
 
 /// Encodes a columnar RecordBatch in Arrow IPC stream framing:
 ///   [0xFFFFFFFF][u32 metadata length][padded JSON metadata][8-aligned column buffers]
 ///   [0xFFFFFFFF][0x00000000] (end of stream)
 fn encode_arrow_ipc_batch(schema: [Field], columns: {[Value]}, row_count: int) -> Bytes! {
+    if row_count < 0 { raise "Negative row count"; }
     let body: [Bytes] = [];
     let descs: [Value] = [];
     let body_offset = 0;
@@ -178,7 +165,7 @@ fn encode_arrow_ipc_batch(schema: [Field], columns: {[Value]}, row_count: int) -
         if vals.len() != row_count {
             raise f"Column {f.name} has {vals.len()} rows, expected {row_count}";
         }
-        let raw = column_raw(f, vals)?;
+        let raw = column_bytes(f.ty, vals, false)?;
         descs.push(Value::Object({
             "name": Value::String(f.name),
             "type": Value::String(f.ty),
@@ -196,49 +183,36 @@ fn encode_arrow_ipc_batch(schema: [Field], columns: {[Value]}, row_count: int) -
         "buffers": Value::Array(descs),
         "bodyLength": Value::Number(body_offset.to_float()),
     }))?));
-    let prefix = bytes::concat(bytes::u32_le(ARROW_IPC_CONTINUATION)?, bytes::u32_le(meta.len())?);
-    let eos = bytes::concat(bytes::u32_le(ARROW_IPC_CONTINUATION)?, bytes::u32_le(0)?);
-    bytes::join([prefix, meta, bytes::join(body), eos])
+    bytes::join([ipc_header(meta.len())?, meta, bytes::join(body), ipc_header(0)?])
 }
 
-/// An Arrow IPC frame back into columns and metadata.
 fn decode_arrow_ipc_batch(buf: Bytes) -> Batch! {
-    let magic = buf.read_u32_le(0)?;
-    if magic != ARROW_IPC_CONTINUATION { raise f"Invalid Arrow IPC continuation marker: {magic}"; }
-    let meta_len = buf.read_u32_le(4)?;
-    let meta_raw = buf.slice(8, 8 + meta_len);
+    let r = bin_reader(buf, BinMode::Complete);
+    let meta_raw = length_data(r, ipc_length)?;
+    if meta_raw.len() mod 8 != 0 { raise "Unaligned metadata"; }
     let nul = meta_raw.find(bytes::zeros(1));
     let meta_text = (if nul >= 0 { meta_raw.slice(0, nul) } else { meta_raw }).to_utf8()?;
     let meta = parse::from_json(meta_text)?;
-    let rows = meta.get("rowCount").int_or(0);
-    let body_start = 8 + meta_len;
+    let rows = wire_count(meta.get("rowCount"))?;
+    if meta.get("messageType").str_or("") != "RecordBatch" { raise "Invalid batch"; }
+    let body = bin_reader(r.take(wire_count(meta.get("bodyLength"))?)?, BinMode::Complete);
+    if ipc_length(r)? != 0 { raise "Missing end marker"; }
+    if r.left() != 0 { raise "Trailing batch bytes"; }
     let columns: {[Value]} = dict::new();
-    for d in meta.get("buffers").as_array() ?? [] {
-        let off = body_start + d.get("offset").int_or(0);
-        let col = buf.slice(off, off + d.get("length").int_or(0));
-        let ty = d.get("type").str_or("");
-        let out: [Value] = [];
-        let i = 0;
-        if ty == "int64" {
-            while i < rows { out.push(Value::Number((col.read_i64_le(i * 8)?).to_float())); i += 1; }
-        } else if ty == "float64" {
-            while i < rows { out.push(Value::Number(col.read_f64_le(i * 8)?)); i += 1; }
-        } else if ty == "utf8" {
-            let data_start = (rows + 1) * 4;
-            while i < rows {
-                let s = col.read_u32_le(i * 4)?;
-                let e = col.read_u32_le((i + 1) * 4)?;
-                out.push(Value::String(col.slice(data_start + s, data_start + e).to_utf8()?));
-                i += 1;
-            }
-        }
-        columns[d.get("name").str_or("")] = out;
+    let descriptors = meta.get("buffers").as_array() ?? raise "Missing buffers";
+    let fields = fields_of(meta.get("schema"));
+    if fields.len() != descriptors.len() { raise "Wrong buffer count"; }
+    for i in 0..descriptors.len() {
+        let d = descriptors[i];
+        let f = fields[i];
+        if wire_count(d.get("offset"))? != body.pos || d.get("name").str_or("") != f.name
+            || d.get("type").str_or("") != f.ty || f.name in columns { raise "Invalid column descriptor"; }
+        let col = body.take(wire_count(d.get("length"))?)?;
+        columns[f.name] = read_column(f.ty, col, rows, false)?;
+        body.take(align8(col.len()) - col.len())?;
     }
-    let eos = body_start + meta.get("bodyLength").int_or(0);
-    if buf.read_u32_le(eos)? != ARROW_IPC_CONTINUATION || buf.read_u32_le(eos + 4)? != 0 {
-        raise "Missing Arrow IPC EOS marker";
-    }
-    Batch { schema = fields_of(meta.get("schema")), row_count = rows, columns, wire_bytes = buf.len() }
+    if body.left() != 0 { raise "Trailing column bytes"; }
+    Batch { schema = fields, row_count = rows, columns, wire_bytes = buf.len() }
 }
 
 // ── Flight SQL worker ─────────────────────────────────────────────────
