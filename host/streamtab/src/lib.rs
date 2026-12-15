@@ -27,6 +27,7 @@
 //! when the header has those and no comma.
 // r[impl data.stream.index]
 
+pub mod circuit;
 pub mod eager;
 pub mod query;
 pub mod synth;

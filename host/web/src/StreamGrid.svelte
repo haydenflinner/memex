@@ -9,6 +9,37 @@
 </script>
 
 <div class="streamgrid" class:doc={props.doc}>
+    {#if props.src === 'dbsp:meter'}
+        {#if m.graph && m.meter}
+            <section class="circuit">
+                <h3>Paths from A <span>+{m.graph.added} / −{m.graph.removed}</span></h3>
+                <div class="paths">Reachable <strong>{m.graph.nodes.join(' · ') || 'none'}</strong></div>
+                <div class="controls">
+                    {#each ['AB', 'AC', 'BC', 'CB', 'CD'] as edge}
+                        {@const on = m.connected(edge[0], edge[1])}
+                        <button data-edge={edge} aria-pressed={on} onclick={() => m.edge(edge[0], edge[1])}>
+                            {on ? '−' : '+'} {edge[0]} → {edge[1]}
+                        </button>
+                    {/each}
+                </div>
+                <h3>Highest costs <span>Top 3</span></h3>
+                <div>Watermark <b>{m.meter.mark}</b> · Retained <b>{m.meter.retained}</b></div>
+                <table aria-label="Meter readings by cost">
+                    <thead><tr><th>Tick</th><th>Units</th><th>As of</th><th>Rate</th><th>Cost</th></tr></thead>
+                    <tbody>
+                        {#each m.meter.rows as row}
+                            <tr>{#each row as value}<td>{value}</td>{/each}</tr>
+                        {/each}
+                    </tbody>
+                </table>
+                <div>Changes · ASOF {m.meter.pairs} · Top 3 {m.meter.ranks}</div>
+                <div class="controls">
+                    <button class="next" onclick={() => m.advance(m.meter.mark + 1)}>Next reading</button>
+                    <button class="late" disabled={m.corrected} onclick={() => m.correct()}>Set rate at {m.meter.mark - 1} to 9</button>
+                </div>
+            </section>
+        {/if}
+    {:else}
     <div class="sgbar">
         <span
             class="sgbadge"
@@ -98,9 +129,23 @@
             />
         {/if}
     </div>
+    {/if}
 </div>
 
 <style>
+    .circuit { display: grid; gap: 10px; padding: 12px; font-size: 14px; line-height: 1.4; }
+    .circuit h3 { display: flex; justify-content: space-between; align-items: baseline; margin: 0; font-size: 17px; }
+    .circuit h3 + .paths strong { margin-left: 8px; }
+    .circuit h3 span { font-size: 14px; font-weight: 500; }
+    .controls { display: flex; gap: 6px; flex-wrap: wrap; }
+    .controls + h3 { border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); padding-top: 14px; }
+    .controls button { font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 7px; padding: 7px 9px; cursor: pointer; }
+    .controls button[aria-pressed=true], .controls .next { background: #12685d; color: white; border-color: #12685d; }
+    .controls button:disabled { opacity: 0.55; }
+    .circuit table { border-collapse: collapse; width: 100%; text-align: right; }
+    .circuit :is(td,th) { padding: 4px; }
+    .circuit thead, .circuit tbody tr:nth-child(even) { background: color-mix(in srgb, currentColor 7%, transparent); }
+    .circuit td:last-child { font-weight: bold; }
     .streamgrid {
         pointer-events: auto;
         display: flex;
