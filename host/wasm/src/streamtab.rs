@@ -170,3 +170,97 @@ impl StreamTableLoader {
         StreamTable { t: Table::from_index(self.buf, idx) }
     }
 }
+
+// The card holds one handle for its lifetime. Send only edge edits and
+// individual meter samples across the boundary.
+use literate_streamtab::circuit::{AsOf, Bounds, Pair, Reach, TopK, ZSet, integrate};
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
+
+type Reading = Pair<(), u32, u32>;
+type Ranked = ((), (Reverse<u64>, Reading));
+
+#[wasm_bindgen]
+pub struct StreamCircuit {
+    edges: BTreeSet<(String, String)>,
+    graph: Reach<String>,
+    rates: AsOf<(), u32, u32>,
+    rank: TopK<(), (Reverse<u64>, Reading)>,
+    leaders: ZSet<Ranked>,
+}
+
+#[wasm_bindgen]
+impl StreamCircuit {
+    #[wasm_bindgen(constructor)]
+    pub fn new(root: String, lateness: u32, retention: u32, tolerance: u32, k: u32) -> Self {
+        Self {
+            edges: BTreeSet::new(),
+            graph: Reach::new(root),
+            rates: AsOf::new(
+                Bounds {
+                    lateness: lateness.into(),
+                    retention: retention.into(),
+                },
+                Some(tolerance.into()),
+            ),
+            rank: TopK::new(k),
+            leaders: ZSet::new(),
+        }
+    }
+
+    pub fn toggle(&mut self, from: String, to: String) -> String {
+        let edge = (from, to);
+        let weight = if self.edges.remove(&edge) {
+            -1
+        } else {
+            self.edges.insert(edge.clone());
+            1
+        };
+        let d = self.graph.tick(&ZSet::from([(edge, weight)]));
+        serde_json::json!({
+            "edges": self.edges,
+            "nodes": self.graph.nodes().collect::<Vec<_>>(),
+            "added": d.values().filter(|w|**w>0).count(),
+            "removed": d.values().filter(|w|**w<0).count()
+        })
+        .to_string()
+    }
+
+    /// One reading, reference price or explicit watermark advance.
+    pub fn sample(
+        &mut self,
+        mark: u32,
+        time: u32,
+        units: Option<u32>,
+        price: Option<u32>,
+    ) -> String {
+        let row = |value: Option<u32>| {
+            value
+                .map(|v| (((), time as u64, v), 1))
+                .into_iter()
+                .collect()
+        };
+        let changes = self.rates.tick(mark.into(), &row(units), &row(price));
+        let scores = changes
+            .iter()
+            .map(|(&pair, &w)| {
+                let ((_, _, n), _, p) = pair;
+                (((), (Reverse(u64::from(n) * u64::from(p)), pair)), w)
+            })
+            .collect();
+        let d = self.rank.tick(&scores);
+        integrate(&mut self.leaders, &d);
+        let rows: Vec<_> = self
+            .leaders
+            .iter()
+            .flat_map(|((_, (Reverse(score), ((_, t, n), u, p))), w)| {
+                std::iter::repeat_n([*t, *n as u64, *u, *p as u64, *score], *w as usize)
+            })
+            .collect();
+        serde_json::json!({
+            "mark":mark,"retained":self.rates.retained(),"rows":rows,
+            "pairs":changes.len(),"ranks":d.len()
+        })
+        .to_string()
+    }
+}

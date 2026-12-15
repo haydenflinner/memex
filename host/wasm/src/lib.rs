@@ -20,7 +20,7 @@ use wasm_bindgen::prelude::*;
 mod tape;
 
 mod streamtab;
-pub use streamtab::{StreamTable, StreamTableLoader};
+pub use streamtab::{StreamCircuit, StreamTable, StreamTableLoader};
 
 #[cfg(target_family = "wasm")]
 extern "C" {
