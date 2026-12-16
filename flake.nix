@@ -110,6 +110,7 @@
               pkgs.tree-sitter
               pkgs.ast-grep
               pkgs.gzip
+              pkgs.brotli # wasm-guard --dist decodes .br assets
               # wasm32-target C deps (zstd-sys cover.c et al.) need clang
               # --target=wasm32; gcc dies on wasm-shim implicit decls.
               pkgs.llvmPackages.clang-unwrapped
