@@ -89,12 +89,12 @@
         ];
         var BOOK_FACTORS = [0.88, 1.0, 0.78, 0.94, 0.84, 1.05, 0.90, 0.82, 0.98, 0.86, 1.02, 0.80, 0.95, 0.88, 0.92, 0.85, 0.99, 0.83, 0.93, 0.87];
 
-        var playing = !(reduced && reduced.matches);
+        var playing = false;
         var userTouched = false;
         var dragging = null;
         var raf = 0;
         var startTs = 0;
-        var inView = true;
+        var inView = !('IntersectionObserver' in window);
 
         function clamp(v, lo, hi) {
             return Math.max(lo, Math.min(hi, v));
@@ -131,7 +131,8 @@
             var startX = CX - totalW / 2;
             var baseH = 18 + loadNorm * 44; // 18px .. 62px tall
 
-            while (elBooks.firstChild) elBooks.removeChild(elBooks.firstChild);
+            // Reuse each spine and stripe as the shelf moves.
+            while (elBooks.childElementCount > count * 2) elBooks.lastChild.remove();
 
             for (var i = 0; i < count; i++) {
                 var bx = startX + i * (bookW + gap);
@@ -140,7 +141,7 @@
                 var bh = Math.round(baseH * BOOK_FACTORS[i % BOOK_FACTORS.length]);
                 var by = yBottom - bh;
 
-                var rect = document.createElementNS(SVG_NS, 'rect');
+                var rect = elBooks.children[i * 2] || document.createElementNS(SVG_NS, 'rect');
                 rect.setAttribute('x', bx.toFixed(1));
                 rect.setAttribute('y', by.toFixed(1));
                 rect.setAttribute('width', String(bookW));
@@ -150,17 +151,17 @@
                 rect.setAttribute('fill-opacity', '0.86');
                 rect.setAttribute('stroke', 'var(--sheet)');
                 rect.setAttribute('stroke-width', '1');
-                elBooks.appendChild(rect);
+                if (!rect.parentNode) elBooks.appendChild(rect);
 
                 // Subtle spine stripe
-                var stripe = document.createElementNS(SVG_NS, 'line');
+                var stripe = elBooks.children[i * 2 + 1] || document.createElementNS(SVG_NS, 'line');
                 stripe.setAttribute('x1', (bx + 3.5).toFixed(1));
                 stripe.setAttribute('x2', (bx + bookW - 3.5).toFixed(1));
                 stripe.setAttribute('y1', (by + 6).toFixed(1));
                 stripe.setAttribute('y2', (by + 6).toFixed(1));
                 stripe.setAttribute('stroke', 'rgba(255,255,255,0.45)');
                 stripe.setAttribute('stroke-width', '1.4');
-                elBooks.appendChild(stripe);
+                if (!stripe.parentNode) elBooks.appendChild(stripe);
             }
 
             var topY = Math.max(48, SHELF_Y - baseH - 12);
@@ -454,10 +455,11 @@
         }
 
         function ensureLoop() {
-            if (playing && inView && !dragging && !raf) {
+            var active = playing && inView && !document.hidden && !dragging;
+            if (active && !raf) {
                 startTs = 0;
                 raf = requestAnimationFrame(step);
-            } else if ((!playing || !inView || dragging) && raf) {
+            } else if (!active && raf) {
                 cancelAnimationFrame(raf);
                 raf = 0;
             }
@@ -477,10 +479,11 @@
                     inView = en.isIntersecting;
                     ensureLoop();
                 });
-            }, { rootMargin: '120px 0px' });
+            });
             io.observe(root);
         }
 
+        document.addEventListener('visibilitychange', ensureLoop);
         if (reduced && reduced.addEventListener) {
             reduced.addEventListener('change', function () {
                 if (reduced.matches) {
@@ -549,16 +552,7 @@
             panels.forEach(function (panel) {
                 var on = panel.dataset.demoPanel === key;
                 panel.hidden = !on;
-                panel.querySelectorAll('video').forEach(function (v) {
-                    if (on) {
-                        if (!(reduced && reduced.matches)) {
-                            var p = v.play();
-                            if (p && p.catch) p.catch(function () {});
-                        }
-                    } else {
-                        v.pause();
-                    }
-                });
+                if (!on) panel.querySelectorAll('video').forEach(function (v) { v.pause(); });
             });
             root.dataset.activeDemo = key;
         }
@@ -585,7 +579,9 @@
         var vids = Array.prototype.slice.call(document.querySelectorAll('video[data-loop-clip]'));
         if (!vids.length) return;
         function sync(v) {
-            if (v.dataset.near === '1' && !v.closest('[hidden]') && !(reduced && reduced.matches)) {
+            var visible = !document.hidden && v.dataset.near === '1' && !v.closest('[hidden]');
+            if (visible && v.dataset.poster && !v.poster) v.poster = v.dataset.poster;
+            if (visible && !(reduced && reduced.matches)) {
                 var p = v.play();
                 if (p && p.catch) p.catch(function () {});
             } else {
@@ -598,14 +594,115 @@
                     en.target.dataset.near = en.isIntersecting ? '1' : '0';
                     sync(en.target);
                 });
-            }, { rootMargin: '140px 0px' });
+            });
             vids.forEach(function (v) { io.observe(v); });
         } else {
             vids.forEach(function (v) { v.dataset.near = '1'; sync(v); });
         }
+        function syncAll() { vids.forEach(sync); }
+        document.addEventListener('visibilitychange', syncAll);
+        if (reduced && reduced.addEventListener) reduced.addEventListener('change', syncAll);
+    }
+
+    function initCopyControls() {
+        document.querySelectorAll('[data-copy-btn]').forEach(function (btn) {
+            var timer = 0;
+            btn.addEventListener('click', function () {
+                var targetSel = btn.getAttribute('data-copy-target');
+                var text = btn.getAttribute('data-copy-text') || '';
+                if (targetSel) {
+                    var scope = btn.closest('[data-copy-scope]') || document;
+                    var target = scope.querySelector(targetSel);
+                    if (target) text = (target.textContent || '').trim();
+                }
+                if (!text) return;
+                var orig = btn.getAttribute('data-orig-label') || btn.textContent;
+                btn.setAttribute('data-orig-label', orig);
+
+                function markCopied() {
+                    btn.textContent = 'Copied';
+                    btn.dataset.copied = 'true';
+                    clearTimeout(timer);
+                    timer = setTimeout(function () {
+                        btn.textContent = orig;
+                        delete btn.dataset.copied;
+                    }, 1800);
+                }
+
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(text).then(markCopied).catch(function () {
+                        fallbackCopy(text);
+                        markCopied();
+                    });
+                } else {
+                    fallbackCopy(text);
+                    markCopied();
+                }
+            });
+        });
+
+        document.querySelectorAll('[data-route-tabs]').forEach(function (group) {
+            var tabs = Array.prototype.slice.call(group.querySelectorAll('[data-route-tab]'));
+            var panels = Array.prototype.slice.call(group.querySelectorAll('[data-route-panel]'));
+            function activate(key) {
+                tabs.forEach(function (t) {
+                    var on = t.getAttribute('data-route-tab') === key;
+                    t.setAttribute('aria-selected', on ? 'true' : 'false');
+                    t.tabIndex = on ? 0 : -1;
+                });
+                panels.forEach(function (p) {
+                    var on = p.getAttribute('data-route-panel') === key;
+                    if (on) p.removeAttribute('hidden');
+                    else p.setAttribute('hidden', '');
+                });
+            }
+            tabs.forEach(function (tab, idx) {
+                tab.addEventListener('click', function () {
+                    activate(tab.getAttribute('data-route-tab'));
+                });
+                tab.addEventListener('keydown', function (e) {
+                    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                        e.preventDefault();
+                        var next = e.key === 'ArrowRight' ? (idx + 1) % tabs.length : (idx - 1 + tabs.length) % tabs.length;
+                        tabs[next].focus();
+                        activate(tabs[next].getAttribute('data-route-tab'));
+                    }
+                });
+            });
+        });
+    }
+
+    function fallbackCopy(text) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+            document.execCommand('copy');
+        } catch (_err) {}
+        document.body.removeChild(ta);
+    }
+
+    // Load the editor and canvas code before their controls enter view.
+    function whenNear(selector, load) {
+        var target = document.querySelector(selector);
+        if (!target) return;
+        if (!('IntersectionObserver' in window)) return load();
+        var observer = new IntersectionObserver(function (entries) {
+            if (!entries[0].isIntersecting) return;
+            observer.disconnect();
+            load();
+        }, { rootMargin: '480px 0px' });
+        observer.observe(target);
     }
 
     document.addEventListener('DOMContentLoaded', function () {
+        initCopyControls();
+        whenNear('[data-diamond-stack]', function () { import('/diamond-stack.js'); });
+        whenNear('[data-live-shader]', function () { import('/shader-demo.js'); });
         document.querySelectorAll('[data-memex-workbench]').forEach(initWorkbench);
         document.querySelectorAll('[data-persona-selector]').forEach(initPersonaSelector);
         document.querySelectorAll('[data-demo-showcase]').forEach(initDemoShowcase);
