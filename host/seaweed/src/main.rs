@@ -12,6 +12,7 @@ use iceberg::{
 };
 use iceberg_catalog_rest::{RestCatalog, RestCatalogBuilder};
 use iceberg_storage_opendal::OpenDalStorageFactory;
+use literate_streamtab::circuit::{add, integrate, ZSet};
 use memex_seaweed::{Archive, Format};
 use object_store::aws::AmazonS3Builder;
 use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter};
@@ -95,6 +96,38 @@ async fn read(cat: &RestCatalog, id: &TableIdent) -> Result<RecordBatch> {
         .try_collect()
         .await?;
     Ok(concat_batches(&Arc::new(schema), &batches)?)
+}
+
+// r[impl env.analytics]
+// Each incoming Arrow batch contributes one weighted key. Keep the
+// namespace in that key even when two tenants use the same table name.
+#[derive(Default)]
+struct Counts(ZSet<(String, String)>);
+
+impl Counts {
+    fn tick(&mut self, tenant: &str, table: &str, rows: i64) -> i64 {
+        let key = (tenant.to_owned(), table.to_owned());
+        let mut delta = ZSet::new();
+        add(&mut delta, key.clone(), rows);
+        integrate(&mut self.0, &delta);
+        self.0.get(&key).copied().unwrap_or_default()
+    }
+}
+
+async fn count(cat: &RestCatalog, tenant: &str, name: &str) -> Result<i64> {
+    let table = cat
+        .load_table(&TableIdent::new(
+            NamespaceIdent::new(tenant.into()),
+            name.into(),
+        ))
+        .await?;
+    let mut batches = table.scan().build()?.to_arrow().await?;
+    let mut view = Counts::default();
+    let mut total = 0;
+    while let Some(batch) = batches.try_next().await? {
+        total = view.tick(tenant, name, batch.num_rows().try_into()?);
+    }
+    Ok(total)
 }
 
 // A bounded, single-file import into a new unpartitioned v2 table.
@@ -191,13 +224,14 @@ async fn main() -> Result<()> {
                 .await?;
         }
         ["publish", n, t, path] => publish(&catalog().await?, &id(n, t), parquet(path)?).await?,
+        ["count", n, t] => println!("{}", count(&catalog().await?, n, t).await?),
         ["read", n, t, path] => {
             let batch = read(&catalog().await?, &id(n, t)).await?;
             fs::write(path, encode(&batch)?)?;
         }
         _ => bail!(
             "use blob|venti put|get, namespace NAME, namespaces, tables NAME, \
-             register NS TABLE METADATA_URI, publish|read NS TABLE PARQUET"
+             register NS TABLE METADATA_URI, count NS TABLE, publish|read NS TABLE PARQUET"
         ),
     }
     Ok(())
@@ -208,6 +242,17 @@ mod live {
     use super::*;
     use arrow_array::{ArrayRef, BooleanArray, Int64Array, StringArray};
     use object_store::ObjectStoreExt;
+
+    // r[verify env.analytics]
+    #[test]
+    fn separate_integrals() {
+        let mut view = Counts::default();
+        assert_eq!(view.tick("east", "orders", 3), 3);
+        assert_eq!(view.tick("west", "orders", 7), 7);
+        assert_eq!(view.tick("east", "orders", -2), 1);
+        assert_eq!(view.tick("east", "stock", 2), 2);
+        assert_eq!(view.tick("west", "orders", 0), 7);
+    }
 
     // r[verify venti.s3] r[verify venti.remote-integrity]
     #[tokio::test]
@@ -276,6 +321,7 @@ mod live {
         let fresh = catalog().await?;
         ensure!(fresh.list_tables(&ns).await?.contains(&id));
         let out = read(&fresh, &id).await?;
+        ensure!(count(&fresh, "orchard", "harvest").await? == 3);
         ensure!(strip_metadata_from_schema(&out.schema())? == *batch.schema());
         ensure!(out.columns() == batch.columns());
         Ok(())
