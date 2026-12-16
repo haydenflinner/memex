@@ -75,6 +75,42 @@ fn bearer(req: LocalRequest, tok: &str) -> LocalRequest {
     req.with_header("authorization", &format!("Bearer {tok}"))
 }
 
+// r[verify capture.clip]
+#[tokio::test]
+async fn scoped_clip_over_loopback() {
+    let root = tempfile::tempdir().unwrap();
+    let host = WebHost::build(WebHostConfig {
+        page_source: SHOP_PAGE.to_owned(),
+        admin_keycard_secret: Some(SECRET.to_owned()),
+        storage_dir: Some(root.path().into()),
+        enable_background_workers: false,
+        ..Default::default()
+    }).await.unwrap();
+    let server = host.serve("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/api/clip", server.addr);
+    let post = |power: &str, shelf: &str| client.post(&url)
+        .bearer_auth(key("shelf:clips/*", power))
+        .json(&serde_json::json!({"shelf": shelf, "page": "= Example", "metadata": {"author":"Ada"},
+            "source":"https://example.org", "highlights":[{"quote":"exact","selector":"p"}]}));
+    assert_eq!(client.post(&url).send().await.unwrap().status(), 401);
+    for (power, shelf, status) in [("read","clips/lab",403), ("append","other",403), ("append","clips/../other",400)] {
+        assert_eq!(post(power,shelf).send().await.unwrap().status(), status);
+    }
+    let resp = post("append","clips/lab").send().await.unwrap();
+    assert_eq!(resp.status(), 201);
+    let receipt = json(&resp.text().await.unwrap());
+    let hash = receipt["hash"].as_str().unwrap();
+    let get = |power: &str| client.get(format!("http://{}{}", server.addr, receipt["url"].as_str().unwrap()))
+        .bearer_auth(key("shelf:clips/*", power));
+    assert_eq!(get("append").send().await.unwrap().status(), 403);
+    let body = std::fs::read_to_string(root.path().join(format!("captures/clips/lab/{hash}.memex"))).unwrap();
+    assert!(body.contains("exact") && body.contains("Ada") && body.contains("https://example.org"));
+    assert_eq!(get("read").send().await.unwrap().text().await.unwrap(), body);
+    assert_eq!(post("append","clips/lab").send().await.unwrap().status(), 409);
+    server.stop().await;
+}
+
 fn json(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"))
 }
