@@ -51,6 +51,7 @@ pub mod pl;
 pub mod rec;
 pub mod refactor;
 pub mod repl;
+pub mod shelf;
 pub mod rollback;
 pub mod sim;
 pub mod simfuzz;

@@ -131,7 +131,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 ## 3. Standard Library Surface (Auto-Extracted from `lina/crates/library/src/`)
 
 - **Prelude natives (13):** `filled, print [io], warn [io], panic, todo, echo, sum, avg, count, sum_by, avg_by, count_by, dbg [io]`
-- **Shipped `.lina` pacts & types (36):** `pact Approx, pact Arbitrary, struct Dual, pact AbelianGroup, struct Stream, struct Post, struct Posts, struct Tally, struct Integrator, struct Differentiator, struct Delayer, struct Linear, struct ZMap, struct ZFilter, struct ZFlatMap, struct ZJoin, struct ZDistinct, struct ZGroupSum, struct ZFixpoint, pact Show, pact Iter, pact Ord, struct Range, struct Cell, pact Add, pact Sub, pact Mul, pact Div, pact Rem, pact Neg, pact Pow, pact Callable, pact Face, struct Props, struct View, struct BoxModel`
+- **Shipped `.lina` pacts & types (37):** `pact Approx, pact Arbitrary, struct Columns, struct Dual, pact AbelianGroup, struct Stream, struct Post, struct Posts, struct Tally, struct Integrator, struct Differentiator, struct Delayer, struct Linear, struct ZMap, struct ZFilter, struct ZFlatMap, struct ZJoin, struct ZDistinct, struct ZGroupSum, struct ZFixpoint, pact Show, pact Iter, pact Ord, struct Range, struct Cell, pact Add, pact Sub, pact Mul, pact Div, pact Rem, pact Neg, pact Pow, pact Callable, pact Face, struct Props, struct View, struct BoxModel`
 
 | Module | Effects | Natives |
 |---|---|---|
@@ -150,9 +150,9 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | `iso` | `pure` | `iso, lens, un, deep_clone, under, at` |
 | `std::json` | `pure` | `quote, encode, decode` |
 | `std::math` | `pure` | `vec2_new, vec2_from_angle, vec2_length, vec2_normalize, vec2_scale, vec2_neg, vec3_scale, vec3_neg, vec2_dot, vec2_distance, vec2_angle, vec2_lerp, vec3_length, vec3_normalize, quat_from_rotation_x, quat_from_rotation_y, quat_from_rotation_z, quat_from_axis_angle, quat_rotate_z, quat_mul, quat_conj, quat_inverse, quat_slerp, quat_angle, quat_axis, quat_rotate_vec3, vec3_new, vec3_dot, vec3_cross, vec3_distance, vec3_angle, vec3_lerp, vec2_cmul, vec2_conj, vec2_from_polar, vec2_exp` |
+| `std` | `io` | `now [io], parse_moment, from_unix_seconds, from_unix_ms, unix_seconds, unix_ms, nanosecond, iso, in_zone, wall_time, shift_ns, after, since, parse_wall, local_iso, add_days, resolve, path_new, path_here [io], path_cwd [io], path_home [io], path_temp [io], path_mkdtemp [io], path_parent, path_name, path_stem, path_suffix, path_with_name, path_with_suffix, path_is_absolute, path_relative_to, path_to_string, path_resolve [io], path_exists [io], path_is_file [io], path_is_dir [io], path_read_text [io], path_write_text [io], path_append_text [io], path_copy_to [io], path_mtime_ms [io], path_size [io], path_read_base64 [io], path_sha256 [io], path_mkdir [io], path_remove [io], path_list_dir [io], path_glob_static [io], path_glob [io], path_lines [io], path_grep [io], path_sed [io], path_sed_first [io], path_lock_exclusive [io], path_try_lock_exclusive [io], lock_unlock [io], parse_uuid, uuid_text, v4 [io], v7 [io], to_ulid, from_ulid, parse_decimal, decimal_text, fixed, sqlite_open [io], sqlite_open_rw [io], sqlite_memory, sqlite_from_bytes, sqlite_tables, sqlite_schema, sqlite_indexes, sqlite_foreign_keys, sqlite_query, sqlite_query_one, sqlite_scalar, sqlite_exec, sqlite_exec_batch, sqlite_to_bytes, sqlite_is_read_only, sqlite_path, sqlite_close, sqlval_as_int, sqlval_as_float, sqlval_as_str, sqlval_as_blob, sqlval_as_hex, sqlval_blob_len, sqlval_is_null, sqlval_int_or, sqlval_float_or, sqlval_str_or, sqlval_blob_or, sqlval_to_string` |
 | `std::net` | `net` | `free_port [net], tcp_reachable [net]` |
 | `std::parse` | `pure` | `from_json, to_json, as_dict, as_array, as_str, as_float, get, at, str_or, float_or, int_or, bool_or` |
-| `std` | `io` | `path_new, path_here [io], path_cwd [io], path_home [io], path_temp [io], path_mkdtemp [io], path_parent, path_name, path_stem, path_suffix, path_with_name, path_with_suffix, path_is_absolute, path_relative_to, path_to_string, path_resolve [io], path_exists [io], path_is_file [io], path_is_dir [io], path_read_text [io], path_write_text [io], path_append_text [io], path_copy_to [io], path_mtime_ms [io], path_size [io], path_read_base64 [io], path_sha256 [io], path_mkdir [io], path_remove [io], path_list_dir [io], path_glob_static [io], path_glob [io], path_lines [io], path_grep [io], path_sed [io], path_sed_first [io], path_lock_exclusive [io], path_try_lock_exclusive [io], lock_unlock [io], sqlite_open [io], sqlite_open_rw [io], sqlite_memory, sqlite_from_bytes, sqlite_tables, sqlite_schema, sqlite_indexes, sqlite_foreign_keys, sqlite_query, sqlite_query_one, sqlite_scalar, sqlite_exec, sqlite_exec_batch, sqlite_to_bytes, sqlite_is_read_only, sqlite_path, sqlite_close, sqlval_as_int, sqlval_as_float, sqlval_as_str, sqlval_as_blob, sqlval_as_hex, sqlval_blob_len, sqlval_is_null, sqlval_int_or, sqlval_float_or, sqlval_str_or, sqlval_blob_or, sqlval_to_string` |
 | `percent` | `pure` | `of, from_ratio, ratio, abs, to_str` |
 | `std::process` | `io` | `opts_new, opts_cwd, opts_env, opts_detached, opts_stdin, opts_stdout, opts_stderr, run [io], output [io], output_bytes [io], run_attached [io], spawn [io], poll_events [io], child_pid [io], child_kill [io], child_try_wait [io], child_wait [io], child_write_stdin [io], child_close_stdin [io], child_write_stdin_bytes [io], child_read_stdout_bytes [io], child_read_stderr_bytes [io], kill_pid [io], pid_alive [io]` |
 | `std::proto` | `pure` | `decode_wire, decode_wire_hex, decode_packed_varints` |
@@ -163,7 +163,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | `std::time` | `io` | `now_ms [io], sleep_ms [io], utc_iso [io]` |
 | `std::ws` | `net` | `connect [net], send_text [net], send_binary [net], recv [net], close [net], is_open [net], listen [net], accept [net], unlisten [net]` |
 
-## 4. Formal Specification Rule Index (1366 `#r(...)` Rules Auto-Extracted)
+## 4. Formal Specification Rule Index (1398 `#r(...)` Rules Auto-Extracted)
 
 Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonical rules from `spec/chapters/*.memex`:
 
@@ -311,7 +311,7 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.enum.bare.clash`: A bare variant that also names something is an error (`04-lina.memex`)
 - _(+41 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
-### Language & Page Model (1110)
+### Language & Page Model (1142)
 - `model.page`: The page is the unit (`01-model.memex`)
 - `model.sheet`: One coordinate system (`01-model.memex`)
 - `model.card`: Content lives in cards (`01-model.memex`)
@@ -336,5 +336,5 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `model.durable`: An action happens once, whatever crashes (`01-model.memex`)
 - `model.trace`: A run can be read back as its spacetime (`01-model.memex`)
 - `model.vocab`: One word, one idea (`01-model.memex`)
-- _(+1086 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+1118 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
