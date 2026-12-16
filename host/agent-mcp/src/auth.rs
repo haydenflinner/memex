@@ -74,6 +74,7 @@ impl std::fmt::Display for Refusal {
 #[derive(Clone, Debug)]
 pub struct Pass {
     pub key: Option<Keycard>,
+    pub(crate) sso: bool,
 }
 
 impl Pass {
@@ -95,10 +96,16 @@ impl Pass {
             return true;
         }
         match e.get("page").and_then(Value::as_str) {
-            Some(p) => covers_page(k, Power::Read, p),
+            Some(p) => (!self.sso || canonical_target(p)) && covers_page(k, Power::Read, p),
             None => false,
         }
     }
+}
+
+fn canonical_target(page: &str) -> bool {
+    !page.contains(['\\', '%']) && page.split('/').all(|part| {
+        !matches!(part, "" | "." | "..") && part.trim() == part && !part.chars().any(char::is_control)
+    })
 }
 
 /// A keycard power, widest last.
@@ -355,10 +362,11 @@ impl Auth {
     /// The gate this process serves with. `dev_flag` is `--dev-no-auth`.
     pub fn from_env(dev_flag: bool) -> Auth {
         let dev = dev_flag || std::env::var(DEV_ENV).map(|v| v == "1" || v == "true").unwrap_or(false);
-        if dev {
+        let store = store_dir();
+        if dev && !store.join("sso.json").exists() && !store.join("sso-ledger.json").exists() {
             return Auth::Open;
         }
-        Auth::Keyed { store: store_dir() }
+        Auth::Keyed { store }
     }
 
     pub fn is_open(&self) -> bool {
@@ -381,8 +389,15 @@ impl Auth {
 
     pub fn verify_at(&self, token: Option<&str>, now_ms: u64) -> Result<Pass, Refusal> {
         let Auth::Keyed { store } = self else {
-            return Ok(Pass { key: None });
+            return Ok(Pass { key: None, sso: false });
         };
+        match crate::sso::verify(store, token, now_ms) {
+            Ok(Some(k)) => return Ok(Pass { key: Some(k), sso: true }),
+            Ok(None) => {}
+            Err(reason) => return Err(Refusal::new(
+                401, "sso_required", format!("{reason}. Sign in at /sso/oidc/start or /sso/saml/start"),
+            )),
+        }
         let token = token.map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| {
             Refusal::new(
                 401,
@@ -414,7 +429,7 @@ impl Auth {
                 "keycard carries a Lina guard, and the bridge cannot run Lina, so it refuses",
             ));
         }
-        Ok(Pass { key: Some(k) })
+        Ok(Pass { key: Some(k), sso: false })
     }
 
     /// Verify the token and check that it covers the op.
@@ -428,7 +443,7 @@ impl Auth {
         for n in needs(op, args) {
             let ok = match &n.target {
                 Target::All => covers_all(k, n.power),
-                Target::Page(p) => covers_page(k, n.power, p),
+                Target::Page(p) => (!pass.sso || canonical_target(p)) && covers_page(k, n.power, p),
                 Target::OpenPage => covers_all(k, n.power),
             };
             if ok {
@@ -476,7 +491,7 @@ pub fn store_dir() -> PathBuf {
 /// The revoked ids in `keys.tsv`: one key per line, the block payload,
 /// a tab, then `1` when revoked. Read on every request, so a revocation
 /// holds from the next call.
-fn revoked_ids(store: &std::path::Path) -> BTreeSet<String> {
+pub(crate) fn revoked_ids(store: &std::path::Path) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let Ok(text) = std::fs::read_to_string(store.join("keys.tsv")) else {
         return out;
@@ -500,7 +515,7 @@ pub fn stamp_args(args: &mut Value, pass: &Pass) {
     if let Some(o) = args.as_object_mut() {
         o.remove("__key");
         if let Some(s) = pass.stamp() {
-            if o.get("__by").and_then(Value::as_str).map_or(true, str::is_empty) {
+            if pass.sso || o.get("__by").and_then(Value::as_str).map_or(true, str::is_empty) {
                 if let Some(label) = s.get("label").and_then(Value::as_str).filter(|l| !l.is_empty()) {
                     o.insert("__by".into(), json!(label));
                 }

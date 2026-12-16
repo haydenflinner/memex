@@ -154,6 +154,8 @@ pub async fn write_body(
 ) -> std::io::Result<()> {
     let status = match code {
         200 => "200 OK",
+        201 => "201 Created",
+        409 => "409 Conflict",
         204 => "204 No Content",
         400 => "400 Bad Request",
         401 => "401 Unauthorized",
@@ -163,7 +165,7 @@ pub async fn write_body(
     };
     let head = format!(
         "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
-         access-control-allow-origin: *\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\n\
+         cache-control: no-store\r\naccess-control-allow-origin: *\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\n\
          access-control-allow-headers: content-type, authorization, x-memex-key\r\nconnection: close\r\n\r\n",
         body.len()
     );
