@@ -500,7 +500,7 @@
         highlightPre.scrollTop = textarea.scrollTop;
         highlightPre.scrollLeft = textarea.scrollLeft;
       }
-    });
+    }, { passive: true });
 
     // Leave the still on screen until Play, an edit or a preset change.
     var gl = null;
@@ -510,7 +510,8 @@
     var uTimeLoc = null;
     var activePreset = 'original';
     var playing = false;
-    var inView = true;
+    var inView = !('IntersectionObserver' in window);
+    var needsResize = true;
     var simTime = 2.4;
     var lastFrameMs = 0;
     var rafId = 0;
@@ -533,8 +534,11 @@
     }
 
     function drawFrame() {
-      if (!program) return;
-      resizeCanvas();
+      if (!program || !inView || document.hidden) return;
+      if (needsResize) {
+        resizeCanvas();
+        needsResize = false;
+      }
       gl.useProgram(program);
       gl.uniform2f(uResLoc, canvas.width, canvas.height);
       gl.uniform1f(uTimeLoc, simTime);
@@ -645,7 +649,12 @@
         btn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
         btn.classList.toggle('is-active', isOn);
       });
-      compileBody(preset.code);
+      // Let the button and editor paint before compiling the new program.
+      clearTimeout(compileTimer);
+      compileTimer = setTimeout(function () {
+        compileTimer = 0;
+        compileBody(preset.code);
+      }, 50);
     }
 
     function tick(now) {
@@ -669,7 +678,11 @@
     }
 
     function ensureLoop() {
-      if (playing && inView && !rafId) {
+      if ((!inView || document.hidden) && rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (playing && inView && !document.hidden && !rafId) {
         lastFrameMs = 0;
         rafId = requestAnimationFrame(tick);
       }
@@ -691,7 +704,11 @@
 
     if (toggleBtn) {
       toggleBtn.addEventListener('click', function () {
-        if (!program && !compileBody(textarea.value)) return;
+        if (compileTimer) {
+          clearTimeout(compileTimer);
+          compileTimer = 0;
+          if (!compileBody(textarea.value)) return;
+        } else if (!program && !compileBody(textarea.value)) return;
         playing = !playing;
         updateToggleUi();
         if (playing) {
@@ -717,13 +734,16 @@
       });
     });
 
+    function resize() {
+      needsResize = true;
+      drawFrame();
+    }
+
     if ('ResizeObserver' in window) {
-      var ro = new ResizeObserver(function () {
-        drawFrame();
-      });
+      var ro = new ResizeObserver(resize);
       ro.observe(canvas);
     } else {
-      window.addEventListener('resize', drawFrame);
+      window.addEventListener('resize', resize);
     }
 
     if ('IntersectionObserver' in window) {
@@ -732,18 +752,17 @@
           inView = entries.some(function (e) {
             return e.isIntersecting;
           });
-          if (inView) {
-            drawFrame();
-            ensureLoop();
-          } else if (rafId) {
-            cancelAnimationFrame(rafId);
-            rafId = 0;
-          }
+          if (inView) drawFrame();
+          ensureLoop();
         },
-        { threshold: 0.05 }
+        { threshold: 0 }
       );
-      io.observe(root);
+      io.observe(canvas);
     }
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) drawFrame();
+      ensureLoop();
+    });
 
     updateToggleUi();
 

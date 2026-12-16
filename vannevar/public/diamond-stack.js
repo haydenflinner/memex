@@ -1,96 +1,10 @@
-// Vannevar Memex: Interactive Diamond vs. Stack of Wood visualization,
-// Agent Install Route copy/tab controls, and Hero copy-prompt controls.
+// Vannevar Memex: Interactive Diamond vs. Stack of Wood visualization.
 // Strictly WebGL2 fragment shader (zero WebGPU / zero compute shaders) with a
 // crisp 2D Canvas crystalline fallback and prefers-reduced-motion support.
 (function () {
   var reducedMQ = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)');
   function isReduced() {
     return !!(reducedMQ && reducedMQ.matches);
-  }
-
-  // ---------------------------------------------------------------------------
-  // 1. Copy-to-clipboard & segmented route tabs (used in Hero + Diamond section)
-  // ---------------------------------------------------------------------------
-  function initCopyControls() {
-    document.querySelectorAll('[data-copy-btn]').forEach(function (btn) {
-      var timer = 0;
-      btn.addEventListener('click', function () {
-        var targetSel = btn.getAttribute('data-copy-target');
-        var text = btn.getAttribute('data-copy-text') || '';
-        if (targetSel) {
-          var scope = btn.closest('[data-copy-scope]') || document;
-          var target = scope.querySelector(targetSel);
-          if (target) text = (target.textContent || '').trim();
-        }
-        if (!text) return;
-        var orig = btn.getAttribute('data-orig-label') || btn.textContent;
-        btn.setAttribute('data-orig-label', orig);
-
-        function markCopied() {
-          btn.textContent = 'Copied';
-          btn.dataset.copied = 'true';
-          clearTimeout(timer);
-          timer = setTimeout(function () {
-            btn.textContent = orig;
-            delete btn.dataset.copied;
-          }, 1800);
-        }
-
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(markCopied).catch(function () {
-            fallbackCopy(text);
-            markCopied();
-          });
-        } else {
-          fallbackCopy(text);
-          markCopied();
-        }
-      });
-    });
-
-    document.querySelectorAll('[data-route-tabs]').forEach(function (group) {
-      var tabs = Array.prototype.slice.call(group.querySelectorAll('[data-route-tab]'));
-      var panels = Array.prototype.slice.call(group.querySelectorAll('[data-route-panel]'));
-      function activate(key) {
-        tabs.forEach(function (t) {
-          var on = t.getAttribute('data-route-tab') === key;
-          t.setAttribute('aria-selected', on ? 'true' : 'false');
-          t.tabIndex = on ? 0 : -1;
-        });
-        panels.forEach(function (p) {
-          var on = p.getAttribute('data-route-panel') === key;
-          if (on) p.removeAttribute('hidden');
-          else p.setAttribute('hidden', '');
-        });
-      }
-      tabs.forEach(function (tab, idx) {
-        tab.addEventListener('click', function () {
-          activate(tab.getAttribute('data-route-tab'));
-        });
-        tab.addEventListener('keydown', function (e) {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-            e.preventDefault();
-            var next = e.key === 'ArrowRight' ? (idx + 1) % tabs.length : (idx - 1 + tabs.length) % tabs.length;
-            tabs[next].focus();
-            activate(tabs[next].getAttribute('data-route-tab'));
-          }
-        });
-      });
-    });
-  }
-
-  function fallbackCopy(text) {
-    var ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    document.body.appendChild(ta);
-    ta.select();
-    try {
-      document.execCommand('copy');
-    } catch (_err) {}
-    document.body.removeChild(ta);
   }
 
   // ---------------------------------------------------------------------------
@@ -132,7 +46,7 @@
     var toppled = false;
     var toppleTimer = 0;
     var time = 0;
-    var inView = true;
+    var inView = !('IntersectionObserver' in window);
     var raf = 0;
     var lastTs = 0;
 
@@ -214,6 +128,7 @@
         return;
       }
       toppled = true;
+      ensureLoop();
       toppleTimer = 0;
       selectedIdx = startIdx;
       updateReadout(startIdx);
@@ -437,14 +352,14 @@
           selectedIdx = hit;
           updateReadout(hit);
         }
-        if (isReduced()) draw();
+        ensureLoop();
       }
     });
 
     canvas.addEventListener('pointerleave', function () {
       hoverIdx = -1;
       canvas.style.cursor = 'default';
-      if (isReduced()) draw();
+      ensureLoop();
     });
 
     canvas.addEventListener('click', function (e) {
@@ -469,6 +384,13 @@
       });
     }
 
+    function moving() {
+      return toppled || planks.some(function (p, i) {
+        var target = hoverIdx === i ? (i % 2 === 0 ? 14 : -14) : 0;
+        return Math.abs(p.jut - target) > 0.1;
+      });
+    }
+
     function loop(ts) {
       if (!inView) {
         raf = 0;
@@ -479,11 +401,8 @@
       lastTs = ts;
       stepPhysics(dt);
       draw();
-      if (!isReduced()) {
-        raf = requestAnimationFrame(loop);
-      } else {
-        raf = 0;
-      }
+      raf = 0;
+      if (!isReduced() && moving()) raf = requestAnimationFrame(loop);
     }
 
     function ensureLoop() {
@@ -491,10 +410,10 @@
         draw();
         return;
       }
-      if (inView && !raf) {
+      if (inView && !document.hidden && !raf) {
         lastTs = 0;
         raf = requestAnimationFrame(loop);
-      } else if (!inView && raf) {
+      } else if ((!inView || document.hidden) && raf) {
         cancelAnimationFrame(raf);
         raf = 0;
       }
@@ -518,6 +437,7 @@
       }, { threshold: 0.05 });
       io.observe(canvas);
     }
+    document.addEventListener('visibilitychange', ensureLoop);
     ensureLoop();
   }
 
@@ -1042,7 +962,7 @@
     var userFocused = false;
     var userFocusUntil = 0;
     var time = 0;
-    var inView = true;
+    var inView = !('IntersectionObserver' in window);
     var raf = 0;
     var lastTs = 0;
     var W = 480;
@@ -1145,16 +1065,19 @@
       });
       if (lockRotation) {
         userFocused = true;
-        userFocusUntil = performance.now() + 4500;
+        userFocusUntil = performance.now() + 1400;
         targetYaw = facet.yaw;
         targetPitch = facet.pitch;
       }
-      if (isReduced()) {
+      if (!lockRotation) userFocused = false;
+      if (!isReduced() && lockRotation) {
+        ensureLoop();
+      } else {
         yaw = facet.yaw;
         pitch = facet.pitch;
         curCorePos = facet.pos.slice();
         curCoreCol = facet.color.slice();
-        renderFrame();
+        if (inView && !document.hidden) renderFrame();
       }
     }
 
@@ -1180,13 +1103,16 @@
         var ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
         pointerOffsetX = nx * 0.36;
         pointerOffsetY = ny * 0.22;
+        ensureLoop();
       });
       stage.addEventListener('pointerleave', function () {
         pointerOffsetX = 0;
         pointerOffsetY = 0;
+        ensureLoop();
       });
     }
 
+    var docks = [];
     function updateLeaders(curYaw, curPitch) {
       if (!leadersSvg || !leaderLines.length) return;
       leadersSvg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
@@ -1223,15 +1149,8 @@
         var isActiveCluster = cl.id === activeFacet.cluster;
         var targetFacetIdx = isActiveCluster ? activeIdx : cl.firstIdx;
         var tp = pts[targetFacetIdx];
-        var btn = clusterEls[j];
-
         var dockY = cl.slotY * H;
-        var dockX = cl.side === 'left' ? 154 : W - 154;
-        if (btn && btn.offsetWidth > 0) {
-          dockX = cl.side === 'left'
-            ? btn.offsetLeft + btn.offsetWidth + 2
-            : btn.offsetLeft - 2;
-        }
+        var dockX = docks[j] ?? (cl.side === 'left' ? 154 : W - 154);
         var elbowX = cl.side === 'left'
           ? Math.min(tp.px - 10, dockX + 20)
           : Math.max(tp.px + 10, dockX - 20);
@@ -1255,6 +1174,13 @@
       W = rect.width;
       H = rect.height;
       dpr = Math.min(window.devicePixelRatio || 1, 2);
+      // Measure every label before writing to the SVG overlay.
+      docks = clusterEls.map(function (btn, i) {
+        if (!btn.offsetWidth) return null;
+        return CLUSTERS[i].side === 'left'
+          ? btn.offsetLeft + btn.offsetWidth + 2
+          : btn.offsetLeft - 2;
+      });
       canvas.width = Math.round(W * dpr);
       canvas.height = Math.round(H * dpr);
       renderFrame();
@@ -1307,18 +1233,12 @@
       if (userFocused) {
         yaw += (targetYaw - yaw) * Math.min(1, dt * 4.0);
         pitch += (targetPitch - pitch) * Math.min(1, dt * 4.0);
-      } else if (!isReduced()) {
-        yaw += dt * 0.24;
-        pitch += (0.14 + Math.sin(time * 0.45) * 0.05 - pitch) * Math.min(1, dt * 2.5);
       }
 
       renderFrame();
 
-      if (!isReduced()) {
-        raf = requestAnimationFrame(loop);
-      } else {
-        raf = 0;
-      }
+      raf = 0;
+      if (!isReduced() && userFocused) raf = requestAnimationFrame(loop);
     }
 
     function ensureLoop() {
@@ -1326,10 +1246,10 @@
         renderFrame();
         return;
       }
-      if (inView && !raf) {
+      if (inView && !document.hidden && !raf) {
         lastTs = 0;
         raf = requestAnimationFrame(loop);
-      } else if (!inView && raf) {
+      } else if ((!inView || document.hidden) && raf) {
         cancelAnimationFrame(raf);
         raf = 0;
       }
@@ -1352,11 +1272,11 @@
       }, { threshold: 0.05 });
       io.observe(canvas);
     }
+    document.addEventListener('visibilitychange', ensureLoop);
     ensureLoop();
   }
 
   function boot() {
-    initCopyControls();
     document.querySelectorAll('[data-diamond-stack]').forEach(function (root) {
       initWoodStack(root);
       initDiamond(root);

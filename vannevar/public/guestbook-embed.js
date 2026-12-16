@@ -81,6 +81,7 @@
 
             const iframe = document.createElement('iframe');
             iframe.className = 'gb-frame';
+            iframe.loading = 'lazy';
             iframe.title = 'Vannevar guestbook';
             iframe.src = resolveEmbedSrc(baseSrc);
             iframe.setAttribute('allow', 'clipboard-write');
