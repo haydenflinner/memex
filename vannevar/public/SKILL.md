@@ -2,7 +2,7 @@
 
 > **Vannevar Memex & Lina:** **Lina** (`.lina`) is the statically typed language powering executable **Memex** (`.memex`) documents from [Vannevar](https://vannevar.tech/).
 
-> **Lina is the lingua franca of this repo.** Write ALL new scripts, tools, tests, E2E checks, probes, and app logic in **Lina (`.lina` / `.memex`)**. NEVER write new `.js`, `.mjs`, `.cjs`, or `.ts` scripts or tests (use `tools/lib/cdp.lina` for Chrome E2E, `#[test]`/`check` in `.lina` for unit tests, and `host/web/memex/*.lina` + `tsgen` for browser code).
+> **Lina is the lingua franca of this repo.** Write ALL new scripts, tools, tests, E2E checks, probes, and app logic in **Lina (`.lina` / `.memex`)**. NEVER write new `.js`, `.mjs`, `.cjs`, or `.ts` scripts or tests (use `tools/lib/cdp.lina` for Chrome E2E, `@test`/`check` in `.lina` for unit tests, and `host/web/memex/*.lina` + `tsgen` for browser code).
 
 - Chrome E2E in Lina: `use "drive";` from `host/web/e2e/` (it includes `tools/lib/cdp.lina`), then `tools/lina run host/web/e2e/<suite>.lina`. `std::ws` carries the DevTools Protocol, `std::http::serve_dir` serves fixtures, so no Node.js process runs.
 - Binary data is `std::bytes::Bytes`, never a `str` (a `str` is UTF-8 only): `bytes::from_list`/`to_list`, `to_hex`/`from_hex`, `to_base64`/`from_base64`, `b.slice(a, z)`, `b.find(needle, from)`, `bytes::join([..])`, `b.read_u32_le(off)!` / `bytes::u32_le(v)!` framing. `fs::read_bytes`/`write_bytes`/`read_range(path, off, len)`, `http::get_bytes(url, ["Range: bytes=0-7"])!` (status, lower-case headers, `body: Bytes`; `serve_dir` answers `206`, `http::served` logs each request), `process::output_bytes(cmd, args, stdin)` and `.stdout("bytes")` + `child.read_stdout_bytes(ms)` for binary pipes, `crypto::blake3_bytes`/`blake3_file`/`blake3_group_cvs`, `archive::gzip_*`/`zstd_*`.
@@ -179,7 +179,7 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `check.retired`: Retired forms are errors (`04-lina.memex`)
 - `check.block`: A check in a block runs where it stands (`04-lina.memex`)
 - `check.block.unreached`: A block check no run reached is not reached (`04-lina.memex`)
-- `check.test.impl`: #[test] may sit on an impl member (`04-lina.memex`)
+- `check.test.impl`: @test may sit on an impl member (`04-lina.memex`)
 - `check.ops`: A run's report says what it cost, in ops (`04-lina.memex`)
 - `lina.contract.where`: Preconditions gate function entry (`04-lina.memex`)
 - `lina.contract.ensures`: Postconditions verify function return values (`04-lina.memex`)

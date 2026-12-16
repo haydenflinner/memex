@@ -172,26 +172,29 @@ module.exports = grammar({
         $.use_declaration,
       ),
 
-    attribute: ($) => seq('#[', $.identifier, ']'),
+    attribute: ($) => prec.right(seq("@", $.identifier, optional($._tag_args))),
+    _tag_args: ($) => seq("(", repeat(choice($.string, /[^()"]+/, $._tag_args)), ")"),
 
     function_item: ($) =>
       seq(
-        repeat($.attribute), optional('pub'),
+        optional('pub'),
         choice('fn', seq('multi', 'fn'), 'method'),
         field('name', $.identifier),
         field('type_parameters', optional($.type_parameters)),
         field('parameters', $.parameters),
         field('return_type', optional(seq('->', $._type))),
         field('where', optional($.where_clause)),
+        repeat($.attribute),
         field('body', $.block),
       ),
 
     subscript_item: ($) =>
       seq(
-        repeat($.attribute), optional('pub'), 'subscript',
+        optional('pub'), 'subscript',
         optional(field('name', $.identifier)),
         optional($.type_parameters), field('parameters', $.parameters),
         optional(seq('->', field('return_type', $._type))),
+        repeat($.attribute),
         field('body', choice(prec(3, $.accessor_body), $.block)),
       ),
 
@@ -203,7 +206,7 @@ module.exports = grammar({
 
     notation_declaration: ($) =>
       seq(
-        repeat($.attribute), optional('pub'),
+        optional('pub'),
         'notation',
         field('name', $.identifier),
         field('parameters', $.parameters),
@@ -233,13 +236,13 @@ module.exports = grammar({
 
     struct_declaration: ($) =>
       seq(
-        repeat($.attribute), optional('pub'),
+        optional('pub'),
         'struct',
         field('name', $.identifier),
         field('type_parameters', optional($.type_parameters)),
+        repeat($.attribute),
         '{',
-        commaSep($.field_declaration),
-        optional(','),
+        repeat(seq($.field_declaration, optional(","))),
         '}',
       ),
 
@@ -249,14 +252,16 @@ module.exports = grammar({
         field('name', choice($.identifier, $.integer)),
         ':',
         field('type', $._type),
+        optional(seq("=", field("default", $._expression))), repeat($.attribute),
       ),
 
     enum_declaration: ($) =>
       seq(
-        repeat($.attribute), optional('pub'),
+        optional('pub'),
         'enum',
         field('name', $.identifier),
         field('type_parameters', optional($.type_parameters)),
+        repeat($.attribute),
         '{',
         commaSep($.enum_member),
         optional(','),
@@ -278,12 +283,13 @@ module.exports = grammar({
 
     impl_block: ($) =>
       seq(
-        repeat($.attribute), optional('pub'),
+        optional('pub'),
         'impl',
         choice(
           seq(optional(seq(field('pact', $.identifier), 'for')), field('target', $.identifier)),
         ),
         optional(seq('via', $.identifier)),
+        repeat($.attribute),
         // `impl P for T via V` may stand alone — the `via` names an
         // existing impl and no body follows
         optional(seq('{', repeat($._item), '}')),
@@ -291,7 +297,7 @@ module.exports = grammar({
 
     pact_declaration: ($) =>
       seq(
-        repeat($.attribute), optional('pub'),
+        optional('pub'),
         'pact',
         field('name', $.identifier),
         optional(seq(':', sep1($.identifier, '+'))),
@@ -303,7 +309,7 @@ module.exports = grammar({
     // `fn f(x: int) -> int;` (decl) or with a default body
     pact_fn: ($) =>
       seq(
-        repeat($.attribute), optional('pub'),
+        optional('pub'),
         'fn',
         field('name', $.identifier),
         field('parameters', $.parameters),
@@ -320,10 +326,11 @@ module.exports = grammar({
 
     const_declaration: ($) =>
       seq(
-        repeat($.attribute), optional('pub'),
+        optional('pub'),
         'const',
         field('name', $.pattern),
         optional(seq(':', field('type', $._type))),
+        repeat($.attribute),
         '=',
         field('value', $._expression),
         optional(';'),
@@ -343,7 +350,7 @@ module.exports = grammar({
 
     _use_import: ($) =>
       seq(
-        repeat($.attribute), optional('pub'),
+        optional('pub'),
         'use',
         choice(
           seq(
@@ -590,7 +597,7 @@ module.exports = grammar({
       seq(
         choice($.type_identifier, $.path_type),
         '<',
-        commaSep1($._type),
+        commaSep1(choice($._type, seq(".", $.identifier), seq("(", commaSep1(seq(".", $.identifier)), ")"))),
         '>',
       ),
 

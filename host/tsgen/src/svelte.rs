@@ -1,11 +1,11 @@
 //! Svelte 5 component ejection (`tsgen --svelte`) and Svelte 5 reactive store
 //! ejection (`tsgen --store`).
 //!
-//! Reads one Nina (`.mimas`) file containing reactive markers (`#[svelte(props)]`,
-//! `#[svelte(state)]`, `#[svelte(derived)]`, `#[svelte(effect)]`,
-//! `#[svelte(view)]`, `#[svelte(style)]`, or `#[svelte(store)]`) plus standard
-//! Nina types, helpers, `use "sibling";` imports and `#[ts(import, "...")]` /
-//! `#[ts(default_import, "...")]` bindings, and emits one readable `.gen.svelte`
+//! Reads one Nina (`.mimas`) file containing reactive markers (`@svelte(props)`,
+//! `@svelte(state)`, `@svelte(derived)`, `@svelte(effect)`,
+//! `@svelte(view)`, `@svelte(style)`, or `@svelte(store)`) plus standard
+//! Nina types, helpers, `use "sibling";` imports and `@ts(import, "...")` /
+//! `@ts(default_import, "...")` bindings, and emits one readable `.gen.svelte`
 //! or `.gen.svelte.ts` file.
 
 use crate::{
@@ -77,7 +77,7 @@ pub fn eject_svelte(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Ve
     let mut snippet_fns: Vec<&Function> = Vec::new();
     let mut styles: Vec<String> = Vec::new();
     // Collect synthesized struct field defaults (`fn __dflt_<Struct>_<field>() -> T { val }`)
-    // so `props { count: int = 0 }` / `#[svelte(props)] struct Props { count: int = 0 }`
+    // so `props { count: int = 0 }` / `struct Props @svelte(props) { count: int = 0 }`
     // emits `let { count = 0 }: Props = $props();`
     let mut prop_defaults: std::collections::HashMap<(String, String), &Expr> =
         std::collections::HashMap::new();
@@ -197,7 +197,7 @@ pub fn eject_svelte(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Ve
                 } else if let ExprKind::Literal(Literal::String(css)) = c.right.kind() {
                     styles.push(css.trim().to_string());
                 } else {
-                    g.refuse(at, "#[svelte(style)]", "style must be a `style { ... }` block or string literal");
+                    g.refuse(at, "@svelte(style)", "style must be a `style { ... }` block or string literal");
                 }
             }
             (Some("snippet"), ItemKind::Function(f)) => {
@@ -205,11 +205,11 @@ pub fn eject_svelte(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Ve
             }
             (Some("view"), ItemKind::Function(f)) => {
                 if view_expr.is_some() {
-                    g.refuse(at, "#[svelte(view)]", "a component may have at most one view");
+                    g.refuse(at, "@svelte(view)", "a component may have at most one view");
                 } else if !f.parameters.is_empty() {
                     g.refuse(
                         f.name.span().start(),
-                        "#[svelte(view)] parameters",
+                        "@svelte(view) parameters",
                         "declare component inputs with `props { ... }`",
                     );
                 } else {
@@ -217,7 +217,7 @@ pub fn eject_svelte(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Ve
                 }
             }
             (Some(other), _) => {
-                g.refuse(at, format!("#[svelte({other})]"), "supported roles are props, state, derived, effect, snippet, view, style, nina_only");
+                g.refuse(at, format!("@svelte({other})"), "supported roles are props, state, derived, effect, snippet, view, style, nina_only");
             }
             (None, ItemKind::Const(c)) => {
                 if is_css_sheet(&c.right) {
@@ -246,7 +246,7 @@ pub fn eject_svelte(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Ve
     }
 
     let Some(view_body) = view_expr else {
-        g.refuse(0, "component without view", "add a top-level `html { ... }` block (or `#[svelte(view)] fn view() -> Html`)");
+        g.refuse(0, "component without view", "add a top-level `html { ... }` block (or `@svelte(view) fn view() -> Html`)");
         return Err(g.into_refusals());
     };
 
@@ -293,7 +293,7 @@ pub fn eject_svelte(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Ve
     }
 }
 
-/// Eject a `.mimas` file containing `#[svelte(store)] struct Store { ... }` + `impl Store`
+/// Eject a `.mimas` file containing `struct Store @svelte(store) { ... }` + `impl Store`
 /// into a Svelte 5 reactive store module (`.gen.svelte.ts`).
 pub fn eject_store(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Vec<Refusal>> {
     let lines = LineIndex::new(src);
@@ -632,7 +632,7 @@ fn emit_view_body(g: &mut Gen<'_>, body: &Expr) -> Vec<String> {
                         }
                     }
                     _ => {
-                        g.refuse(s.span().start(), "statement in #[svelte(view)]", "put imperative code in helpers or #[svelte(effect)]");
+                        g.refuse(s.span().start(), "statement in @svelte(view)", "put imperative code in helpers or @svelte(effect)");
                     }
                 }
             }

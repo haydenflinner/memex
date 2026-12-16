@@ -53,7 +53,7 @@ check('a page function of that name wins', !dataSource([{ id: '1', kind: 'data',
 const token = 'blob:' + 'a'.repeat(64);
 cacheSealed(token, ['4', '5']);
 // r[verify data.table.enum]
-const ENUM_PAGE = '#[ts(string_union, snake_case)]\nenum Status { Open, Done }\n';
+const ENUM_PAGE = 'enum Status @ts(string_union, snake_case) { Open, Done }\n';
 const todo = 'todo\nitem,state: Status,maybe: Status?,load (kWh)\nmop,open,,3';
 const eg = dataSource([{ id: '3', kind: 'data', text: todo }], ENUM_PAGE);
 check('an enum column header leaves the plain name in the csv', eg.includes(String.raw`return "item,state,maybe,load\nmop,open,,3"`), eg);

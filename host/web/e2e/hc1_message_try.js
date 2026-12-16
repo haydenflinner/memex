@@ -1,4 +1,4 @@
-/** HC1, the message path end to end: a page's `#[on] fn click` handler
+/** HC1, the message path end to end: a page's `@on fn click` handler
  *  runs when a card is clicked in the `run` lens and rewrites another
  *  card through `page::write`. Also checks that the manifest answers
  *  from the compiler in the browser (not the text fallback). */
@@ -18,8 +18,7 @@ const ok = (cond, label) => {
     else { fail++; console.log(`FAIL  ${label}`); }
 };
 
-const CODE = `#[on]
-fn click(me: page::Card, ev: page::PageEv) {
+const CODE = `fn click(me: page::Card, ev: page::PageEv) @on {
     if me.kind == "button" {
         let t = page::card("count")!;
         let n = t.text.lines()[1].to_int() ?? 0;
@@ -48,7 +47,7 @@ try {
     // The manifest answers from the compiled program in the browser.
     const man = await driver.eval(`__lit.msg.manifest().then((m) => JSON.stringify(m))`, true).then(JSON.parse);
     ok(!man.fromText, `manifest from the compiler (fromText=${man.fromText})`);
-    ok(man.marks?.some((m) => m.name === 'click' && m.marks.includes('on')), 'manifest lists #[on] click');
+    ok(man.marks?.some((m) => m.name === 'click' && m.marks.includes('on')), 'manifest lists @on click');
 
     // Enter the run lens: a page with no game stays there.
     await driver.eval(`__lit.msg.lens('run')`);
@@ -85,7 +84,7 @@ try {
     const boom = await driver.eval(`(() => {
         const d = __lit.doc;
         const b = d.addCard(320, 480, 200, 'button', 'boom');
-        d.setCardScript(b, '#[on]\\nfn click(me: page::Card) { let xs = [1]; page::write(me.id, xs[5].to_str()); }');
+        d.setCardScript(b, 'fn click(me: page::Card) @on { let xs = [1]; page::write(me.id, xs[5].to_str()); }');
         d.dirty(); __lit.syncCards();
         return b;
     })()`);

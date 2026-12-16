@@ -1,5 +1,5 @@
 //! `page::` (H7) and the message path (HC1): a page reads and rewrites
-//! its own cards by id, and `#[on]` handlers answer messages in path
+//! its own cards by id, and `@on` handlers answer messages in path
 //! order, page first, then each kit, with `pass()` sending one on.
 
 use literate_eval::pagemod::{dispatch, run, Card, Msg, PageEv};
@@ -79,13 +79,12 @@ fn click(target: &str) -> Msg {
     Msg { name: "click".into(), target: target.into(), ev: Some(PageEv { kind: "click".into(), ..PageEv::default() }) }
 }
 
-/// A page's `#[on] fn click` rewrites another card's text (HC1).
+/// A page's `@on fn click` rewrites another card's text (HC1).
 // r[verify page.on.run]
 #[test]
 fn a_page_click_handler_rewrites_another_card() {
     let src = r#"
-#[on]
-fn click(me: page::Card, ev: page::PageEv) {
+fn click(me: page::Card, ev: page::PageEv) @on {
     let t = page::card("b2")!;
     let n = t.text.lines()[1].to_int() ?? 0;
     page::write("b2", f"total\n{n + 1}");
@@ -101,7 +100,7 @@ fn click(me: page::Card, ev: page::PageEv) {
 /// The handler gets the target card first.
 #[test]
 fn the_handler_gets_its_target() {
-    let src = "#[on]\nfn click(me: page::Card, ev: page::PageEv) { page::write(me.id, f\"hit {me.text} by {ev.kind}\"); }\n";
+    let src = "fn click(me: page::Card, ev: page::PageEv) @on { page::write(me.id, f\"hit {me.text} by {ev.kind}\"); }\n";
     let out = dispatch(src, cards(), &click("c3"));
     assert_eq!(out.fault, None);
     assert_eq!(out.ops, vec![json!({"op": "write", "card": "c3", "text": "hit add one by click"})]);
@@ -111,7 +110,7 @@ fn the_handler_gets_its_target() {
 // r[verify page.on.path]
 #[test]
 fn a_kits_handler_runs_when_the_page_has_none() {
-    let src = "//# page: kit\n#[on]\nfn click(me: page::Card) { page::write(me.id, \"kit\"); }\n\n//# page: \nlet x = 1;\n";
+    let src = "//# page: kit\nfn click(me: page::Card) @on { page::write(me.id, \"kit\"); }\n\n//# page: \nlet x = 1;\n";
     let out = dispatch(src, cards(), &click("c3"));
     assert_eq!(out.fault, None);
     assert_eq!(out.handled, "click");
@@ -126,7 +125,7 @@ fn a_kits_handler_runs_when_the_page_has_none() {
 // r[verify page.on.pass]
 #[test]
 fn pass_sends_the_message_on() {
-    let src = "//# page: kit\n#[on]\nfn open_page() { page::write(\"b2\", \"kit\"); }\n\n//# page: \n#[on]\nfn close_page() { page::write(\"b2\", \"page\"); pass(); }\n";
+    let src = "//# page: kit\nfn open_page() @on { page::write(\"b2\", \"kit\"); }\n\n//# page: \nfn close_page() @on { page::write(\"b2\", \"page\"); pass(); }\n";
     let msg = |n: &str| Msg { name: n.into(), ..Msg::default() };
     let out = dispatch(src, cards(), &msg("close_page"));
     assert_eq!(out.fault, None);
@@ -148,7 +147,7 @@ fn no_handler_falls_through() {
 /// A fault shows with the handler that raised it.
 #[test]
 fn a_fault_names_its_handler() {
-    let out = dispatch("#[on]\nfn click(me: page::Card) { let x = [1][5]; }\n", cards(), &click("c3"));
+    let out = dispatch("fn click(me: page::Card) @on { let x = [1][5]; }\n", cards(), &click("c3"));
     assert_eq!(out.handled, "click");
     assert!(out.fault.is_some());
 }
@@ -164,11 +163,11 @@ fn the_page_binding_and_the_page_module_coexist() {
     assert_eq!(out.ops, vec![json!({"op": "write", "card": "b2", "text": "1 3"})]);
 }
 
-/// `#[on(click)]` names the message; the fn name is free, so one region
+/// `@on(click)` names the message; the fn name is free, so one region
 /// can hold two handlers that `pass()` between them in source order.
 #[test]
 fn an_on_argument_names_the_message() {
-    let src = "#[on(click)]\nfn first(me: page::Card) { page::write(\"b2\", \"first\"); pass(); }\n#[on(click)]\nfn second(me: page::Card) { page::write(\"b2\", \"second\"); }\n";
+    let src = "fn first(me: page::Card) @on(click) { page::write(\"b2\", \"first\"); pass(); }\nfn second(me: page::Card) @on(click) { page::write(\"b2\", \"second\"); }\n";
     let out = dispatch(src, cards(), &click("c3"));
     assert_eq!(out.fault, None);
     assert_eq!(out.passed, vec!["first".to_string()]);
@@ -176,12 +175,12 @@ fn an_on_argument_names_the_message() {
     assert_eq!(out.ops.len(), 2);
 }
 
-/// A page command (`#[command] fn tidy()`, run as `my.tidy`) dispatches
+/// A page command (`@command fn tidy()`, run as `my.tidy`) dispatches
 /// as `command:tidy` to that fn (H8).
 // r[verify app.cmd.registry]
 #[test]
 fn a_page_command_runs_its_fn() {
-    let src = "/// tidy\n#[command]\nfn tidy() { page::write(\"b2\", \"tidied\"); }\n";
+    let src = "/// tidy\nfn tidy() @command { page::write(\"b2\", \"tidied\"); }\n";
     let msg = Msg { name: "command:tidy".into(), ..Msg::default() };
     let out = dispatch(src, cards(), &msg);
     assert_eq!(out.fault, None);
@@ -190,11 +189,11 @@ fn a_page_command_runs_its_fn() {
 }
 
 /// Since C2 each spliced region is a namespace: a kit and the page can
-/// both define `#[on] fn click`. The page's answers first; after its
+/// both define `@on fn click`. The page's answers first; after its
 /// `pass()` the kit's runs.
 #[test]
 fn a_page_and_a_kit_both_define_click() {
-    let src = "//# page: kit\n#[on]\nfn click(me: page::Card) { page::write(\"b2\", \"kit\"); }\n\n//# page: \n#[on]\nfn click(me: page::Card) { page::write(\"c3\", \"page\"); pass(); }\n";
+    let src = "//# page: kit\nfn click(me: page::Card) @on { page::write(\"b2\", \"kit\"); }\n\n//# page: \nfn click(me: page::Card) @on { page::write(\"c3\", \"page\"); pass(); }\n";
     let out = dispatch(src, cards(), &click("c3"));
     assert_eq!(out.fault, None, "{out:?}");
     assert_eq!(out.passed, vec!["click".to_string()]);
@@ -214,12 +213,12 @@ fn a_page_and_a_kit_both_define_click() {
 #[test]
 fn a_cards_own_script_answers_first() {
     use literate_eval::pagemod::with_card_scripts;
-    let page = "#[on]\nfn click(me: page::Card) { page::write(\"a1\", f\"page saw {me.id}\"); }\n";
+    let page = "fn click(me: page::Card) @on { page::write(\"a1\", f\"page saw {me.id}\"); }\n";
     let src = with_card_scripts(
         page,
         &[
-            ("c3", "#[on]\nfn click(me: page::Card) { page::write(me.id, \"c3 script\"); }"),
-            ("b2", "#[on]\nfn click(me: page::Card) { page::write(me.id, \"b2 script\"); pass(); }"),
+            ("c3", "fn click(me: page::Card) @on { page::write(me.id, \"c3 script\"); }"),
+            ("b2", "fn click(me: page::Card) @on { page::write(me.id, \"b2 script\"); pass(); }"),
         ],
     );
     let out = dispatch(&src, cards(), &click("c3"));
@@ -256,8 +255,8 @@ fn props_read_and_set() {
 #[test]
 fn a_kit_defines_a_kind_with_a_face_and_a_handler() {
     use literate_eval::pagemod::faces;
-    let kit = "//# page: pedal-kit\nstruct Rect { x: float, y: float, w: float, h: float, fill: str }\n/// a tap pedal\n#[kind(pedal, clicks)]\nfn pedal_face(me: page::Card) -> [Rect] {\n    let on = (page::prop(me.id, \"on\") ?? \"\") == \"yes\";\n    [Rect { x = 0.0, y = 0.0, w = 80.0, h = 40.0, fill = if on { \"#2a2\" } else { \"#444\" } }]\n}\n#[on]\nfn click(me: page::Card) {\n    if me.kind != \"pedal\" { pass(); return; }\n    let on = (page::prop(me.id, \"on\") ?? \"\") == \"yes\";\n    page::set_prop(me.id, \"on\", if on { \"no\" } else { \"yes\" });\n}\n\n";
-    let page = "//# page: \n#[on]\nfn click(me: page::Card) { page::write(\"a1\", f\"page saw {me.id}\"); }\n";
+    let kit = "//# page: pedal-kit\nstruct Rect { x: float, y: float, w: float, h: float, fill: str }\n/// a tap pedal\nfn pedal_face(me: page::Card) -> [Rect] @kind(pedal, clicks) {\n    let on = (page::prop(me.id, \"on\") ?? \"\") == \"yes\";\n    [Rect { x = 0.0, y = 0.0, w = 80.0, h = 40.0, fill = if on { \"#2a2\" } else { \"#444\" } }]\n}\nfn click(me: page::Card) @on {\n    if me.kind != \"pedal\" { pass(); return; }\n    let on = (page::prop(me.id, \"on\") ?? \"\") == \"yes\";\n    page::set_prop(me.id, \"on\", if on { \"no\" } else { \"yes\" });\n}\n\n";
+    let page = "//# page: \nfn click(me: page::Card) @on { page::write(\"a1\", f\"page saw {me.id}\"); }\n";
     let src = format!("{kit}{page}");
     let mut cs = cards();
     cs.push(Card { id: "p1".into(), kind: "pedal".into(), text: "".into(), w: 80.0, h: 40.0, ..Card::default() });
@@ -278,12 +277,12 @@ fn a_kit_defines_a_kind_with_a_face_and_a_handler() {
     assert_eq!(out.region, "");
 }
 
-/// H8: a page's `#[on] fn command(id)` hears a host command first; it
+/// H8: a page's `@on fn command(id)` hears a host command first; it
 /// handles one by not passing and lets the rest go on with `pass()`.
 // r[verify app.cmd.message]
 #[test]
 fn a_page_hears_host_commands_first() {
-    let src = "#[on]\nfn command(id: str) {\n    if id == \"page.find\" { page::write(\"b2\", \"no finding here\"); } else { pass(); }\n}\n";
+    let src = "fn command(id: str) @on {\n    if id == \"page.find\" { page::write(\"b2\", \"no finding here\"); } else { pass(); }\n}\n";
     let msg = |id: &str| Msg { name: "command".into(), target: String::new(), ev: Some(PageEv { kind: "command".into(), key: id.into(), ..PageEv::default() }) };
     let out = dispatch(src, cards(), &msg("page.find"));
     assert_eq!(out.fault, None, "{out:?}");

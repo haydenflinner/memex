@@ -157,7 +157,7 @@ fn tsgen_sync_materializes_clean_tree_and_prunes_orphans() {
     .unwrap();
     fs::write(
         dir.join("host/web/memex/app/state/sample.svelte.lina"),
-        "#[ts(class)]\nstruct SampleState {\n    count: int,\n}\n",
+        "struct SampleState @ts(class) {\n    count: int,\n}\n",
     )
     .unwrap();
     fs::write(
@@ -208,7 +208,7 @@ fn tsgen_sync_writes_import_shims_and_their_ignore_file() {
     fs::create_dir_all(dir.join("host/web/memex/app/state")).unwrap();
     fs::create_dir_all(dir.join("host/web/src")).unwrap();
     fs::write(dir.join("host/web/rules/demo.lina"), "fn double(n: int) -> int { n * 2 }\n").unwrap();
-    fs::write(dir.join("host/web/memex/app/state/sample.svelte.lina"), "#[ts(class)]\nstruct SampleState {\n    count: int,\n}\n").unwrap();
+    fs::write(dir.join("host/web/memex/app/state/sample.svelte.lina"), "struct SampleState @ts(class) {\n    count: int,\n}\n").unwrap();
     // A bridge claims the pure rules' import path; the rules then get no shim.
     fs::write(dir.join("host/web/memex/demoBridge.lina"), "// tsgen-shim: demo.ts\nfn triple(n: int) -> int { n * 3 }\n").unwrap();
     fs::write(dir.join("host/web/memex/quiet.lina"), "// tsgen-shim: none\nfn one() -> int { 1 }\n").unwrap();

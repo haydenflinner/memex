@@ -85,7 +85,7 @@ fn attempt(src: &str) -> Result<(), (String, String)> {
             vm.set_mem_budget(literate_eval::eval_mem_budget());
             vm.set_op_budget(RUN_BUDGET);
             let _ = vm.run();
-            // The page's own `check`/`#[tests]` bodies are part of what the
+            // The page's own `check`/`@tests` bodies are part of what the
             // embedder runs per page, a mangled one that still compiles can
             // hold the panic just as well as main-line code.
             for name in vm.tests().to_vec() {

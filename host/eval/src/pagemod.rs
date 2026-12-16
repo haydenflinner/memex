@@ -11,7 +11,7 @@
 //! `card` selector.
 //!
 //! [`dispatch`] is the HyperCard run model: compile the page, run the top
-//! level once, call the first `#[on]` handler named for the message along
+//! level once, call the first `@on` handler named for the message along
 //! the path, and hand back the ops. A handler that calls `pass()` sends
 //! the message on.
 
@@ -425,7 +425,7 @@ pub fn handlers_for(manifest: &crate::manifest::Manifest, name: &str, target: &s
 }
 
 /// [`handlers_for`] with the target's kind: a kit region that defines the
-/// kind (`#[kind]`) answers before the page (level 2).
+/// kind (`@kind`) answers before the page (level 2).
 pub fn handlers_for_kind(manifest: &crate::manifest::Manifest, name: &str, target: &str, kind: &str) -> Vec<(String, String)> {
     handler_marks(manifest, name, target, kind).into_iter().map(|m| (m.name.clone(), m.region.clone())).collect()
 }
@@ -442,7 +442,7 @@ fn handler_marks<'a>(manifest: &'a crate::manifest::Manifest, name: &str, target
         .filter(|k| !kind.is_empty() && k.kind == kind && !k.region.is_empty())
         .map(|k| k.region)
         .collect();
-    // `command:FN` runs the page's `#[command] fn FN` (a page command, H8).
+    // `command:FN` runs the page's `@command fn FN` (a page command, H8).
     if let Some(f) = name.strip_prefix("command:") {
         return manifest
             .marks
@@ -473,8 +473,8 @@ fn handler_marks<'a>(manifest: &'a crate::manifest::Manifest, name: &str, target
     mine
 }
 
-/// A kind a page or kit defines (H10): `#[kind] fn pedal(me: page::Card)`
-/// draws a `pedal` card's face; `#[kind(pedal, clicks)]` names the kind
+/// A kind a page or kit defines (H10): `@kind fn pedal(me: page::Card)`
+/// draws a `pedal` card's face; `@kind(pedal, clicks)` names the kind
 /// and asks for clicks to be messages in every lens.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct PageKind {

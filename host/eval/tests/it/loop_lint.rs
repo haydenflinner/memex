@@ -34,8 +34,8 @@ check outer([1, 2, 3]) == 18
     // reader whose per-item scan is the algorithm finds the fix in the
     // message (foreman's toy Forth missed it; docs/lina-papercuts.memex)
     assert!(
-        w.iter().any(|m| m.contains("#[scans]")),
-        "loop-call help does not name #[scans]: {w:?}"
+        w.iter().any(|m| m.contains("@scans")),
+        "loop-call help does not name @scans: {w:?}"
     );
 }
 
@@ -108,8 +108,7 @@ check outer([1, 2, 3]) == 3
 fn a_scans_mark_quiets_the_call() {
     let w = warns(
         r#"
-#[scans]
-fn scan(xs: [int]) -> int {
+fn scan(xs: [int]) -> int @scans {
     let acc = 0;
     for x in xs { acc += x; }
     acc
@@ -137,8 +136,7 @@ fn scan(xs: [int]) -> int {
     for x in xs { acc += x; }
     acc
 }
-#[scans]
-fn outer(xs: [int]) -> int {
+fn outer(xs: [int]) -> int @scans {
     let acc = 0;
     for x in xs { acc += scan(xs); }
     acc
@@ -156,8 +154,7 @@ check outer([1, 2, 3]) == 18
 fn a_scans_subscript_marks_the_generator() {
     let w = warns(
         r#"
-#[scans]
-subscript steps(xs: [int]) -> int {
+subscript steps(xs: [int]) -> int @scans {
     for x in xs { yield x; };
 }
 fn outer(xs: [int]) -> int {
@@ -274,7 +271,7 @@ impl S {
 
 #[test]
 fn scans_on_a_method_quiets_its_looped_call() {
-    // the lint flags a method's looped call; `#[scans]` on the method
+    // the lint flags a method's looped call; `@scans` on the method
     // must answer it, as it does on a free fn
     let src = |mark: &str| {
         format!(
@@ -286,8 +283,7 @@ fn scan(xs: [int]) -> int {{
 }}
 struct Bag {{ xs: [int] }}
 impl Bag {{
-    {mark}
-    fn total(self) -> int {{
+    fn total(self) -> int {mark} {{
         let acc = 0;
         for x in self.xs {{ acc += scan(self.xs); }}
         acc
@@ -299,6 +295,6 @@ check Bag {{ xs: [1, 2, 3] }}.total() == 18
     };
     let bare = warns(&src(""));
     assert!(bare.iter().any(|m| m.contains("scan") && m.contains("iterates")), "no warning unmarked: {bare:?}");
-    let marked = warns(&src("#[scans]"));
-    assert!(!marked.iter().any(|m| m.contains("iterates")), "#[scans] on the method did not quiet it: {marked:?}");
+    let marked = warns(&src("@scans"));
+    assert!(!marked.iter().any(|m| m.contains("iterates")), "@scans on the method did not quiet it: {marked:?}");
 }

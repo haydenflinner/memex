@@ -281,8 +281,7 @@ fn v2_tuples_generics_ranges_while_math_dicts_and_classes() {
     let src = "\
 type Pair<A, B> = (A, B);
 
-#[ts(class)]
-struct Counter {
+struct Counter @ts(class) {
     n: int,
 }
 
@@ -324,8 +323,7 @@ fn sum_range(limit: int, scores: {int}) -> (int, int) {
 #[test]
 fn upgraded_subset_const_string_union_for_loops_and_field_closures() {
     let src = "\
-#[ts(string_union, snake_case)]
-enum Role { Read, Write, Admin }
+enum Role @ts(string_union, snake_case) { Read, Write, Admin }
 
 const MAX_ITEMS: int = 100;
 
@@ -366,23 +364,19 @@ fn svelte_ejection_lowers_runes_and_html_markup() {
     let src = "\
 // A tiny counter component.
 
-#[svelte(props)]
-struct Props {
+struct Props @svelte(props) {
     title: str,
 }
 
-#[svelte(state)]
-const count: int = 0;
+const count: int @svelte(state) = 0;
 
-#[svelte(derived)]
-const loud: bool = count > 3;
+const loud: bool @svelte(derived) = count > 3;
 
 fn inc() -> () {
     count += 1;
 }
 
-#[svelte(view)]
-fn view() -> Html {
+fn view() -> Html @svelte(view) {
     html {
         <section class=\"counter\">
             <h2>{title}</h2>
@@ -391,8 +385,7 @@ fn view() -> Html {
     }
 }
 
-#[svelte(style)]
-const STYLE: str = \"\"\"
+const STYLE: str @svelte(style) = \"\"\"
 .counter { display: flex; }
 \"\"\";
 ";
@@ -437,8 +430,7 @@ struct Ev {
     match: bool,
 }
 
-#[ts(class)]
-struct Bag {
+struct Bag @ts(class) {
     items: [str],
 }
 
@@ -452,8 +444,7 @@ impl Bag {
     }
 }
 
-#[ts(import, "./net")]
-fn fetch_it(url: str) -> JsAny { null }
+fn fetch_it(url: str) -> JsAny @ts(import, "./net") { null }
 
 pub async fn demo(ev: Ev?, opt?: str, ...rest: [str]) -> JsAny {
     let x: JsAny = ev?.type;
@@ -486,28 +477,23 @@ pub async fn demo(ev: Ev?, opt?: str, ...rest: [str]) -> JsAny {
 #[test]
 fn svelte_v2_directives_snippets_and_prop_defaults() {
     let src = r#"
-#[svelte(props)]
-struct Props {
+struct Props @svelte(props) {
     label: str,
     count: int = 3,
     attrs: JsAny,
 }
 
-#[svelte(state)]
-const text: str = "";
+const text: str @svelte(state) = "";
 
-#[ts(import, "./actions")]
-fn focus_el(node: JsAny) -> () {}
+fn focus_el(node: JsAny) -> () @ts(import, "./actions") {}
 
-#[svelte(snippet)]
-fn badge(msg: str) -> Html {
+fn badge(msg: str) -> Html @svelte(snippet) {
     html {
         <span class="badge">{msg}</span>
     }
 }
 
-#[svelte(view)]
-fn view() -> Html {
+fn view() -> Html @svelte(view) {
     html {
         <div {...attrs} style:opacity={count}>
             <input bind:value={text} use:focus_el />
@@ -671,8 +657,7 @@ fn count(n: int?) -> int {
 #[test]
 fn abortsignal_any_is_not_rewritten_to_some() {
     let src = r#"
-#[ts(global)]
-struct AbortSignal {}
+struct AbortSignal @ts(global) {}
 
 fn race(sigs: [AbortSignal]) -> AbortSignal {
     AbortSignal.any(sigs)
@@ -687,11 +672,9 @@ fn race(sigs: [AbortSignal]) -> AbortSignal {
 #[test]
 fn closure_calling_async_unit_fn_preserves_promise() {
     let src = r#"
-#[ts(global)]
-struct Promise {}
+struct Promise @ts(global) {}
 
-#[ts(private)]
-async fn work(x: int) -> () {
+async fn work(x: int) -> () @ts(private) {
     let _ = x;
 }
 
@@ -708,22 +691,17 @@ fn run_all(xs: [int]) -> Promise {
 #[test]
 fn class_static_field_inits_emit_static_properties() {
     let src = r#"
-#[ts(class)]
-struct Box {
+struct Box @ts(class) {
     count: float,
     tag: str?,
 }
 
 impl Box {
-    #[ts(static)]
-    #[ts(field_init, "count")]
-    fn __init_count() -> JsAny {
+    fn __init_count() -> JsAny @ts(field_init, "count") @ts(static) {
         0
     }
 
-    #[ts(static)]
-    #[ts(field_init, "tag")]
-    fn __init_tag() -> JsAny {
+    fn __init_tag() -> JsAny @ts(field_init, "tag") @ts(static) {
         js_uninit()
     }
 }
@@ -737,12 +715,12 @@ impl Box {
 
 // ------------------------------------------------------ ergonomics wave
 
-/// Trap A: an omitted `#[ts(optional)]` field is `undefined`, and `undefined === null` is
+/// Trap A: an omitted `@ts(optional)` field is `undefined`, and `undefined === null` is
 /// false. `== null` against a nullish value ejects as the loose test. The two checks run
 /// under node, where the strict form failed the second one.
 #[test]
 fn null_tests_on_optional_fields_are_loose() {
-    let src = "#[ts(optional, note)]\nstruct Row { id: int, note: str? }\nfn has_note(r: Row) -> bool { r.note != null }\nfn no_note(r: Row) -> bool { r.note == null }\ncheck has_note(Row { id: 1, note: \"x\" })\ncheck !has_note(Row { id: 1, note: null }) && no_note(Row { id: 2, note: null })\n";
+    let src = "struct Row @ts(optional, note) { id: int, note: str? }\nfn has_note(r: Row) -> bool { r.note != null }\nfn no_note(r: Row) -> bool { r.note == null }\ncheck has_note(Row { id: 1, note: \"x\" })\ncheck !has_note(Row { id: 1, note: null }) && no_note(Row { id: 2, note: null })\n";
     let out = module(src);
     assert!(out.contains("r.note != null"), "{out}");
     assert!(out.contains("r.note == null"), "{out}");
@@ -818,7 +796,7 @@ fn eject_beside(tag: &str, kits: &[(&str, &str)], src: &str) -> Result<String, V
 }
 
 const KIT_A: &str = "pub struct Op { name: str, n: int }\npub fn helper(n: int) -> Op { Op { name: \"a\", n } }\npub const LIMIT: int = 3;\nfn hidden() -> int { 1 }\n";
-const KIT_B: &str = "pub struct Op { label: str }\n#[ts(string_union, snake_case)]\npub enum Kind { Big, Small }\npub fn helper() -> Op { Op { label: \"b\" } }\n";
+const KIT_B: &str = "pub struct Op { label: str }\npub enum Kind @ts(string_union, snake_case) { Big, Small }\npub fn helper() -> Op { Op { label: \"b\" } }\n";
 
 // r[verify lina.use.file]
 // r[verify lina.use.page.as]
@@ -903,7 +881,7 @@ fn run_checks(tag: &str, src: &str) -> bool {
 // r[verify lina.eject.twins]
 #[test]
 fn enum_parse_and_name_eject_for_both_enum_shapes() {
-    let src = "#[ts(string_union, snake_case)]\nenum Status { Open, InReview }\nenum Dir { Up, Down }\nfn st(s: str) -> Status? { Status::parse(s) }\nfn sn(s: Status) -> str { s.name() }\nfn dr(s: str) -> Dir? { Dir::parse(s) }\nfn dn(d: Dir) -> str { d.name() }\ncheck st(\"in_review\") == Status::InReview\ncheck st(\"InReview\") == null\ncheck sn(Status::Open) == \"open\"\ncheck dr(\"Down\") != null && dr(\"down\") == null\ncheck dn(Dir::Up) == \"Up\"\n";
+    let src = "enum Status @ts(string_union, snake_case) { Open, InReview }\nenum Dir { Up, Down }\nfn st(s: str) -> Status? { Status::parse(s) }\nfn sn(s: Status) -> str { s.name() }\nfn dr(s: str) -> Dir? { Dir::parse(s) }\nfn dn(d: Dir) -> str { d.name() }\ncheck st(\"in_review\") == Status::InReview\ncheck st(\"InReview\") == null\ncheck sn(Status::Open) == \"open\"\ncheck dr(\"Down\") != null && dr(\"down\") == null\ncheck dn(Dir::Up) == \"Up\"\n";
     let out = module(src);
     assert!(out.contains("(['open', 'in_review'] as string[]).includes(s) ? (s as Status) : null"), "{out}");
     assert!(out.contains("case 'Up': return { tag: 'Up' };"), "{out}");
@@ -969,7 +947,7 @@ fn eject_with_js_globals(tag: &str, globals: &str, src: &str) -> (String, Vec<St
     (out, found)
 }
 
-const JS_GLOBALS_FIXTURE: &str = "#[ts(global)]\nconst setTimeout: JsAny = null;\n\n#[ts(global)]\nstruct Math {}\n";
+const JS_GLOBALS_FIXTURE: &str = "const setTimeout: JsAny @ts(global) = null;\n\nstruct Math @ts(global) {}\n";
 
 #[test]
 fn a_module_names_a_shared_js_global_with_no_stub_of_its_own() {
@@ -993,11 +971,9 @@ fn an_inferred_annotation_imports_the_type_it_names() {
     // The source never spells `Stats`; the annotation tsgen infers for
     // `s` does, so the type import must stay.
     let src = r#"
-#[ts(import, "./core")]
-struct Stats {}
+struct Stats @ts(import, "./core") {}
 
-#[ts(import, "./core")]
-fn stats_of(n: int) -> Stats { null }
+fn stats_of(n: int) -> Stats @ts(import, "./core") { null }
 
 pub fn demo() -> JsAny {
     let s = stats_of(1);
@@ -1013,7 +989,7 @@ pub fn demo() -> JsAny {
 /// it too, with the specifier moved to the tests file's folder.
 #[test]
 fn a_check_calls_an_imported_function() {
-    let src = "#[ts(import, \"./helper.ts\")]\nfn helper(_x: int) -> int { 0 }\n\nfn twice(x: int) -> int { x * 2 }\n\ncheck helper(twice(2)) == 4\n";
+    let src = "fn helper(_x: int) -> int @ts(import, \"./helper.ts\") { 0 }\n\nfn twice(x: int) -> int { x * 2 }\n\ncheck helper(twice(2)) == 4\n";
     let out = eject(src, &WITH_TESTS).unwrap_or_else(|r| panic!("refused: {r:?}"));
     assert!(!out.module.contains("helper.ts"), "the module does not use helper:\n{}", out.module);
     let tests = out.tests.unwrap();
@@ -1027,7 +1003,7 @@ fn a_check_calls_an_imported_function() {
 #[test]
 fn a_tests_only_file_holds_everything() {
     let paths = Paths { source: "checks/b.test.lina", module: "test/b.gen.test.ts", tests: None };
-    let src = "#[ts(import, \"../src/b.ts\")]\nfn parse(_s: str) -> int { 0 }\n\nfn plus1(x: int) -> int { x + 1 }\n\nlet n = parse(\"41\");\ncheck plus1(n) == 42\n";
+    let src = "fn parse(_s: str) -> int @ts(import, \"../src/b.ts\") { 0 }\n\nfn plus1(x: int) -> int { x + 1 }\n\nlet n = parse(\"41\");\ncheck plus1(n) == 42\n";
     let out = tsgen::eject_tests_in(std::path::Path::new("."), src, &paths).unwrap_or_else(|r| panic!("refused: {r:?}"));
     assert!(out.tests.is_none());
     let t = out.module;
@@ -1052,7 +1028,7 @@ fn a_block_fixture_reassigns_its_let() {
 #[test]
 fn a_tests_only_file_imports_a_name_once() {
     let paths = Paths { source: "checks/c.test.lina", module: "test/c.gen.test.ts", tests: None };
-    let src = "#[ts(import, \"../src/c.ts\")]\nfn f(_x: int) -> int { 0 }\n\n#[ts(import, \"../src/c.ts\")]\nfn g(_x: int) -> int { 0 }\n\nfn h(x: int) -> int { f(x) }\n\ncheck h(1) == g(1)\n";
+    let src = "fn f(_x: int) -> int @ts(import, \"../src/c.ts\") { 0 }\n\nfn g(_x: int) -> int @ts(import, \"../src/c.ts\") { 0 }\n\nfn h(x: int) -> int { f(x) }\n\ncheck h(1) == g(1)\n";
     let t = tsgen::eject_tests_in(std::path::Path::new("."), src, &paths).unwrap_or_else(|r| panic!("refused: {r:?}")).module;
     assert_eq!(t.matches("from '../src/c.ts'").count(), 1, "{t}");
     assert!(t.contains("import { f, g } from '../src/c.ts';"), "{t}");
@@ -1070,7 +1046,7 @@ fn a_block_const_binds_its_own_names() {
 /// An await under a member access still makes a block fixture async.
 #[test]
 fn an_await_under_a_member_makes_the_block_async() {
-    let src = "#[ts(import, \"./f.ts\")]\nfn fetch_it() -> JsAny { null }\n\nlet ok: bool = {\n    let got: bool = (await fetch_it()).ok;\n    got\n};\ncheck ok\n";
+    let src = "fn fetch_it() -> JsAny @ts(import, \"./f.ts\") { null }\n\nlet ok: bool = {\n    let got: bool = (await fetch_it()).ok;\n    got\n};\ncheck ok\n";
     let tests = eject(src, &WITH_TESTS).unwrap_or_else(|r| panic!("refused: {r:?}")).tests.unwrap();
     assert!(tests.contains("(await (async () => {"), "{tests}");
 }

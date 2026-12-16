@@ -67,7 +67,7 @@ if (!args.includes('--viewer')) {
         write(placeTrace(place, { trace: id, title: `Eval world level compiled from the Nina ${expr.startsWith('check') ? 'line' : 'expression'} ${expr}`, laps: 1, source: { place: `tools/spacetime/corpus/${id}.place`, expr } }));
     }
     // Hello world, then the page's own checks: one park, one row a check,
-    // run against the eval-world page's #[machine] functions.
+    // run against the eval-world page's @machine functions.
     const HELLO = 'check greet("world") == "hello, world"';
     const park = compilePark(`${HELLO}\n${ew}`);
     writeFileSync(join(CORPUS, 'evalworld-park.place'), park.place + '\n');

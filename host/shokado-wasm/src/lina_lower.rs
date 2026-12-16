@@ -1,7 +1,7 @@
 //! Direct Mimas AST -> Shokado IR lowering.
 //!
 //! Parses real Mimas source (`mimas-parse`), lowers pure helpers and
-//! `#[kernel(wg_x)]` compute kernels directly into Shokado's SSA IR via
+//! `@kernel(wg_x)` compute kernels directly into Shokado's SSA IR via
 //! `SKDIRBuilder`, verifies with `skd_ir_verify`, optimizes via `skd_opt`,
 //! and emits:
 //! - SPIR-V -> Naga -> WGSL (WebGPU on Mac Metal, Windows Vulkan/DX12, Browser)
@@ -479,7 +479,7 @@ impl Lowerer {
         let real_errors: Vec<String> = errors
             .iter()
             .filter(|e| {
-                // `#[kernel(...)]` and `#[compute(...)]` are consumed by this Shokado lowering
+                // `@kernel(...)` and `@compute(...)` are consumed by this Shokado lowering
                 // pass, so suppress Mimas's unread-mark `UnknownAttribute` for them.
                 match e.downcast_ref::<parse::errors::UnknownAttribute>() {
                     Some(ua) if ua.name == "kernel" || ua.name == "compute" => false,
@@ -516,7 +516,7 @@ impl Lowerer {
             self.lower_pure_fn(f)?;
         }
 
-        // Next lower #[kernel(...)] compute entry points.
+        // Next lower @kernel(...) compute entry points.
         let mut next_binding: u32 = 0;
         for (f, km) in kernels {
             self.lower_kernel_fn(f, &km, &mut next_binding)?;

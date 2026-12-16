@@ -4664,14 +4664,14 @@ mod tests {
     fn card_script_and_props_round_trip() {
         let mut a = Page::new().unwrap();
         let id = a.add_card(0.0, 0.0, 200.0, "button", "next").unwrap();
-        a.set_card_script(&id, "#[on]\nfn click(me) {}").unwrap();
+        a.set_card_script(&id, "fn click(me) @on {}").unwrap();
         a.set_card_prop(&id, "name", Some("next")).unwrap();
         let mut b = Page::load(&a.save()).unwrap();
         a.set_card_prop(&id, "x", Some("1")).unwrap();
         b.set_card_prop(&id, "y", Some("2")).unwrap();
         b.merge(&mut a).unwrap();
         let c = b.cards().into_iter().find(|c| c.id == id).unwrap();
-        assert_eq!(c.script, "#[on]\nfn click(me) {}");
+        assert_eq!(c.script, "fn click(me) @on {}");
         assert_eq!(c.props.get("name").map(String::as_str), Some("next"));
         assert_eq!(c.props.get("x").map(String::as_str), Some("1"));
         assert_eq!(c.props.get("y").map(String::as_str), Some("2"));
