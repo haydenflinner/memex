@@ -20,6 +20,13 @@ use wasm_bindgen::prelude::*;
 mod tape;
 
 mod streamtab;
+
+#[cfg(feature = "eval")]
+#[wasm_bindgen(js_name = shelfFields)]
+pub fn shelf_fields(source: &str) -> String {
+    literate_eval::shelf::shelf_fields(source)
+}
+
 pub use streamtab::{StreamCircuit, StreamTable, StreamTableLoader};
 
 #[cfg(target_family = "wasm")]

@@ -1,6 +1,7 @@
 <script lang="ts">
     // StreamGrid — thin Svelte 5 view over `host/web/memex/ui/streamgrid.svelte.lina`.
     // r[impl data.stream.grid]
+    import ShelfBase from "./ShelfBase.svelte";
     import { StreamGridModel, type StreamGridProps } from './ui/streamgrid.gen.svelte';
 
     let props: StreamGridProps = $props();
@@ -9,7 +10,9 @@
 </script>
 
 <div class="streamgrid" class:doc={props.doc}>
-    {#if props.src === 'dbsp:meter'}
+    {#if props.src.startsWith("base:")}
+        <ShelfBase src={props.src} />
+    {:else if props.src === "dbsp:meter"}
         {#if m.graph && m.meter}
             <section class="circuit">
                 <h3>Paths from A <span>+{m.graph.added} / −{m.graph.removed}</span></h3>

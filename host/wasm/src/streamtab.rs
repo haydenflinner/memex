@@ -208,6 +208,28 @@ impl StreamCircuit {
         }
     }
 
+    /// Replace one outgoing edge in a single tick. Empty endpoints mean
+    /// creation or deletion. Only signed changes cross the WASM boundary.
+    #[wasm_bindgen(js_name = replaceEdge)]
+    pub fn replace_edge(&mut self, from: String, prior: String, next: String) -> String {
+        let mut batch = ZSet::new();
+        if prior != next {
+            let old = (from.clone(), prior);
+            if !old.1.is_empty() && self.edges.remove(&old) {
+                batch.insert(old, -1);
+            }
+            let new = (from, next);
+            if !new.1.is_empty() && self.edges.insert(new.clone()) {
+                batch.insert(new, 1);
+            }
+        }
+        if batch.is_empty() {
+            return "[]".into();
+        }
+        let changes: Vec<_> = self.graph.tick(&batch).into_iter().collect();
+        serde_json::json!(changes).to_string()
+    }
+
     pub fn toggle(&mut self, from: String, to: String) -> String {
         let edge = (from, to);
         let weight = if self.edges.remove(&edge) {
