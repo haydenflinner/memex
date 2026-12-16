@@ -222,6 +222,10 @@
     import { forkLibraryPage, switchPatch, mergePatch, pullUpstream, togglePullAuto, patchMenuKey, patchPick, reviewNextMergeConflict } from './app/patches';
     import { histDiff, patchDiff, deletePatch } from './app/review';
     import { pageUrl, plainClick, pressThrough, canvasMirror } from './app/links';
+    import HoverEditor from './HoverEditor.svelte';
+    import LinkedProse from './LinkedProse.svelte';
+    import { hasInline, linkPage } from './directives';
+    import { rootPath } from './ui/linked.gen.svelte';
     import { textLayer } from './app/textlayer';
     import { isComicKind } from './comic';
     import { scanBacklinks, pageLinks } from './app/backlinks';
@@ -1090,7 +1094,8 @@
                                 <a
                                     class="proselink"
                                     aria-label={l.label || undefined}
-                                    href={pageUrl(l.dest.slice(9))}
+                                    data-wiki={l.dest.slice(9)}
+                                    href={pageUrl(linkPage(l.dest.slice(9)))}
                                     title={l.label || l.dest.slice(9)}
                                     style:left="{l.x}px"
                                     style:top="{l.y}px"
@@ -1163,7 +1168,8 @@
                                 <a
                                     class="proselink"
                                     aria-label={l.label || undefined}
-                                    href={pageUrl(l.dest.slice(9))}
+                                    data-wiki={l.dest.slice(9)}
+                                    href={pageUrl(linkPage(l.dest.slice(9)))}
                                     title={l.label || l.dest.slice(9)}
                                     style:left="{l.x}px"
                                     style:top="{l.y}px"
@@ -2084,7 +2090,8 @@
                                     {#each bake.links as l}
                                         <a
                                             class="portallink"
-                                            href={l.dest.startsWith('lit-page:') ? pageUrl(l.dest.slice(9)) : safeHref(l.dest)}
+                                            data-wiki={l.dest.startsWith("lit-page:") ? l.dest.slice(9) : undefined}
+                                            href={l.dest.startsWith('lit-page:') ? pageUrl(linkPage(l.dest.slice(9))) : safeHref(l.dest)}
                                             rel="noopener noreferrer"
                                             aria-label={l.label || (l.dest.startsWith('lit-page:') ? l.dest.slice(9) : l.dest)}
                                             title={l.dest.startsWith('lit-page:') ? l.dest.slice(9) : l.dest}
@@ -2618,6 +2625,8 @@
                                 <ComicCard card={card} bmp={rt.proseBmp[card.id]} error={rt.proseErr[card.id]} readMode={ui.readMode} />
                             {/if}
                         {/await}
+                    {:else if card.kind === 'prose' && !srcView(card) && hasInline(card.text)}
+                        <LinkedProse text={card.text} trail={rootPath()} cardId={card.id} />
                     {:else if card.kind === 'prose' && !srcView(card)}
                         <!-- The typeset bake, in the overlay so it scales
                              with the view — SVG markup rides the affine
@@ -2819,7 +2828,8 @@
                                     <a
                                         class="proselink"
                                         aria-label={l.label || undefined}
-                                        href={pageUrl(l.dest.slice(9))}
+                                        data-wiki={l.dest.slice(9)}
+                                        href={pageUrl(linkPage(l.dest.slice(9)))}
                                         title={l.label || l.dest.slice(9)}
                                         style:left="{l.x}px"
                                         style:top="{l.y}px"
@@ -3792,8 +3802,9 @@
                         {#each b.links as l}
                             <a
                                 class="dportlink"
+                                data-wiki={l.dest.startsWith("lit-page:") ? l.dest.slice(9) : undefined}
                                 href={l.dest.startsWith('lit-page:')
-                                    ? pageUrl(l.dest.slice(9))
+                                    ? pageUrl(linkPage(l.dest.slice(9)))
                                     : safeHref(l.dest)}
                                 rel="noopener noreferrer"
                                 title={l.dest.startsWith('lit-page:') ? l.dest.slice(9) : l.dest}
@@ -8533,6 +8544,8 @@
 {#if m.callMicLive || m.callCameraLive}
     <div class="call-capture-border" aria-hidden="true"></div>
 {/if}
+
+<HoverEditor />
 
 <style>
     .ro-anno-note {
