@@ -223,8 +223,7 @@ fn classify_game(packed: u32, min_elo: u32) -> u32 {
     return packed & 3;
 }
 
-#[kernel(256)]
-fn agg_chess(games: [u32], counts: [u32], n_games: u32, min_elo: u32, stride: u32) {
+fn agg_chess(games: [u32], counts: [u32], n_games: u32, min_elo: u32, stride: u32) @kernel(256) {
     let tid = gpu_tid();
     let i: u32 = tid;
     let draws: u32 = 0;

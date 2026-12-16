@@ -197,7 +197,7 @@ export type Tok =
     | { k: 'num'; v: number } /// doc comment
     | { k: 'end' };`,
         must: [
-            '#[ts(raw_type, "| { k: \'url\'; url: \'https://example.com\' } | { k: \'num\'; v: number } | { k: \'end\' }")]',
+            '@ts(raw_type, "| { k: \'url\'; url: \'https://example.com\' } | { k: \'num\'; v: number } | { k: \'end\' }")',
         ],
         forbid: ['keep url literal', 'doc comment'],
     },

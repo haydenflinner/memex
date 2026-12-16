@@ -13,7 +13,7 @@
 //! - `natives`: every native fn reachable code calls, `module::name`;
 //! - `entries`, `game_impl`, `yields`: how the game session drives it;
 //! - `live`: the `live`/`live_*`/`show_*` fns, the live pass's draws;
-//! - `marks`: every marked fn (`#[test]`, `#[command]`, …) with its doc;
+//! - `marks`: every marked fn (`@test`, `@command`, …) with its doc;
 //! - `fx`: the inferred effect set of the top level.
 //!
 //! "Reachable" starts at the top-level statements, the entry fns, the live
@@ -60,7 +60,7 @@ pub struct Mark {
     /// the kit's name from its `//# page: NAME` splice mark.
     pub region: String,
     /// Each mark's arguments as text, parallel to `marks`
-    /// (`#[on(click)]` gives `[["click"]]`).
+    /// (`@on(click)` gives `[["click"]]`).
     pub args: Vec<Vec<String>>,
     /// The 1-based line of the marked item in the spliced source, so a
     /// host can put a handler's fault on the card that holds it.
@@ -68,8 +68,8 @@ pub struct Mark {
 }
 
 impl Mark {
-    /// The message an `#[on]` handler answers: the mark's first argument
-    /// (`#[on(click)]`), else the fn's own name. `None` when it has no
+    /// The message an `@on` handler answers: the mark's first argument
+    /// (`@on(click)`), else the fn's own name. `None` when it has no
     /// `on` mark.
     pub fn message(&self) -> Option<&str> {
         let i = self.marks.iter().position(|m| m == "on")?;
@@ -129,7 +129,7 @@ pub fn fx_yields(fx: Fx) -> bool {
     fx.contains(Fx::YIELD) && !fx.contains(Fx::UNAUDITED)
 }
 
-/// The marks the host reads: `#[on]` handlers and `#[command]` page
+/// The marks the host reads: `@on` handlers and `@command` page
 /// commands. Mimas accepts a mark only when some `fns!(mark)` in the
 /// program reads it (`mimas.reflect.mark`), so every host compile
 /// appends [`MARK_TAIL`], one fn whose body reads each host mark. It is
@@ -493,8 +493,8 @@ mod tests {
 
     #[test]
     fn doc_above_reads_doc_lines() {
-        let src = "/// tidy the page\n/// now\n#[command]\nfn tidy() {}";
-        let at = src.find("#[command]").unwrap();
+        let src = "/// tidy the page\n/// now\nfn tidy() @command {}";
+        let at = src.find("fn tidy").unwrap();
         assert_eq!(doc_above(src, at), "tidy the page now");
     }
 
@@ -508,7 +508,7 @@ mod tests {
     // r[verify page.manifest.marks]
     #[test]
     fn marks_read_back_with_their_doc() {
-        let m = man("/// say hello\n#[on]\nfn click(me, ev) { }\n#[command]\nfn tidy() { }\n");
+        let m = man("/// say hello\nfn click(me, ev) @on { }\nfn tidy() @command { }\n");
         let marks: Vec<Mark> = m.marks.iter().cloned().map(|mut k| { k.line = 0; k }).collect();
         assert_eq!(
             marks,

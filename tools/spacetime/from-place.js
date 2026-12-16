@@ -49,7 +49,7 @@ export function parsePlace(text) {
 }
 
 // The operators the base machines run, and the eval-world page's own
-// `#[machine]` functions this adapter can work out (others give `?`).
+// `@machine` functions this adapter can work out (others give `?`).
 const OPS = {
     '+': (a, b) => a + b, '-': (a, b) => a - b, '*': (a, b) => a * b, '/': (a, b) => (b === 0 ? NaN : a / b),
     double: (a) => 2 * a, hyp: (a, b) => Math.hypot(a, b),
@@ -150,7 +150,7 @@ const fmt = (v) => (v === null || v === undefined || Number.isNaN(v) ? '?'
 // ------------------------------------------------------------- the compiler
 
 // A Nina expression: numbers, words in quotes, true and false, + - * /,
-// brackets, calls of `#[machine]` functions (`hyp(3, 4)`, `greet("world")`),
+// brackets, calls of `@machine` functions (`hyp(3, 4)`, `greet("world")`),
 // the usual precedence, left to right. A leaf is `{ lit }`, the text a
 // source types (`3`, `"world"`, `true`). A Place line splits at spaces, so
 // a quoted word may not hold one.
@@ -165,7 +165,7 @@ export function parseExpr(src) {
         if (t !== undefined && /^\d/.test(t)) return { lit: String(Number(t)) };
         if (t !== undefined && t.startsWith('"')) return { lit: t };
         if ((t === 'true' || t === 'false') && toks[i] !== '(') return { lit: t };
-        // A call of a `#[machine]` function: eval world makes it a machine.
+        // A call of a `@machine` function: eval world makes it a machine.
         if (t !== undefined && /^[A-Za-z_]/.test(t) && toks[i] === '(') {
             i++;
             const args = [];
@@ -308,7 +308,7 @@ export function checkWant(line) {
 
 // r[impl spacetime.level.park]
 // A page's checks as one Place, a park: each check whose expression
-// calls only the page's `#[machine]` functions and arithmetic becomes a
+// calls only the page's `@machine` functions and arithmetic becomes a
 // level, the levels stacked in rows, each with its own take, so the
 // page's tests run themselves in the world. Returns the Place and the
 // levels (`{ line, shows, sink: [x, y] }`) in row order; the lines it
@@ -326,7 +326,7 @@ export function compilePark(pageText, { rowGap = 480 } = {}) {
         const walk = (e) => { if (e.op) { ops.push(e.op); e.args.forEach(walk); } };
         walk(tree);
         const foreign = ops.find((o) => !'+-*/'.includes(o) && !machines.has(o));
-        if (foreign) { skipped.push({ line, why: `${foreign} is not a #[machine] of this page` }); continue; }
+        if (foreign) { skipped.push({ line, why: `${foreign} is not a @machine of this page` }); continue; }
         // What the sink draws: the game prints a text in quotes and a bit as 1 or 0.
         const v = line.match(/==\s*(.*?)\s*$/)?.[1] ?? 'true';
         const face = v.startsWith('"') ? v : v === 'true' || (!line.includes('==')) ? '1' : v === 'false' ? '0' : want.shows;

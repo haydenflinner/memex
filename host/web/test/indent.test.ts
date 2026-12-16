@@ -176,7 +176,7 @@ let ok = True; # trailing
 let none = None;
 let m = Mode::None;
 /// doc comment
-#[tests]
+@tests
 let url = "http://a.b"; # and a "quote
 `,
         `// a note
@@ -184,7 +184,7 @@ let ok = true; // trailing
 let none = null;
 let m = Mode::None;
 /// doc comment
-#[tests]
+@tests
 let url = "http://a.b"; // and a "quote
 `,
     ],

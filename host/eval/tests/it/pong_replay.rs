@@ -238,7 +238,7 @@ fn axes_refactor_replays_in_the_mirror() {
 }
 
 /// The kit's `check` lines. The `Move` group laws, `Grid` behaviour,
-/// `Lattice` conversions, are `#[tests]` cases: they compile with the
+/// `Lattice` conversions, are `@tests` cases: they compile with the
 /// page but only run through `Vm::run_tests`. Every one must pass.
 #[test]
 fn game_kit_check_lines_all_pass() {

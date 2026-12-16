@@ -3,7 +3,7 @@
 //! and dict keys keep their spelling: they name data, and data crosses
 //! files and wires.
 
-/// Casing strategy for `#[ts(string_union, ...)]` payload-free enums.
+/// Casing strategy for `@ts(string_union, ...)` payload-free enums.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaseStyle {
     Pascal,

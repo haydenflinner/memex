@@ -469,7 +469,7 @@ function liftFile(tsPath, program) {
         const tname = hoistName(hintName);
         const tps = [...ctx.activeTypeParams];
         const tpDecl = tps.length ? `<${tps.join(', ')}>` : '';
-        ctx.hoisted.push(`#[ts(private)]\n#[ts(raw_type, ${escapeMimasStr(flat)})]\ntype ${tname}${tpDecl} = JsAny;`);
+        ctx.hoisted.push(`type ${tname}${tpDecl} @ts(private) @ts(raw_type, ${escapeMimasStr(flat)}) = JsAny;`);
         return tps.length ? `${tname}<${tps.join(', ')}>` : tname;
     }
 
@@ -617,7 +617,7 @@ function liftFile(tsPath, program) {
                             vmap.set(lit, vn);
                         }
                         ctx.enums.set(enumName, { kind: 'string', variants: vmap });
-                        ctx.hoisted.push(`#[ts(string_union, ${style})]\nenum ${enumName} { ${variants.join(', ')} }`);
+                        ctx.hoisted.push(`enum ${enumName} @ts(string_union, ${style}) { ${variants.join(', ')} }`);
                         return wrapNullUndef(enumName);
                     }
                     return wrapNullUndef('str');
@@ -682,7 +682,7 @@ function liftFile(tsPath, program) {
             }
             const ninaKey = MIMAS_DOT_KEYWORDS.has(rawKey) ? `${rawKey}_val` : rawKey;
             if (ninaKey !== rawKey) {
-                renameAttrs.push(`#[ts(rename, ${ninaKey}, ${escapeMimasStr(rawKey)})]`);
+                renameAttrs.push(`@ts(rename, ${ninaKey}, ${escapeMimasStr(rawKey)})`);
             }
             const isOpt = Boolean(m.questionToken);
             if (isOpt) optFields.push(ninaKey);
@@ -718,10 +718,10 @@ function liftFile(tsPath, program) {
         ctx.structs.set(name, { fields: fieldInfo });
         ctx.localTypes.add(name);
         const attrs = [...extraAttrs, ...renameAttrs];
-        if (!exported) attrs.push('#[ts(private)]');
-        if (optFields.length > 0) attrs.push(`#[ts(optional, ${optFields.join(', ')})]`);
+        if (!exported) attrs.push('@ts(private)');
+        if (optFields.length > 0) attrs.push(`@ts(optional, ${optFields.join(', ')})`);
         const tp = typeParams.length ? `<${typeParams.join(', ')}>` : '';
-        return `${attrs.join('\n')}${attrs.length ? '\n' : ''}struct ${name}${tp} {\n${fieldLines.join('\n')}\n}`;
+        return `struct ${name}${tp}${attrs.length ? ' ' : ''}${attrs.join(' ')} {\n${fieldLines.join('\n')}\n}`;
     }
 
     function liftExpr(node, expectedType = null) {
@@ -1590,7 +1590,7 @@ function liftFile(tsPath, program) {
             if (ctx.localTypes.has(name)) return [];
             ctx.localTypes.add(name);
             const rhs = liftType(st.type, name);
-            ctx.hoisted.push(`#[ts(private)]\ntype ${name} = ${rhs};`);
+            ctx.hoisted.push(`type ${name} @ts(private) = ${rhs};`);
             return [];
         }
         if (ts.isVariableStatement(st)) {
@@ -2110,11 +2110,11 @@ function liftFile(tsPath, program) {
                 const n = ic.name.text;
                 const isRaw = spec.includes('?raw') || spec.includes('?url');
                 const ty = isRaw ? 'str' : tsTypeToNina(checker, exprType(ic.name), 0, ctx);
-                outBlocks.push(`#[ts(default_import, ${escapeMimasStr(spec)})]\nconst ${safeIdent(n)}: ${ty} = ${defaultStubValue(ty)};`);
+                outBlocks.push(`const ${safeIdent(n)}: ${ty} @ts(default_import, ${escapeMimasStr(spec)}) = ${defaultStubValue(ty)};`);
             }
             if (ic.namedBindings && ts.isNamespaceImport(ic.namedBindings)) {
                 const ns = ic.namedBindings.name.text;
-                outBlocks.push(`#[ts(ns_import, ${escapeMimasStr(spec)})]\nconst ${safeIdent(ns)}: JsAny = null;`);
+                outBlocks.push(`const ${safeIdent(ns)}: JsAny @ts(ns_import, ${escapeMimasStr(spec)}) = null;`);
             }
             if (ic.namedBindings && ts.isNamedImports(ic.namedBindings)) {
                 for (const el of ic.namedBindings.elements) {
@@ -2131,14 +2131,14 @@ function liftFile(tsPath, program) {
                     const aliasPart = needAlias ? `, ${escapeMimasStr(orig)}` : '';
                     if (isTy) {
                         ctx.structs.set(local, { fields: new Map() });
-                        outBlocks.push(`#[ts(import, ${escapeMimasStr(spec)}${aliasPart})]\nstruct ${local} {}`);
+                        outBlocks.push(`struct ${local} @ts(import, ${escapeMimasStr(spec)}${aliasPart}) {}`);
                     } else {
                         const symTy = exprType(el.name);
                         const callSigs = symTy?.getCallSignatures?.() || [];
                         const ctorSigs = symTy?.getConstructSignatures?.() || [];
                         if (ctorSigs.length > 0) {
                             ctx.structs.set(local, { fields: new Map() });
-                            outBlocks.push(`#[ts(import, ${escapeMimasStr(spec)}${aliasPart})]\n#[ts(class)]\nstruct ${local} {}`);
+                            outBlocks.push(`struct ${local} @ts(import, ${escapeMimasStr(spec)}${aliasPart}) @ts(class) {}`);
                         } else if (callSigs.length > 0) {
                             const sig = callSigs[0];
                             const ps = sig.parameters.map((p, idx) => {
@@ -2147,10 +2147,10 @@ function liftFile(tsPath, program) {
                             });
                             const rTy = tsTypeToNina(checker, sig.getReturnType(), 0, ctx);
                             const body = rTy === '()' ? '{}' : `{ ${defaultStubValue(rTy)} }`;
-                            outBlocks.push(`#[ts(import, ${escapeMimasStr(spec)}${aliasPart})]\nfn ${bindName}(${ps.join(', ')}) -> ${rTy} ${body}`);
+                            outBlocks.push(`fn ${bindName}(${ps.join(', ')}) -> ${rTy} @ts(import, ${escapeMimasStr(spec)}${aliasPart}) ${body}`);
                         } else {
                             const ty = tsTypeToNina(checker, symTy, 0, ctx);
-                            outBlocks.push(`#[ts(import, ${escapeMimasStr(spec)}${aliasPart})]\nconst ${bindName}: ${ty} = ${defaultStubValue(ty)};`);
+                            outBlocks.push(`const ${bindName}: ${ty} @ts(import, ${escapeMimasStr(spec)}${aliasPart}) = ${defaultStubValue(ty)};`);
                         }
                     }
                 }
@@ -2161,7 +2161,7 @@ function liftFile(tsPath, program) {
             if (st.heritageClauses) {
                 for (const hc of st.heritageClauses) {
                     if (hc.token === ts.SyntaxKind.ExtendsKeyword && hc.types.length > 0) {
-                        extAttrs.push(`#[ts(extends, ${escapeMimasStr(hc.types.map((t) => t.getText(sf)).join(', '))})]`);
+                        extAttrs.push(`@ts(extends, ${escapeMimasStr(hc.types.map((t) => t.getText(sf)).join(', '))})`);
                     }
                 }
             }
@@ -2170,7 +2170,7 @@ function liftFile(tsPath, program) {
             const name = st.name.text;
             const exp = isExported(st);
             const tps = (st.typeParameters || []).map((t) => t.name.text);
-            const priv = exp ? '' : '#[ts(private)]\n';
+            const priv = exp ? '' : ' @ts(private)';
             if (
                 ts.isUnionTypeNode(st.type) &&
                 st.type.types.every((t) => ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal))
@@ -2189,7 +2189,7 @@ function liftFile(tsPath, program) {
                         variants.push(vn);
                     }
                     ctx.enums.set(name, { kind: 'string', variants: vmap });
-                    outBlocks.push(`${priv}#[ts(string_union, ${style})]\nenum ${name} { ${variants.join(', ')} }`);
+                    outBlocks.push(`enum ${name}${priv} @ts(string_union, ${style}) { ${variants.join(', ')} }`);
                     continue;
                 }
             }
@@ -2205,10 +2205,10 @@ function liftFile(tsPath, program) {
             const tp = tps.length ? `<${tps.join(', ')}>` : '';
             if (needsRaw) {
                 const flatRaw = flattenRawType(rawTypeText);
-                outBlocks.push(`${priv}#[ts(raw_type, ${escapeMimasStr(flatRaw)})]\ntype ${name}${tp} = JsAny;`);
+                outBlocks.push(`type ${name}${tp}${priv} @ts(raw_type, ${escapeMimasStr(flatRaw)}) = JsAny;`);
             } else {
                 const rhs = withTypeParams(tps, () => liftType(st.type, name));
-                outBlocks.push(`${priv}type ${name}${tp} = ${rhs};`);
+                outBlocks.push(`type ${name}${tp}${priv} = ${rhs};`);
             }
         }
     }
@@ -2216,11 +2216,11 @@ function liftFile(tsPath, program) {
     function liftClass(st, name, exp) {
         const blocks = [];
         const tps = (st.typeParameters || []).map((t) => t.name.text);
-        const extraAttrs = ['#[ts(class)]'];
+        const extraAttrs = ['@ts(class)'];
         if (st.heritageClauses) {
             for (const hc of st.heritageClauses) {
                 if (hc.token === ts.SyntaxKind.ExtendsKeyword && hc.types.length === 1) {
-                    extraAttrs.push(`#[ts(extends, ${escapeMimasStr(hc.types[0].expression.getText(sf))})]`);
+                    extraAttrs.push(`@ts(extends, ${escapeMimasStr(hc.types[0].expression.getText(sf))})`);
                 }
             }
         }
@@ -2234,8 +2234,8 @@ function liftFile(tsPath, program) {
                     const rawKey = m.name.text;
                     const ninaKey = MIMAS_DOT_KEYWORDS.has(rawKey) ? `${rawKey}_val` : rawKey;
                     const initExpr = m.initializer ? liftExpr(m.initializer) : 'js_uninit()';
-                    const stAttr = isStatic ? '    #[ts(static)]\n' : '';
-                    methodBlocks.push(`${stAttr}    #[ts(field_init, ${escapeMimasStr(rawKey)})]\n    fn __init_${ninaKey}() -> JsAny {\n        ${initExpr}\n    }`);
+                    const stAttr = isStatic ? ' @ts(static)' : '';
+                    methodBlocks.push(`    fn __init_${ninaKey}() -> JsAny${stAttr} @ts(field_init, ${escapeMimasStr(rawKey)}) {\n        ${initExpr}\n    }`);
                 }
             }
             for (const m of st.members) {
@@ -2273,16 +2273,16 @@ function liftFile(tsPath, program) {
                         bodyLines = [...ctorPrelude, ...rawStmts];
                     }
                     const body = bodyLines.join('\n');
-                    methodBlocks.push(`    #[ts(constructor)]\n    fn constructor(self${ps.length ? ', ' + ps.join(', ') : ''}) -> () {\n${indentStr(body, 8)}\n    }`);
+                    methodBlocks.push(`    fn constructor(self${ps.length ? ', ' + ps.join(', ') : ''}) -> () @ts(constructor) {\n${indentStr(body, 8)}\n    }`);
                 } else if (ts.isMethodDeclaration(m) && m.body && ts.isIdentifier(m.name)) {
                     const rawMn = m.name.text;
                     const mn = safeIdent(rawMn);
                     const attrs = [];
-                    if (mn !== rawMn) attrs.push(`#[ts(rename, ${escapeMimasStr(rawMn)})]`);
+                    if (mn !== rawMn) attrs.push(`@ts(rename, ${escapeMimasStr(rawMn)})`);
                     const mAsync = isAsync(m);
                     const asyncKw = mAsync ? 'async ' : '';
-                    if (m.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword)) attrs.push('#[ts(static)]');
-                    if (m.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.PrivateKeyword)) attrs.push('#[ts(private)]');
+                    if (m.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword)) attrs.push('@ts(static)');
+                    if (m.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.PrivateKeyword)) attrs.push('@ts(private)');
                     const mtps = (m.typeParameters || []).map((t) => t.name.text);
                     const mtp = mtps.length ? `<${mtps.join(', ')}>` : '';
                     withTypeParams(mtps, () => {
@@ -2291,8 +2291,8 @@ function liftFile(tsPath, program) {
                         const ret = mAsync ? liftAsyncRetType(m.type, sigRet, mn) : m.type ? liftType(m.type, mn) : tsTypeToNina(checker, sigRet, 0, ctx);
                         const rawBody = liftBlock(m.body);
                         const body = prelude.length ? `${prelude.join('\n')}\n${rawBody}` : rawBody;
-                        const attrStr = attrs.length ? attrs.map((a) => `    ${a}\n`).join('') : '';
-                        methodBlocks.push(`${attrStr}    ${asyncKw}fn ${mn}${mtp}(self${ps.length ? ', ' + ps.join(', ') : ''}) -> ${ret} {\n${indentStr(body, 8)}\n    }`);
+                        const attrStr = attrs.length ? attrs.map((a) => ` ${a}`).join('') : '';
+                        methodBlocks.push(`    ${asyncKw}fn ${mn}${mtp}(self${ps.length ? ', ' + ps.join(', ') : ''}) -> ${ret}${attrStr} {\n${indentStr(body, 8)}\n    }`);
                     });
                 } else if ((ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m)) && m.body && ts.isIdentifier(m.name)) {
                     const mn = safeIdent(m.name.text);
@@ -2304,7 +2304,7 @@ function liftFile(tsPath, program) {
                     });
                     const ret = isGet ? (m.type ? liftType(m.type, mn) : tsTypeToNina(checker, checker.getSignatureFromDeclaration(m)?.getReturnType(), 0, ctx)) : '()';
                     const body = liftBlock(m.body);
-                    methodBlocks.push(`    #[ts(${isGet ? 'get' : 'set'})]\n    fn ${mn}(self${ps.length ? ', ' + ps.join(', ') : ''}) -> ${ret} {\n${indentStr(body, 8)}\n    }`);
+                    methodBlocks.push(`    fn ${mn}(self${ps.length ? ', ' + ps.join(', ') : ''}) -> ${ret} @ts(${isGet ? 'get' : 'set'}) {\n${indentStr(body, 8)}\n    }`);
                 }
             }
             let structText = buildStruct(name, propMembers, exp, tps, extraAttrs);
@@ -2332,13 +2332,13 @@ function liftFile(tsPath, program) {
                 reexpIdx += 1;
                 const spec = st.moduleSpecifier.text;
                 if (!st.exportClause) {
-                    outBlocks.push(`#[ts(reexport, ${escapeMimasStr(spec)})]\nstruct _Reexport${reexpIdx} {}`);
+                    outBlocks.push(`struct _Reexport${reexpIdx} @ts(reexport, ${escapeMimasStr(spec)}) {}`);
                 } else if (ts.isNamedExports(st.exportClause)) {
                     const items = st.exportClause.elements.map((el) => {
                         const prefix = st.isTypeOnly || el.isTypeOnly ? 'type ' : '';
                         return el.propertyName ? `${prefix}${el.propertyName.text} as ${el.name.text}` : `${prefix}${el.name.text}`;
                     });
-                    outBlocks.push(`#[ts(reexport, ${escapeMimasStr(spec)}, ${escapeMimasStr(items.join(', '))})]\nstruct _Reexport${reexpIdx} {}`);
+                    outBlocks.push(`struct _Reexport${reexpIdx} @ts(reexport, ${escapeMimasStr(spec)}, ${escapeMimasStr(items.join(', '))}) {}`);
                 } else {
                     warn(st, 'unsupported ExportDeclaration');
                 }
@@ -2351,7 +2351,7 @@ function liftFile(tsPath, program) {
                     const prefix = st.isTypeOnly || el.isTypeOnly ? 'type ' : '';
                     return el.propertyName ? `${prefix}${el.propertyName.text} as ${el.name.text}` : `${prefix}${el.name.text}`;
                 });
-                outBlocks.push(`#[ts(reexport, "", ${escapeMimasStr(items.join(', '))})]\nstruct _Reexport${reexpIdx} {}`);
+                outBlocks.push(`struct _Reexport${reexpIdx} @ts(reexport, "", ${escapeMimasStr(items.join(', '))}) {}`);
                 continue;
             }
         }
@@ -2362,8 +2362,8 @@ function liftFile(tsPath, program) {
         if (ts.isVariableStatement(st)) {
             const exp = isExported(st);
             const isLet = (st.declarationList.flags & ts.NodeFlags.Let) !== 0;
-            const priv = exp ? '' : '#[ts(private)]\n';
-            const mutAttr = isLet ? '#[ts(mutable)]\n' : '';
+            const priv = exp ? '' : ' @ts(private)';
+            const mutAttr = isLet ? ' @ts(mutable)' : '';
             for (const d of st.declarationList.declarations) {
                 if (!ts.isIdentifier(d.name)) {
                     warn(d, 'destructuring top-level var');
@@ -2372,7 +2372,7 @@ function liftFile(tsPath, program) {
                 const name = safeIdent(d.name.text);
                 if (!d.initializer) {
                     const ty = d.type ? liftType(d.type, name) : 'JsAny';
-                    outBlocks.push(`${priv}${mutAttr}const ${name}: ${ty} = js_uninit();`);
+                    outBlocks.push(`const ${name}: ${ty}${priv}${mutAttr} = js_uninit();`);
                     continue;
                 }
                 if (ts.isArrowFunction(d.initializer)) {
@@ -2380,7 +2380,7 @@ function liftFile(tsPath, program) {
                     const afAsync = isAsync(af);
                     const asyncKw = afAsync ? 'async ' : '';
                     const isPred = Boolean(af.type && ts.isTypePredicateNode(af.type));
-                    const retRawAttr = isPred ? `#[ts(ret_raw, ${escapeMimasStr(flattenRawType(af.type.getText(sf)))})]\n` : '';
+                    const retRawAttr = isPred ? ` @ts(ret_raw, ${escapeMimasStr(flattenRawType(af.type.getText(sf)))})` : '';
                     const tps = (af.typeParameters || []).map((t) => t.name.text);
                     const tp = tps.length ? `<${tps.join(', ')}>` : '';
                     withTypeParams(tps, () => {
@@ -2390,7 +2390,7 @@ function liftFile(tsPath, program) {
                         if (!af.type && !isPred && ret === 'Undef') ret = 'JsAny';
                         const rawBody = ts.isBlock(af.body) ? liftBlock(af.body) : liftExpr(af.body, ret);
                         const body = prelude.length ? `${prelude.join('\n')}\n${rawBody}` : rawBody;
-                        outBlocks.push(`${priv}${retRawAttr}${asyncKw}fn ${name}${tp}(${ps.join(', ')}) -> ${ret} {\n${indentStr(body, 4)}\n}`);
+                        outBlocks.push(`${asyncKw}fn ${name}${tp}(${ps.join(', ')}) -> ${ret}${priv}${retRawAttr} {\n${indentStr(body, 4)}\n}`);
                     });
                     continue;
                 }
@@ -2399,16 +2399,16 @@ function liftFile(tsPath, program) {
                     if (ts.isRegularExpressionLiteral(d.initializer)) ty = 'Regex';
                 }
                 const val = liftExpr(d.initializer, ty);
-                outBlocks.push(`${priv}${mutAttr}const ${name}${ty ? `: ${ty}` : ''} = ${val};`);
+                outBlocks.push(`const ${name}${ty ? `: ${ty}` : ''}${priv}${mutAttr} = ${val};`);
             }
         } else if (ts.isFunctionDeclaration(st) && st.name && st.body) {
             const name = safeIdent(st.name.text);
             const exp = isExported(st);
-            const priv = exp ? '' : '#[ts(private)]\n';
+            const priv = exp ? '' : ' @ts(private)';
             const fnAsync = isAsync(st);
             const asyncKw = fnAsync ? 'async ' : '';
             const isPred = Boolean(st.type && ts.isTypePredicateNode(st.type));
-            const retRawAttr = isPred ? `#[ts(ret_raw, ${escapeMimasStr(flattenRawType(st.type.getText(sf)))})]\n` : '';
+            const retRawAttr = isPred ? ` @ts(ret_raw, ${escapeMimasStr(flattenRawType(st.type.getText(sf)))})` : '';
             const tps = (st.typeParameters || []).map((t) => t.name.text);
             const tp = tps.length ? `<${tps.join(', ')}>` : '';
             withTypeParams(tps, () => {
@@ -2418,7 +2418,7 @@ function liftFile(tsPath, program) {
                 if (!st.type && !isPred && ret === 'Undef') ret = 'JsAny';
                 const rawBody = liftBlock(st.body);
                 const body = prelude.length ? `${prelude.join('\n')}\n${rawBody}` : rawBody;
-                outBlocks.push(`${priv}${retRawAttr}${asyncKw}fn ${name}${tp}(${ps.join(', ')}) -> ${ret} {\n${indentStr(body, 4)}\n}`);
+                outBlocks.push(`${asyncKw}fn ${name}${tp}(${ps.join(', ')}) -> ${ret}${priv}${retRawAttr} {\n${indentStr(body, 4)}\n}`);
             });
         } else if (
             ts.isForOfStatement(st) ||
@@ -2430,7 +2430,7 @@ function liftFile(tsPath, program) {
         ) {
             initIdx += 1;
             const body = liftStmt(st).join('\n');
-            outBlocks.push(`#[ts(init)]\nfn __init_${initIdx}() -> () {\n${indentStr(body, 4)}\n}`);
+            outBlocks.push(`fn __init_${initIdx}() -> () @ts(init) {\n${indentStr(body, 4)}\n}`);
         } else if (ts.isEmptyStatement(st)) {
             continue;
         } else {
@@ -2447,19 +2447,19 @@ function liftFile(tsPath, program) {
         const alias = safeG !== g ? `, ${escapeMimasStr(g)}` : '';
         const decl = /^[A-Z]/.test(g) ? `struct ${safeG} {}` : `const ${safeG}: JsAny = null;`;
         if (!alias && SHARED_GLOBALS.has(decl)) continue;
-        globalBlocks.push(`#[ts(global${alias})]\n${decl}`);
+        globalBlocks.push(/^[A-Z]/.test(g) ? `struct ${safeG} @ts(global${alias}) {}` : `const ${safeG}: JsAny @ts(global${alias}) = null;`);
     }
     for (const gt of [...ctx.usedGlobalTypes].sort()) {
         if (ctx.declaredNames.has(gt) || ctx.localTypes.has(gt) || emittedGlobals.has(gt)) continue;
         emittedGlobals.add(gt);
         if (SHARED_GLOBALS.has(`struct ${gt} {}`)) continue;
-        globalBlocks.push(`#[ts(global)]\nstruct ${gt} {}`);
+        globalBlocks.push(`struct ${gt} @ts(global) {}`);
     }
 
     const finalBlocks = [];
     let insertedHoist = false;
     for (const b of outBlocks) {
-        if (!insertedHoist && !b.startsWith('//') && !b.startsWith('#[ts(import') && !b.startsWith('#[ts(default_import')) {
+        if (!insertedHoist && !b.startsWith('//') && !b.includes(' @ts(import') && !b.includes(' @ts(default_import')) {
             finalBlocks.push(...globalBlocks);
             finalBlocks.push(...ctx.hoisted);
             insertedHoist = true;

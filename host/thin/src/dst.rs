@@ -789,7 +789,7 @@ async fn copy_card_carries_kind_text_size_and_names_missing_kits() {
         let mut c = net.bs[0].core.lock().await;
         let d = c.docs.values_mut().find(|d| d.name == "scratch").unwrap();
         d.page.set_card_rect(&src_id, 40.0, 900.0, 333.0, 77.0).unwrap();
-        d.page.set_card_script(&src_id, "#[on]\nfn click(me: page::Card) {}").unwrap();
+        d.page.set_card_script(&src_id, "fn click(me: page::Card) @on {}").unwrap();
     }
     net.ok(0, "prop", json!({"page": "scratch", "card": src_id, "key": "name", "value": "next"})).await;
     let r = net

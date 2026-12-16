@@ -261,7 +261,7 @@ console.log(`ΔE00 by vision (${VISIONS.join(' ')}):\n${table.join('\n')}`);
 {
     ok('atom: `#EmptyList` lexes as an atom', ATOM_RE.exec('#EmptyList(x)')?.[0] === '#EmptyList');
     ok('atom: `#1.10` is an exact literal, not an atom', ATOM_RE.exec('#1.10') === null);
-    ok('atom: `#[test]` is an attribute, not an atom', ATOM_RE.exec('#[test]') === null);
+    ok('atom: `@test` is an attribute, not an atom', ATOM_RE.exec('@test') === null);
     ok('atom: `# heading` is a comment, not an atom', ATOM_RE.exec('# heading') === null);
     ok('atom: the hue is the name\'s', atomHueIndex('#Circle') === nameHueIndex('Circle'));
 }

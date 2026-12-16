@@ -491,8 +491,8 @@ export const PERSONAS: Persona[] = [
             },
             {
                 kicker: 'Pages that edit themselves',
-                title: 'The page:: API and #[kind] card types',
-                body: 'A sheet can read, move and splice its own cards, give a card a click handler, and define new card kinds with #[kind].',
+                title: 'The page:: API and @kind card types',
+                body: 'A sheet can read, move and splice its own cards, give a card a click handler, and define new card kinds with @kind.',
             },
             {
                 kicker: 'On-device vision',
@@ -958,8 +958,8 @@ export const PERSONAS: Persona[] = [
             },
             {
                 kicker: 'Brushes and custom cards',
-                title: 'The brush studio and #[kind] cards',
-                body: 'Fork a paint brush. Its page rewrites the brush’s Lina source as you change the nib angle and wetness. Or define new card kinds with page:: and #[kind].',
+                title: 'The brush studio and @kind cards',
+                body: 'Fork a paint brush. Its page rewrites the brush’s Lina source as you change the nib angle and wetness. Or define new card kinds with page:: and @kind.',
             },
             {
                 kicker: 'Library',

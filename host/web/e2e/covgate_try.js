@@ -1,5 +1,5 @@
 // Coverage gutter marks mean "of the checks". A page without a single
-// `check`/`#[test]` has nothing to be covered against, so its gutters
+// `check`/`@test` has nothing to be covered against, so its gutters
 // stay bare even when the verify hunt executes lines. The phases run
 // positive-first on purpose: the hunt's explore is one monolithic call
 // on the shared sweep worker, and a check-coverage measurement queued

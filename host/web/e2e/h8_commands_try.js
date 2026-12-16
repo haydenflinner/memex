@@ -1,6 +1,6 @@
 /** H8, the command registry: run a command by id (palette table, agent
  *  op), rebind a page-layer key to another command id, and run a page's
- *  own `#[command]` fn by id. */
+ *  own `@command` fn by id. */
 // r[verify app.cmd.run]
 // r[verify app.cmd.keys]
 // r[verify app.cmd.op]
@@ -67,24 +67,24 @@ try {
     await driver.eval(`(() => {
         const d = __lit.doc;
         for (const c of d.cards()) d.deleteCard(c.id);
-        d.addCard(48, 48, 520, 'code', '/// tidy the page\\n#[command]\\nfn tidy() { page::write(page::card("note")!.id, "note\\\\ntidied"); }');
+        d.addCard(48, 48, 520, 'code', '/// tidy the page\\nfn tidy() @command { page::write(page::card("note")!.id, "note\\\\ntidied"); }');
         d.addCard(48, 360, 240, 'markdown', 'note\\nmessy');
         d.dirty(); __lit.syncCards(); __lit.kick();
     })()`);
     await driver.eval(`__lit.cmd.refresh()`, true);
     const mine = JSON.parse(await driver.eval(`JSON.stringify(__lit.cmd.list().filter((c) => c.id.startsWith('my.')))`));
-    ok(mine.some((c) => c.id === 'my.tidy' && c.label.includes('tidy the page')), `the page's #[command] fn is in the table (${JSON.stringify(mine)})`);
+    ok(mine.some((c) => c.id === 'my.tidy' && c.label.includes('tidy the page')), `the page's @command fn is in the table (${JSON.stringify(mine)})`);
     await driver.eval(`__lit.cmd.run('my.tidy')`);
     const t = await driver.settle(`(__lit.cards.find((c) => c.text.startsWith('note')) ?? {}).text`, (x) => x === 'note\ntidied', { timeout: 20000 });
     ok(t === 'note\ntidied', `running my.tidy rewrites the note (${JSON.stringify(t)})`);
 
-    // A page's `#[on] fn command(id)` hears host commands first: it takes
+    // A page's `@on fn command(id)` hears host commands first: it takes
     // `tool.sprite` (writes the note, no tool change) and passes the rest.
     // r[verify app.cmd.message]
     await driver.eval(`(() => {
         const d = __lit.doc;
         const code = d.cards().find((c) => c.kind === 'code');
-        d.spliceCard(code.id, code.text.length, 0, '\\n#[on]\\nfn command(id: str) {\\n    if id == "tool.sprite" { page::write(page::card("note")!.id, "note\\\\nsprite refused"); } else { pass(); }\\n}\\n');
+        d.spliceCard(code.id, code.text.length, 0, '\\nfn command(id: str) @on {\\n    if id == "tool.sprite" { page::write(page::card("note")!.id, "note\\\\nsprite refused"); } else { pass(); }\\n}\\n');
         d.dirty(); __lit.syncCards(); __lit.kick();
     })()`);
     await driver.eval(`__lit.cmd.refresh()`, true);
@@ -104,7 +104,7 @@ try {
     await driver.eval(`(() => {
         const d = __lit.doc;
         const code = d.cards().find((c) => c.kind === 'code');
-        d.spliceCard(code.id, 0, code.text.length, '#[on]\\nfn command(id: str) {\\n    page::write(page::card("note")!.id, f"note\\\\ntook {id}");\\n}\\n');
+        d.spliceCard(code.id, 0, code.text.length, 'fn command(id: str) @on {\\n    page::write(page::card("note")!.id, f"note\\\\ntook {id}");\\n}\\n');
         d.dirty(); __lit.syncCards(); __lit.kick();
     })()`);
     await driver.eval(`__lit.cmd.refresh()`, true);

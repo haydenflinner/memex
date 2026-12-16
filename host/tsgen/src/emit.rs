@@ -116,7 +116,7 @@ pub struct Gen<'a> {
     dependent: Option<u64>,
     /// Emit `export` before top-level declarations (`true` for `.gen.ts`, `false` inside Svelte `<script>`).
     pub exported_items: bool,
-    /// Current class name when emitting methods of a `#[ts(class)]` or `#[svelte(store)]`.
+    /// Current class name when emitting methods of a `@ts(class)` or `@svelte(store)`.
     current_class: Option<String>,
     /// Nesting depth inside closures (closures may capture `let`s declared later in an enclosing block).
     closure_depth: usize,
@@ -252,7 +252,7 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Emit ES `import` lines for all referenced sibling and `#[ts(import, ...)]` symbols.
+    /// Emit ES `import` lines for all referenced sibling and `@ts(import, ...)` symbols.
     pub fn emit_imports(&self) -> Vec<String> {
         import_lines(&self.used_imports, |spec| spec.to_string())
     }
@@ -364,7 +364,7 @@ impl<'a> Gen<'a> {
     pub fn item(&mut self, item: &Item) -> String {
         let at = item.span().start();
         for attr in item.attrs() {
-            // `#[scans]` is a hint for Lina's loop-call lint (a fn that resumes a
+            // `@scans` is a hint for Lina's loop-call lint (a fn that resumes a
             // scan from a cursor); it has no runtime meaning, so it ejects to nothing.
             if !matches!(attr.name.lexeme.as_str(), "ts" | "svelte" | "effects" | "scans") {
                 return self.refuse(
@@ -412,7 +412,7 @@ impl<'a> Gen<'a> {
             ItemKind::Use(Use::Host(_)) => return String::new(),
             ItemKind::Use(_) => self.refuse(at, "use", "only sibling `use \"name\";` files are supported"),
             ItemKind::Pact(_) => self.refuse(at, "pact", "pacts are outside the subset"),
-            ItemKind::Tests(_) => self.refuse(at, "`#[tests]` list", "write `check` lines"),
+            ItemKind::Tests(_) => self.refuse(at, "`@tests` list", "write `check` lines"),
             ItemKind::Poison(_) => self.refuse(at, "item", "it did not parse"),
         };
         if body.is_empty() {
@@ -422,7 +422,7 @@ impl<'a> Gen<'a> {
     }
 
     fn impl_refusal(&mut self, _imp: &Impl, at: usize) -> String {
-        self.refuse(at, "impl block", "add `#[ts(class)]` on the struct to emit a class, or write a top-level fn")
+        self.refuse(at, "impl block", "add `@ts(class)` on the struct to emit a class, or write a top-level fn")
     }
 
     fn type_alias_item(&mut self, ta: &TypeAlias, at: usize) -> String {
@@ -524,7 +524,7 @@ impl<'a> Gen<'a> {
         out.join("\n")
     }
 
-    /// Emit a `#[ts(class)]` or `#[svelte(store)]` struct + its `impl` methods as a TypeScript class.
+    /// Emit a `@ts(class)` or `@svelte(store)` struct + its `impl` methods as a TypeScript class.
     pub fn class_item(&mut self, s: &Struct, at: usize, is_svelte_store: bool) -> String {
         let _ = at;
         let tparams = self.push_type_params(&s.type_params);
@@ -545,7 +545,7 @@ impl<'a> Gen<'a> {
             .unwrap_or_default();
         let mut out = vec![format!("{exp}class {}{tparams}{ext} {{", s.name.lexeme)];
 
-        // Collect field initializers and static markers from `#[ts(field_init, "name")]` impl methods.
+        // Collect field initializers and static markers from `@ts(field_init, "name")` impl methods.
         let mut field_inits: BTreeMap<String, String> = BTreeMap::new();
         let mut static_fields: BTreeSet<String> = BTreeSet::new();
         if let Some(methods) = self.decls.impls.get(&s.name.lexeme) {
@@ -731,7 +731,7 @@ impl<'a> Gen<'a> {
         [vec![head], indent(body), vec!["}".into()]].concat().join("\n")
     }
 
-    /// An enum is either a string union (when marked `#[ts(string_union, ...)]`
+    /// An enum is either a string union (when marked `@ts(string_union, ...)`
     /// and payload-free) or a union of tagged objects `{ tag: 'Variant', ... }`.
     fn enum_item(&mut self, e: &Enum, attrs: &[parse::Attribute], at: usize) -> String {
         let tparams = self.push_type_params(&e.type_params);
@@ -1382,7 +1382,7 @@ impl<'a> Gen<'a> {
                     && !self.decls.mutable_consts.contains(&id.lexeme)
                     && !(self.closure_depth > 0 && self.has_enclosing_let(&id.lexeme))
                 {
-                    return vec![self.refuse(at, format!("assignment to `{}`", id.lexeme), "only local variables or `#[ts(mutable)]` consts can be reassigned")];
+                    return vec![self.refuse(at, format!("assignment to `{}`", id.lexeme), "only local variables or `@ts(mutable)` consts can be reassigned")];
                 }
                 names::camel(&id.lexeme)
             }
@@ -1894,7 +1894,7 @@ impl<'a> Gen<'a> {
                     let why = "neither side is proven to be a number, a str, a bool or null, and TypeScript `===` compares objects by identity";
                     return (self.refuse(at, format!("`{}`", eq.op), why), P_EQUALITY);
                 }
-                // Trap A: a nullish value may be `undefined` (an omitted `#[ts(optional)]` field,
+                // Trap A: a nullish value may be `undefined` (an omitted `@ts(optional)` field,
                 // a missing key), and `undefined === null` is false. Against `null`, or between two
                 // nullish values, the loose test treats both alike, as Lina's `null` does.
                 // r[impl lina.eq.null]
@@ -3840,7 +3840,7 @@ impl<'a> Gen<'a> {
     }
 
     /// `E::parse(s)`: the variant whose text is `s`, else `null`. A
-    /// string-union enum's text is its value (`#[ts(string_union, style)]`);
+    /// string-union enum's text is its value (`@ts(string_union, style)`);
     /// a tagged enum's is the variant's name as written, as in the VM.
     fn enum_parse(&mut self, en: &str, arg: &Expr) -> Option<String> {
         let variants = self.unit_variants(en, "parse")?;
@@ -4037,7 +4037,7 @@ impl<'a> Gen<'a> {
                 if self.current_class.is_some() {
                     ("this".into(), P_PRIMARY)
                 } else {
-                    (self.refuse(at, "self", "methods require a `#[ts(class)]` or `#[svelte(store)]` struct"), P_PRIMARY)
+                    (self.refuse(at, "self", "methods require a `@ts(class)` or `@svelte(store)` struct"), P_PRIMARY)
                 }
             }
         }

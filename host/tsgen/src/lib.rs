@@ -66,7 +66,7 @@ pub(crate) struct ImportedSym {
     pub is_namespace: bool,
 }
 
-/// What the file (and its `use`d siblings / `#[ts(import, ...)]` stubs) declares.
+/// What the file (and its `use`d siblings / `@ts(import, ...)` stubs) declares.
 #[derive(Default)]
 pub(crate) struct Decls {
     pub structs: BTreeMap<String, Struct>,
@@ -76,37 +76,37 @@ pub(crate) struct Decls {
     pub consts: BTreeMap<String, Const>,
     /// `impl Target { fn ... }` methods attached to a local struct (with per-method flags).
     pub impls: BTreeMap<String, Vec<(Function, BTreeSet<String>)>>,
-    /// Structs marked `#[ts(class)]` or `#[svelte(store)]` that eject as ES classes.
+    /// Structs marked `@ts(class)` or `@svelte(store)` that eject as ES classes.
     pub classes: BTreeSet<String>,
-    /// Class superclass from `#[ts(extends, "Base")]`.
+    /// Class superclass from `@ts(extends, "Base")`.
     pub class_extends: BTreeMap<String, String>,
-    /// Functions marked `#[ts(async)]` that eject as `async function ...: Promise<T>`.
+    /// Functions marked `@ts(async)` that eject as `async function ...: Promise<T>`.
     pub async_fns: BTreeSet<String>,
-    /// Functions marked `#[ts(init)]` whose body statements emit directly at top level.
+    /// Functions marked `@ts(init)` whose body statements emit directly at top level.
     pub init_fns: BTreeSet<String>,
-    /// Top-level bindings marked `#[ts(mutable)]` (emit `let` instead of `const`).
+    /// Top-level bindings marked `@ts(mutable)` (emit `let` instead of `const`).
     pub mutable_consts: BTreeSet<String>,
-    /// Ambient JS globals declared with `#[ts(global)]` or `#[ts(global, "jsName")]` (no emit, no import).
+    /// Ambient JS globals declared with `@ts(global)` or `@ts(global, "jsName")` (no emit, no import).
     pub globals: BTreeMap<String, String>,
     /// Imported or global structs declared with zero fields (opaque FFI types).
     pub extern_structs: BTreeSet<String>,
-    /// Items marked `#[ts(private)]` (emitted without `export`).
+    /// Items marked `@ts(private)` (emitted without `export`).
     pub private_names: BTreeSet<String>,
-    /// Payload-free enums marked `#[ts(string_union, ...)]` that eject to TS string unions.
+    /// Payload-free enums marked `@ts(string_union, ...)` that eject to TS string unions.
     pub string_enums: BTreeMap<String, names::CaseStyle>,
-    /// Tagged enums marked `#[ts(tag, "kind", snake_case)]` with custom discriminator field/casing.
+    /// Tagged enums marked `@ts(tag, "kind", snake_case)` with custom discriminator field/casing.
     pub tagged_enums: BTreeMap<String, (String, names::CaseStyle)>,
-    /// Struct fields marked optional via `#[ts(optional, field1, field2)]` on the struct.
+    /// Struct fields marked optional via `@ts(optional, field1, field2)` on the struct.
     pub optional_fields: BTreeMap<String, BTreeSet<String>>,
-    /// Struct fields renamed for TS output via `#[ts(rename, nina_name, "tsName")]`.
+    /// Struct fields renamed for TS output via `@ts(rename, nina_name, "tsName")`.
     pub renamed_fields: BTreeMap<String, BTreeMap<String, String>>,
-    /// Type aliases with an exact TS type body via `#[ts(raw_type, "...")]`.
+    /// Type aliases with an exact TS type body via `@ts(raw_type, "...")`.
     pub raw_types: BTreeMap<String, String>,
-    /// Functions with an exact TS return type (e.g., type predicates `x is Foo`) via `#[ts(ret_raw, "...")]`.
+    /// Functions with an exact TS return type (e.g., type predicates `x is Foo`) via `@ts(ret_raw, "...")`.
     pub raw_returns: BTreeMap<String, String>,
     /// Names declared locally in this file (not imported).
     pub local_names: BTreeSet<String>,
-    /// Symbols imported from sibling `.mimas` files or `#[ts(import, "...")]`.
+    /// Symbols imported from sibling `.mimas` files or `@ts(import, "...")`.
     pub imported: BTreeMap<String, ImportedSym>,
     /// `use "kit" as k;`: the alias `k` and the `kit.gen.ts` module it names.
     /// The kit's items sit in the tables above as `k::name`.
@@ -148,7 +148,7 @@ impl Decls {
     }
 }
 
-/// Parse `#[ts(string_union)]` or `#[ts(string_union, snake_case)]` on an enum.
+/// Parse `@ts(string_union)` or `@ts(string_union, snake_case)` on an enum.
 pub(crate) fn string_union_style(attrs: &[Attribute]) -> Option<names::CaseStyle> {
     for attr in attrs {
         if attr.name.lexeme == "ts" && attr.args.first().map(String::as_str) == Some("string_union") {
@@ -163,7 +163,7 @@ pub(crate) fn string_union_style(attrs: &[Attribute]) -> Option<names::CaseStyle
     None
 }
 
-/// Parse `#[ts(tag, "kind")]` or `#[ts(tag, "kind", snake_case)]` on an enum.
+/// Parse `@ts(tag, "kind")` or `@ts(tag, "kind", snake_case)` on an enum.
 pub(crate) fn tag_style(attrs: &[Attribute]) -> Option<(String, names::CaseStyle)> {
     for attr in attrs {
         if attr.name.lexeme == "ts" && attr.args.first().map(String::as_str) == Some("tag") {
@@ -179,8 +179,8 @@ pub(crate) fn tag_style(attrs: &[Attribute]) -> Option<(String, names::CaseStyle
     None
 }
 
-/// Parse `#[ts(import, "./path")]`, `#[ts(import, "./path", "tsName")]`,
-/// `#[ts(default_import, "./Child.svelte")]`, or `#[ts(ns_import, "three")]`.
+/// Parse `@ts(import, "./path")`, `@ts(import, "./path", "tsName")`,
+/// `@ts(default_import, "./Child.svelte")`, or `@ts(ns_import, "three")`.
 /// Returns `(spec, alias, is_default, is_namespace)`.
 pub(crate) fn ts_import_attr(attrs: &[Attribute]) -> Option<(String, Option<String>, bool, bool)> {
     for attr in attrs {
@@ -208,7 +208,7 @@ pub(crate) fn ts_import_attr(attrs: &[Attribute]) -> Option<(String, Option<Stri
     None
 }
 
-/// Parse `#[ts(optional, f1, f2)]` on a struct.
+/// Parse `@ts(optional, f1, f2)` on a struct.
 pub(crate) fn ts_optional_fields(attrs: &[Attribute]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for attr in attrs {
@@ -225,7 +225,7 @@ pub(crate) fn ts_has_flag(attrs: &[Attribute], flag: &str) -> bool {
     attrs.iter().any(|a| a.name.lexeme == "ts" && a.args.first().map(String::as_str) == Some(flag))
 }
 
-/// Parse `#[ts(global)]` or `#[ts(global, "jsName")]`.
+/// Parse `@ts(global)` or `@ts(global, "jsName")`.
 pub(crate) fn ts_global_attr(attrs: &[Attribute]) -> Option<Option<String>> {
     for attr in attrs {
         if attr.name.lexeme == "ts" && attr.args.first().map(String::as_str) == Some("global") {
@@ -235,7 +235,7 @@ pub(crate) fn ts_global_attr(attrs: &[Attribute]) -> Option<Option<String>> {
     None
 }
 
-/// Parse `#[ts(reexport, "./spec")]` or `#[ts(reexport, "./spec", "a, b")]`.
+/// Parse `@ts(reexport, "./spec")` or `@ts(reexport, "./spec", "a, b")`.
 pub(crate) fn ts_reexport_attr(attrs: &[Attribute]) -> Option<(String, Option<String>)> {
     for attr in attrs {
         if attr.name.lexeme == "ts" && attr.args.first().map(String::as_str) == Some("reexport") {
@@ -247,7 +247,7 @@ pub(crate) fn ts_reexport_attr(attrs: &[Attribute]) -> Option<(String, Option<St
     None
 }
 
-/// Parse `#[ts(rename, nina_name, "tsName")]` on a struct (may appear multiple times).
+/// Parse `@ts(rename, nina_name, "tsName")` on a struct (may appear multiple times).
 pub(crate) fn ts_renamed_fields(attrs: &[Attribute]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for attr in attrs {
@@ -260,7 +260,7 @@ pub(crate) fn ts_renamed_fields(attrs: &[Attribute]) -> BTreeMap<String, String>
     out
 }
 
-/// Parse `#[ts(field_init, "fieldName")]` on an `impl` method.
+/// Parse `@ts(field_init, "fieldName")` on an `impl` method.
 pub(crate) fn ts_field_init_attr(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
         if attr.name.lexeme == "ts" && attr.args.first().map(String::as_str) == Some("field_init") {
@@ -270,7 +270,7 @@ pub(crate) fn ts_field_init_attr(attrs: &[Attribute]) -> Option<String> {
     None
 }
 
-/// Parse `#[ts(raw_type, "...")]` on a type alias.
+/// Parse `@ts(raw_type, "...")` on a type alias.
 pub(crate) fn ts_raw_type_attr(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
         if attr.name.lexeme == "ts" && attr.args.first().map(String::as_str) == Some("raw_type") {
@@ -280,7 +280,7 @@ pub(crate) fn ts_raw_type_attr(attrs: &[Attribute]) -> Option<String> {
     None
 }
 
-/// Parse `#[ts(ret_raw, "...")]` on a function (e.g. TS type predicates `x is Foo`).
+/// Parse `@ts(ret_raw, "...")` on a function (e.g. TS type predicates `x is Foo`).
 pub(crate) fn ts_ret_raw_attr(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
         if attr.name.lexeme == "ts" && attr.args.first().map(String::as_str) == Some("ret_raw") {
@@ -290,7 +290,7 @@ pub(crate) fn ts_ret_raw_attr(attrs: &[Attribute]) -> Option<String> {
     None
 }
 
-/// Parse `#[ts(extends, "Base")]`.
+/// Parse `@ts(extends, "Base")`.
 pub(crate) fn ts_extends_attr(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
         if attr.name.lexeme == "ts" && attr.args.first().map(String::as_str) == Some("extends") {
@@ -300,7 +300,7 @@ pub(crate) fn ts_extends_attr(attrs: &[Attribute]) -> Option<String> {
     None
 }
 
-/// Parse `#[svelte(kind)]` attribute on an item.
+/// Parse `@svelte(kind)` attribute on an item.
 pub(crate) fn svelte_role(attrs: &[Attribute]) -> Option<&str> {
     for attr in attrs {
         if attr.name.lexeme == "svelte" {
@@ -441,7 +441,7 @@ fn js_globals_file(root: &Path, source: &str) -> Option<PathBuf> {
 }
 
 thread_local! {
-    /// The parsed `#[ts(global)]` items of the last `JS_GLOBALS` file read.
+    /// The parsed `@ts(global)` items of the last `JS_GLOBALS` file read.
     static JS_GLOBAL_ITEMS: RefCell<Option<(PathBuf, Rc<Vec<Item>>)>> = const { RefCell::new(None) };
 }
 
@@ -875,7 +875,7 @@ pub fn eject_in(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Vec<Re
 
 /// Eject a tests-only file (`host/web/checks/x.test.lina`) to one
 /// `node:test` file, written at `paths.module`. The file has no module
-/// of its own: its functions, fixtures, `#[ts(import, ..)]` imports and
+/// of its own: its functions, fixtures, `@ts(import, ..)` imports and
 /// checks all go into the tests file. Import specifiers are written
 /// relative to the tests file.
 pub fn eject_tests_in(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Vec<Refusal>> {

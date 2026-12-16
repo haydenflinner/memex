@@ -63,11 +63,9 @@ export function makeAdder(base: number): (a: number) => number {
 #[test]
 fn golden_async_promise_and_class_methods() {
     let src = r#"
-#[ts(import, "./rpc")]
-fn fetch_json(url: str) -> JsAny { null }
+fn fetch_json(url: str) -> JsAny @ts(import, "./rpc") { null }
 
-#[ts(class)]
-struct ApiClient {
+struct ApiClient @ts(class) {
     base_url: str,
 }
 
@@ -140,8 +138,7 @@ effect {
     };
 }
 
-#[svelte(snippet)]
-fn pill(text: str) -> Html {
+fn pill(text: str) -> Html @svelte(snippet) {
     html {
         <span class="pill">{text}</span>
     }
@@ -173,8 +170,7 @@ style {
 #[test]
 fn golden_svelte5_reactive_store() {
     let src = r#"
-#[svelte(store)]
-struct CounterStore {
+struct CounterStore @svelte(store) {
     value: int,
     label: str,
 }
@@ -317,8 +313,7 @@ export function bumpMeta(m: Meta): Meta {
 #[test]
 fn golden_switch_and_loops() {
     let src = r#"
-#[ts(string_union, snake_case)]
-enum Mode { Fast, Full, Off }
+enum Mode @ts(string_union, snake_case) { Fast, Full, Off }
 
 enum Cmd {
     Add(int),
