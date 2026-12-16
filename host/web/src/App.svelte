@@ -384,6 +384,10 @@
     }}
 />
 
+{#snippet popoverClose(dismiss: (event: MouseEvent) => void)}
+    <button class="popoverclose" type="button" aria-label="Close" title="Dismiss" onclick={dismiss}>×</button>
+{/snippet}
+
 <!-- A prose bake's screen-reader twin: headings and paragraphs, the
      words the bake shows (a11y.ts typstBlocks). -->
 {#snippet srText(src: string)}<div class="sronly">{#each typstBlocks(src) as b}{#if b.level}<div role="heading" aria-level={b.level}>{b.text}</div>{:else}<p>{b.text}</p>{/if}{/each}</div>{/snippet}
@@ -5201,8 +5205,9 @@
             <!-- The asks stack top-down — no per-dialog offsets to collide. -->
             <div class="askstack">
                 {#if acl.linkAsk}
-                    <div class="enginecrash readask" role="alertdialog" aria-label="open outside link">
+                    <div class="enginecrash readask linkask" role="alertdialog" aria-label="open outside link">
                         <span>“{acl.linkAsk.from}” wants to open <b class="linkask-url">{acl.linkAsk.url}</b></span>
+                        {@render popoverClose((e) => answerLink(e, false))}
                         <button onclick={(e) => answerLink(e, true)}>Open</button>
                         <button onclick={(e) => answerLink(e, false)}>Dismiss</button>
                     </div>
@@ -5235,11 +5240,14 @@
             </div>
         {/if}
         {#if gameLoad.active && !gameLoad.minimized}
-            <div class="loadpanel" class:loadfailed={gameLoad.compileDiagnostic !== null}>
+            <div class="loadpanel" class:loadfailed={!!gameLoad.error}>
                 <div role="status">
                     <div class="loadhead">
                         <div class="loadtitle">Opening {gameLoad.page}</div>
                         <div class="loadelapsed">{fmtLoadMs(gameLoad.elapsed)}</div>
+                        {#if gameLoad.error}
+                            {@render popoverClose(dismissGameLoad)}
+                        {/if}
                     </div>
                     <ol class="loadstages">
                         {#each gameLoad.stages as st (st.id)}

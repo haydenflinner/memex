@@ -12,7 +12,7 @@ const page = 'compile-error-demo';
 const src = 'use game;\n\nlet score: int = "ten";\n\ngame::yield_frame();';
 
 try {
-    const d = await Driver.launch({ headless: process.env.LIT_HEADED !== '1', args: chromeArgs });
+    const d = await Driver.launch({ pooled: false, headless: process.env.LIT_HEADED !== '1', args: chromeArgs });
     try {
         const viewport = (width, height, mobile = false) =>
             d.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
@@ -36,8 +36,8 @@ try {
         if (!before) {
             // The panel's error row can draw a frame before the full
             // report lands in ide.compileErrorFull; wait for the report.
-            await d.waitFor(`typeof __lit.compileErrorFull === 'string' && __lit.compileErrorFull.length > 0`, { timeout: 30000, label: 'full compile report' });
-            const raw = await d.eval('__lit.compileErrorFull');
+            await d.waitFor(`typeof __lit.compileError === 'string' && __lit.compileError.length > 0`, { timeout: 30000, label: 'full compile report' });
+            const raw = await d.eval('__lit.compileError');
             assert.match(raw, /mismatched types/);
             assert.match(raw, /<compile>:\d+:\d+/);
             assert.match(raw, /\n.*│.*let score/);

@@ -6,7 +6,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Keep canvas shortcuts from overriding native keys.) -->
-<section aria-label="Compilation failed" onkeydown={(e) => e.stopPropagation()} onkeyup={(e) => e.stopPropagation()}>
+<section aria-label="Compilation failed" onkeydown={(e) => { if (e.key !== 'Escape') e.stopPropagation(); }} onkeyup={(e) => e.stopPropagation()}>
     <h2>Compilation failed</h2>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users can focus the diagnostic to scroll it.) -->
     <pre tabindex="0" aria-label="Compiler diagnostic"><strong>{m.report.headline}</strong>{m.report.detail}</pre>
