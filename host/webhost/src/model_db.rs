@@ -30,6 +30,13 @@ impl ModelDb {
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
             .max_connections(if dialect == "sqlite" { 1 } else { 5 })
+            .after_connect(move |conn, _| Box::pin(async move { initialize(conn, dialect).await }))
+            .before_acquire(move |conn, _| {
+                Box::pin(async move {
+                    initialize(conn, dialect).await?;
+                    Ok(true)
+                })
+            })
             .connect(&url)
             .await
             .map_err(|e| e.to_string())?;
@@ -55,11 +62,18 @@ impl ModelDb {
             for arg in stmt.args {
                 q = match arg {
                     Value::String(s) => q.bind(s),
+                    Value::Number(n) if n.is_f64() => {
+                        q.bind(n.as_f64().ok_or("expected finite float")?)
+                    }
                     Value::Number(n) => q.bind(n.as_i64().ok_or("expected integer")?),
-                    _ => return Err("expected string or integer".into()),
+                    Value::Null => q.bind(Option::<String>::None),
+                    Value::Bool(b) => q.bind(b),
+                    _ => return Err("expected a scalar SQL parameter".into()),
                 };
             }
             if !read {
+                // r[impl orm.concurrent-votes]
+                // Count the rows changed by the atomic UPDATE in this transaction.
                 changed += q.execute(&mut *tx).await?.rows_affected();
                 continue;
             }
@@ -75,7 +89,18 @@ impl ModelDb {
                             "INTEGER" => json!(row.try_get::<i32, _>(i)?),
                             "SMALLINT" => json!(row.try_get::<i16, _>(i)?),
                             "BOOLEAN" => json!(row.try_get::<bool, _>(i)?),
-                            "DOUBLE" => json!(row.try_get::<f64, _>(i)?),
+                            "DOUBLE" => {
+                                let x = row.try_get::<f64, _>(i)?;
+                                if x.is_finite() {
+                                    json!(x)
+                                } else if x.is_nan() {
+                                    json!("NaN")
+                                } else if x.is_sign_negative() {
+                                    json!("-Infinity")
+                                } else {
+                                    json!("Infinity")
+                                }
+                            }
                             "REAL" => json!(row.try_get::<f32, _>(i)?),
                             _ => json!(row.try_get::<String, _>(i)?),
                         }
@@ -88,6 +113,25 @@ impl ModelDb {
         tx.commit().await?;
         Ok(json!({"ok":true,"rows":rows,"changed":changed}))
     }
+}
+
+// r[impl orm.native-types]
+async fn initialize(conn: &mut sqlx::AnyConnection, dialect: &str) -> sqlx::Result<()> {
+    match dialect {
+        "mysql" => {
+            sqlx::query("SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("SET SESSION time_zone = '+00:00', SESSION sql_mode = IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode,''), 'STRICT_TRANS_TABLES'))").execute(conn).await?;
+        }
+        "sqlite" => {
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(conn)
+                .await?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 // r[impl orm.history]
