@@ -502,7 +502,7 @@
       }
     }, { passive: true });
 
-    // Leave the still on screen until Play, an edit or a preset change.
+    // Keep the still until the first interaction.
     var gl = null;
     var vertShader = null;
     var program = null;
@@ -627,6 +627,7 @@
     }
 
     function updateToggleUi() {
+      root.toggleAttribute('data-playing', playing);
       if (!toggleBtn) return;
       toggleBtn.setAttribute('aria-pressed', playing ? 'true' : 'false');
       toggleBtn.textContent = playing ? 'Pause' : 'Play';
@@ -678,16 +679,50 @@
     }
 
     function ensureLoop() {
-      if ((!inView || document.hidden) && rafId) {
+      var visible = inView && !document.hidden;
+      root.toggleAttribute('data-pulse', visible && !playing);
+      if ((!playing || !visible) && rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
-      if (playing && inView && !document.hidden && !rafId) {
+      if (playing && visible && !rafId) {
         lastFrameMs = 0;
+        fpsFrames = 0;
+        fpsLastMs = performance.now();
         rafId = requestAnimationFrame(tick);
       }
     }
 
+    function start() {
+      if (playing) return;
+      // A preset or reset click may already have queued a compile.
+      if (compileTimer || !program) {
+        clearTimeout(compileTimer);
+        compileTimer = 0;
+        if (!compileBody(textarea.value)) return;
+      }
+      playing = true;
+      if (fpsEl) fpsEl.textContent = 'live';
+      updateToggleUi();
+      ensureLoop();
+    }
+
+    root.addEventListener('click', function (event) {
+      if (event.target.closest('a')) return;
+      if (!playing) {
+        start();
+        if (playing && toggleBtn && event.target.closest('.lsc-play')) {
+          toggleBtn.focus({ preventScroll: true });
+        }
+      } else if (event.target.closest('[data-shader-toggle]')) {
+        playing = false;
+        if (fpsEl) fpsEl.textContent = 'paused';
+        updateToggleUi();
+        ensureLoop();
+      }
+    });
+
+    textarea.addEventListener('focus', start);
     textarea.addEventListener('input', function () {
       syncHighlight();
       updateAttribution('Custom edit derived from', '.');
@@ -700,26 +735,8 @@
         compileTimer = 0;
         compileBody(textarea.value);
       }, 90);
+      start();
     });
-
-    if (toggleBtn) {
-      toggleBtn.addEventListener('click', function () {
-        if (compileTimer) {
-          clearTimeout(compileTimer);
-          compileTimer = 0;
-          if (!compileBody(textarea.value)) return;
-        } else if (!program && !compileBody(textarea.value)) return;
-        playing = !playing;
-        updateToggleUi();
-        if (playing) {
-          ensureLoop();
-        } else {
-          if (rafId) cancelAnimationFrame(rafId);
-          rafId = 0;
-          if (fpsEl) fpsEl.textContent = 'paused';
-        }
-      });
-    }
 
     if (resetBtn) {
       resetBtn.addEventListener('click', function () {
@@ -765,6 +782,7 @@
     });
 
     updateToggleUi();
+    ensureLoop();
 
     // Expose lightweight handle for verification and external tweaks
     root.__shaderDemo = {
