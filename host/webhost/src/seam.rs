@@ -3292,7 +3292,11 @@ async fn dispatch_v2_request(
         let req_payload = serde_json::json!({
             "dialect": state.model_db.as_ref().map(|db| db.dialect),
             "now": unix_ms() / 1000,
-            "model_edit": crate::model_db::can_edit(form_map.get("keycard").or_else(|| session.data.get("model_key")).map(String::as_str).unwrap_or(""), unix_ms() as u64),
+            "model_edit": crate::model_db::can_edit(
+                state.engine.model_scope.as_deref(),
+                form_map.get("keycard").or_else(|| session.data.get("model_key")).map(String::as_str).unwrap_or(""),
+                unix_ms() as u64,
+            ),
             "method": method,
             "path": path,
             "query": query,

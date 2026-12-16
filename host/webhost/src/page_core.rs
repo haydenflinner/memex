@@ -157,6 +157,7 @@ enum Cmd {
 #[derive(Clone)]
 pub struct PageEngine {
     tx: mpsc::Sender<Cmd>,
+    pub(crate) model_scope: Option<String>,
 }
 
 impl std::fmt::Debug for PageEngine {
@@ -248,7 +249,15 @@ impl PageEngine {
             .recv()
             .map_err(|_| "webhost VM thread exited during init".to_owned())??;
 
-        Ok(Self { tx: cmd_tx })
+        // r[impl orm.model-scope]
+        // Only deployment configuration can select the page protected by a keycard.
+        let model_scope = std::env::var("MEMEX_MODEL_SCOPE").ok().filter(|scope| {
+            scope.contains('/') && scope.split('/').all(|part| {
+                !part.is_empty() && part != "." && part != ".."
+                    && part.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+            })
+        });
+        Ok(Self { tx: cmd_tx, model_scope })
     }
 
     /// Start an engine running the bundled `vannevar-site.mimas` dogfood page.
@@ -452,7 +461,8 @@ fn model_page(source: &str) -> Result<String, String> {
     let models = card(intro.split_once("\n```lina\n").ok_or("Missing Lina models")?.1)?;
     let app = card(rest)?;
     let orm = include_str!("../../web/lessons/orm-kit.lina").trim_start_matches("use \"./schema-kit\";");
-    Ok(format!("use \"schema-kit\";\n{orm}\n{models}\n{app}"))
+    let core = include_str!("../../web/lessons/orm-core.lina").trim_start_matches("use \"./orm-kit\";");
+    Ok(format!("use \"schema-kit\";\n{orm}\n{core}\n{models}\n{app}"))
 }
 
 /// Probe whether a function taking a single `str` argument is defined on `page`
