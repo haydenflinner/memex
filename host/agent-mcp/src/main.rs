@@ -81,6 +81,14 @@ async fn holder_line(port: u16) -> String {
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "sso") {
+        match literate_agent_mcp::sso::admin(&args[1..]) {
+            Ok(v) => println!("{v:#}"),
+            Err(e) => { eprintln!("SSO administration failed ({e})"); std::process::exit(1); }
+        }
+        return;
+    }
     let argv: Vec<String> = std::env::args().collect();
     if let Some(code) = usage_exit(&argv) {
         std::process::exit(code);

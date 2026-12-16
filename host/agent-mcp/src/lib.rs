@@ -8,6 +8,7 @@
 //! — 🖥️/console/mcp-rust.
 
 pub mod auth;
+pub mod sso;
 pub mod code_graph;
 pub mod http;
 pub mod inspect;
@@ -68,6 +69,14 @@ async fn handle(sock: tokio::net::TcpStream, bridge: Bridge, port: u16, auth: Au
     if req.method == "OPTIONS" {
         return http::write_json(&mut wr, 204, &Value::Null).await;
     }
+    if let Auth::Keyed { store } = &auth {
+        if req.path.starts_with("/sso/") || req.path.starts_with("/scim/v2/") {
+            let (code,value) = sso::handle(store,&req).await;
+            let mime = if req.path.starts_with("/scim/") {"application/scim+json"} else {"application/json"};
+            let body = if code == 204 { Vec::new() } else { serde_json::to_vec(&value)? };
+            return http::write_body(&mut wr, code, &body, mime).await;
+        }
+    }
     let b = &bridge;
     // The app's side of the bridge. A tab names its origin, and the gate
     // above already checked it. A local process that names no origin
@@ -78,9 +87,13 @@ async fn handle(sock: tokio::net::TcpStream, bridge: Bridge, port: u16, auth: Au
         (req.method.as_str(), req.path.as_str()),
         ("GET", "/agent/cmd") | ("POST", "/agent/res") | ("POST", "/agent/event")
     );
-    if tab_side && req.header("origin").is_none() {
-        if let Err(r) = auth.verify(req.key()) {
-            return refuse(&mut wr, &r).await;
+    if tab_side && (req.header("origin").is_none() || req.key().is_some()) {
+        match auth.verify(req.key()) {
+            Err(r) => return refuse(&mut wr, &r).await,
+            Ok(pass) if pass.sso => {
+                return http::write_json(&mut wr, 403, &http::err_json("a session cannot act as the tab")).await;
+            }
+            Ok(_) => {}
         }
     }
     match (req.method.as_str(), req.path.as_str()) {
@@ -196,6 +209,11 @@ async fn handle(sock: tokio::net::TcpStream, bridge: Bridge, port: u16, auth: Au
                 Err(r) => return refuse(&mut wr, &r).await,
             };
             let mut r = b.watch(after, ms, kinds, card).await;
+            if pass.sso {
+                if let Err(reason) = auth.verify(req.key()) {
+                    return refuse(&mut wr, &reason).await;
+                }
+            }
             if let Some(evs) = r.get_mut("events").and_then(Value::as_array_mut) {
                 evs.retain(|e| pass.sees_event(e));
             }
@@ -237,7 +255,7 @@ mod tests {
     }
 
     /// One request to a served bridge: `(status code, JSON body)`.
-    async fn call(port: u16, method: &str, path: &str, headers: &str, body: Option<&Value>) -> (u16, Value) {
+    pub(crate) async fn call(port: u16, method: &str, path: &str, headers: &str, body: Option<&Value>) -> (u16, Value) {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let body = body.map(|b| b.to_string()).unwrap_or_default();
         let req = format!(
@@ -255,7 +273,7 @@ mod tests {
 
     /// A stand-in for the app tab: answers every command with its own
     /// op and args, so a test sees exactly what crossed the gate.
-    fn echo_app(b: Bridge) {
+    pub(crate) fn echo_app(b: Bridge) {
         tokio::spawn(async move {
             loop {
                 let cmd = b.poll_cmd("test-tab", None).await;
