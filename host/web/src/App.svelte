@@ -1386,6 +1386,13 @@
             {#if app.cardsDoc}
             {#key app.cardsDoc}
             {#each app.dispCards as card (`${app.cardsDoc}:${card.id}`)}
+                {#snippet sourceEditor()}
+                    <!-- cmCard selects the language and extensions at mount. Keep
+                         the card and its toolbar when the editor changes kind. -->
+                    {#key card.kind}
+                        <div class="card-editor" class:formula={card.kind === "code"} class:emptyformula={card.kind === "code" && !card.text} use:cmCard={card.id}></div>
+                    {/key}
+                {/snippet}
                 {@const flowW = ui.flowRank && card.kind === 'prose'
                     ? Math.max(flowProseWrap(ui.flowColPx), rt.proseBmp[card.id]?.w ?? 0)
                     : (ui.flowFaces.get(card.id)?.w ?? card.w)}
@@ -2204,7 +2211,7 @@
                              it as an editable grid (DataGrid); `data("name")`
                              hands the frame to code and `from` clauses. -->
                         {#if srcView(card)}
-                            <div class="card-editor" use:cmCard={card.id}></div>
+                            {@render sourceEditor()}
                         {:else}
                             {@const pv = csvPreview(dataCsv(card.text))}
                             {@const remote = dataCardUrl(card.text) ?? zarrCardRef(card.text)}
@@ -2446,7 +2453,7 @@
                             <div class="chartcap" ondblclick={() => (rt.chartEditId = null)}>
                                 ◧ spec — <button class="chartdone" onclick={() => (rt.chartEditId = null)}>done</button>
                             </div>
-                            <div class="card-editor" use:cmCard={card.id}></div>
+                            {@render sourceEditor()}
                         {:else}
                             {@const scene = rt.chartScenes.get(card.id)}
                             {@const cd = cardDensity(card)}
@@ -2605,7 +2612,7 @@
                         {#await import('./ComicCard.svelte') then { default: ComicCard }}
                             {#if srcView(card)}
                                 <ComicCard card={card} bmp={rt.proseBmp[card.id]} error={rt.proseErr[card.id]} readMode={ui.readMode}>
-                                    <div class="card-editor" use:cmCard={card.id}></div>
+                                    {@render sourceEditor()}
                                 </ComicCard>
                             {:else}
                                 <ComicCard card={card} bmp={rt.proseBmp[card.id]} error={rt.proseErr[card.id]} readMode={ui.readMode} />
@@ -2931,7 +2938,7 @@
                             {/if}
                         </div>
                     {:else}
-                        <div class="card-editor" class:formula={card.kind === "code"} class:emptyformula={card.kind === "code" && !card.text} use:cmCard={card.id}></div>
+                        {@render sourceEditor()}
                     {/if}
                     {#if cmds.cardFaults[card.id]}
                         <!-- a handler on this card faulted (HC1 run model) -->
