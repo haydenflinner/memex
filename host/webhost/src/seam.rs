@@ -767,6 +767,7 @@ struct HostState {
     app_url: String,
     session_ttl_secs: u64,
     queue_lease_ms: u64,
+    clip_root: PathBuf,
     admin_secret: Option<String>,
     admin_revoked: std::collections::BTreeSet<String>,
 }
@@ -1016,6 +1017,7 @@ impl WebHost {
             app_url: app_url_for_state,
             session_ttl_secs: cfg.session_ttl_secs.max(1),
             queue_lease_ms: cfg.queue_lease_ms.max(50),
+            clip_root: storage_root.join("captures"),
             admin_secret: cfg.admin_keycard_secret.clone().filter(|s| !s.is_empty()),
             admin_revoked: cfg.admin_revoked.iter().cloned().collect(),
         };
@@ -2624,6 +2626,9 @@ async fn dispatch_request(MaybeWs(ws_upgrade): MaybeWs, request: Request) -> Res
     let client_ip = resolve_client_ip(&state, raw_peer_ip, &request);
     let is_https = is_request_https(&state, raw_peer_ip, &request);
 
+    if path == "/api/clip" || path.starts_with("/api/clip/") {
+        return clip::receive(&state, &request, &client_ip).await;
+    }
     if path == "/_admin" || path.starts_with("/_admin/") {
         return dispatch_admin_request(&state, &request, &method, &path, &query, &client_ip).await;
     }
@@ -5869,3 +5874,4 @@ async fn run_cron_task_in_scope(
     outcome.map(|_| ())
 }
 
+mod clip;

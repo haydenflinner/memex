@@ -9,6 +9,7 @@
         { id: 'full', label: 'Trusted agent — full access' },
         { id: 'sandbox', label: 'Agent sandbox' },
         { id: 'friends', label: 'Friends shelf' },
+        { id: 'clipper', label: 'Web Clipper (clips/*, Append-only)' },
         { id: 'dropbox', label: 'Homework / voicemail dropbox' },
         { id: 'sqlite', label: 'Mounted SQLite' },
     ];
