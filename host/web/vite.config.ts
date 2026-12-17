@@ -499,8 +499,7 @@ const pushProxy = {
     },
 };
 
-// `/evalgame/*` mounts the fennel-eval tree (EVALGAME_DIR, default the
-// vendored checkout at deps/fennel-eval) so the reference eval-world game
+// Set EVALGAME_DIR to a LittleJS root to serve /evalgame/*. The game
 // runs unmodified inside a `frame` card — its own realm with its own
 // LittleJS engine and Box2D instance, so it never collides with the
 // app's game canvas. Serving the repo root (not examples/game) keeps
@@ -525,7 +524,8 @@ const evalgameServe = {
     name: 'evalgame-serve',
     apply: 'serve' as const,
     configureServer(server: { middlewares: { use: Function } }) {
-        const root = resolve(process.env.EVALGAME_DIR ?? join(r('../..'), 'deps', 'fennel-eval', 'LittleJS'));
+        if (!process.env.EVALGAME_DIR) return;
+        const root = resolve(process.env.EVALGAME_DIR);
         server.middlewares.use((req: any, res: any, next: Function) => {
             const url = (req.url ?? '').split('?')[0];
             if (!url.startsWith('/evalgame/')) return next();

@@ -16,7 +16,7 @@
 #
 #  2. No sibling checkouts: the former external path deps are pinned
 #     submodules under `deps/` (`kurbo`, `nushell`, `rust-handwriting`,
-#     `oar-ocr`, `fennel-eval`), so a fresh worktree resolves cargo and
+#     `oar-ocr`), so a fresh worktree resolves cargo and
 #     vite paths inside its own checkout.
 #
 #  3. The generated wasm packages vite imports (`*/pkg` dirs — wasm-pack
@@ -227,11 +227,9 @@ fi
 # (.typ/.memex, including #r("id") requirement ids and #gl/#term vocab);
 # uctags auto-loads them from the worktree root. Runs after submodule
 # checkout so --recurse-submodules sees the vendored sources. .json is
-# excluded: its parser tags every key of every package-lock. The evalgame
-# import is excluded too: it is a served reference tree full of saved web
-# bundles, not source the host links against, and it dominates the scan.
+# excluded: its parser tags every key of every package-lock.
 if command -v ctags >/dev/null 2>&1; then
-    git ls-files --recurse-submodules | grep -v '\.json$' | grep -v '^deps/fennel-eval/' |
+    git ls-files --recurse-submodules | grep -v '\.json$' |
         ctags -L - -f tags --extras=+F &&
         echo "tags: $(grep -vc '^!' tags) entries"
 else

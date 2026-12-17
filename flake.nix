@@ -428,7 +428,7 @@ if os.path.exists(host_toml):
     foreign = ["lina", "loro", "vortex", "gpui-kit", "deps",
                "host/racer", "host/voice",
                "host/rayon-shim", "host/rayon-core-shim",
-               "deps/rust-handwriting", "deps/oar-ocr", "deps/fennel-eval"]
+               "deps/rust-handwriting", "deps/oar-ocr"]
     out = []
     in_exclude = False
     for line in lines:
