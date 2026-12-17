@@ -20,7 +20,7 @@ pub struct WidgetField {
     /// The form field name; `""` on a scalar widget (its name is line 1).
     pub name: String,
     pub kind: String,
-    /// The raw text after `=`, unquoted.
+    /// The text after `=`, unquoted. Concurrent identical ticks count once.
     pub value: String,
     /// dropdown/radio/multi's `[a, b, c]`.
     pub options: Vec<String>,
@@ -150,10 +150,24 @@ fn parse_field(s: &str, name: &str, line: usize) -> Option<WidgetField> {
             rest = r.trim_start();
         }
     }
-    let value = match rest.find('=') {
+    let mut value = match rest.find('=') {
         Some(i) => unquote(rest[i + 1..].trim()).to_string(),
         None => String::new(),
     };
+    // A narrow splice from false to true keeps the final 'e'. Concurrent
+    // peers each insert "tru" before it. Decode that shared intent here so
+    // the checkbox, submitted form and compiled binding agree. Leave the
+    // source intact so future splices still use the document's offsets.
+    if kind == "check" {
+        if let Some(stem) = value.strip_suffix('e') {
+            for part in ["tru", "fals"] {
+                if stem.len() > part.len() && stem.trim_start_matches(part).is_empty() {
+                    value = format!("{part}e");
+                    break;
+                }
+            }
+        }
+    }
     Some(WidgetField { name: name.to_string(), kind, value, options, required, min, max, step, line })
 }
 

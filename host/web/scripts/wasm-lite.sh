@@ -23,7 +23,7 @@ BG="$BG_CACHE/wasm-bindgen-cargo-install-$BG_VER/wasm-bindgen"
 SRC_DIGEST="$(node ../web/scripts/wasm-stamp.mjs --digest)"
 if [ "$1" = "dev" ]; then
     if [ -n "$LIT_WASM_NAMES" ]; then
-        cargo build --target wasm32-unknown-unknown -p literate-wasm --no-default-features --profile devwasm
+        cargo build --locked --target wasm32-unknown-unknown -p literate-wasm --no-default-features --profile devwasm
         "$BG" --target web --debug --out-dir pkg-lite --out-name literate_wasm \
             ../target/wasm32-unknown-unknown/devwasm/literate_wasm.wasm
         gzip -9kf pkg-lite/*.wasm
@@ -33,7 +33,7 @@ if [ "$1" = "dev" ]; then
         echo "*** Rebuild 'npm run wasm:lite' before perf-sensitive testing." >&2
         exit 0
     fi
-    cargo build --target wasm32-unknown-unknown -p literate-wasm --no-default-features --profile fastwasm
+    cargo build --locked --target wasm32-unknown-unknown -p literate-wasm --no-default-features --profile fastwasm
     "$BG" --target web --remove-name-section --out-dir pkg-lite --out-name literate_wasm \
         ../target/wasm32-unknown-unknown/fastwasm/literate_wasm.wasm
     gzip -9kf pkg-lite/*.wasm
@@ -42,7 +42,7 @@ if [ "$1" = "dev" ]; then
     echo "*** pkg-lite is a fastwasm build (opt-level=2, no LTO) — 'npm run wasm:lite' for shipping." >&2
     exit 0
 fi
-cargo build --profile wasm-lite --target wasm32-unknown-unknown -p literate-wasm --no-default-features
+cargo build --locked --profile wasm-lite --target wasm32-unknown-unknown -p literate-wasm --no-default-features
 "$BG" --target web --out-dir pkg-lite --out-name literate_wasm \
     ../target/wasm32-unknown-unknown/wasm-lite/literate_wasm.wasm
 # wasm-pack caches a wasm-opt; reuse it when present (-Oz pairs with wasm-lite).

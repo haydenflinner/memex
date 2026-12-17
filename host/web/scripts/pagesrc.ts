@@ -47,9 +47,13 @@ export async function warmedResolver(extraDirs: string[], seed: string, forger: 
 export const ownSource = (cells: ChapterCell[]) =>
     cells.filter((c) => c.kind === 'code').map((c) => c.text).join('\n\n');
 
-export function pageSource(litPath: string): string {
+// `extra` is code the caller adds after the page's own cards, as a card at
+// the end would be. It sees what the page sees, also the lets of a used
+// page that it reads.
+export function pageSource(litPath: string, extra = ''): string {
     const cells = parseChapter(readFileSync(litPath, 'utf8'));
     // siblings resolve before the kit dirs, a chapter's `use "x"` most
     // likely means the `.memex`/`.lina` sitting next to it
-    return assembleSource(cells, ownSource(cells), litResolver([dirname(litPath)])).src;
+    const own = extra ? `${ownSource(cells)}\n\n${extra}` : ownSource(cells);
+    return assembleSource(cells, own, litResolver([dirname(litPath)])).src;
 }

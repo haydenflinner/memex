@@ -205,7 +205,22 @@ try {
     check('sum(qty) by city matches the formulas', JSON.stringify(groups) === JSON.stringify(wantGroups), `${JSON.stringify(groups)} vs ${JSON.stringify(wantGroups)}`);
     // a new question, typed
     const q3 = 'mean(price) where city == Oslo';
-    await d.clickEl(`${grid} .sgaskin`);
+    // The answers make the card taller than the window (the group table has
+    // a row per city), so pan down until the ask box is in view, as a
+    // person would. The card is 620 px wide on the page, which gives the zoom.
+    await ev(`(() => {
+        const i = document.querySelector('${grid} .sgaskin').getBoundingClientRect();
+        const zoom = document.querySelector('${card}').getBoundingClientRect().width / 620;
+        const over = i.bottom + 40 - innerHeight;
+        if (over > 0) __lit.centerOn(430, 420 + over / zoom);
+        return 1;
+    })()`);
+    await d.frames(2);
+    await d.clickEl(`${grid} .sgaskin`).catch(async (e) => {
+        // say where the box is: off the window, or under something
+        const at = await ev(`JSON.stringify((() => { const r = (el) => { const b = el?.getBoundingClientRect(); return b && [Math.round(b.left), Math.round(b.top), Math.round(b.width), Math.round(b.height)]; }; const i = document.querySelector('${grid} .sgaskin'); return { input: r(i), card: r(i?.closest('.card')), view: [innerWidth, innerHeight] }; })())`).catch(() => '?');
+        throw new Error(`${e.message}; ${at}`);
+    });
     await d.typeKeys(q3, { cps: 80 });
     const tq = Date.now();
     await d.key('Enter');

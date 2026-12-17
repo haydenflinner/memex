@@ -202,6 +202,8 @@ try {
     ok('hang-up reaches the other side', true);
 
     // Group call: A opens the room, B joins, both count 2.
+    // Answering a direct call closes the owner's controls.
+    await A.clickEl('[data-testid="operator0-owner-toggle"]');
     await A.clickEl('[data-mode-opt="live_group"]');
     await B.waitFor(`document.querySelector('[data-testid="operator0-presence-pill"]')?.textContent?.includes('Group Call')`, { timeout: 15000, label: 'B sees #42 Group Call' });
     await A.clickEl('[data-testid="operator0-owner-join-group"]');

@@ -171,3 +171,7 @@
         </div>
     {/if}
 </div>
+
+<style>
+    @import './app/styles/cards-flip.css';
+</style>

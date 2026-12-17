@@ -53,21 +53,23 @@ function widgets(state: EditorState): { from: number; w: BakedWidget }[] {
     return out;
 }
 
-// The dsa-live-list page: type above `/// Part 2` and the Part 2 widget
-// the field makes afterwards equals the one it made before.
+// The dsa-live-list page: type above the reversal doc comment, and the
+// widget the field makes afterwards equals the one it made before.
 {
     const src = readFileSync(new URL('../lessons/dsa-live-list.lina', import.meta.url), 'utf8');
-    const line19 = src.split('\n').findIndex((l) => l.startsWith('/// Part 2'));
-    check('the lesson still has its `/// Part 2` doc comment', line19 >= 0);
+    const lines = src.split('\n');
+    const docLine = lines.findIndex((l) => l.startsWith('/// The classic three-pointer'));
+    const codeLine = lines.findIndex((l) => l.startsWith('fn push_front('));
+    check('the lesson has code above its reversal doc comment', codeLine >= 0 && docLine > codeLine, `${codeLine} ${docLine}`);
     // `///` comments bake through commentTypst on the Lina syntax tree.
     const state0 = EditorState.create({ doc: src, extensions: [mimas, commentTypst(bake)], selection: { anchor: src.length } });
-    const before = widgets(state0).find((x) => x.w.text.includes('Part 2'));
-    check('the field bakes the Part 2 doc comment', !!before, JSON.stringify(widgets(state0).map((x) => x.w.text.slice(0, 20))));
-    const at = state0.doc.line(15).to; // `push_front(l, 3);`
+    const before = widgets(state0).find((x) => x.w.text.includes('three-pointer'));
+    check('the field bakes the reversal doc comment', !!before, JSON.stringify(widgets(state0).map((x) => x.w.text.slice(0, 20))));
+    const at = state0.doc.line(codeLine + 1).to; // the `fn push_front(` line
     const state1 = state0.update({ changes: { from: at, insert: ' // typed above' } }).state;
-    const after = widgets(state1).find((x) => x.w.text.includes('Part 2'));
-    check('the Part 2 widget moved by the typed length', !!before && !!after && after.from === before.from + ' // typed above'.length, `${before?.from} -> ${after?.from}`);
-    check('the moved Part 2 widget equals the old one, so its canvas stays', !!before && !!after && after.w.eq(before.w));
+    const after = widgets(state1).find((x) => x.w.text.includes('three-pointer'));
+    check('the reversal widget moved by the typed length', !!before && !!after && after.from === before.from + ' // typed above'.length, `${before?.from} -> ${after?.from}`);
+    check('the moved reversal widget equals the old one, so its canvas stays', !!before && !!after && after.w.eq(before.w));
 }
 
 if (failed) {

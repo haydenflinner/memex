@@ -2549,6 +2549,11 @@
         }
         .op0-top {
             padding: 12px 14px;
+            /* The keypad is taller than a phone screen: keep "Open Memex"
+               in reach while the person scrolls to a key. */
+            position: sticky;
+            top: 0;
+            z-index: 3;
         }
         .op0-mode-grid {
             grid-template-columns: 1fr;

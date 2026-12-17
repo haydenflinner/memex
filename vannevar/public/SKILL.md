@@ -157,13 +157,13 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | `std::process` | `io` | `opts_new, opts_cwd, opts_env, opts_detached, opts_stdin, opts_stdout, opts_stderr, run [io], output [io], output_bytes [io], run_attached [io], spawn [io], poll_events [io], child_pid [io], child_kill [io], child_try_wait [io], child_wait [io], child_write_stdin [io], child_close_stdin [io], child_write_stdin_bytes [io], child_read_stdout_bytes [io], child_read_stderr_bytes [io], kill_pid [io], pid_alive [io]` |
 | `std::proto` | `pure` | `decode_wire, decode_wire_hex, decode_packed_varints` |
 | `std::regex` | `pure` | `new, re_is_match, re_find, re_find_all, re_captures, re_captures_all, re_replace, re_replace_all, re_split, re_source, is_match, find, find_all, captures, captures_all, replace_all, split` |
-| `std::sys` | `io` | `arg [io], args [io], env [io], envs [io], exit [io], stdin [io], pid [io], os, eprint [io], trap_signals [io], file` |
+| `std::sys` | `io` | `arg [io], args [io], env [io], envs [io], exit [io], stdin [io], stdin_lines [io], pid [io], os, eprint [io], trap_signals [io], file` |
 | `template` | `pure` | `of, hole, render, strings, holes, exprs, values, len, is_plain, hole_render` |
 | `std::tensor` | `pure` | `tensor, zeros, ones, full, randn, eye, arange, iota, cat, stack, shape, rank, numel, reshape, t, swap_dims, permute, unsqueeze, squeeze, flatten, matmul, dot, sum, mean, sum_dim, mean_dim, max, min, argmax, relu, sigmoid, gelu, tanh, exp, log, sqrt, abs, neg, sin, cos, powf, softmax, log_softmax, slice, select, rows, unfold, argsort, topk, mask_fill, mask_where, nonzero, all, any, inf, sup, cumsum, cumprod, reverse, repeat, expand, sort, floor, ceil, round, sign, erf, to_list, item, differentiate, diff, grad_mag, laplacian, div, fft, ifft, spectrum, kron, outer, product, prod_dim` |
 | `std::time` | `io` | `now_ms [io], sleep_ms [io], utc_iso [io]` |
 | `std::ws` | `net` | `connect [net], send_text [net], send_binary [net], recv [net], close [net], is_open [net], listen [net], accept [net], unlisten [net]` |
 
-## 4. Formal Specification Rule Index (1398 `#r(...)` Rules Auto-Extracted)
+## 4. Formal Specification Rule Index (1405 `#r(...)` Rules Auto-Extracted)
 
 Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonical rules from `spec/chapters/*.memex`:
 
@@ -311,7 +311,7 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.enum.bare.clash`: A bare variant that also names something is an error (`04-lina.memex`)
 - _(+41 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
-### Language & Page Model (1142)
+### Language & Page Model (1149)
 - `model.page`: The page is the unit (`01-model.memex`)
 - `model.sheet`: One coordinate system (`01-model.memex`)
 - `model.card`: Content lives in cards (`01-model.memex`)
@@ -336,5 +336,5 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `model.durable`: An action happens once, whatever crashes (`01-model.memex`)
 - `model.trace`: A run can be read back as its spacetime (`01-model.memex`)
 - `model.vocab`: One word, one idea (`01-model.memex`)
-- _(+1118 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+1125 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 

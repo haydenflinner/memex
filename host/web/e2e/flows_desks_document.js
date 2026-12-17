@@ -32,7 +32,11 @@ const rowNames = () => ev(d, `[...document.querySelectorAll('[data-testid=drive-
 
 async function openDrive() {
     await d.clickQuery(`document.querySelector('[aria-label$="pages and shelves"]')`);
-    await d.waitFor(`!!document.querySelector('[data-testid=drive-picker]') && document.activeElement?.matches('.dp-search')`, { timeout: 8000, label: 'drive picker open with search focused' });
+    await d.waitFor(`!!document.querySelector('[data-testid=drive-picker]') && document.activeElement?.matches('.dp-search')`, { timeout: 8000, label: 'drive picker open with search focused' }).catch(async (e) => {
+        // name the element that holds the focus instead
+        const a = await ev(d, `(() => { const a = document.activeElement; return a ? a.tagName + '.' + [...a.classList].join('.') + ' in ' + (a.closest('[data-card-id]')?.dataset.cardId ?? a.parentElement?.className ?? '') : 'none'; })()`).catch(() => '?');
+        throw new Error(`${e.message}; focus is on ${a}`);
+    });
 }
 
 async function typeSearch(text) {
@@ -215,11 +219,11 @@ try {
     // ---------------------------------------------------------------
     R.section('prose and #m bindings');
     const before = new Set((await cardsJson()).map((c) => c.id));
-    await pressBar('Insert Lina Cell');
+    await pressBar('Insert Formula');
     await d.waitFor(`__lit.cards.some((c) => c.kind === 'code' && !${JSON.stringify([...before])}.includes(c.id))`, { timeout: 5000, label: 'Lina cell inserted' });
     const cell = (await cardsJson()).find((c) => c.kind === 'code' && !before.has(c.id)).id;
     await d.waitFor(`document.activeElement?.closest('.card')?.dataset.cardId === ${JSON.stringify(cell)}`, { timeout: 4000, label: 'Lina cell focused' });
-    R.ok('Insert Lina Cell focuses the new cell', true);
+    R.ok('Insert Formula focuses the new Lina cell', true);
     await d.typeKeys('let rent = 1200', { cps: 40 });
     await leaveCard();
     await d.waitFor(`__lit.liveEnv?.rent === 1200`, { timeout: 20000, label: 'rent in the live env' });

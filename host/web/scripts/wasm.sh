@@ -17,7 +17,7 @@ BG="$BG_CACHE/wasm-bindgen-cargo-install-$BG_VER/wasm-bindgen"
 [ -x "$BG" ] || BG=wasm-bindgen
 # The sources' digest before the build: what pkg/SOURCES claims (wasm-stamp.mjs).
 SRC_DIGEST="$(node ../web/scripts/wasm-stamp.mjs --digest)"
-cargo build --target wasm32-unknown-unknown -p literate-wasm --profile devwasm
+cargo build --locked --target wasm32-unknown-unknown -p literate-wasm --profile devwasm
 IN=../target/wasm32-unknown-unknown/devwasm/literate_wasm.wasm
 # The `name` section and the DWARF are most of a dev module (~700MB of
 # ~820MB) and only serve stack traces. Strip them from a copy BEFORE

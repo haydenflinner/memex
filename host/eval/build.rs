@@ -56,16 +56,27 @@ fn watch_repo(root: &Path) {
     };
     let gitdir = root.join(gitdir); // no-op when gitdir is absolute
     println!("cargo:rerun-if-changed={}", gitdir.join("HEAD").display());
-    if let Some(branch) = git(root, &["branch", "--show-current"]) {
-        println!(
-            "cargo:rerun-if-changed={}",
-            gitdir.join(format!("refs/heads/{branch}")).display()
-        );
+    // Detached submodules need only HEAD. Cargo treats a missing packed-refs
+    // file as a change on every invocation and relinks every example.
+    let Some(branch) = git(root, &["branch", "--show-current"]) else {
+        return;
+    };
+    let Some(common) = git(root, &["rev-parse", "--git-common-dir"]) else {
+        return;
+    };
+    let common = root.join(common);
+    let heads = common.join("refs/heads");
+    let loose = heads.join(branch);
+    if loose.is_file() {
+        println!("cargo:rerun-if-changed={}", loose.display());
+    } else {
+        // Updating a packed branch can create a new loose ref.
+        for path in [common.join("packed-refs"), heads] {
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
     }
-    println!(
-        "cargo:rerun-if-changed={}",
-        gitdir.join("packed-refs").display()
-    );
 }
 
 fn main() {

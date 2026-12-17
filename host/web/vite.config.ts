@@ -10,7 +10,7 @@ import { request as httpRequest } from 'node:http';
 import { brotliCompress, constants, gzip, gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { formatWakeMessage } from './scripts/bb-wake-format.ts';
-import { csp as cspOf, frameAncestorsForRequest } from './scripts/csp.ts';
+import { csp as cspOf, devIsolationHeaders, frameAncestorsForRequest } from './scripts/csp.ts';
 import { selectBrand, brandIndex, brandPublic, brandedPublicFiles, type AppBrand } from './src/brand.ts';
 import { sourceDigest, readStamp } from './scripts/wasm-stamp.mjs';
 
@@ -1456,6 +1456,7 @@ const cspPlugin = (on: boolean, base: string) => ({
             const pathOnly = url.split('?')[0];
             if (pathOnly === '/' || pathOnly === '/index.html') {
                 const fa = frameAncestorsForRequest(url, true);
+                for (const [key, value] of Object.entries(devIsolationHeaders(url))) res.setHeader(key, value);
                 res.setHeader(
                     'Content-Security-Policy',
                     on ? `${cspFor(base)}; frame-ancestors ${fa}` : `frame-ancestors ${fa}`,

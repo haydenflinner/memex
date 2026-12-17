@@ -573,11 +573,13 @@ pub(crate) fn load_model() -> Result<(oar_ocr_vl::HunyuanOcr, String), String> {
                 .into(),
         );
     };
+    let default_device = if cfg!(target_os = "macos") { "metal" } else { "cpu" };
     let device_name = env_nonempty("LITERATE_OCR_DEVICE")
         .or_else(|| env_nonempty("HWR_VL_DEVICE"))
-        .unwrap_or_else(|| "metal".to_string());
+        .unwrap_or_else(|| default_device.to_owned());
     if std::env::var("OAR_VL_DTYPE").is_err() {
-        std::env::set_var("OAR_VL_DTYPE", "f16");
+        let dtype = if device_name == "cpu" { "f32" } else { "f16" };
+        std::env::set_var("OAR_VL_DTYPE", dtype);
     }
     let device = oar_ocr_vl::utils::parse_device(&device_name).map_err(|e| e.to_string())?;
     let want_dflash = !env_set("LITERATE_OCR_NO_DFLASH")

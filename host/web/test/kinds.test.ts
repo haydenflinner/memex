@@ -203,7 +203,9 @@ try {
     d(['code', 'cpp', 'repl', 'shell', 'python'], K.FLOW_SOURCE_SET, 'FLOW_SOURCE');
     // Each set is the hand-kept list, then the kinds added since (see ADDED_HEIGHT).
     d(['widget', 'data', 'md', 'markdown', 'chat', 'form', 'table', 'mcq', 'answer', 'vfs', 'sheet', 'sim',
-        'webkey', 'venture', 'geomap', 'printproj', 'livecards', 'vision', 'metrics', 'notary', 'tty'], K.FLOW_NATIVE_SET, 'FLOW_NATIVE');
+        'webkey', 'venture', 'geomap', 'printproj', 'livecards', 'vision', 'metrics', 'notary', 'tty',
+        // cardqi registrations with a flow face
+        'dicequery'], K.FLOW_NATIVE_SET, 'FLOW_NATIVE');
     d(['prose|sprite|audio|video|frame|image|plate|handwriting|flip|portal|container|spawn|slide|world|gem|model|chart|code|markdown|data|js|table|seq|link|canvas|game|text'.split('|'),
         'device', 'geomap', 'speech', 'printproj', 'livecards', 'vision'].flat(), K.BOOT_KINDS, 'boot classes');
     d(['code', 'cpp', 'goose', 'repl', 'shell', 'python', 'spawn', 'bento'], K.CODE_KIND_SET, 'CODE_KINDS');
@@ -216,8 +218,8 @@ try {
     ok('KIND_COLORS', K.KIND_COLOR.code === '#31456b' && K.KIND_COLOR.video === '#31556b' && K.KIND_COLOR.md === '#5a5648' && Object.keys(K.KIND_COLOR).length === 25,
         `${Object.keys(K.KIND_COLOR).length} colours`);
     d(['code', 'prose', 'data', 'chart', 'image', 'sheet', 'speech', 'glasses'], K.MAIN_KIND_IDS, 'main dropdown kinds');
-    // A group's place is its first row in the table: comic and print rows
-    // sit above media, objects (geomap) above languages, people at the end.
+    // The table's more_groups list fixes the order, so a demotion that moves
+    // rows does not reorder the menu.
     const groups = K.MORE_KIND_GROUPS.map((g: { label: string }) => g.label).join('|');
     ok('more groups keep their order', groups === 'more: comic|more: print|more: media|more: objects|more: languages|more: assistant|more: layout|more: games and worlds|more: money|more: people', groups);
     ok('canonicalKind md → markdown', K.canonicalKind('md') === 'markdown' && K.canonicalKind('code') === 'code');

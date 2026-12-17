@@ -479,6 +479,14 @@ async fn a_retell_push_enters_the_same_ask_path() {
 // r[verify switchboard.edge.journal]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_process_killed_mid_batch_redelivers_after_restart() {
+    struct EdgeProcess(std::process::Child);
+    impl Drop for EdgeProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let dir = std::env::temp_dir().join(format!("switchboard-kill-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -512,7 +520,7 @@ async fn a_process_killed_mid_batch_redelivers_after_restart() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        c
+        EdgeProcess(c)
     };
     let mut child = spawn();
     for _ in 0..200 {
@@ -523,8 +531,8 @@ async fn a_process_killed_mid_batch_redelivers_after_restart() {
     let sig = sign(b"hook-secret", wall_ms(), ev.to_string().as_bytes());
     let _ = http::post_json(&format!("127.0.0.1:{port}"), "/hook", &[("x-switchboard-signature", &sig)], &ev, Duration::from_secs(2)).await;
     let _ = until_op(&body, "insert", 1).await;
-    child.kill().unwrap();
-    let _ = child.wait();
+    child.0.kill().unwrap();
+    drop(child);
     assert_eq!(read_mark(&dir), 0);
 
     // The first process did write the page line. Clear the call log, not
@@ -532,17 +540,23 @@ async fn a_process_killed_mid_batch_redelivers_after_restart() {
     // idempotency key must keep it one card rather than two.
     body.lock().unwrap().calls.clear();
     body.lock().unwrap().copy_delay_ms = 0;
-    let mut child = spawn();
-    let got = until_op(&body, "copy", 1).await;
+    let child = spawn();
+    // The old process's delayed copy can reach the body before the new
+    // process has even started. Only the new process can advance the mark.
+    until_op(&body, "copy", 1).await;
     for _ in 0..300 {
         if read_mark(&dir) == 1 { break; }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(read_mark(&dir), 1);
+    let got = body.lock().unwrap().calls.clone();
     assert_eq!(ops(&got).iter().filter(|o| **o == "insert").count(), 1);
+    assert!(ops(&got)
+        .into_iter()
+        .skip_while(|op| *op != "insert")
+        .any(|op| op == "copy"));
     assert_eq!(page(&body, "desk-real").iter().filter(|c| c.contains("survive a kill")).count(), 1);
-    child.kill().unwrap();
-    let _ = child.wait();
+    drop(child);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

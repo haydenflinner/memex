@@ -17,7 +17,7 @@ BG="$BG_CACHE/wasm-bindgen-cargo-install-$BG_VER/wasm-bindgen"
 [ -x "$BG" ] || BG=wasm-bindgen
 OPT="$(command -v wasm-opt || ls "$BG_CACHE"/wasm-opt-*/bin/wasm-opt 2>/dev/null | head -1)"
 SRC_DIGEST="$(node ../web/scripts/wasm-stamp.mjs --digest)"
-cargo build --target wasm32-unknown-unknown -p literate-wasm --release
+cargo build --locked --target wasm32-unknown-unknown -p literate-wasm --release
 IN=../target/wasm32-unknown-unknown/release/literate_wasm.wasm
 STRIPPED="${IN%.wasm}.stripped.wasm"
 cp "$IN" "$STRIPPED"
