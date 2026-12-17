@@ -2,6 +2,8 @@
 
 > **Lina is the lingua franca of this repo.** Write ALL new scripts, tools, tests, E2E checks, probes, and app logic in **Lina (`.lina` / `.memex`)**. NEVER write new `.js`, `.mjs`, `.cjs`, or `.ts` scripts or tests (use `tools/lib/cdp.lina` for Chrome E2E, `@test`/`check` in `.lina` for unit tests, and `host/web/memex/*.lina` + `tsgen` for browser code).
 
+Read the [capabilities map](docs/capabilities.memex) before you design or propose a new language, GPU, std or host capability. Build on the primitives it lists. Do not make a second copy of one.
+
 - Browser E2E: include the driver with a path relative to your suite, `use "drive";` from `host/web/e2e/` (it includes `tools/lib/cdp.lina`), and run the suite with `tools/lina run host/web/e2e/<suite>.lina`. `host/web/e2e/boot_smoke.lina` is the worked example; `host/web/e2e/cdp_selftest.lina` runs the whole stack with no Node.js at all. The stack is `std::ws` (CDP over WebSocket), `std::http::serve_dir` (fixture server), `std::process` and `std::parse`.
 - `lina run` and `lina check` resolve `use "./path";` to a file relative to the including file (`spec lina.use.file`), so a script shares a library without a splice.
 - tracey reads `// r[verify id]` in `.lina` files through `spec/build/generated-lina/` (`tools/memex spec extract` stages it), so a test that moves from `.js` to `.lina` keeps its spec coverage.
