@@ -1,4 +1,5 @@
-//! Application connections are separate from the SQLite session store.
+//! Native drivers for separate application and operational pools.
+pub(crate) mod operations;
 use literate_seal::keycard;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,7 +26,7 @@ pub(crate) struct ModelDb {
 // r[impl orm.native-drivers] r[impl orm.native-types]
 // String payloads preserve decimal precision, full-width keys and IEEE sentinels.
 #[derive(Deserialize)]
-struct SqlParam {
+pub(crate) struct SqlParam {
     kind: String,
     value: Option<String>,
 }
@@ -37,6 +38,8 @@ struct Statement {
     args: Vec<SqlParam>,
     // r[impl orm.result-mode]
     returns_rows: bool,
+    #[serde(skip)]
+    if_changed: bool,
     outside: bool,
     savepoint: Option<Vec<Statement>>,
     recover: bool,
@@ -232,6 +235,7 @@ macro_rules! driver {
         {
             Box::pin(async move {
                 for mut stmt in batch {
+                    if stmt.if_changed && out.changed == 0 { continue }
                     if let Some(inner) = stmt.savepoint.take() {
                         let checkpoint = (out.sets.len(), out.changed);
                         let mut nested = conn.begin().await?;
@@ -316,28 +320,61 @@ impl ModelDb {
     }
 
     async fn connect(url: &str) -> Result<Self> {
+        Self::open(url, false).await
+    }
+
+    // r[impl orm.explorer]
+    // Use a separate pool: session-level read settings must never leak to
+    // an application's writer, including after a cancelled read.
+    pub(crate) async fn reader() -> Result<Self> {
+        Self::open(&std::env::var("MEMEX_MODEL_URL")?, true).await
+    }
+
+    async fn open(url: &str, read_only: bool) -> Result<Self> {
         let (dialect, pool) = match url.split(':').next() {
             Some("sqlite") => ("sqlite", Pool::Lite(sqlx::sqlite::SqlitePoolOptions::new()
                 .max_connections(1)
                 .before_acquire(|c, _| Box::pin(async move {
                     sqlx::query("PRAGMA foreign_keys = ON").execute(c).await?;
                     Ok(true)
-                })).connect_with(url.parse::<sqlx::sqlite::SqliteConnectOptions>()?.foreign_keys(true)).await?)),
+                })).connect_with({
+                    let opts = url.parse::<sqlx::sqlite::SqliteConnectOptions>()?.foreign_keys(true);
+                    if read_only { opts.read_only(true).create_if_missing(false).pragma("query_only", "ON") }
+                    else { opts }
+                }).await?)),
             Some("mysql") => ("mysql", Pool::My(sqlx::mysql::MySqlPoolOptions::new()
                 .max_connections(5)
-                .after_connect(|c, _| Box::pin(mysql_init(c)))
+                .after_connect(move |c, _| Box::pin(async move {
+                    mysql_init(c).await?;
+                    if read_only {
+                        sqlx::query("SET SESSION TRANSACTION READ ONLY").execute(c).await?;
+                    }
+                    Ok(())
+                }))
                 .before_acquire(|c, _| Box::pin(async move { mysql_init(c).await?; Ok(true) }))
                 .connect(url).await?)),
             Some("postgres" | "postgresql") => ("postgres", Pool::Pg(
-                sqlx::postgres::PgPoolOptions::new().max_connections(5).connect(url).await?)),
-            _ => return Err("Unknown MEMEX_MODEL_URL scheme".into()),
+                sqlx::postgres::PgPoolOptions::new().max_connections(5)
+                    .after_connect(move |c, _| Box::pin(async move {
+                        if read_only {
+                            sqlx::query("SET default_transaction_read_only = on").execute(c).await?;
+                        }
+                        Ok(())
+                    })).connect(url).await?)),
+            _ => return Err("Unknown database URL scheme".into()),
         };
         Ok(Self { dialect, pool })
     }
 
     // r[impl orm.dialects] r[impl orm.migration-phases]
     pub async fn run(&self, batch: &str) -> Result<Value> {
-        let mut stmts: Vec<Statement> = serde_json::from_str(batch)?;
+        let out = self.execute(serde_json::from_str(batch)?).await?;
+        let rows: Vec<_> = out.sets.iter().flatten().collect();
+        Ok(json!({"ok":true, "rows":rows, "sets":out.sets, "changed":out.changed,
+                  "queries":out.queries, "recovered":out.recovered}))
+    }
+
+    async fn execute(&self, mut stmts: Vec<Statement>) -> Result<Output> {
         let mut out = Output::default();
         if stmts.iter().any(|s| s.outside) {
             let Pool::Pg(pool) = &self.pool else { return Err("expected PostgreSQL".into()) };
@@ -362,9 +399,7 @@ impl ModelDb {
                 Pool::My(p) => tx!(p, run_my),
             }
         }
-        let rows: Vec<_> = out.sets.iter().flatten().collect();
-        Ok(json!({"ok":true, "rows":rows, "sets":out.sets, "changed":out.changed,
-                  "queries":out.queries, "recovered":out.recovered}))
+        Ok(out)
     }
 }
 
