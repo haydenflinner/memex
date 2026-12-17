@@ -62,7 +62,9 @@ function proseBindings(cells: ChapterCell[]): string[] {
     check('calm-focus.memex compiles cleanly', rep.compileError === null, rep.compileError ?? '');
     check('calm-focus.memex zero warnings', (rep.compileWarnings ?? []).length === 0, JSON.stringify(rep.compileWarnings));
     check('calm-focus.memex zero missing includes', page.missing.length === 0, page.missing.join(', '));
-    const allOk = (rep.results ?? []).length >= 40 && rep.results.every((r: { ok: boolean }) => r.ok);
+    // The page runs its own 24 checks. The kit's checks run on the kit
+    // alone (use.defs), in step 1.
+    const allOk = (rep.results ?? []).length >= 24 && rep.results.every((r: { ok: boolean }) => r.ok);
     check(`calm-focus.memex checks pass (${rep.summary})`, allOk);
 
     const live = JSON.parse(new PageHandle().liveDrawsSource(page.src, undefined, undefined, true));
@@ -91,7 +93,8 @@ function proseBindings(cells: ChapterCell[]): string[] {
     check('medito-club.memex compiles cleanly', rep.compileError === null, rep.compileError ?? '');
     check('medito-club.memex zero warnings', (rep.compileWarnings ?? []).length === 0, JSON.stringify(rep.compileWarnings));
     check('medito-club.memex zero missing includes', page.missing.length === 0, page.missing.join(', '));
-    const allOk = (rep.results ?? []).length >= 30 && rep.results.every((r: { ok: boolean }) => r.ok);
+    // The page runs its own 15 checks; the kit's run on the kit alone.
+    const allOk = (rep.results ?? []).length >= 15 && rep.results.every((r: { ok: boolean }) => r.ok);
     check(`medito-club.memex checks pass (${rep.summary})`, allOk);
 
     const live = JSON.parse(new PageHandle().liveDrawsSource(page.src, undefined, undefined, true));

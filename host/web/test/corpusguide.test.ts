@@ -63,7 +63,7 @@ try {
     const agents = readFileSync(join(web, '../../AGENTS.md'), 'utf8');
     check(
         'corpus pages: agent instructions name the real query and graph limits',
-        skill.includes('--involving Img') && skill.includes('Do not call it openCypher') && agents.includes('node scripts/corpus-query.mjs --involving TypeName'),
+        skill.includes('--involving Img') && skill.includes('Do not call it openCypher') && agents.includes('tools/memex corpus query --involving TypeName'),
     );
 } finally {
     await server.close();

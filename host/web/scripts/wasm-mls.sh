@@ -46,7 +46,7 @@ finish_pkg() {
 
 if [ "$1" = release ]; then
     OPT="$(command -v wasm-opt || ls "$BG_CACHE"/wasm-opt-*/bin/wasm-opt 2>/dev/null | head -1)"
-    cargo build --target wasm32-unknown-unknown -p literate-mls-wasm --release
+    cargo build --locked --target wasm32-unknown-unknown -p literate-mls-wasm --release
     IN=../target/wasm32-unknown-unknown/release/literate_mls_wasm.wasm
     cp "$IN" "${IN%.wasm}.stripped.wasm"
     sh ../web/scripts/wasm-strip.sh "${IN%.wasm}.stripped.wasm"
@@ -57,7 +57,7 @@ if [ "$1" = release ]; then
     finish_pkg
     exit 0
 fi
-cargo build --target wasm32-unknown-unknown -p literate-mls-wasm --profile devwasm
+cargo build --locked --target wasm32-unknown-unknown -p literate-mls-wasm --profile devwasm
 IN=../target/wasm32-unknown-unknown/devwasm/literate_mls_wasm.wasm
 if [ -z "$LIT_WASM_NAMES" ]; then
     cp "$IN" "${IN%.wasm}.stripped.wasm"

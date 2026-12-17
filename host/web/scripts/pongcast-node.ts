@@ -23,9 +23,9 @@ const svgAt = process.argv.indexOf('--svg');
 const svgDir = svgAt >= 0 ? process.argv[svgAt + 1] : '';
 
 // The page's program as the app compiles it: the splice puts each used
-// page's text ahead of the page, and `sliceImports` then cuts a used
-// page down to what `use` imports. So `use "pong";` brings pong's
-// definitions and leaves pong's own `game_loop` call behind.
+// page's text ahead of the page and cuts it down to what `use` imports.
+// So `use "pong";` brings pong's definitions and leaves pong's own
+// `game_loop` call behind. `sliceImports` on the result changes nothing.
 const own = readFileSync(join(web, 'games/pong-cast.lina'), 'utf8');
 const spliced = assembleSource([], own, litResolver([join(web, 'games')]));
 const missing = spliced.missing;
@@ -141,7 +141,9 @@ const shots: [string, Rep][] = [];
 
 check(missing.length === 0, `the page assembles: no missing include (${missing.join(', ') || 'none'})`);
 check(
-    spliced.src.split('game_loop(init(), tick, draw);').length === 2 && !src.includes('game_loop(init(), tick, draw);'),
+    spliced.includedNames.includes('pong') &&
+        !spliced.src.includes('game_loop(init(), tick, draw);') &&
+        src.split('game_loop(cast_init(), cast_tick, cast_draw);').length === 2,
     'the import leaves pong\'s own loop behind: one `game_loop` call runs, the cast\'s',
 );
 const startErr = game.gameStart(src, JSON.stringify({ who: { id: 'caster', name: 'Caster' } }));

@@ -101,6 +101,8 @@
               pkgs.binaryen
               pkgs.nodejs_26
               pkgs.typst
+              # pdftoppm: the print checks render typst PDFs to PNG.
+              pkgs.poppler-utils
               pkgs.git
               pkgs.pkg-config
               pkgs.cmake
@@ -118,10 +120,15 @@
               # deps/iroh/.cargo/config.toml links x86_64-linux via clang
               # -fuse-ld=lld; unwrapped clang can't find it otherwise.
               pkgs.llvmPackages.lld
-            ];
+            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.alsa-lib ];
 
             # Same contract mkWasmPipeline.extraArgs encodes for cppwasm.
-            shellHook = ''
+            shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              # wgpu loads Vulkan at runtime. Add Mesa's software adapter
+              # for the native paint tests on Linux hosts without a GPU.
+              export LD_LIBRARY_PATH="${pkgs.vulkan-loader}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              export XDG_DATA_DIRS="''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:${pkgs.mesa}/share"
+            '' + ''
               export CC_wasm32_unknown_unknown=clang
               export CXX_wasm32_unknown_unknown=clang++
               export AR_wasm32_unknown_unknown=llvm-ar

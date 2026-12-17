@@ -21,6 +21,8 @@ fn main() {
     let target = manifest.parent().unwrap().join("target");
     let mut cmd = Command::new(std::env::var("CARGO").unwrap());
     cmd.arg("build")
+        // The nested build must not rewrite lina/Cargo.lock (cluster.locked-cargo).
+        .arg("--locked")
         .arg("-p")
         .arg("lina-natrt")
         .arg("--manifest-path")

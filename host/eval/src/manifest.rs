@@ -142,11 +142,11 @@ pub const MARK_TAIL: &str =
     "\nfn __host_marks() -> int { fns!(on).len() + fns!(command).len() + fns!(kind).len() }\n";
 
 /// `source` with [`MARK_TAIL`] appended when it may carry a mark. The
-/// `#[` test only skips work for a source with no attribute at all; the
+/// `@` test only skips work for a source with no attribute at all; the
 /// marks themselves come from the parsed items.
 // r[impl page.manifest.marks]
 pub fn with_host_marks(source: &str) -> std::borrow::Cow<'_, str> {
-    if source.contains("#[") && !source.ends_with(MARK_TAIL) {
+    if source.contains('@') && !source.ends_with(MARK_TAIL) {
         std::borrow::Cow::Owned(format!("{source}{MARK_TAIL}"))
     } else if !source.ends_with('\n') {
         // The editor strips the last newline. A final let uses it to end the statement.

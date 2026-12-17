@@ -24,7 +24,7 @@ test('preview content fits within either limiting edge without upscaling', () =>
 
 test('the read-only portal frame offers the snapshot action', () => {
     const app = readFileSync(new URL('../src/App.svelte', import.meta.url), 'utf8');
-    const portal = app.match(/\{:else if card\.kind === 'portal'\}([\s\S]*?)<input\s+class="imagename"/)?.[1] ?? '';
+    const portal = app.match(/\{:else if projection\}([\s\S]*?)<input\s+class="imagename"/)?.[1] ?? '';
     assert.match(portal, /\{#if !cardEditing\(card.id\)\}[\s\S]*?class="portaltag portal-snapshot-action"[\s\S]*?snapshotPortal\(card\)[\s\S]*?>Snapshot portal<\/button>/);
 });
 

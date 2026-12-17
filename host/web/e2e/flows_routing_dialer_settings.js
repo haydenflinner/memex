@@ -27,7 +27,9 @@
 import { startApp, ev, sleep, reporter, realErrors, shot, MOBILE } from './flows_lib.js';
 
 const R = reporter('flows_routing_dialer_settings');
-const PAGES = true; // the whole shelf: shelf pages are built with their books
+// The pages this suite opens. The whole dev mint is now about 3,900
+// pages, and a wait for all of them does not end within the boot budget.
+const PAGES = ['welcome', 'make/cad', 'shelf/guide', 'shelf/learn'];
 
 const where = (d) => ev(d, `({ page: __lit.doc?.name?.() ?? null, hash: location.hash, status: __lit.status, dial: !!document.querySelector('[data-testid=operator0-dialer]') })`);
 /// Type an address into the location bar: a real navigation (same
@@ -41,6 +43,17 @@ async function historyStep(d, delta) {
     const e = h.entries[h.currentIndex + delta];
     if (!e) throw new Error(`no history entry at ${delta}`);
     await d.send('Page.navigateToHistoryEntry', { entryId: e.id });
+    // Wait for the step to land. A page check can pass before it does:
+    // Back from an unknown name lands on the page that is already open,
+    // and the next step would then count from the old entry.
+    const want = h.currentIndex + delta;
+    const t0 = Date.now();
+    for (;;) {
+        const now = await d.send('Page.getNavigationHistory');
+        if (now.currentIndex === want && (await ev(d, 'location.href')) === e.url) return;
+        if (Date.now() - t0 > 10000) throw new Error(`history step ${delta} did not land: at ${now.currentIndex}, want ${want} (${e.url})`);
+        await sleep(100);
+    }
 }
 const pageIs = (d, leaf, label = leaf) => d.waitFor(`(() => { const n = __lit.doc?.name?.() ?? ''; return n === ${JSON.stringify(leaf)} || n.endsWith('/' + ${JSON.stringify(leaf)}); })()`, { timeout: 30000, label: `page ${label}` });
 const dialOpen = (d, on = true) => d.waitFor(`${on ? '' : '!'}document.querySelector('[data-testid=operator0-dialer]')`, { timeout: 10000, label: on ? 'dialer open' : 'dialer closed' });

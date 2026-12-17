@@ -256,9 +256,12 @@ try {
     await d.click(sl[0] + sl[2] - 1, sl[1]);
     await d.waitFor(`(__lit.layers.find((l) => l.id === ${JSON.stringify(inkLayer)})?.opacity ?? 0) > 0.95`, { timeout: 4000, label: 'opacity restored' });
 
-    // Blend mode: press the select, one type-ahead key.
+    // Blend mode: press the select, one type-ahead key, then Enter. In
+    // Chrome the press opens the list, and a key there only moves the
+    // highlight until Enter picks it, as for a person.
     await d.clickQuery(`document.querySelector('[data-testid=layers-panel] [aria-label="Blend mode"]')`);
     await d.key('m');
+    await d.key('Enter');
     await d.waitFor(`__lit.layers.find((l) => l.id === ${JSON.stringify(inkLayer)})?.blend !== 'normal'`, { timeout: 4000, label: 'blend changed' });
     const blend = (await layer(inkLayer)).blend;
     R.ok('the blend select sets the layer blend', /^m/i.test(blend), blend);
@@ -268,6 +271,7 @@ try {
     await sleep(1100);
     await d.clickQuery(`document.querySelector('[data-testid=layers-panel] [aria-label="Blend mode"]')`);
     await d.key('n');
+    await d.key('Enter');
     await d.waitFor(`__lit.layers.find((l) => l.id === ${JSON.stringify(inkLayer)})?.blend === 'normal'`, { timeout: 4000, label: 'blend normal' });
 
     // Reorder from the keyboard: Alt+Down on the new layer's row moves it

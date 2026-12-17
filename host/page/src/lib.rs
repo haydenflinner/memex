@@ -6059,6 +6059,8 @@ mod tests {
         assert_eq!(text(&a, &id), text(&b, &id));
         assert_eq!(text(&a, &id).matches("done").count(), 1, "{:?}", text(&a, &id));
         assert!(text(&a, &id).starts_with("done\ncheck = "));
+        let checkbox = crate::widgets::widget_spec(&text(&a, &id)).unwrap();
+        assert_eq!(checkbox.field.unwrap().value, "true");
 
         // two fields of one form, one each: both land
         let form = "order\nform → orders\n  item: text = \"\"\n  qty: number 1..20 = 1";

@@ -317,10 +317,12 @@
         font-weight: 600;
     }
 
+    /* Inside the canvas, under the desk bar: on a phone the bar wraps to
+       two rows, and a fixed offset put the tab under it. */
     .ide-outline-tab {
-        position: fixed;
+        position: absolute;
         left: 12px;
-        top: 64px;
+        top: 12px;
         z-index: 29;
         height: 32px;
         padding: 0 10px;
@@ -514,8 +516,12 @@
             left: 0;
         }
         /* The strip spans the width here, so the drawer ends on top of it
-           instead of under it: its footer buttons stay pressable. */
+           instead of under it: its footer buttons stay pressable. The
+           drawer starts at the top of the canvas: on a phone the desk bar
+           wraps to two rows, and a fixed 52 px put the drawer under it. */
         .ide-outline {
+            position: absolute;
+            top: 0;
             bottom: var(--ide-strip-h, 37px);
         }
     }

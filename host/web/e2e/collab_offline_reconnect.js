@@ -15,7 +15,7 @@
 // r[verify app.pages.joined-reopens]
 //
 //     node e2e/collab_offline_reconnect.js   (needs literate-keeper and iroh-relay built)
-import { startCollab, converged, cardText, ops, identity, typeTitle, fingerprint, cut } from './collab_kit.js';
+import { startCollab, converged, cardText, ops, identity, typeTitle, fingerprint, cut, N } from './collab_kit.js';
 import { checker, appErrors, reload, sleep } from './durability_kit.js';
 
 const { check, done } = checker('collab_offline_reconnect');
@@ -57,6 +57,9 @@ try {
     check('after a reload bob is back on the shared page', back, await B.eval('JSON.stringify({ id: __lit.doc?.id ?? null, status: __lit.status ?? null })').catch(() => '?'));
     await B.eval(`__lit.mode = 'edit'`);
     await converged([A, B], 'after the reload');
+    // The cards match from local state alone; the cut needs bob's link
+    // to be open again, or it has nothing to close.
+    await B.waitFor(N('.connected'), { timeout: 60000, label: 'bob linked again after the reload' });
 
     // ── the cut is real ──
     // Right after a reload the relay link can be between two connects.

@@ -6440,7 +6440,7 @@
                 class="tb tcol"
                 style:--toolc={btnColor('ocr')}
                 title="read code ink → card — needs `literate --serve` on :7347"
-                disabled={!agent.ocrUp || agent.ocrBusy}
+                disabled={agent.ocrBusy}
                 onclick={(e) => cmdReg.runCommand('ink.read', e.isTrusted)}
             ><svg class="tbi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.6 L3 3 L5.6 3 M10.4 3 L13 3 L13 5.6 M13 10.4 L13 13 L10.4 13 M5.6 13 L3 13 L3 10.4"/><path d="M1.8 8 L14.2 8"/></svg></button>
         </div>
@@ -8686,7 +8686,10 @@
        concern. `inlineStyleImports` (svelte.config.js) splices each
        file in here before Svelte compiles, so every rule is scoped
        as if it were written in this block. The order below is the
-       cascade order: later files win ties. */
+       cascade order: later files win ties. A card face that is its
+       own component (ModelFaceCard, FileFaceCard, SheetFaceCard,
+       PlateFaceCard) is outside this scope: its rules here are
+       :global. The flip face imports its file in its own <style>. */
     @import './app/styles/fonts.css';
     @import './app/styles/theme.css';
     @import './app/styles/project.css';
@@ -8716,7 +8719,6 @@
     @import "./app/styles/sprite-caption.css";
     @import './app/styles/cards-sprite-level.css';
     @import './app/styles/cards-audio-hw.css';
-    @import './app/styles/cards-flip.css';
     @import './app/styles/cards-file-video.css';
     @import './app/styles/caps.css';
     @import './app/styles/cards-image.css';

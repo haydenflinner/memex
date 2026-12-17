@@ -6,7 +6,7 @@
 import { directives } from '../src/directives.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { SHELVES, bookTree, leafOf, partsPage, rootOf, shelfPage } from '../src/shelves.ts';
+import { SHELVES, bookTree, leafOf, partsPage, rootOf, shelfListed, shelfPage } from '../src/shelves.ts';
 import { recorder, server, web, type Card, type Text } from './bundleharness.ts';
 
 let failed = 0;
@@ -148,7 +148,10 @@ try {
     );
     const listed = linksOf(pages.get('play/games')!.texts, []).filter((l) => l !== 'shelf/play');
     check('games index: lists only games', listed.length > 10 && listed.every((l) => gameNames.has(l)), listed.filter((l) => !gameNames.has(l)).join(', '));
-    check('games index: lists every game', [...gameNames].every((g) => listed.includes(g)));
+    // A family of pages that a gallery links shows on the index as its
+    // gallery alone (shelfListed).
+    const shown = [...gameNames].filter((g) => shelfListed(leafOf(g)));
+    check('games index: lists every game', shown.every((g) => listed.includes(g)), shown.filter((g) => !listed.includes(g)).join(', '));
 
     // r[verify shelf.front-door]
     const door = linksOf(pages.get('welcome')!.texts, []);

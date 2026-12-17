@@ -130,7 +130,7 @@ const stale = spawnSync('sh', ['tools/nina', '--help'], {
     cwd: fakeRepo, env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` }, encoding: 'utf8',
 });
 check('nina: stale PATH compiler gives a rebuild command before assembly',
-    stale.status === 1 && stale.stderr.includes('cargo build -p lina-cli') && !stale.stderr.includes('old parser'),
+    stale.status === 1 && stale.stderr.includes('cargo build --locked -p lina-cli') && !stale.stderr.includes('old parser'),
     stale.stderr);
 
 // ---- docs: the generated std reference ------------------------------------

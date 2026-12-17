@@ -20,7 +20,7 @@
 //
 // Run: LIT_BASE=http://127.0.0.1:PORT/ node e2e/flows_slides_print_mobile.js
 // r[verify app.present.second]
-import { startApp, ev, sleep, reporter, realErrors, clickDesk, shot, MOBILE } from './flows_lib.js';
+import { startApp, ev, sleep, reporter, realErrors, clickDesk, clickMode, shot, MOBILE } from './flows_lib.js';
 
 const R = reporter('flows_slides_print_mobile');
 const DECK = ['medium-is-the-message', 'slides-kit', 'pga3-kit', 'img'];
@@ -165,7 +165,10 @@ async function figureShot(d, id) {
         await waitCount(d, 4);
         R.ok('Home and the digit 4 jump straight to slides 1 and 4', true);
         await d.key('o');
-        await d.waitFor(`document.querySelector('.presenthud .phcount')?.textContent.trim() === 'overview'`, { timeout: 3000, label: 'overview' });
+        await d.waitFor(`document.querySelector('.presenthud .phcount')?.textContent.trim() === 'overview'`, { timeout: 3000, label: 'overview' }).catch(async (e) => {
+            const st = await ev(d, `JSON.stringify({ present: __lit.present.state(), hud: document.querySelector('.presenthud .phcount')?.textContent.trim() ?? null, focus: document.activeElement?.tagName + '.' + [...(document.activeElement?.classList ?? [])].join('.'), modal: !!document.activeElement?.closest('[aria-modal="true"]') })`).catch(() => '?');
+            throw new Error(`${e.message}; ${st}`);
+        });
         R.ok('o shows the deck overview', (await hud(d)).active === 'Overview');
         await d.key('Escape');
         await waitCount(d, 4);
@@ -209,6 +212,7 @@ async function figureShot(d, id) {
         R.ok('the chrome comes back after the talk', await ev(d, `!!document.querySelector('.deskbar [aria-label=Present]')?.getClientRects().length`));
 
         R.section('slide 7 portal');
+        await clickMode(d, 'edit');
         let s7 = await slide7(d);
         const base = await ev(d, `(() => { const r = __lit.report ?? {}; const rs = r.results ?? []; return { n: rs.length, compileError: r.compileError ?? null, fails: rs.filter((x) => !x.ok).map((x) => (x.src ?? x.name) + ': ' + (x.message ?? '')) }; })()`);
         R.ok("every check on the deck passes before the flip", base.n >= 10 && !base.compileError && base.fails.length === 0, base);

@@ -2,21 +2,22 @@
     // r[impl herald.surface] r[impl herald.surface.clear]
     import { APP_NAME } from './brand.ts';
     import { herald } from './app/heraldfeed.svelte';
+    import { ui } from './app/state/ui.svelte';
     import { HERALD_WORDS, HeraldDockModel, type HeraldDockProps } from './ui/heralddock.gen.svelte';
 
     let props: HeraldDockProps = $props();
     const m = new HeraldDockModel(() => props);
 </script>
 
-<section class="herald" class:open={m.open} class:quiet={m.quiet} class:mood-working={m.mood === 'working'} class:mood-waiting={m.mood === 'waiting'} class:mood-blocked={m.mood === 'blocked'} class:mood-done={m.mood === 'done'} aria-label="{APP_NAME} presence">
-    {#if m.open}
+<section class="herald" class:open={ui.heraldOpen} class:quiet={m.quiet} class:mood-working={m.mood === 'working'} class:mood-waiting={m.mood === 'waiting'} class:mood-blocked={m.mood === 'blocked'} class:mood-done={m.mood === 'done'} aria-label="{APP_NAME} presence">
+    {#if ui.heraldOpen}
         <div class="heraldpanel" role="status" aria-live="polite">
             <header>
                 <div>
                     <b>{APP_NAME}</b>
                     <span>{HERALD_WORDS[m.mood]}</span>
                 </div>
-                <button class="x" title="close the presence panel" onclick={() => (m.open = false)}>✕</button>
+                <button class="x" title="close the presence panel" onclick={() => (ui.heraldOpen = false)}>✕</button>
             </header>
             <p class="now">{m.line}</p>
             {#if herald.items.length}
@@ -37,7 +38,7 @@
             </footer>
         </div>
     {/if}
-    <button class="heraldbubble" title={m.quiet ? `${APP_NAME}: agents post short status notes here; none yet` : `${APP_NAME} presence: ${m.line}`} aria-label={m.quiet ? `${APP_NAME} agent notes, none yet` : `${APP_NAME} presence: ${m.line}`} aria-expanded={m.open} onclick={() => (m.open = !m.open)}>
+    <button class="heraldbubble" title={m.quiet ? `${APP_NAME}: agents post short status notes here; none yet` : `${APP_NAME} presence: ${m.line}`} aria-label={m.quiet ? `${APP_NAME} agent notes, none yet` : `${APP_NAME} presence: ${m.line}`} aria-expanded={ui.heraldOpen} onclick={() => (ui.heraldOpen = !ui.heraldOpen)}>
         <svg class="face" viewBox="0 0 36 36" aria-hidden="true">
             <path class="trail" d="M8 10 L18 27 L28 10" />
             <circle class="node left" cx="8" cy="10" r="4.2" />

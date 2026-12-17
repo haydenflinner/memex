@@ -94,7 +94,16 @@ export function findShell() {
         const c = join(cache, d, 'chrome-headless-shell-mac-arm64', 'chrome-headless-shell');
         if (existsSync(c)) return c;
     }
-    throw new Error('no chrome-headless-shell found — set LITERATE_E2E_SHELL_BIN');
+    // A host with no shell (big-vps has only nixpkgs Chromium) runs the
+    // full Chrome in its place, still in the reduced DOM mode.
+    let chrome = '';
+    try {
+        chrome = findChrome();
+    } catch {
+        throw new Error('no chrome-headless-shell or Chrome found — set LITERATE_E2E_SHELL_BIN');
+    }
+    console.warn(`[drive] no chrome-headless-shell in ${cache}: using ${chrome}`);
+    return chrome;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
