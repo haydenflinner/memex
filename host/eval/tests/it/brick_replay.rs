@@ -64,6 +64,8 @@ const BASE: &str = "2283a674";
 /// 100 game-seconds: wall and paddle bounces, bricks knocked out, lives lost.
 const FRAMES: usize = 6000;
 
+/// `path` as it was at `BASE`. `BASE` predates the `.mimas` to `.lina`
+/// rename (04a6af145), so callers name the old `.mimas` paths.
 fn git_show(path: &str) -> String {
     let out = std::process::Command::new("git")
         .args(["show", &format!("{BASE}:{path}")])
@@ -82,7 +84,7 @@ fn git_show(path: &str) -> String {
 /// The y-up kit at `BASE`, with `Lattice.row_at` rounding a boundary the
 /// way the y-down kit does after the mirror: `rows - ceil(Δy / ch)`.
 fn old_kit() -> String {
-    let kit = git_show("host/web/games/game-kit.lina");
+    let kit = git_show("host/web/games/game-kit.mimas");
     let from = "self.rows - 1 - ((y - self.y) / self.ch).floor().to_int()";
     assert!(kit.contains(from), "game-kit row_at anchor drifted");
     kit.replace(from, "self.rows - ((y - self.y) / self.ch).ceil().to_int()")
@@ -126,10 +128,7 @@ fn tape(f: usize) -> Input {
 // r[verify lina.group.tally]
 #[test]
 fn tally_port_replays_identically() {
-    let mut old = compile(
-        &git_show("host/web/games/brickbreaker.lina"),
-        &old_kit(),
-    );
+    let mut old = compile(&git_show("host/web/games/brickbreaker.mimas"), &old_kit());
     let mut new = compile(&games_dir("brickbreaker.lina"), &games_dir("game-kit.lina"));
 
     let mut events = 0usize;

@@ -44,9 +44,48 @@ fn remote_url(root: &Path) -> Option<String> {
         .and_then(|b| git(root, &["config", "--get", &format!("branch.{b}.remote")]));
     let mut remotes: Vec<String> = tracked.into_iter().collect();
     remotes.extend(["fork".to_string(), "origin".to_string()]);
-    remotes.iter().find_map(|r| {
-        git(root, &["config", "--get", &format!("remote.{r}.url")]).and_then(|u| github_url(&u))
-    })
+    remotes
+        .iter()
+        .find_map(|r| {
+            git(root, &["config", "--get", &format!("remote.{r}.url")]).and_then(|u| github_url(&u))
+        })
+        .or_else(|| submodule_url(root))
+}
+
+/// A submodule with no GitHub remote of its own (a lane cloned from a local
+/// mirror has none) still names its upstream in the superproject's
+/// `.gitmodules`.
+fn submodule_url(root: &Path) -> Option<String> {
+    let sup = PathBuf::from(git(
+        root,
+        &["rev-parse", "--show-superproject-working-tree"],
+    )?);
+    let rel = root.strip_prefix(&sup).ok()?.to_str()?;
+    let paths = git(
+        &sup,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+    )?;
+    let key = paths.lines().find_map(|l| {
+        let (key, path) = l.split_once(' ')?;
+        (path == rel).then(|| key.trim_end_matches(".path").to_string())
+    })?;
+    git(
+        &sup,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "--get",
+            &format!("{key}.url"),
+        ],
+    )
+    .and_then(|u| github_url(&u))
 }
 
 /// Watch HEAD + the checked-out ref so a new commit re-bakes `sha`.

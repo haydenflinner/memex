@@ -287,12 +287,37 @@ fn names_of<'gc>(ctx: Ctx<'gc>, sid: u32) -> Option<Vec<String>> {
     names.get(sid as usize).filter(|n| !n.is_empty()).cloned()
 }
 
+/// A struct value's id and fields, whatever its storage. A small
+/// scalar struct such as `Pos { x, y }` arrives unboxed
+/// (`Val::InlineStruct`, inferred by `lina-solve`'s value-struct pass),
+/// and a struct made inside `region r { }` lives in the region arena.
+/// `None` for a value that is not a struct.
+fn struct_parts<'gc>(ctx: Ctx<'gc>, v: Val<'gc>) -> Option<(u32, Vec<Val<'gc>>)> {
+    match v {
+        Val::Instance(inst) => {
+            let b = inst.0.borrow();
+            Some((b.struct_id, b.fields.as_slice().to_vec()))
+        }
+        Val::InlineStruct(s) => Some((s.struct_id(), s.to_vals())),
+        Val::RegionInstance(r) => ctx
+            .state()
+            .regions
+            .borrow()
+            .get(r)
+            .map(|e| (e.struct_id, e.fields.as_slice().to_vec())),
+        _ => None,
+    }
+}
+
 /// Write `inst`'s named fields into `map`, skipping keys whose merged
 /// value already equals the field, so `sh.set(v)` on an unchanged
 /// struct emits zero ops.
 fn write_fields<'gc>(map: &loro::LoroMap, fields: &[Val<'gc>], names: &[String]) -> RtResult<()> {
     for (name, v) in names.iter().zip(fields.iter()) {
-        if matches!(v, Val::Instance(_)) {
+        if matches!(
+            v,
+            Val::Instance(_) | Val::InlineStruct(_) | Val::RegionInstance(_)
+        ) {
             return Err(RtErr::InvalidArgument(format!(
                 "share: nested struct field `{name}` isn't decomposable yet -- \
                  share it under its own key, or embed it as a dict"
@@ -1481,15 +1506,13 @@ fn shared_handle<'gc>(
     Vec<Val<'gc>>,
     Vec<String>,
 )> {
-    let Val::Instance(inst) = v.0 else {
+    let Some((sid, fields)) = struct_parts(ctx, v.0) else {
         return Err(RtErr::InvalidArgument(
             "share: expected a struct value -- arrays/dicts go in c.list/c.map".into(),
         ));
     };
-    let sid = inst.0.borrow().struct_id;
     let names = names_of(ctx, sid)
         .ok_or_else(|| RtErr::InvalidArgument("share: value has no named fields".into()))?;
-    let fields: Vec<Val<'gc>> = inst.0.borrow().fields.as_slice().to_vec();
 
     let io = io(ctx);
     channel(io, &c.name).map_err(RtErr::Custom)?;
@@ -1537,6 +1560,13 @@ fn shared_get<'gc>(
             None => Ok(defaults.get(i).copied().unwrap_or(Val::Null)),
         })
         .collect::<RtResult<_>>()?;
+    // Rebuild in the storage the program makes for this struct: an
+    // unboxed value struct comes back unboxed.
+    if ctx.is_unboxed_adt(sid) {
+        if let Some(inline) = lina::vm::InlineStruct::try_new(sid, &fields) {
+            return Ok(anon::Anon(Val::InlineStruct(inline)));
+        }
+    }
     Ok(anon::Anon(Val::Instance(
         ctx.new_instance(sid, Fields::new(fields)),
     )))
@@ -1552,12 +1582,11 @@ fn shared_set<'gc>(
     v: anon::T<'gc>,
 ) -> RtResult<()> {
     let (chan, key, _sid) = shared_parts(&s, "set")?;
-    let Val::Instance(inst) = v.0 else {
+    let Some((sid, fields)) = struct_parts(ctx, v.0) else {
         return Err(RtErr::InvalidArgument("set: expected a struct".into()));
     };
-    let names = names_of(ctx, inst.0.borrow().struct_id)
+    let names = names_of(ctx, sid)
         .ok_or_else(|| RtErr::InvalidArgument("set: value has no named fields".into()))?;
-    let fields: Vec<Val<'gc>> = inst.0.borrow().fields.as_slice().to_vec();
     let io = io(ctx);
     channel(io, &chan).map_err(RtErr::Custom)?;
     attach(io, &chan);

@@ -185,6 +185,15 @@ impl<'a> Inst<'a> {
         self.insert(s.end, true, post.to_string());
     }
 
+    /// Probe `p` on a value that fills a typed slot (a field, a body, a
+    /// branch): `{ cov::hit(p); v }`. A block hands the slot's type on to
+    /// its last expression, so a bare variant (`[ArrowUp, Key::W]`), a
+    /// whole number in a `float` field or an atom still resolves there. A
+    /// generic `cov::pass(p, v)` would hide that type from `v`.
+    fn probe_value(&mut self, s: Span, p: usize) {
+        self.wrap(s, format!("{{ cov::hit({p}); "), " }");
+    }
+
     fn point(&mut self, kind: PointKind, s: Span) -> usize {
         self.points.push(Point {
             kind,
@@ -235,7 +244,7 @@ impl<'a> Inst<'a> {
             self.expr(e, false);
         } else if self.ok(span_of(e)) {
             let p = self.point(PointKind::Stmt, span_of(e));
-            self.wrap(span_of(e), format!("cov::pass({p}, "), ")");
+            self.probe_value(span_of(e), p);
             self.expr(e, false);
         }
     }
@@ -276,7 +285,7 @@ impl<'a> Inst<'a> {
                 if let Some(f) = dot_field(&a.left) {
                     if self.ok(span_of(&a.right)) {
                         let p = self.point(PointKind::Write { field: f }, span_of(&a.right));
-                        self.wrap(span_of(&a.right), format!("cov::pass({p}, "), ")");
+                        self.probe_value(span_of(&a.right), p);
                     }
                 }
                 self.expr(&a.left, true);
@@ -313,7 +322,21 @@ impl<'a> Inst<'a> {
             else_span: None,
             parent: None,
         });
-        self.wrap(s, format!("cov::dec({d}, cov::begin({d}) && ("), "))");
+        // The solver sees through dec's last argument. Open the row in
+        // the first argument so an extra && cannot hide the false path
+        // of a null guard or a disjunction.
+        if leaves.iter().any(|leaf| match leaf.kind() {
+            ExprKind::Is(_) => true,
+            ExprKind::Equality(eq) => {
+                matches!(eq.left.kind(), ExprKind::Literal(Literal::Null))
+                    || matches!(eq.right.kind(), ExprKind::Literal(Literal::Null))
+            }
+            _ => false,
+        }) {
+            self.wrap(s, format!("cov::dec({{ cov::begin({d}); {d} }}, ("), "))");
+        } else {
+            self.wrap(s, format!("cov::dec({d}, cov::begin({d}) && ("), "))");
+        }
         for (k, leaf) in leaves.iter().enumerate() {
             let ls = span_of(*leaf);
             let cond = Cond {
@@ -386,7 +409,7 @@ impl<'a> Inst<'a> {
         if matches!(body.kind(), ExprKind::Block(_)) && self.src[s.start..].starts_with('{') {
             self.insert(s.start + 1, false, format!(" cov::hit({p});"));
         } else {
-            self.wrap(s, format!("cov::pass({p}, "), ")");
+            self.probe_value(s, p);
         }
         Some(p)
     }
@@ -536,16 +559,16 @@ impl<'a> Inst<'a> {
                             let field = k.lexeme.clone();
                             if vs.start > ks.end && self.ok(vs) {
                                 let p = self.point(PointKind::Write { field }, vs);
-                                self.wrap(vs, format!("cov::pass({p}, "), ")");
+                                self.probe_value(vs, p);
                             } else if self.ok(ks) {
-                                // `W { net }` → `W { net = cov::pass(p, net) }`
+                                // `W { net }` → `W { net = { cov::hit(p); net } }`
                                 let p = self.point(
                                     PointKind::Write {
                                         field: field.clone(),
                                     },
                                     ks,
                                 );
-                                self.wrap(ks, format!("{field} = cov::pass({p}, "), ")");
+                                self.wrap(ks, format!("{field} = {{ cov::hit({p}); "), " }");
                             }
                         }
                         self.expr(v, false);

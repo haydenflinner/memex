@@ -180,9 +180,11 @@ fn path_points_are_axis_typed_tuples() {
     ));
     assert!(report.compile_error.is_none(), "{:?}", report.compile_error);
     // a signed element inside a composite can't be converted
-    // element-wise — the call rejects rather than wholesale-negating
+    // element-wise — the call rejects rather than wholesale-negating.
+    // The point slot is `(px→, px↓)` (y-down since d0fc7e206), so the
+    // element that needs converting points up.
     let report = run_source(&wrap(
-        "game::path([(1.0px, 2.0px), (3.0px, 4.0px↓)], false, \"\", \"#fff\", 2.0px);",
+        "game::path([(1.0px, 2.0px), (3.0px, 4.0px↑)], false, \"\", \"#fff\", 2.0px);",
     ));
     let err = format!("{:?}", report.compile_error);
     assert!(

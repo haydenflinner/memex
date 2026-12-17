@@ -7725,7 +7725,7 @@ impl Game {
     /// events, `update` on `dt`, `paint` renders — the last two default
     /// in the pact, so the impl may write only `tick`. Pact membership
     /// wins over the free fns when both exist, and the loop calls through
-    /// the pact (`Game::tick(__w, ..)`), so a type's own `tick` beside its
+    /// the pact (via `__game_frame`), so a type's own `tick` beside its
     /// impl never stands in for the pact's.
     // r[impl page.host-pacts.dispatch]
     fn entry_driver(vm: &mut lina::Vm) -> Option<String> {
@@ -7745,13 +7745,22 @@ impl Game {
             .values()
             .any(|t| t.implements.iter().any(|p| p == "Game"));
         if game_pact {
+            // The world binds as a `Game`. `Game::tick(__w, ..)` answers
+            // the pact's `Self`, which the checker types as `Game`, so a
+            // binding typed `W` by `init()` cannot take it back and the
+            // whole driver splice fails (then nothing ever paints). The
+            // value stays the page's `W`, and each call dispatches to its
+            // impl.
+            let init = if f("init").is_some() {
+                "let __w: Game = init();"
+            } else {
+                init
+            };
             return Some(format!(
                 "\n// host driver — `impl Game`, no explicit loop\n{init}\n\
                  while !game::quitting() {{\n    \
                  let __inp = game::input();\n    \
-                 __w = Game::tick(__w, __inp, game::events());\n    \
-                 __w = Game::update(__w, __inp.dt);\n    \
-                 Game::paint(__w);\n    \
+                 __w = __game_frame(__w, __inp, game::events());\n    \
                  game::yield_frame();\n}}\n"
             ));
         }
@@ -9809,9 +9818,12 @@ while !game::quitting() {
                 if *x == 6.0 && *y == 7.0 && text == "hi"),
             "{prims:?}"
         );
-        // [6.0, 7.0, 34.0, 53.0], union of the rect and the at-shifted text
+        // [6.0, -5.0, 34.0, 65.0], union of the rect and the at-shifted
+        // text. The text's `y` (7) is its lower edge, so its 12px glyphs
+        // reach up to -5 (scene bounds read text by its lower edge since
+        // d588f9f89).
         assert!(
-            matches!(&prims[2], DrawPrim::Text { text, .. } if text == "[6.0, 7.0, 34.0, 53.0]"),
+            matches!(&prims[2], DrawPrim::Text { text, .. } if text == "[6.0, -5.0, 34.0, 65.0]"),
             "bounds report {prims:?}"
         );
     }
@@ -10333,6 +10345,7 @@ while !game::quitting() {
         // a game, `Some((compiled, err))`, the flag keeps `saw`
         // meaning "files that compiled" like the serial loop had it.
         let consumed = crate::shipped::consumed_stems(&paths, &pages);
+        let shipped_data = shipped_data();
         let outcomes = crate::par_map(&paths, |path| {
             let src = std::fs::read_to_string(path).unwrap();
             // Scenes (`live_*`) aren't games, live_draws covers them.
@@ -10365,10 +10378,25 @@ while !game::quitting() {
                     || (!src.as_bytes()[i - 1].is_ascii_alphanumeric()
                         && src.as_bytes()[i - 1] != b'_')
             });
-            let src = if calls_data && !src.contains("fn data") {
+            // A name the page reads that has shipped data gets that data
+            // first, the way the app's generated arms serve it (a typed
+            // page like sightword-camera reads its rows into a struct, so
+            // the canned level cannot stand in for them).
+            let src = if calls_data && !src.contains("fn data(") {
                 const CANNED: &str = "id,kind,x,y,w,h\\ns0,spawn,60,64,24,36\\ng0,ground,40,100,400,20\\nc0,coin,120,60,20,20\\nflag,goal,300,36,12,64\\n";
+                let arms: String = data_names(&src)
+                    .into_iter()
+                    .filter_map(|n| {
+                        shipped_data.get(&n).map(|csv| {
+                            format!(
+                                "    if name == \"{n}\" {{\n        return std::polars::from_csv(\"{}\")!\n    }}\n",
+                                lina_str(csv)
+                            )
+                        })
+                    })
+                    .collect();
                 format!(
-                    "use std::polars::*;\nfn data(name: str) -> DataFrame! {{\n    std::polars::from_csv(\"{CANNED}\")!\n}}\n{src}"
+                    "use std::polars::*;\nfn data(name: str) -> DataFrame! {{\n{arms}    std::polars::from_csv(\"{CANNED}\")!\n}}\n{src}"
                 )
             } else {
                 src
@@ -10397,6 +10425,93 @@ while !game::quitting() {
         }
         assert!(errs.is_empty(), "{errs}");
         assert!(saw >= 5, "expected the seeded games, saw {saw}");
+    }
+
+    /// The data shipped beside the seeded pages, by the name a page's
+    /// `data("name")` asks for: a `name.csv` file, else a memex `data`
+    /// card whose first line is `name`. The browser wires these into a
+    /// page's generated `data()` arms (`datakit.lina`); this test has no
+    /// browser, so it reads them here. A header with a `:` (a typed or
+    /// unit column) is left out: the app rewrites such a header first.
+    fn shipped_data() -> std::collections::HashMap<String, String> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        for dir in crate::shipped::DIRS {
+            walk(&crate::shipped::root().join(dir), &mut files);
+        }
+        files.sort();
+        let ext = |p: &std::path::Path, want: &str| p.extension().is_some_and(|e| e == want);
+        let plain = |csv: &str| !csv.lines().next().unwrap_or(":").contains(':');
+        let mut data = std::collections::HashMap::new();
+        for p in files.iter().filter(|p| ext(p, "csv")) {
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(csv) = std::fs::read_to_string(p) {
+                if plain(&csv) {
+                    data.entry(stem.to_string()).or_insert(csv);
+                }
+            }
+        }
+        for p in files.iter().filter(|p| ext(p, "memex")) {
+            let Ok(text) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            let mut lines = text.lines();
+            while let Some(line) = lines.next() {
+                if line.trim_end() != "```data" {
+                    continue;
+                }
+                let Some(name) = lines.next() else {
+                    break;
+                };
+                let body: Vec<&str> = lines
+                    .by_ref()
+                    .take_while(|l| !l.starts_with("```"))
+                    .collect();
+                let csv = body.join("\n") + "\n";
+                if plain(&csv) {
+                    data.entry(name.trim().to_string()).or_insert(csv);
+                }
+            }
+        }
+        data
+    }
+
+    /// The string literals `src` hands to `data(…)`, in order, each once.
+    fn data_names(src: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (i, _) in src.match_indices("data(\"") {
+            let rest = &src[i + "data(\"".len()..];
+            if let Some(end) = rest.find('"') {
+                let name = &rest[..end];
+                if !name.contains('\\') && !out.iter().any(|n| n == name) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// `text` as the body of a plain Lina string literal: the escapes the
+    /// app's `MIM_STR` writes.
+    fn lina_str(text: &str) -> String {
+        text.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\r', "")
+            .replace('\n', "\\n")
     }
 
     /// The `data` arm mimo's `data` card generates on the real page —
@@ -10523,10 +10638,11 @@ while !game::quitting() {
         let Captured::Int(line) = e[0] else {
             panic!("line: {:?}", e[0])
         };
-        // the first emit site is the `steps.push(emit(f"{ALGOS[algo]} sort", ...))` line
+        // the first emit site is the `stamp(tl, f"{algo_name(algo)} sort", ...)`
+        // line (the page names its algorithm by an enum since fb05c40cc)
         let want = src
             .lines()
-            .position(|l| l.contains("{ALGOS[algo]} sort"))
+            .position(|l| l.contains("{algo_name(algo)} sort"))
             .map(|l| l as i64 + 1)
             .unwrap();
         assert_eq!(line, want, "event's captured line vs the emit call site");
