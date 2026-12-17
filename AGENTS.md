@@ -10,6 +10,12 @@ Read the [capabilities map](docs/capabilities.memex) before you design or propos
 - Ratchet 7 (`no-new-js-ts`, `tools/memex bg ratchets`, also run by `tools/memex self-check` and `tools/memex bg test`) fails on any hand-written `.js`/`.mjs`/`.cjs`/`.ts`/`.tsx` file that is not in `tools/js-ts-ceiling.txt`. The ceiling only shrinks: delete or port a file, then run `tools/memex bg ratchets --tighten-js-ts`. Never add a line to it by hand. `.d.ts`, `vendor/`, `*stub-pkg/` and 2-line `// Generated from Nina` shims do not count.
 - A missing Lina feature is a reason to add it to Lina (`lina/crates/library`), not to fall back to JS.
 
+### Pipe Lina output
+
+Keep normal `print` calls for people. Use `tools/lina check --json FILE.lina` for compiler errors, contract failures and warnings. All commands accept `--json` or `--format json`. This covers `build`, `fmt`, `hash`, `link` and `cpp`.
+
+`tools/lina run --json FILE.lina`, `tools/lina -e CODE --json` and `tools/lina run - --json` stream JSONL. For `name = "tom"`, `print(f"hello {name}")` emits `{"kind":"print","template":"hello {name}","values":["tom"],"exprs":["name"],"text":"hello tom"}`. Read the `check` records and the final `result` to see if the run passed.
+
 ## Working in this repo
 
 When committing: run `git status`, `git diff`, and `git log` in parallel
