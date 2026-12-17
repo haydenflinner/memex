@@ -181,7 +181,7 @@ async function runDaemon() {
         '--mute-audio',
         'about:blank',
     ];
-    const proc = spawn(chromeBin, args, { detached: true, stdio: 'ignore' });
+    const proc = spawn(chromeBin, args, { detached: true, shell: false, stdio: 'ignore' });
     const stateFile = poolStatePath(kind);
 
     let cleaned = false;

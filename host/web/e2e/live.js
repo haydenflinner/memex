@@ -47,7 +47,7 @@
 // `await` or `return`, else as an expression. The app's base URL is
 // printed at start. `LIT_BASE=<it> node e2e/<script>.mjs` reuses this
 // vite too.
-import { Driver, closeOnFail } from './drive.js';
+import { Driver, closeOnFail, parseChromeArgs } from './drive.js';
 import { freePort, portFree, serve } from './serve.js';
 import { createServer } from 'node:http';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -55,7 +55,9 @@ import { join, resolve } from 'node:path';
 
 const arg = (name, dflt) => {
     const i = process.argv.indexOf(name);
-    return i >= 0 ? process.argv[i + 1] : dflt;
+    if (i >= 0) return process.argv[i + 1];
+    const eq = process.argv.find((a) => a.startsWith(`${name}=`));
+    return eq ? eq.slice(name.length + 1) : dflt;
 };
 const PORT = Number(arg('--port', 7399));
 const [W, H] = arg('--size', '1600x1000').split('x').map(Number);
@@ -87,7 +89,7 @@ const { base, close } = await serve({ port: vitePort });
 // Extra Chrome flags via env, e.g. WebRTC e2e needs real IPs instead of
 // mDNS-hidden candidates (headless mDNS doesn't resolve across profiles):
 //   LIT_CHROME_ARGS='--force-webrtc-ip-handling-policy=default' node e2e/live.js
-const chromeArgs = (process.env.LIT_CHROME_ARGS ?? '').split(' ').filter(Boolean);
+const chromeArgs = parseChromeArgs(process.env.LIT_CHROME_ARGS ?? '');
 const driver = await Driver.launch({ headless, profile: KEEP, args: [`--window-size=${W},${H + 200}`, ...chromeArgs] });
 // Stopping the session any way but /quit (Ctrl-C, a SIGTERM from a task
 // runner) closes Chrome and vite too. Before, only /quit did, and each
