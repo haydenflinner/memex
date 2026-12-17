@@ -10,6 +10,11 @@
 //   D (no person at all) opens A's read link and reads the page.
 //   A removes @carol. C's next write is refused.
 //
+// The steps name the shared page and @carol by their stable ids. They
+// never use a window global or the share sheet's rows. A page that
+// reloads mid-run (a vite full reload) loses both. A removal that names
+// no one must fail here, not as a wait on C.
+//
 //     node e2e/network_try.js
 //
 // Needs the keeper debug build (cd host && cargo build -p literate-keeper)
@@ -24,13 +29,15 @@ const relay = await startRelay();
 const keeper = await startKeeper(relay.url);
 console.log(`[net] relay ${relay.url} · keeper ${keeper.id.slice(0, 12)}`);
 const { base: BASE, close: closeVite } = await serve();
-const url = `${BASE}?relay=${relay.url}&library=${keeper.id}&home`;
+// Keep the dev lesson mint off the shelves whose edits we are measuring.
+const url = `${BASE}?relay=${relay.url}&library=${keeper.id}&home&nomint`;
 const results = [];
 const ok = (name, cond, detail = '') => {
     results.push(`${cond ? 'ok' : 'FAIL'} ${name}${cond ? '' : ` — ${detail}`}`);
     console.log(results.at(-1));
 };
 const browsers = [];
+let garden = null;
 const launch = async (label) => {
     const b = await Driver.launch();
     browsers.push(b);
@@ -60,10 +67,11 @@ try {
     await A.openPage('garden');
     await addCard(A, 'fn alice_wrote() { 1 }');
     const gardenA = await A.eval('__lit.doc.id');
-    await A.waitFor(`!!${net(`.rosterOf(${JSON.stringify(gardenA)})`)}`, { timeout: 60000, label: 'garden gets a roster' });
-    const garden = await A.eval(net(`.rosterOf(${JSON.stringify(gardenA)})`));
+    const ownerRoster = net(`.rosterOf(${JSON.stringify(gardenA)})`);
+    const filedRoster = `${net('.rosters()')}[${JSON.stringify(gardenA)}]`;
+    await A.waitFor(`!!${ownerRoster} && ${filedRoster} === ${ownerRoster}`, { timeout: 60000, label: 'garden gets a roster' });
+    garden = await A.eval(ownerRoster);
     ok('the page syncs through its own roster', /^[0-9a-f]{64}$/.test(garden), garden);
-    for (const b of [A, B, C]) await b.eval(`window.__garden = ${JSON.stringify(garden)}`);
 
     // ── B pairs with A ─────────────────────────────────────────────────
     const pair = await A.eval(net('.pairTicket()'), true);
@@ -91,7 +99,8 @@ try {
     // ── C becomes @carol; A shares with her ────────────────────────────
     // No join step: claiming a handle makes C a person on the way.
     ok('C claims @carol', (await C.eval(net(`.claim('carol')`), true)) === null);
-    ok('…and became a person doing it', !!(await C.eval(net('.person'))));
+    const carol = await C.eval(net('.person'));
+    ok('…and became a person doing it', /^[0-9a-f]{64}$/.test(carol), String(carol));
     await A.eval(net(`.share('@carol', 'write')`), true);
     await A.waitFor(`${net('.members()')}.some((m) => m.label === '@carol')`, { timeout: 30000, label: 'carol listed' });
     ok('A shares the page with @carol', true);
@@ -99,7 +108,11 @@ try {
     await C.waitFor(`__lit.pages.some((p) => p.name === 'garden')`, { timeout: 60000, label: "the share reaches C's inbox" });
     await C.openPage('garden');
     await cardOn(C, 'fn b_wrote() { 2 }', 90000);
-    ok('C reads the shared page', true);
+    // Pairing can reconcile a different binding for the same local page.
+    // Forge and remove on the roster C received, after both owners agree.
+    garden = await C.eval(net('.rosterOf(__lit.doc.id)'));
+    ok('C reads the shared page', /^[0-9a-f]{64}$/.test(garden) &&
+        await A.eval(ownerRoster) === garden && await B.eval(ownerRoster) === garden);
     await addCard(C, 'fn carol_wrote() { 3 }', 280);
     await cardOn(A, 'fn carol_wrote() { 3 }');
     ok("C's edit reaches A", true);
@@ -112,7 +125,7 @@ try {
         fake.setPeerId(${JSON.stringify(peerA)});
         const before = fake.vvBytes();
         fake.addCard(40, 520, 400, 'code', 'fn forged() { 0 }');
-        return __lit.network().debugWrite(window.__garden, fake.exportSince(before));
+        return __lit.network().debugWrite(${JSON.stringify(garden)}, fake.exportSince(before));
     })()`, true);
     await addCard(C, 'fn carol_after_forge() { 5 }', 640);
     await cardOn(A, 'fn carol_after_forge() { 5 }');
@@ -133,8 +146,13 @@ try {
     ok('D reads the page through the link', true);
 
     // ── A removes @carol ───────────────────────────────────────────────
-    const carolP = await A.eval(`${net('.members()')}.find((m) => m.label === '@carol')?.principal`);
+    const carolP = `p:${carol}`;
+    const listsCarol = `(${net(`.view(${JSON.stringify(garden)})`)}?.members ?? []).some((m) => m.principal === ${JSON.stringify(carolP)})`;
+    ok("A's roster lists @carol before the removal", await A.eval(listsCarol));
+    // unshare raises when the removal does not land.
+    // r[verify send.takeback.reports]
     await A.eval(net(`.unshare(${JSON.stringify(carolP)})`), true);
+    ok("A's roster drops @carol", !(await A.eval(listsCarol)));
     await C.waitFor(`${net(`.role(${JSON.stringify(garden)})`)} === ''`, { timeout: 30000, label: 'C sees the removal' });
     ok('C loses the page after removal', true);
     await addCard(C, 'fn carol_late() { 4 }', 400);
@@ -145,8 +163,9 @@ try {
     ok('suite ran to the end', false, e?.stack ?? String(e));
     for (const b of browsers) {
         try {
-            console.log(`[${b.label}] status: ${await b.eval('__lit.status')}`);
-            console.log(`[${b.label}] ` + (await b.eval(`JSON.stringify({ doc: __lit.doc?.id, name: __lit.doc?.name(), person: __lit.network().person, pages: __lit.pages.filter((p) => p.id.startsWith('library-') || p.name === 'garden').map((p) => p.id + ':' + p.name), role: window.__garden && __lit.network().role(window.__garden), keys: window.__garden && !!__lit.network().view(window.__garden), sub: window.__garden && __lit.network().view(window.__garden)?.seq, hub: __lit.network().debug() })`)));
+            console.log(`[${b.label}] status: ${await b.eval('__lit.status')} · main-frame loads: ${b.mainNavs ?? 0}`);
+            const g = JSON.stringify(garden ?? '');
+            console.log(`[${b.label}] ` + (await b.eval(`JSON.stringify({ doc: __lit.doc?.id, name: __lit.doc?.name(), person: __lit.network().person, pages: __lit.pages.filter((p) => p.id.startsWith('library-') || p.name === 'garden').map((p) => p.id + ':' + p.name), role: ${g} && __lit.network().role(${g}), keys: ${g} && !!__lit.network().view(${g}), seq: ${g} && __lit.network().view(${g})?.seq, members: ${g} && __lit.network().view(${g})?.members?.map((m) => m.principal.slice(0, 10) + ':' + m.role), hub: __lit.network().debug() })`)));
             console.log(`[${b.label}] held: ` + (await b.eval(`(async () => { const { Doc } = await __lit.mod('page'); const id = __lit.doc?.id; const held = Doc.isOpenLive(id); const d = await Doc.openLive(id); return JSON.stringify({ held, same: d === __lit.doc, cards: d.page.cardsJson().length, name: d.name(), local: __lit.network().rosterOf ? __lit.network().rosterOf(id) : null }); })()`, true)));
             for (const l of (b.consoleAll ?? []).slice(-30)) console.log(`[${b.label}]   ${l}`);
             for (const l of (b.consoleErrors ?? []).slice(-6)) console.log(`[${b.label}] ! ${l}`);
