@@ -16,6 +16,7 @@ pub mod bulk;
 #[cfg(feature = "cad")]
 pub mod cad;
 pub mod cache;
+pub mod capillary;
 pub mod case;
 pub mod html;
 pub mod chan;
