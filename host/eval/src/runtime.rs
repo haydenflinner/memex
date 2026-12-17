@@ -96,6 +96,7 @@ pub fn install<'gc>(api: &mut lina::vm::api::Api<'_, 'gc>, rt: Runtime) {
     crate::inkmod::install(api);
     crate::jit::install(api);
     crate::cache::install(api);
+    crate::capillary::install(api);
     crate::metrics::install(api);
 }
 
