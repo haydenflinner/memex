@@ -424,7 +424,14 @@ export async function serve({ args = [], quiet = true, port: wantPort = null } =
     const upMs = VITE_UP_MS;
     const upT0 = Date.now();
     for (;;) {
-        if (await rootUp()) break;
+        if (await rootUp()) {
+            // A cold server returns 200 for a temporary page that reloads
+            // on the first build. Use the same readiness signal as warm Vite.
+            const health = await buildHealth(base);
+            // A busy bundler can miss one health probe. Only a positive
+            // response establishes readiness on this server we just started.
+            if (health?.ready || health?.error) break;
+        }
         if (Date.now() - upT0 > upMs) {
             try { if (vite.pid) process.kill(-vite.pid, 'SIGKILL'); } catch {}
             stopVite();
@@ -446,8 +453,7 @@ export async function serve({ args = [], quiet = true, port: wantPort = null } =
     // timeout with no hint. And a failed rebuild afterwards keeps
     // serving the stale bundle — same silence. Watch the health
     // endpoint for the vite's whole life and say both the moment they
-    // land; the loop dies with the child, so close() ends it. serve()
-    // does not wait for the bundle — cold boot costs nothing extra.
+    // land. The loop dies with the child, so close() ends it.
     if (!warmMode) {
         let lastErr = err;
         let endpointSeen = false;

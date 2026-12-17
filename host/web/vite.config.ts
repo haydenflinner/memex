@@ -1793,6 +1793,10 @@ export default defineConfig(({ command, mode }) => {
             outDir,
             copyPublicDir: false,
             rollupOptions: {
+                // A lazy import leaves the dev bundle stale. When the next
+                // browser opens it, Vite rebuilds and reloads the other tabs.
+                // Build the test entries up front so each device keeps its session.
+                ...(e2eLiteInput ? { experimental: { devMode: { lazy: false } } } : {}),
                 input: lit
                     ? { main: r('index.html'), docs: r('docs.html') }
                     : e2eLiteInput
