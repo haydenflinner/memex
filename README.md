@@ -7,6 +7,11 @@ Vannevar Memex is a local-first, live-evaluated programmable canvas for code, pr
 - **Language:** [haydenflinner/lina](https://github.com/haydenflinner/lina)
 - **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (0 AGPL)
 
+## Two ways to start
+
+- **Build pages, apps, tools, or games *in* Memex (default for users and external agents):** Audit this repository first if you want to check how it works. Then open [https://app.vannevar.tech/](https://app.vannevar.tech/), create a user, and build or playtest on a private page. Share a `#t=link...` write link to playtest multiplayer with a friend or a second browser, and export `.memex` back to git when ready. **Do not compile Rust, WASM, Vite, or a local keeper just to write or test a `.memex` page.** For MCP-driven agent edits against a live `https://app.vannevar.tech/?agent` tab, follow [vannevar/skill/SKILL.md](vannevar/skill/SKILL.md), which needs only one `literate-agent-mcp` binary and zero WASM, Vite, or keeper builds.
+- **Change the Memex host or compiler itself (Rust, WASM, Svelte, Lina):** Only then follow [docs/building.memex](docs/building.memex) (`./setup-worktree.sh`, `tools/doctor`, and local or remote builds).
+
 ## How it works
 
 A **page** (`.memex`) is an infinite canvas combining Typst prose, data tables, ink drawings, and live Lina code cells.
@@ -19,9 +24,11 @@ A **page** (`.memex`) is an infinite canvas combining Typst prose, data tables, 
 
 ## Quickstart
 
-Try it directly in a WebGPU browser at [app.vannevar.tech](https://app.vannevar.tech).
+Try it directly in a WebGPU browser at [app.vannevar.tech](https://app.vannevar.tech): create a user, open a private page, share a `#t=link...` write link for multiplayer playtesting, and export `.memex` back to git when ready.
 
-### Build from source
+### Build from source (host contributors)
+
+Follow [docs/building.memex](docs/building.memex) only when changing the Rust host, WASM runtime, Svelte app, or Lina compiler:
 
 ```sh
 git clone --recurse-submodules https://github.com/haydenflinner/memex.git

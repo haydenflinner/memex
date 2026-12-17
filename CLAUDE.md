@@ -1,11 +1,16 @@
 # Lina is the lingua franca
 
+## Start here: hosted app vs. host builds
+
+- **Build pages, apps, tools, or games *in* Memex (default):** Audit the repo first if you want to check trust, then open **`https://app.vannevar.tech/`**, create a user, and build or playtest on a private page. Share a `#t=link...` write link for multiplayer with a friend or second browser, and export `.memex` back to git when ready. **Do not compile Rust, WASM, Vite, or a local keeper just to write or test a `.memex` page.** For MCP edits against a live `https://app.vannevar.tech/?agent` tab, follow [vannevar/skill/SKILL.md](vannevar/skill/SKILL.md). That path uses one `literate-agent-mcp` binary and zero WASM, Vite, or keeper builds.
+- **Change the Memex host or compiler itself (Rust, WASM, Svelte, Lina):** Only then follow [docs/building.memex](docs/building.memex) (`./setup-worktree.sh`, `tools/doctor`, local or remote builds).
+
 Read [AGENTS.md](AGENTS.md) before you edit. The same rules apply to Claude.
 
 Read the [capabilities map](docs/capabilities.memex) before you design or propose a new language, GPU, std or host capability. Build on the primitives it lists. Do not make a second copy of one.
 
 Keep apps, lessons, and docs in `.memex` pages. Write all new logic, scripts, tools, probes, and tests in Lina. Use `.lina` kits for shared code and `host/web/memex/*.lina` with `tsgen` for browser modules. Ratchet 7 (`no-new-js-ts`) forbids new hand-written JavaScript and TypeScript. Never track `.gen.*` files or generated shims.
 
-Use `tools/memex` for repo tasks and `tools/lina` for standalone Lina. Always use `tools/build-lock` for heavy work. Never pass `--no-lock`.
+Use `tools/memex` for repo tasks and `tools/lina` for standalone Lina. Use `tools/build-lock` for heavy work. Never pass `--no-lock`.
 
 All Lina subcommands accept `--json`. Use `tools/lina check --json` for diagnostics and `tools/lina run --json` to stream JSONL with print templates and typed values.
