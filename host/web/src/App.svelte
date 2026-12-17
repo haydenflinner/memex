@@ -733,6 +733,7 @@
         <div
             class="cards"
             class:editing={ui.showCardChrome && app.tool === 'cursor'}
+            class:readcode={!ui.showCardChrome && app.tool === "cursor" && vp.showCode && !ui.phoneFlow}
             class:inking={app.tool === 'draw'}
             class:notes={ui.annotate}
             class:codelens={(ui.lens === 'code' || deskmode.desk === 'ide') && app.tool === 'cursor'}
