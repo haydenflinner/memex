@@ -58,6 +58,11 @@ type Spec = { name: string; url?: string; build?: (d: unknown, ctx: unknown) => 
 try {
     const bundle = await server.ssrLoadModule('/src/bundle.ts');
     const specs = bundle.bundleSpecs() as Spec[];
+    // The browser loads the admin kit and its dependencies on demand.
+    const loaders = await server.ssrLoadModule('/src/bundleloaders.gen.ts');
+    const parts = await loaders.loadBookById('parts-singles') as Spec[];
+    const existing = new Set(specs.map((s) => s.name));
+    specs.push(...parts.filter((s) => !existing.has(s.name)));
     const only = process.env.BUNDLE_ONLY?.split(',').map((s) => s.trim().toLowerCase());
 
     // Build every page first: an include names another shipped page, and
@@ -103,6 +108,10 @@ try {
     };
 
     const names = [...pages.keys()].sort();
+    const selected = (name: string) => !only || only.some((o) => name === o || leafOf(name) === o);
+    // Check the whole selection before sharding. A shard may have no matches.
+    if (only) check('BUNDLE_ONLY selects a runnable page', names.some((name) =>
+        selected(name) && pages.get(name)!.own.trim() && !why(SKIP, name)), only.join(', '));
     let compiled = 0;
     const slow: string[] = [];
     // A part (a kit whose own code needs its user's names) fails alone
@@ -113,7 +122,7 @@ try {
     const usedByGood = new Set<string>();
     names.forEach((name, i) => {
         if (!inShard(i)) return;
-        if (only && !only.some((o) => name === o || leafOf(name) === o)) return;
+        if (!selected(name)) return;
         const p = pages.get(name)!;
         if (!p.own.trim() || why(SKIP, name)) return;
         const t0 = Date.now();
@@ -141,6 +150,7 @@ try {
             broken.set(name, rep.compileError.split('\n').slice(0, 6).join(' | '));
             return;
         }
+        if (only && !missing?.length) console.log(`${name}: includes resolve, compiles`);
         // every page spliced in, at any depth, compiled inside this one
         for (const included of includedNames) usedByGood.add(includedLeaf(included));
         const red = (rep.results ?? []).filter((r) => !r.ok);
