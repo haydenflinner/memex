@@ -6680,7 +6680,12 @@ pub(crate) mod shipped {
     /// `use name` for anything else that *is* a page is the host's
     /// splice spelling (sheets-test's own comment documents it): the
     /// page's source comes in and the use line drops.
-    const LIBS: &[&str] = &["std", "game", "sim", "world", "squish", "tensor", "cpp", "cad"];
+    /// `paperbot` is the host's device module (`paperbot::state()`), and
+    /// a game page shares its name: paperbotlink's `use paperbot;` reads
+    /// the module, never the page.
+    const LIBS: &[&str] = &[
+        "std", "game", "sim", "world", "squish", "tensor", "cpp", "cad", "paperbot",
+    ];
 
     /// Bare `use name;` lines that name a shipped page (not a library).
     pub(crate) fn bare_use_page(
@@ -6721,6 +6726,131 @@ pub(crate) mod shipped {
         out
     }
 
+    /// The shipped stem a `use "…"` spec names: `./orm-kit`,
+    /// `orm-kit.lina` and `../memex/venti` read as `orm-kit` and `venti`.
+    pub(crate) fn stem_of(spec: &str) -> String {
+        let stem = parse::imports::page_stem(spec);
+        stem.rsplit('/').next().unwrap_or(stem).to_lowercase()
+    }
+
+    /// The file a `use "spec"` line in `from` names, by the CLI's rule
+    /// (`parse::imports::ImportTarget`): a path or a `.memex` name looks
+    /// next to the includer, and a bare name looks there and then in
+    /// the shipped stem map, the app's global page list. A path or a
+    /// `page:` name that names no file is the `Err`. A bare name that
+    /// names no page is `None`: it is the host's (a library module).
+    pub(crate) fn resolve_use(
+        from: &std::path::Path,
+        spec: &str,
+        pages: &std::collections::HashMap<String, std::path::PathBuf>,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let target = parse::imports::ImportTarget::new(spec);
+        if !target.named {
+            let dir = from.parent().unwrap_or(std::path::Path::new("."));
+            for file in &target.files {
+                let path = dir.join(file);
+                if path.is_file() {
+                    return Ok(Some(path));
+                }
+            }
+        }
+        if !target.local {
+            if let Some(p) = pages.get(&stem_of(spec)) {
+                return Ok(Some(p.clone()));
+            }
+        }
+        if target.local || target.named {
+            return Err(format!(
+                "{}: `use \"{spec}\"` names no file",
+                from.display()
+            ));
+        }
+        Ok(None)
+    }
+
+    /// The text a page gives as a member: a `.lina` file whole, or the
+    /// code cards of a `.memex` page. The code comes from the CLI's walk
+    /// (`solve::file_uses`), whose entry page keeps all of its code.
+    pub(crate) fn member_source(path: &std::path::Path) -> Result<String, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if path.extension().and_then(|e| e.to_str()) != Some("memex") {
+            return Ok(raw);
+        }
+        solve::file_uses::include_files(path, raw)
+            .map_err(|e| e.to_string())?
+            .pop()
+            .map(|f| f.source)
+            .ok_or_else(|| format!("{}: no code", path.display()))
+    }
+
+    /// A page's include closure in run order for the lint sweep: each
+    /// page after the pages it uses (depth-first, post-order), the page
+    /// itself left out. `from` is the page's file and `own` the text to
+    /// walk. The walk keys each page by its file, so `use "schema-kit"`
+    /// and `use "./schema-kit"` load one copy. A member takes its file
+    /// stem as its name. The files in `skip` never load. `use "…"` lines resolve
+    /// by [`resolve_use`], bare `use page;` lines by [`bare_use_page`].
+    /// Every name that resolves to no file is in the `Err`.
+    pub(crate) fn closure(
+        from: &std::path::Path,
+        own: &str,
+        skip: &[std::path::PathBuf],
+        pages: &std::collections::HashMap<String, std::path::PathBuf>,
+    ) -> Result<Vec<(String, String)>, Vec<String>> {
+        struct Walk<'p> {
+            pages: &'p std::collections::HashMap<String, std::path::PathBuf>,
+            seen: std::collections::HashSet<std::path::PathBuf>,
+            out: Vec<(String, String)>,
+            missing: Vec<String>,
+        }
+        impl Walk<'_> {
+            fn uses(&mut self, from: &std::path::Path, src: &str) {
+                for spec in crate::include_names(src) {
+                    match resolve_use(from, &spec, self.pages) {
+                        Ok(Some(path)) => self.visit(&path),
+                        Ok(None) => {}
+                        Err(e) => self.missing.push(e),
+                    }
+                }
+                for name in bare_use_page(src, self.pages) {
+                    let path = self.pages[&name.to_lowercase()].clone();
+                    self.visit(&path);
+                }
+            }
+            fn visit(&mut self, path: &std::path::Path) {
+                let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if !self.seen.insert(key) {
+                    return;
+                }
+                let src = match member_source(path) {
+                    Ok(src) => src,
+                    Err(e) => {
+                        self.missing.push(e);
+                        return;
+                    }
+                };
+                self.uses(path, &src);
+                let name = path.file_stem().unwrap().to_string_lossy().to_lowercase();
+                self.out.push((name, src));
+            }
+        }
+        let mut walk = Walk {
+            pages,
+            seen: std::iter::once(from)
+                .chain(skip.iter().map(std::path::PathBuf::as_path))
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+                .collect(),
+            out: Vec::new(),
+            missing: Vec::new(),
+        };
+        walk.uses(from, own);
+        if walk.missing.is_empty() {
+            Ok(walk.out)
+        } else {
+            Err(walk.missing)
+        }
+    }
+
     /// The include resolver the sweeps' splice closures reach for,
     /// stem → source across every shipped dir (the same names the
     /// app's global page list sees).
@@ -6749,11 +6879,13 @@ pub(crate) mod shipped {
             queue.extend(bare_use_page(&src, pages));
             let mut seen = std::collections::HashSet::new();
             while let Some(name) = queue.pop() {
-                if !seen.insert(name.to_lowercase()) {
+                // `./orm-kit` consumes the page `orm-kit`
+                let name = stem_of(&name);
+                if !seen.insert(name.clone()) {
                     continue;
                 }
-                consumed.insert(name.to_lowercase());
-                if let Some(p) = pages.get(&name.to_lowercase()) {
+                consumed.insert(name.clone());
+                if let Some(p) = pages.get(&name) {
                     let inc = std::fs::read_to_string(p).unwrap();
                     queue.extend(crate::include_names(&inc));
                     queue.extend(bare_use_page(&inc, pages));
@@ -7982,7 +8114,8 @@ check square(4) == 16
         );
         // Each card rides up its `hand_levels` level, 12 px a step: A-5
         // of spades climbs evenly, the full house keeps its pair on one
-        // level and its trips on another, 5 steps higher.
+        // level and its trips on another, 5 steps higher. Up is -y: the
+        // field is y-down (d0fc7e206), so `LEVEL_DY = 12.0px↑` is -12.
         let face_ys = |name: &str| -> Vec<f64> {
             gets(name)
                 .iter()
@@ -7992,8 +8125,8 @@ check square(4) == 16
                 })
                 .collect()
         };
-        assert_eq!(face_ys("hand"), [0.0, 12.0, 24.0, 36.0, 48.0]);
-        assert_eq!(face_ys("boat"), [0.0, 0.0, 60.0, 60.0, 60.0]);
+        assert_eq!(face_ys("hand"), [0.0, -12.0, -24.0, -36.0, -48.0]);
+        assert_eq!(face_ys("boat"), [0.0, 0.0, -60.0, -60.0, -60.0]);
         // `peek`'s cards carry `sheet = "deck"`, three `deck#i` sprites.
         let mut names: Vec<&str> = gets("peek")
             .iter()
@@ -9305,35 +9438,20 @@ let c = Canvas { x = 500.0 }
                     panic!("{}: in-place includes: {missing:?}", path.display())
                 });
             }
-            // The closure in run order, the same walk `splice_includes`
-            // takes (`include_order`), plus bare `use page;` lines naming a
-            // shipped page. An unresolvable name compiles as an empty file
-            // (the compile says so if the page needed it).
-            let skip: Vec<String> = std::iter::once(stem.clone())
-                .chain(members.iter().map(|m| m.0.clone()))
+            // The closure in run order, the walk `splice_includes` takes,
+            // plus bare `use page;` lines naming a shipped page. A relative
+            // or `.memex` name resolves next to the page that writes it
+            // (`shipped::closure`), and a name that names no file fails
+            // the sweep here.
+            let skip: Vec<std::path::PathBuf> = members
+                .iter()
+                .filter_map(|m| pages.get(&m.0).cloned())
                 .collect();
-            let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
             // An embed's splice already carries its closure inside
             // `own`; ordering it again would splice its imports twice.
             let order_src = if in_place { "" } else { own.as_str() };
-            let order = crate::include_order_with(
-                order_src,
-                &skip,
-                |src| {
-                    let mut names = include_names(src);
-                    names.extend(crate::shipped::bare_use_page(src, &pages));
-                    names
-                },
-                |name| {
-                    Some(
-                        pages
-                            .get(&name.to_lowercase())
-                            .map(|p| std::fs::read_to_string(p).unwrap())
-                            .unwrap_or_default(),
-                    )
-                },
-            )
-            .unwrap_or_else(|missing| panic!("{}: include caps: {missing:?}", path.display()));
+            let order = crate::shipped::closure(path, order_src, &skip, &pages)
+                .unwrap_or_else(|missing| panic!("{}: includes: {missing:?}", path.display()));
             // Comment out each `use name;` line, linewise, not a
             // substring replace: sheets-test quotes `use sheets;`
             // inside backticks in its own header comment.
@@ -9364,11 +9482,18 @@ let c = Canvas { x = 500.0 }
             }
             // data-card accessor stub the app prepends (`_name` reads as
             // intentionally unused, matching the app's real `fn data`).
-            if own.match_indices("data(").any(|(i, _)| {
-                i == 0
-                    || (!own.as_bytes()[i - 1].is_ascii_alphanumeric()
-                        && own.as_bytes()[i - 1] != b'_')
-            }) && !own.contains("fn data")
+            // A kit can make the call for its page (sightwords-kit reads
+            // `data("sightwords")` for sightword-camera), so look at every
+            // member, not only the page's own text.
+            let calls_data = |src: &str| {
+                src.match_indices("data(").any(|(i, _)| {
+                    i == 0
+                        || (!src.as_bytes()[i - 1].is_ascii_alphanumeric()
+                            && src.as_bytes()[i - 1] != b'_')
+                })
+            };
+            if members.iter().any(|(_, src)| calls_data(src))
+                && !members.iter().any(|(_, src)| src.contains("fn data("))
             {
                 members.insert(
                     0,

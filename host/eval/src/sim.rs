@@ -3330,8 +3330,10 @@ mod tests {
             while !game::quitting() {
                 n += 1;
                 if n == 3 {
-                    let x = l.get("x");
-                    l.set("seen", if x == null { 0 } else { x! });
+                    // `??`, not `x!` after a null test: lina narrows `x`
+                    // there, and `!` on its still-unknown element type is
+                    // an invalid unwrap (todo: lina narrowed-unwrap row)
+                    l.set("seen", l.get("x") ?? 0);
                 }
                 game::yield_frame();
             }"#;
@@ -3373,8 +3375,7 @@ mod tests {
                 n += 1;
                 if n == 2 {
                     l.set("drained", l.drain().len());
-                    let s = l.map("seats").get("left");
-                    l.set("seat", if s == null { 0 } else { s! });
+                    l.set("seat", l.map("seats").get("left") ?? 0);
                 }
                 game::yield_frame();
             }"#;

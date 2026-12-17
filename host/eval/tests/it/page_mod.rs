@@ -14,8 +14,10 @@ fn cards() -> Vec<Card> {
 }
 
 /// Card coordinates are sheet units, y down: a bare number, a drawing
-/// `px` value and a computed value with no direction at a `↓` slot are
-/// compile errors; a card's own `y` goes back in as it came out.
+/// `px` value and a value that points up at a `↓` slot are compile
+/// errors. A computed value with no direction reads its positive end,
+/// and down is positive (y-down since d0fc7e206), so it moves the card
+/// down. A card's own `y` goes back in as it came out.
 // r[verify page.sheet-units]
 #[test]
 fn card_coordinates_are_sheet_units() {
@@ -24,8 +26,17 @@ fn card_coordinates_are_sheet_units() {
     assert!(bare.contains("sheet"), "{bare}");
     let px = refused("page::move(\"b2\", 10.0px, 20.0px);\n");
     assert!(px.contains("sheet") && px.contains("px"), "{px}");
-    let undirected = refused("let h = page::card(\"b2\")!.h;\npage::move(\"b2\", 0.0sheet, h * 2.0);\n");
-    assert!(undirected.contains("↓"), "{undirected}");
+    let up = refused("let h = page::card(\"b2\")!.h;\npage::move(\"b2\", 0.0sheet, h↑);\n");
+    assert!(up.contains("↓"), "{up}");
+    let undirected = run(
+        "let h = page::card(\"b2\")!.h;\npage::move(\"b2\", 0.0sheet, h * 2.0);\n",
+        cards(),
+    );
+    assert_eq!(undirected.fault, None);
+    assert_eq!(
+        undirected.ops,
+        vec![json!({"op": "move", "card": "b2", "x": 0.0, "y": 80.0})]
+    );
     let out = run("let c = page::card(\"b2\")!;\npage::move(c.id, c.x + 5.0sheet, c.y + c.h↓);\n", cards());
     assert_eq!(out.fault, None);
     assert_eq!(out.ops, vec![json!({"op": "move", "card": "b2", "x": 5.0, "y": 100.0})]);

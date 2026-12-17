@@ -36,6 +36,8 @@ const MIRROR: f64 = 800.0;
 /// bit for bit.
 const FRAMES: usize = 5000;
 
+/// `path` as it was at `BASE`. `BASE` predates the `.mimas` to `.lina`
+/// rename (04a6af145), so callers name the old `.mimas` paths.
 fn git_show(path: &str) -> String {
     let out = std::process::Command::new("git")
         .args(["show", &format!("{BASE}:{path}")])
@@ -206,8 +208,8 @@ fn tape(f: usize) -> Input {
 #[test]
 fn axes_refactor_replays_in_the_mirror() {
     let mut old = compile_pong(
-        &git_show("host/web/games/pong.lina"),
-        &git_show("host/web/games/game-kit.lina"),
+        &git_show("host/web/games/pong.mimas"),
+        &git_show("host/web/games/game-kit.mimas"),
     );
     let mut new = compile_pong(&games_dir("pong.lina"), &games_dir("game-kit.lina"));
 
