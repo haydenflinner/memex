@@ -383,6 +383,10 @@ fn default_includes() -> BTreeMap<String, String> {
     // The same files the browser admin runs: one rule source.
     map.insert("schema-kit".to_owned(), SCHEMA_KIT_LINA.to_owned());
     map.insert("form-kit".to_owned(), FORM_KIT_LINA.to_owned());
+    let orm = include_str!("../../web/lessons/orm-kit.lina").trim_start_matches("use \"./schema-kit\";");
+    let core = include_str!("../../web/lessons/orm-core.lina").trim_start_matches("use \"./orm-kit\";");
+    let admin = include_str!("../../web/lessons/admin-db.lina").trim_start_matches("use \"./orm-core\";");
+    map.insert("admin-db".to_owned(), format!("use \"schema-kit\";\n{orm}\n{core}\n{admin}"));
     map
 }
 
@@ -460,9 +464,7 @@ fn model_page(source: &str) -> Result<String, String> {
         .ok_or_else(|| "Unclosed card".to_owned());
     let models = card(intro.split_once("\n```lina\n").ok_or("Missing Lina models")?.1)?;
     let app = card(rest)?;
-    let orm = include_str!("../../web/lessons/orm-kit.lina").trim_start_matches("use \"./schema-kit\";");
-    let core = include_str!("../../web/lessons/orm-core.lina").trim_start_matches("use \"./orm-kit\";");
-    Ok(format!("use \"schema-kit\";\n{orm}\n{core}\n{models}\n{app}"))
+    Ok(format!("use \"admin-db\";\n{models}\n{app}"))
 }
 
 /// Probe whether a function taking a single `str` argument is defined on `page`

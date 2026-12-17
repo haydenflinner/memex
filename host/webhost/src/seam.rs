@@ -11,6 +11,7 @@ use crate::federation::{
     valid_slug, CastleInvite, CastleJoinRequest, CastleRole, FedEnvelope, FedIdentity, FedManifest,
     PullAuth, QualifiedPageName,
 };
+use crate::model_db::operations::{op, Store};
 use crate::page_core::{
     encode_form_lines, CompiledPageInfo, PageEngine, PageRequest, WebEffect, WebResp,
     MAX_HOST_ROUNDS, STATUS_NEED_HOST,
@@ -25,7 +26,6 @@ use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUp
 use base64::Engine as _;
 use futures_util::{SinkExt as _, StreamExt as _, TryStreamExt as _};
 use hyper_util::rt::TokioIo;
-use laravel::cache;
 use laravel::config::database::ConnectionConfig;
 use laravel::config::filesystems::LocalDisk;
 use laravel::config::mail::MailerConfig;
@@ -39,11 +39,9 @@ use laravel::http::sse::{Event as SseEvent, EventStream};
 use laravel::http::{IntoResponse as _, Json, Method, Request, Response, StatusCode};
 use laravel::mail::{self, Attachment, Email, Message, SentMessage, Transport};
 use laravel::queue::Queueable;
-use laravel::rate_limit::{self, Limit};
 use laravel::routing::Params;
 use laravel::storage;
 use laravel::testing::MakesHttpRequests;
-use laravel::time::ToSpan;
 use laravel::Application;
 use literate_seal::{
     pqhybrid::{HybridSignature, HybridVerifyingKey, PqSealedBox},
@@ -149,7 +147,7 @@ pub struct WebHostConfig {
     /// Optional root directory for scoped per-page blob storage (`laravel::storage`).
     /// When `None`, an isolated ephemeral directory is created and cleaned up on drop.
     pub storage_dir: Option<PathBuf>,
-    /// Run background SQLite DB queue worker and cron scheduler tasks (default: `true`).
+    /// Run background database queue worker and cron scheduler tasks (default: `true`).
     pub enable_background_workers: bool,
     /// Explicitly trusted reverse-proxy IPs or CIDRs (e.g. `"127.0.0.1"`, `"10.0.0.0/8"`,
     /// `"fd00::/8"`). Empty by default: forwarded client-IP headers (`cf-connecting-ip`,
@@ -747,7 +745,9 @@ mod vox;
 /// Shared state stored in the Laravel service container.
 #[derive(Clone)]
 struct HostState {
+    store: Store,
     model_db: Option<crate::model_db::ModelDb>,
+    reader: Arc<tokio::sync::OnceCell<crate::model_db::ModelDb>>,
     engine: PageEngine,
     page_info: Arc<RwLock<CompiledPageInfo>>,
     assets_dir: Option<PathBuf>,
@@ -783,12 +783,10 @@ pub struct NinaEffectJob {
 #[laravel::queue::job]
 impl NinaEffectJob {
     async fn handle(self) -> laravel::Result<()> {
-        let now_ms = unix_ms();
-        db::query!(
-            "INSERT INTO nina_job_log (job_kind, job_key, payload, ran_at) VALUES ({self.job_kind}, {self.key}, {self.payload}, {now_ms})"
-        )
-        .insert()
-        .await?;
+        let state = laravel::resolve::<HostState>().await?;
+        state.store.write(op!("INSERT INTO nina_job_log (job_kind,job_key,payload,ran_at) VALUES (?,?,?,?)",
+            self.job_kind.as_str(), self.key.as_str(), self.payload.as_str(), unix_ms()))
+            .await.map_err(laravel::Error::msg)?;
         Ok(())
     }
 }
@@ -997,6 +995,8 @@ impl WebHost {
         let trusted_proxy_nets = parse_trusted_proxies(&cfg.trusted_proxies);
         let app_url_for_state = cfg.app_url.clone();
         let state = HostState {
+            store: Store::default(),
+            reader: Arc::default(),
             model_db: crate::model_db::ModelDb::configured().await.map_err(WebHostError::Boot)?,
             engine,
             page_info: Arc::new(RwLock::new(initial_info.clone())),
@@ -1142,16 +1142,17 @@ impl WebHost {
             *guard = Some(app.clone());
         }
 
-        // Initialize operational SQLite tables and apply any page-declared idempotent migrations.
+        // Initialize operational tables and apply any page-declared idempotent migrations.
         // Retry transient SQLite lock/acquire contention when multiple hosts boot concurrently
         // against the same shared SQLite file.
+        let store = state.store.clone();
         let initial_manifest = initial_info.manifest.clone();
         let init_res: Result<(), String> = app
             .scope(async move || {
                 let mut last_err = String::new();
                 let mut schema_ok = false;
                 for attempt in 0..12 {
-                    match init_schema().await {
+                    match init_schema(&store).await {
                         Ok(()) => {
                             schema_ok = true;
                             break;
@@ -1788,7 +1789,7 @@ impl WebHost {
         })
     }
 
-    /// Push a durable async job directly onto the SQLite DB queue (`nina_jobs`).
+    /// Push a durable async job directly onto the database queue (`nina_jobs`).
     pub async fn enqueue_job(
         &self,
         queue: &str,
@@ -1801,11 +1802,12 @@ impl WebHost {
         let k = job_kind.to_owned();
         let jk = key.to_owned();
         let p = payload.to_owned();
+        let store = self.state.store.clone();
         let notify = Arc::clone(&self.state.queue_notify);
         let res: Result<i64, String> = self
             .app
             .scope(async move || {
-                let id = push_db_job_in_scope(&q, &k, &jk, &p, max_attempts).await?;
+                let id = store.enqueue(&q, &k, &jk, &p, max_attempts, unix_ms()).await?;
                 notify.notify_one();
                 Ok(id)
             })
@@ -1813,7 +1815,7 @@ impl WebHost {
         res.map_err(WebHostError::Database)
     }
 
-    /// Manually process at most one pending job from the SQLite DB queue (`nina_jobs`).
+    /// Manually process at most one pending job from the database queue (`nina_jobs`).
     pub async fn process_one_queued_job(&self) -> Result<bool, WebHostError> {
         let state = self.state.clone();
         let res = self
@@ -1943,7 +1945,14 @@ impl WebHost {
     }
 }
 
-async fn init_schema() -> laravel::Result<()> {
+async fn init_schema(store: &Store) -> laravel::Result<()> {
+    // Laravel parks idle leases ahead of SQLx. Check out through Laravel
+    // so a parked :memory: writer remains available to operational batches.
+    let local = db::default_connection_for::<Sqlite>()?;
+    store.boot(move || {
+        let writer = local.clone();
+        Box::pin(async move { writer.acquire().await.map_err(|e| e.to_string()) })
+    }).await.map_err(laravel::Error::msg)?;
     let conn = db::default_connection()?;
     conn.query("PRAGMA foreign_keys = ON").statement().await?;
     conn.query(
@@ -1976,94 +1985,6 @@ async fn init_schema() -> laravel::Result<()> {
             email TEXT PRIMARY KEY REFERENCES waitlist(email) ON DELETE CASCADE,
             state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'sent', 'failed')),
             updated_at INTEGER NOT NULL
-        )",
-    )
-    .statement()
-    .await?;
-    conn.query(
-        "CREATE TABLE IF NOT EXISTS nina_kv (
-            k TEXT PRIMARY KEY,
-            v TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
-        )",
-    )
-    .statement()
-    .await?;
-    conn.query(
-        "CREATE TABLE IF NOT EXISTS nina_job_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            job_kind TEXT NOT NULL,
-            job_key TEXT NOT NULL,
-            payload TEXT NOT NULL,
-            ran_at INTEGER NOT NULL
-        )",
-    )
-    .statement()
-    .await?;
-    conn.query(
-        "CREATE TABLE IF NOT EXISTS nina_jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            queue TEXT NOT NULL DEFAULT 'default',
-            job_kind TEXT NOT NULL,
-            job_key TEXT NOT NULL DEFAULT '',
-            payload TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'done', 'failed')),
-            attempts INTEGER NOT NULL DEFAULT 0,
-            max_attempts INTEGER NOT NULL DEFAULT 3,
-            available_at INTEGER NOT NULL,
-            reserved_at INTEGER,
-            lease_token TEXT NOT NULL DEFAULT '',
-            lease_expires_at INTEGER,
-            last_error TEXT NOT NULL DEFAULT '',
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        )",
-    )
-    .statement()
-    .await?;
-    // Upgrade existing SQLite databases created before lease columns existed.
-    let job_cols = conn.query("PRAGMA table_info(nina_jobs)").select().await?;
-    let mut has_lease_token = false;
-    let mut has_lease_expires = false;
-    for r in &job_cols {
-        let name: String = r.try_get("name").unwrap_or_default();
-        if name == "lease_token" {
-            has_lease_token = true;
-        } else if name == "lease_expires_at" {
-            has_lease_expires = true;
-        }
-    }
-    if !has_lease_token {
-        conn.query("ALTER TABLE nina_jobs ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''")
-            .statement()
-            .await?;
-    }
-    if !has_lease_expires {
-        conn.query("ALTER TABLE nina_jobs ADD COLUMN lease_expires_at INTEGER")
-            .statement()
-            .await?;
-    }
-    conn.query(
-        "CREATE INDEX IF NOT EXISTS nina_jobs_ready ON nina_jobs (status, available_at, id)",
-    )
-    .statement()
-    .await?;
-    conn.query(
-        "CREATE INDEX IF NOT EXISTS nina_jobs_lease ON nina_jobs (status, lease_expires_at, id)",
-    )
-    .statement()
-    .await?;
-    conn.query(
-        "CREATE TABLE IF NOT EXISTS nina_failed_jobs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            original_job_id INTEGER NOT NULL,
-            queue TEXT NOT NULL,
-            job_kind TEXT NOT NULL,
-            job_key TEXT NOT NULL,
-            payload TEXT NOT NULL,
-            attempts INTEGER NOT NULL,
-            error TEXT NOT NULL,
-            failed_at INTEGER NOT NULL
         )",
     )
     .statement()
@@ -2158,20 +2079,6 @@ async fn init_schema() -> laravel::Result<()> {
             id INTEGER PRIMARY KEY CHECK (id = 1),
             locked_at INTEGER NOT NULL
         )",
-    )
-    .statement()
-    .await?;
-    conn.query(
-        "CREATE TABLE IF NOT EXISTS nina_revoked_sessions (
-            session_id TEXT PRIMARY KEY,
-            revoked_at INTEGER NOT NULL,
-            expires_at INTEGER NOT NULL
-        )",
-    )
-    .statement()
-    .await?;
-    conn.query(
-        "CREATE INDEX IF NOT EXISTS nina_revoked_sessions_exp ON nina_revoked_sessions (expires_at)",
     )
     .statement()
     .await?;
@@ -2307,15 +2214,11 @@ fn new_session_state(ttl_secs: u64) -> SessionState {
     }
 }
 
-async fn is_session_revoked(session_id: &str) -> bool {
+async fn is_session_revoked(store: &Store, session_id: &str) -> bool {
     if session_id.trim().is_empty() {
         return true;
     }
-    let sid = session_id.to_owned();
-    match db::query!("SELECT session_id FROM nina_revoked_sessions WHERE session_id = {sid}")
-        .select_one()
-        .await
-    {
+    match store.one(op!("SELECT session_id FROM nina_revoked_sessions WHERE session_id=?", session_id)).await {
         Ok(Some(_)) => true,
         Ok(None) => false,
         Err(e) => {
@@ -2325,21 +2228,12 @@ async fn is_session_revoked(session_id: &str) -> bool {
     }
 }
 
-async fn revoke_session_id(session_id: &str, expires_at_ms: i64) {
+async fn revoke_session_id(store: &Store, session_id: &str, expires_at_ms: i64) {
     if session_id.trim().is_empty() {
         return;
     }
-    let sid = session_id.to_owned();
     let now = unix_ms();
-    let exp = expires_at_ms.max(now + 60_000);
-    if let Err(e) = db::query!(
-        "INSERT INTO nina_revoked_sessions (session_id, revoked_at, expires_at)
-         VALUES ({sid}, {now}, {exp})
-         ON CONFLICT(session_id) DO UPDATE SET revoked_at = excluded.revoked_at"
-    )
-    .insert()
-    .await
-    {
+    if let Err(e) = store.revoke(session_id, now, expires_at_ms.max(now + 60_000)).await {
         tracing::error!(error = %e, "failed to record revoked session");
     }
 }
@@ -2539,7 +2433,7 @@ async fn load_session_and_cookies(
         if let Ok(mut decoded) = crypt::decrypt::<SessionState>(&pct_decode(enc)) {
             let not_expired = decoded.expires_at_ms > now;
             let not_revoked = !decoded.session_id.is_empty()
-                && !is_session_revoked(&decoded.session_id).await;
+                && !is_session_revoked(&state.store, &decoded.session_id).await;
             if not_expired && not_revoked {
                 if decoded.csrf_token.is_empty() {
                     decoded.csrf_token = generate_csrf_token();
@@ -2880,37 +2774,35 @@ async fn enforce_middleware(
         match MiddlewareTag::parse(raw_tag) {
             MiddlewareTag::Throttle { max, window_secs } => {
                 let key = format!("throttle:{pattern}:{client_ip}");
-                let limit = Limit::per(max, (window_secs as i64).seconds());
-                match rate_limit::attempt(&key, limit).await {
+                match state.store.attempt(&key, max, window_secs as i64, unix_ms()).await {
                     Ok(Ok(quota)) => {
                         extra_headers.push((
                             "x-ratelimit-limit".to_owned(),
-                            quota.limit().to_string(),
+                            max.to_string(),
                         ));
                         extra_headers.push((
                             "x-ratelimit-remaining".to_owned(),
-                            quota.remaining().to_string(),
+                            quota.to_string(),
                         ));
                     }
                     Ok(Err(too_many)) => {
                         let mut resp = Response::new(
                             serde_json::json!({
                                 "error": "Too Many Requests",
-                                "retry_after": too_many.retry_after().as_secs().max(1),
+                                "retry_after": too_many,
                             })
                             .to_string(),
                         )
                         .with_status(StatusCode::TOO_MANY_REQUESTS)
                         .with_header("content-type", "application/json; charset=utf-8");
-                        for (hk, hv) in too_many.headers() {
-                            if let (Some(name), Ok(val)) = (hk, hv.to_str()) {
-                                resp = resp.with_header(name.as_str(), val.to_owned());
-                            }
-                        }
+                        resp = resp.with_header("retry-after", too_many.to_string())
+                            .with_header("x-ratelimit-limit", max.to_string())
+                            .with_header("x-ratelimit-remaining", "0");
                         return Some(resp);
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "rate limiter failed");
+                        return Some(Response::new("Unavailable").with_status(StatusCode::SERVICE_UNAVAILABLE));
                     }
                 }
             }
@@ -3451,8 +3343,7 @@ async fn dispatch_admin_request(
         return Response::new("Not found.\n").with_status(StatusCode::NOT_FOUND);
     };
     // A bounded rate per client IP slows guessing at tokens.
-    let limit = Limit::per(240, 60_i64.seconds());
-    if let Ok(Err(_)) = rate_limit::attempt(&format!("admin:{client_ip}"), limit).await {
+    if !matches!(state.store.attempt(&format!("admin:{client_ip}"), 240, 60, unix_ms()).await, Ok(Ok(_))) {
         return admin_json(StatusCode::TOO_MANY_REQUESTS, serde_json::json!({ "error": "Too many admin requests. Wait a minute." }));
     }
     let token = request
@@ -3817,7 +3708,7 @@ async fn execute_effect_or_op(
         }
         "auth_login" => {
             if !session.user_id.is_empty() && !session.session_id.is_empty() {
-                revoke_session_id(&session.session_id, session.expires_at_ms).await;
+                revoke_session_id(&state.store, &session.session_id, session.expires_at_ms).await;
             }
             let now = unix_ms();
             let ttl_ms = (state.session_ttl_secs.max(1) as i64).saturating_mul(1000);
@@ -3835,7 +3726,7 @@ async fn execute_effect_or_op(
         }
         "auth_logout" => {
             if !session.session_id.is_empty() {
-                revoke_session_id(&session.session_id, session.expires_at_ms).await;
+                revoke_session_id(&state.store, &session.session_id, session.expires_at_ms).await;
             }
             let now = unix_ms();
             let ttl_ms = (state.session_ttl_secs.max(1) as i64).saturating_mul(1000);
@@ -3869,10 +3760,16 @@ async fn execute_effect_or_op(
                 "valid": ok,
             }))
         }
-        "model_batch" => {
+        "model_read" | "model_batch" => {
             let Some(db) = &state.model_db else {
                 return EffectOutcome::result(serde_json::json!({"ok":false}));
             };
+            let db = if eff.kind == "model_read" {
+                match state.reader.get_or_try_init(crate::model_db::ModelDb::reader).await {
+                    Ok(reader) if reader.dialect == db.dialect => reader,
+                    _ => return EffectOutcome::result(serde_json::json!({"ok":false})),
+                }
+            } else { db };
             match db.run(&eff.b).await {
                 Ok(result) => EffectOutcome::result(result),
                 Err(e) => {
@@ -3944,12 +3841,7 @@ async fn execute_effect_or_op(
         }
         "kv_set" => {
             let now = unix_ms();
-            match db::query!(
-                "INSERT INTO nina_kv (k, v, updated_at) VALUES ({eff.a}, {eff.b}, {now})
-                 ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at"
-            )
-            .insert()
-            .await
+            match state.store.put(false, &eff.a, &eff.b, now).await
             {
                 Ok(_) => EffectOutcome::result(serde_json::json!({ "ok": true })),
                 Err(e) => {
@@ -3960,12 +3852,10 @@ async fn execute_effect_or_op(
         }
         "kv_get" => {
             let key = eff.b;
-            match db::query!("SELECT v FROM nina_kv WHERE k = {key}")
-                .select_one()
-                .await
+            match state.store.one(op!("SELECT v FROM nina_kv WHERE k=?",key.as_str())).await
             {
                 Ok(Some(row)) => {
-                    let v: String = row.try_get("v").unwrap_or_default();
+                    let v = &row["v"];
                     EffectOutcome::result(serde_json::json!({
                         "ok": true,
                         "found": true,
@@ -3986,9 +3876,7 @@ async fn execute_effect_or_op(
         }
         "kv_del" => {
             let key = if eff.b.is_empty() { eff.a } else { eff.b };
-            match db::query!("DELETE FROM nina_kv WHERE k = {key}")
-                .delete()
-                .await
+            match state.store.write(op!("DELETE FROM nina_kv WHERE k=?",key.as_str())).await
             {
                 Ok(n) => EffectOutcome::result(serde_json::json!({ "ok": true, "deleted": n })),
                 Err(e) => EffectOutcome::result(serde_json::json!({ "ok": false, "error": e.to_string() })),
@@ -3996,17 +3884,15 @@ async fn execute_effect_or_op(
         }
         "kv_list" => {
             let prefix = format!("{}%", eff.b);
-            match db::query!("SELECT k, v FROM nina_kv WHERE k LIKE {prefix} ORDER BY k ASC LIMIT 500")
-                .select()
-                .await
+            match state.store.rows(op!("SELECT k,v FROM nina_kv WHERE k LIKE ? ORDER BY k ASC LIMIT 500",prefix.as_str())).await
             {
                 Ok(rows) => {
                     let entries: Vec<serde_json::Value> = rows
                         .into_iter()
                         .map(|r| {
                             serde_json::json!({
-                                "key": r.try_get::<String>("k").unwrap_or_default(),
-                                "value": r.try_get::<String>("v").unwrap_or_default(),
+                                "key": r["k"],
+                                "value": r["v"],
                             })
                         })
                         .collect();
@@ -4023,11 +3909,11 @@ async fn execute_effect_or_op(
                 })),
             }
         }
-        "cache_get" => match cache::get::<String>(&eff.b).await {
+        "cache_get" => match state.store.one(op!("SELECT v FROM nina_cache WHERE k=? AND expires_at>?", eff.b.as_str(), unix_ms())).await {
             Ok(Some(v)) => EffectOutcome::result(serde_json::json!({
                 "ok": true,
                 "hit": true,
-                "value": v,
+                "value": v["v"],
             })),
             Ok(None) => EffectOutcome::result(serde_json::json!({
                 "ok": true,
@@ -4041,14 +3927,14 @@ async fn execute_effect_or_op(
             })),
         },
         "cache_put" => {
-            let put_res = if eff.d == "ms" {
+            let ttl = if eff.d == "ms" {
                 let ms = eff.c.trim().parse::<i64>().unwrap_or(1000).max(1);
-                cache::put(&eff.a, &eff.b, ms.milliseconds()).await
+                ms
             } else {
                 let secs = if eff.n > 0 { eff.n } else { 60 };
-                cache::put(&eff.a, &eff.b, secs.seconds()).await
+                secs.saturating_mul(1000)
             };
-            match put_res {
+            match state.store.put(true, &eff.a, &eff.b, unix_ms().saturating_add(ttl)).await {
                 Ok(()) => EffectOutcome::result(serde_json::json!({ "ok": true })),
                 Err(e) => EffectOutcome::result(serde_json::json!({
                     "ok": false,
@@ -4056,7 +3942,7 @@ async fn execute_effect_or_op(
                 })),
             }
         }
-        "cache_forget" => match cache::forget(&eff.a).await {
+        "cache_forget" => match state.store.write(op!("DELETE FROM nina_cache WHERE k=?",eff.a.as_str())).await {
             Ok(_) => EffectOutcome::result(serde_json::json!({ "ok": true })),
             Err(e) => EffectOutcome::result(serde_json::json!({
                 "ok": false,
@@ -4067,20 +3953,20 @@ async fn execute_effect_or_op(
             let max = eff.n.max(1) as u32;
             let win_secs = eff.c.trim().parse::<i64>().unwrap_or(60).max(1);
             let bucket = format!("page:{}:{client_ip}", eff.b);
-            match rate_limit::attempt(&bucket, Limit::per(max, win_secs.seconds())).await {
+            match state.store.attempt(&bucket, max, win_secs, unix_ms()).await {
                 Ok(Ok(quota)) => EffectOutcome::result(serde_json::json!({
                     "ok": true,
                     "allowed": true,
-                    "limit": quota.limit(),
-                    "remaining": quota.remaining(),
+                    "limit": max,
+                    "remaining": quota,
                     "retry_after": 0,
                 })),
                 Ok(Err(too_many)) => EffectOutcome::result(serde_json::json!({
                     "ok": true,
                     "allowed": false,
-                    "limit": too_many.limit(),
+                    "limit": max,
                     "remaining": 0,
-                    "retry_after": too_many.retry_after().as_secs().max(1),
+                    "retry_after": too_many,
                 })),
                 Err(e) => EffectOutcome::result(serde_json::json!({
                     "ok": false,
@@ -4276,7 +4162,7 @@ async fn execute_effect_or_op(
                 eff.d.trim()
             };
             let max_attempts = if eff.n > 0 { eff.n } else { 3 };
-            match push_db_job_in_scope(queue, &eff.a, &eff.b, &eff.c, max_attempts).await {
+            match state.store.enqueue(queue, &eff.a, &eff.b, &eff.c, max_attempts, unix_ms()).await {
                 Ok(id) => {
                     state.queue_notify.notify_one();
                     EffectOutcome::result(serde_json::json!({ "ok": true, "job_id": id }))
@@ -4300,7 +4186,7 @@ async fn execute_effect_or_op(
                     eff.d.trim()
                 };
                 let max_attempts = if eff.n > 0 { eff.n } else { 3 };
-                match push_db_job_in_scope(queue, &eff.a, &eff.b, &eff.c, max_attempts).await {
+                match state.store.enqueue(queue, &eff.a, &eff.b, &eff.c, max_attempts, unix_ms()).await {
                     Ok(id) => {
                         state.queue_notify.notify_one();
                         EffectOutcome::result(serde_json::json!({ "ok": true, "job_id": id }))
@@ -5335,36 +5221,7 @@ async fn load_castle_log_in_scope(castle_id: &str, after_seq: i64) -> Result<Vec
     Ok(out)
 }
 
-// ── Production SQLite DB Queue Worker & Cron Scheduler ──────────────────────
-
-async fn push_db_job_in_scope(
-    queue: &str,
-    job_kind: &str,
-    job_key: &str,
-    payload: &str,
-    max_attempts: i64,
-) -> Result<i64, String> {
-    let now = unix_ms();
-    let max_a = max_attempts.max(1);
-    let conn = db::default_connection_for::<Sqlite>().map_err(|e| e.to_string())?;
-    let res = conn
-        .query(
-            "INSERT INTO nina_jobs (queue, job_kind, job_key, payload, status, attempts, max_attempts, available_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)",
-        )
-        .bind(queue.to_owned())
-        .bind(job_kind.to_owned())
-        .bind(job_key.to_owned())
-        .bind(payload.to_owned())
-        .bind(max_a)
-        .bind(now)
-        .bind(now)
-        .bind(now)
-        .statement()
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(res.last_insert_rowid())
-}
+// ── Database Queue Worker & Cron Scheduler ──────────────────────
 
 fn spawn_db_queue_worker(
     app: Application,
@@ -5405,129 +5262,37 @@ async fn process_one_queued_job_in_scope(state: &HostState) -> Result<bool, Stri
     let lease_ms = state.queue_lease_ms.max(50) as i64;
     let stale_cutoff = now.saturating_sub(lease_ms);
 
-    // 1. Dead-letter any expired `running` job that has already reached `max_attempts`,
-    //    guarded by an atomic ownership check on `lease_token` so concurrent workers
-    //    never duplicate dead-letter entries.
-    let expired_exhausted = db::query!(
-        "SELECT id, queue, job_kind, job_key, payload, attempts, lease_token
-         FROM nina_jobs
-         WHERE status = 'running'
-           AND attempts >= max_attempts
-           AND (
-               (lease_expires_at IS NOT NULL AND lease_expires_at <= {now})
-               OR (lease_expires_at IS NULL AND reserved_at IS NOT NULL AND reserved_at <= {stale_cutoff})
-           )
-         ORDER BY id ASC
-         LIMIT 8"
-    )
-    .select()
-    .await
-    .map_err(|e| e.to_string())?;
-
-    for row in expired_exhausted {
-        let id: i64 = row.try_get("id").unwrap_or(0);
-        let queue: String = row.try_get("queue").unwrap_or_default();
-        let job_kind: String = row.try_get("job_kind").unwrap_or_default();
-        let job_key: String = row.try_get("job_key").unwrap_or_default();
-        let payload: String = row.try_get("payload").unwrap_or_default();
-        let attempts: i64 = row.try_get("attempts").unwrap_or(1);
-        let old_token: String = row.try_get("lease_token").unwrap_or_default();
-        let err_msg = "worker lease expired after max attempts".to_owned();
-
-        let transitioned = db::query!(
-            "UPDATE nina_jobs
-             SET status = 'failed', lease_token = '', lease_expires_at = NULL,
-                 last_error = {err_msg}, updated_at = {now}
-             WHERE id = {id} AND status = 'running' AND lease_token = {old_token}
-             RETURNING id"
-        )
-        .select_one()
-        .await
-        .map_err(|e| e.to_string())?;
-
-        if transitioned.is_some() {
-            db::query!(
-                "INSERT INTO nina_failed_jobs (original_job_id, queue, job_kind, job_key, payload, attempts, error, failed_at)
-                 VALUES ({id}, {queue}, {job_kind}, {job_key}, {payload}, {attempts}, {err_msg}, {now})"
-            )
-            .insert()
-            .await
-            .map_err(|e| e.to_string())?;
-        }
+    let store = &state.store;
+    let expired = store.rows(op!("SELECT id,lease_token FROM nina_jobs
+        WHERE status='running' AND attempts>=max_attempts AND
+        (lease_expires_at<=? OR (lease_expires_at IS NULL AND reserved_at<=?))
+        ORDER BY id LIMIT 8",now,stale_cutoff)).await?;
+    for row in expired {
+        let id = row["id"].as_i64().ok_or("missing job ID")?;
+        let token = row["lease_token"].as_str().ok_or("missing token")?;
+        fail_job(store,id,token,"worker lease expired after max attempts",now).await?;
     }
 
-    // 2. Select next ready `pending` job OR expired-lease `running` job eligible for reclaim.
-    let candidate = db::query!(
-        "SELECT id, queue, job_kind, job_key, payload, attempts, max_attempts, status, lease_token
-         FROM nina_jobs
-         WHERE (status = 'pending' AND available_at <= {now})
-            OR (status = 'running' AND attempts < max_attempts
-                AND (
-                    (lease_expires_at IS NOT NULL AND lease_expires_at <= {now})
-                    OR (lease_expires_at IS NULL AND reserved_at IS NOT NULL AND reserved_at <= {stale_cutoff})
-                ))
-         ORDER BY id ASC
-         LIMIT 1"
-    )
-    .select_one()
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let Some(row) = candidate else {
-        return Ok(false);
-    };
-
-    let id: i64 = row.try_get("id").unwrap_or(0);
-    let queue: String = row.try_get("queue").unwrap_or_default();
-    let job_kind: String = row.try_get("job_kind").unwrap_or_default();
-    let job_key: String = row.try_get("job_key").unwrap_or_default();
-    let payload: String = row.try_get("payload").unwrap_or_default();
-    let prev_attempts: i64 = row.try_get("attempts").unwrap_or(0);
-    let max_attempts: i64 = row.try_get("max_attempts").unwrap_or(3).max(1);
-    let cand_status: String = row.try_get("status").unwrap_or_default();
-    let old_lease_token: String = row.try_get("lease_token").unwrap_or_default();
-
+    // Compare both the token and attempt count. Another worker can claim,
+    // fail and reschedule a pending job between our read and write.
+    let Some(row) = store.one(op!("SELECT id,queue,job_kind,job_key,payload,attempts,max_attempts,status,lease_token
+        FROM nina_jobs WHERE (status='pending' AND available_at<=?)
+        OR (status='running' AND attempts<max_attempts AND
+            (lease_expires_at<=? OR (lease_expires_at IS NULL AND reserved_at<=?)))
+        ORDER BY id LIMIT 1", now, now, stale_cutoff)).await? else { return Ok(false) };
+    let JobRow { id, queue, job_kind, job_key, payload, attempts, max_attempts, status, lease_token } =
+        serde_json::from_value(row).map_err(|e| e.to_string())?;
     let new_lease_token = next_job_lease_token(now);
-    let lease_expires_at = now.saturating_add(lease_ms);
-
-    // 3. Atomically claim (or reclaim expired lease) with optimistic ownership check.
-    let claimed = if cand_status == "pending" {
-        db::query!(
-            "UPDATE nina_jobs
-             SET status = 'running', attempts = attempts + 1, reserved_at = {now},
-                 lease_token = {new_lease_token}, lease_expires_at = {lease_expires_at},
-                 updated_at = {now}
-             WHERE id = {id} AND status = 'pending'
-             RETURNING attempts"
-        )
-        .select_one()
-        .await
-        .map_err(|e| e.to_string())?
-    } else {
-        db::query!(
-            "UPDATE nina_jobs
-             SET status = 'running', attempts = attempts + 1, reserved_at = {now},
-                 lease_token = {new_lease_token}, lease_expires_at = {lease_expires_at},
-                 last_error = 'reclaimed after expired worker lease', updated_at = {now}
-             WHERE id = {id}
-               AND status = 'running'
-               AND lease_token = {old_lease_token}
-               AND attempts < max_attempts
-               AND (
-                   (lease_expires_at IS NOT NULL AND lease_expires_at <= {now})
-                   OR (lease_expires_at IS NULL AND reserved_at IS NOT NULL AND reserved_at <= {stale_cutoff})
-               )
-             RETURNING attempts"
-        )
-        .select_one()
-        .await
-        .map_err(|e| e.to_string())?
-    };
-
-    let Some(claimed_row) = claimed else {
-        return Ok(false);
-    };
-    let attempt: i64 = claimed_row.try_get("attempts").unwrap_or(prev_attempts + 1);
+    let claimed = store.write(op!("UPDATE nina_jobs SET attempts=attempts+1, reserved_at=?,
+        lease_token=?, lease_expires_at=?, updated_at=?,
+        last_error=CASE WHEN status='running' THEN 'reclaimed after expired worker lease' ELSE last_error END,
+        status='running' WHERE id=? AND status=? AND attempts=? AND lease_token=? AND
+        ((status='pending' AND available_at<=?) OR (status='running' AND attempts<max_attempts AND
+            (lease_expires_at<=? OR (lease_expires_at IS NULL AND reserved_at<=?))))",
+        now,new_lease_token.as_str(),now.saturating_add(lease_ms),now,id,status.as_str(),attempts,
+        lease_token.as_str(),now,now,stale_cutoff)).await?;
+    if claimed == 0 { return Ok(false); }
+    let attempt = attempts + 1;
 
     let has_handler = state
         .page_info
@@ -5552,70 +5317,46 @@ async fn process_one_queued_job_in_scope(state: &HostState) -> Result<bool, Stri
         Ok(())
     };
 
-    // 4. Write outcome ONLY if this worker still owns `lease_token` (atomic fencing).
-    //    If our lease expired and another worker reclaimed the row, we do not clobber
-    //    their state or write duplicate job log / dead-letter entries.
     let done_at = unix_ms();
+    let token = new_lease_token.as_str();
     match outcome {
-        Ok(()) => {
-            let owned = db::query!(
-                "UPDATE nina_jobs
-                 SET status = 'done', lease_token = '', lease_expires_at = NULL,
-                     last_error = '', updated_at = {done_at}
-                 WHERE id = {id} AND status = 'running' AND lease_token = {new_lease_token}
-                 RETURNING id"
-            )
-            .select_one()
-            .await
-            .map_err(|e| e.to_string())?;
-            if owned.is_some() {
-                db::query!(
-                    "INSERT INTO nina_job_log (job_kind, job_key, payload, ran_at)
-                     VALUES ({job_kind}, {job_key}, {payload}, {done_at})"
-                )
-                .insert()
-                .await
-                .map_err(|e| e.to_string())?;
-            }
+        Ok(()) => store.finish(
+            op!("UPDATE nina_jobs SET status='done',lease_token='',lease_expires_at=NULL,
+                 last_error='',updated_at=? WHERE id=? AND status='running' AND lease_token=?",done_at,id,token),
+            op!("INSERT INTO nina_job_log (job_kind,job_key,payload,ran_at) VALUES (?,?,?,?)",
+                 job_kind.as_str(),job_key.as_str(),payload.as_str(),done_at)
+        ).await?,
+        Err(error) if attempt < max_attempts => {
+            let next = done_at + (25 * attempt).min(2_000);
+            store.write(op!("UPDATE nina_jobs SET status='pending',lease_token='',lease_expires_at=NULL,
+                available_at=?,last_error=?,updated_at=? WHERE id=? AND status='running' AND lease_token=?",
+                next,error.as_str(),done_at,id,token)).await?;
         }
-        Err(err_msg) => {
-            if attempt < max_attempts {
-                let next_at = done_at + (25 * attempt).min(2_000);
-                let _ = db::query!(
-                    "UPDATE nina_jobs
-                     SET status = 'pending', lease_token = '', lease_expires_at = NULL,
-                         available_at = {next_at}, last_error = {err_msg}, updated_at = {done_at}
-                     WHERE id = {id} AND status = 'running' AND lease_token = {new_lease_token}
-                     RETURNING id"
-                )
-                .select_one()
-                .await
-                .map_err(|e| e.to_string())?;
-            } else {
-                let owned = db::query!(
-                    "UPDATE nina_jobs
-                     SET status = 'failed', lease_token = '', lease_expires_at = NULL,
-                         last_error = {err_msg}, updated_at = {done_at}
-                     WHERE id = {id} AND status = 'running' AND lease_token = {new_lease_token}
-                     RETURNING id"
-                )
-                .select_one()
-                .await
-                .map_err(|e| e.to_string())?;
-                if owned.is_some() {
-                    db::query!(
-                        "INSERT INTO nina_failed_jobs (original_job_id, queue, job_kind, job_key, payload, attempts, error, failed_at)
-                         VALUES ({id}, {queue}, {job_kind}, {job_key}, {payload}, {attempt}, {err_msg}, {done_at})"
-                    )
-                    .insert()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-        }
+        Err(error) => fail_job(store,id,token,&error,done_at).await?,
     }
-
     Ok(true)
+}
+
+#[derive(serde::Deserialize)]
+struct JobRow {
+    id: i64,
+    queue: String,
+    job_kind: String,
+    job_key: String,
+    payload: String,
+    attempts: i64,
+    max_attempts: i64,
+    status: String,
+    lease_token: String,
+}
+
+async fn fail_job(store: &Store, id: i64, token: &str, error: &str, now: i64) -> Result<(), String> {
+    store.finish(
+        op!("UPDATE nina_jobs SET status='failed',lease_token='',lease_expires_at=NULL,
+            last_error=?,updated_at=? WHERE id=? AND status='running' AND lease_token=?",error,now,id,token),
+        op!("INSERT INTO nina_failed_jobs (original_job_id,queue,job_kind,job_key,payload,attempts,error,failed_at)
+            SELECT id,queue,job_kind,job_key,payload,attempts,last_error,updated_at FROM nina_jobs WHERE id=?",id)
+    ).await
 }
 
 #[allow(clippy::too_many_arguments)]

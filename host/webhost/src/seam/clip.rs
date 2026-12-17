@@ -23,9 +23,7 @@ pub(super) async fn receive(state: &HostState, request: &Request, ip: &str) -> R
     let Some(secret) = &state.admin_secret else {
         return fail(StatusCode::NOT_FOUND, "Capture is off");
     };
-    if let Ok(Err(_)) =
-        rate_limit::attempt(&format!("clip:{ip}"), Limit::per(120, 60_i64.seconds())).await
-    {
+    if !matches!(state.store.attempt(&format!("clip:{ip}"), 120, 60, unix_ms()).await, Ok(Ok(_))) {
         return fail(StatusCode::TOO_MANY_REQUESTS, "Wait a minute");
     }
     let token = request

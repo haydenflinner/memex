@@ -912,12 +912,8 @@ async fn phase3_db_queue_retry_dead_letter_cron_cache_storage_auth_and_rich_mail
             .status,
         200
     );
-    assert_eq!(
-        host.send(LocalRequest::post_json("/jobs/doom", "{}"))
-            .await
-            .status,
-        200
-    );
+    let doom = host.send(LocalRequest::post_json("/jobs/doom", "{}")).await;
+    assert_eq!(doom.status, 200, "{}", String::from_utf8_lossy(&doom.body));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {

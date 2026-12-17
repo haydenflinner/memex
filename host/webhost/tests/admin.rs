@@ -220,7 +220,21 @@ async fn list_search_sort_pages_and_bulk_delete_with_confirm() {
     let get = |q: &str| bearer(LocalRequest::get(&format!("/_admin/shop/books{q}")), &editor);
 
     let found = json(&host.send(get("?q=dune&sort=pages&desc=1")).await.text());
+    // r[verify orm.admin-queries]
     assert_eq!(found["total"], 3);
+    assert_eq!(found["rows"][0]["_label_author_id"], "Frank Herbert");
+    let lookup = json(&host.send(get("?autocomplete=author_id&q=aust")).await.text());
+    assert_eq!(lookup["total"], 1);
+    assert_eq!(lookup["rows"][0]["_key"], 2);
+    let cursor = json(&host.send(get("?after=dune&per=1")).await.text());
+    assert_eq!(cursor["rows"][0]["slug"], "emma");
+    assert_eq!(cursor["total"], 5);
+    assert_eq!(host.send(get("?after=dune&sort=pages")).await.status, 400);
+    let reader = key("sqlite:shop:books", "read");
+    let limited = json(&host.send(bearer(LocalRequest::get("/_admin/shop/books"), &reader)).await.text());
+    assert!(limited["rows"][0].get("_label_author_id").is_none());
+    let denied = LocalRequest::get("/_admin/shop/books?autocomplete=author_id");
+    assert_eq!(host.send(bearer(denied, &reader)).await.status, 404);
     let slugs: Vec<&str> = found["rows"].as_array().unwrap().iter().map(|r| r["slug"].as_str().unwrap()).collect();
     assert_eq!(slugs, ["heretics", "children", "dune"]);
 
