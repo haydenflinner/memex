@@ -32,8 +32,13 @@ attached() {
 # process, and its footprint stays high for minutes.
 reload() {
     curl -s -m 330 "localhost:$LIVE/fresh" >/dev/null
-    # the app answers ops only once it has booted
-    curl -s -m 60 "127.0.0.1:$BRIDGE/agent/issue" -H 'content-type: application/json' -d '{"op":"status","args":{}}' >/dev/null
+    # The app dials the bridge only once it has booted. Wait for that: a
+    # status op would need a key for the whole account, and a keycard
+    # scoped to the book is refused at once.
+    for _ in $(seq 1 120); do
+        [ "$(attached)" = 1 ] && return 0
+        sleep 0.5
+    done
 }
 
 LINA=${LINA:-$([ -x "$HB/../tools/lina" ] && echo "$HB/../tools/lina" || echo lina)}

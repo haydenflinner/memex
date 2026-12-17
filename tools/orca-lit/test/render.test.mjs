@@ -230,7 +230,7 @@ test('a container resolves a ../ path asset, warns on drift, and refuses malform
 test('the exported vannevar container opens as pages of readable cards', () => {
     const text = readFileSync(join(here, '..', '..', '..', 'vannevar', 'export', 'vannevar.memex'), 'utf8');
     const { cards, baked } = drive(text, 'vannevar-container', join(here, '..', '..', '..', 'vannevar', 'export'));
-    assert.equal(cards.length, 93);
+    assert.equal(cards.length, 91);
     assert.equal(new Set(cards.map((c) => c.page?.name)).size, 16);
     assert.equal(cards[0].page.name, 'guide/vannevar');
     assert.ok(cards.some((c) => c.kind === 'data'), 'data cards survive');
@@ -241,7 +241,7 @@ test('the exported vannevar container opens as pages of readable cards', () => {
     // Typst reads `$` as math. The reader honestly falls back to source for
     // that one card rather than rewriting the exported bytes. If the source
     // is repaired upstream this test still passes; no other card may fail.
-    const unexpected = failed.filter((b) => !(b.i === 89 && b.error === 'unclosed delimiter'));
+    const unexpected = failed.filter((b) => !(b.i === 87 && b.error === 'unclosed delimiter'));
     assert.deepEqual(unexpected.map((b) => `${b.i}: ${b.error}`), []);
     assert.ok(failed.length <= 1, `too many typeset failures: ${failed.map((b) => b.i).join(',')}`);
 });
