@@ -5,11 +5,12 @@
 //   owner's own Chrome. It now takes the newest `chromium-*` in the cache.
 // - e2e/live.js left Chrome running when its boot timed out. Its boot now
 //   runs inside `closeOnFail`, which closes the driver on any throw.
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeOnFail, Driver, findChrome, findShell, newestFirst } from '../e2e/drive.js';
+import { buildChromeArgs, closeOnFail, Driver, findChrome, findShell, newestFirst, parseChromeArgs } from '../e2e/drive.js';
 
 let fails = 0;
 const ok = (name: string, cond: boolean, detail = '') => {
@@ -100,6 +101,32 @@ const web = join(dirname(fileURLToPath(import.meta.url)), '..');
 const live = readFileSync(join(web, 'e2e/live.js'), 'utf8');
 const boot = live.slice(live.indexOf('await closeOnFail(driver'), live.indexOf('}, close).catch('));
 ok('live.js boots inside closeOnFail', boot.includes("driver.waitFor('window.__lit && __lit.cards !== undefined'") && boot.includes('driver.navigate(appUrl)'), boot.slice(0, 120));
+ok('live.js parses LIT_CHROME_ARGS with parseChromeArgs', live.includes('parseChromeArgs(process.env.LIT_CHROME_ARGS'), 'raw split');
+
+// ── space-containing Chrome profile / user-data-dir args ──────────
+{
+    const winProfile = 'C:\\Work\\alice\\my workspace\\dsa\\host\\web\\.liveprofile\\';
+    const argv = buildChromeArgs({ headless: true, shell: false, profile: winProfile, extra: ['--window-size=1600,1200'] });
+    const want = '--user-data-dir=C:\\Work\\alice\\my workspace\\dsa\\host\\web\\.liveprofile';
+    ok('buildChromeArgs preserves spaces and trims trailing backslash in --user-data-dir', argv.includes(want), JSON.stringify(argv));
+    ok('buildChromeArgs does not split space-containing profile into stray args', !argv.includes('workspace\\dsa\\host\\web\\.liveprofile'), JSON.stringify(argv));
+
+    const parsed = parseChromeArgs('--force-webrtc-ip-handling-policy=default --user-data-dir="C:\\Work\\alice\\my workspace\\prof" \'--flag=two words\'');
+    ok(
+        'parseChromeArgs keeps quoted space-containing flags intact',
+        JSON.stringify(parsed) ===
+            JSON.stringify(['--force-webrtc-ip-handling-policy=default', '--user-data-dir=C:\\Work\\alice\\my workspace\\prof', '--flag=two words']),
+        JSON.stringify(parsed),
+    );
+
+    const echoed = spawnSync(
+        process.execPath,
+        ['-e', 'process.stdout.write(JSON.stringify(process.argv.slice(1)))', '--', ...argv],
+        { encoding: 'utf8', shell: false },
+    );
+    const received = echoed.status === 0 ? JSON.parse(echoed.stdout) : [];
+    ok('spawn(shell: false) delivers space-containing --user-data-dir intact as one argv item', received.includes(want), JSON.stringify(received));
+}
 
 // ── waitForApp fail-fast & filtered boot ────────────────────────────────────
 {

@@ -177,6 +177,72 @@ export async function closeOnFail(driver, boot, also = () => {}) {
     }
 }
 
+/** Split a Chrome flag string (e.g. `LIT_CHROME_ARGS`) into discrete argv
+ *  elements while preserving quoted values that contain spaces (such as
+ *  `--user-data-dir="C:\Work\alice\my workspace\profile"`). */
+export function parseChromeArgs(raw) {
+    const args = [];
+    let cur = '';
+    let quote = null;
+    let inToken = false;
+    for (let i = 0; i < (raw ?? '').length; i++) {
+        const ch = raw[i];
+        if (quote) {
+            if (ch === quote) quote = null;
+            else cur += ch;
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+            inToken = true;
+        } else if (/\s/.test(ch)) {
+            if (inToken) {
+                args.push(cur);
+                cur = '';
+                inToken = false;
+            }
+        } else {
+            cur += ch;
+            inToken = true;
+        }
+    }
+    if (inToken) args.push(cur);
+    return args;
+}
+
+/** Trim trailing path separators (except a root `/` or `C:\`) so Windows
+ *  argument quoting never sees a trailing backslash before a closing quote. */
+function cleanProfileDir(profile) {
+    const s = String(profile);
+    if (/^[A-Za-z]:[\\/]+$/.test(s) || /^[\\/]+$/.test(s)) return s;
+    return s.replace(/[\\/]+$/, '');
+}
+
+/** Build the discrete argv array passed directly to `spawn(chrome, args, { shell: false })`.
+ *  Space-containing profile paths stay inside a single `--user-data-dir=...`
+ *  element and are never split by shell joining. */
+export function buildChromeArgs({ headless = true, shell = false, profile, extra = [] }) {
+    return [
+        ...(headless ? [shell ? '--headless' : '--headless=new'] : []),
+        '--no-first-run',
+        '--no-default-browser-check',
+        `--user-data-dir=${cleanProfileDir(profile)}`,
+        '--remote-debugging-port=0',
+        // Headless pages that read as hidden/occluded get
+        // timer-throttled, iroh's wasm endpoint runs its relay
+        // keepalive + QUIC retransmits on setTimeout, so a throttled
+        // tab's conn silently dies and re-handshakes stall
+        // ("did not reach established state"). Tests are not
+        // representative under throttling, kill it.
+        '--disable-background-timer-throttling',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        // Game sfx still synthesize (WebAudio runs), just never
+        // reach the speakers, test Chrome stays silent.
+        '--mute-audio',
+        ...extra,
+        'about:blank',
+    ];
+}
+
 export class Driver {
     /// `profile` names a Chrome profile dir to keep between runs (a
     /// long sweep reuses the dev bundle mint it left in IndexedDB);
@@ -218,33 +284,15 @@ export class Driver {
             profile = keep ?? mkdtempSync(join(tmpdir(), 'literate-e2e-'));
             // A kept profile still holds the last run's port file.
             if (keep) rmSync(join(profile, 'DevToolsActivePort'), { force: true });
-            const args = [
-                ...(headless ? [shell ? '--headless' : '--headless=new'] : []),
-                '--no-first-run',
-                '--no-default-browser-check',
-                `--user-data-dir=${profile}`,
-                '--remote-debugging-port=0',
-                // Headless pages that read as hidden/occluded get
-                // timer-throttled, iroh's wasm endpoint runs its relay
-                // keepalive + QUIC retransmits on setTimeout, so a throttled
-                // tab's conn silently dies and re-handshakes stall
-                // ("did not reach established state"). Tests are not
-                // representative under throttling, kill it.
-                '--disable-background-timer-throttling',
-                '--disable-backgrounding-occluded-windows',
-                '--disable-renderer-backgrounding',
-                // Game sfx still synthesize (WebAudio runs), just never
-                // reach the speakers, test Chrome stays silent.
-                '--mute-audio',
-                ...extra,
-                'about:blank',
-            ];
+            const args = buildChromeArgs({ headless, shell, profile, extra });
             const adm = await admission(shell ? 'chrome-headless-shell' : 'chrome-for-testing', shell ? 150 : 900);
             if (!adm.ok) throw new Error(`machine admission refused browser boot: ${adm.reason}`);
             // detached: Chrome is one reappable process group. The owner-reaper
             // kills that group if this harness dies by SIGKILL/earlyoom before
             // close(), which is where tonight's browser accumulation came from.
-            proc = spawn(chrome, args, { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+            // shell: false guarantees discrete argv delivery so space-containing
+            // `--user-data-dir` paths on Windows are never split by a shell.
+            proc = spawn(chrome, args, { detached: true, shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
             stopReaper = reapWithOwner(proc, { group: true });
             proc.stderr.on('data', (x) => { chromeErr = (chromeErr + x).slice(-8000); }); // drain, keep the crash tail
             const portFile = join(profile, 'DevToolsActivePort');
