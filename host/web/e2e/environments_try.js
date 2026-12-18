@@ -37,11 +37,11 @@ try {
     const quote = await ev(`(__lit.cards.find((c) => (c.text ?? '').includes('working their way through conda hell'))?.text ?? null)`);
     check('the anonymized Hacker News quotation is present', !!quote && quote.includes('a student, on Hacker News, 2026-12-03') && quote.includes('2025 Harvard Bioinfo Environment'), String(quote ?? '').slice(0, 160));
 
-    await d.waitFor(`[...document.querySelectorAll('.card .chartview .chartfig')].filter((f) => (f.querySelector('svg, canvas')?.getBoundingClientRect().height ?? 0) > 40).length === 1`, { timeout: 120000, label: 'toy chart rendered' });
+    await d.waitFor(`[...document.querySelectorAll('.card .uplot, .card .svgval svg')].filter((f) => (f.getBoundingClientRect().height ?? 0) > 40).length >= 1`, { timeout: 120000, label: 'toy chart rendered' });
     await d.waitFor(`__lit.cards.filter((c) => c.kind === 'prose' && !c.hidden).every((c) => !!__lit.proseBmp?.[c.id])`, { timeout: 120000, label: 'prose baked' });
     const counts = await ev(`(() => ({
         widgets: __lit.cards.filter((c) => c.kind === 'widget').length,
-        charts: [...document.querySelectorAll('.card .chartview .chartfig')].map((f) => f.querySelector('svg, canvas')?.getBoundingClientRect().height ?? 0),
+        charts: [...document.querySelectorAll('.card .uplot, .card .svgval svg')].map((f) => f.getBoundingClientRect().height ?? 0),
         dataTables: document.querySelectorAll('.card .datatab').length,
         prose: __lit.cards.filter((c) => c.kind === 'prose' && !c.hidden).length,
         baked: __lit.cards.filter((c) => c.kind === 'prose' && !c.hidden && !!__lit.proseBmp?.[c.id]).length,

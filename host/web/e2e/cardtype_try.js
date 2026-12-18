@@ -90,7 +90,7 @@ try {
     check(
         'dropdown lists the card kinds',
         kindInfo?.options?.join() ===
-            'code,cpp,repl,shell,python,bot,chat,prose,markdown,data,sheet,chart,widget,container,sprite,audio,video,image,flip,portal,level,game,sim,world,fight',
+            'code,cpp,repl,shell,python,bot,chat,prose,markdown,data,sheet,widget,container,sprite,audio,video,image,flip,portal,level,game,sim,world,fight',
         JSON.stringify(kindInfo?.options),
     );
     check('select shows the card kind', kindInfo?.value === 'code', JSON.stringify(kindInfo));

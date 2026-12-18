@@ -9,12 +9,15 @@
 //! per frame.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::sync::Mutex;
 
-use typst::diag::{FileError, FileResult, Warned};
+use typst::diag::{FileError, FileResult, PackageError, Warned};
 use typst::foundations::{Bytes, Datetime, Duration, Label};
 use typst::introspection::{Introspector, MetadataElem};
 use typst::utils::PicoStr;
-use typst::layout::{Abs, Frame, FrameItem, GroupItem, Point, Size, Transform};
+use typst::layout::{Abs, Frame, FrameItem, GroupItem, Point, Rect, Size, Transform};
 use typst::model::Destination;
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
@@ -24,9 +27,11 @@ use typst_layout::{Page, PagedDocument};
 
 mod fonts;
 pub mod metrics;
+mod packages;
 
 pub use fonts::inject_font;
 pub use metrics::{extract_metrics, font_metrics_json, normalize, FontMetrics, Normalization};
+pub use packages::{has_injected_package, inject_package_file, inject_package_files, PackageStore};
 pub mod wire;
 
 /// Largest pixmap edge we'll hand back; bigger renders are downscaled so a
@@ -120,6 +125,15 @@ pub struct Typesetter {
     /// faces in after this typesetter exists (the full-font pack) bumps
     /// the generation, and the next render rebuilds the book.
     font_gen: u64,
+    /// Instance-local runtime Typst packages (e.g. loaded from disk on native).
+    packages: PackageStore,
+    /// Snapshot of thread-local `inject_package_*` packages.
+    injected_packages: PackageStore,
+    pkg_gen: u64,
+    /// Parsed `Source` cache for package files so multi-pass introspection
+    /// (`pinit`) and repeat edits do not re-parse hundreds of package `.typ`
+    /// files on every compile.
+    source_cache: Mutex<HashMap<FileId, Source>>,
 }
 
 impl Default for Typesetter {
@@ -131,7 +145,62 @@ impl Default for Typesetter {
 impl Typesetter {
     pub fn new() -> Self {
         let (fonts, font_gen) = fonts::build();
-        Self { fonts, font_gen }
+        let (injected_packages, pkg_gen) = packages::snapshot();
+        Self {
+            fonts,
+            font_gen,
+            packages: PackageStore::new(),
+            injected_packages,
+            pkg_gen,
+            source_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn sync_runtime(&mut self) {
+        if self.font_gen != fonts::generation() {
+            let (fonts, gen) = fonts::build();
+            self.fonts = fonts;
+            self.font_gen = gen;
+        }
+        if self.pkg_gen != packages::generation() {
+            let (injected, gen) = packages::snapshot();
+            self.injected_packages = injected;
+            self.pkg_gen = gen;
+            self.source_cache.lock().unwrap().clear();
+        }
+    }
+
+    /// Register one package file on this `Typesetter` instance.
+    // r[impl app.prose.packages]
+    pub fn add_package_file(&mut self, spec: &str, rel_path: &str, data: Vec<u8>) {
+        self.packages.insert_file(spec, rel_path, Bytes::new(data));
+        self.source_cache.lock().unwrap().clear();
+    }
+
+    /// Register all files of a package (`{rel_path: bytes}`) on this `Typesetter`.
+    // r[impl app.prose.packages]
+    pub fn add_package_files(&mut self, spec: &str, files: HashMap<String, Vec<u8>>) -> usize {
+        let n = self.packages.insert_files(spec, files);
+        self.source_cache.lock().unwrap().clear();
+        n
+    }
+
+    /// Load every `<root>/<namespace>/<name>/<version>/...` package tree from
+    /// disk into this `Typesetter`. Packages remain separate runtime assets
+    /// and are never statically embedded in the binary.
+    // r[impl app.prose.packages]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn add_package_dir(&mut self, root: &Path) -> Result<usize, String> {
+        let n = self.packages.load_dir(root)?;
+        self.source_cache.lock().unwrap().clear();
+        Ok(n)
+    }
+
+    /// Whether `spec` (e.g. `@preview/gribouille:0.11.0`) is available in
+    /// either this `Typesetter`'s store or the thread-local injected store.
+    pub fn has_package(&mut self, spec: &str) -> bool {
+        self.sync_runtime();
+        self.packages.has_package(spec) || self.injected_packages.has_package(spec)
     }
 
     /// Render `markup` as a self-sizing Typst document: the page grows to fit
@@ -187,7 +256,8 @@ impl Typesetter {
             .pages()
             .first()
             .ok_or_else(|| "Typst produced no pages".to_string())?;
-        let size = page.frame.size();
+        let fitted = expand_auto_page_bounds(page);
+        let size = fitted.frame.size();
         Ok(Some((size.x.to_pt(), size.y.to_pt())))
     }
 
@@ -233,7 +303,8 @@ impl Typesetter {
             .pages()
             .first()
             .ok_or_else(|| "Typst produced no pages".to_string())?;
-        Ok(Some(svg_page(page, probe_labels(&doc))))
+        let fitted = expand_auto_page_bounds(page);
+        Ok(Some(svg_page(&fitted, probe_labels(&doc))))
     }
 
     /// Compile one complete Typst document and serialize every fixed-size
@@ -247,15 +318,18 @@ impl Typesetter {
         source: &str,
         files: Option<&HashMap<String, Vec<u8>>>,
     ) -> Result<Vec<SvgRender>, String> {
-        if self.font_gen != fonts::generation() {
-            let (fonts, gen) = fonts::build();
-            self.fonts = fonts;
-            self.font_gen = gen;
-        }
+        self.sync_runtime();
         if source.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let world = TypstWorld::new(&self.fonts, source.to_string(), files);
+        let world = TypstWorld::new(
+            &self.fonts,
+            source.to_string(),
+            files,
+            &self.packages,
+            &self.injected_packages,
+            &self.source_cache,
+        );
         let Warned {
             output,
             warnings: _,
@@ -286,15 +360,18 @@ impl Typesetter {
         source: &str,
         files: Option<&HashMap<String, Vec<u8>>>,
     ) -> Result<(Vec<SvgRender>, Vec<u8>), String> {
-        if self.font_gen != fonts::generation() {
-            let (fonts, gen) = fonts::build();
-            self.fonts = fonts;
-            self.font_gen = gen;
-        }
+        self.sync_runtime();
         if source.trim().is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let world = TypstWorld::new(&self.fonts, source.to_string(), files);
+        let world = TypstWorld::new(
+            &self.fonts,
+            source.to_string(),
+            files,
+            &self.packages,
+            &self.injected_packages,
+            &self.source_cache,
+        );
         let Warned {
             output,
             warnings: _,
@@ -334,15 +411,18 @@ impl Typesetter {
         source: &str,
         files: Option<&HashMap<String, Vec<u8>>>,
     ) -> Result<Vec<u8>, String> {
-        if self.font_gen != fonts::generation() {
-            let (fonts, gen) = fonts::build();
-            self.fonts = fonts;
-            self.font_gen = gen;
-        }
+        self.sync_runtime();
         if source.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let world = TypstWorld::new(&self.fonts, source.to_string(), files);
+        let world = TypstWorld::new(
+            &self.fonts,
+            source.to_string(),
+            files,
+            &self.packages,
+            &self.injected_packages,
+            &self.source_cache,
+        );
         let Warned {
             output,
             warnings: _,
@@ -378,16 +458,19 @@ impl Typesetter {
         ink: &str,
         files: Option<&HashMap<String, Vec<u8>>>,
     ) -> Result<Option<PagedDocument>, String> {
-        if self.font_gen != fonts::generation() {
-            let (fonts, gen) = fonts::build();
-            self.fonts = fonts;
-            self.font_gen = gen;
-        }
+        self.sync_runtime();
         let trimmed = nina_markup(markup.trim());
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let world = TypstWorld::new(&self.fonts, wrap_document(&trimmed, wrap_pt, ink), files);
+        let world = TypstWorld::new(
+            &self.fonts,
+            wrap_document(&trimmed, wrap_pt, ink),
+            files,
+            &self.packages,
+            &self.injected_packages,
+            &self.source_cache,
+        );
         let Warned {
             output,
             warnings: _,
@@ -539,12 +622,15 @@ impl Typesetter {
         if !full || !out.is_empty() {
             return out;
         }
-        if self.font_gen != fonts::generation() {
-            let (fonts, gen) = fonts::build();
-            self.fonts = fonts;
-            self.font_gen = gen;
-        }
-        let world = TypstWorld::new(&self.fonts, cs.source.text().to_string(), None);
+        self.sync_runtime();
+        let world = TypstWorld::new(
+            &self.fonts,
+            cs.source.text().to_string(),
+            None,
+            &self.packages,
+            &self.injected_packages,
+            &self.source_cache,
+        );
         let Warned { output, .. } = typst::compile::<PagedDocument>(&world);
         comemo::evict(10);
         if let Err(errors) = output {
@@ -560,6 +646,122 @@ impl Typesetter {
             }));
         }
         out
+    }
+}
+
+/// Walk `frame` and compute the visual bounding box of its visible items
+/// (text, shapes, images) in page points, respecting group transforms and
+/// clip paths. Returns `(min_x, min_y, max_x, max_y)` when at least one
+/// visible item exists.
+fn include_rect(bounds: &mut Option<(f64, f64, f64, f64)>, rect: Rect, tr: Transform) {
+    if !rect.min.x.to_pt().is_finite()
+        || !rect.min.y.to_pt().is_finite()
+        || !rect.max.x.to_pt().is_finite()
+        || !rect.max.y.to_pt().is_finite()
+    {
+        return;
+    }
+    for p in [
+        Point::new(rect.min.x, rect.min.y),
+        Point::new(rect.max.x, rect.min.y),
+        Point::new(rect.min.x, rect.max.y),
+        Point::new(rect.max.x, rect.max.y),
+    ] {
+        let q = p.transform(tr);
+        let (x, y) = (q.x.to_pt(), q.y.to_pt());
+        *bounds = Some(match *bounds {
+            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+            None => (x, y, x, y),
+        });
+    }
+}
+
+fn frame_visual_bounds(frame: &Frame, t: Transform) -> Option<(f64, f64, f64, f64)> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+
+    for (pos, item) in frame.items() {
+        match item {
+            FrameItem::Group(group) => {
+                let next = t
+                    .pre_concat(Transform::translate(pos.x, pos.y))
+                    .pre_concat(group.transform);
+                if let Some((mut gx0, mut gy0, mut gx1, mut gy1)) =
+                    frame_visual_bounds(&group.frame, next)
+                {
+                    if let Some(clip) = &group.clip {
+                        let cr = clip.bbox(None);
+                        let mut c_bounds: Option<(f64, f64, f64, f64)> = None;
+                        include_rect(&mut c_bounds, cr, next);
+                        if let Some((cx0, cy0, cx1, cy1)) = c_bounds {
+                            gx0 = gx0.max(cx0);
+                            gy0 = gy0.max(cy0);
+                            gx1 = gx1.min(cx1);
+                            gy1 = gy1.min(cy1);
+                        }
+                    }
+                    if gx0 <= gx1 && gy0 <= gy1 {
+                        bounds = Some(match bounds {
+                            Some((x0, y0, x1, y1)) => (x0.min(gx0), y0.min(gy0), x1.max(gx1), y1.max(gy1)),
+                            None => (gx0, gy0, gx1, gy1),
+                        });
+                    }
+                }
+            }
+            FrameItem::Text(text) => {
+                let tr = t.pre_concat(Transform::translate(pos.x, pos.y));
+                include_rect(&mut bounds, text.bbox(), tr);
+            }
+            FrameItem::Shape(shape, _) => {
+                let tr = t.pre_concat(Transform::translate(pos.x, pos.y));
+                include_rect(&mut bounds, shape.bbox(true), tr);
+            }
+            FrameItem::Image(_, size, _) => {
+                include_rect(&mut bounds, Rect::from_pos_size(*pos, *size), t);
+            }
+            _ => {}
+        }
+    }
+    bounds
+}
+
+/// Self-sizing prose cards (`height: auto`) can carry out-of-flow `place()`
+/// overlays (such as `@preview/pinit` callouts and arrows) that extend past
+/// the nominal in-flow `page.frame.size()`. Expand and shift the frame only
+/// when visible ink genuinely overflows past a small tolerance, so normal
+/// prose geometry stays bit-for-bit unchanged while pinned overlays never clip.
+// r[impl app.prose.pinit-bounds]
+fn expand_auto_page_bounds(page: &Page) -> Page {
+    let size = page.frame.size();
+    let (w_pt, h_pt) = (size.x.to_pt(), size.y.to_pt());
+    let Some((min_x, min_y, max_x, max_y)) =
+        frame_visual_bounds(&page.frame, Transform::identity())
+    else {
+        return page.clone();
+    };
+    // 1.5pt tolerance absorbs ordinary glyph side-bearing/italic overhangs so
+    // non-pinned cards keep their exact nominal dimensions.
+    const TOL: f64 = 1.5;
+    const PAD: f64 = 4.0;
+    let over_left = min_x < -TOL;
+    let over_top = min_y < -TOL;
+    let over_right = max_x > w_pt + TOL;
+    let over_bottom = max_y > h_pt + TOL;
+    if !(over_left || over_top || over_right || over_bottom) {
+        return page.clone();
+    }
+    let shift_x = if over_left { -min_x + PAD } else { 0.0 };
+    let shift_y = if over_top { -min_y + PAD } else { 0.0 };
+    let new_w = (if over_right { max_x + PAD } else { w_pt }) + shift_x;
+    let new_h = (if over_bottom { max_y + PAD } else { h_pt }) + shift_y;
+    let mut inner = page.frame.clone();
+    inner.set_kind(typst::layout::FrameKind::Soft);
+    let mut frame = Frame::soft(Size::new(Abs::pt(new_w), Abs::pt(new_h)));
+    let mut group = GroupItem::new(inner);
+    group.transform = Transform::translate(Abs::pt(shift_x), Abs::pt(shift_y));
+    frame.push(Point::zero(), FrameItem::Group(group));
+    Page {
+        frame,
+        ..page.clone()
     }
 }
 
@@ -1234,10 +1436,12 @@ fn rasterize(
     pixel_per_pt: f32,
     view: Option<(f64, f64)>,
 ) -> Result<Render, String> {
-    let page = doc
+    let raw_page = doc
         .pages()
         .first()
         .ok_or_else(|| "Typst produced no pages".to_string())?;
+    let fitted_page = expand_auto_page_bounds(raw_page);
+    let page = &fitted_page;
     let mut link_rects = Vec::new();
     collect_links(&page.frame, Transform::identity(), &mut link_rects);
     let doc_size = page.frame.size();
@@ -1402,15 +1606,18 @@ fn nearest_resize(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     out
 }
 
-/// A `World` that sees one in-memory source plus whatever the host's
-/// `files` map resolves, a page's named blob cells, say, and
-/// nothing on disk.
+/// A `World` that sees one in-memory source, caller-provided project files
+/// (a page's named blob cells), and runtime-loaded Typst `@namespace/name:ver`
+/// packages, with nothing embedded statically in the binary.
 struct TypstWorld<'a> {
     library: LazyHash<Library>,
     book: LazyHash<FontBook>,
     fonts: &'a fonts::FontSet,
     source: Source,
     files: Option<&'a HashMap<String, Vec<u8>>>,
+    packages: &'a PackageStore,
+    injected_packages: &'a PackageStore,
+    source_cache: &'a Mutex<HashMap<FileId, Source>>,
 }
 
 impl<'a> TypstWorld<'a> {
@@ -1418,6 +1625,9 @@ impl<'a> TypstWorld<'a> {
         fonts: &'a fonts::FontSet,
         source: String,
         files: Option<&'a HashMap<String, Vec<u8>>>,
+        packages: &'a PackageStore,
+        injected_packages: &'a PackageStore,
+        source_cache: &'a Mutex<HashMap<FileId, Source>>,
     ) -> Self {
         let vpath = VirtualPath::new("/prose.typ").expect("a fixed, valid path");
         let id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
@@ -1427,6 +1637,53 @@ impl<'a> TypstWorld<'a> {
             fonts,
             source: Source::new(id, source),
             files,
+            packages,
+            injected_packages,
+            source_cache,
+        }
+    }
+
+    /// Resolve raw bytes for `id`, returning `(bytes, cacheable)` where
+    /// `cacheable` is true for persistent store packages (safe to memoize
+    /// across compiles in `source_cache`).
+    // r[impl app.prose.packages]
+    fn resolve_bytes(&self, id: FileId) -> FileResult<(Bytes, bool)> {
+        let rel = id.vpath().get_without_slash();
+        match id.root() {
+            VirtualRoot::Project => {
+                if let Some(bytes) = self.files.and_then(|f| f.get(rel)) {
+                    return Ok((Bytes::new(bytes.clone()), false));
+                }
+                Err(FileError::NotFound(id.vpath().get_with_slash().into()))
+            }
+            VirtualRoot::Package(spec) => {
+                let spec_key = packages::spec_key(spec);
+                // Per-call override map (`@namespace/name:version/rel`) wins
+                // over persistent stores so callers can inject ephemeral files.
+                if let Some(files) = self.files {
+                    let full_key = format!("{spec_key}/{rel}");
+                    if let Some(bytes) = files.get(&full_key) {
+                        return Ok((Bytes::new(bytes.clone()), false));
+                    }
+                }
+                if let Some(bytes) = self.packages.get(&spec_key, rel) {
+                    return Ok((bytes, true));
+                }
+                if let Some(bytes) = self.injected_packages.get(&spec_key, rel) {
+                    return Ok((bytes, true));
+                }
+                let prefix = format!("{spec_key}/");
+                let pkg_present = self.packages.has_package(&spec_key)
+                    || self.injected_packages.has_package(&spec_key)
+                    || self
+                        .files
+                        .is_some_and(|f| f.keys().any(|k| k.starts_with(&prefix)));
+                if pkg_present {
+                    Err(FileError::NotFound(id.vpath().get_with_slash().into()))
+                } else {
+                    Err(FileError::Package(PackageError::NotFound(spec.clone())))
+                }
+            }
         }
     }
 }
@@ -1446,18 +1703,22 @@ impl World for TypstWorld<'_> {
 
     fn source(&self, id: FileId) -> FileResult<Source> {
         if id == self.source.id() {
-            Ok(self.source.clone())
-        } else {
-            Err(FileError::NotFound(id.vpath().get_with_slash().into()))
+            return Ok(self.source.clone());
         }
+        if let Some(cached) = self.source_cache.lock().unwrap().get(&id).cloned() {
+            return Ok(cached);
+        }
+        let (bytes, cacheable) = self.resolve_bytes(id)?;
+        let text = std::str::from_utf8(bytes.as_slice()).map_err(|_| FileError::InvalidUtf8)?;
+        let src = Source::new(id, text.to_string());
+        if cacheable {
+            self.source_cache.lock().unwrap().insert(id, src.clone());
+        }
+        Ok(src)
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
-        let name = id.vpath().get_without_slash();
-        if let Some(bytes) = self.files.and_then(|f| f.get(name)) {
-            return Ok(Bytes::new(bytes.clone()));
-        }
-        Err(FileError::NotFound(id.vpath().get_with_slash().into()))
+        self.resolve_bytes(id).map(|(bytes, _)| bytes)
     }
 
     fn font(&self, index: usize) -> Option<Font> {
@@ -2159,5 +2420,179 @@ mod tests {
         assert!(mentions(src).contains("\"@devon\""));
         assert_eq!(mentions(src).matches("@devon").count(), 3);
         assert!(mentions(src).contains("\\@devon"));
+    }
+
+    fn staged_packages_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../web/public/typst-packages")
+    }
+
+    // r[verify app.prose.packages]
+    #[test]
+    fn virtual_root_package_resolves_entrypoint_and_relative_imports() {
+        let mut ts = Typesetter::new();
+        // Zero-package fast path: unloaded package fails with package-not-found.
+        let err = ts
+            .render_svg("#import \"@local/demo:0.1.0\": greet\n#greet()", 300.0, "#1b1b1b", None)
+            .err()
+            .expect("missing package must error");
+        assert!(err.contains("package not found"), "unexpected err: {err}");
+
+        // Register a multi-file package with non-default entrypoint `src/entry.typ`
+        // and a relative helper import `helpers/msg.typ`.
+        ts.add_package_file(
+            "@local/demo:0.1.0",
+            "typst.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentrypoint = \"src/entry.typ\"\n"
+                .to_vec(),
+        );
+        ts.add_package_file(
+            "@local/demo:0.1.0",
+            "src/entry.typ",
+            b"#import \"helpers/msg.typ\": msg\n#let greet() = [Hello, #msg!]\n".to_vec(),
+        );
+        ts.add_package_file(
+            "@local/demo:0.1.0",
+            "src/helpers/msg.typ",
+            b"#let msg = [Typst packages]\n".to_vec(),
+        );
+        assert!(ts.has_package("@local/demo:0.1.0"));
+        let r = ts
+            .render_svg("#import \"@local/demo:0.1.0\": greet\n#greet()", 300.0, "#1b1b1b", None)
+            .unwrap()
+            .expect("package renders");
+        assert!(r.svg.contains("<svg") && r.w_pt > 0.0 && r.h_pt > 0.0);
+        // `nina_markup` must never escape `"@preview/..."` inside `#import`.
+        assert!(nina_markup("#import \"@preview/pinit:0.2.2\": *").contains("\"@preview/pinit:0.2.2\""));
+    }
+
+    // r[verify app.prose.pinit-bounds]
+    #[test]
+    fn pinit_multi_pass_and_auto_page_bounds_never_clip() {
+        let mut ts = Typesetter::new();
+        let loaded = ts.add_package_dir(&staged_packages_dir()).expect("load runtime packages");
+        assert!(loaded > 10, "expected staged runtime package files, got {loaded}");
+
+        let plain = ts
+            .render_svg("Hello world!", 360.0, "#1b1b1b", None)
+            .unwrap()
+            .unwrap();
+        let pinned_src = r#"#import "@preview/pinit:0.2.2": *
+Hello #pin(1)world#pin(2)!
+#pinit-highlight(1, 2)
+#pinit-point-from(2, offset-dx: 12pt, offset-dy: 48pt)[Pinned callout below]
+"#;
+        let pinned = ts
+            .render_svg(pinned_src, 360.0, "#1b1b1b", None)
+            .unwrap()
+            .expect("pinit renders");
+        // Out-of-flow pinit callout 48pt below the line must expand the
+        // self-sizing prose card height instead of clipping at plain.h_pt.
+        assert!(
+            pinned.h_pt > plain.h_pt + 35.0,
+            "expected expanded height for pinit callout: pinned={}pt vs plain={}pt",
+            pinned.h_pt,
+            plain.h_pt
+        );
+        // Fixed-page print & PDF path also succeeds cleanly with pinit.
+        let doc = format!(
+            "#set page(width: 420pt, height: 220pt, margin: 24pt)\n{pinned_src}"
+        );
+        let (pages, pdf) = ts.render_document_print(&doc, None).expect("pinit print");
+        assert_eq!(pages.len(), 1);
+        assert!((pages[0].h_pt - 220.0).abs() < 0.5);
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    // r[verify app.prose.packages]
+    #[test]
+    fn wrap_it_renders_across_canvas_phone_and_print_widths() {
+        let mut ts = Typesetter::new();
+        ts.add_package_dir(&staged_packages_dir()).expect("load runtime packages");
+
+        let markup = r#"#import "@preview/wrap-it:0.1.1": wrap-content
+#wrap-content(
+  rect(width: 72pt, height: 48pt, fill: luma(230))[Figure],
+  [Wrap-it flows body prose cleanly around an inset figure across canvas cards, phone columns, and printed pages without manual line breaks or fixed column tables.],
+)"#;
+        // Canvas width (420pt) and narrow phone width (260pt): narrower wrap
+        // must flow taller without failing.
+        let canvas = ts.render_svg(markup, 420.0, "#1b1b1b", None).unwrap().unwrap();
+        let phone = ts.render_svg(markup, 260.0, "#1b1b1b", None).unwrap().unwrap();
+        assert!(canvas.svg.contains("<svg") && phone.svg.contains("<svg"));
+        assert!(
+            phone.h_pt > canvas.h_pt,
+            "narrow phone wrap should flow taller: phone={}pt vs canvas={}pt",
+            phone.h_pt,
+            canvas.h_pt
+        );
+        // 1:1 print document path.
+        let doc = format!("#set page(paper: \"us-letter\", margin: 54pt)\n{markup}");
+        let (pages, pdf) = ts.render_document_print(&doc, None).expect("wrap-it print");
+        assert_eq!(pages.len(), 1);
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    // r[verify app.prose.gribouille]
+    #[test]
+    fn gribouille_renders_chart_through_cetz_and_oxifmt() {
+        let mut ts = Typesetter::new();
+        ts.add_package_dir(&staged_packages_dir()).expect("load runtime packages");
+
+        let markup = r#"#import "@preview/gribouille:0.11.0": *
+#let m = (
+  harvest: (
+    (fruit: "apple", count: 3),
+    (fruit: "pear", count: 5),
+    (fruit: "plum", count: 2),
+  ),
+)
+#plot(
+  data: m.harvest,
+  mapping: aes(x: "fruit", y: "count"),
+  layers: (geom-col(),),
+  width: 320pt,
+  height: 160pt,
+)"#;
+        let svg = ts
+            .render_svg(markup, 420.0, "#1b1b1b", None)
+            .expect("gribouille render_svg")
+            .expect("non-empty gribouille svg");
+        assert!(svg.svg.contains("<svg") && svg.w_pt > 200.0 && svg.h_pt > 120.0);
+        let doc = format!("#set page(width: 420pt, height: 260pt, margin: 20pt)\n{markup}");
+        let (pages, pdf) = ts.render_document_print(&doc, None).expect("gribouille print");
+        assert_eq!(pages.len(), 1);
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    // r[verify app.prose.packages-lgpl-separate]
+    #[test]
+    fn lgpl_packages_are_never_statically_embedded_in_typeset_sources() {
+        let src_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&src_dir).expect("read src dir").flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read rs");
+            // Never embed any Typst package (especially LGPL cetz) via include_* macros.
+            assert!(
+                !text.contains("typst-packages") || path.file_name().unwrap() == "lib.rs",
+                "unexpected package path reference in {}",
+                path.display()
+            );
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !(t.contains("include_str!") || t.contains("include_bytes!") || t.contains("include_dir!"))
+                        || !(t.contains("cetz") || t.contains("gribouille") || t.contains("pinit") || t.contains("wrap-it") || t.contains("oxifmt")),
+                    "static embedding of Typst package forbidden in {}: {t}",
+                    path.display()
+                );
+            }
+        }
     }
 }

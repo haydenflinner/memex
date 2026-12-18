@@ -5354,6 +5354,28 @@ pub fn typeset_add_font(data: &[u8]) -> u32 {
     n
 }
 
+/// Register a runtime Typst package (`spec` like `@preview/gribouille:0.11.0`,
+/// `files_json` as `{relPath: base64}`) into this module's typesetter.
+#[cfg(feature = "typeset")]
+#[wasm_bindgen(js_name = typesetAddPackage)]
+pub fn typeset_add_package(spec: &str, files_json: &str) -> Result<u32, JsError> {
+    let map = literate_typeset::wire::files_from_json(files_json).map_err(|e| JsError::new(&e))?;
+    let n = literate_typeset::inject_package_files(spec, map) as u32;
+    if n > 0 {
+        PROSE_CACHE.with(|c| c.borrow_mut().clear());
+    }
+    Ok(n)
+}
+
+/// Register a single file of a runtime Typst package into this module's typesetter.
+#[cfg(feature = "typeset")]
+#[wasm_bindgen(js_name = typesetAddPackageFile)]
+pub fn typeset_add_package_file(spec: &str, rel_path: &str, data: &[u8]) -> u32 {
+    literate_typeset::inject_package_file(spec, rel_path, data.to_vec());
+    PROSE_CACHE.with(|c| c.borrow_mut().clear());
+    1
+}
+
 /// The wasm face of [`literate_eval::repl::Repl`]. The persistent
 /// scratch session behind a `repl` card. `eval` returns JSON
 /// `{out, err, committed}`; the card stores only the inputs and re-feeds

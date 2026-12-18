@@ -180,10 +180,14 @@ A7	total
 B7	=SUM(B2:B6)
 C7	=SUM(C2:C6)`;
 
-const CHART_SRC = `from data("sales")
-mark bar
-x month
-y revenue`;
+const CHART_SRC = `#import "@preview/gribouille:0.11.0": *
+#plot(
+  data: m.sales,
+  mapping: aes(x: "month", y: "revenue"),
+  layers: (geom-col(),),
+  width: 340pt,
+  height: 180pt,
+)`;
 
 // ───────────────────────────── solo scenes ─────────────────────────────
 const A = await Driver.launch({ headless: true, args: [`--window-size=${W},${H + 200}`] });
@@ -244,7 +248,7 @@ try {
             await A.eval(
                 `(() => {
                     __lit.doc.addCard(60, 120, 720, 'sheet', ${JSON.stringify(SHEET_SRC)});
-                    __lit.doc.addCard(60, 660, 720, 'chart', ${JSON.stringify(CHART_SRC)});
+                    __lit.doc.addCard(60, 660, 720, 'prose', ${JSON.stringify(CHART_SRC)});
                     __lit.doc.dirty(); __lit.syncCards(); __lit.kick();
                 })()`,
             );

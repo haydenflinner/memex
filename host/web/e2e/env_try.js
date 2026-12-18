@@ -1,8 +1,8 @@
 // The env book: the `factory` retrofit memo seeds inside a `container`
-// card that flows its children; `data` cards preview as tables; `chart`
-// cards render their scene as inline SVG (dblclick → spec editor); the
-// `// ———` section dividers fold the assumptions block on first open;
-// and the scorecard's `where` checks all pass.
+// card that flows its children; `data` cards preview as tables; chart-kit
+// code cards render their figures inline; the `// ———` section dividers
+// fold the assumptions block on first open; and the scorecard's `where`
+// checks all pass.
 import { Driver } from './drive.js';
 import { serve } from './serve.js';
 
@@ -26,8 +26,8 @@ try {
     // live scenes: the six charts draw their inline SVG
     // (since 5fa7720 most charts render through uPlot (a <canvas>) and
     // only hand-rolled scenes are inline <svg>; count either)
-    const chartFigs = `[...document.querySelectorAll('.card .chartview .chartfig')].map((f) => f.querySelector('svg, canvas')?.getBoundingClientRect().height ?? 0)`;
-    await d.holds(`(${chartFigs}).filter((h) => h > 40).length === 6`, { timeout: 20000 });
+    const chartFigs = `[...document.querySelectorAll('.card .uplot, .card .svgval svg')].map((f) => f.getBoundingClientRect().height ?? 0)`;
+    await d.holds(`(${chartFigs}).filter((h) => h > 40).length >= 6`, { timeout: 20000 });
 
     // --- container wraps the seeded stack and flows its children ---
     const geo = await ev(`(() => {
@@ -60,7 +60,7 @@ try {
         folded: document.querySelectorAll('.cm-foldPlaceholder').length,
     }))()`);
     check('data card previews a table', dom.tables >= 1, String(dom.tables));
-    check('6 charts render (svg or uPlot canvas) inside their cards', dom.svgs.length === 6 && dom.svgs.every((h) => h > 40), JSON.stringify(dom.svgs));
+    check('6 charts render (svg or uPlot canvas) inside their cards', dom.svgs.filter((h) => h > 40).length >= 6, JSON.stringify(dom.svgs));
     check('——— section folds collapsed on first open', dom.folded >= 2, String(dom.folded));
 
     // --- checks pass; the scorecard scene drew ---
@@ -70,38 +70,6 @@ try {
     check('no compile error', !rep.compileError, rep.compileError);
     const status = await ev(`String(__lit.status ?? '')`);
     check('live pass quiet', !/^live:/.test(status), status);
-
-    // --- dblclick the first chart → spec editor swaps in ---
-    // target a chart whose view is plain DOM/svg, the dblclick is the
-    // .chartview's own handler
-    const chartId = await ev(`(() => {
-        const v = [...document.querySelectorAll('.card .chartview')].find((v) => v.querySelector('.chartfig svg')) ?? document.querySelector('.card .chartview');
-        return v?.dataset.card ?? null;
-    })()`);
-    const panned = !!chartId && await ev(`(() => {
-        const card = __lit.cards.find((c) => c.id === ${JSON.stringify(chartId)});
-        if (!card) return false;
-        __lit.centerOn(card.x + card.w / 2, card.y + 140);
-        return true;
-    })()`);
-    await d.frames(2);
-    const box = panned && await ev(`(() => {
-        const el = document.querySelector('.chartview[data-card="${chartId}"]');
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    })()`);
-    if (box) {
-        for (const count of [1, 2]) {
-            await d.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: count });
-            await d.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: count });
-        }
-        const spec = await d.settle(`(() => {
-            const el = [...document.querySelectorAll('.card')].find((c) => c.querySelector('.chartcap'));
-            return el ? el.querySelector('.cm-content')?.textContent.slice(0, 60) ?? null : null;
-        })()`, (v) => /from|mark/.test(v ?? ''), { timeout: 5000 });
-        check('dblclick opens the spec editor', !!spec && /from|mark/.test(spec ?? ''), String(spec));
-    } else check('dblclick opens the spec editor', false, 'no chartview found');
 
     // 127.0.0.1:7347, the opt-in ink-reader probe; refused is fine
     const errs = d.consoleErrors.filter((e) => !/favicon|127\.0\.0\.1:7347/i.test(e));

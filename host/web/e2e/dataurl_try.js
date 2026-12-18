@@ -20,11 +20,11 @@ try {
     await d.boot(BASE);
     await d.openPage('meridian-games', { listed: true });
 
-    // the seeded cards: code, the remote `games` table, six charts
+    // the seeded cards: code, the remote `games` table, six chart-kit code cards
     const kinds = await ev(
         `__lit.cards.map(c => c.kind).sort().join(',')`,
     );
-    check('seeds code + data + 6 charts', kinds === 'chart,chart,chart,chart,chart,chart,code,data', kinds);
+    check('seeds code + data + 6 chart-kit code cards', kinds === 'code,code,code,code,code,code,code,data', kinds);
 
     // the fetch lands through /__fetch (the worker sends no CORS
     // header) and stores the JSON as a page blob, the card text holds
@@ -57,16 +57,13 @@ try {
         await ev(`(() => { const t = (${dc}).text.split('\\n'); return t[0] === 'games' && t[1].startsWith('data-url '); })()`),
     );
 
-    // every chart card renders, a `charterr` means a spec or a
-    // dataframe verb failed. Bar/point/line marks draw with uPlot (a
-    // canvas, no <svg>); the prim marks still produce one, either
-    // counts as rendered.
-    const rendered = `[...document.querySelectorAll('.chartfig')].filter((f) => f.querySelector('svg,.uplot')).length`;
+    // every chart-kit figure renders via uPlot (.uplot) or inline SVG.
+    const rendered = `document.querySelectorAll('.uplot, .svgval svg').length`;
     await d.waitFor(`${rendered} >= 6`, {
         timeout: 30000,
         label: 'six charts drawn',
     });
-    const errs = await ev(`[...document.querySelectorAll('.charterr')].map(e => e.textContent)`);
+    const errs = await ev(`[...document.querySelectorAll('.valerr')].map(e => e.textContent)`);
     check('no chart errors', errs.length === 0, JSON.stringify(errs));
 
     // ↻ refetches and replaces the body, the card still parses after

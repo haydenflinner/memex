@@ -5,10 +5,17 @@
 // `--pdf-standard` is a compile flag, so it lives here, not in
 // print.typ. Verified on typst 0.15.1; ua-1 needs a recent typst.
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 export const PDF_STANDARD = 'ua-1,a-2b';
 
-/// `typst compile <typPath> <pdfPath>` with the print standard enforced.
+const TYPST_PACKAGES_DIR = join(dirname(new URL(import.meta.url).pathname), '..', 'public', 'typst-packages');
+
+/// `typst compile <typPath> <pdfPath>` with the print standard and offline
+/// runtime Typst package store enforced.
+// r[impl app.prose.packages]
 export function compilePdf(typPath: string, pdfPath: string) {
-    execFileSync('typst', ['compile', '--pdf-standard', PDF_STANDARD, typPath, pdfPath], { stdio: 'inherit' });
+    const pkgArgs = existsSync(TYPST_PACKAGES_DIR) ? ['--package-path', TYPST_PACKAGES_DIR] : [];
+    execFileSync('typst', ['compile', ...pkgArgs, '--pdf-standard', PDF_STANDARD, typPath, pdfPath], { stdio: 'inherit' });
 }

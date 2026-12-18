@@ -64,14 +64,13 @@ try {
         verdict: __lit.liveEnv.scan.verdict,
         dominant: __lit.liveEnv.dominant_txt,
         rows: __lit.liveEnv.scan.rows.length,
-        charts: [...document.querySelectorAll('.chartfig')]
-            .filter(f => f.querySelector('canvas, svg')).length,
+        charts: [...document.querySelectorAll('.uplot, .svgval svg')].length,
     })`));
     check('real checkbox input requests the 16-corner uncertainty scan', scanned.cases === 16, JSON.stringify(scanned));
     check('scan attributes uncertainty across four inputs', scanned.rows === 4, `rows=${scanned.rows}`);
     check('printed hole tolerance dominates the fdm flat scan', /printed_hole_diameter/.test(scanned.dominant), scanned.dominant);
-    const chartId = await ev(`__lit.cards.find(c => c.kind === 'chart')?.id`);
-    check('tornado chart card is present', !!chartId, `chartId=${chartId}`);
+    const chartId = await ev(`__lit.cards.find(c => c.kind === 'code' && c.text.includes('tornado_chart'))?.id`);
+    check('tornado chart code card is present', !!chartId, `chartId=${chartId}`);
     await centerCard(chartId);
     await d.waitFor(
         `document.querySelector('[data-card-id="${chartId}"] canvas, [data-card-id="${chartId}"] svg')`,

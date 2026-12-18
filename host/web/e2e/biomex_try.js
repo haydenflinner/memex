@@ -44,7 +44,7 @@ try {
     check('phiX174p09 translates to the published protein', env.translation === 'MSKGKKRSGARPGRPQPLRGTKGKRKGARLWYVGGQQF*', env.translation);
     check('insulin masses carry through as kDa numbers', env.human_mass_kda > 11.9808 && env.human_mass_kda < 11.9809 && env.mouse_mass_kda > 12.3642 && env.mouse_mass_kda < 12.3643, JSON.stringify(env));
     check('human/mouse insulin alignment is exact in the page', env.alignment?.columns === 110 && env.alignment?.matches === 90 && env.alignment?.score === 478 && Math.abs(env.alignment.identity - 90 / 110) < 1e-9, JSON.stringify(env.alignment));
-    check('the page has prose, code, widget and chart cards', ['prose', 'code', 'widget', 'chart', 'data'].every((k) => env.cards.includes(k)), env.cards.join(','));
+    check('the page has prose, code, widget and data cards', ['prose', 'code', 'widget', 'data'].every((k) => env.cards.includes(k)), env.cards.join(','));
 
     const rep = await runChecks(22);
     check('sequence lab compiles', rep.compileError == null, rep.compileError);

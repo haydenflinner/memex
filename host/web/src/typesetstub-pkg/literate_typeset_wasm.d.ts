@@ -16,6 +16,15 @@ export function typeset(markup: string, w: number, ink?: string | null, ppp?: nu
  */
 export function typesetAddFont(data: Uint8Array): number;
 
+/** Register a runtime Typst package (`{relPath: base64}` JSON). */
+export function typesetAddPackage(spec: string, files_json: string): number;
+
+/** Register one file of a runtime Typst package. */
+export function typesetAddPackageFile(spec: string, rel_path: string, data: Uint8Array): number;
+
+/** Whether a runtime Typst package is already registered. */
+export function typesetHasPackage(spec: string): boolean;
+
 /**
  * Vector bake: the `typesetSvg` JSON for `markup` at width `w`.
  */

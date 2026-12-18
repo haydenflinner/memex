@@ -369,7 +369,6 @@ mod tests {
                 96.0 + opts * 34.0
             }
             "answer" => 180.0,
-            "chart" => 44.0 + lines * 22.0,
             "code" | "cpp" | "goose" | "js" => 44.0 + lines * 26.0,
             "widget" => 52.0,
             "data" => {
