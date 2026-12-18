@@ -1,0 +1,689 @@
+// texcomp-kit: plan, build and check GPU textures in KTX2.
+//
+// The pure Lina half of texture compression. The codecs themselves are the
+// Rust crate `host/texcomp`, adapted from Makepad `libs/texcomp` (MIT OR
+// Apache-2.0, Copyright (c) 2023 Makepad B.V.). This kit holds what a page,
+// a build tool and the browser all need without the codecs: the block
+// grid and mip sizes of each GPU format, a format for each platform, a
+// KTX2 reader and writer for the container, and Seaweed keys for the
+// asset store. The browser ejects it with tsgen; native tools load it as
+// source with `use "../host/web/memex/texcomp-kit";`.
+//
+// Why block-compressed textures and not raw RGBA:
+// - The GPU samples a BC, ETC2 or ASTC texture as it is. A 2048 x 2048
+//   RGBA8 texture with mips holds 21 MiB of video memory. BC7 holds a
+//   quarter of that, and BC1 or ASTC 6x6 less again. The download is
+//   smaller by the same ratio.
+// - A PNG or JPEG is small to download but the GPU cannot sample it. The
+//   browser decodes it to raw RGBA first, so the memory cost comes back.
+//
+// Why UASTC in KTX2 as the authoring format:
+// - No GPU format runs everywhere. Desktop GPUs sample BC, phones and
+//   headsets sample ASTC or ETC2. One UASTC file transcodes on load to
+//   the format the device has: ASTC 4x4 with no loss, BC7 or ETC2 close to
+//   it. A build makes one file, not one file per GPU family.
+// - KTX2 is the Khronos container for all of these. It carries the mip
+//   chain, the format and key/value data such as a content id.
+//
+// Why a safe Rust crate and this kit, not C++ Basis or ASTC encoders over FFI:
+// - A texture comes from outside the process. Every length and offset in
+//   a KTX2 file is untrusted. `host/texcomp` has `#![forbid(unsafe_code)]`
+//   and checks each size, so a hostile file gives an error, not memory
+//   corruption. A C++ library over FFI puts its bounds bugs in our process.
+// - `host/texcomp` has no dependencies, so it builds for wasm32 with no C
+//   toolchain. This kit checks the same container rules in Lina, so a page
+//   or a tool can reject a bad file before it reaches a codec.
+//
+// Differences from the Rust crate:
+// - Bytes are a list of ints from 0 to 255.
+// - A 64-bit size with a nonzero high word is an error here: no list of
+//   bytes that a page holds is 4 GiB long. The Rust reader checks the
+//   full 64-bit value.
+// - A key/value key must be printable ASCII. The Rust reader takes any
+//   UTF-8 key.
+
+// --- Vulkan formats (vkFormat values in a KTX2 header) -------------------
+
+/// `VK_FORMAT_UNDEFINED`: a Basis Universal (UASTC) file says its format in the DFD.
+const VK_UNDEFINED: int = 0
+const VK_RGBA8: int = 37
+const VK_BC1_RGB: int = 131
+const VK_BC4: int = 139
+const VK_BC5: int = 141
+const VK_BC7: int = 145
+const VK_ETC2_RGB: int = 147
+const VK_ETC2_RGBA: int = 151
+const VK_ASTC_4X4: int = 157
+const VK_ASTC_6X6: int = 165
+
+/// One GPU texture format: its block grid and the bytes of one block.
+struct Codec { name: str, vk: int, block_w: int, block_h: int, block_bytes: int, alpha: bool, channels: int, family: str }
+
+/// Raw RGBA8: 4 bytes a texel, the format every GPU samples.
+fn rgba8() -> Codec { Codec { name = "RGBA8", vk = VK_RGBA8, block_w = 1, block_h = 1, block_bytes = 4, alpha = true, channels = 4, family = "raw" } }
+
+/// Every format this kit plans for, raw RGBA8 first.
+fn all_codecs() -> [Codec] {
+    [
+        rgba8(),
+        Codec { name = "BC1", vk = VK_BC1_RGB, block_w = 4, block_h = 4, block_bytes = 8, alpha = false, channels = 3, family = "bc" },
+        Codec { name = "BC4", vk = VK_BC4, block_w = 4, block_h = 4, block_bytes = 8, alpha = false, channels = 1, family = "bc" },
+        Codec { name = "BC5", vk = VK_BC5, block_w = 4, block_h = 4, block_bytes = 16, alpha = false, channels = 2, family = "bc" },
+        Codec { name = "BC7", vk = VK_BC7, block_w = 4, block_h = 4, block_bytes = 16, alpha = true, channels = 4, family = "bc" },
+        Codec { name = "ETC2_RGB", vk = VK_ETC2_RGB, block_w = 4, block_h = 4, block_bytes = 8, alpha = false, channels = 3, family = "etc" },
+        Codec { name = "ETC2_RGBA", vk = VK_ETC2_RGBA, block_w = 4, block_h = 4, block_bytes = 16, alpha = true, channels = 4, family = "etc" },
+        Codec { name = "ASTC_4x4", vk = VK_ASTC_4X4, block_w = 4, block_h = 4, block_bytes = 16, alpha = true, channels = 4, family = "astc" },
+        Codec { name = "ASTC_6x6", vk = VK_ASTC_6X6, block_w = 6, block_h = 6, block_bytes = 16, alpha = true, channels = 4, family = "astc" },
+        Codec { name = "UASTC", vk = VK_UNDEFINED, block_w = 4, block_h = 4, block_bytes = 16, alpha = true, channels = 4, family = "uastc" },
+    ]
+}
+
+/// The format called `name`, or null.
+fn codec_named(name: str) -> Codec? {
+    for c in all_codecs() {
+        if c.name == name { return c }
+    }
+    null
+}
+
+/// The format called `name`, or RGBA8 for a name not listed.
+fn codec_or_raw(name: str) -> Codec { codec_named(name) ?? rgba8() }
+
+/// The format of `vk` in a KTX2 header, or null. UASTC has no vkFormat.
+fn codec_of_vk(vk: int) -> Codec? {
+    if vk == VK_UNDEFINED { return null }
+    for c in all_codecs() {
+        if c.vk == vk { return c }
+    }
+    null
+}
+
+// --- Block grid, mip chain and video memory ------------------------------
+
+fn at_least_one(n: int) -> int { if n < 1 { 1 } else { n } }
+
+/// Blocks along one side: `ceil(texels / block)`. A side of 0 counts as 1.
+// r[impl texcomp.kit.blocks]
+fn blocks_along(texels: int, block: int) -> int {
+    (at_least_one(texels) + block - 1) ~/ block
+}
+
+/// Bytes of one `w x h` level in format `c`: whole blocks, edge blocks included.
+fn level_bytes(c: Codec, w: int, h: int) -> int {
+    blocks_along(w, c.block_w) * blocks_along(h, c.block_h) * c.block_bytes
+}
+
+/// Texels along one side at mip `level`: `base >> level`, at least 1.
+fn mip_extent(base: int, level: int) -> int {
+    let e = at_least_one(base)
+    let i = 0
+    while i < level && e > 1 {
+        e = e ~/ 2
+        i += 1
+    }
+    e
+}
+
+/// The most mip levels a texture can have: `floor(log2(max side)) + 1`.
+/// A KTX2 levelCount above this is an error.
+fn max_levels(w: int, h: int, d: int) -> int {
+    let m = at_least_one(w)
+    if h > m { m = h }
+    if d > m { m = d }
+    let n = 1
+    while m > 1 {
+        m = m ~/ 2
+        n += 1
+    }
+    n
+}
+
+/// One level of a mip chain in one format.
+struct MipLevel { level: int, width: int, height: int, blocks_x: int, blocks_y: int, bytes: int }
+
+/// The mip chain of a `w x h` texture in `c`, largest first. `levels` of 0
+/// (or more than the full chain) gives the full chain to 1 x 1.
+// r[impl texcomp.kit.mips]
+fn mip_chain(c: Codec, w: int, h: int, levels: int) -> [MipLevel] @scans {
+    let full = max_levels(w, h, 0)
+    let count = if levels < 1 || levels > full { full } else { levels }
+    let out: [MipLevel] = []
+    for i in 0..count {
+        let lw = mip_extent(w, i)
+        let lh = mip_extent(h, i)
+        out.push(MipLevel { level = i, width = lw, height = lh, blocks_x = blocks_along(lw, c.block_w), blocks_y = blocks_along(lh, c.block_h), bytes = level_bytes(c, lw, lh) })
+    }
+    out
+}
+
+/// Bytes of the whole chain: the video memory the texture takes.
+fn chain_bytes(c: Codec, w: int, h: int, levels: int) -> int @scans {
+    let total = 0
+    for m in mip_chain(c, w, h, levels) { total += m.bytes }
+    total
+}
+
+/// Bits a texel, times 100: BC1 is 400, BC7 is 800, ASTC 6x6 is 355.
+fn bpp_x100(c: Codec) -> int { c.block_bytes * 800 ~/ (c.block_w * c.block_h) }
+
+fn two_digits(n: int) -> str { if n < 10 { "0" + n.to_str() } else { n.to_str() } }
+
+/// `n / 100` with two decimals, for values kept as hundredths.
+fn hundredths(n: int) -> str {
+    let whole = n ~/ 100
+    let part = two_digits(n mod 100)
+    f"{whole}.{part}"
+}
+
+/// A byte count for people: B, KiB or MiB with two decimals.
+fn fmt_bytes(n: int) -> str {
+    if n < 1024 { return f"{n} B" }
+    if n < 1048576 {
+        let kib = hundredths(n * 100 ~/ 1024)
+        return f"{kib} KiB"
+    }
+    let mib = hundredths(n * 100 ~/ 1048576)
+    f"{mib} MiB"
+}
+
+/// One row of a video memory budget: a format and what its chain costs.
+struct BudgetRow { codec: str, bpp: str, bytes: int, ratio_x10: int, line: str }
+
+/// The budget of a `w x h` chain in each format of `names`, against RGBA8.
+/// `ratio_x10` is how many times smaller than RGBA8, times 10.
+// r[impl texcomp.kit.memory]
+fn budget(w: int, h: int, levels: int, names: [str]) -> [BudgetRow] {
+    let raw = chain_bytes(rgba8(), w, h, levels)
+    let out: [BudgetRow] = []
+    for name in names {
+        let found = codec_named(name)
+        if found == null { continue }
+        let c = found ?? rgba8()
+        let bytes = chain_bytes(c, w, h, levels)
+        let ratio = raw * 10 ~/ bytes
+        let bpp = hundredths(bpp_x100(c))
+        let size = fmt_bytes(bytes)
+        let times = hundredths(ratio * 10)
+        out.push(BudgetRow { codec = name, bpp, bytes, ratio_x10 = ratio, line = f"{name} · {bpp} bpp · {size} · {times}x smaller than RGBA8" })
+    }
+    out
+}
+
+// --- A format for each platform --------------------------------------------
+
+const DESKTOP: str = "desktop"
+const WEBGPU: str = "webgpu"
+const ANDROID: str = "android"
+const IOS: str = "ios"
+const QUEST: str = "quest"
+const UNIVERSAL: str = "universal"
+
+/// Opaque colour.
+const COLOR: str = "color"
+/// Colour with alpha.
+const COLOR_ALPHA: str = "color+alpha"
+/// A tangent-space normal map: two channels, X and Y.
+const NORMAL: str = "normal"
+/// One channel: roughness, height or a mask.
+const MASK: str = "mask"
+
+fn platforms() -> [str] { [DESKTOP, WEBGPU, ANDROID, IOS, QUEST, UNIVERSAL] }
+fn kinds() -> [str] { [COLOR, COLOR_ALPHA, NORMAL, MASK] }
+
+/// The format to ship for one platform and texture kind. `fallback` is for
+/// a device that lacks `codec`. The container is KTX2 for every pick.
+struct Pick { platform: str, kind: str, codec: str, fallback: str, why: str }
+
+fn pick(platform: str, kind: str, codec: str, fallback: str, why: str) -> Pick {
+    Pick { platform, kind, codec, fallback, why }
+}
+
+/// The format for `platform` and `kind`, or null for a name not listed.
+// r[impl texcomp.kit.recommend]
+fn recommend(platform: str, kind: str) -> Pick? {
+    if !kinds().contains(kind) { return null }
+    if platform == DESKTOP || platform == WEBGPU {
+        // Desktop GPUs sample BC. WebGPU has it behind texture-compression-bc.
+        if kind == COLOR { return pick(platform, kind, "BC1", "RGBA8", "4 bpp opaque colour; every desktop GPU samples BC") }
+        if kind == COLOR_ALPHA { return pick(platform, kind, "BC7", "RGBA8", "8 bpp with full alpha and the best BC quality") }
+        if kind == NORMAL { return pick(platform, kind, "BC5", "RGBA8", "two 8-level channels; Z is rebuilt in the shader") }
+        return pick(platform, kind, "BC4", "RGBA8", "one channel at 4 bpp")
+    }
+    if platform == ANDROID || platform == IOS {
+        // ASTC on recent GPUs; ETC2 is in every OpenGL ES 3 device.
+        if kind == COLOR { return pick(platform, kind, "ASTC_6x6", "ETC2_RGB", "3.55 bpp; a 6x6 block is enough for opaque colour") }
+        if kind == MASK { return pick(platform, kind, "ASTC_6x6", "ETC2_RGB", "one channel; a 6x6 block keeps it smooth") }
+        return pick(platform, kind, "ASTC_4x4", "ETC2_RGBA", "8 bpp ASTC keeps alpha and normals sharp")
+    }
+    if platform == QUEST {
+        // Headset lenses magnify block edges, so colour keeps 4x4 too.
+        if kind == MASK { return pick(platform, kind, "ASTC_6x6", "ETC2_RGB", "one channel; a 6x6 block keeps it smooth") }
+        return pick(platform, kind, "ASTC_4x4", "ETC2_RGBA", "the lenses magnify block edges; 4x4 hides them")
+    }
+    if platform == UNIVERSAL {
+        return pick(platform, kind, "UASTC", "RGBA8", "one file; the loader transcodes it to the device format")
+    }
+    null
+}
+
+/// The format a loader transcodes a UASTC file to on `platform`. ASTC 4x4
+/// is lossless from UASTC. BC7, BC5 and BC4 keep close to it.
+// r[impl texcomp.kit.transcode]
+fn transcode_target(platform: str, kind: str) -> str {
+    if platform == DESKTOP || platform == WEBGPU {
+        if kind == NORMAL { return "BC5" }
+        if kind == MASK { return "BC4" }
+        return "BC7"
+    }
+    if platform == ANDROID || platform == IOS || platform == QUEST { return "ASTC_4x4" }
+    "RGBA8"
+}
+
+// --- KTX2 container --------------------------------------------------------
+
+/// The 12-byte KTX2 identifier: `«KTX 20»\r\n\x1A\n`.
+const KTX2_ID: [int] = [171, 75, 84, 88, 32, 50, 48, 187, 13, 10, 26, 10]
+const HEADER_BYTES: int = 80
+const ENTRY_BYTES: int = 24
+const SCHEME_NONE: int = 0
+const SCHEME_BASISLZ: int = 1
+const SCHEME_ZSTD: int = 2
+const SCHEME_ZLIB: int = 3
+
+/// A name for a supercompression scheme.
+fn scheme_name(s: int) -> str {
+    if s == SCHEME_NONE { return "none" }
+    if s == SCHEME_BASISLZ { return "BasisLZ" }
+    if s == SCHEME_ZSTD { return "Zstandard" }
+    if s == SCHEME_ZLIB { return "ZLIB" }
+    f"unknown {s}"
+}
+
+/// The 80-byte header's fields. Sizes of 0 mean "not present" except width.
+struct Ktx2Header { vk_format: int, type_size: int, width: int, height: int, depth: int, layers: int, faces: int, levels: int, scheme: int }
+
+/// One level's place in the file. The index lists the largest level first.
+struct Ktx2Level { offset: int, length: int, uncompressed: int }
+
+/// One key/value pair. The value is bytes.
+struct Ktx2Pair { key: str, value: [int] }
+
+/// What `read_ktx2` found. `ok` false means `error` says why; the other
+/// fields are then empty.
+struct Ktx2Read { ok: bool, error: str, header: Ktx2Header, levels: [Ktx2Level], pairs: [Ktx2Pair], dfd_length: int, sgd_length: int }
+
+/// What `build_ktx2` made. `ok` false means `error` says why and `bytes` is empty.
+struct Ktx2Build { ok: bool, error: str, bytes: [int] }
+
+fn ktx2_header(vk_format: int, width: int, height: int, levels: int, scheme: int) -> Ktx2Header {
+    Ktx2Header { vk_format, type_size = 1, width, height, depth = 0, layers = 0, faces = 1, levels, scheme }
+}
+
+fn no_header() -> Ktx2Header { ktx2_header(0, 0, 0, 0, 0) }
+
+fn read_fail(error: str) -> Ktx2Read {
+    Ktx2Read { ok = false, error, header = no_header(), levels = [], pairs = [], dfd_length = 0, sgd_length = 0 }
+}
+
+fn byte_at(b: [int], i: int) -> int { b.get(i) ?? 0 }
+
+/// A little-endian u32 at `i`. Arithmetic, not bit operators: TypeScript
+/// bit operators are signed 32-bit.
+fn u32_at(b: [int], i: int) -> int {
+    byte_at(b, i) + byte_at(b, i + 1) * 256 + byte_at(b, i + 2) * 65536 + byte_at(b, i + 3) * 16777216
+}
+
+/// A little-endian u64 at `i`, or null when it is 4 GiB or more.
+fn u64_at(b: [int], i: int) -> int? {
+    if u32_at(b, i + 4) != 0 { return null }
+    u32_at(b, i)
+}
+
+fn put_u32(out: [int], v: int) -> () {
+    out.push(v mod 256)
+    out.push((v ~/ 256) mod 256)
+    out.push((v ~/ 65536) mod 256)
+    out.push((v ~/ 16777216) mod 256)
+}
+
+fn put_u64(out: [int], v: int) -> () {
+    put_u32(out, v mod 4294967296)
+    put_u32(out, v ~/ 4294967296)
+}
+
+/// Bytes `from` up to `to` of `b`.
+fn bytes_between(b: [int], from: int, to: int) -> [int] @scans {
+    let out: [int] = []
+    for i in from..to { out.push(byte_at(b, i)) }
+    out
+}
+
+const PRINTABLE: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+/// The text of printable ASCII bytes, or null for any other byte.
+fn ascii_of(b: [int]) -> str? {
+    let cs = PRINTABLE.chars()
+    let out: [str] = []
+    for v in b {
+        if v < 32 || v > 126 { return null }
+        out.push(cs.get(v - 32) ?? "")
+    }
+    out.join("")
+}
+
+/// The code point of a one-character string, or 0.
+fn code_of(c: str) -> int {
+    let code = c.ord()
+    code ?? 0
+}
+
+/// The bytes of printable ASCII text, or null for any other character.
+fn bytes_of(text: str) -> [int]? {
+    let out: [int] = []
+    for ch in text.chars() {
+        let n = code_of(ch)
+        if n < 32 || n > 126 { return null }
+        out.push(n)
+    }
+    out
+}
+
+/// The rule a header breaks, or "" when it breaks none.
+// r[impl texcomp.kit.header]
+fn header_error(h: Ktx2Header) -> str {
+    if h.width == 0 { return "pixelWidth is 0" }
+    let most = max_levels(h.width, h.height, h.depth)
+    if h.levels > most { return f"levelCount {h.levels} exceeds {most}, the full mip chain" }
+    if h.faces != 1 && h.faces != 6 { return f"faceCount must be 1 or 6, not {h.faces}" }
+    if h.faces == 6 && h.height != h.width { return "cubemap pixelHeight must equal pixelWidth" }
+    if h.faces == 6 && h.depth != 0 { return "cubemap pixelDepth must be 0" }
+    if h.scheme < 0 || h.scheme > SCHEME_ZLIB { return f"unsupported supercompressionScheme {h.scheme}" }
+    ""
+}
+
+/// "" when `offset + length` lies inside a file of `size` bytes.
+fn span_error(what: str, offset: int, length: int, size: int) -> str {
+    if offset + length > size { return f"{what} runs past the end: {offset} + {length} > {size}" }
+    ""
+}
+
+/// The rule a DFD, KVD or SGD section breaks, or "".
+fn section_error(what: str, offset: int, length: int, size: int) -> str {
+    if length == 0 {
+        if offset != 0 { return f"{what} length is 0 but its offset is {offset}" }
+        return ""
+    }
+    if offset < HEADER_BYTES { return f"{what} overlaps the header" }
+    span_error(what, offset, length, size)
+}
+
+struct PairsRead { error: str, pairs: [Ktx2Pair] }
+
+/// The key/value pairs of the KVD section at `offset`. Each pair is a u32
+/// length, a NUL-terminated key, a value, then padding to a 4-byte file offset.
+// r[impl texcomp.kit.kvd]
+fn read_pairs(b: [int], offset: int, length: int) -> PairsRead {
+    let pairs: [Ktx2Pair] = []
+    let pos = offset
+    let end = offset + length
+    while pos < end {
+        if end - pos < 4 { return PairsRead { error = "KVD: truncated keyAndValueByteLength", pairs = [] } }
+        let n = u32_at(b, pos)
+        pos += 4
+        if n == 0 { return PairsRead { error = "KVD: keyAndValueByteLength is 0", pairs = [] } }
+        if pos + n > end { return PairsRead { error = "KVD: truncated keyAndValue", pairs = [] } }
+        let nul = -1
+        for j in pos..pos + n {
+            if nul < 0 && byte_at(b, j) == 0 { nul = j }
+        }
+        if nul < 0 { return PairsRead { error = "KVD: key is not NUL-terminated", pairs = [] } }
+        let key = ascii_of(bytes_between(b, pos, nul))
+        if key == null { return PairsRead { error = "KVD: key is not printable ASCII", pairs = [] } }
+        pairs.push(Ktx2Pair { key = key ?? "", value = bytes_between(b, nul + 1, pos + n) })
+        pos += n
+        let pad = if pos mod 4 == 0 { 0 } else { 4 - pos mod 4 }
+        if pos + pad > end { return PairsRead { error = "KVD: truncated valuePadding", pairs = [] } }
+        pos += pad
+    }
+    PairsRead { error = "", pairs }
+}
+
+/// Read and check a KTX2 file. Every offset and length must lie inside the
+/// file and past the header. Nothing past a failed check is read.
+// r[impl texcomp.kit.reader]
+fn read_ktx2(b: [int]) -> Ktx2Read {
+    let size = b.len()
+    if size < 12 { return read_fail("truncated identifier") }
+    for i in 0..12 {
+        if byte_at(b, i) != (KTX2_ID.get(i) ?? 0) { return read_fail("bad identifier") }
+    }
+    if size < HEADER_BYTES { return read_fail("truncated header") }
+    let h = Ktx2Header {
+        vk_format = u32_at(b, 12), type_size = u32_at(b, 16), width = u32_at(b, 20), height = u32_at(b, 24),
+        depth = u32_at(b, 28), layers = u32_at(b, 32), faces = u32_at(b, 36), levels = u32_at(b, 40), scheme = u32_at(b, 44),
+    }
+    let bad = header_error(h)
+    if bad != "" { return read_fail(bad) }
+    let count = if h.levels == 0 { 1 } else { h.levels }
+    if HEADER_BYTES + count * ENTRY_BYTES > size { return read_fail("truncated level index") }
+    let levels: [Ktx2Level] = []
+    for i in 0..count {
+        let at = HEADER_BYTES + i * ENTRY_BYTES
+        let offset = u64_at(b, at)
+        let length = u64_at(b, at + 8)
+        let full = u64_at(b, at + 16)
+        if offset == null || length == null || full == null { return read_fail(f"level {i}: a size is 4 GiB or more") }
+        let o = offset ?? 0
+        let n = length ?? 0
+        let u = full ?? 0
+        if o < HEADER_BYTES { return read_fail(f"level {i}: offset {o} points into the header") }
+        let past = span_error(f"level {i}", o, n, size)
+        if past != "" { return read_fail(past) }
+        if h.scheme == SCHEME_NONE && u != n { return read_fail(f"level {i}: uncompressedByteLength {u} is not byteLength {n}") }
+        levels.push(Ktx2Level { offset = o, length = n, uncompressed = u })
+    }
+    let dfd_length = u32_at(b, 52)
+    let dfd = section_error("DFD", u32_at(b, 48), dfd_length, size)
+    if dfd != "" { return read_fail(dfd) }
+    let kvd_offset = u32_at(b, 56)
+    let kvd_length = u32_at(b, 60)
+    let kvd = section_error("KVD", kvd_offset, kvd_length, size)
+    if kvd != "" { return read_fail(kvd) }
+    let pairs = read_pairs(b, kvd_offset, kvd_length)
+    if pairs.error != "" { return read_fail(pairs.error) }
+    let sgd_offset = u64_at(b, 64)
+    let sgd_length = u64_at(b, 72)
+    if sgd_offset == null || sgd_length == null { return read_fail("SGD: a size is 4 GiB or more") }
+    let so = sgd_offset ?? 0
+    let sl = sgd_length ?? 0
+    if sl > 0 && h.scheme != SCHEME_BASISLZ { return read_fail(f"supercompressionScheme {h.scheme} must not have SGD") }
+    let sgd = section_error("SGD", so, sl, size)
+    if sgd != "" { return read_fail(sgd) }
+    Ktx2Read { ok = true, error = "", header = h, levels, pairs = pairs.pairs, dfd_length, sgd_length = sl }
+}
+
+/// The bytes of level `i`, still supercompressed if the scheme is not 0.
+/// Empty for a level the file does not have.
+fn level_data(b: [int], r: Ktx2Read, i: int) -> [int] @scans {
+    if i < 0 || i >= r.levels.len() { return [] }
+    let l = r.levels.get(i) ?? Ktx2Level { offset = 0, length = 0, uncompressed = 0 }
+    bytes_between(b, l.offset, l.offset + l.length)
+}
+
+/// The value of key `key` as printable ASCII text, without a trailing NUL, or null.
+fn pair_text(r: Ktx2Read, key: str) -> str? {
+    for p in r.pairs {
+        if p.key == key {
+            let v = p.value
+            let end = v.len()
+            if end > 0 && (v.get(end - 1) ?? 1) == 0 { end -= 1 }
+            return ascii_of(bytes_between(v, 0, end))
+        }
+    }
+    null
+}
+
+fn build_fail(error: str) -> Ktx2Build { Ktx2Build { ok = false, error, bytes = [] } }
+
+fn align_up(v: int, align: int) -> int { (v + align - 1) ~/ align * align }
+
+/// The KVD bytes for `pairs` when the section starts at file offset `start`.
+fn kvd_bytes(pairs: [Ktx2Pair], start: int) -> [int]? {
+    let out: [int] = []
+    for p in pairs {
+        let key = bytes_of(p.key)
+        if key == null { return null }
+        let k = key ?? []
+        put_u32(out, k.len() + 1 + p.value.len())
+        for v in k { out.push(v) }
+        out.push(0)
+        for v in p.value { out.push(v) }
+        while (start + out.len()) mod 4 != 0 { out.push(0) }
+    }
+    out
+}
+
+/// Write a KTX2 file. `payloads` are the levels, largest first, as the
+/// index lists them; the file stores them smallest first. With scheme 0
+/// each level starts on a 16-byte boundary and `uncompressed` is ignored.
+/// Otherwise levels are packed and `uncompressed` gives each level's
+/// uncompressed size. `dfd` may be empty.
+// r[impl texcomp.kit.writer]
+fn build_ktx2(h: Ktx2Header, payloads: [[int]], uncompressed: [int], dfd: [int], pairs: [Ktx2Pair]) -> Ktx2Build {
+    let bad = header_error(h)
+    if bad != "" { return build_fail(bad) }
+    let count = if h.levels == 0 { 1 } else { h.levels }
+    if payloads.len() != count { return build_fail(f"{payloads.len()} levels given but levelCount needs {count}") }
+    if h.scheme != SCHEME_NONE && uncompressed.len() != count { return build_fail(f"{uncompressed.len()} uncompressed sizes given for {count} levels") }
+    let dfd_offset = HEADER_BYTES + count * ENTRY_BYTES
+    let kvd_offset = dfd_offset + dfd.len()
+    let kvd_found = kvd_bytes(pairs, kvd_offset)
+    if kvd_found == null { return build_fail("a key is not printable ASCII") }
+    let kvd = kvd_found ?? []
+    let align = if h.scheme == SCHEME_NONE { 16 } else { 1 }
+    // Offsets from the smallest level up: the payload is smallest first.
+    let pos = kvd_offset + kvd.len()
+    let smallest_first: [int] = []
+    for k in 0..count {
+        pos = align_up(pos, align)
+        smallest_first.push(pos)
+        pos += (payloads.get(count - 1 - k) ?? []).len()
+    }
+    let out: [int] = []
+    for v in KTX2_ID { out.push(v) }
+    for v in [h.vk_format, h.type_size, h.width, h.height, h.depth, h.layers, h.faces, h.levels, h.scheme] { put_u32(out, v) }
+    put_u32(out, if dfd.len() == 0 { 0 } else { dfd_offset })
+    put_u32(out, dfd.len())
+    put_u32(out, if kvd.len() == 0 { 0 } else { kvd_offset })
+    put_u32(out, kvd.len())
+    put_u64(out, 0)
+    put_u64(out, 0)
+    for i in 0..count {
+        let data = payloads.get(i) ?? []
+        put_u64(out, smallest_first.get(count - 1 - i) ?? 0)
+        put_u64(out, data.len())
+        put_u64(out, if h.scheme == SCHEME_NONE { data.len() } else { uncompressed.get(i) ?? 0 })
+    }
+    for v in dfd { out.push(v) }
+    for v in kvd { out.push(v) }
+    for k in 0..count {
+        let target = smallest_first.get(k) ?? 0
+        while out.len() < target { out.push(0) }
+        for v in payloads.get(count - 1 - k) ?? [] { out.push(v) }
+    }
+    Ktx2Build { ok = true, error = "", bytes = out }
+}
+
+/// A KTX2 file of format `c` at `w x h` with `levels` zero-filled levels:
+/// the right sizes and layout, for plans and tests.
+fn blank_ktx2(c: Codec, w: int, h: int, levels: int, pairs: [Ktx2Pair]) -> Ktx2Build {
+    let payloads: [[int]] = []
+    for m in mip_chain(c, w, h, levels) {
+        let data: [int] = []
+        for _i in 0..m.bytes { data.push(0) }
+        payloads.push(data)
+    }
+    build_ktx2(ktx2_header(c.vk, w, h, payloads.len(), SCHEME_NONE), payloads, [], [], pairs)
+}
+
+/// One line about a file: its format, size, levels and scheme, or its error.
+fn describe(r: Ktx2Read) -> str {
+    if !r.ok { return "rejected: " + r.error }
+    let h = r.header
+    let found = codec_of_vk(h.vk_format)
+    let name = if h.vk_format == VK_UNDEFINED { "UASTC (DFD)" } else { if found == null { f"vkFormat {h.vk_format}" } else { (found ?? rgba8()).name } }
+    let levels = r.levels.len()
+    let unit = if levels == 1 { "level" } else { "levels" }
+    let scheme = scheme_name(h.scheme)
+    f"{name} · {h.width}x{h.height} · {levels} {unit} · supercompression {scheme} · {r.pairs.len()} keys"
+}
+
+// --- Seaweed / CAS asset keys ---------------------------------------------
+
+fn is_hex(c: str) -> bool {
+    let n = code_of(c)
+    (n >= 48 && n <= 57) || (n >= 97 && n <= 102) || (n >= 65 && n <= 70)
+}
+
+/// True for a BLAKE3 hash in hex: 64 hex digits.
+fn is_blob_hash(hash: str) -> bool {
+    let cs = hash.chars()
+    cs.len() == 64 && cs.all(|c: str| is_hex(c))
+}
+
+fn is_scope_char(c: str) -> bool {
+    let n = code_of(c)
+    (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 45 || n == 95
+}
+
+/// True for a Seaweed scope: parts split by `/`, each part not empty and
+/// made of ASCII letters, digits, `-` and `_`.
+fn is_scope(scope: str) -> bool {
+    scope.split("/").all(|part: str| part != "" && part.chars().all(|c: str| is_scope_char(c)))
+}
+
+/// The object key of a blob in Seaweed: `{scope}/blake3/{hash}`, hash in
+/// lower case. Null for a bad scope or hash.
+// r[impl texcomp.kit.cas]
+fn texture_key(scope: str, hash: str) -> str? {
+    if !is_scope(scope) || !is_blob_hash(hash) { return null }
+    let lower = hash.to_lower()
+    f"{scope}/blake3/{lower}"
+}
+
+/// A texture asset as the store and a loader see it: where its KTX2 bytes
+/// are, and what they hold.
+struct TextureAsset { key: str, codec: str, vk_format: int, width: int, height: int, levels: int, bytes: int, platform: str, kind: str }
+
+/// The asset of a `w x h` full-chain texture for `platform` and `kind`,
+/// with its KTX2 bytes at BLAKE3 `hash`. Null for an unknown platform or
+/// kind, or a bad scope or hash.
+fn texture_asset(scope: str, hash: str, platform: str, kind: str, w: int, h: int) -> TextureAsset? {
+    let key = texture_key(scope, hash)
+    let p = recommend(platform, kind)
+    if key == null || p == null { return null }
+    let chosen = p ?? pick(platform, kind, "RGBA8", "RGBA8", "")
+    let c = codec_or_raw(chosen.codec)
+    TextureAsset { key = key ?? "", codec = c.name, vk_format = c.vk, width = w, height = h, levels = max_levels(w, h, 0), bytes = chain_bytes(c, w, h, 0), platform, kind }
+}
+
+/// One line for an asset: key, format, size, levels and memory.
+fn asset_line(a: TextureAsset) -> str {
+    let size = fmt_bytes(a.bytes)
+    f"{a.key} · {a.codec} · {a.width}x{a.height} · {a.levels} levels · {size}"
+}
+
+// The texture of a 2048 x 2048 colour map with mips, in each format.
+check level_bytes(codec_or_raw("BC7"), 5, 3) == 32
+check level_bytes(codec_or_raw("ASTC_6x6"), 13, 6) == 48
+check max_levels(2048, 2048, 0) == 12
+check mip_extent(1024, 3) == 128
+check mip_extent(1024, 40) == 1
+check chain_bytes(rgba8(), 4, 4, 0) == 84
+check bpp_x100(codec_or_raw("ASTC_6x6")) == 355
+check fmt_bytes(22369620) == "21.33 MiB"
+check (recommend(QUEST, COLOR) ?? pick("", "", "", "", "")).codec == "ASTC_4x4"
+check transcode_target(DESKTOP, NORMAL) == "BC5"
+check read_ktx2([171, 75, 84]).error == "truncated identifier"
+check describe(read_ktx2((blank_ktx2(codec_or_raw("BC7"), 8, 8, 0, []).bytes))) == "BC7 · 8x8 · 4 levels · supercompression none · 0 keys"
+check texture_key("textures", "ab") == null
