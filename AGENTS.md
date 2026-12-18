@@ -76,6 +76,10 @@ Keep normal `print` calls for people. Use `tools/lina check --json FILE.lina` fo
 
 See the [recipes](docs/lina-agent-recipes.memex) and [authoring reference](docs/lina-memex-reference.memex). Record [language traps](docs/lina-papercuts.memex) and fix small ones in `lina/`.
 
+## Write a command-line tool
+
+Use `std::cli` with a typed `struct Args`. Put defaults and trailing tags such as `@short("o")`, `@help("Output file")` and `@positional` on its fields. Use `let cfg: Args = cli::parse_or_exit("tool", "Read files", sys::args())` in a script. It handles `--help` and `--help-json`. In a pipeline, pass `cli::to_args(cfg)` to `cli::parse` and check the result against `cfg`. See [the command-line recipe](docs/features/256-tyro-cli-reflection.memex).
+
 ## Extend the browser
 
 - Implement `ui::Face` and return `ui::View<Self>` with typed handlers as in [Counter](host/web/lessons/7guis/01-counter.memex). Bind the model with `let`. Add `@card(kitdemo)` for a reusable fence as in [money kit](host/web/lessons/money-kit.memex).

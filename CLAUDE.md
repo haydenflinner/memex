@@ -9,6 +9,8 @@ Read [AGENTS.md](AGENTS.md) before you edit. The same rules apply to Claude.
 
 Read the [capabilities map](docs/capabilities.memex) before you design or propose a new language, GPU, std or host capability. Build on the primitives it lists. Do not make a second copy of one.
 
+For scripts, import `std::cli`. Declare defaults and tags such as `@help("Input file")` and `@positional` on `struct Args`. Bind `cli::parse_or_exit` to that type for automatic `--help` and `--help-json`. Use `let back: Args = cli::parse(cli::to_args(cfg))!` to test a pipeline. See [command lines](docs/features/256-tyro-cli-reflection.memex).
+
 Keep apps, lessons, and docs in `.memex` pages. Write all new logic, scripts, tools, probes, and tests in Lina. Use `.lina` kits for shared code and `host/web/memex/*.lina` with `tsgen` for browser modules. Ratchet 7 (`no-new-js-ts`) forbids new hand-written JavaScript and TypeScript. Never track `.gen.*` files or generated shims.
 
 Use `tools/memex` for repo tasks and `tools/lina` for standalone Lina. Use `tools/build-lock` for heavy work. Never pass `--no-lock`.

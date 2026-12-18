@@ -137,6 +137,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 |---|---|---|
 | `std::archive` | `io` | `zip_list [io], zip_read [io], zip_read_text [io], zip_write [io], zstd_decompress, zstd_compress, gzip_compress, gzip_decompress` |
 | `std::bytes` | `pure` | `from_utf8, to_utf8, to_utf8_lossy, from_list, to_list, zeros, len, get, slice, concat, join, find, starts_with, ends_with, patch, to_hex, from_hex, to_base64, from_base64, read_u16_le, read_u16_be, read_u32_le, read_u32_be, read_i32_le, read_u64_le, read_u64_be, read_i64_le, read_f32_le, read_f64_le, write_u32_le, u16_le, u32_le, u32_be, u64_le, u64_be, i64_le, f32_le, f64_le` |
+| `std::cli` | `io` | `parse [io], parse_with [io], parse_or_exit [io], to_args, help, schema` |
 | `colrow` | `pure` | `new, t, arr, dot, len, norm, dist, lerp, neg, outer, inner, other, name` |
 | `std::crypto` | `io` | `sha256, hmac_sha256, hex_encode, hex_decode, base64_encode, base64_decode, constant_time_eq, sha256_bytes, blake3_bytes, blake3_file [io], blake3_group_cvs` |
 | `std::darkly` | `io` | `width, height, open [io]` |
@@ -163,7 +164,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | `std::time` | `io` | `now_ms [io], sleep_ms [io], utc_iso [io]` |
 | `std::ws` | `net` | `connect [net], send_text [net], send_binary [net], recv [net], close [net], is_open [net], listen [net], accept [net], unlisten [net]` |
 
-## 4. Formal Specification Rule Index (1405 `#r(...)` Rules Auto-Extracted)
+## 4. Formal Specification Rule Index (1410 `#r(...)` Rules Auto-Extracted)
 
 Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonical rules from `spec/chapters/*.memex`:
 
@@ -311,7 +312,7 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.enum.bare.clash`: A bare variant that also names something is an error (`04-lina.memex`)
 - _(+41 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
-### Language & Page Model (1149)
+### Language & Page Model (1154)
 - `model.page`: The page is the unit (`01-model.memex`)
 - `model.sheet`: One coordinate system (`01-model.memex`)
 - `model.card`: Content lives in cards (`01-model.memex`)
@@ -336,5 +337,5 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `model.durable`: An action happens once, whatever crashes (`01-model.memex`)
 - `model.trace`: A run can be read back as its spacetime (`01-model.memex`)
 - `model.vocab`: One word, one idea (`01-model.memex`)
-- _(+1125 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+1130 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
