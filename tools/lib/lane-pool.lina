@@ -1,0 +1,751 @@
+/// tools/lib/lane-pool.lina — a fixed pool of reusable remote build slots.
+///
+/// A remote build host keeps one checkout per slot under a pool root. The
+/// pool has two general slots and two reserved slots:
+///
+///     slot-1, slot-2      any worker lane, leased one at a time
+///     nightly             the nightly lane
+///     usage               the usage refresh lane (alias usage-refresh)
+///
+/// Why a fixed pool. The old runner made one checkout for each worker lane
+/// name, and nothing removed it. Each checkout grew its own cargo target dirs,
+/// so the disk filled one lane at a time. A fixed pool bounds the number of
+/// checkouts, and a slot that a new task reuses keeps its warm target dir.
+///
+/// Why leases. Two workers must never build in one checkout at the same
+/// time. A lease records who holds a slot. A third caller gets a clear
+/// refusal that names the holders, and the pool does not grow.
+///
+/// Why LRU pruning of unleased artifacts. A blind cron wipe also removes
+/// the cache of a slot that is in use. The next build in that slot then
+/// starts cold or fails. The plan here removes
+/// abandoned checkouts first, then the target artifacts of slots that no
+/// lease holds, least recently used first, and it stops when the disk is
+/// below the target. A leased slot is never in the plan.
+///
+/// Why slot-scoped teardown. A broad `pkill -f <pattern>` also stops the
+/// jobs of other slots. The teardown script stops only the processes of
+/// the one slot: their working directory or their arguments name its path.
+///
+/// Every function here is pure: it reads text and returns text. The shell
+/// wrapper collects a snapshot on the host (`snapshot_script`). Then it
+/// runs the scripts that this kit returns. `tools/lib/lane-pool.test.lina` tests
+/// the policy with no host. `tools/lane-pool.lina` is the command line.
+// r[impl build.lane-pool.slots]
+// r[impl build.lane-pool.lease]
+// r[impl build.lane-pool.prune]
+// r[impl build.lane-pool.teardown]
+// r[impl build.lane-pool.sync]
+
+/// The general slots, in the order a new lease takes them.
+fn general_slots() -> [str] { ["slot-1", "slot-2"] }
+
+/// The reserved slots. Only their own lanes lease them.
+fn reserved_slots() -> [str] { ["nightly", "usage"] }
+
+/// Every slot of the pool.
+fn pool_slots() -> [str] { ["slot-1", "slot-2", "nightly", "usage"] }
+
+/// Files and dirs in the pool root that are not lanes. Prune never
+/// removes them. `.pool` holds the lease records.
+fn default_keep() -> [str] { [".pool", "chromium-root.sh", "pkg-lite-release", "pkg-lite-release.tmp", "usage-refresh"] }
+
+/// The files that the runner keeps next to a slot dir, as name suffixes.
+fn companion_suffixes() -> [str] { ["-out", "-env.sh.tmp", "-env.sh", "-env.sha", "-setup.log"] }
+
+/// The reserved slot for a lane name, or null for a general lane.
+fn reserved_slot(lane: str) -> str? {
+    if lane == "nightly" { return "nightly"; }
+    if lane == "usage-refresh" || lane == "usage" { return "usage"; }
+    null
+}
+
+/// The slots that a lane name may lease. A reserved lane gets its own
+/// slot only. A slot name pins that slot. Any other name gets the
+/// general slots.
+fn candidate_slots(lane: str) -> [str] @scans {
+    let r = reserved_slot(lane);
+    if r != null { return [r!]; }
+    if general_slots().contains(lane) { return [lane]; }
+    general_slots()
+}
+
+/// A lane name is safe in a path and a shell word.
+fn valid_name(s: str) -> bool {
+    s != "" && s != "." && s != ".." && re"^[A-Za-z0-9._-]+$".is_match(s)
+}
+
+/// A pool root is an absolute path with no `..`, no trailing slash, no
+/// shell metacharacter, and it is not `/`.
+fn valid_root(root: str) -> bool {
+    root.starts_with("/") && root != "/" && !root.ends_with("/") && !root.contains("/../") && !root.ends_with("/..") && re"^[A-Za-z0-9._/-]+$".is_match(root)
+}
+
+/// One argument in single quotes for a POSIX shell.
+fn shq(s: str) -> str {
+    let sq = "'";
+    let escaped = s.replace(sq, "'\"'\"'");
+    "'" + escaped + "'"
+}
+
+/// A value with no tab and no newline, safe in a record field.
+fn clean(s: str) -> str { s.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+// ---------------------------------------------------------------------------
+// Lease records
+
+/// Who holds a slot. `state` is `held` or `released`. `heartbeat` is the
+/// last time the holder used the slot, in seconds since the epoch. For a
+/// released slot it is the time of the release, so it also orders the
+/// slots by last use.
+struct Lease {
+    slot: str,
+    lane_alias: str,
+    owner: str,
+    pid: int,
+    worktree: str,
+    acquired_at: int,
+    heartbeat: int,
+    state: str,
+}
+
+/// The lease file text: one `key=value` line per field.
+fn lease_text(l: Lease) -> str {
+    let lines = [
+        f"slot={clean(l.slot)}",
+        f"lane_alias={clean(l.lane_alias)}",
+        f"owner={clean(l.owner)}",
+        f"pid={l.pid}",
+        f"worktree={clean(l.worktree)}",
+        f"acquired_at={l.acquired_at}",
+        f"heartbeat={l.heartbeat}",
+        f"state={clean(l.state)}",
+    ];
+    lines.join("\n") + "\n"
+}
+
+fn to_int_or(s: str, d: int) -> int { s.trim().to_int() ?? d }
+
+/// Read `key=value` fields (newline or tab separated) into a lease.
+/// A record with no slot is null.
+fn parse_lease_fields(fields: [str]) -> Lease? @scans {
+    let l = Lease { slot = "", lane_alias = "", owner = "", pid = 0, worktree = "", acquired_at = 0, heartbeat = 0, state = "held" };
+    for f in fields {
+        let pair = f.split_once("=");
+        if pair == null { continue; }
+        let k = pair!.0;
+        let v = pair!.1;
+        if k == "slot" { l.slot = v; }
+        else if k == "lane_alias" { l.lane_alias = v; }
+        else if k == "owner" { l.owner = v; }
+        else if k == "pid" { l.pid = to_int_or(v, 0); }
+        else if k == "worktree" { l.worktree = v; }
+        else if k == "acquired_at" { l.acquired_at = to_int_or(v, 0); }
+        else if k == "heartbeat" { l.heartbeat = to_int_or(v, 0); }
+        else if k == "state" { l.state = v; }
+    }
+    if l.slot == "" { return null; }
+    l
+}
+
+fn parse_lease(text: str) -> Lease? { parse_lease_fields(text.split("\n")) }
+
+// ---------------------------------------------------------------------------
+// Host snapshot
+
+/// One entry of the pool root. `kb` is -1 when the snapshot did not
+/// measure it (the disk was below the prune target).
+struct Entry { name: str, is_dir: bool, kb: int, mtime: int }
+
+/// A build artifact dir inside a slot. `kind` is `inc` (an incremental
+/// cache), `profile` (one profile dir of a target dir) or `target` (a
+/// whole target dir). `rel` is the path under the slot.
+struct Art { kind: str, slot: str, rel: str, kb: int, mtime: int }
+
+/// What the host reported. `used_kb + avail_kb` is the space a user can
+/// fill, as `df` counts it.
+struct Snapshot {
+    now: int,
+    size_kb: int,
+    used_kb: int,
+    avail_kb: int,
+    entries: [Entry],
+    arts: [Art],
+    busy: [str],
+    leases: [Lease],
+    raw_leases: {str},
+}
+
+fn empty_snapshot(now: int) -> Snapshot {
+    Snapshot { now, size_kb = 0, used_kb = 0, avail_kb = 0, entries = [], arts = [], busy = [], leases = [], raw_leases = dict::new() }
+}
+
+/// Parse the tab-separated lines that `snapshot_script` prints:
+///
+///     now     <epoch>
+///     df      <size_kb> <used_kb> <avail_kb>
+///     entry   <d|f> <kb> <mtime> <name>
+///     art     <kind> <kb> <mtime> <slot> <rel>
+///     busy    <name>
+///     lease   <slot> <key=value>...
+///
+/// The parser skips an unknown or short line.
+fn parse_snapshot(text: str) -> Snapshot @scans {
+    let s = empty_snapshot(0);
+    for line in text.split("\n") {
+        let p = line.split("\t");
+        if p.len() < 2 { continue; }
+        let tag = p[0];
+        if tag == "now" {
+            s.now = to_int_or(p[1], 0);
+        } else if tag == "df" && p.len() >= 4 {
+            s.size_kb = to_int_or(p[1], 0);
+            s.used_kb = to_int_or(p[2], 0);
+            s.avail_kb = to_int_or(p[3], 0);
+        } else if tag == "entry" && p.len() >= 5 && valid_name(p[4]) {
+            s.entries.push(Entry { name = p[4], is_dir = p[1] == "d", kb = to_int_or(p[2], -1), mtime = to_int_or(p[3], 0) });
+        } else if tag == "art" && p.len() >= 6 && valid_name(p[4]) {
+            s.arts.push(Art { kind = p[1], slot = p[4], rel = p[5], kb = to_int_or(p[2], 0), mtime = to_int_or(p[3], 0) });
+        } else if tag == "busy" && valid_name(p[1]) {
+            if !s.busy.contains(p[1]) { s.busy.push(p[1]); }
+        } else if tag == "lease" && p.len() >= 3 {
+            let fields = for i in 2..p.len() collect p[i];
+            let l = parse_lease_fields(fields);
+            if l != null && l!.slot == p[1] {
+                s.leases.push(l!);
+                s.raw_leases[p[1]] = lease_text(l!);
+            }
+        }
+    }
+    s
+}
+
+/// The used share of the disk in percent, rounded up, as `df` prints it.
+fn used_pct(used_kb: int, avail_kb: int) -> int {
+    let total = used_kb + avail_kb;
+    if total <= 0 { return 0; }
+    (used_kb * 100 + total - 1) ~/ total
+}
+
+/// The name a pool entry belongs to: a slot companion such as
+/// `slot-1-out` or `old-lane-env.sh` belongs to `slot-1` or `old-lane`.
+fn owner_of(name: str) -> str @scans {
+    for suf in companion_suffixes() {
+        if name.ends_with(suf) && name.len() > suf.len() {
+            return name[0..(name.len() - suf.len())];
+        }
+    }
+    name
+}
+
+/// The lease of a slot, or null.
+fn lease_of(s: Snapshot, slot: str) -> Lease? @scans {
+    for l in s.leases {
+        if l.slot == slot { return l; }
+    }
+    null
+}
+
+/// A process works in the slot dir or in one of its companions.
+fn slot_busy(s: Snapshot, slot: str) -> bool @scans {
+    s.busy.any(|b| owner_of(b) == slot)
+}
+
+/// A held lease that is inside its lease time, or whose slot still runs a process.
+fn lease_live(s: Snapshot, l: Lease, ttl: int) -> bool {
+    l.state == "held" && (s.now - l.heartbeat <= ttl || slot_busy(s, l.slot))
+}
+
+/// A live lease holds the slot.
+fn slot_leased(s: Snapshot, slot: str, ttl: int) -> bool {
+    let l = lease_of(s, slot);
+    l != null && lease_live(s, l!, ttl)
+}
+
+// ---------------------------------------------------------------------------
+// Lease decisions
+
+/// Who asks for a slot.
+struct LeaseReq { lane: str, owner: str, pid: int, worktree: str }
+
+/// `slot` is "" when the pool refused. `lease` is the record to write.
+/// `expect` is the lease text that the write requires in the slot's file
+/// ("" for no lease file). `reclaimed` is the stale lease that the
+/// grant replaces, or null. `message` says what happened.
+struct Decision { slot: str, lease: Lease?, expect: str, reclaimed: Lease?, message: str }
+
+fn refuse(msg: str) -> Decision {
+    Decision { slot = "", lease = null, expect = "", reclaimed = null, message = msg }
+}
+
+fn grant(s: Snapshot, slot: str, req: LeaseReq, acquired: int, reclaimed: Lease?, msg: str) -> Decision {
+    let l = Lease {
+        slot,
+        lane_alias = req.lane,
+        owner = req.owner,
+        pid = req.pid,
+        worktree = req.worktree,
+        acquired_at = acquired,
+        heartbeat = s.now,
+        state = "held",
+    };
+    Decision { slot, lease = l, expect = s.raw_leases[slot] ?? "", reclaimed, message = msg }
+}
+
+/// One line about a lease holder, for a refusal.
+fn holder_line(s: Snapshot, l: Lease) -> str {
+    let age = s.now - l.heartbeat;
+    let run = if slot_busy(s, l.slot) { ", a process runs in it" } else { "" };
+    f"{l.slot}: held by {l.owner} (lane {l.lane_alias}, pid {l.pid}, {l.worktree}), last used {age}s ago{run}"
+}
+
+/// Pick the slot for a request.
+///
+/// 1. The owner gets back a candidate slot that it holds. A worker keeps
+///    its slot and its warm cache across commands.
+/// 2. Else it gets a free candidate: released or never used, with no
+///    running process. The slot with the oldest last use goes first, so
+///    the caches rotate.
+/// 3. Else it gets the stale slot with the oldest last use. A stale lease
+///    is past its lease time, with no process in the slot.
+/// 4. Else the pool refuses, and the message names every holder. The pool
+///    never makes another slot.
+fn decide_lease(s: Snapshot, req: LeaseReq, ttl: int) -> Decision @scans {
+    if !valid_name(req.lane) { return refuse(f"invalid lane name '{req.lane}'"); }
+    if req.owner == "" { return refuse("a lease needs an owner"); }
+    let cands = candidate_slots(req.lane);
+    for slot in cands {
+        let l = lease_of(s, slot);
+        if l != null && l!.state == "held" && l!.owner == req.owner {
+            return grant(s, slot, req, l!.acquired_at, null, f"reusing {slot}, which {req.owner} already holds");
+        }
+    }
+    let free: [str] = [];
+    for slot in cands {
+        let l = lease_of(s, slot);
+        let held = l != null && l!.state == "held";
+        if !held && !slot_busy(s, slot) { free.push(slot); }
+    }
+    if free.len() > 0 {
+        let pick = free.sorted_by(|x| (lease_of(s, x)?.heartbeat) ?? 0)[0];
+        return grant(s, pick, req, s.now, null, f"leased {pick}");
+    }
+    let stale: [Lease] = [];
+    for slot in cands {
+        let l = lease_of(s, slot);
+        if l != null && l!.state == "held" && !lease_live(s, l!, ttl) { stale.push(l!); }
+    }
+    if stale.len() > 0 {
+        let old = stale.sorted_by(|x| x.heartbeat)[0];
+        return grant(s, old.slot, req, s.now, old, f"reclaimed {old.slot} from {old.owner}: no use for {s.now - old.heartbeat}s and no process in it");
+    }
+    let lines: [str] = [];
+    for slot in cands {
+        let l = lease_of(s, slot);
+        if l != null {
+            lines.push("  " + holder_line(s, l!));
+        } else {
+            lines.push(f"  {slot}: a process runs in it with no lease");
+        }
+    }
+    let what = if cands.len() == 1 { f"slot {cands[0]} is" } else { f"all {cands.len()} general slots are" };
+    refuse(f"{what} in use; the pool does not grow:\n" + lines.join("\n") + f"\nWait for a holder to finish or release, or after {ttl}s with no use and no process a stale lease is reclaimed.")
+}
+
+/// The release record: the same lease, state released, heartbeat now.
+/// Only the holder releases. Another owner gets null.
+fn release_lease(s: Snapshot, slot: str, owner: str) -> Lease? {
+    let l = lease_of(s, slot);
+    if l == null || l!.state != "held" || l!.owner != owner { return null; }
+    Lease { heartbeat = s.now, state = "released", ..l! }
+}
+
+/// The lease file of a slot.
+fn lease_path(root: str, slot: str) -> str { f"{root}/.pool/{slot}.lease" }
+
+/// The shell prelude that takes the pool lock. Lease writes and prune runs
+/// take it, so a prune never races a new lease. With no `flock` on the
+/// host it stops, unless `LANE_POOL_NO_FLOCK=1` (offline tests on a fake
+/// root) says to go on without it.
+fn lock_prelude(root: str) -> str {
+    let r = shq(root);
+    [
+        "set -u",
+        f"root={r}",
+        "mkdir -p \"$root/.pool\" || exit 70",
+        "if command -v flock >/dev/null 2>&1; then",
+        "    exec 9>\"$root/.pool/lock\"",
+        "    flock -w 120 9 || { echo 'lane-pool: the pool lock is busy' >&2; exit 75; }",
+        "elif [ \"${LANE_POOL_NO_FLOCK:-}\" != 1 ]; then",
+        "    echo 'lane-pool: flock is missing on this host' >&2; exit 70",
+        "fi",
+    ].join("\n") + "\n"
+}
+
+/// A script that writes `next` to the slot's lease file only while the
+/// file still holds `expect` (compare and swap under the pool lock). Exit
+/// 75 means another caller changed the slot first: take a new snapshot
+/// and decide again.
+fn lease_write_script(root: str, slot: str, expect: str, next: Lease) -> str? {
+    if !valid_root(root) || !pool_slots().contains(slot) { return null; }
+    let path = shq(lease_path(root, slot));
+    let body = [
+        f"f={path}",
+        "cur=$(cat \"$f\" 2>/dev/null || true)",
+        f"want={shq(expect.trim())}",
+        "if [ \"$cur\" != \"$want\" ]; then echo 'lane-pool: the lease changed; retrying' >&2; exit 75; fi",
+        f"printf '%s' {shq(lease_text(next))} > \"$f.tmp.$$\" && mv -f \"$f.tmp.$$\" \"$f\" || exit 70",
+        f"mkdir -p {shq(root + "/" + slot + "-out")}",
+    ].join("\n") + "\n";
+    lock_prelude(root) + body
+}
+
+// ---------------------------------------------------------------------------
+// Prune plan
+
+/// The prune targets, in percent of the disk. At `target` the plan starts.
+/// It removes entries until the disk is below `target`. At `aggressive` it
+/// also removes the targets of unleased reserved slots, and it uses the
+/// short grace for abandoned checkouts. `grace` is the minimum age of an
+/// abandoned checkout that prune removes. `profile_idle` is the minimum
+/// age of a profile dir that prune removes alone.
+struct PruneCfg { target: int, aggressive: int, ttl: int, grace: int, aggressive_grace: int, profile_idle: int, keep: [str] }
+
+fn default_prune_cfg() -> PruneCfg {
+    PruneCfg { target = 70, aggressive = 85, ttl = 3600, grace = 86400, aggressive_grace = 7200, profile_idle = 259200, keep = default_keep() }
+}
+
+/// One removal. `path` is relative to the pool root. `slot` is the slot
+/// it is in, or "" for an abandoned checkout.
+struct Step { kind: str, path: str, slot: str, kb: int, why: str }
+
+/// `short` is true when the plan cannot reach the target with what it
+/// may remove.
+struct PrunePlan { start_pct: int, end_pct: int, target: int, aggressive: bool, steps: [Step], kept: [str], short: bool }
+
+/// A group of pool entries that belong to one abandoned lane.
+struct Group { name: str, paths: [str], kb: int, mtime: int }
+
+/// The slots of `slots` that no live lease holds and no process uses,
+/// least recently used first.
+fn lru_unleased(s: Snapshot, cfg: PruneCfg, slots: [str]) -> [str] @scans {
+    let free = slots.filter(|x| !slot_leased(s, x, cfg.ttl) && !slot_busy(s, x));
+    free.sorted_by(|x| (lease_of(s, x)?.heartbeat) ?? 0)
+}
+
+/// The artifact removals of `slots`, cheapest loss first: incremental
+/// caches, then idle profile dirs, then whole target dirs.
+fn art_steps(s: Snapshot, cfg: PruneCfg, slots: [str], tag: str) -> [Step] @scans {
+    let out: [Step] = [];
+    for kind in ["inc", "profile", "target"] {
+        for slot in slots {
+            let arts = s.arts.filter(|a| a.slot == slot && a.kind == kind).sorted_by(|a| a.rel);
+            for a in arts {
+                if kind == "profile" && s.now - a.mtime < cfg.profile_idle { continue; }
+                out.push(Step { kind = kind, path = slot + "/" + a.rel, slot, kb = a.kb, why = f"{tag} slot {slot} is not leased" });
+            }
+        }
+    }
+    out
+}
+
+/// Order the prune candidates and keep each one while the simulated use is
+/// at or above the target:
+///
+/// 1. abandoned checkouts, oldest first: names outside the pool and the
+///    keep list, with no process, older than the grace time
+/// 2. incremental caches in unleased general slots, oldest slot first
+/// 3. profile dirs older than `profile_idle`, same order
+/// 4. whole target dirs, same order
+/// 5. at the aggressive level, 2 to 4 again for unleased reserved slots
+///
+/// The plan never names a leased slot or a busy slot. It never names a
+/// slot dir itself or a kept name.
+fn prune_plan(s: Snapshot, cfg: PruneCfg) -> PrunePlan @scans {
+    let start = used_pct(s.used_kb, s.avail_kb);
+    let plan = PrunePlan { start_pct = start, end_pct = start, target = cfg.target, aggressive = start >= cfg.aggressive, steps = [], kept = [], short = false };
+    if start < cfg.target { return plan; }
+    let used = s.used_kb;
+    let avail = s.avail_kb;
+    let grace = if plan.aggressive { cfg.aggressive_grace } else { cfg.grace };
+
+    let cands: [Step] = [];
+    // 1. abandoned checkouts, grouped with their companions
+    let groups: {Group} = dict::new();
+    for e in s.entries {
+        if cfg.keep.contains(e.name) { continue; }
+        let base = owner_of(e.name);
+        if cfg.keep.contains(base) || pool_slots().contains(base) { continue; }
+        let g = groups[base] ?? Group { name = base, paths = [], kb = 0, mtime = 0 };
+        g.paths.push(e.name);
+        if e.kb > 0 { g.kb = g.kb + e.kb; }
+        if e.mtime > g.mtime { g.mtime = e.mtime; }
+        groups[base] = g;
+    }
+    let glist: [Group] = for k in groups.keys().sorted() collect groups[k]!;
+    for g in glist.sorted_by(|x| x.mtime) {
+        let busy = s.busy.any(|b| owner_of(b) == g.name);
+        if busy {
+            plan.kept.push(f"{g.name}: a process works in it");
+            continue;
+        }
+        if s.now - g.mtime < grace {
+            plan.kept.push(f"{g.name}: used {s.now - g.mtime}s ago, inside the {grace}s grace");
+            continue;
+        }
+        for p in g.paths.sorted() {
+            let kb = s.entries.filter(|e| e.name == p).map(|e| if e.kb > 0 { e.kb } else { 0 }).sum();
+            cands.push(Step { kind = "abandoned", path = p, slot = "", kb, why = f"not a pool slot; untouched {s.now - g.mtime}s" });
+        }
+    }
+
+    // 2-5. artifacts of unleased slots, least recently used first
+    for st in art_steps(s, cfg, lru_unleased(s, cfg, general_slots()), "general") { cands.push(st); }
+    if plan.aggressive {
+        for st in art_steps(s, cfg, lru_unleased(s, cfg, reserved_slots()), "reserved") { cands.push(st); }
+    }
+    for slot in pool_slots() {
+        if slot_leased(s, slot, cfg.ttl) || slot_busy(s, slot) {
+            plan.kept.push(f"{slot}: leased or busy, never pruned");
+        }
+    }
+
+    // Take candidates until the simulated use is below the target. A path
+    // inside one already taken frees nothing more and is skipped.
+    for c in cands {
+        if used_pct(used, avail) < cfg.target { break; }
+        if plan.steps.any(|t| c.path.starts_with(t.path + "/")) { continue; }
+        plan.steps.push(c);
+        used = used - c.kb;
+        avail = avail + c.kb;
+    }
+    plan.end_pct = used_pct(used, avail);
+    plan.short = plan.end_pct >= cfg.target;
+    plan
+}
+
+/// The plan as lines for a person.
+fn plan_lines(p: PrunePlan) -> [str] @scans {
+    let out: [str] = [f"prune: disk {p.start_pct}% used, target below {p.target}%{if p.aggressive { " (aggressive)" } else { "" }}"];
+    if p.start_pct < p.target {
+        out.push("prune: nothing to do");
+        return out;
+    }
+    for st in p.steps {
+        out.push(f"remove {st.kind} {st.path} ({st.kb ~/ 1024} MB): {st.why}");
+    }
+    for k in p.kept { out.push(f"keep {k}"); }
+    out.push(f"prune: {p.steps.len()} removals, about {p.end_pct}% used after");
+    if p.short { out.push(f"prune: still at or above {p.target}% after every allowed removal"); }
+    out
+}
+
+/// The script that carries out a plan. It runs under the pool lock. Before
+/// each removal it reads the disk again and stops below the target, so a
+/// wrong size estimate never removes more than it must. Before it removes
+/// a slot path it checks that the slot's lease file is still the one the
+/// plan saw, and that no process works in the path. `LANE_POOL_USED_PCT`
+/// replaces the disk reading (offline tests on a fake root only).
+fn prune_script(root: str, s: Snapshot, p: PrunePlan) -> str? @scans {
+    if !valid_root(root) { return null; }
+    let lines: [str] = [
+        "pct() {",
+        "    if [ -n \"${LANE_POOL_USED_PCT:-}\" ]; then echo \"$LANE_POOL_USED_PCT\"; return; fi",
+        "    df -Pk \"$root\" | awk 'NR==2 { u = $3; a = $4; t = u + a; if (t > 0) printf \"%d\\n\", (u * 100 + t - 1) / t; else print 0 }'",
+        "}",
+        "busy_in() {",
+        "    [ -d /proc/self ] || return 1",
+        "    for q in /proc/[0-9]*; do",
+        "        [ \"${q#/proc/}\" = \"$$\" ] && continue",
+        "        c=$(readlink \"$q/cwd\" 2>/dev/null) || continue",
+        "        case \"$c\" in \"$1\"|\"$1\"/*) return 0 ;; esac",
+        "    done",
+        "    return 1",
+        "}",
+        "step() {",
+        "    kind=$1 rel=$2 slot=$3 want=$4",
+        f"    if [ \"$(pct)\" -lt {p.target} ]; then echo \"lane-pool: below {p.target}%; prune done\"; exit 0; fi",
+        "    path=\"$root/$rel\"",
+        "    case \"$rel\" in ''|/*|*..*) echo \"lane-pool: refusing path '$rel'\" >&2; return 0 ;; esac",
+        "    [ -e \"$path\" ] || return 0",
+        "    if [ -n \"$slot\" ]; then",
+        "        cur=$(cat \"$root/.pool/$slot.lease\" 2>/dev/null || true)",
+        "        if [ \"$cur\" != \"$want\" ]; then echo \"lane-pool: $slot changed hands; keeping $rel\"; return 0; fi",
+        "    fi",
+        "    if busy_in \"$path\"; then echo \"lane-pool: a process works in $rel; keeping it\"; return 0; fi",
+        "    rm -rf -- \"$path\" && echo \"lane-pool: removed $kind $rel\"",
+        "}",
+    ];
+    for st in p.steps {
+        let want = if st.slot == "" { "" } else { (s.raw_leases[st.slot] ?? "").trim() };
+        lines.push(f"step {shq(st.kind)} {shq(st.path)} {shq(st.slot)} {shq(want)}");
+    }
+    lines.push("echo \"lane-pool: prune finished at $(pct)%\"");
+    lock_prelude(root) + lines.join("\n") + "\n"
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot and teardown scripts
+
+/// The script that prints a snapshot of the pool root on the host. It
+/// measures sizes (`du`) only when the disk is at or above `size_at`
+/// percent, because `du` over a full disk is slow. It runs with `bash -s`
+/// so that its own command line names no slot.
+fn snapshot_script(root: str, size_at: int) -> str? @scans {
+    if !valid_root(root) { return null; }
+    let slots = pool_slots().join(" ");
+    let lines: [str] = [
+        "set -u",
+        f"root={shq(root)}",
+        "cd / || exit 70",
+        "mt() { stat -c %Y \"$1\" 2>/dev/null || stat -f %m \"$1\" 2>/dev/null || echo 0; }",
+        "kb() { du -sk \"$1\" 2>/dev/null | awk '{ print $1 }'; }",
+        "printf 'now\\t%s\\n' \"$(date +%s)\"",
+        "[ -d \"$root\" ] || exit 0",
+        "df -Pk \"$root\" | awk 'NR==2 { printf \"df\\t%s\\t%s\\t%s\\n\", $2, $3, $4 }'",
+        "u=$(df -Pk \"$root\" | awk 'NR==2 { t = $3 + $4; if (t > 0) printf \"%d\", ($3 * 100 + t - 1) / t; else print 0 }')",
+        f"sizes=0; [ \"${{u:-0}}\" -ge {size_at} ] && sizes=1",
+        "for p in \"$root\"/* \"$root\"/.pool; do",
+        "    [ -e \"$p\" ] || continue",
+        "    n=${p##*/}",
+        "    t=f; [ -d \"$p\" ] && t=d",
+        "    m=$(mt \"$p\")",
+        "    for x in \"$p/.git/index\" \"$p/.git/HEAD\"; do",
+        "        [ -e \"$x\" ] && { y=$(mt \"$x\"); [ \"$y\" -gt \"$m\" ] && m=$y; }",
+        "    done",
+        "    s=-1; [ \"$sizes\" = 1 ] && s=$(kb \"$p\")",
+        "    printf 'entry\\t%s\\t%s\\t%s\\t%s\\n' \"$t\" \"${s:--1}\" \"$m\" \"$n\"",
+        "done",
+        f"for slot in {slots}; do",
+        "    d=\"$root/$slot\"",
+        "    f=\"$root/.pool/$slot.lease\"",
+        "    [ -f \"$f\" ] && printf 'lease\\t%s\\t%s\\n' \"$slot\" \"$(tr '\\n' '\\t' < \"$f\")\"",
+        "    [ \"$sizes\" = 1 ] && [ -d \"$d\" ] || continue",
+        "    find \"$d\" -maxdepth 3 -type d -name target -prune 2>/dev/null | while read -r t; do",
+        "        rel=${t#\"$d\"/}",
+        "        printf 'art\\ttarget\\t%s\\t%s\\t%s\\t%s\\n' \"$(kb \"$t\")\" \"$(mt \"$t\")\" \"$slot\" \"$rel\"",
+        "        for pr in \"$t\"/*/; do",
+        "            [ -d \"$pr\" ] || continue",
+        "            pr=${pr%/}",
+        "            printf 'art\\tprofile\\t%s\\t%s\\t%s\\t%s\\n' \"$(kb \"$pr\")\" \"$(mt \"$pr\")\" \"$slot\" \"${pr#\"$d\"/}\"",
+        "        done",
+        "        find \"$t\" -maxdepth 3 -type d -name incremental -prune 2>/dev/null | while read -r i; do",
+        "            printf 'art\\tinc\\t%s\\t%s\\t%s\\t%s\\n' \"$(kb \"$i\")\" \"$(mt \"$i\")\" \"$slot\" \"${i#\"$d\"/}\"",
+        "        done",
+        "    done",
+        "done",
+        "if [ -d /proc/self ]; then",
+        "    for q in /proc/[0-9]*; do",
+        "        [ \"${q#/proc/}\" = \"$$\" ] && continue",
+        "        c=$(readlink \"$q/cwd\" 2>/dev/null) || c=",
+        "        case \"$c\" in \"$root\"/*) r=${c#\"$root\"/}; printf 'busy\\t%s\\n' \"${r%%/*}\" ;; esac",
+        "    done | sort -u",
+        "fi",
+    ];
+    lines.join("\n") + "\n"
+}
+
+/// The `case` patterns that match one argument naming the slot path: the
+/// path itself, or the path followed by `/`, at the start of the argument
+/// or after a space, `=`, `:` or a quote. `slot-1` never matches
+/// `slot-10` or `slot-1-out`.
+fn arg_patterns(dir: str) -> str {
+    let q = shq(dir);
+    [
+        q,
+        q + "/*",
+        "*[\\ =:\\'\\\"]" + q,
+        "*[\\ =:\\'\\\"]" + q + "/*",
+    ].join("|")
+}
+
+/// The script that stops every process of one slot: those whose working
+/// directory is the slot dir or below it, and those with an argument that
+/// names the slot path. It sends TERM, waits `grace` seconds, then sends
+/// KILL to what is left. It never uses `pkill` or a pattern wider than the
+/// slot path, and it skips its own shell. Null for a name outside the pool
+/// or a bad root, so it can never match the whole pool root.
+fn teardown_script(root: str, slot: str, grace: int) -> str? {
+    if !valid_root(root) || !pool_slots().contains(slot) { return null; }
+    let dir = root + "/" + slot;
+    let pats = arg_patterns(dir);
+    [
+        "set -u",
+        "cd / || exit 70",
+        f"dir={shq(dir)}",
+        "self=$$",
+        "parent=$PPID",
+        "hit() {",
+        "    for q in /proc/[0-9]*; do",
+        "        pid=${q#/proc/}",
+        "        { [ \"$pid\" = \"$self\" ] || [ \"$pid\" = \"$parent\" ]; } && continue",
+        "        c=$(readlink \"$q/cwd\" 2>/dev/null) || c=",
+        "        case \"$c\" in \"$dir\"|\"$dir\"/*) echo \"$pid\"; continue ;; esac",
+        "        [ -r \"$q/cmdline\" ] || continue",
+        "        if tr '\\0' '\\n' < \"$q/cmdline\" 2>/dev/null | while IFS= read -r a; do",
+        f"            case \"$a\" in {pats}) exit 7 ;; esac",
+        "        done; [ $? -eq 7 ]; then echo \"$pid\"; fi",
+        "    done",
+        "}",
+        "[ -d /proc/self ] || { echo 'lane-pool: no /proc; teardown skipped' >&2; exit 0; }",
+        "pids=$(hit)",
+        "[ -n \"$pids\" ] || { echo \"lane-pool: no process in $dir\"; exit 0; }",
+        "echo \"lane-pool: stopping $(echo $pids | wc -w) processes in $dir:\" $pids",
+        "kill -TERM $pids 2>/dev/null || true",
+        f"sleep {grace}",
+        "left=$(hit)",
+        "[ -n \"$left\" ] && { echo \"lane-pool: killing\" $left; kill -KILL $left 2>/dev/null || true; }",
+        "exit 0",
+    ].join("\n") + "\n"
+}
+
+/// Teardown exits even when the slot is idle. Keep that exit in a
+/// subshell so a successful teardown always reaches the lease write.
+fn release_script(root: str, slot: str, grace: int, expect: str, next: Lease) -> str? {
+    let t = teardown_script(root, slot, grace);
+    let w = lease_write_script(root, slot, expect, next);
+    if t == null || w == null { return null; }
+    "(\n" + t! + ") || exit $?\n" + w!
+}
+
+// ---------------------------------------------------------------------------
+// Sync plan
+
+/// The ref a sync writes on the host for a commit it sends. Each commit
+/// gets its own name, so a sync creates a ref and never moves one that
+/// another sync wrote. No sync needs a forced update.
+fn sync_ref(sha: str) -> str? {
+    if !re"^[0-9a-f]{40}([0-9a-f]{24})?$".is_match(sha) { return null; }
+    f"refs/lane-sync/{sha}"
+}
+
+/// A submodule commit that the host lacks.
+struct Gitlink { path: str, sha: str }
+
+/// The gitlinks of a commit, from `git ls-tree -r <sha>` output.
+fn parse_gitlinks(ls_tree: str) -> [Gitlink] @scans {
+    let out: [Gitlink] = [];
+    for line in ls_tree.split("\n") {
+        let tab = line.split("\t");
+        if tab.len() < 2 { continue; }
+        let head = tab[0].split(" ").filter(|w| w != "");
+        if head.len() >= 3 && head[0] == "160000" && head[1] == "commit" {
+            out.push(Gitlink { path = tab[1], sha = head[2] });
+        }
+    }
+    out
+}
+
+/// The gitlinks to send. `have` holds the host's answer per path:
+/// `<path>\t<sha>\tyes` (it has the commit), `no` (it has the repo and not
+/// the commit) or `norepo` (setup will clone it). Only `no` needs a pack:
+/// such a commit may exist only on this machine, because the branch or the
+/// submodule commit is not published.
+fn gitlinks_to_send(links: [Gitlink], have: str) -> [Gitlink] @scans {
+    let need: [str] = [];
+    for line in have.split("\n") {
+        let p = line.split("\t");
+        if p.len() >= 3 && p[2] == "no" { need.push(p[0] + "\t" + p[1]); }
+    }
+    links.filter(|g| need.contains(g.path + "\t" + g.sha))
+}
