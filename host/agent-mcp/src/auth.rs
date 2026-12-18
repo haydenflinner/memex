@@ -221,6 +221,11 @@ pub fn needs(op: &str, a: &Value) -> Vec<Need> {
             "page" => vec![need(Read, page())],
             _ => vec![need(Read, Target::All)],
         },
+        // The UI tree: finding and diffing read the page; an action on a
+        // node can press a button or set a field's text, so it edits.
+        // r[impl a11y.tree.agent-tools]
+        "ui_find" | "ui_diff" => vec![need(Read, page())],
+        "ui_act" => vec![need(Edit, page())],
         "prompt" => vec![need(if sub(a) == "read" || sub(a).is_empty() { Read } else { Edit }, page())],
         "paper" => vec![need(if a.get("paper").map_or(true, Value::is_null) { Read } else { Edit }, page())],
         "theme" => vec![need(if a.get("theme").map_or(true, Value::is_null) { Read } else { Edit }, page())],
@@ -662,6 +667,27 @@ mod tests {
             let r = refusal(&a, Some(&k), op, args);
             assert_eq!((r.status, r.code), (403, "key_scope"), "{op}");
         }
+    }
+
+    // r[verify a11y.tree.agent-tools]
+    #[test]
+    fn a_read_key_finds_and_diffs_the_ui_tree_and_cannot_act_on_it() {
+        let a = keyed("uitree");
+        let read = mint("ku1", "page:garden", "read");
+        let find = json!({"page": "garden", "q": "role=button"});
+        passes(&a, &read, "ui_find", find);
+        passes(&a, &read, "ui_diff", json!({"page": "garden", "mark": "a"}));
+        let press = json!({"page": "garden", "node": "#2", "action": "press"});
+        let r = refusal(&a, Some(&read), "ui_act", press);
+        assert_eq!((r.status, r.code), (403, "key_scope"));
+        let edit = mint("ku2", "page:garden", "read,edit");
+        let guarded = json!({"page": "garden", "node": "#2", "if_user_seq": 3});
+        passes(&a, &edit, "ui_act", guarded);
+        // Another page's tree is out of a page key's reach.
+        let r = refusal(&a, Some(&edit), "ui_find", json!({"page": "diary"}));
+        assert_eq!(r.code, "key_scope");
+        let want = vec![need(Power::Edit, Target::Page("garden".into()))];
+        assert_eq!(needs("ui_act", &json!({"page": "garden"})), want);
     }
 
     // r[verify app.agent-mcp.keycard.ops]

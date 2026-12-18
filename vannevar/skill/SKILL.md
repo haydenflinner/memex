@@ -185,3 +185,6 @@ pages over the MCP server's HTTP endpoint (`POST /agent/issue` with
 | `memex_trophies` | | Achievements, scores, and replay checks |
 | `memex_self` | `status` `become` `claim` `keycard` | Active identity for the attached tab |
 | `memex_watch` | | Long-poll app events |
+| `memex_ui_find` | | Read the semantic UI tree: nodes by id, role, name, value and state (a query `q`) |
+| `memex_ui_act` | (`action`) | Do one action on one node; `if_user_seq` stops it when the person used the page |
+| `memex_ui_diff` | | The UI tree changes since your last call with the same `mark` |

@@ -15,6 +15,7 @@ pub mod inspect;
 pub mod mcp;
 pub mod state;
 pub mod tools;
+pub mod ui;
 
 pub use auth::Auth;
 pub use state::Bridge;
