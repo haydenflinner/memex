@@ -136,7 +136,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | Module | Effects | Natives |
 |---|---|---|
 | `std::archive` | `io` | `zip_list [io], zip_read [io], zip_read_text [io], zip_write [io], zstd_decompress, zstd_compress, gzip_compress, gzip_decompress` |
-| `std::bytes` | `pure` | `from_utf8, to_utf8, to_utf8_lossy, from_list, to_list, zeros, len, get, slice, concat, join, find, starts_with, ends_with, patch, to_hex, from_hex, to_base64, from_base64, read_u16_le, read_u16_be, read_u32_le, read_u32_be, read_i32_le, read_u64_le, read_u64_be, read_i64_le, read_f32_le, read_f64_le, write_u32_le, u16_le, u32_le, u32_be, u64_le, u64_be, i64_le, f32_le, f64_le` |
+| `std::bytes` | `pure` | `from_utf8, to_utf8, to_utf8_lossy, from_list, to_list, zeros, len, get, index, slice, concat, join, find, starts_with, ends_with, patch, to_hex, from_hex, to_base64, from_base64, read_u16_le, read_u16_be, read_u32_le, read_u32_be, read_i32_le, read_u64_le, read_u64_be, read_i64_le, read_f32_le, read_f64_le, write_u32_le, u16_le, u32_le, u32_be, u64_le, u64_be, i64_le, f32_le, f64_le` |
 | `std::vm` | `io` | `options, run_source [io], run_file [io]` |
 | `std::cli` | `io` | `parse [io], parse_with [io], parse_or_exit [io], to_args, help, schema` |
 | `colrow` | `pure` | `new, t, arr, dot, len, norm, dist, lerp, neg, outer, inner, other, name` |
@@ -165,7 +165,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | `std::time` | `io` | `now_ms [io], sleep_ms [io], utc_iso [io]` |
 | `std::ws` | `net` | `connect [net], send_text [net], send_binary [net], recv [net], close [net], is_open [net], listen [net], accept [net], unlisten [net]` |
 
-## 4. Formal Specification Rule Index (1421 `#r(...)` Rules Auto-Extracted)
+## 4. Formal Specification Rule Index (1433 `#r(...)` Rules Auto-Extracted)
 
 Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonical rules from `spec/chapters/*.memex`:
 
@@ -259,7 +259,7 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `grade.approx.explicit`: Approximation is anchored at signatures (`18-grades.memex`)
 - _(+48 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
-### Pacts, Laws & Multimethods (35)
+### Pacts, Laws & Multimethods (36)
 - `lina.pact.operator`: Operators through a pact (`04-lina.memex`)
 - `lina.pact.law.named`: A law may have a name (`04-lina.memex`)
 - `lina.pact.law.skip`: An impl skips a named law only with a reason (`04-lina.memex`)
@@ -283,10 +283,10 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.pact.assoc-bound`: A bound pins an associated type (`04-lina.memex`)
 - `lina.pact.params.pick`: The argument's type picks the impl (`04-lina.memex`)
 - `lina.pact.member-key`: Impl members are keyed by pact and name (`04-lina.memex`)
-- `lina.pact.assoc-type`: A pact names an associated type (`04-lina.memex`)
-- _(+11 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- `lina.pact.member-self`: A pact call answers the receiver's type for Self (`04-lina.memex`)
+- _(+12 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
-### Functions, Data & Unions (65)
+### Functions, Data & Unions (66)
 - `lina.struct.update`: Struct update (`04-lina.memex`)
 - `lina.struct.shorthand`: Field shorthand (`04-lina.memex`)
 - `lina.struct.pattern-eq`: A pattern renames a field with = or : (`04-lina.memex`)
@@ -311,9 +311,9 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.enum.text`: A data-free enum converts to and from text (`04-lina.memex`)
 - `lina.enum.bare`: A bare name is a variant of the expected enum (`04-lina.memex`)
 - `lina.enum.bare.clash`: A bare variant that also names something is an error (`04-lina.memex`)
-- _(+41 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+42 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
-### Language & Page Model (1165)
+### Language & Page Model (1175)
 - `model.page`: The page is the unit (`01-model.memex`)
 - `model.sheet`: One coordinate system (`01-model.memex`)
 - `model.card`: Content lives in cards (`01-model.memex`)
@@ -338,5 +338,5 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `model.durable`: An action happens once, whatever crashes (`01-model.memex`)
 - `model.trace`: A run can be read back as its spacetime (`01-model.memex`)
 - `model.vocab`: One word, one idea (`01-model.memex`)
-- _(+1141 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+1151 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
