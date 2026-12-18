@@ -1,0 +1,1050 @@
+// slug-feather-kit: vector text and soft shapes with no bitmap atlas.
+//
+// Ported from Makepad (MIT License, Copyright (c) 2023 Makepad B.V.):
+// `draw/src/text/slug_atlas.rs`, `draw/src/vector/bands.rs`,
+// `draw/src/vector/feather.rs` and the layout cache of
+// `draw/src/text/layouter.rs`. The Slug method is by Eric Lengyel. He
+// dedicated US patent 10,373,352 to the public domain on 2026-03-17, and
+// his reference shaders carry the MIT License.
+//
+// The browser can eject this file with tsgen. Native tools load the same
+// file with `use "../host/web/memex/slug-feather-kit";`. It uses the subset
+// that both runtimes run the same way: top-level functions, no direct list
+// reads, no list element writes and no string length.
+// `host/paint-core/src/slug.rs`, `feather.rs` and `layout_cache.rs` keep the
+// same contracts in Rust, and `slug_band.wgsl` is the GPU side.
+//
+// Why curve bands and not a bitmap or SDF atlas:
+// - A bitmap or SDF atlas stores a glyph at one size. Magnify it 10 times
+//   and each texel covers 10 screen pixels, so the edge blurs over 10
+//   pixels. Slug stores the quadratic curves themselves. The shader solves
+//   each curve for the pixel's own ray, so the edge ramp is one screen
+//   pixel wide at 1x, 10x and 100x.
+// - Bands keep that cheap. Each horizontal band lists only the curves that
+//   cross its y range, sorted by their right end, so a pixel reads a few
+//   curves and stops early.
+//
+// Why an analytic Gaussian feather and not a blur pass:
+// - A blur pass renders the shape to a texture, then blurs it in two or
+//   more passes. Its cost grows with the radius and it needs an extra
+//   framebuffer. The feather reads the signed distance to the path once and
+//   maps it through the Gaussian's integral, so a soft shadow or glow costs
+//   one pass at any radius.
+//
+// Why pin the visible set in the layout cache:
+// - A plain LRU cache with a byte budget thrashes when one frame draws more
+//   text than the budget holds: each layout evicts one that the same frame
+//   needs, so every frame lays out everything again. This cache never
+//   evicts an entry used in the current frame. It goes over budget for that
+//   frame, then gives the excess back at the first frame that no longer
+//   draws those entries.
+
+// ---------------------------------------------------------------------------
+// Slug: quadratic curves in RGBA texels
+// ---------------------------------------------------------------------------
+
+/// Floats in one RGBA f32 texel.
+const TEXEL_FLOATS: int = 4
+/// Floats for one curve: two texels, `p0.xy p1.xy | p2.xy meta.zw`.
+const CURVE_FLOATS: int = 8
+/// Texels in one row of the curve texture. A glyph's block never crosses a row.
+const SLUG_ROW_TEXELS: int = 4096
+/// The soft cap of the append-only curve buffer: 1 << 20 floats, 4 MiB of f32.
+const SLUG_CAP_FLOATS: int = 1048576
+/// Bytes in one f32.
+const F32_BYTES: int = 4
+/// The tolerance that widens each band range, in band units (Makepad: 1/1024).
+const BAND_EPSILON: float = 0.0009765625
+
+/// A quadratic Bézier curve from `(x0, y0)` to `(x2, y2)` with control
+/// point `(x1, y1)`, in em units with y up.
+struct Curve { x0: float, y0: float, x1: float, y1: float, x2: float, y2: float }
+
+/// The quadratic curve through three points.
+fn quad(x0: float, y0: float, x1: float, y1: float, x2: float, y2: float) -> Curve {
+    Curve { x0, y0, x1, y1, x2, y2 }
+}
+
+/// A straight line as a quadratic curve. The control point is the midpoint.
+fn line(ax: float, ay: float, bx: float, by: float) -> Curve {
+    Curve { x0 = ax, y0 = ay, x1 = (ax + bx) * 0.5, y1 = (ay + by) * 0.5, x2 = bx, y2 = by }
+}
+
+fn max3(a: float, b: float, c: float) -> float { a.max(b).max(c) }
+fn min3(a: float, b: float, c: float) -> float { a.min(b).min(c) }
+fn curve_max_x(c: Curve) -> float { max3(c.x0, c.x1, c.x2) }
+fn curve_max_y(c: Curve) -> float { max3(c.y0, c.y1, c.y2) }
+fn curve_min_x(c: Curve) -> float { min3(c.x0, c.x1, c.x2) }
+fn curve_min_y(c: Curve) -> float { min3(c.y0, c.y1, c.y2) }
+
+/// True when the curve has one y: a horizontal ray never crosses it.
+fn curve_is_horizontal(c: Curve) -> bool {
+    (c.y0 - c.y1).abs() <= 0.000001 && (c.y0 - c.y2).abs() <= 0.000001
+}
+
+/// True when the curve has one x: a vertical ray never crosses it.
+fn curve_is_vertical(c: Curve) -> bool {
+    (c.x0 - c.x1).abs() <= 0.000001 && (c.x0 - c.x2).abs() <= 0.000001
+}
+
+/// The eight floats of a curve: `p0.xy p1.xy | p2.xy meta 0`.
+fn curve_texels(c: Curve, meta: float) -> [float] {
+    [c.x0, c.y0, c.x1, c.y1, c.x2, c.y2, meta, 0.0]
+}
+
+/// Append each curve's two texels to `data`.
+// r[impl render.slug.texels]
+fn pack_curves(data: [float], curves: [Curve]) -> () @scans {
+    for c in curves {
+        for v in curve_texels(c, 0.0) { data.push(v) }
+    }
+}
+
+/// The curve at absolute curve index `index` in `data`.
+fn unpack_curve(data: [float], index: int) -> Curve @scans {
+    let b = index * CURVE_FLOATS
+    Curve {
+        x0 = data.get(b) ?? 0.0, y0 = data.get(b + 1) ?? 0.0,
+        x1 = data.get(b + 2) ?? 0.0, y1 = data.get(b + 3) ?? 0.0,
+        x2 = data.get(b + 4) ?? 0.0, y2 = data.get(b + 5) ?? 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bands
+// ---------------------------------------------------------------------------
+
+/// How to band a list of curves. `x0, y0, x1, y1` are the bounds. `count`
+/// is the number of bands on each axis. `reach` pads each curve's range, in
+/// the curves' units. `coverage` builds both axes and leaves out a curve
+/// that runs along the ray; without it only horizontal bands are built and
+/// every curve is kept, for distance queries.
+struct BandOpts { x0: float, y0: float, x1: float, y1: float, count: int, reach: float, coverage: bool }
+
+/// Where `build_bands` put the bands: the first header texel and the
+/// number of bands on each axis.
+struct BandLayout { offset: int, count: int }
+
+/// The bands of a range `lo..hi` in band units, as `[first, last]`.
+fn band_range(lo: float, hi: float, count: int) -> [int] {
+    let n = count.to_float()
+    let a = ((lo.clamp(0.0, 1.0) * n).floor().to_int()).min(count - 1)
+    let b = ((hi.clamp(0.0, 1.0) * n).floor().to_int()).min(count - 1)
+    [a.min(b), a.max(b)]
+}
+
+/// The band of one coordinate, as the shader finds it.
+fn band_of(v: float, lo: float, hi: float, count: int) -> int {
+    let size = (hi - lo).max(0.000001)
+    let b = ((v - lo) / size * count.to_float()).floor().to_int()
+    b.max(0).min(count - 1)
+}
+
+/// `ids` in descending order of `key`, ties by ascending id. An insertion
+/// sort that builds a new list, as tsgen has no `sort_by`.
+fn sort_desc(ids: [int], key: (int) -> float) -> [int] @scans {
+    let out: [int] = []
+    for id in ids {
+        let k = key(id)
+        let next: [int] = []
+        let placed = false
+        for o in out {
+            let ko = key(o)
+            if !placed && (k > ko || (k == ko && id < o)) {
+                next.push(id)
+                placed = true
+            }
+            next.push(o)
+        }
+        if !placed { next.push(id) }
+        out = next
+    }
+    out
+}
+
+/// Append the band layout of `curves` to `band_data`: one header texel
+/// `(list texel, count, 0, 0)` for each horizontal band, then for each
+/// vertical band, then the curve index lists four to a texel. Offsets are
+/// absolute texels and indices are absolute curves (`curve_offset + i`).
+/// `band_data` must hold whole texels.
+// r[impl render.slug.bands]
+fn build_bands(curve_offset: int, curves: [Curve], band_data: [float], o: BandOpts) -> BandLayout @scans {
+    let count = o.count
+    if curves.len() == 0 || count <= 0 { return BandLayout { offset = 0, count = 0 } }
+    let both = o.coverage
+    let offset = band_data.len() ~/ TEXEL_FLOATS
+    let reach = o.reach.max(0.0)
+    let width = (o.x1 - o.x0).max(0.000001)
+    let height = (o.y1 - o.y0).max(0.000001)
+    let horizontal: [[int]] = []
+    let vertical: [[int]] = []
+    for _b in 0..count {
+        horizontal.push([])
+        vertical.push([])
+    }
+    let i = 0
+    for c in curves {
+        if !both || reach > 0.0 || !curve_is_horizontal(c) {
+            let r = band_range((curve_min_y(c) - o.y0 - reach) / height - BAND_EPSILON, (curve_max_y(c) - o.y0 + reach) / height + BAND_EPSILON, count)
+            for b in (r.get(0) ?? 0)..((r.get(1) ?? 0) + 1) { (horizontal.get(b) ?? []).push(i) }
+        }
+        if both && (reach > 0.0 || !curve_is_vertical(c)) {
+            let r = band_range((curve_min_x(c) - o.x0 - reach) / width - BAND_EPSILON, (curve_max_x(c) - o.x0 + reach) / width + BAND_EPSILON, count)
+            for b in (r.get(0) ?? 0)..((r.get(1) ?? 0) + 1) { (vertical.get(b) ?? []).push(i) }
+        }
+        i = i + 1
+    }
+    // A coverage scan stops at the first curve wholly behind the pixel, so
+    // each list runs from the far end back. A distance walk reads every
+    // entry and keeps path order.
+    let lists: [[int]] = []
+    for l in horizontal {
+        lists.push(if both { sort_desc(l, |id: int| curve_max_x(curves.get(id) ?? line(0.0, 0.0, 0.0, 0.0))) } else { l })
+    }
+    if both {
+        for l in vertical { lists.push(sort_desc(l, |id: int| curve_max_y(curves.get(id) ?? line(0.0, 0.0, 0.0, 0.0)))) }
+    }
+    let at = offset + lists.len()
+    for l in lists {
+        band_data.push(at.to_float())
+        band_data.push(l.len().to_float())
+        band_data.push(0.0)
+        band_data.push(0.0)
+        at = at + (l.len() + 3) ~/ 4
+    }
+    for l in lists {
+        let k = 0
+        for id in l {
+            band_data.push((curve_offset + id).to_float())
+            k = k + 1
+        }
+        let pad = (k + 3) ~/ 4 * 4 - k
+        for _p in 0..pad { band_data.push(0.0) }
+    }
+    BandLayout { offset, count }
+}
+
+/// The curve indices of band `band` (header texels counted from 0 at the
+/// start of `data`).
+fn band_list(data: [float], band: int) -> [int] @scans {
+    let start = (data.get(band * 4) ?? 0.0).to_int() * 4
+    let n = (data.get(band * 4 + 1) ?? 0.0).to_int()
+    let out: [int] = []
+    for j in 0..n { out.push((data.get(start + j) ?? 0.0).to_int()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Slug coverage: the CPU reference of the fragment shader
+// ---------------------------------------------------------------------------
+
+/// Lengyel's root code, indexed by the signs of the three control values:
+/// bit 0 says root 1 counts, a value over 1 says root 2 counts. This is
+/// `(0x2E74 >> shift) & 0x0101`, written out.
+const ROOT_CODES: [int] = [0, 256, 257, 256, 1, 257, 1, 0]
+
+/// Which roots of a curve cross the ray, from the signs of its control
+/// values relative to the ray (`a`, `b`, `c`).
+// r[impl render.slug.root-code]
+fn root_code(a: float, b: float, c: float) -> int {
+    let s = (if a < 0.0 { 1 } else { 0 }) + (if b < 0.0 { 2 } else { 0 }) + (if c < 0.0 { 4 } else { 0 })
+    ROOT_CODES.get(s) ?? 0
+}
+
+fn first_root(code: int) -> bool { code mod 2 == 1 }
+fn second_root(code: int) -> bool { code > 1 }
+
+/// Where the curve crosses the horizontal line through `(sx, sy)`: the two
+/// x offsets from `sx`, for parameters `t1 <= t2` of `y(t) = sy`.
+fn horiz_roots(c: Curve, sx: float, sy: float) -> [float] {
+    let p0x = c.x0 - sx
+    let p0y = c.y0 - sy
+    let p1x = c.x1 - sx
+    let p1y = c.y1 - sy
+    let p2x = c.x2 - sx
+    let p2y = c.y2 - sy
+    let ax = p0x - p1x * 2.0 + p2x
+    let ay = p0y - p1y * 2.0 + p2y
+    let bx = p0x - p1x
+    let by = p0y - p1y
+    if ay.abs() < 0.0000152587890625 {
+        // A straight line in y: one root, `p0y / (2 by)`.
+        if by.abs() < 0.000000000001 { return [p0x, p0x] }
+        let t = p0y * (0.5 / by)
+        let r = (ax * t - bx * 2.0) * t + p0x
+        return [r, r]
+    }
+    let d = (by * by - ay * p0y).max(0.0).sqrt()
+    let t1 = (by - d) / ay
+    let t2 = (by + d) / ay
+    [(ax * t1 - bx * 2.0) * t1 + p0x, (ax * t2 - bx * 2.0) * t2 + p0x]
+}
+
+/// The same roots for the vertical line through `(sx, sy)`: y offsets.
+fn vert_roots(c: Curve, sx: float, sy: float) -> [float] {
+    horiz_roots(Curve { x0 = c.y0, y0 = c.x0, x1 = c.y1, y1 = c.x1, x2 = c.y2, y2 = c.x2 }, sy, sx)
+}
+
+fn saturate(v: float) -> float { v.clamp(0.0, 1.0) }
+
+/// The winding number of `curves` at `(x, y)`: the signed count of
+/// crossings of the ray to +x. This is the exact limit of Slug coverage as
+/// the pixel shrinks to a point. Non-zero is inside.
+// r[impl render.slug.winding]
+fn winding_at(curves: [Curve], x: float, y: float) -> int @scans {
+    let w = 0
+    for c in curves {
+        let code = root_code(c.y0 - y, c.y1 - y, c.y2 - y)
+        if code != 0 {
+            let r = horiz_roots(c, x, y)
+            if first_root(code) && (r.get(0) ?? 0.0) > 0.0 { w = w + 1 }
+            if second_root(code) && (r.get(1) ?? 0.0) > 0.0 { w = w - 1 }
+        }
+    }
+    w
+}
+
+/// Running coverage sums of one axis: the signed coverage and the largest
+/// weight of a root near the pixel.
+struct AxisCover { cov: float, wgt: float }
+
+/// Add one curve's horizontal-ray crossings to `a`. `px` is the pixel's
+/// width in em units, so the ramp is one screen pixel at any zoom.
+// r[impl render.slug.magnify]
+fn add_horiz(a: AxisCover, c: Curve, x: float, y: float, px: float) -> () @scans {
+    let code = root_code(c.y0 - y, c.y1 - y, c.y2 - y)
+    if code == 0 { return }
+    let r = horiz_roots(c, x, y)
+    let r0 = (r.get(0) ?? 0.0) / px
+    let r1 = (r.get(1) ?? 0.0) / px
+    if first_root(code) {
+        a.cov = a.cov + saturate(r0 + 0.5)
+        a.wgt = a.wgt.max(saturate(1.0 - r0.abs() * 2.0))
+    }
+    if second_root(code) {
+        a.cov = a.cov - saturate(r1 + 0.5)
+        a.wgt = a.wgt.max(saturate(1.0 - r1.abs() * 2.0))
+    }
+}
+
+/// Add one curve's vertical-ray crossings to `a`. `py` is the pixel's
+/// height in em units.
+fn add_vert(a: AxisCover, c: Curve, x: float, y: float, py: float) -> () @scans {
+    let code = root_code(c.x0 - x, c.x1 - x, c.x2 - x)
+    if code == 0 { return }
+    let r = vert_roots(c, x, y)
+    let r0 = (r.get(0) ?? 0.0) / py
+    let r1 = (r.get(1) ?? 0.0) / py
+    if first_root(code) {
+        a.cov = a.cov - saturate(r0 + 0.5)
+        a.wgt = a.wgt.max(saturate(1.0 - r0.abs() * 2.0))
+    }
+    if second_root(code) {
+        a.cov = a.cov + saturate(r1 + 0.5)
+        a.wgt = a.wgt.max(saturate(1.0 - r1.abs() * 2.0))
+    }
+}
+
+/// Mix the two axes. Each axis is a box filter one pixel wide along its
+/// ray; the weights favour the axis with a root close to the pixel.
+fn mix_cover(h: AxisCover, v: AxisCover) -> float {
+    let both = (h.cov * h.wgt + v.cov * v.wgt).abs() / (h.wgt + v.wgt).max(0.0000152587890625)
+    saturate(both.max(h.cov.abs().min(v.cov.abs())))
+}
+
+/// Slug coverage of `curves` for the pixel centred at `(x, y)` that is
+/// `px` by `py` em units: every curve, no bands.
+// r[impl render.slug.coverage]
+fn slug_coverage(curves: [Curve], x: float, y: float, px: float, py: float) -> float @scans {
+    let h = AxisCover { cov = 0.0, wgt = 0.0 }
+    let v = AxisCover { cov = 0.0, wgt = 0.0 }
+    for c in curves {
+        add_horiz(h, c, x, y, px)
+        add_vert(v, c, x, y, py)
+    }
+    mix_cover(h, v)
+}
+
+// ---------------------------------------------------------------------------
+// The atlas: an append-only texel buffer of glyph blocks
+// ---------------------------------------------------------------------------
+
+/// One glyph in the atlas. Its curves start at curve `curve_offset`; its
+/// band headers start at texel `band_offset`. `x0, y0, x1, y1` are the band
+/// bounds in em units. `generation` is the atlas generation it was built in.
+struct SlugGlyph {
+    key: str,
+    curve_offset: int,
+    curve_count: int,
+    band_offset: int,
+    band_count: int,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    generation: int,
+}
+
+/// The atlas. `data` is the RGBA f32 texture, row by row. `cap_floats` is
+/// the soft cap: past it the atlas asks for a reset at the next frame
+/// boundary. `uploaded_floats` is how much of `data` the GPU has.
+struct SlugAtlas {
+    data: [float],
+    row_texels: int,
+    cap_floats: int,
+    generation: int,
+    uploaded_generation: int,
+    uploaded_floats: int,
+    glyphs: {SlugGlyph},
+    empty: {bool},
+    needs_reset: bool,
+    resets: int,
+    dirty: bool,
+}
+
+/// The glyph is in the atlas and on the GPU.
+const SLUG_READY: str = "ready"
+/// The glyph is in the atlas, but the GPU does not have its texels yet.
+const SLUG_UPLOAD: str = "upload"
+/// The glyph has no outline (a space): nothing to draw.
+const SLUG_EMPTY: str = "empty"
+
+/// The answer of `slug_glyph`.
+struct SlugLookup { state: str, glyph: SlugGlyph? }
+
+/// A rectangle of texels to upload.
+struct TexRect { x: int, y: int, w: int, h: int }
+
+fn glyph_slot(key: str) -> str { "~" + key }
+
+/// An empty atlas with rows of `row_texels` texels and a soft cap of
+/// `cap_floats` floats. The default is `slug_atlas(SLUG_ROW_TEXELS, SLUG_CAP_FLOATS)`.
+fn slug_atlas(row_texels: int, cap_floats: int) -> SlugAtlas {
+    SlugAtlas {
+        data = [], row_texels, cap_floats, generation = 0, uploaded_generation = 0,
+        uploaded_floats = 0, glyphs = {:}, empty = {:}, needs_reset = false, resets = 0, dirty = false,
+    }
+}
+
+/// The bands on each axis for a glyph of `n` curves: about one band per
+/// four curves, from 1 to 16.
+fn slug_band_count(n: int) -> int { (n ~/ 4).max(1).min(16) }
+
+/// The bounds of `curves`, as `[x0, y0, x1, y1]`.
+fn curve_bounds(curves: [Curve]) -> [float] @scans {
+    let x0 = 1000000000.0
+    let y0 = 1000000000.0
+    let x1 = -1000000000.0
+    let y1 = -1000000000.0
+    for c in curves {
+        x0 = x0.min(curve_min_x(c))
+        y0 = y0.min(curve_min_y(c))
+        x1 = x1.max(curve_max_x(c))
+        y1 = y1.max(curve_max_y(c))
+    }
+    [x0, y0, x1, y1]
+}
+
+fn band_opts(b: [float], count: int) -> BandOpts {
+    BandOpts { x0 = b.get(0) ?? 0.0, y0 = b.get(1) ?? 0.0, x1 = b.get(2) ?? 1.0, y1 = b.get(3) ?? 1.0, count, reach = 0.0, coverage = true }
+}
+
+/// Look up glyph `key`, and build it from `curves` on a miss. A glyph with
+/// no curves is `SLUG_EMPTY`. A new glyph is `SLUG_UPLOAD` until
+/// `slug_prepare` runs.
+// r[impl render.slug.atlas]
+fn slug_glyph(a: SlugAtlas, key: str, curves: [Curve]) -> SlugLookup @scans {
+    let had = a.glyphs.get(glyph_slot(key))
+    if had != null {
+        let g = had ?? slug_placeholder()
+        let state = if g.generation <= a.uploaded_generation { SLUG_READY } else { SLUG_UPLOAD }
+        return SlugLookup { state, glyph = g }
+    }
+    if a.empty.get(glyph_slot(key)) != null || curves.len() == 0 {
+        a.empty.insert(glyph_slot(key), true);
+        return SlugLookup { state = SLUG_EMPTY, glyph = null }
+    }
+    let n = curves.len()
+    let bounds = curve_bounds(curves)
+    let count = slug_band_count(n)
+    // Measure the block first: its curves, then its bands.
+    let probe: [float] = []
+    build_bands(0, curves, probe, band_opts(bounds, count))
+    let block = n * 2 + probe.len() ~/ TEXEL_FLOATS
+    // Curves sit on whole curve slots (two texels).
+    if (a.data.len() ~/ TEXEL_FLOATS) mod 2 == 1 {
+        for _f in 0..TEXEL_FLOATS { a.data.push(0.0) }
+    }
+    // The shader reads a glyph's bands along one row, so a block that does
+    // not fit in what is left of this row starts the next one.
+    let left = a.row_texels - (a.data.len() ~/ TEXEL_FLOATS) mod a.row_texels
+    if block > left && left < a.row_texels {
+        for _f in 0..(left * TEXEL_FLOATS) { a.data.push(0.0) }
+    }
+    let curve_offset = a.data.len() ~/ CURVE_FLOATS
+    pack_curves(a.data, curves)
+    let bl = build_bands(curve_offset, curves, a.data, band_opts(bounds, count))
+    a.generation = a.generation + 1
+    a.dirty = true
+    // The glyph is good for this frame. The reset waits for the frame boundary.
+    if a.data.len() > a.cap_floats { a.needs_reset = true }
+    let g = SlugGlyph {
+        key, curve_offset, curve_count = n, band_offset = bl.offset, band_count = bl.count,
+        x0 = bounds.get(0) ?? 0.0, y0 = bounds.get(1) ?? 0.0, x1 = bounds.get(2) ?? 0.0, y1 = bounds.get(3) ?? 0.0,
+        generation = a.generation,
+    }
+    a.glyphs.insert(glyph_slot(key), g);
+    SlugLookup { state = SLUG_UPLOAD, glyph = g }
+}
+
+fn slug_placeholder() -> SlugGlyph {
+    SlugGlyph { key = "", curve_offset = 0, curve_count = 0, band_offset = 0, band_count = 0, x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0, generation = 0 }
+}
+
+/// At a frame boundary: when the buffer went past its cap, drop every
+/// glyph and start the buffer again. The caller redraws, so the glyphs on
+/// screen are built again on the next frame. Returns true after a reset.
+// r[impl render.slug.reset]
+fn slug_reset_if_needed(a: SlugAtlas) -> bool {
+    if !a.needs_reset { return false }
+    a.needs_reset = false
+    a.data = []
+    a.glyphs = {:}
+    a.empty = {:}
+    a.uploaded_floats = 0
+    a.dirty = true
+    a.generation = a.generation + 1
+    a.resets = a.resets + 1
+    true
+}
+
+/// The texels from `old_texels` to `new_texels` as one rectangle: a part
+/// of one row, or whole rows when the tail crosses a row.
+fn appended_dirty_rect(width: int, old_texels: int, new_texels: int) -> TexRect? {
+    if width == 0 || new_texels <= old_texels { return null }
+    let start_row = old_texels ~/ width
+    let start_col = old_texels mod width
+    let end_row = (new_texels - 1) ~/ width
+    if start_row == end_row { return TexRect { x = start_col, y = start_row, w = new_texels - old_texels, h = 1 } }
+    TexRect { x = 0, y = start_row, w = width, h = end_row - start_row + 1 }
+}
+
+/// Send the new texels to the GPU: the rectangle to upload, or null when
+/// nothing changed. After a reset the whole buffer goes again.
+fn slug_prepare(a: SlugAtlas) -> TexRect? {
+    if !a.dirty { return null }
+    a.dirty = false
+    let total = (a.data.len() + TEXEL_FLOATS - 1) ~/ TEXEL_FLOATS
+    let rect = if a.uploaded_floats == 0 {
+        TexRect { x = 0, y = 0, w = a.row_texels, h = ((total + a.row_texels - 1) ~/ a.row_texels).max(1) }
+    } else {
+        appended_dirty_rect(a.row_texels, a.uploaded_floats ~/ TEXEL_FLOATS, total)
+    }
+    a.uploaded_floats = a.data.len()
+    a.uploaded_generation = a.generation
+    rect
+}
+
+/// The bytes the atlas holds.
+fn slug_bytes(a: SlugAtlas) -> int { a.data.len() * F32_BYTES }
+
+/// Coverage of glyph `g` for the pixel at `(x, y)`, read from the packed
+/// atlas texels the way the fragment shader reads them: one horizontal
+/// band, one vertical band, and each list stops at its first curve wholly
+/// behind the pixel.
+// r[impl render.slug.banded]
+fn slug_coverage_banded(data: [float], g: SlugGlyph, x: float, y: float, px: float, py: float) -> float @scans {
+    let h = AxisCover { cov = 0.0, wgt = 0.0 }
+    let v = AxisCover { cov = 0.0, wgt = 0.0 }
+    if g.band_count == 0 { return 0.0 }
+    let hb = g.band_offset + band_of(y, g.y0, g.y1, g.band_count)
+    let vb = g.band_offset + g.band_count + band_of(x, g.x0, g.x1, g.band_count)
+    for ci in band_list(data, hb) {
+        let c = unpack_curve(data, ci)
+        if (curve_max_x(c) - x) / px < -0.5 { break }
+        add_horiz(h, c, x, y, px)
+    }
+    for ci in band_list(data, vb) {
+        let c = unpack_curve(data, ci)
+        if (curve_max_y(c) - y) / py < -0.5 { break }
+        add_vert(v, c, x, y, py)
+    }
+    mix_cover(h, v)
+}
+
+/// The curves of glyph `g`, read back from the atlas.
+fn glyph_curves(data: [float], g: SlugGlyph) -> [Curve] @scans {
+    let out: [Curve] = []
+    for i in 0..g.curve_count { out.push(unpack_curve(data, g.curve_offset + i)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sample glyphs and the fixed-size atlas they replace
+// ---------------------------------------------------------------------------
+
+/// A closed polygon of straight curves through the points `xs[i], ys[i]`.
+fn polygon_curves(xs: [float], ys: [float]) -> [Curve] @scans {
+    let n = xs.len()
+    let out: [Curve] = []
+    for i in 0..n { out.push(line(xs.get(i) ?? 0.0, ys.get(i) ?? 0.0, xs.get((i + 1) mod n) ?? 0.0, ys.get((i + 1) mod n) ?? 0.0)) }
+    out
+}
+
+/// A circle of 8 quadratic arcs, counter-clockwise when `ccw`. Each arc's
+/// control point sits at `r / cos(pi / 8)`, so the arc touches the circle
+/// at its ends and its middle.
+fn circle_curves(cx: float, cy: float, r: float, ccw: bool) -> [Curve] @scans {
+    let step = 0.7853981633974483
+    let k = r / 0.9238795325112867
+    let out: [Curve] = []
+    // Corner angles repeat mod 8, so each arc ends on the bit-exact point
+    // where the next one starts. A seam with a tiny gap would let a ray
+    // through it miss the crossing.
+    for i in 0..8 {
+        let j0 = if ccw { i } else if i == 0 { 0 } else { 8 - i }
+        let j2 = if ccw { (i + 1) mod 8 } else { 7 - i }
+        let a0 = j0.to_float() * step
+        let a2 = j2.to_float() * step
+        let am = (if ccw { i.to_float() + 0.5 } else { 7.5 - i.to_float() }) * step
+        out.push(quad(cx + r * a0.cos(), cy + r * a0.sin(), cx + k * am.cos(), cy + k * am.sin(), cx + r * a2.cos(), cy + r * a2.sin()))
+    }
+    out
+}
+
+/// A ring glyph like the letter O: an outer circle and a hole.
+fn ring_glyph() -> [Curve] {
+    [circle_curves(0.5, 0.5, 0.42, true), circle_curves(0.5, 0.5, 0.24, false)].flatten()
+}
+
+/// A square glyph from 0.2 to 0.8 em, counter-clockwise.
+fn box_glyph() -> [Curve] {
+    polygon_curves([0.2, 0.8, 0.8, 0.2], [0.2, 0.2, 0.8, 0.8])
+}
+
+/// An L glyph: a concave polygon with six corners.
+fn ell_glyph() -> [Curve] {
+    polygon_curves([0.15, 0.45, 0.45, 0.85, 0.85, 0.15], [0.1, 0.1, 0.6, 0.6, 0.9, 0.9].map(|v: float| 1.0 - v))
+}
+
+/// Coverage from a bitmap atlas that stored the glyph at `atlas_ppem`
+/// pixels per em: each texel holds the box-filtered coverage at its
+/// centre, and the sampler mixes the four nearest texels. This is what
+/// Slug replaces. Its edge ramp is one atlas texel wide however far the
+/// view zooms in.
+fn atlas_coverage(curves: [Curve], atlas_ppem: float, x: float, y: float) -> float @scans {
+    let t = 1.0 / atlas_ppem
+    let u = x / t - 0.5
+    let v = y / t - 0.5
+    let i = u.floor()
+    let j = v.floor()
+    let fu = u - i
+    let fv = v - j
+    let c00 = slug_coverage(curves, (i + 0.5) * t, (j + 0.5) * t, t, t)
+    let c10 = slug_coverage(curves, (i + 1.5) * t, (j + 0.5) * t, t, t)
+    let c01 = slug_coverage(curves, (i + 0.5) * t, (j + 1.5) * t, t, t)
+    let c11 = slug_coverage(curves, (i + 1.5) * t, (j + 1.5) * t, t, t)
+    (c00 * (1.0 - fu) + c10 * fu) * (1.0 - fv) + (c01 * (1.0 - fu) + c11 * fu) * fv
+}
+
+/// The width in screen pixels of the soft part of an edge (coverage
+/// between 0.02 and 0.98) on the line `y = at_y`, from `x_from` to `x_to`,
+/// for a view at `ppem` screen pixels per em. `cover` gives the coverage of
+/// the pixel at a point; it samples four times a pixel.
+fn edge_width_px(cover: (float, float) -> float, at_y: float, x_from: float, x_to: float, ppem: float) -> float @scans {
+    let px = 1.0 / ppem
+    let step = px * 0.25
+    let n = ((x_to - x_from) / step).floor().to_int()
+    let soft = 0
+    for k in 0..n {
+        let c = cover(x_from + k.to_float() * step, at_y)
+        if c > 0.02 && c < 0.98 { soft = soft + 1 }
+    }
+    soft.to_float() * 0.25
+}
+
+/// The soft width of the right edge of `box_glyph` at `zoom` times
+/// `base_ppem`, with Slug coverage.
+fn slug_edge_px(base_ppem: float, zoom: float) -> float @scans {
+    let curves = box_glyph()
+    let ppem = base_ppem * zoom
+    let px = 1.0 / ppem
+    // Slug's ramp is one pixel wide, so four pixels each side hold it.
+    let reach = 4.0 * px
+    edge_width_px(|x: float, y: float| slug_coverage(curves, x, y, px, px), 0.5, 0.8 - reach, 0.8 + reach, ppem)
+}
+
+/// The same width for a bitmap atlas stored at `base_ppem`.
+fn atlas_edge_px(base_ppem: float, zoom: float) -> float @scans {
+    let curves = box_glyph()
+    let ppem = base_ppem * zoom
+    let reach = 3.0 / base_ppem
+    edge_width_px(|x: float, y: float| atlas_coverage(curves, base_ppem, x, y), 0.5, 0.8 - reach, 0.8 + reach, ppem)
+}
+
+// ---------------------------------------------------------------------------
+// Gaussian feather
+// ---------------------------------------------------------------------------
+
+/// The feather spreads inward only: zero at the edge, full deep inside.
+/// For feathered cut-outs and inner glows.
+const INSIDE: int = -1
+/// The feather is centred on the edge: half coverage on it. For soft
+/// shadows.
+const BOTH: int = 0
+/// The feather spreads outward only: full at the edge, fading outside. For
+/// outer glows.
+const OUTSIDE: int = 1
+
+/// The name of a feather side.
+fn side_name(side: int) -> str {
+    if side == INSIDE { "inside" } else if side == OUTSIDE { "outside" } else { "both" }
+}
+
+/// The coverage of a Gaussian-blurred edge at signed distance `sd`
+/// (positive inside) for blur radius `sigma`: the integral of the
+/// Gaussian, through the shader's closed-form erf. Below `sigma` 0.01 it is
+/// a one-unit anti-alias ramp.
+// r[impl render.feather.cover]
+// r[impl render.feather.radius]
+fn feather_cover(sd: float, sigma: float, side: int) -> float {
+    if sigma <= 0.01 { return (0.5 + sd).clamp(0.0, 1.0) }
+    let x = (sd * (0.7071067811865476 / sigma)).clamp(-6.0, 6.0)
+    let s = x * 1.1283791671
+    let ss = s * s
+    let t = s + (0.24295 + (0.03395 + 0.0104 * ss) * ss) * (s * ss)
+    let g = 0.5 + 0.5 * t / (1.0 + t * t).sqrt()
+    if side == INSIDE { (2.0 * g - 1.0).max(0.0) } else if side == OUTSIDE { (2.0 * g).min(1.0) } else { g }
+}
+
+/// erf by Abramowitz and Stegun 7.1.26 (error under 1.5e-7).
+fn erf(x: float) -> float {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 }
+    let a = x.abs()
+    let t = 1.0 / (1.0 + 0.3275911 * a)
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-a * a).exp()
+    sign * y
+}
+
+/// The exact Gaussian edge, `(1 + erf(sd / (sigma sqrt 2))) / 2`, as the
+/// reference for `feather_cover` with `BOTH`.
+fn gauss_cover(sd: float, sigma: float) -> float {
+    0.5 * (1.0 + erf(sd / (sigma * 1.4142135623730951)))
+}
+
+/// A straight piece of a flattened path.
+struct Seg { ax: float, ay: float, bx: float, by: float }
+
+/// The segments of a closed polygon.
+fn polygon_segs(xs: [float], ys: [float]) -> [Seg] @scans {
+    let n = xs.len()
+    let out: [Seg] = []
+    for i in 0..n { out.push(Seg { ax = xs.get(i) ?? 0.0, ay = ys.get(i) ?? 0.0, bx = xs.get((i + 1) mod n) ?? 0.0, by = ys.get((i + 1) mod n) ?? 0.0 }) }
+    out
+}
+
+/// `curves` cut into `steps` straight pieces each.
+fn flatten(curves: [Curve], steps: int) -> [Seg] @scans {
+    let out: [Seg] = []
+    for c in curves {
+        let px = c.x0
+        let py = c.y0
+        for k in 1..(steps + 1) {
+            let t = k.to_float() / steps.to_float()
+            let u = 1.0 - t
+            let qx = u * u * c.x0 + 2.0 * u * t * c.x1 + t * t * c.x2
+            let qy = u * u * c.y0 + 2.0 * u * t * c.y1 + t * t * c.y2
+            out.push(Seg { ax = px, ay = py, bx = qx, by = qy })
+            px = qx
+            py = qy
+        }
+    }
+    out
+}
+
+/// A rounded rectangle centred on `(cx, cy)` with half sizes `hw`, `hh`
+/// and corner radius `r`, as a closed path with `steps` pieces per corner.
+fn rounded_rect_segs(cx: float, cy: float, hw: float, hh: float, r: float, steps: int) -> [Seg] {
+    let xs: [float] = []
+    let ys: [float] = []
+    let rr = r.min(hw).min(hh)
+    let corners = [[cx + hw - rr, cy - hh + rr, -1.5707963267948966], [cx + hw - rr, cy + hh - rr, 0.0], [cx - hw + rr, cy + hh - rr, 1.5707963267948966], [cx - hw + rr, cy - hh + rr, 3.141592653589793]]
+    for k in corners {
+        for s in 0..(steps + 1) {
+            let a = (k.get(2) ?? 0.0) + 1.5707963267948966 * s.to_float() / steps.to_float()
+            xs.push((k.get(0) ?? 0.0) + rr * a.cos())
+            ys.push((k.get(1) ?? 0.0) + rr * a.sin())
+        }
+    }
+    polygon_segs(xs, ys)
+}
+
+/// The exact signed distance to a rounded rectangle, positive inside.
+fn rounded_rect_sd(x: float, y: float, cx: float, cy: float, hw: float, hh: float, r: float) -> float {
+    let rr = r.min(hw).min(hh)
+    let qx = (x - cx).abs() - (hw - rr)
+    let qy = (y - cy).abs() - (hh - rr)
+    let ox = qx.max(0.0)
+    let oy = qy.max(0.0)
+    rr - (ox * ox + oy * oy).sqrt() - qx.max(qy).min(0.0)
+}
+
+fn seg_dist(s: Seg, x: float, y: float) -> float {
+    let dx = s.bx - s.ax
+    let dy = s.by - s.ay
+    let rx = x - s.ax
+    let ry = y - s.ay
+    let t = ((rx * dx + ry * dy) / (dx * dx + dy * dy).max(0.000000000001)).clamp(0.0, 1.0)
+    let nx = rx - dx * t
+    let ny = ry - dy * t
+    (nx * nx + ny * ny).sqrt()
+}
+
+/// The winding of a segment for the ray from `(x, y)` to +x, with the
+/// half-open rule of the shader.
+fn seg_winding(s: Seg, x: float, y: float) -> int {
+    let dx = s.bx - s.ax
+    let dy = s.by - s.ay
+    if s.ay <= y && s.by > y {
+        if s.ax + (y - s.ay) * dx / dy > x { return 1 }
+    } else if s.by <= y && s.ay > y {
+        if s.ax + (y - s.ay) * dx / dy > x { return -1 }
+    }
+    0
+}
+
+/// True when the winding `w` is inside: non-zero, or odd for even-odd.
+fn inside_rule(w: int, nonzero: bool) -> bool {
+    if nonzero { w != 0 } else { w.abs() mod 2 == 1 }
+}
+
+/// The signed distance from `(x, y)` to a filled path, positive inside.
+// r[impl render.feather.distance]
+fn fill_sd(segs: [Seg], nonzero: bool, x: float, y: float) -> float @scans {
+    let d = 1000000000.0
+    let w = 0
+    for s in segs {
+        d = d.min(seg_dist(s, x, y))
+        w = w + seg_winding(s, x, y)
+    }
+    if inside_rule(w, nonzero) { d } else { -d }
+}
+
+/// The signed distance to a stroke of half width `half_width`: positive
+/// within the stroke.
+fn stroke_sd(segs: [Seg], half_width: float, x: float, y: float) -> float @scans {
+    let d = 1000000000.0
+    for s in segs { d = d.min(seg_dist(s, x, y)) }
+    half_width - d
+}
+
+/// Feathered coverage of a fill at `(x, y)`.
+fn feather_fill(segs: [Seg], x: float, y: float, sigma: float, side: int) -> float @scans {
+    feather_cover(fill_sd(segs, true, x, y), sigma, side)
+}
+
+/// Feathered coverage of a stroke at `(x, y)`.
+fn feather_stroke(segs: [Seg], half_width: float, x: float, y: float, sigma: float, side: int) -> float @scans {
+    feather_cover(stroke_sd(segs, half_width, x, y), sigma, side)
+}
+
+/// A feathered shape packed for the GPU, as Makepad's `append_feather_shape`
+/// packs it. `curves` holds the segments (each a straight curve). `bands`
+/// starts with three header texels: (curve offset, curve count, band
+/// offset, band count), the hull (x0, y0, x1, y1), and (sigma, side,
+/// nonzero, half width; negative for a fill). Distance bands follow.
+struct FeatherPack { curves: [float], bands: [float] }
+
+/// Pack `segs` with the feather's uniforms. The hull grows by `3 sigma +
+/// half width + aa`, the farthest a pixel can be and still be touched.
+// r[impl render.feather.pack]
+fn feather_pack(segs: [Seg], sigma: float, side: int, half_width: float, aa: float, nonzero: bool) -> FeatherPack {
+    let curves: [Curve] = []
+    for s in segs { curves.push(line(s.ax, s.ay, s.bx, s.by)) }
+    let data: [float] = []
+    pack_curves(data, curves)
+    let b = curve_bounds(curves)
+    let sg = sigma.max(0.0)
+    let hw = if half_width < 0.0 { -1.0 } else { half_width }
+    let reach = 3.0 * sg + hw.max(0.0) + (if aa > 0.0 { aa } else { 1.0 })
+    let x0 = (b.get(0) ?? 0.0) - reach
+    let y0 = (b.get(1) ?? 0.0) - reach
+    let x1 = (b.get(2) ?? 0.0) + reach
+    let y1 = (b.get(3) ?? 0.0) + reach
+    let count = (curves.len() ~/ 8).max(1).min(64)
+    let tail: [float] = [x0, y0, x1, y1, sg, side.to_float(), if nonzero { 1.0 } else { 0.0 }, hw]
+    let bands: [float] = []
+    // The band layout starts after the three header texels.
+    for _i in 0..12 { bands.push(0.0) }
+    let bl = build_bands(0, curves, bands, BandOpts { x0, y0, x1, y1, count, reach, coverage = false })
+    let head: [float] = [0.0, curves.len().to_float(), bl.offset.to_float(), bl.count.to_float()]
+    let rest: [float] = []
+    for i in 12..bands.len() { rest.push(bands.get(i) ?? 0.0) }
+    FeatherPack { curves = data, bands = [head, tail, rest].flatten() }
+}
+
+/// The signed distance at `(x, y)` read from the packed shape the way the
+/// shader reads it: one horizontal band, its segments for both distance
+/// and winding.
+// r[impl render.feather.banded]
+fn feather_banded_sd(p: FeatherPack, x: float, y: float) -> float @scans {
+    let b = p.bands
+    let count = (b.get(3) ?? 0.0).to_int()
+    let y0 = b.get(5) ?? 0.0
+    let y1 = b.get(7) ?? 0.0
+    let band = (b.get(2) ?? 0.0).to_int() + band_of(y, y0, y1, count)
+    let d = 1000000000.0
+    let w = 0
+    for ci in band_list(b, band) {
+        let c = unpack_curve(p.curves, ci)
+        let s = Seg { ax = c.x0, ay = c.y0, bx = c.x2, by = c.y2 }
+        d = d.min(seg_dist(s, x, y))
+        w = w + seg_winding(s, x, y)
+    }
+    let hw = b.get(11) ?? -1.0
+    if hw >= 0.0 { return hw - d }
+    if inside_rule(w, (b.get(10) ?? 0.0) >= 0.5) { d } else { -d }
+}
+
+/// Feathered coverage from the packed shape, with its own sigma and side.
+fn feather_banded(p: FeatherPack, x: float, y: float) -> float @scans {
+    feather_cover(feather_banded_sd(p, x, y), p.bands.get(8) ?? 0.0, (p.bands.get(9) ?? 0.0).to_int())
+}
+
+// ---------------------------------------------------------------------------
+// Layout cache: byte budget, LRU order, the visible set pinned
+// ---------------------------------------------------------------------------
+
+/// Makepad's default budget: 16 MiB of laid-out text.
+const LAYOUT_CACHE_MAX_BYTES: int = 16777216
+/// The estimated bytes of one laid-out glyph.
+const GLYPH_BYTES: int = 64
+/// The estimated bytes of one laid-out row.
+const ROW_BYTES: int = 48
+/// The estimated bytes of an entry's key, record and result, apart from
+/// its text, rows and glyphs.
+const ENTRY_BYTES: int = 256
+
+/// The estimated bytes of a layout of `text_bytes` bytes in `rows` rows
+/// with `glyphs` glyphs. It leaves out allocator overhead: the budget is a
+/// soft target.
+// r[impl render.layout-cache.weight]
+fn layout_weight(text_bytes: int, rows: int, glyphs: int) -> int {
+    text_bytes + ENTRY_BYTES + rows * ROW_BYTES + glyphs * GLYPH_BYTES
+}
+
+/// One cached layout: its weight and the frame it was last used in.
+struct LayoutEntry { key: str, bytes: int, frame: int }
+
+/// The cache. `order` lists keys oldest first. `frame` counts frame
+/// boundaries. With `pin` off it is a plain LRU cache, for comparison.
+struct LayoutCache {
+    budget: int,
+    max_entries: int,
+    pin: bool,
+    bytes: int,
+    frame: int,
+    order: [str],
+    entries: {LayoutEntry},
+    hits: int,
+    misses: int,
+    evictions: int,
+}
+
+fn entry_slot(key: str) -> str { "~" + key }
+
+/// An empty cache of at most `budget` bytes and `max_entries` entries,
+/// outside the visible set.
+fn layout_cache(budget: int, max_entries: int, pin: bool) -> LayoutCache {
+    LayoutCache { budget, max_entries, pin, bytes = 0, frame = 0, order = [], entries = {:}, hits = 0, misses = 0, evictions = 0 }
+}
+
+/// The number of entries.
+fn cache_len(c: LayoutCache) -> int { c.order.len() }
+
+/// True when `key` is in the cache.
+fn cache_has(c: LayoutCache, key: str) -> bool { c.entries.get(entry_slot(key)) != null }
+
+/// Remove the oldest entries until the cache is inside its limits. An
+/// entry used in this frame is never removed: once the oldest entry is
+/// from this frame, so is every newer one, and eviction stops. One entry
+/// always stays, however large.
+// r[impl render.layout-cache.pin]
+fn cache_evict(c: LayoutCache) -> () @scans {
+    let go = true
+    while go && c.order.len() > 1 && (c.order.len() > c.max_entries || c.bytes > c.budget) {
+        let front = c.order.get(0) ?? ""
+        let e = c.entries.get(entry_slot(front)) ?? LayoutEntry { key = front, bytes = 0, frame = -1 }
+        if c.pin && e.frame == c.frame {
+            go = false
+        } else {
+            c.order = c.order.filter(|k: str| k != front)
+            c.entries.remove(entry_slot(front));
+            c.bytes = c.bytes - e.bytes
+            c.evictions = c.evictions + 1
+        }
+    }
+}
+
+/// Use the layout of `key`, which weighs `bytes`. A hit moves the entry to
+/// the newest end, once per frame. A miss lays it out (the caller's work)
+/// and inserts it. Returns true on a hit.
+// r[impl render.layout-cache.lru]
+fn cache_use(c: LayoutCache, key: str, bytes: int) -> bool @scans {
+    let had = c.entries.get(entry_slot(key))
+    if had != null {
+        let e = had ?? LayoutEntry { key, bytes = 0, frame = 0 }
+        if e.frame != c.frame {
+            c.order = [c.order.filter(|k: str| k != key), [key]].flatten()
+            c.entries.insert(entry_slot(key), LayoutEntry { key, bytes = e.bytes, frame = c.frame });
+        }
+        c.hits = c.hits + 1
+        return true
+    }
+    c.misses = c.misses + 1
+    cache_put(c, key, bytes)
+    false
+}
+
+/// Insert or replace `key` with weight `bytes`, then evict.
+// r[impl render.layout-cache.bytes]
+fn cache_put(c: LayoutCache, key: str, bytes: int) -> () @scans {
+    let had = c.entries.get(entry_slot(key))
+    if had != null {
+        let old = had ?? LayoutEntry { key, bytes = 0, frame = 0 }
+        c.bytes = c.bytes - old.bytes
+        c.order = c.order.filter(|k: str| k != key)
+    }
+    c.entries.insert(entry_slot(key), LayoutEntry { key, bytes, frame = c.frame });
+    c.order.push(key)
+    c.bytes = c.bytes + bytes
+    cache_evict(c)
+}
+
+/// The frame boundary. Evict first, while the finished frame's entries are
+/// still pinned, so anything older that pushed the cache over goes now.
+/// Then start the next frame, which unpins them.
+fn cache_end_frame(c: LayoutCache) -> () @scans {
+    cache_evict(c)
+    c.frame = c.frame + 1
+}
+
+/// The sum of the entries' weights, counted again from the entries.
+fn cache_counted_bytes(c: LayoutCache) -> int @scans {
+    let n = 0
+    for k in c.order { n = n + (c.entries.get(entry_slot(k)) ?? LayoutEntry { key = k, bytes = 0, frame = 0 }).bytes }
+    n
+}
+
+/// Draw one frame that shows `keys` with weights `weights`, then end the
+/// frame. Returns the number of misses: the layouts done again.
+fn draw_frame(c: LayoutCache, keys: [str], weights: [int]) -> int @scans {
+    let before = c.misses
+    let i = 0
+    for k in keys {
+        cache_use(c, k, weights.get(i) ?? 0)
+        i = i + 1
+    }
+    cache_end_frame(c)
+    c.misses - before
+}

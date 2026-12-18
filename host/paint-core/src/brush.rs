@@ -427,7 +427,7 @@ pub fn dab_pattern_mask(wx: i32, wy: i32, base_cov: f32, pattern: u32, seed: u32
             }
         }
         PATTERN_DIAGONALS => {
-            if (ux + uy) % 3 == 0 {
+            if (ux + uy).is_multiple_of(3) {
                 base_cov
             } else {
                 0.0
@@ -441,7 +441,7 @@ pub fn dab_pattern_mask(wx: i32, wy: i32, base_cov: f32, pattern: u32, seed: u32
             }
         }
         PATTERN_DOT_GRID => {
-            if (ux % 3 == 0) && (uy % 3 == 0) {
+            if ux.is_multiple_of(3) && uy.is_multiple_of(3) {
                 base_cov
             } else {
                 0.0
@@ -471,8 +471,8 @@ pub fn dab_pattern_mask(wx: i32, wy: i32, base_cov: f32, pattern: u32, seed: u32
             }
         }
         PATTERN_CROSSHATCH => {
-            let d1 = (ux + uy) % 4 == 0;
-            let d2 = ((ux + 65536 - uy) % 4 == 0) && (base_cov > 0.35);
+            let d1 = (ux + uy).is_multiple_of(4);
+            let d2 = (ux + 65536 - uy).is_multiple_of(4) && (base_cov > 0.35);
             if d1 || d2 {
                 base_cov
             } else {
@@ -927,8 +927,8 @@ impl StrokeSession {
                     }
                 }
                 let mix = 1.0 - brush.preset.wet_mix.clamp(0.1, 0.95);
-                for c in 0..4 {
-                    self.pickup_color[c] = self.pickup_color[c] * (1.0 - mix) + under[c] * mix;
+                for (channel, sample) in self.pickup_color.iter_mut().zip(under) {
+                    *channel = *channel * (1.0 - mix) + sample * mix;
                 }
             }
             BrushMode::Blur => {
@@ -1052,11 +1052,13 @@ pub fn render_stroke_preview_png(preset: &BrushPreset, color: [f32; 4]) -> Vec<u
     let w = 128u32;
     let h = 48u32;
     let mut tiles = TileStore::new_rgba();
-    let mut brush = BrushState::default();
-    brush.preset = preset.clone();
-    brush.size = (preset.default_size * 0.9).clamp(0.06, 0.22);
-    brush.color = color;
-    brush.erase_override = false;
+    let brush = BrushState {
+        preset: preset.clone(),
+        size: (preset.default_size * 0.9).clamp(0.06, 0.22),
+        color,
+        erase_override: false,
+        ..Default::default()
+    };
     let mut sess = StrokeSession::default();
     for i in 0..32 {
         let t = i as f32 / 31.0;

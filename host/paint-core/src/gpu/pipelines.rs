@@ -215,7 +215,7 @@ impl BentoComputePipelines {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let wg = ((count + 63) / 64).min(256).max(1);
+        let wg = count.div_ceil(64).clamp(1, 256);
         let stride = wg * 64;
         let u = ComposeUniforms {
             pixel_count: count,
@@ -229,7 +229,7 @@ impl BentoComputePipelines {
         };
         let mask_padded: Vec<u8> = match mask_r8 {
             Some(m) => {
-                let words = ((count as usize) + 3) / 4;
+                let words = (count as usize).div_ceil(4);
                 let mut v = vec![0u8; words * 4];
                 let n = m.len().min(v.len());
                 v[..n].copy_from_slice(&m[..n]);
@@ -286,7 +286,7 @@ impl BentoComputePipelines {
         if total == 0 {
             return Ok(Vec::new());
         }
-        let wg = ((total + 63) / 64).min(256).max(1);
+        let wg = total.div_ceil(64).clamp(1, 256);
         let stride = wg * 64;
         let u = FilterUniforms {
             width: w,
@@ -348,7 +348,7 @@ impl BentoComputePipelines {
         if total == 0 {
             return Ok(Vec::new());
         }
-        let wg = ((total + 63) / 64).min(256).max(1);
+        let wg = total.div_ceil(64).clamp(1, 256);
         let stride = wg * 64;
         let u = VeilUniforms {
             width: w,
@@ -398,8 +398,8 @@ impl BentoComputePipelines {
     ) -> Result<Vec<u8>, String> {
         let sz = size.max(1);
         let total = (sz * sz) as usize;
-        let words = ((total + 3) / 4) as u32;
-        let wg = ((words + 63) / 64).min(256).max(1);
+        let words = total.div_ceil(4) as u32;
+        let wg = words.div_ceil(64).clamp(1, 256);
         let stride = wg * 64;
         let u = PaperUniforms {
             size: sz,
@@ -448,7 +448,7 @@ impl BentoComputePipelines {
         if total == 0 {
             return Ok(Vec::new());
         }
-        let wg = ((total + 63) / 64).min(256).max(1);
+        let wg = total.div_ceil(64).clamp(1, 256);
         let stride = wg * 64;
         let u = DabUniforms {
             tile_w,
@@ -494,7 +494,7 @@ impl BentoComputePipelines {
 
 #[inline]
 fn align16(n: usize) -> usize {
-    ((n + 15) / 16) * 16
+    n.div_ceil(16) * 16
 }
 
 /// Fullscreen present blit shader (WGSL -> native Metal AIR / Vulkan / DX12).

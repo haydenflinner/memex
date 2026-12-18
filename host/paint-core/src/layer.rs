@@ -465,7 +465,7 @@ fn rasterize_path_object(
                     );
                     if img_brush.sampler.alpha < 1.0 {
                         let a = img_brush.sampler.alpha.clamp(0.0, 1.0);
-                        for px in premul.chunks_exact_mut(4) {
+                        for px in premul.as_chunks_mut::<4>().0 {
                             px[0] = (px[0] as f32 * a + 0.5) as u8;
                             px[1] = (px[1] as f32 * a + 0.5) as u8;
                             px[2] = (px[2] as f32 * a + 0.5) as u8;
@@ -477,15 +477,17 @@ fn rasterize_path_object(
                             peniko::ImageQuality::Low => FilterQuality::Nearest,
                             _ => FilterQuality::Bilinear,
                         };
-                        let mut paint = Paint::default();
-                        paint.shader = Pattern::new(
-                            src_pm,
-                            SpreadMode::Pad,
-                            quality,
-                            1.0,
-                            SkTransform::identity(),
-                        );
-                        paint.anti_alias = true;
+                        let paint = Paint {
+                            shader: Pattern::new(
+                                src_pm,
+                                SpreadMode::Pad,
+                                quality,
+                                1.0,
+                                SkTransform::identity(),
+                            ),
+                            anti_alias: true,
+                            ..Default::default()
+                        };
                         pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
                     }
                 }

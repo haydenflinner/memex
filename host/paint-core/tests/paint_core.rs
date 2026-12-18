@@ -154,7 +154,7 @@ fn brush_engine_presets_symmetry_eraser_and_previews() {
     for png in [&dab_png, &stroke_png, &live_dab, &live_stroke] {
         let (w, h, rgba) = decode_png(png).expect("valid preview PNG");
         assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
-        assert!(rgba.chunks_exact(4).any(|p| p[3] > 0), "preview must not be blank");
+        assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "preview must not be blank");
     }
 }
 
