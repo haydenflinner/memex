@@ -331,6 +331,8 @@ impl ModelDb {
     }
 
     async fn open(url: &str, read_only: bool) -> Result<Self> {
+        let url = crate::mesh_url::rewrite(url).await?;
+        let url = url.as_str();
         let (dialect, pool) = match url.split(':').next() {
             Some("sqlite") => ("sqlite", Pool::Lite(sqlx::sqlite::SqlitePoolOptions::new()
                 .max_connections(1)

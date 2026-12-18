@@ -1,12 +1,32 @@
-//! prima-tunnel — the spike's narrow TCP adapter over Nina endpoint networking.
+//! prima-tunnel: the `memex/mesh/0` service mesh, and the prima.cpp
+//! spike's narrow TCP adapter.
 //!
-//! prima.cpp speaks ZeroMQ TCP. Nina speaks authenticated iroh connections.
-//! This binary adapts one TCP listener or dial target onto reliable iroh
-//! bidirectional streams so the unmodified compute substrate's network traffic
-//! crosses the Nina path. It is deliberately not the final design: the port
-//! should carry tensors on framed Nina streams directly, not tunnel TCP.
+//! Mesh modes (see `docs/features/269-tier1-mesh-proxy.memex`):
+//!   prima-tunnel mesh-host --relay URL --registry PAGE.memex --page shelf/page
+//!       [--rosters DIR]
+//!       publishes the page's `mesh_services` rows. Keycards are checked
+//!       against the root secret in $MEMEX_MESH_SECRET; the page's
+//!       `mesh_revoked` rows are refused. With --rosters, DIR holds one
+//!       JSON array of roster ops per `*.json` file, as a keeper exports
+//!       them, and the page's `mesh_rosters` card maps pages to roster ids:
+//!       a device whose person is on a page's roster, directly or through
+//!       a circle, then opens its services with no keycard. The page and
+//!       DIR are read again when they change.
+//!   prima-tunnel mesh-dial --relay URL --peers PAGE.memex [--default-peer NAME]
+//!       [--socks 127.0.0.1:1080] [--http 127.0.0.1:8080] [--forward SPEC]...
+//!       dials the peers in the page's `mesh_peers` card with the keycard in
+//!       $MEMEX_KEY (none: circle membership). SPEC is
+//!       `[udp:]127.0.0.1:PORT=service@peer`.
 //!
-//! Modes:
+//! Spike modes, kept for the prima.cpp evidence:
+//!
+//! prima.cpp speaks ZeroMQ TCP. The network speaks authenticated iroh
+//! connections. This adapter carries one TCP listener or dial target
+//! over reliable iroh bidirectional streams so the unmodified compute
+//! substrate's traffic crosses the iroh path. It is deliberately not the
+//! final design: the port should carry tensors on framed streams
+//! directly, not tunnel TCP.
+//!
 //!   prima-tunnel listen --relay URL --target 127.0.0.1:PORT
 //!       prints `prima-tunnel: ticket ...`; each inbound iroh stream is spliced
 //!       to one fresh TCP connection to --target.
@@ -22,7 +42,7 @@ const ALPN: &[u8] = b"nina/prima-tunnel/0";
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  prima-tunnel listen --relay <url> --target <host:port>\n  prima-tunnel connect --relay <url> --ticket <ticket> --listen <host:port>"
+        "usage:\n  prima-tunnel mesh-host --relay <url> --registry <page.memex> --page <shelf/page> [--rosters <dir>]\n  prima-tunnel mesh-dial --relay <url> --peers <page.memex> [--default-peer <name>] [--socks <addr>] [--http <addr>] [--forward <spec>]...\n  prima-tunnel listen --relay <url> --target <host:port>\n  prima-tunnel connect --relay <url> --ticket <ticket> --listen <host:port>"
     );
     std::process::exit(2);
 }
@@ -32,6 +52,14 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+fn args_all(args: &[String], name: &str) -> Vec<String> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| *a == name)
+        .filter_map(|(i, _)| args.get(i + 1).cloned())
+        .collect()
 }
 
 fn parse_addr(s: &str, flag: &str) -> SocketAddr {
@@ -53,7 +81,7 @@ async fn endpoint(relay: &str) -> Result<Endpoint, String> {
 }
 
 fn ticket(ep: &Endpoint) -> String {
-    // The spike's evidence claim is relayed Nina transport. A native
+    // The spike's evidence claim is relayed iroh transport. A native
     // endpoint's full address also carries local IP addresses, which would
     // let two adapters on one machine upgrade to a direct loopback path and
     // make the claim ambiguous. Advertise only the relay address here; the
@@ -194,12 +222,219 @@ async fn connect_mode(relay: String, ticket_s: String, listen: SocketAddr) -> Re
     }
 }
 
+struct HostPage {
+    registry: prima_tunnel::registry::Registry,
+    revoked: std::collections::BTreeSet<String>,
+    rosters: std::collections::BTreeMap<String, String>,
+}
+
+fn read_host_page(path: &str, page: &str) -> Result<HostPage, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let registry =
+        prima_tunnel::registry::parse_services(&src, page).map_err(|e| format!("{path}: {e}"))?;
+    let revoked =
+        prima_tunnel::registry::parse_revoked(&src).map_err(|e| format!("{path}: {e}"))?;
+    let rosters =
+        prima_tunnel::registry::parse_rosters(&src).map_err(|e| format!("{path}: {e}"))?;
+    Ok(HostPage {
+        registry,
+        revoked,
+        rosters,
+    })
+}
+
+fn modified(path: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The `*.json` files in `dir`, sorted, each with its modified time.
+fn chain_files(dir: &str) -> Vec<(std::path::PathBuf, Option<std::time::SystemTime>)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .map(|p| {
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, t)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The directory for `pages`: the keycard-only one with no --rosters,
+/// else the replayed chains in `dir`. A chain that does not replay is
+/// left out and named on stderr.
+fn directory(
+    dir: Option<&str>,
+    pages: std::collections::BTreeMap<String, String>,
+) -> Result<prima_tunnel::mesh::SharedDirectory, String> {
+    use prima_tunnel::gate::{parse_chain, KeycardsOnly, RosterDirectory};
+    let Some(dir) = dir else {
+        return Ok(Box::new(KeycardsOnly));
+    };
+    let mut chains = Vec::new();
+    for (path, _) in chain_files(dir) {
+        let src =
+            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        chains.push(parse_chain(&src).map_err(|e| format!("{}: {e}", path.display()))?);
+    }
+    let (found, unloaded) = RosterDirectory::replay(chains, pages);
+    for u in unloaded {
+        eprintln!("prima-tunnel: roster {} left out: {}", u.roster, u.why);
+    }
+    println!("prima-tunnel: {} rosters from {dir}", found.rosters().len());
+    Ok(Box::new(found))
+}
+
+async fn mesh_host(
+    relay: String,
+    path: String,
+    page: String,
+    rosters: Option<String>,
+) -> Result<(), String> {
+    use prima_tunnel::{flows::Limits, mesh};
+    use std::sync::Arc;
+    let secret = std::env::var("MEMEX_MESH_SECRET")
+        .map_err(|_| "set MEMEX_MESH_SECRET to the account's keycard root secret".to_string())?;
+    let first = read_host_page(&path, &page)?;
+    let dir = directory(rosters.as_deref(), first.rosters)?;
+    let gate = Arc::new(mesh::AccountGate::new(secret, first.revoked, dir));
+    let host = Arc::new(mesh::Host::new(
+        first.registry,
+        Box::new(gate.clone()),
+        Limits::default(),
+    ));
+    let url = literate_netpaths::parse_relay(&relay)?;
+    let ep = mesh::endpoint(url, None, None).await?;
+    ep.online().await;
+    println!("prima-tunnel: mesh id {}", ep.id());
+    println!(
+        "prima-tunnel: mesh ticket {}",
+        prima_tunnel::ticket::encode(&ep.addr())
+    );
+    for name in host
+        .registry
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .names()
+    {
+        println!("prima-tunnel: service {name}");
+    }
+    let watch = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            let stamp = || {
+                let chains = rosters.as_deref().map(chain_files).unwrap_or_default();
+                (modified(&path), chains)
+            };
+            let mut seen = stamp();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let now = stamp();
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                let next = read_host_page(&path, &page)
+                    .and_then(|p| Ok((directory(rosters.as_deref(), p.rosters.clone())?, p)));
+                match next {
+                    Ok((dir, p)) => {
+                        host.reload(p.registry);
+                        gate.set_revoked(p.revoked);
+                        gate.set_directory(dir);
+                        eprintln!("prima-tunnel: reloaded {path}");
+                    }
+                    Err(e) => eprintln!("prima-tunnel: kept the old registry: {e}"),
+                }
+            }
+        })
+    };
+    mesh::serve(ep, host).await;
+    watch.abort();
+    Ok(())
+}
+
+async fn mesh_dial(relay: String, args: &[String]) -> Result<(), String> {
+    use prima_tunnel::{flows::Limits, front, mesh, route};
+    let env = mesh::DialEnv {
+        peers_page: arg(args, "--peers").unwrap_or_else(|| usage()),
+        default_peer: arg(args, "--default-peer"),
+        keycard: std::env::var("MEMEX_KEY").unwrap_or_default(),
+        relay,
+    };
+    let limits = Limits::default();
+    let dialer = env.dialer(None).await?;
+    let mut tasks = Vec::new();
+    if let Some(a) = arg(args, "--socks") {
+        let l = front::bind_loopback(parse_addr(&a, "--socks"))
+            .await
+            .map_err(|e| format!("--socks {a}: {e}"))?;
+        println!("prima-tunnel: socks5 {a}");
+        tasks.push(tokio::spawn(front::socks5(l, dialer.clone())));
+    }
+    if let Some(a) = arg(args, "--http") {
+        let l = front::bind_loopback(parse_addr(&a, "--http"))
+            .await
+            .map_err(|e| format!("--http {a}: {e}"))?;
+        println!("prima-tunnel: http-connect {a}");
+        tasks.push(tokio::spawn(front::http_connect(l, dialer.clone())));
+    }
+    for spec in args_all(args, "--forward") {
+        let f = route::parse_forward(&spec).map_err(|e| e.to_string())?;
+        println!(
+            "prima-tunnel: forward {} {} -> {}.{}.mesh",
+            f.proto.name(),
+            f.listen,
+            f.route.service,
+            f.route.peer
+        );
+        match f.proto {
+            prima_tunnel::wire::Proto::Tcp => {
+                let l = front::bind_loopback(f.listen)
+                    .await
+                    .map_err(|e| format!("{spec}: {e}"))?;
+                tasks.push(tokio::spawn(front::forward_tcp(l, f.route, dialer.clone())));
+            }
+            prima_tunnel::wire::Proto::Udp => {
+                let s = front::bind_loopback_udp(f.listen)
+                    .await
+                    .map_err(|e| format!("{spec}: {e}"))?;
+                let idle = std::time::Duration::from_millis(limits.flow_idle_ms);
+                tasks.push(tokio::spawn(front::forward_udp(
+                    s,
+                    f.route,
+                    dialer.clone(),
+                    limits.flows_per_peer,
+                    idle,
+                )));
+            }
+        }
+    }
+    if tasks.is_empty() {
+        return Err("give --socks, --http or --forward".into());
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("");
     let relay = arg(&args, "--relay").unwrap_or_else(|| "http://localhost:3340".into());
     let r = match mode {
+        "mesh-host" => {
+            let registry = arg(&args, "--registry").unwrap_or_else(|| usage());
+            let page = arg(&args, "--page").unwrap_or_else(|| usage());
+            mesh_host(relay, registry, page, arg(&args, "--rosters")).await
+        }
+        "mesh-dial" => mesh_dial(relay, &args).await,
         "listen" => {
             let target = parse_addr(
                 &arg(&args, "--target").unwrap_or_else(|| usage()),

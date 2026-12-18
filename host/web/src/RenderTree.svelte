@@ -46,6 +46,14 @@
             },
         };
     };
+    const setopen = (node: HTMLDetailsElement, v: boolean | undefined) => {
+        if (v != null) node.open = !!v;
+        return {
+            update(nv: boolean | undefined) {
+                if (nv != null) node.open = !!nv;
+            },
+        };
+    };
     const press = (e: Event, n: any) => send({ type: 'click', action: n.action, payload: n.payload, event: e, phase: 'click' });
     const inp = (e: Event, n: any, phase: string) =>
         send({ type: 'input', field: n.field, value: (e.currentTarget as HTMLInputElement).value, event: e, phase });
@@ -214,8 +222,8 @@
             {/if}
         {/if}
     {:else if n.el === 'details'}
-        <details class={cls(n)} open={!!n.open} data-testid={n.testid ?? null}>
-            <summary>{n.summary ?? ''}</summary>
+        <details class={cls(n)} use:setopen={n.open} data-testid={n.testid ?? null}>
+            <summary onpointerdown={(e) => e.stopPropagation()}>{n.summary ?? ''}</summary>
             {@render kids(n)}
         </details>
     {:else if n.el === 'link'}

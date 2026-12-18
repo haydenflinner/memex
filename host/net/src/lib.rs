@@ -12,6 +12,8 @@ use iroh::{
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
 
+/// The `memex/mesh/0` service mesh from a tab.
+mod mesh;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod webrtc;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
