@@ -366,6 +366,7 @@ pub fn tools() -> Value {
     // element here would deepen the json! macro's recursion.
     if let Some(l) = list.as_array_mut() {
         l.extend(crate::ui::tools());
+        l.extend(crate::tweak::tools());
     }
     list
 }
@@ -717,6 +718,11 @@ pub fn route(name: &str, a: &Value) -> Result<(String, Value), String> {
         "memex_ui_find" => Ok(("ui_find".into(), crate::ui::find_args(&a)?)),
         "memex_ui_act" => Ok(("ui_act".into(), crate::ui::act_args(&a)?)),
         "memex_ui_diff" => Ok(("ui_diff".into(), crate::ui::diff_args(&a)?)),
+        // r[impl tweak.agent-tools]
+        "memex_tweak_list" => Ok(("tweak_list".into(), crate::tweak::list_args(&a)?)),
+        "memex_tweak_apply" => Ok(("tweak_apply".into(), crate::tweak::apply_args(&a)?)),
+        "memex_tweak_diff" => Ok(("tweak_diff".into(), crate::tweak::diff_args(&a)?)),
+        "memex_tweak_final" => Ok(("tweak_final".into(), crate::tweak::final_args(&a)?)),
         _ => Err(format!("no tool {name}")),
     }
 }
@@ -858,8 +864,11 @@ mod tests {
         set.split('\'').skip(1).step_by(2).map(str::to_string).collect()
     }
 
-    /// One call per value of the tool's `op` enum, or one bare call.
+    /// One call per value of the tool's `op` enum, or one minimal call.
     fn calls(t: &Value) -> Vec<Value> {
+        if t["name"] == "memex_tweak_apply" {
+            return vec![json!({ "site": "Button.pad", "value": "14px" })];
+        }
         match t["inputSchema"]["properties"]["op"]["enum"].as_array() {
             Some(ops) => ops.iter().map(|o| json!({ "op": o })).collect(),
             None => vec![json!({})],
@@ -932,7 +941,7 @@ mod tests {
                 }
             }
             if tried == 0 {
-                route(name, &json!({})).unwrap_or_else(|e| panic!("{name}: {e}"));
+                route(name, &calls(t)[0]).unwrap_or_else(|e| panic!("{name}: {e}"));
             }
         }
     }
@@ -1061,6 +1070,27 @@ mod tests {
         // A malformed call never reaches the tab.
         assert!(route("memex_ui_act", &json!({"node": "#1a2", "if_user_seq": "4"})).is_err());
         assert!(route("memex_ui_find", &json!({"q": "role=spaceship"})).is_err());
+    }
+
+    // r[verify tweak.agent-tools]
+    #[test]
+    fn the_tweak_tools_route_to_the_app_ops() {
+        for (name, op) in [
+            ("memex_tweak_list", "tweak_list"),
+            ("memex_tweak_diff", "tweak_diff"),
+            ("memex_tweak_final", "tweak_final"),
+        ] {
+            assert!(tool(name).is_object(), "{name} missing from tools()");
+            assert_eq!(route(name, &json!({})).unwrap().0, op);
+        }
+        assert!(tool("memex_tweak_apply").is_object());
+        let call = json!({"site": "Button.pad", "value": "+2", "done": false, "gesture": 3, "if_user_seq": 4});
+        let (op, a) = route("memex_tweak_apply", &call).unwrap();
+        assert_eq!((op.as_str(), a), ("tweak_apply", call));
+        // A malformed call never reaches the tab.
+        assert!(route("memex_tweak_apply", &json!({"site": "Button.pad"})).is_err());
+        assert!(route("memex_tweak_final", &json!({"action": "undo"})).is_err());
+        assert!(route("memex_tweak_list", &json!({"kind": "spaceship"})).is_err());
     }
 
     #[test]

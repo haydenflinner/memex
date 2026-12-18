@@ -226,6 +226,11 @@ pub fn needs(op: &str, a: &Value) -> Vec<Need> {
         // r[impl a11y.tree.agent-tools]
         "ui_find" | "ui_diff" => vec![need(Read, page())],
         "ui_act" => vec![need(Edit, page())],
+        // Value tweaks: listing and diffing read the card; applying or
+        // finishing a gesture writes its source.
+        // r[impl tweak.agent-tools]
+        "tweak_list" | "tweak_diff" => vec![need(Read, page())],
+        "tweak_apply" | "tweak_final" => vec![need(Edit, page())],
         "prompt" => vec![need(if sub(a) == "read" || sub(a).is_empty() { Read } else { Edit }, page())],
         "paper" => vec![need(if a.get("paper").map_or(true, Value::is_null) { Read } else { Edit }, page())],
         "theme" => vec![need(if a.get("theme").map_or(true, Value::is_null) { Read } else { Edit }, page())],
@@ -688,6 +693,31 @@ mod tests {
         assert_eq!(r.code, "key_scope");
         let want = vec![need(Power::Edit, Target::Page("garden".into()))];
         assert_eq!(needs("ui_act", &json!({"page": "garden"})), want);
+    }
+
+    // r[verify tweak.agent-tools]
+    #[test]
+    fn a_read_key_lists_and_diffs_tweaks_and_cannot_apply_them() {
+        let a = keyed("tweak");
+        let read = mint("kt1", "page:lab", "read");
+        passes(&a, &read, "tweak_list", json!({"page": "lab"}));
+        let diff = json!({"page": "lab", "card": "c1"});
+        passes(&a, &read, "tweak_diff", diff);
+        for op in ["tweak_apply", "tweak_final"] {
+            let call = json!({"page": "lab", "site": "Button.pad", "value": "14"});
+            let r = refusal(&a, Some(&read), op, call);
+            assert_eq!((r.status, r.code), (403, "key_scope"), "{op}");
+        }
+        let edit = mint("kt2", "page:lab", "read,edit");
+        let live = json!({"page": "lab", "site": "Button.pad", "value": "14", "done": false, "if_user_seq": 2});
+        passes(&a, &edit, "tweak_apply", live);
+        let revert = json!({"page": "lab", "action": "revert"});
+        passes(&a, &edit, "tweak_final", revert);
+        // Another page's values are out of a page key's reach.
+        let r = refusal(&a, Some(&edit), "tweak_list", json!({"page": "diary"}));
+        assert_eq!(r.code, "key_scope");
+        let want = vec![need(Power::Edit, Target::Page("lab".into()))];
+        assert_eq!(needs("tweak_apply", &json!({"page": "lab"})), want);
     }
 
     // r[verify app.agent-mcp.keycard.ops]

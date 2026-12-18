@@ -5846,6 +5846,13 @@ mod tests {
         let mut unlisted: Vec<_> = arms.difference(&named).collect();
         unlisted.sort();
         assert!(unlisted.is_empty(), "dispatched ops help cannot name: {unlisted:?}");
+        for op in ["tweak_list", "tweak_apply", "tweak_diff", "tweak_final"] {
+            assert!(named.contains(op) && !thin_named.contains(op) && !arms.contains(op));
+            assert_eq!(
+                crate::ophelp::unknown_op_error(op),
+                format!("thin: `{op}` isn't in the headless core yet")
+            );
+        }
     }
 
     // 🧾/op-levels: the stamps are the contract — a level that reads

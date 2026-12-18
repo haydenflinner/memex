@@ -1,0 +1,1786 @@
+// valuesite-kit: editable value sites in Lina source.
+//
+// Pure Lina. `tools/lina` runs it, a page imports it with
+// `use "valuesite-kit";`, and tsgen ejects it for the browser controls
+// (`app/tweaker.lina`).
+//
+// A value site is one value a person or an agent can tune: a field
+// default such as `pad: px = 12.0px`, a colour, an ease, a choice from an
+// enum, words in a string or a bool. The kit finds the sites in Lina
+// source, writes a new value back as one exact byte splice, and folds the
+// edits of one gesture into one undo step.
+//
+// Why the source is the truth. A separate layer of JSON overrides would
+// keep a second copy of each value. The code would say 12 px and the
+// override 18 px, and a reader of the code would not see what runs. Here
+// a tweak edits the literal where it is written, so the code always
+// shows the value that runs. The id of a site is a path (`Button.pad`),
+// read again from the source on each edit. An edit of other text does
+// not break the binding, and nothing goes stale.
+//
+// Why one undo step for each gesture. A scrub sends a new value on each
+// pointer move. An undo step for each move fills the history with
+// hundreds of steps, and Ctrl+Z walks back one pixel at a time. Here a
+// live step (`done: false`) changes the text and the preview but not
+// the history. The last step (`done: true`) commits the whole gesture
+// as one splice from the text at the gesture's start, so one drag is one
+// undo step. Escape returns to the start and adds no step.
+//
+// The design follows Makepad's `libs/edit_values` (ValueSite, Splice,
+// Edit, EditSink, Anchor), `libs/code_values` (inline controls and the
+// scrub) and the tweaker's `tweak diff` and `tweak final` (Makepad B.V.,
+// MIT License). See host/web/lessons/credits.memex.
+// r[impl tweak.site]
+
+const NL: str = "\n";
+
+// ---------------------------------------------------------------- kinds
+
+/// What a value is; it picks the inline control and how an entry parses.
+// r[impl tweak.site.kind]
+enum ValueKind @ts(string_union, snake_case) { Number, Color, Curve, Choice, Words, Bool }
+
+const KINDS: [ValueKind] = [ValueKind::Number, ValueKind::Color, ValueKind::Curve, ValueKind::Choice, ValueKind::Words, ValueKind::Bool];
+
+/// The name an agent, a test or the Rust bridge uses for a kind.
+fn kind_short(k: ValueKind) -> str {
+    match k {
+        ValueKind::Number => "number",
+        ValueKind::Color => "color",
+        ValueKind::Curve => "curve",
+        ValueKind::Choice => "choice",
+        ValueKind::Words => "words",
+        ValueKind::Bool => "bool",
+    }
+}
+
+/// The kind a name means; null for an unknown name.
+fn kind_from_short(name: str) -> ValueKind? {
+    let n = name.trim().to_lower();
+    for k in KINDS {
+        if kind_short(k) == n {
+            return k;
+        }
+    }
+    if n == "colour" {
+        return ValueKind::Color;
+    }
+    if n == "ease" {
+        return ValueKind::Curve;
+    }
+    if n == "text" or n == "string" {
+        return ValueKind::Words;
+    }
+    null
+}
+
+/// The ops of the agent bridge, in the order the tools list them.
+const TWEAK_OPS: [str] = ["tweak_list", "tweak_apply", "tweak_diff", "tweak_final"];
+
+/// Each kind reads back from its name.
+fn kinds_round_trip() -> bool {
+    KINDS.all(|k: ValueKind| kind_from_short(kind_short(k)) == k)
+}
+
+/// What `tweak_final` does with the open gesture.
+const FINAL_ACTIONS: [str] = ["commit", "revert"];
+
+// ---------------------------------------------------------------- numbers
+
+/// Units a number site keeps, and the measure each one belongs to. Values
+/// convert inside one measure: `0.5s` typed into a `ms` field is 500.
+const UNITS: [str] = ["px", "ms", "s", "%", "deg"];
+
+fn unit_measure(u: str) -> str {
+    if u == "px" {
+        return "length";
+    }
+    if u == "ms" or u == "s" {
+        return "time";
+    }
+    if u == "%" {
+        return "ratio";
+    }
+    if u == "deg" or u == "rad" {
+        return "angle";
+    }
+    ""
+}
+
+/// The size of one `u` in the base of its measure (ms for time).
+fn unit_size(u: str) -> float {
+    if u == "s" {
+        return 1000.0;
+    }
+    if u == "rad" {
+        return 57.29577951308232;
+    }
+    1.0
+}
+
+fn pow10(n: int) -> int {
+    let p = 1;
+    let i = 0;
+    while i < n {
+        p = p * 10;
+        i = i + 1;
+    }
+    p
+}
+
+/// `v` with `places` decimals. Built from ints, so the VM and the
+/// browser print the same text. `-0` prints as `0`.
+fn fixed(v: float, places: int) -> str {
+    let k = if places < 0 { 0 } else if places > 9 { 9 } else { places };
+    let scale = pow10(k);
+    let neg = v < 0.0;
+    let units: int = ((if neg { 0.0 - v } else { v }) * scale.to_float()).round().to_int();
+    let whole = units ~/ scale;
+    let frac = units mod scale;
+    let sign = if neg and units > 0 { "-" } else { "" };
+    if k == 0 {
+        return sign + f"{whole}";
+    }
+    let digits = f"{frac}";
+    while digits.chars().len() < k {
+        digits = "0" + digits;
+    }
+    sign + f"{whole}" + "." + digits
+}
+
+fn is_digit(c: str) -> bool {
+    "0123456789".contains(c) and c.chars().len() == 1
+}
+
+const IDENT_CHARS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+
+fn is_ident_char(c: str) -> bool {
+    c.chars().len() == 1 and IDENT_CHARS.contains(c)
+}
+
+fn is_letter(c: str) -> bool {
+    is_ident_char(c) and not is_digit(c) and c != "_"
+}
+
+/// A number literal split into its digits and its unit:
+/// `12.5px` is ("12.5", "px"), `80%` is ("80", "%"). Null when the text
+/// is not a number with an optional unit.
+fn number_parts(text: str) -> (str, str)? {
+    let cs = text.trim().chars();
+    let i = 0;
+    if i < cs.len() and cs[i] == "-" {
+        i = i + 1;
+    }
+    let digits = 0;
+    while i < cs.len() and is_digit(cs[i]) {
+        i = i + 1;
+        digits = digits + 1;
+    }
+    if i < cs.len() and cs[i] == "." {
+        i = i + 1;
+        while i < cs.len() and is_digit(cs[i]) {
+            i = i + 1;
+            digits = digits + 1;
+        }
+    }
+    if digits == 0 {
+        return null;
+    }
+    let num = cs.slice(0, i).join("");
+    let unit = cs.slice(i, cs.len()).join("");
+    if unit == "" or unit == "%" {
+        return (num, unit);
+    }
+    for c in unit.chars() {
+        if not is_letter(c) {
+            return null;
+        }
+    }
+    (num, unit)
+}
+
+/// The decimals written in a number's digits: 2 for `12.50`.
+fn decimals_of(num: str) -> int {
+    let cut = num.split_once(".");
+    match cut {
+        pair? => pair.1.chars().len(),
+        null => 0,
+    }
+}
+
+/// A number with `decimals` places and its unit, as Lina writes it.
+/// A float field keeps its point: `12.0px`, not `12px`.
+fn number_text(v: float, decimals: int, unit: str) -> str {
+    fixed(v, decimals) + unit
+}
+
+/// What an entry typed into a number field means, in the field's unit:
+/// - a number, with or without a unit of the same measure (`0.5s` into
+///   a `ms` field is 500);
+/// - relative when it starts with `+`, `*` or `/`: `+2`, `*1.5`, `/2`.
+///   A leading `-` is a negative number, not a subtraction.
+/// Null for another measure (`90deg` into `ms`), a division by zero or
+/// anything else.
+fn parse_entry(entry: str, current: float, unit: str) -> float? {
+    let t = entry.trim();
+    if t == "" {
+        return null;
+    }
+    let op = t.chars()[0];
+    let relative = op == "+" or op == "*" or op == "/";
+    let body = if relative { t.chars().slice(1, t.chars().len()).join("").trim() } else { t };
+    let parts = number_parts(body);
+    if parts == null {
+        return null;
+    }
+    let pair = parts ?? ("0", "");
+    let raw: float = pair.0.to_float() ?? 0.0;
+    let given = pair.1;
+    let v = raw;
+    if given != "" and given != unit {
+        if unit_measure(given) == "" or unit_measure(given) != unit_measure(unit) {
+            return null;
+        }
+        v = raw * unit_size(given) / unit_size(unit);
+    }
+    if not relative {
+        return v;
+    }
+    if op == "+" {
+        return current + v;
+    }
+    if op == "*" {
+        return current * v;
+    }
+    if v == 0.0 {
+        return null;
+    }
+    current / v
+}
+
+/// How a value moves. The soft range sets a control's travel and grows
+/// to hold a value written past it. Only the hard limits clamp; they
+/// come from `@check` in the source.
+struct ValueRange {
+    soft_min: float,
+    soft_max: float,
+    hard_min: float?,
+    hard_max: float?,
+}
+
+fn range_soft(lo: float, hi: float) -> ValueRange {
+    ValueRange { soft_min = lo, soft_max = hi, hard_min = null, hard_max = null }
+}
+
+/// `x` within the hard limits.
+// r[impl tweak.site.range]
+fn range_clamp(r: ValueRange, x: float) -> float {
+    let lo = r.hard_min ?? x;
+    let hi = r.hard_max ?? x;
+    let v = if r.hard_min != null and x < lo { lo } else { x };
+    if r.hard_max != null and v > hi { hi } else { v }
+}
+
+/// The travel a control shows for value `v` in `unit`, when the source
+/// gives none: a range a hand can scrub, wide enough to hold `v`.
+fn default_range(v: float, unit: str) -> ValueRange {
+    let mag = if v < 0.0 { 0.0 - v } else { v };
+    let base = if unit == "px" { 64.0 } else if unit == "ms" { 1000.0 } else if unit == "s" { 2.0 } else if unit == "%" { 100.0 } else if unit == "deg" { 360.0 } else { 1.0 };
+    let hi = if mag * 2.0 > base { mag * 2.0 } else { base };
+    let lo = if v < 0.0 { 0.0 - hi } else { 0.0 };
+    range_soft(lo, hi)
+}
+
+/// The soft range grown to hold `v`. Makepad grows it the same way, so a
+/// typed value past the end moves the end and is never cut.
+fn range_holding(r: ValueRange, v: float) -> ValueRange {
+    ValueRange { soft_min = if v < r.soft_min { v } else { r.soft_min }, soft_max = if v > r.soft_max { v } else { r.soft_max }, hard_min = r.hard_min, hard_max = r.hard_max }
+}
+
+/// Where `v` sits on the soft travel, 0 to 1.
+fn range_t(r: ValueRange, v: float) -> float {
+    let w = r.soft_max - r.soft_min;
+    if w <= 0.0 {
+        return 0.0;
+    }
+    let t = (v - r.soft_min) / w;
+    if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+}
+
+// ---------------------------------------------------------------- sites
+
+/// Half-open code point offsets into a source text.
+struct Span {
+    start: int,
+    end: int,
+}
+
+/// One tunable value of a source.
+// r[impl tweak.site]
+struct ValueSite {
+    /// A path the source resolves again on each read: `Button.pad`, or
+    /// `fade` for a top-level `let` or `const`.
+    id: str,
+    /// The struct that holds it, or `values` at the top level.
+    group: str,
+    label: str,
+    kind: ValueKind,
+    /// `px`, `ms`, `s`, `%`, `deg` or empty.
+    unit: str,
+    /// The Lina type as written: `px`, `float`, `int`, `Ease`.
+    ty: str,
+    range: ValueRange,
+    /// One scrub point or one arrow press.
+    step: float,
+    /// A choice or curve: the variants of its enum, as written.
+    choices: [str],
+    /// A choice or curve: the enum's name.
+    enum_name: str,
+    /// The literal as written, quotes included.
+    text: str,
+    /// Where the literal is written.
+    span: Span,
+    /// The line it is on, counted from 1.
+    line: int,
+    /// The doc comment or the words of its trailing comment.
+    about: str,
+}
+
+/// The value of a site as a person reads it: digits and unit for a
+/// number, the words without quotes, the hex of a colour, the variant
+/// of a choice.
+fn site_value(s: ValueSite) -> str {
+    match s.kind {
+        ValueKind::Words => words_value(s.text),
+        ValueKind::Color => words_value(s.text),
+        ValueKind::Choice => variant_of(s.text),
+        ValueKind::Curve => variant_of(s.text),
+        _ => s.text,
+    }
+}
+
+/// A number site's value as a float; null for other kinds.
+fn site_number(s: ValueSite) -> float? {
+    if s.kind != ValueKind::Number {
+        return null;
+    }
+    let parts = number_parts(s.text);
+    match parts {
+        pair? => pair.0.to_float(),
+        null => null,
+    }
+}
+
+fn variant_of(text: str) -> str {
+    let cut = text.split_once("::");
+    match cut {
+        pair? => pair.1,
+        null => text,
+    }
+}
+
+/// An enum of a source: its name and variants.
+struct EnumDecl {
+    name: str,
+    variants: [str],
+}
+
+fn ident_at(cs: [str], from: int) -> str {
+    let i = from;
+    while i < cs.len() and is_ident_char(cs[i]) {
+        i = i + 1;
+    }
+    cs.slice(from, i).join("")
+}
+
+fn skip_space(cs: [str], from: int) -> int {
+    let i = from;
+    while i < cs.len() and (cs[i] == " " or cs[i] == "\t") {
+        i = i + 1;
+    }
+    i
+}
+
+fn leading_ident(line: str) -> str {
+    let cs = line.trim().chars();
+    ident_at(cs, 0)
+}
+
+/// The enums of a source, single-line or one variant a line.
+fn scan_enums(src: str) -> [EnumDecl] {
+    let out: [EnumDecl] = [];
+    let open = "";
+    let variants: [str] = [];
+    for raw in src.split(NL) {
+        let t = raw.trim();
+        if open != "" {
+            if t.starts_with("}") {
+                out.push(EnumDecl { name = open, variants = variants });
+                open = "";
+                variants = [];
+                continue;
+            }
+            if t == "" or t.starts_with("//") {
+                continue;
+            }
+            let v = leading_ident(t);
+            if v != "" {
+                variants.push(v);
+            }
+            continue;
+        }
+        if not t.starts_with("enum ") {
+            continue;
+        }
+        let cs = t.chars();
+        let name = ident_at(cs, skip_space(cs, 5));
+        if name == "" or not t.contains("{") {
+            continue;
+        }
+        let after = t.split_once("{");
+        let body = match after {
+            pair? => pair.1,
+            null => "",
+        };
+        if body.contains("}") {
+            let inner = body.split("}")[0];
+            let vs: [str] = [];
+            for part in inner.split(",") {
+                let v = leading_ident(part);
+                if v != "" {
+                    vs.push(v);
+                }
+            }
+            out.push(EnumDecl { name = name, variants = vs });
+        } else {
+            open = name;
+            variants = [];
+        }
+    }
+    out
+}
+
+fn enum_named(enums: [EnumDecl], name: str) -> EnumDecl? {
+    for e in enums {
+        if e.name == name {
+            return e;
+        }
+    }
+    null
+}
+
+fn is_curve_enum(name: str) -> bool {
+    let n = name.to_lower();
+    n.contains("ease") or n.contains("curve")
+}
+
+/// A literal at `from` in a line: its kind, its end and its text.
+struct Lit {
+    ok: bool,
+    kind: ValueKind,
+    end: int,
+    text: str,
+    enum_name: str,
+}
+
+fn no_lit() -> Lit {
+    Lit { ok = false, kind = ValueKind::Words, end = 0, text = "", enum_name = "" }
+}
+
+fn is_color_text(v: str) -> bool {
+    if not v.starts_with("#") {
+        return false;
+    }
+    let hex = v.chars().slice(1, v.chars().len());
+    if not (hex.len() == 3 or hex.len() == 6 or hex.len() == 8) {
+        return false;
+    }
+    for c in hex {
+        if not "0123456789abcdefABCDEF".contains(c) {
+            return false;
+        }
+    }
+    true
+}
+
+fn lit_at(cs: [str], from: int, enums: [EnumDecl]) -> Lit @scans {
+    if from >= cs.len() {
+        return no_lit();
+    }
+    let c = cs[from];
+    if c == "\"" {
+        let i = from + 1;
+        let escaped = false;
+        while i < cs.len() {
+            if escaped {
+                escaped = false;
+            } else if cs[i] == "\\" {
+                escaped = true;
+            } else if cs[i] == "\"" {
+                break;
+            }
+            i = i + 1;
+        }
+        if i >= cs.len() {
+            return no_lit();
+        }
+        let text = cs.slice(from, i + 1).join("");
+        let kind = if is_color_text(words_value(text)) { ValueKind::Color } else { ValueKind::Words };
+        return Lit { ok = true, kind = kind, end = i + 1, text = text, enum_name = "" };
+    }
+    if c == "-" or is_digit(c) {
+        let i = from + 1;
+        while i < cs.len() and (is_digit(cs[i]) or cs[i] == "." or is_letter(cs[i]) or cs[i] == "%") {
+            i = i + 1;
+        }
+        let text = cs.slice(from, i).join("");
+        if number_parts(text) == null {
+            return no_lit();
+        }
+        return Lit { ok = true, kind = ValueKind::Number, end = i, text = text, enum_name = "" };
+    }
+    let word = ident_at(cs, from);
+    if word == "" {
+        return no_lit();
+    }
+    let after = from + word.chars().len();
+    if word == "true" or word == "false" {
+        return Lit { ok = true, kind = ValueKind::Bool, end = after, text = word, enum_name = "" };
+    }
+    if after + 1 < cs.len() and cs[after] == ":" and cs[after + 1] == ":" {
+        let variant = ident_at(cs, after + 2);
+        let decl = enum_named(enums, word);
+        if variant == "" or decl == null {
+            return no_lit();
+        }
+        let kind = if is_curve_enum(word) { ValueKind::Curve } else { ValueKind::Choice };
+        return Lit { ok = true, kind = kind, end = after + 2 + variant.chars().len(), text = word + "::" + variant, enum_name = word };
+    }
+    no_lit()
+}
+
+/// What follows a literal: a `@check(name op number)` limit and a
+/// trailing comment that may give the soft range (`// 0..64`) and the
+/// step (`step 0.5`). Anything else after the literal means it is part
+/// of an expression, and it is not a site.
+struct Tail {
+    ok: bool,
+    hard_min: float?,
+    hard_max: float?,
+    soft: ValueRange?,
+    step: float,
+    words: str,
+}
+
+fn soft_of(word: str) -> ValueRange? {
+    let cut = word.split_once("..");
+    match cut {
+        pair? => {
+            let lo: float? = pair.0.to_float();
+            let hi: float? = pair.1.to_float();
+            if lo == null or hi == null {
+                return null;
+            }
+            let a = lo ?? 0.0;
+            let b = hi ?? 0.0;
+            if b <= a {
+                return null;
+            }
+            range_soft(a, b)
+        }
+        null => null,
+    }
+}
+
+fn tail_of(rest: str) -> Tail {
+    let t = rest.trim();
+    let hard_min: float? = null;
+    let hard_max: float? = null;
+    if t.starts_with("@check(") {
+        let inside = t.chars().slice(7, t.chars().len()).join("");
+        let close = inside.split_once(")");
+        let body = match close {
+            pair? => pair.0,
+            null => "",
+        };
+        t = match close {
+            pair? => pair.1.trim(),
+            null => "",
+        };
+        let words = body.trim().split(" ").filter(|w: str| w != "");
+        if words.len() == 3 {
+            let lim: float? = words[2].to_float();
+            let op = words[1];
+            if lim != null and (op == ">=" or op == ">") {
+                hard_min = lim;
+            }
+            if lim != null and (op == "<=" or op == "<") {
+                hard_max = lim;
+            }
+        }
+    }
+    if t.starts_with(",") or t.starts_with(";") {
+        t = t.chars().slice(1, t.chars().len()).join("").trim();
+    }
+    if t == "" {
+        return Tail { ok = true, hard_min = hard_min, hard_max = hard_max, soft = null, step = 0.0, words = "" };
+    }
+    if not t.starts_with("//") {
+        return Tail { ok = false, hard_min = null, hard_max = null, soft = null, step = 0.0, words = "" };
+    }
+    let comment = t.chars().slice(2, t.chars().len()).join("").trim();
+    let soft: ValueRange? = null;
+    let have_soft = false;
+    let step = 0.0;
+    let kept: [str] = [];
+    let words = comment.split(" ").filter(|w: str| w != "");
+    let i = 0;
+    while i < words.len() {
+        let w = words[i];
+        let r = soft_of(w);
+        if r != null and not have_soft {
+            soft = r;
+            have_soft = true;
+        } else if w == "step" and i + 1 < words.len() {
+            let s: float? = words[i + 1].to_float();
+            step = s ?? 0.0;
+            i = i + 1;
+        } else {
+            kept.push(w);
+        }
+        i = i + 1;
+    }
+    Tail { ok = true, hard_min = hard_min, hard_max = hard_max, soft = soft, step = step, words = kept.join(" ") }
+}
+
+/// The step of a number written with `decimals` places: one unit in its
+/// last place, and 1 for an `int`.
+fn step_of(decimals: int, ty: str) -> float {
+    if ty == "int" or decimals == 0 {
+        return 1.0;
+    }
+    1.0 / pow10(decimals).to_float()
+}
+
+fn site_of(id: str, group: str, label: str, ty: str, lit: Lit, tail: Tail, enums: [EnumDecl], start: int, line: int, about: str) -> ValueSite @scans {
+    let unit = "";
+    let range = range_soft(0.0, 1.0);
+    let step = 0.0;
+    let choices: [str] = [];
+    if lit.kind == ValueKind::Number {
+        let pair = number_parts(lit.text) ?? ("0", "");
+        unit = pair.1;
+        let v: float = pair.0.to_float() ?? 0.0;
+        let soft = tail.soft ?? default_range(v, unit);
+        let lo = tail.hard_min ?? soft.soft_min;
+        let hi = tail.hard_max ?? soft.soft_max;
+        let r = ValueRange { soft_min = if soft.soft_min < lo { lo } else { soft.soft_min }, soft_max = if soft.soft_max > hi { hi } else { soft.soft_max }, hard_min = tail.hard_min, hard_max = tail.hard_max };
+        range = range_holding(r, v);
+        step = if tail.step > 0.0 { tail.step } else { step_of(decimals_of(pair.0), ty) };
+    }
+    if lit.kind == ValueKind::Choice or lit.kind == ValueKind::Curve {
+        let decl = enum_named(enums, lit.enum_name);
+        choices = match decl {
+            d? => d.variants,
+            null => [],
+        };
+    }
+    let words = if about != "" { about } else { tail.words };
+    ValueSite { id = id, group = group, label = label, kind = lit.kind, unit = unit, ty = ty, range = range, step = step, choices = choices, enum_name = lit.enum_name, text = lit.text, span = Span { start = start + 0, end = start + lit.text.chars().len() }, line = line, about = words }
+}
+
+/// Every value site of a Lina source, in source order:
+/// - each field default of a struct (`pad: px = 12.0px`), as `Struct.field`;
+/// - each top-level `let` or `const` set to one literal, as its name.
+/// A literal inside an expression (`let w = 2 * 12.0px`) is not a site,
+/// because a tweak of it cannot keep the meaning of the expression.
+// r[impl tweak.site.scan]
+fn scan_sites(src: str) -> [ValueSite] {
+    let enums = scan_enums(src);
+    let out: [ValueSite] = [];
+    let seen: {int} = dict::new();
+    let group = "";
+    let doc = "";
+    let offset = 0;
+    let line_no = 0;
+    for raw in src.split(NL) {
+        line_no = line_no + 1;
+        let base = offset;
+        offset = offset + raw.chars().len() + 1;
+        let cs = raw.chars();
+        let ind = skip_space(cs, 0);
+        let t = raw.trim();
+        if t.starts_with("///") {
+            doc = t.chars().slice(3, t.chars().len()).join("").trim();
+            continue;
+        }
+        if t == "" or t.starts_with("//") {
+            continue;
+        }
+        let about = doc;
+        doc = "";
+        if group != "" and t.starts_with("}") {
+            group = "";
+            continue;
+        }
+        if group == "" and ind == 0 and t.starts_with("struct ") {
+            let name = ident_at(cs, skip_space(cs, 7));
+            if name != "" and t.contains("{") and not t.contains("}") {
+                group = name;
+            }
+            continue;
+        }
+        let i = ind;
+        let ty = "";
+        let label = ident_at(cs, i);
+        if group != "" {
+            if label == "" {
+                continue;
+            }
+            i = skip_space(cs, i + label.chars().len());
+            if i >= cs.len() or cs[i] != ":" {
+                continue;
+            }
+            let eq = i + 1;
+            while eq < cs.len() and cs[eq] != "=" {
+                eq = eq + 1;
+            }
+            if eq >= cs.len() {
+                continue;
+            }
+            ty = cs.slice(i + 1, eq).join("").trim();
+            i = skip_space(cs, eq + 1);
+        } else {
+            if ind != 0 {
+                continue;
+            }
+            let word = ident_at(cs, 0);
+            if word != "let" and word != "const" {
+                continue;
+            }
+            i = skip_space(cs, word.chars().len());
+            label = ident_at(cs, i);
+            if label == "" {
+                continue;
+            }
+            i = skip_space(cs, i + label.chars().len());
+            if i < cs.len() and cs[i] == ":" {
+                let eq = i + 1;
+                while eq < cs.len() and cs[eq] != "=" {
+                    eq = eq + 1;
+                }
+                ty = cs.slice(i + 1, eq).join("").trim();
+                i = eq;
+            }
+            if i >= cs.len() or cs[i] != "=" {
+                continue;
+            }
+            if i + 1 < cs.len() and cs[i + 1] == "=" {
+                continue;
+            }
+            i = skip_space(cs, i + 1);
+        }
+        let lit = lit_at(cs, i, enums);
+        if not lit.ok {
+            continue;
+        }
+        let tail = tail_of(cs.slice(lit.end, cs.len()).join(""));
+        if not tail.ok {
+            continue;
+        }
+        let path = if group == "" { label } else { group + "." + label };
+        let n = (seen.get(path) ?? 0) + 1;
+        seen[path] = n;
+        let id = if n == 1 { path } else { path + f"#{n}" };
+        out.push(site_of(id, if group == "" { "values" } else { group }, label, ty, lit, tail, enums, base + i, line_no, about));
+    }
+    out
+}
+
+/// The site `id` names in `src` as it is now; null when it is gone.
+// r[impl tweak.site.resolve]
+fn resolve_site(src: str, id: str) -> ValueSite? @scans {
+    for s in scan_sites(src) {
+        if s.id == id {
+            return s;
+        }
+    }
+    null
+}
+
+/// Ids close to one that no longer resolves: the sites with the same
+/// last segment. A panel or an agent offers them.
+fn nearest_ids(src: str, id: str) -> [str] {
+    let parts = id.split(".");
+    let want = parts[parts.len() - 1];
+    let out: [str] = [];
+    for s in scan_sites(src) {
+        if s.label == want and s.id != id and out.len() < 5 {
+            out.push(s.id);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- splices
+
+/// Replace the code points `start..end` of a text with `text`.
+// r[impl tweak.splice]
+struct Splice {
+    start: int,
+    end: int,
+    text: str,
+}
+
+/// The answer of a splice or a write: the new text, or why not.
+struct Spliced {
+    ok: bool,
+    text: str,
+    why: str,
+}
+
+/// Splices in order from the end of the text: by start, then by end.
+fn sort_from_end(xs: [Splice]) -> [Splice] {
+    let out: [Splice] = [];
+    for s in xs {
+        let at = 0;
+        while at < out.len() and (out[at].start > s.start or (out[at].start == s.start and out[at].end >= s.end)) {
+            at = at + 1;
+        }
+        out = [out.slice(0, at), [s], out.slice(at, out.len())].flatten();
+    }
+    out
+}
+
+/// Splices sorted from the end with copies merged. Two that overlap are
+/// refused, so a set of splices applies in one pass and none moves
+/// another.
+fn normalize_splices(xs: [Splice]) -> [Splice]? {
+    let sorted = sort_from_end(xs);
+    let out: [Splice] = [];
+    for s in sorted {
+        if out.len() > 0 {
+            let prev = out[out.len() - 1];
+            if prev.start == s.start and prev.end == s.end and prev.text == s.text {
+                continue;
+            }
+            if s.end > prev.start or (s.start == prev.start and s.end == prev.end) {
+                return null;
+            }
+        }
+        out.push(s);
+    }
+    out
+}
+
+/// `src` with the splices applied.
+fn apply_splices(src: str, xs: [Splice]) -> Spliced {
+    let norm = normalize_splices(xs);
+    if norm == null {
+        return Spliced { ok = false, text = src, why = "overlapping edits" };
+    }
+    let cs = src.chars();
+    let out = cs;
+    for s in norm ?? [] {
+        if s.start < 0 or s.start > s.end or s.end > cs.len() {
+            return Spliced { ok = false, text = src, why = f"edit {s.start}..{s.end} is outside the text" };
+        }
+        out = [out.slice(0, s.start), s.text.chars(), out.slice(s.end, out.len())].flatten();
+    }
+    Spliced { ok = true, text = out.join(""), why = "" }
+}
+
+/// The one splice that turns `a` into `b`: the common start and end are
+/// kept, and only the middle is replaced.
+fn splice_between(a: str, b: str) -> Splice {
+    let x = a.chars();
+    let y = b.chars();
+    let pre = 0;
+    while pre < x.len() and pre < y.len() and x[pre] == y[pre] {
+        pre = pre + 1;
+    }
+    let suf = 0;
+    while suf < x.len() - pre and suf < y.len() - pre and x[x.len() - 1 - suf] == y[y.len() - 1 - suf] {
+        suf = suf + 1;
+    }
+    Splice { start = pre, end = x.len() - suf, text = y.slice(pre, y.len() - suf).join("") }
+}
+
+fn splice_is_noop(src: str, s: Splice) -> bool {
+    src.chars().slice(s.start, s.end).join("") == s.text
+}
+
+/// The UTF-16 offset of code point `cp` in `src`. The browser editor
+/// counts in UTF-16 units; this kit counts code points.
+fn utf16_offset(src: str, cp: int) -> int {
+    let n = 0;
+    let i = 0;
+    for c in src.chars() {
+        if i >= cp {
+            break;
+        }
+        let code = c.ord();
+        n = n + if code != null and (code ?? 0) >= 65536 { 2 } else { 1 };
+        i = i + 1;
+    }
+    n
+}
+
+/// The code point at UTF-16 offset `u16` of `src`: the inverse of
+/// `utf16_offset`, for a position the browser editor gives.
+fn cp_offset(src: str, u16: int) -> int {
+    let n = 0;
+    let i = 0;
+    for c in src.chars() {
+        if n >= u16 {
+            break;
+        }
+        let code = c.ord();
+        n = n + if code != null and (code ?? 0) >= 65536 { 2 } else { 1 };
+        i = i + 1;
+    }
+    i
+}
+
+/// The site whose literal holds code point `cp`, ends included.
+fn site_at(sites: [ValueSite], cp: int) -> ValueSite? {
+    for s in sites {
+        if cp >= s.span.start and cp <= s.span.end {
+            return s;
+        }
+    }
+    null
+}
+
+// ---------------------------------------------------------------- writing values
+
+fn escape_words(v: str) -> str {
+    "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"").replace(NL, "\\n").replace("\t", "\\t") + "\""
+}
+
+/// The words of a string literal: the quotes off, the escapes read.
+fn words_value(lit: str) -> str {
+    let cs = lit.chars();
+    if cs.len() < 2 or cs[0] != "\"" or cs[cs.len() - 1] != "\"" {
+        return lit;
+    }
+    let out = "";
+    let i = 1;
+    while i < cs.len() - 1 {
+        let c = cs[i];
+        if c == "\\" and i + 1 < cs.len() - 1 {
+            let n = cs[i + 1];
+            out = out + if n == "n" { NL } else if n == "t" { "\t" } else { n };
+            i = i + 2;
+            continue;
+        }
+        out = out + c;
+        i = i + 1;
+    }
+    out
+}
+
+/// A colour as a site writes it: `#rgb` grows to `#rrggbb`, and hex is
+/// lower case. Null when `v` is not a colour.
+fn color_text(v: str) -> str? {
+    let t = v.trim().to_lower();
+    let h = if t.starts_with("#") { t } else { "#" + t };
+    if not is_color_text(h) {
+        return null;
+    }
+    let cs = h.chars();
+    if cs.len() == 4 {
+        return "#" + cs[1] + cs[1] + cs[2] + cs[2] + cs[3] + cs[3];
+    }
+    h
+}
+
+fn hex_digit(c: str) -> int {
+    let i = 0;
+    for d in "0123456789abcdef".chars() {
+        if d == c.to_lower() {
+            return i;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+/// The red, green and blue of a colour, 0 to 255.
+fn color_rgb(v: str) -> [int] {
+    let h = color_text(v) ?? "#000000";
+    let cs = h.chars();
+    [hex_digit(cs[1]) * 16 + hex_digit(cs[2]), hex_digit(cs[3]) * 16 + hex_digit(cs[4]), hex_digit(cs[5]) * 16 + hex_digit(cs[6])]
+}
+
+fn hex2(n: int) -> str {
+    let d = "0123456789abcdef".chars();
+    let v = if n < 0 { 0 } else if n > 255 { 255 } else { n };
+    d[v ~/ 16] + d[v mod 16]
+}
+
+fn rgb_text(r: int, g: int, b: int) -> str {
+    "#" + hex2(r) + hex2(g) + hex2(b)
+}
+
+/// The literal a site writes for `entry`, or why it cannot.
+// r[impl tweak.site.write]
+fn literal_for(s: ValueSite, entry: str) -> Spliced {
+    if s.kind == ValueKind::Number {
+        let now = site_number(s) ?? 0.0;
+        let v = parse_entry(entry, now, s.unit);
+        if v == null {
+            return Spliced { ok = false, text = "", why = "`" + entry + "` is not a number in " + (if s.unit == "" { "plain numbers" } else { s.unit }) };
+        }
+        let pair = number_parts(s.text) ?? ("0", "");
+        let clamped = range_clamp(s.range, v ?? now);
+        let places = if s.ty == "int" { 0 } else { decimals_of(pair.0) };
+        return Spliced { ok = true, text = number_text(clamped, places, s.unit), why = "" };
+    }
+    if s.kind == ValueKind::Color {
+        let c = color_text(entry);
+        return match c {
+            hex? => Spliced { ok = true, text = "\"" + hex + "\"", why = "" },
+            null => Spliced { ok = false, text = "", why = "`" + entry + "` is not a colour such as #ff5a36" },
+        };
+    }
+    if s.kind == ValueKind::Choice or s.kind == ValueKind::Curve {
+        let want = variant_of(entry.trim());
+        for c in s.choices {
+            if c == want {
+                return Spliced { ok = true, text = s.enum_name + "::" + c, why = "" };
+            }
+        }
+        return Spliced { ok = false, text = "", why = "`" + entry + "` is not one of " + s.choices.join(", ") };
+    }
+    if s.kind == ValueKind::Bool {
+        let b = entry.trim().to_lower();
+        if b == "toggle" {
+            return Spliced { ok = true, text = if s.text == "true" { "false" } else { "true" }, why = "" };
+        }
+        if b == "true" or b == "false" {
+            return Spliced { ok = true, text = b, why = "" };
+        }
+        return Spliced { ok = false, text = "", why = "`" + entry + "` is not true, false or toggle" };
+    }
+    Spliced { ok = true, text = escape_words(entry), why = "" }
+}
+
+/// The splice that writes `entry` at site `s`: exactly the literal's
+/// code points, so the rest of the source keeps every byte.
+fn site_splice(s: ValueSite, entry: str) -> Splice? {
+    let lit = literal_for(s, entry);
+    if not lit.ok {
+        return null;
+    }
+    Splice { start = s.span.start, end = s.span.end, text = lit.text }
+}
+
+/// Writes `entry` at the site `id` resolves to in `src`.
+fn write_value(src: str, id: str, entry: str) -> Spliced {
+    let site = resolve_site(src, id);
+    if site == null {
+        let near = nearest_ids(src, id);
+        return Spliced { ok = false, text = src, why = "no site `" + id + "`" + (if near.len() > 0 { "; near: " + near.join(", ") } else { "" }) };
+    }
+    let s = site ?? scan_sites("")[0];
+    let lit = literal_for(s, entry);
+    if not lit.ok {
+        return Spliced { ok = false, text = src, why = lit.why };
+    }
+    apply_splices(src, [Splice { start = s.span.start, end = s.span.end, text = lit.text }])
+}
+
+/// The next choice of a choice or curve site, `by` places on, wrapping.
+fn next_choice(s: ValueSite, by: int) -> str {
+    let n = s.choices.len();
+    if n == 0 {
+        return variant_of(s.text);
+    }
+    let now = variant_of(s.text);
+    let at = 0;
+    let i = 0;
+    for c in s.choices {
+        if c == now {
+            at = i;
+        }
+        i = i + 1;
+    }
+    s.choices[(at + by).wrap(n)]
+}
+
+// ---------------------------------------------------------------- scrub
+
+/// How many pixels of pointer travel make one step of a scrub.
+const SCRUB_PX: float = 4.0;
+
+/// The steps a scrub of (`dx`, `dy`) pixels moves: right and up add.
+/// `fine` (Shift) moves a tenth as far.
+fn scrub_steps(dx: float, dy: float, fine: bool) -> float {
+    let raw = (dx - dy) / SCRUB_PX;
+    let s = if fine { raw / 10.0 } else { raw };
+    if s < 0.0 { 0.0 - (0.0 - s).floor() } else { s.floor() }
+}
+
+/// A number literal scrubbed `steps` steps. It keeps its unit and the
+/// decimals as written, and a number of 100 or more moves by ones, as
+/// in Makepad. The hard limits clamp it.
+// r[impl tweak.scrub]
+fn scrub_text(s: ValueSite, steps: float) -> str {
+    let pair = number_parts(s.text) ?? ("0", "");
+    let base: float = pair.0.to_float() ?? 0.0;
+    let places = if s.ty == "int" { 0 } else { decimals_of(pair.0) };
+    let unit_step = if s.step > 0.0 { s.step } else { step_of(places, s.ty) };
+    let step = if (base >= 100.0 or base <= -100.0) and unit_step < 1.0 { 1.0 } else { unit_step };
+    let v = range_clamp(s.range, base + steps * step);
+    number_text(v, places, s.unit)
+}
+
+// ---------------------------------------------------------------- curves
+
+/// The ease a variant name draws, 0 to 1 at `t` from 0 to 1. Known:
+/// linear, in, out, in-out and back (out-back); others draw linear.
+// r[impl tweak.curve]
+fn ease_at(variant: str, t: float) -> float {
+    let n = variant.to_lower().replace("_", "").replace("ease", "");
+    let x = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t };
+    if n == "in" {
+        return x * x * x;
+    }
+    if n == "out" {
+        let u = 1.0 - x;
+        return 1.0 - u * u * u;
+    }
+    if n == "inout" {
+        if x < 0.5 {
+            return 4.0 * x * x * x;
+        }
+        let u = -2.0 * x + 2.0;
+        return 1.0 - u * u * u / 2.0;
+    }
+    if n == "back" or n == "outback" {
+        let c1 = 1.70158;
+        let c3 = c1 + 1.0;
+        let u = x - 1.0;
+        return 1.0 + c3 * u * u * u + c1 * u * u;
+    }
+    x
+}
+
+/// The ease as an SVG path in a `w` by `h` box, y down, `n` segments.
+fn ease_path(variant: str, w: float, h: float, n: int) -> str {
+    let parts: [str] = [];
+    let i = 0;
+    while i <= n {
+        let t = i.to_float() / n.to_float();
+        let y = h - ease_at(variant, t) * h;
+        parts.push((if i == 0 { "M" } else { "L" }) + fixed(t * w, 1) + "," + fixed(y, 1));
+        i = i + 1;
+    }
+    parts.join(" ")
+}
+
+// ---------------------------------------------------------------- edits and the sink
+
+/// What a control, a handle or an agent sends: one value for one site.
+/// Edits with the same `gesture` fold into one undo step. `done: false`
+/// is live: it shows but does not commit. `done: true` commits.
+// r[impl tweak.edit]
+struct Edit {
+    site: str,
+    value: str,
+    gesture: int,
+    done: bool,
+}
+
+/// One undo step: the splice forward and the splice back.
+struct UndoStep {
+    gesture: int,
+    sites: [str],
+    forward: Splice,
+    back: Splice,
+}
+
+/// The gesture in progress.
+struct Gesture {
+    id: int,
+    /// The text when the gesture began. Escape returns to it, and the
+    /// commit is one splice from it.
+    base: str,
+    sites: [str],
+    /// The literal the gesture wrote last.
+    last: str,
+    steps: int,
+}
+
+/// One entry of the edit log, in order.
+struct LogEntry {
+    gesture: int,
+    site: str,
+    old: str,
+    new: str,
+    done: bool,
+}
+
+/// A source that takes edits, with its undo history.
+// r[impl tweak.sink]
+struct Sink {
+    /// The text as shown, live steps included.
+    text: str,
+    /// The text as committed: what a save writes and an undo starts from.
+    saved: str,
+    undo: [UndoStep],
+    redo: [UndoStep],
+    open: Gesture?,
+    /// The gestures that ended, newest last (the last 64).
+    closed: [int],
+    /// Live steps shown.
+    previews: int,
+    commits: int,
+    log: [LogEntry],
+}
+
+fn sink_new(text: str) -> Sink {
+    Sink { text = text, saved = text, undo = [], redo = [], open = null, closed = [], previews = 0, commits = 0, log = [] }
+}
+
+/// The answer of one edit.
+struct SinkStep {
+    ok: bool,
+    sink: Sink,
+    why: str,
+    /// The splice this step made to the shown text.
+    splice: Splice,
+    /// The site's literal after the step.
+    value: str,
+    /// Whether this step committed an undo step.
+    committed: bool,
+}
+
+fn no_splice() -> Splice {
+    Splice { start = 0, end = 0, text = "" }
+}
+
+fn with_closed(closed: [int], id: int) -> [int] {
+    let out = [closed, [id]].flatten();
+    if out.len() > 64 {
+        return out.slice(out.len() - 64, out.len());
+    }
+    out
+}
+
+fn is_closed(s: Sink, id: int) -> bool {
+    s.closed.contains(id)
+}
+
+/// Commits the open gesture as one undo step: one splice from the text at
+/// its start to the text now. A gesture that changed nothing adds no step.
+fn sink_commit(s: Sink) -> Sink {
+    match s.open {
+        g? => {
+            let closed = with_closed(s.closed, g.id);
+            if g.base == s.text {
+                return Sink { open = null, closed = closed, ..s };
+            }
+            let step = UndoStep { gesture = g.id, sites = g.sites, forward = splice_between(g.base, s.text), back = splice_between(s.text, g.base) };
+            Sink { saved = s.text, undo = [s.undo, [step]].flatten(), redo = [], open = null, closed = closed, commits = s.commits + 1, ..s }
+        }
+        null => s,
+    }
+}
+
+/// Ends the open gesture with no step: the text returns to where the
+/// gesture began.
+// r[impl tweak.sink.cancel]
+fn sink_cancel(s: Sink) -> Sink {
+    match s.open {
+        g? => Sink { text = g.base, open = null, closed = with_closed(s.closed, g.id), ..s },
+        null => s,
+    }
+}
+
+fn refuse(s: Sink, why: str) -> SinkStep {
+    SinkStep { ok = false, sink = s, why = why, splice = no_splice(), value = "", committed = false }
+}
+
+/// Takes one edit. A live step changes the shown text and nothing else.
+/// The step with `done` commits the whole gesture as one undo step. A new
+/// gesture commits the one still open first. A gesture that ended takes
+/// no more steps, so a late or repeated `done` cannot add a second step.
+// r[impl tweak.sink.gesture]
+fn sink_edit(s0: Sink, e: Edit) -> SinkStep @scans {
+    if is_closed(s0, e.gesture) {
+        return refuse(s0, f"gesture {e.gesture} has ended; start a new gesture");
+    }
+    let s = s0;
+    let open_id = match s.open {
+        g? => g.id,
+        null => -1,
+    };
+    if open_id != -1 and open_id != e.gesture {
+        s = sink_commit(s);
+    }
+    let site = resolve_site(s.text, e.site);
+    if site == null {
+        let near = nearest_ids(s.text, e.site);
+        return refuse(s, "no site `" + e.site + "`" + (if near.len() > 0 { "; near: " + near.join(", ") } else { "" }));
+    }
+    let at = site ?? scan_sites("")[0];
+    let lit = literal_for(at, e.value);
+    if not lit.ok {
+        return refuse(s, lit.why);
+    }
+    let g = s.open ?? Gesture { id = e.gesture, base = s.text, sites = [], last = at.text, steps = 0 };
+    let sites = if g.sites.contains(e.site) { g.sites } else { [g.sites, [e.site]].flatten() };
+    // A live step that writes what is already written shows nothing new.
+    if lit.text == at.text and not e.done {
+        return SinkStep { ok = true, sink = Sink { open = Gesture { sites = sites, ..g }, ..s }, why = "", splice = no_splice(), value = at.text, committed = false };
+    }
+    let sp = Splice { start = at.span.start, end = at.span.end, text = lit.text };
+    let next = apply_splices(s.text, [sp]);
+    let entry = LogEntry { gesture = e.gesture, site = e.site, old = at.text, new = lit.text, done = e.done };
+    let live = Sink { text = next.text, open = Gesture { sites = sites, last = lit.text, steps = g.steps + 1, ..g }, previews = s.previews + (if e.done { 0 } else { 1 }), log = [s.log, [entry]].flatten(), ..s };
+    if not e.done {
+        return SinkStep { ok = true, sink = live, why = "", splice = sp, value = lit.text, committed = false };
+    }
+    let done = sink_commit(live);
+    SinkStep { ok = true, sink = done, why = "", splice = sp, value = lit.text, committed = done.commits > s.commits }
+}
+
+/// Steps back one committed gesture. An open gesture is cancelled first.
+fn sink_undo(s0: Sink) -> Sink {
+    let s = sink_cancel(s0);
+    if s.undo.len() == 0 {
+        return s;
+    }
+    let step = s.undo[s.undo.len() - 1];
+    let back = apply_splices(s.text, [step.back]);
+    Sink { text = back.text, saved = back.text, undo = s.undo.slice(0, s.undo.len() - 1), redo = [s.redo, [step]].flatten(), ..s }
+}
+
+/// Steps forward one undone gesture.
+fn sink_redo(s0: Sink) -> Sink {
+    let s = sink_cancel(s0);
+    if s.redo.len() == 0 {
+        return s;
+    }
+    let step = s.redo[s.redo.len() - 1];
+    let fwd = apply_splices(s.text, [step.forward]);
+    Sink { text = fwd.text, saved = fwd.text, undo = [s.undo, [step]].flatten(), redo = s.redo.slice(0, s.redo.len() - 1), ..s }
+}
+
+fn sink_undo_count(s: Sink) -> int {
+    s.undo.len()
+}
+
+fn sink_open_id(s: Sink) -> int {
+    match s.open {
+        g? => g.id,
+        null => -1,
+    }
+}
+
+/// A new gesture id for this sink, after any id it has seen.
+fn sink_next_gesture(s: Sink) -> int {
+    let top = sink_open_id(s);
+    for id in s.closed {
+        if id > top {
+            top = id;
+        }
+    }
+    top + 1
+}
+
+// ---------------------------------------------------------------- tweak diff and final
+
+/// One value that differs from the baseline.
+// r[impl tweak.diff]
+struct TweakChange {
+    id: str,
+    kind: ValueKind,
+    unit: str,
+    old: str,
+    new: str,
+}
+
+/// The values of `live` that differ from `baseline`, by site id, in the
+/// order of `live`. A site that left has `new` empty; a new site has
+/// `old` empty. A value changed and changed back is not listed.
+fn tweak_diff(baseline: str, live: str) -> [TweakChange] {
+    let before = scan_sites(baseline);
+    let after = scan_sites(live);
+    let out: [TweakChange] = [];
+    let olds: {str} = dict::new();
+    for b in before {
+        olds[b.id] = b.text;
+    }
+    let seen: {bool} = dict::new();
+    for a in after {
+        seen[a.id] = true;
+        let old = olds.get(a.id) ?? "";
+        if old != a.text {
+            out.push(TweakChange { id = a.id, kind = a.kind, unit = a.unit, old = old, new = a.text });
+        }
+    }
+    for b in before {
+        if not (seen.get(b.id) ?? false) {
+            out.push(TweakChange { id = b.id, kind = b.kind, unit = b.unit, old = b.text, new = "" });
+        }
+    }
+    out
+}
+
+/// The edit log coalesced: for each site its first old and its last new
+/// value, in the order each site was first touched. Churn collapses, and
+/// a value set back to where it was drops out.
+fn coalesce_log(log: [LogEntry]) -> [LogEntry] {
+    let order: [str] = [];
+    let first: {str} = dict::new();
+    let last: {str} = dict::new();
+    let gesture: {int} = dict::new();
+    let done: {bool} = dict::new();
+    for e in log {
+        if not order.contains(e.site) {
+            order.push(e.site);
+            first[e.site] = e.old;
+        }
+        last[e.site] = e.new;
+        gesture[e.site] = e.gesture;
+        done[e.site] = e.done;
+    }
+    let out: [LogEntry] = [];
+    for id in order {
+        let was = first.get(id) ?? "";
+        let now = last.get(id) ?? "";
+        if was != now {
+            out.push(LogEntry { gesture = gesture.get(id) ?? 0, site = id, old = was, new = now, done = done.get(id) ?? false });
+        }
+    }
+    out
+}
+
+fn change_line(c: TweakChange) -> str {
+    let was = if c.old == "" { "(none)" } else { c.old };
+    let now = if c.new == "" { "(gone)" } else { c.new };
+    c.id + ": " + was + " -> " + now
+}
+
+fn log_line(e: LogEntry) -> str {
+    e.site + ": " + e.old + " -> " + e.new + (if e.done { "" } else { " (live)" })
+}
+
+/// `tweak_final`: the open gesture committed or reverted, and the values
+/// that differ from the baseline after that.
+struct Final {
+    sink: Sink,
+    action: str,
+    changes: [TweakChange],
+}
+
+// r[impl tweak.final]
+fn tweak_final(s: Sink, baseline: str, action: str) -> Final {
+    let next = if action == "revert" { sink_cancel(s) } else { sink_commit(s) };
+    Final { sink = next, action = if action == "revert" { "revert" } else { "commit" }, changes = tweak_diff(baseline, next.text) }
+}
+
+// ---------------------------------------------------------------- handles
+
+/// A point or a direction in the page or world frame.
+struct V3 {
+    x: float,
+    y: float,
+    z: float,
+}
+
+fn v3(x: float, y: float, z: float) -> V3 {
+    V3 { x = x, y = y, z = z }
+}
+
+fn v_add(a: V3, b: V3) -> V3 {
+    v3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn v_sub(a: V3, b: V3) -> V3 {
+    v3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn v_mul(a: V3, k: float) -> V3 {
+    v3(a.x * k, a.y * k, a.z * k)
+}
+
+fn v_dot(a: V3, b: V3) -> float {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn v_cross(a: V3, b: V3) -> V3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+fn v_len(a: V3) -> float {
+    v_dot(a, a).sqrt()
+}
+
+fn v_unit(a: V3) -> V3 {
+    let l = v_len(a);
+    if l > 0.000000000001 { v_mul(a, 1.0 / l) } else { v3(0.0, 0.0, 1.0) }
+}
+
+fn v_zero(a: V3) -> bool {
+    a.x == 0.0 and a.y == 0.0 and a.z == 0.0
+}
+
+/// A handle's geometry. `rate` is how far the handle moves (or how many
+/// degrees it turns) for one unit of its value, so a drag maps back to a
+/// value whatever math sits between the value and the drawing. A 2D
+/// handle is a 3D handle with z = 0 and axis (0, 0, 1).
+// r[impl tweak.anchor]
+enum Anchor {
+    /// An arrow at `to`, pointing away from `from`: it slides on that line.
+    Linear { from: V3, to: V3, rate: float },
+    /// A ring of `radius` about `axis` through `center`.
+    Radius { center: V3, axis: V3, radius: float, rate: float },
+    /// An arc about `axis` through `center`, from direction `from` (0
+    /// degrees) to `angle` degrees, right-handed about `axis`.
+    Angle { center: V3, axis: V3, from: V3, radius: float, angle: float, rate: float },
+    /// A point at `at`; `axes[i]` is the move for one unit of coordinate i.
+    Point { at: V3, axes: [V3] },
+}
+
+/// A pointer: a ray from the eye (desktop) or a hand point (`dir` zero).
+struct DragPointer {
+    origin: V3,
+    dir: V3,
+}
+
+fn pointer_ray(origin: V3, dir: V3) -> DragPointer {
+    DragPointer { origin = origin, dir = v_unit(dir) }
+}
+
+fn pointer_at(at: V3) -> DragPointer {
+    DragPointer { origin = at, dir = v3(0.0, 0.0, 0.0) }
+}
+
+/// Which part of a handle a drag holds: a point of a profile.
+struct Grip {
+    point: int,
+}
+
+/// The parameter along the line `p + t * d` nearest the pointer.
+fn pointer_along(ptr: DragPointer, p: V3, d0: V3) -> float? {
+    let d = v_unit(d0);
+    if v_zero(ptr.dir) {
+        return v_dot(v_sub(ptr.origin, p), d);
+    }
+    let w = v_sub(p, ptr.origin);
+    let a = v_dot(d, d);
+    let b = v_dot(d, ptr.dir);
+    let c = v_dot(ptr.dir, ptr.dir);
+    let e = v_dot(d, w);
+    let f = v_dot(ptr.dir, w);
+    let den = a * c - b * b;
+    if den < 0.000000001 and den > -0.000000001 {
+        return null;
+    }
+    (b * f - c * e) / den
+}
+
+/// Where the pointer meets the plane through `p` with normal `n`. A hand
+/// point projects onto the plane.
+fn pointer_on_plane(ptr: DragPointer, p: V3, n0: V3) -> V3? {
+    let n = v_unit(n0);
+    if v_zero(ptr.dir) {
+        return v_sub(ptr.origin, v_mul(n, v_dot(v_sub(ptr.origin, p), n)));
+    }
+    let den = v_dot(ptr.dir, n);
+    if den < 0.000001 and den > -0.000001 {
+        return null;
+    }
+    let t = v_dot(v_sub(p, ptr.origin), n) / den;
+    if t <= 0.0 {
+        return null;
+    }
+    v_add(ptr.origin, v_mul(ptr.dir, t))
+}
+
+fn degrees_of(y: float, x: float) -> float {
+    let r = y.atan2(x);
+    r / 1.0rad * 57.29577951308232
+}
+
+/// The number a drag of a number handle gives with the pointer at `ptr`,
+/// from the handle as drawn for value `now`. Unsnapped. Null when the
+/// pointer runs parallel to the drag or the handle does not move.
+// r[impl tweak.anchor.drag]
+fn drag_number(h: Anchor, now: float, ptr: DragPointer) -> float? {
+    match h {
+        Anchor::Linear { from, to, rate } => {
+            if rate < 0.000000000001 and rate > -0.000000000001 {
+                return null;
+            }
+            let d = v_sub(to, from);
+            let dir = if v_len(d) > 0.000000001 { d } else { v3(0.0, 0.0, 1.0) };
+            let s = pointer_along(ptr, to, dir);
+            match s {
+                v? => now + v / rate,
+                null => null,
+            }
+        }
+        Anchor::Radius { center, axis, radius, rate } => {
+            if rate < 0.000000000001 and rate > -0.000000000001 {
+                return null;
+            }
+            let hit = pointer_on_plane(ptr, center, axis);
+            match hit {
+                p? => now + (v_len(v_sub(p, center)) - radius) / rate,
+                null => null,
+            }
+        }
+        Anchor::Angle { center, axis, from, angle, rate, .. } => {
+            if rate < 0.000000000001 and rate > -0.000000000001 {
+                return null;
+            }
+            let hit = pointer_on_plane(ptr, center, axis);
+            match hit {
+                p? => {
+                    let d = v_sub(p, center);
+                    if v_len(d) < 0.000000001 {
+                        return null;
+                    }
+                    let x = v_unit(from);
+                    let y = v_cross(v_unit(axis), x);
+                    let delta = degrees_of(v_dot(d, y), v_dot(d, x)) - angle;
+                    while delta > 180.0 {
+                        delta = delta - 360.0;
+                    }
+                    while delta < -180.0 {
+                        delta = delta + 360.0;
+                    }
+                    now + delta / rate
+                }
+                null => null,
+            }
+        }
+        _ => null,
+    }
+}
+
+/// The coordinates a drag of a point handle gives: one axis slides on its
+/// line; two or more move in the plane of the first two axes.
+fn drag_point(h: Anchor, now: [float], ptr: DragPointer) -> [float]? {
+    match h {
+        Anchor::Point { at, axes } => {
+            if axes.len() == 0 {
+                return null;
+            }
+            let out = now.slice(0, now.len());
+            if axes.len() == 1 {
+                let s = pointer_along(ptr, at, axes[0]);
+                return match s {
+                    v? => {
+                        let l = v_len(axes[0]);
+                        [[out[0] + v / (if l > 0.000000000001 { l } else { 0.000000000001 })], out.slice(1, out.len())].flatten()
+                    }
+                    null => null,
+                };
+            }
+            let u = axes[0];
+            let w = axes[1];
+            let hit = pointer_on_plane(ptr, at, v_cross(u, w));
+            match hit {
+                p? => {
+                    let d = v_sub(p, at);
+                    let uu = v_dot(u, u);
+                    let uw = v_dot(u, w);
+                    let ww = v_dot(w, w);
+                    let du = v_dot(d, u);
+                    let dw = v_dot(d, w);
+                    let det = uu * ww - uw * uw;
+                    if det < 0.000000000001 and det > -0.000000000001 {
+                        return null;
+                    }
+                    let a = (du * ww - dw * uw) / det;
+                    let b = (dw * uu - du * uw) / det;
+                    [[out[0] + a, out[1] + b], out.slice(2, out.len())].flatten()
+                }
+                null => null,
+            }
+        }
+        _ => null,
+    }
+}
+
+/// Where a handle is held: the arrow tip, the ring point on the +x side
+/// of its plane, the arc end, the point.
+fn grip_point(h: Anchor, _grip: Grip) -> V3 {
+    match h {
+        Anchor::Linear { to, .. } => to,
+        Anchor::Radius { center, axis, radius, .. } => {
+            let a = v_unit(axis);
+            let side = v_sub(v3(1.0, 0.0, 0.0), v_mul(a, a.x));
+            let dir = if v_len(side) > 0.000001 { v_unit(side) } else { v3(0.0, 1.0, 0.0) };
+            v_add(center, v_mul(dir, radius))
+        }
+        Anchor::Angle { center, axis, from, radius, angle, .. } => {
+            let x = v_unit(from);
+            let y = v_cross(v_unit(axis), x);
+            let r = angle / 57.29577951308232;
+            let c = r.cos();
+            let s = r.sin();
+            v_add(center, v_mul(v_add(v_mul(x, c), v_mul(y, s)), radius))
+        }
+        Anchor::Point { at, .. } => at,
+    }
+}
+
+/// The round increment a drag snaps to: whole units from 10, halves from
+/// 2, tenths below; 15 degrees (5 under 30) for `deg`; 5 for `%`. `fine`
+/// drops to the site's own step.
+fn snap_step(unit: str, step: float, value: float, fine: bool) -> float {
+    if fine {
+        return if step > 0.000001 { step } else { 0.000001 };
+    }
+    let mag = if value < 0.0 { 0.0 - value } else { value };
+    if unit == "deg" {
+        return if mag < 30.0 { 5.0 } else { 15.0 };
+    }
+    if unit == "%" {
+        return 5.0;
+    }
+    if mag >= 10.0 { 1.0 } else if mag >= 2.0 { 0.5 } else { 0.1 }
+}
+
+fn snap(value: float, inc: float) -> float {
+    if inc <= 0.0 {
+        return value;
+    }
+    (value / inc).round() * inc
+}
+
+/// The snap points a value passes from `a` to `b` (for ticks you feel).
+fn ticks_between(a: float, b: float, inc: float) -> int {
+    if inc <= 0.0 {
+        return 0;
+    }
+    let d = (a / inc).floor() - (b / inc).floor();
+    (if d < 0.0 { 0.0 - d } else { d }).to_int()
+}
+
+// ---------------------------------------------------------------- checks
+
+// Kinds read back from their names; the Rust bridge holds the same list.
+// r[verify tweak.site.kind]
+check kinds_round_trip()
+check kind_from_short("colour") == ValueKind::Color
+check kind_from_short("spaceship") == null
+check TWEAK_OPS.len() == 4
+
+// Numbers print the same in the VM and in the browser.
+check fixed(12.5, 2) == "12.50"
+check fixed(-0.004, 2) == "0.00"
+check fixed(2.0, 0) == "2"
+check number_parts("12.5px") == ("12.5", "px")
+check number_parts("80%") == ("80", "%")
+check number_parts("px") == null
+check parse_entry("0.5s", 200.0, "ms") == 500.0
+check parse_entry("90deg", 200.0, "ms") == null
+check parse_entry("+2", 10.0, "px") == 12.0
