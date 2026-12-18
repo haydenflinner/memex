@@ -256,9 +256,44 @@ fn norm_powers(raw: &str) -> Result<String, KeycardError> {
     Ok(out.join(","))
 }
 
+/// Signed as one effect so legacy grants remain byte identical.
+// r[impl x402.cap]
+pub struct Pay<'a> {
+    pub limit: u64,
+    pub total: u64,
+    pub networks: Vec<&'a str>,
+    pub assets: Vec<&'a str>,
+}
+
+impl<'a> Pay<'a> {
+    pub fn read(fx: &'a str) -> Option<Self> {
+        let mut entries = fx.split(',').filter(|p| p.starts_with("pay/"));
+        let fields = entries.next()?.split('/').collect::<Vec<_>>();
+        let [_, limit, total, nets, assets] = fields.as_slice() else { return None };
+        let decimal = |s: &str| {
+            let n = s.parse::<u64>().ok()?;
+            (n > 0 && s.len() <= 15 && n.to_string() == s).then_some(n)
+        };
+        let p = Self { limit: decimal(limit)?, total: decimal(total)?,
+            networks: nets.split('|').collect(), assets: assets.split('|').collect() };
+        if entries.next().is_some() || p.limit > p.total
+            || p.networks.iter().any(|n| n.strip_prefix("eip155:").and_then(decimal).is_none())
+            || p.assets.iter().any(|a| a.len() != 42 || !a.starts_with("0x")
+                || !a[2..].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        { return None }
+        Some(p)
+    }
+
+    fn covers(&self, other: &Pay<'_>) -> bool {
+        self.limit >= other.limit && self.total >= other.total
+            && other.networks.iter().all(|n| self.networks.contains(n))
+            && other.assets.iter().all(|a| self.assets.contains(a))
+    }
+}
+
 fn norm_fx(raw: &str) -> Result<String, KeycardError> {
     let ps = list(raw);
-    if let Some(p) = ps.iter().find(|p| !matches!(**p, "pure" | "net" | "inference")) {
+    if let Some(p) = ps.iter().find(|p| !p.starts_with("pay/") && !matches!(**p, "pure" | "net" | "inference")) {
         return err(format!("effect must be pure, net or inference (got '{p}')"));
     }
     let mut out = Vec::new();
@@ -267,6 +302,10 @@ fn norm_fx(raw: &str) -> Result<String, KeycardError> {
     }
     if ps.contains(&"inference") {
         out.push("inference");
+    }
+    if let Some(pay) = ps.iter().find(|f| f.starts_with("pay/")) {
+        if Pay::read(raw).is_none() { return err("invalid +Pay limits"); }
+        out.push(*pay);
     }
     Ok(out.join(","))
 }
@@ -332,7 +371,11 @@ pub fn widens(parent: &Grant, child: &Grant) -> Vec<String> {
     let pf = list(&parent.fx);
     let cf = list(&child.fx);
     for f in &cf {
-        if !pf.contains(f) {
+        if f.starts_with("pay/") {
+            if !Pay::read(&parent.fx).zip(Pay::read(&child.fx)).is_some_and(|(p,c)| p.covers(&c)) {
+                out.push("+Pay widens".into());
+            }
+        } else if !pf.contains(f) {
             out.push(format!("effects widen: +{f} is not granted by the parent"));
         }
     }

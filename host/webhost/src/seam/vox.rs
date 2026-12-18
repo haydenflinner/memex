@@ -16,6 +16,11 @@ const LIMIT: usize = 1 << 20;
 const MAX_FRAMES: i64 = 65536;
 
 pub(super) fn mount(router: Router, state: HostState) -> Router {
+    // A vox method checks its bearer before charging for the first frame.
+    let router = match &state.payments {
+        Some(gate) => gate.clone().layer(router),
+        None => router,
+    };
     router.route("/_vox/{method}", post(call).with_state(state))
 }
 
@@ -55,6 +60,16 @@ async fn call(
     let Ok(mode) = engine.vox(name.clone(), None).await else {
         return error(StatusCode::NOT_FOUND, "unknown_method");
     };
+    if !matches!(mode.as_str(), "tx" | "rx" | "unary") {
+        return error(StatusCode::NOT_FOUND, "unknown_method");
+    }
+    if let Some(gate) = state.payments {
+        return gate.run(req, move |req| frames(engine, name, mode, req)).await;
+    }
+    frames(engine, name, mode, req).await
+}
+
+async fn frames(engine: crate::PageEngine, name: String, mode: String, req: Request<Body>) -> Response {
     // r[impl vox.frames]
     if mode == "tx" {
         let mut chunks = req.into_body().into_data_stream();

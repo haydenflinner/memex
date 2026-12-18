@@ -153,11 +153,12 @@ pub fn symbol_at(source: &str, offset: usize) -> Result<Option<SymbolInfo>, Stri
     };
     let dec = &resolutions.decs[dec_id];
     let declared = dec.location.span;
-    let has_source = !declared.is_empty();
+    let has_source = dec.location.file_id == 0 && !declared.is_empty() && source.get(declared.start..declared.end).is_some();
 
     let occurrences: Vec<Occurrence> = idents(ast)
         .into_iter()
         .filter(|(id, _)| resolutions.node_decs.get(id) == Some(&dec_id))
+        .filter(|(_, s)| source.get(s.start..s.end).is_some())
         .map(|(_, s)| occurrence(source, s, has_source && s == declared))
         .collect();
     let declaration = has_source.then(|| occurrence(source, declared, true));

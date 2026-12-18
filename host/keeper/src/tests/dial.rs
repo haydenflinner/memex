@@ -232,3 +232,116 @@ fn voicemail_dropbox_is_append_only_for_callers() {
     let out = w.on_frame(&alice.dev_id(), Frame::Inbox { since: 0 });
     assert!(matches!(frames(&out, &alice.dev_id())[0], Frame::Posts { posts } if posts.is_empty()));
 }
+
+fn operator_record(w: &World, seq: u64, target: &str, until: i64) -> Obj {
+    let mut chans = vec!["dial:dir".into(), "dial:ext:0".into()];
+    if !target.is_empty() {
+        chans.push(format!("dial:grant:{target}:{until}"));
+    }
+    Obj::sign(
+        &w.person, "dial.ext.0", &chans, "", 0, seq, false,
+        r#"{"ext":"0"}"#, &w.device, w.rosters[&w.person].seq(),
+    )
+}
+
+fn submit_operator(w: &mut World, rec: Obj) -> (bool, Option<String>) {
+    let dev = w.device.device_id();
+    let out = w.on_frame(&dev, Frame::Obj { rec, tag: Some("operator".into()), kt: None });
+    let (ok, why, _) = obj_ok(&out, &dev).unwrap();
+    (ok, why)
+}
+
+// r[verify dial.operator.delegate]
+#[test]
+fn operator_rejects_forgery_unknown_accounts_and_expired_grants() {
+    let (_t, mut w) = host();
+    w.boot();
+    w.on_hi(&w.device.device_id(), who("keeper"));
+    let alice = person(&mut w, "alice");
+    let bob = person(&mut w, "bob");
+    let good = operator_record(&w, 1, &alice.id(), 0);
+    let mut forged = good.clone();
+    forged.chans = operator_record(&w, 1, &bob.id(), 0).chans;
+    assert_eq!(submit_operator(&mut w, forged.clone()), (false, Some("bad signature".into())));
+    let impostor = Obj::sign(
+        &w.person, &good.id, &good.chans, "", 0, 1, false, &good.value, &bob.dev, good.as_of,
+    );
+    assert!(!submit_operator(&mut w, impostor).0);
+    for (target, until) in [
+        (alice.dev_id(), 0), (w.person.clone(), 0), (alice.id(), -1),
+        (alice.id(), now_ms() - 1), ("@alice".to_string(), 0),
+    ] {
+        let bad = operator_record(&w, 1, &target, until);
+        assert!(!submit_operator(&mut w, bad).0);
+        assert_eq!(w.operator_at(now_ms()), w.person());
+    }
+    assert!(submit_operator(&mut w, good).0);
+    assert_eq!(submit_operator(&mut w, forged), (false, Some("bad signature".into())));
+    assert!(!put(&mut w, &alice, ext_rec(&alice, "0", 2, true, "")).0);
+    assert!(!claim(&mut w, &alice, "0", 3).0);
+    assert!(!claim(&mut w, &alice, "911", 1).0);
+    assert!(claim(&mut w, &alice, "42", 1).0);
+    assert_eq!(w.operator_at(now_ms()), alice.id());
+}
+
+// r[verify dial.operator.delegate]
+#[test]
+fn operator_moves_pushes_and_reclaim_survives_replay_and_restart() {
+    let (t, mut w) = host();
+    w.boot();
+    w.on_hi(&w.device.device_id(), who("keeper"));
+    let alice = person(&mut w, "alice");
+    let bob = person(&mut w, "bob");
+    let caller = person(&mut w, "caller");
+    let first = operator_record(&w, 1, &alice.id(), 0);
+    assert!(submit_operator(&mut w, first.clone()).0);
+    drop(w);
+    let mut w = World::open(t.path(), "keeper").unwrap();
+    w.on_hi(&w.device.device_id(), who("keeper"));
+    w.on_hi(&caller.dev_id(), who("caller"));
+    for (me, endpoint) in [(&alice, "https://push.example/a"), (&bob, "https://push.example/b")] {
+        w.on_hi(&me.dev_id(), who("phone"));
+        assert!(put(&mut w, me, push_obj(me, 1, false, &webpush_reg(endpoint))).0);
+    }
+    let ring = |w: &mut World, id: &str| {
+        assert!(put(w, &caller, sig(&caller, id, "dial:ring:0", 1, false, "sealed")).0);
+        w.take_ring_pushes().into_iter().map(|p| p.owner).collect::<Vec<_>>()
+    };
+    assert_eq!(ring(&mut w, "dial.call.a"), vec![alice.id()]);
+    let until = now_ms() + 60_000;
+    let second = operator_record(&w, 2, &bob.id(), until);
+    assert!(submit_operator(&mut w, second.clone()).0);
+    assert_eq!(ring(&mut w, "dial.call.b"), vec![bob.id()]);
+    assert_eq!(w.operator_at(until - 1), bob.id());
+    assert_eq!(w.operator_at(until), w.person());
+    let reclaim = operator_record(&w, 3, "", 0);
+    assert!(submit_operator(&mut w, reclaim).0);
+    assert!(!submit_operator(&mut w, first).0);
+    assert!(ring(&mut w, "dial.call.c").is_empty());
+    drop(w);
+    let mut w = World::open(t.path(), "keeper").unwrap();
+    w.on_hi(&w.device.device_id(), who("keeper"));
+    assert_eq!(submit_operator(&mut w, second), (false, Some("stale".into())));
+    assert_eq!(w.operator_at(now_ms()), w.person());
+}
+
+// r[verify dial.operator.delegate]
+#[test]
+fn deleting_the_line_never_revives_an_open_grant() {
+    let (t, mut w) = host();
+    w.boot();
+    w.on_hi(&w.device.device_id(), who("keeper"));
+    let alice = person(&mut w, "alice");
+    let grant = operator_record(&w, 1, &alice.id(), 0);
+    assert!(submit_operator(&mut w, grant.clone()).0);
+    let gone = Obj::sign(
+        &w.person, &grant.id, &grant.chans, "", 0, 2, true, "", &w.device, grant.as_of,
+    );
+    assert!(submit_operator(&mut w, gone).0);
+    w.sweep_objs(now_ms() + OBJ_GONE_TTL_MS + 1);
+    drop(w);
+    let mut w = World::open(t.path(), "keeper").unwrap();
+    w.on_hi(&w.device.device_id(), who("keeper"));
+    assert_eq!(submit_operator(&mut w, grant), (false, Some("stale".into())));
+    assert_eq!(w.operator_at(now_ms()), w.person());
+}

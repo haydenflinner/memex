@@ -93,6 +93,8 @@ fn import_lines(map: &BTreeMap<String, ImportBucket>, respec: impl Fn(&str) -> S
 }
 
 pub struct Gen<'a> {
+    pub live_hooks: bool,
+    pub hooks: Vec<String>,
     pub src: &'a str,
     pub lines: &'a LineIndex<'a>,
     pub decls: &'a Decls,
@@ -131,6 +133,8 @@ pub struct Gen<'a> {
 impl<'a> Gen<'a> {
     pub fn new(src: &'a str, lines: &'a LineIndex<'a>, decls: &'a Decls) -> Self {
         Gen {
+            live_hooks: false,
+            hooks: Vec::new(),
             src,
             lines,
             decls,
@@ -255,6 +259,15 @@ impl<'a> Gen<'a> {
     /// Emit ES `import` lines for all referenced sibling and `@ts(import, ...)` symbols.
     pub fn emit_imports(&self) -> Vec<String> {
         import_lines(&self.used_imports, |spec| spec.to_string())
+    }
+
+    // Capture Vite's actual bindings, including aliases and bare package imports.
+    // Delay reads until installation so circular modules can finish initializing.
+    pub fn bindings(&self) -> String {
+        self.used_imports.values().flat_map(|b| {
+            b.default_name.iter().chain(&b.namespace_name).map(String::as_str)
+                .chain(b.vals.iter().map(|s| s.rsplit(" as ").next().unwrap()))
+        }).collect::<Vec<_>>().join(", ")
     }
 
     /// Every import in one list: a tests-only file has no module to split them over.
@@ -860,7 +873,11 @@ impl<'a> Gen<'a> {
                 None => self.refuse(f.name.span().start(), "function without a return type", "an exported signature states what it returns"),
             }
         };
-        let body = if is_void { self.stmt_block(&f.body) } else { self.tail(&f.body) };
+        let mut body = if is_void { self.stmt_block(&f.body) } else { self.tail(&f.body) };
+        if exported && self.live_hooks {
+            self.hooks.push(name.to_string());
+            body.insert(0, format!("if (__liveSlot?.invoke) return __liveSlot.invoke({name:?}, arguments, {name});"));
+        }
         self.pop_scope();
         self.mutated = prev_mut;
         self.pop_type_params();
@@ -1387,6 +1404,9 @@ impl<'a> Gen<'a> {
                 names::camel(&id.lexeme)
             }
             ExprKind::Access(Access::Dot { left, right, kind: AccessKind::Direct }) => {
+                if let Some(error) = self.invalid_dot_member(right) {
+                    return vec![error];
+                }
                 let Some(field) = right.as_ident() else {
                     return vec![self.refuse(at, "assignment target", "assign to a named field")];
                 };
@@ -2018,6 +2038,9 @@ impl<'a> Gen<'a> {
                 let field = right.as_ident()?;
                 if let Ty::Struct(s) = self.prove(left) {
                     if self.decls.optional_fields.get(&s).is_some_and(|set| set.contains(&field.lexeme)) {
+                        if let Some(error) = self.invalid_dot_member(right) {
+                            return Some(error);
+                        }
                         return Some(format!("{}.{}", self.wrap(left, P_POSTFIX), field.lexeme));
                     }
                 }
@@ -2441,6 +2464,11 @@ impl<'a> Gen<'a> {
     }
 
     fn call(&mut self, call: &Call, at: usize) -> (String, u8) {
+        if let ExprKind::Access(Access::Dot { right, .. }) = call.left.kind()
+            && let Some(error) = self.invalid_dot_member(right)
+        {
+            return (error, P_POSTFIX);
+        }
         if let Some(tree) = self.lane_tree(call) { return (tree, P_POSTFIX) }
         if let Some((rank, _)) = self.broadcast_pair(call) {
             let name = &call.left.as_ident().unwrap().lexeme;
@@ -3878,7 +3906,33 @@ impl<'a> Gen<'a> {
         Some((format!("((t: string): string => {{ switch (t) {{ {} default: return t; }} }})({r}.{tf})", cases.join(" ")), P_POSTFIX))
     }
 
+    // r[impl lina.eject.dot-member]
+    // A raw hyphen would turn a postfix expression into subtraction in JS.
+    // Calls, writes and optional field defaults can bypass access().
+    fn invalid_dot_member(&mut self, right: &Expr) -> Option<String> {
+        let field = right.as_ident()?;
+        let name = &field.lexeme;
+        if names::is_ident(name) {
+            return None;
+        }
+        let why = if name.contains('-') {
+            format!(
+                "Lina reads an unspaced `-` in `a.x-b` as part of a kebab-case member. \
+                 Add spaces around `-` for subtraction (`a.x - b`). For a key, use `a[\"{name}\"]` \
+                 or `js_get(a, \"{name}\")` for a Map."
+            )
+        } else {
+            format!("use a JavaScript identifier or index the object with `a[\"{name}\"]`")
+        };
+        Some(self.refuse(field.span().start(), format!("dot member `{name}`"), &why))
+    }
+
     fn access(&mut self, access: &Access, at: usize) -> (String, u8) {
+        if let Access::Dot { right, .. } = access
+            && let Some(error) = self.invalid_dot_member(right)
+        {
+            return (error, P_POSTFIX);
+        }
         match access {
             Access::Dot { left, right, kind: AccessKind::Direct } => {
                 let unwrapped_left = self.prove(left).unwrap_nullish();

@@ -163,6 +163,16 @@
                     <label class="check" class:locked={m.fxLocked('inference')}>
                         <input type="checkbox" bind:checked={m.fxInf} disabled={m.fxLocked('inference')} data-testid="kc-fx-inference" /> <span>+Inference <span class="hint">call a model, up to a cap</span></span>
                     </label>
+                    <label class="check" class:locked={m.fxLocked('pay')}>
+                        <input type="checkbox" bind:checked={m.fxPay} disabled={m.fxLocked('pay')} data-testid="kc-fx-pay" />
+                        <span>+Pay <span class="hint">authorize exact token transfers</span></span>
+                    </label>
+                    {#if m.fxPay}
+                        <label>Per request / total / networks / assets
+                            <input bind:value={m.payTerms} data-testid="kc-pay-terms" placeholder="5/20/eip155:8453/0x…" />
+                        </label>
+                        <p class="hint">Use token base units and lowercase addresses. Separate entries with |.</p>
+                    {/if}
                     {#if m.fxInf}
                         <div class="seg cap">
                             {#each benchCaps() as c (c)}

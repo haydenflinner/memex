@@ -1918,7 +1918,14 @@ impl Page {
     fn admit_cards(&self) -> (Vec<Card>, Vec<DropNote>) {
         let mut cards = Vec::new();
         let mut dropped = Vec::new();
-        self.cards_map().for_each(|key, v| {
+        // r[impl edittape.stage.cells]
+        // A bare stage imports updates without loading a snapshot. Subsequent
+        // splices still address the text containers under the original root.
+        let mut root = self.cards_map();
+        if root.is_empty() {
+            root = self.doc.try_get_map("cells").unwrap_or(root);
+        }
+        root.for_each(|key, v| {
             match decode_card(key, &v) {
                 Ok(pair) => cards.push(pair),
                 Err(reason) => dropped.push(DropNote {
@@ -4730,6 +4737,64 @@ mod tests {
         assert_eq!(reloaded.cards().len(), n0 + 25);
         assert!(Page::vv_missing(&reloaded.vv_bytes(), &known).unwrap().is_empty());
         assert!(Page::vv_missing(&[], &[]).unwrap().is_empty());
+    }
+
+    // The first 20 chunks of the original making-of-pong recording.
+    fn legacy_chunks() -> Vec<Vec<u8>> {
+        include_str!("../tests/fixtures/pong-cells.edittape")
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let data = line.split_whitespace().nth(2).unwrap();
+                data_encoding::BASE64.decode(data.as_bytes()).unwrap()
+            })
+            .collect()
+    }
+
+    // r[verify edittape.stage.cells]
+    #[test]
+    fn legacy_stage_keeps_typing_after_import_and_seek() {
+        let chunks = legacy_chunks();
+        let mut stage = Page::bare();
+        let mut prior = String::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            stage.import_update(chunk).unwrap();
+            if i < 3 {
+                continue;
+            }
+            let vv = stage.doc.oplog_vv();
+            let code = stage.source().unwrap();
+            assert!(
+                code.starts_with(&prior) && code.len() > prior.len(),
+                "chunk {i}"
+            );
+            assert_eq!(stage.doc.oplog_vv(), vv);
+            assert!(stage.cards_map().is_empty());
+            prior = code;
+        }
+        assert!(prior.starts_with("use game;") && prior.len() > 150);
+        let mut seek = Page::bare();
+        for chunk in &chunks[..6] {
+            seek.import_update(chunk).unwrap();
+        }
+        assert!(prior.starts_with(&seek.source().unwrap()));
+        assert!(seek.source().unwrap().len() < prior.len());
+        for chunk in &chunks[6..] {
+            seek.import_update(chunk).unwrap();
+        }
+        assert_eq!(seek.source().unwrap(), prior);
+    }
+
+    #[test]
+    fn legacy_stage_prefers_current_cards() {
+        let mut stage = Page::bare();
+        stage
+            .add_card(0.0, 0.0, 300.0, "code", "current")
+            .unwrap();
+        for chunk in legacy_chunks() {
+            stage.import_update(&chunk).unwrap();
+        }
+        assert_eq!(stage.source().unwrap(), "current");
     }
 
     /// Pre-rename docs stored cards under `"cells"`. Loading one must

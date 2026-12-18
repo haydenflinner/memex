@@ -29,6 +29,13 @@ use webhost::{
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("x402") {
+        if let Err(e) = webhost::x402::command(std::env::args().skip(2).collect()).await {
+            eprintln!("x402: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut bind: SocketAddr = "127.0.0.1:8088".parse().expect("valid default bind");
     let mut assets_dir: Option<PathBuf> = None;
     let mut sqlite_path = ":memory:".to_owned();
