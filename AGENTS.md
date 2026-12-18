@@ -11,6 +11,12 @@ Read the [capabilities map](docs/capabilities.memex) before you design or propos
 
 Ratchet 7 (`no-new-js-ts`) forbids new hand-written `.js`, `.mjs`, `.cjs`, `.ts`, and `.tsx` files. Never add to the [ceiling](tools/js-ts-ceiling.txt). After a port or deletion, run `tools/memex bg ratchets --tighten-js-ts`. Check all ratchets with `tools/memex bg ratchets`.
 
+## Run a child program
+
+Import `std::vm` for an in-process pipeline. Call `vm::run_source(source)` or `vm::run_file(path, opts)`. The caller needs `FsRead` to load a file. Each child starts with no host access and can request only permissions its caller holds.
+
+Check `RunOutcome.ok` before you pass `stdout` to the next stage as `RunOpts.stdin`. See [the pipeline recipe](docs/features/257-in-vm-child-dispatch.memex).
+
 ## Write a page
 
 Find a nearby example in [lessons](host/web/lessons). Search by type with `tools/memex corpus query --involving TypeName` or by topic with `tools/memex corpus query --topic 'search words'`.
