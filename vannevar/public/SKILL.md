@@ -165,7 +165,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | `std::time` | `io` | `now_ms [io], sleep_ms [io], utc_iso [io]` |
 | `std::ws` | `net` | `connect [net], send_text [net], send_binary [net], recv [net], close [net], is_open [net], listen [net], accept [net], unlisten [net]` |
 
-## 4. Formal Specification Rule Index (1409 `#r(...)` Rules Auto-Extracted)
+## 4. Formal Specification Rule Index (1413 `#r(...)` Rules Auto-Extracted)
 
 Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonical rules from `spec/chapters/*.memex`:
 
@@ -313,7 +313,7 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.enum.bare.clash`: A bare variant that also names something is an error (`04-lina.memex`)
 - _(+41 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
-### Language & Page Model (1153)
+### Language & Page Model (1157)
 - `model.page`: The page is the unit (`01-model.memex`)
 - `model.sheet`: One coordinate system (`01-model.memex`)
 - `model.card`: Content lives in cards (`01-model.memex`)
@@ -338,5 +338,5 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `model.durable`: An action happens once, whatever crashes (`01-model.memex`)
 - `model.trace`: A run can be read back as its spacetime (`01-model.memex`)
 - `model.vocab`: One word, one idea (`01-model.memex`)
-- _(+1129 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+1133 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 

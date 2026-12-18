@@ -6654,7 +6654,26 @@ pub(crate) mod shipped {
                 all.push(path);
             }
         }
+        // Browser kits can supply a quoted import without becoming
+        // standalone pages in the corpus sweeps.
+        for entry in std::fs::read_dir(root().join("memex")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap();
+            if name.to_string_lossy().ends_with("-kit.lina") {
+                let stem = path.file_stem().unwrap().to_string_lossy().to_lowercase();
+                pages.entry(stem).or_insert(path);
+            }
+        }
         (pages, all)
+    }
+
+    #[test]
+    fn resolve_docindex_kit_from_lesson() {
+        let (pages, all) = pages();
+        let from = root().join("lessons/docindex-editor.memex");
+        let kit = root().join("memex/docindex-kit.lina");
+        assert!(!all.contains(&kit));
+        assert_eq!(resolve_use(&from, "docindex-kit", &pages).unwrap(), Some(kit));
     }
 
     /// Whether this build can compile a shipped page: `brawl` needs its

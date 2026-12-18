@@ -1,0 +1,1860 @@
+// docindex-kit: edit rendered `.memex` and Markdown prose over its plain
+// source text. Port of Makepad `libs/markdown_edit` (MIT, Copyright (c) 2023 Makepad B.V.,
+// Rik Arends and the Makepad contributors) into pure Lina.
+//
+// The source text is the only truth. Three pieces sit over it:
+//
+// - `Index`: the top-level blocks as line ranges that tile every line.
+//   `index_apply` reparses one block before the edit through the first
+//   untouched block the new parse also starts, then stops. A keystroke
+//   in a 200-block page reparses two or three blocks, not 200.
+// - `Projection`: the visible text of a run of blocks, and the source
+//   range behind each visible character. Markers, prefixes and link
+//   targets are hidden; a caret or a selection in the rendered view maps
+//   to exact source offsets and back.
+// - `Plan`: what a key does, as ascending source replacements and a
+//   caret. Enter continues a list or a quote and steps out of an empty
+//   one, Backspace takes a marker before it joins blocks, a cut keeps
+//   every delimiter pair whole.
+//
+// Why not a second document tree (a DOM model, ProseMirror, a CRDT of
+// nodes)? Two models of one document drift: every edit has to be
+// written twice, and the undo history, the sync layer and the file on
+// disk all see the source anyway. Here an edit is a text splice that
+// the CRDT, the undo stack and `git diff` already understand. The index
+// and the projection are caches that one splice brings up to date.
+//
+// Offsets are character offsets (code points), the same in the Lina VM
+// and in the ejected TypeScript. A host that counts UTF-16 units maps
+// them at its edge. `dialect` is "md" for Markdown and "memex" for the
+// Typst prose and fenced cards of a `.memex` page.
+//
+// The names `Index::build` and `Index::apply` of the upstream crate are
+// `index_build` and `index_apply` here: tsgen ejects a static method as
+// an instance method, so the kit uses top-level functions.
+// r[impl doc.index.tile]
+// r[impl doc.index.incremental]
+// r[impl doc.projection.map]
+// r[impl doc.plan.balanced]
+
+/// The stand-in character of an atomic object (a rule) in the visible text.
+const DI_OBJECT: str = "\u{FFFC}"
+
+/// Lines per row of a long code block or card.
+const DI_CODE_ROW_LINES: int = 40
+
+/// The card kinds a `.memex` fence opens. Any other info string is plain code.
+const DI_CARD_KINDS: [str] = ["lina", "mimas", "data", "text", "typst", "markdown", "md", "table", "draw", "level", "goose", "bento", "nu", "shell", "proof", "py", "js", "cpp"]
+
+// ── Lines ────────────────────────────────────────────────────────────
+
+/// What one line opens, read without context.
+struct LineInfo {
+    kind: str,
+    indent: int,
+    level: int,
+    mark: str,
+    info: str,
+    width: int,
+    number: int,
+}
+
+/// A top-level block. Its lines run from `start` to the next block's
+/// start, the blank lines after it included. `gen` changes each time
+/// the block is reparsed: it keys a renderer's cache.
+struct Block {
+    start: int,
+    kind: str,
+    level: int,
+    mark: str,
+    info: str,
+    items: [int],
+    defs: [str],
+    gen: int,
+}
+
+/// What part of its block a row draws: "whole", "item" or "code".
+struct Row {
+    block: int,
+    lo: int,
+    hi: int,
+    part: str,
+    n: int,
+}
+
+/// One edit's effect on lines: it starts on `line`, removes `removed`
+/// line breaks and adds `added`.
+struct LineEdit {
+    line: int,
+    removed: int,
+    added: int,
+}
+
+/// What an `index_apply` replaced: old blocks `old_lo..old_hi` became
+/// new blocks `new_lo..new_hi`; everything after them shifted.
+struct Splice {
+    old_lo: int,
+    old_hi: int,
+    new_lo: int,
+    new_hi: int,
+    globals_changed: bool,
+}
+
+/// How much work one `index_apply` did.
+struct ApplyStats {
+    reused_prefix: int,
+    reparsed_blocks: int,
+    reused_suffix: int,
+    parsed_lines: int,
+    windows: int,
+}
+
+/// The block index of one document.
+struct Index {
+    blocks: [Block],
+    line_count: int,
+    next_gen: int,
+    dialect: str,
+    links: [str],
+}
+
+struct Applied {
+    index: Index,
+    splice: Splice,
+    stats: ApplyStats,
+}
+
+fn di_min(a: int, b: int) -> int { if a < b { a } else { b } }
+
+fn di_max(a: int, b: int) -> int { if a > b { a } else { b } }
+
+fn di_line(lines: [str], i: int) -> str { lines.get(i) ?? "" }
+
+fn di_blank(line: str) -> bool { line.trim() == "" }
+
+fn di_empty_block() -> Block {
+    Block { start = 0, kind = "blank", level = 0, mark = "", info = "", items = [], defs = [], gen = 0 }
+}
+
+fn di_block(blocks: [Block], i: int) -> Block { blocks.get(i) ?? di_empty_block() }
+
+fn di_new_block(start: int, info: LineInfo) -> Block {
+    Block { start, kind = info.kind, level = info.level, mark = info.mark, info = info.info, items = [], defs = [], gen = 0 }
+}
+
+/// A copy of a block, so a write to the copy never reaches the original.
+fn di_copy_block(b: Block) -> Block {
+    Block { items = b.items.map(|x| x), defs = b.defs.map(|x| x), ..b }
+}
+
+fn di_is_digit(ch: str) -> bool { "0123456789".contains(ch) && ch != "" }
+
+fn di_lead_spaces(cs: [str]) -> int {
+    let n = 0
+    for ch in cs {
+        if ch == " " { n = n + 1 } else if ch == "\t" { n = n + 4 } else { break }
+    }
+    n
+}
+
+/// The number of leading characters (not columns) that are spaces or tabs.
+fn di_lead_chars(cs: [str]) -> int {
+    let n = 0
+    for ch in cs {
+        if ch == " " || ch == "\t" { n = n + 1 } else { break }
+    }
+    n
+}
+
+fn di_run(cs: [str], at: int, ch: str) -> int {
+    let n = 0
+    while (cs.get(at + n) ?? "") == ch { n = n + 1 }
+    n
+}
+
+fn di_info(kind: str, indent: int) -> LineInfo {
+    LineInfo { kind, indent, level = 0, mark = "", info = "", width = 0, number = 0 }
+}
+
+/// A Markdown thematic break: three or more of one of `-*_`, spaces between.
+fn di_is_rule(rest: [str]) -> bool {
+    let mark = ""
+    let n = 0
+    for ch in rest {
+        if ch == " " || ch == "\t" { continue }
+        if ch != "-" && ch != "*" && ch != "_" { return false }
+        if mark == "" { mark = ch }
+        if ch != mark { return false }
+        n = n + 1
+    }
+    n >= 3
+}
+
+/// A list marker at `at`: its class (`-`, `*`, `+`, `.`, `)`, `/`), its
+/// width with the space after it, and its ordinal (0 for bullets).
+fn di_list_marker(cs: [str], at: int, dialect: str) -> LineInfo {
+    let ch = cs.get(at) ?? ""
+    let after = cs.get(at + 1)
+    let spaced = after == null || after! == " " || after! == "\t"
+    let none = di_info("", 0)
+    if dialect == "memex" {
+        if (ch == "-" || ch == "+" || ch == "/") && spaced {
+            return LineInfo { kind = "list", indent = 0, level = 0, mark = ch, info = "", width = if after == null { 1 } else { 2 }, number = 0 }
+        }
+        return none
+    }
+    if (ch == "-" || ch == "*" || ch == "+") && spaced {
+        return LineInfo { kind = "list", indent = 0, level = 0, mark = ch, info = "", width = if after == null { 1 } else { 2 }, number = 0 }
+    }
+    let digits = 0
+    while digits < 9 && di_is_digit(cs.get(at + digits) ?? "") { digits = digits + 1 }
+    if digits == 0 { return none }
+    let delim = cs.get(at + digits) ?? ""
+    let next = cs.get(at + digits + 1)
+    if (delim == "." || delim == ")") && (next == null || next! == " " || next! == "\t") {
+        let number = cs.slice(at, at + digits).join("").to_int() ?? 0
+        return LineInfo { kind = "list", indent = 0, level = 0, mark = delim, info = "", width = digits + if next == null { 1 } else { 2 }, number }
+    }
+    none
+}
+
+/// Classifies one line: "blank", "fence", "heading", "rule", "quote",
+/// "table", "list" or "text".
+fn di_classify(line: str, dialect: str) -> LineInfo {
+    if di_blank(line) { return di_info("blank", 0) }
+    let cs = line.chars()
+    let lead = di_lead_chars(cs)
+    let indent = di_lead_spaces(cs)
+    if indent > 3 { return di_info("text", indent) }
+    let first = cs.get(lead) ?? ""
+    if first == "`" || first == "~" {
+        let n = di_run(cs, lead, first)
+        if n >= 3 {
+            let rest = cs.slice(lead + n, cs.len()).join("").trim()
+            // A backtick fence's info string has no backtick.
+            if first == "~" || !rest.contains("`") {
+                return LineInfo { kind = "fence", indent, level = n, mark = first, info = rest, width = 0, number = 0 }
+            }
+        }
+    }
+    let head = if dialect == "memex" { "=" } else { "#" }
+    if first == head && (dialect == "md" || lead == 0) {
+        let n = di_run(cs, lead, head)
+        let after = cs.get(lead + n)
+        if n <= 6 && (after == null || after! == " " || after! == "\t") {
+            return LineInfo { kind = "heading", indent, level = n, mark = head, info = "", width = n, number = 0 }
+        }
+    }
+    if dialect == "md" {
+        if di_is_rule(cs.slice(lead, cs.len())) { return di_info("rule", indent) }
+        if first == ">" { return di_info("quote", indent) }
+        if first == "|" { return di_info("table", indent) }
+    }
+    let marker = di_list_marker(cs, lead, dialect)
+    if marker.kind == "list" {
+        return LineInfo { indent, ..marker }
+    }
+    di_info("text", indent)
+}
+
+/// Whether `line` closes a fence opened with `count` of `mark`.
+fn di_closes(line: str, mark: str, count: int) -> bool {
+    let cs = line.chars()
+    let lead = di_lead_chars(cs)
+    if di_lead_spaces(cs) > 3 { return false }
+    let n = di_run(cs, lead, mark)
+    n >= count && cs.slice(lead + n, cs.len()).join("").trim() == ""
+}
+
+/// The closing line of Markdown front matter at line 0, or -1.
+fn di_front_matter_end(lines: [str]) -> int {
+    if di_line(lines, 0).trim() != "---" { return -1 }
+    if lines.len() < 2 { return -1 }
+    let second = di_line(lines, 1).trim()
+    if second == "" || second == "---" || second == "..." { return -1 }
+    for i in 2..lines.len() {
+        let t = di_line(lines, i).trim()
+        if t == "---" || t == "..." { return i }
+    }
+    -1
+}
+
+/// A Markdown link reference definition `[label]: url`, as `label=url`, or "".
+fn di_link_def(line: str) -> str {
+    let t = line.trim()
+    if !t.starts_with("[") || t.starts_with("[^") { return "" }
+    let parts = t.split("]:")
+    if parts.len() < 2 { return "" }
+    let label = (parts.get(0) ?? "").strip_prefix("[") ?? ""
+    let url = (parts.get(1) ?? "").trim()
+    if label == "" || url == "" || label.contains("]") { return "" }
+    label.trim() + "=" + url
+}
+
+/// Parses lines `lo..hi` into blocks with absolute start lines. `lo` must
+/// be a top-level block boundary (or 0); `hi` acts as the end of the text.
+fn di_parse_window(lines: [str], lo: int, hi: int, dialect: str) -> [Block] @scans {
+    let out: [Block] = []
+    let i = lo
+    if lo == 0 {
+        let fm = if dialect == "md" { di_front_matter_end(lines) } else { -1 }
+        if fm >= 0 {
+            out.push(Block { kind = "front", ..di_empty_block() })
+            if fm >= hi { return out }
+            i = fm + 1
+            while i < hi && di_blank(di_line(lines, i)) { i = i + 1 }
+        } else if hi > 0 && di_blank(di_line(lines, 0)) {
+            out.push(di_empty_block())
+            while i < hi && di_blank(di_line(lines, i)) { i = i + 1 }
+        }
+    }
+    while i < hi {
+        let info = di_classify(di_line(lines, i), dialect)
+        let b = di_new_block(i, info)
+        let end = i + 1
+        if info.kind == "fence" {
+            b.kind = if dialect == "memex" && DI_CARD_KINDS.contains((info.info.split(" ").get(0) ?? "").trim()) { "card" } else { "fence" }
+            end = hi
+            let j = i + 1
+            while j < hi {
+                if di_closes(di_line(lines, j), info.mark, info.level) {
+                    end = j + 1
+                    break
+                }
+                j = j + 1
+            }
+        } else if info.kind == "quote" {
+            while end < hi {
+                let c = di_classify(di_line(lines, end), dialect)
+                if c.kind == "quote" || c.kind == "text" { end = end + 1 } else { break }
+            }
+        } else if info.kind == "table" {
+            while end < hi && di_classify(di_line(lines, end), dialect).kind == "table" { end = end + 1 }
+        } else if info.kind == "list" {
+            let items: [int] = [0]
+            let content = info.indent + info.width
+            let gap = false
+            while end < hi {
+                let line = di_line(lines, end)
+                if di_blank(line) {
+                    let k = end + 1
+                    while k < hi && di_blank(di_line(lines, k)) { k = k + 1 }
+                    if k >= hi { break }
+                    let next = di_classify(di_line(lines, k), dialect)
+                    let sibling = next.kind == "list" && next.mark == info.mark && next.indent < content
+                    if sibling || next.indent >= content {
+                        end = k
+                        gap = true
+                        continue
+                    }
+                    break
+                }
+                let c = di_classify(line, dialect)
+                if c.kind == "list" && c.indent < content {
+                    if c.mark != info.mark { break }
+                    items.push(end - i)
+                    content = c.indent + c.width
+                    end = end + 1
+                } else if c.indent >= content || (c.kind == "list") {
+                    end = end + 1
+                } else if c.kind == "text" && !gap {
+                    // A lazy continuation line of the item above.
+                    end = end + 1
+                } else if c.kind == "text" && di_blank(di_line(lines, end - 1)) == false {
+                    end = end + 1
+                } else {
+                    break
+                }
+                gap = false
+            }
+            b.items = items
+        } else if info.kind == "text" {
+            b.kind = "para"
+            while end < hi {
+                let c = di_classify(di_line(lines, end), dialect)
+                if c.kind == "text" { end = end + 1 } else { break }
+            }
+        }
+        if dialect == "md" && (b.kind == "para") {
+            for j in i..end {
+                let d = di_link_def(di_line(lines, j))
+                if d != "" { b.defs.push(d) }
+            }
+        }
+        while end < hi && di_blank(di_line(lines, end)) { end = end + 1 }
+        out.push(b)
+        i = end
+    }
+    if out.len() == 0 { out.push(di_empty_block()) }
+    out
+}
+
+fn di_items_key(xs: [int]) -> str { xs.map(|x| x.to_str()).join(",") }
+
+/// Everything but the generation and the start line.
+fn di_same_shape(a: Block, b: Block) -> bool {
+    a.kind == b.kind && a.level == b.level && a.mark == b.mark && a.info == b.info
+        && di_items_key(a.items) == di_items_key(b.items) && a.defs.join("\n") == b.defs.join("\n")
+}
+
+fn di_globals(blocks: [Block]) -> [str] {
+    let out: [str] = []
+    for b in blocks {
+        for d in b.defs {
+            let label = (d.split("=").get(0) ?? "")
+            if !out.any(|x: str| (x.split("=").get(0) ?? "") == label) { out.push(d) }
+        }
+    }
+    out
+}
+
+/// Indexes a whole document.
+// r[impl doc.index.tile]
+fn index_build(src: str, dialect: str) -> Index @scans {
+    let lines = src.split("\n")
+    let blocks = di_parse_window(lines, 0, lines.len(), dialect)
+    let gen = 1
+    for b in blocks {
+        b.gen = gen
+        gen = gen + 1
+    }
+    Index { blocks, line_count = lines.len(), next_gen = gen, dialect, links = di_globals(blocks) }
+}
+
+/// The lines block `i` covers, as `(lo, hi)`.
+fn index_block_lines(idx: Index, i: int) -> (int, int) {
+    let next = idx.blocks.get(i + 1)
+    (di_block(idx.blocks, i).start, if next == null { idx.line_count } else { next!.start })
+}
+
+/// The block holding `line`.
+fn index_block_at_line(idx: Index, line: int) -> int {
+    let lo = 0
+    let hi = idx.blocks.len()
+    // The last block whose start is at or before `line`.
+    while hi - lo > 1 {
+        let mid = (lo + hi) ~/ 2
+        if di_block(idx.blocks, mid).start <= line { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The draw rows: one per block, one per direct item of a list, and one
+/// per `DI_CODE_ROW_LINES` lines of a long fence or card.
+fn index_rows(idx: Index) -> [Row] {
+    let out: [Row] = []
+    for i in 0..idx.blocks.len() {
+        let b = di_block(idx.blocks, i)
+        let span = index_block_lines(idx, i)
+        if b.kind == "list" && b.items.len() > 1 {
+            for k in 0..b.items.len() {
+                let lo = if k == 0 { span.0 } else { span.0 + (b.items.get(k) ?? 0) }
+                let next = b.items.get(k + 1)
+                let hi = if next == null { span.1 } else { span.0 + next! }
+                out.push(Row { block = i, lo, hi, part = "item", n = k })
+            }
+        } else if (b.kind == "fence" || b.kind == "card") && span.1 - span.0 > DI_CODE_ROW_LINES {
+            let k = 0
+            let lo = span.0
+            while lo < span.1 {
+                let hi = di_min(lo + DI_CODE_ROW_LINES, span.1)
+                out.push(Row { block = i, lo, hi, part = "code", n = k })
+                k = k + 1
+                lo = hi
+            }
+        } else {
+            out.push(Row { block = i, lo = span.0, hi = span.1, part = "whole", n = 0 })
+        }
+    }
+    out
+}
+
+/// The blocks' shapes as one string: two indexes of one text agree
+/// exactly when their keys are equal.
+fn index_key(idx: Index) -> str {
+    let parts = idx.blocks.map(|b: Block| b.start.to_str() + ":" + b.kind + ":" + b.level.to_str() + ":" + b.mark + ":" + b.info + ":" + di_items_key(b.items) + ":" + b.defs.join("|"))
+    idx.line_count.to_str() + "#" + parts.join(";") + "#" + idx.links.join("|")
+}
+
+/// Brings `idx` up to date with `src` after `edits` (in the order they
+/// were applied). Reparses a window from one block before the first
+/// touched block. The window ends at the start of an untouched block
+/// that the new parse also starts; it doubles past the edit until such
+/// a block or the end of the text turns up. A block boundary depends
+/// only on the lines up to it, so the blocks after that point are the
+/// old ones, shifted.
+// r[impl doc.index.incremental]
+fn index_apply(idx: Index, src: str, edits: [LineEdit]) -> Applied {
+    let lines = src.split("\n")
+    let line_count = lines.len()
+    let blocks = idx.blocks.map(|b: Block| di_copy_block(b))
+    let count = blocks.len()
+    let none = Applied {
+        index = Index { blocks, ..idx },
+        splice = Splice { old_lo = 0, old_hi = 0, new_lo = 0, new_hi = 0, globals_changed = false },
+        stats = ApplyStats { reused_prefix = count, reparsed_blocks = 0, reused_suffix = 0, parsed_lines = 0, windows = 0 },
+    }
+    if edits.len() == 0 { return none }
+    let dirty_lo = -1
+    let dirty_hi = -1
+    for e in edits {
+        let lo2 = e.line
+        let hi2 = e.line + e.added
+        if dirty_lo < 0 {
+            dirty_lo = lo2
+            dirty_hi = hi2
+        } else {
+            dirty_lo = di_min(di_map_line(e, dirty_lo), lo2)
+            dirty_hi = di_max(di_map_line(e, dirty_hi), hi2)
+        }
+        if e.removed != 0 || e.added != 0 {
+            for b in blocks {
+                if b.start > e.line { b.start = di_map_line(e, b.start) }
+            }
+        }
+    }
+    let from_line = di_min(dirty_lo, line_count - 1)
+    let to_line = di_max(di_min(dirty_hi, line_count - 1), from_line)
+    // The first touched block holds `from_line` or starts on it.
+    let first = 0
+    while first < count && di_block(blocks, first).start < from_line { first = first + 1 }
+    if first > 0 && (first == count || di_block(blocks, first).start > from_line) { first = first - 1 }
+    let last = first
+    while last + 1 < count && di_block(blocks, last + 1).start <= to_line { last = last + 1 }
+    // A closer typed below an unclosed `---` at line 0 turns everything
+    // above it into front matter.
+    if idx.dialect == "md" && first > 0 && di_block(blocks, 0).kind != "front" && di_line(lines, 0).trim() == "---" {
+        for l in from_line..(to_line + 1) {
+            let t = di_line(lines, l).trim()
+            if t == "---" || t == "..." { first = 0 }
+        }
+    }
+    let window_block = di_max(first - 1, 0)
+    let window_start = if window_block == 0 { 0 } else { di_block(blocks, window_block).start }
+    let guard = last + 1
+    let span = 1
+    let parsed: [Block] = []
+    let resync = count
+    let parsed_lines = 0
+    let windows = 0
+    while true {
+        let end_block = di_min(guard + span, count)
+        let window_end = if end_block == count { line_count } else { di_block(blocks, end_block).start }
+        let got = di_parse_window(lines, window_start, window_end, idx.dialect)
+        parsed_lines = parsed_lines + window_end - window_start
+        windows = windows + 1
+        let found = -1
+        for c in guard..end_block {
+            let line = di_block(blocks, c).start
+            if got.any(|b: Block| b.start == line) {
+                found = c
+                break
+            }
+        }
+        if found >= 0 {
+            let line = di_block(blocks, found).start
+            parsed = got.filter(|b: Block| b.start < line)
+            resync = found
+            break
+        }
+        if end_block == count {
+            parsed = got
+            resync = count
+            break
+        }
+        span = span * 2
+    }
+    // The block before the edit is reparsed only to see whether the edit
+    // joins it; unchanged, it keeps its generation and its rows.
+    let replace_from = window_block
+    if window_block < first && parsed.len() > 0 {
+        let second = parsed.get(1)
+        let new_end = if second != null { second!.start } else if resync == count { line_count } else { di_block(blocks, resync).start }
+        let old = di_block(blocks, window_block)
+        let p0 = di_block(parsed, 0)
+        if p0.start == old.start && new_end == di_block(blocks, window_block + 1).start && di_same_shape(p0, old) {
+            parsed = parsed.slice(1, parsed.len())
+            replace_from = replace_from + 1
+        }
+    }
+    let gen = idx.next_gen
+    for b in parsed {
+        b.gen = gen
+        gen = gen + 1
+    }
+    let out: [Block] = blocks.slice(0, replace_from)
+    out.extend(parsed)
+    out.extend(blocks.slice(resync, count))
+    let links = di_globals(out)
+    let index = Index { blocks = out, line_count, next_gen = gen, dialect = idx.dialect, links }
+    Applied {
+        index,
+        splice = Splice { old_lo = replace_from, old_hi = resync, new_lo = replace_from, new_hi = replace_from + parsed.len(), globals_changed = links.join("|") != idx.links.join("|") },
+        stats = ApplyStats { reused_prefix = replace_from, reparsed_blocks = parsed.len(), reused_suffix = count - resync, parsed_lines, windows },
+    }
+}
+
+fn di_map_line(e: LineEdit, line: int) -> int {
+    if line <= e.line { line } else if line <= e.line + e.removed { e.line } else { line - e.removed + e.added }
+}
+
+// ── Text positions ───────────────────────────────────────────────────
+
+/// A document as a list of characters, its line starts and its index.
+struct Doc {
+    src: str,
+    cs: [str],
+    starts: [int],
+    idx: Index,
+    dialect: str,
+}
+
+fn di_starts(cs: [str]) -> [int] {
+    let out: [int] = [0]
+    for i in 0..cs.len() {
+        if (cs.get(i) ?? "") == "\n" { out.push(i + 1) }
+    }
+    out
+}
+
+/// A document and a fresh index of it.
+fn doc_new(src: str, dialect: str) -> Doc @scans {
+    let cs = src.chars()
+    Doc { src, cs, starts = di_starts(cs), idx = index_build(src, dialect), dialect }
+}
+
+fn doc_len(d: Doc) -> int { d.cs.len() }
+
+/// The line holding character offset `at`.
+fn doc_line_of(d: Doc, at: int) -> int {
+    let lo = 0
+    let hi = d.starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) ~/ 2
+        if (d.starts.get(mid) ?? 0) <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn doc_line_lo(d: Doc, line: int) -> int { d.starts.get(line) ?? d.cs.len() }
+
+/// The end of `line`, before its line break.
+fn doc_line_hi(d: Doc, line: int) -> int {
+    let next = d.starts.get(line + 1)
+    if next == null { d.cs.len() } else { next! - 1 }
+}
+
+fn doc_slice(d: Doc, lo: int, hi: int) -> str { d.cs.slice(lo, hi).join("") }
+
+fn doc_line_text(d: Doc, line: int) -> str { doc_slice(d, doc_line_lo(d, line), doc_line_hi(d, line)) }
+
+fn di_count_breaks(cs: [str]) -> int { cs.filter(|c: str| c == "\n").len() }
+
+/// The line effect of replacing `lo..hi` with `text`.
+fn doc_line_edit(d: Doc, lo: int, hi: int, text: str) -> LineEdit {
+    LineEdit { line = doc_line_of(d, lo), removed = di_count_breaks(d.cs.slice(lo, hi)), added = di_count_breaks(text.chars()) }
+}
+
+/// The content lines of block `b`: its lines without the blank tail.
+fn doc_block_span(d: Doc, b: int) -> (int, int) @scans {
+    let span = index_block_lines(d.idx, b)
+    let hi = span.1
+    while hi > span.0 + 1 && doc_line_text(d, hi - 1).trim() == "" { hi = hi - 1 }
+    (span.0, hi)
+}
+
+// ── Projection ───────────────────────────────────────────────────────
+
+/// A run of visible text and its source. `kind` is "text" or "code" for
+/// characters equal to their source, else an atom: "softbreak",
+/// "hardbreak", "blockbreak", "escape", "task" or "rule".
+struct Piece {
+    src_lo: int,
+    src_hi: int,
+    vis_lo: int,
+    vis_hi: int,
+    kind: str,
+}
+
+/// An inline container ("strong", "emph", "strike", "code", "link") and
+/// its open and close markers in the source.
+struct Inline {
+    kind: str,
+    open_lo: int,
+    open_hi: int,
+    close_lo: int,
+    close_hi: int,
+}
+
+/// The visible text of a run of blocks, each piece's source range and
+/// the inline containers. Offsets are the document's.
+struct Projection {
+    vis: [str],
+    pieces: [Piece],
+    inlines: [Inline],
+}
+
+/// One content character of a block, or a line join (`ch == "\n"`, the
+/// hidden source `src..hi` between two content lines).
+struct SrcCell {
+    ch: str,
+    src: int,
+    hi: int,
+}
+
+fn di_cell(cells: [SrcCell], k: int) -> SrcCell { cells.get(k) ?? SrcCell { ch = "", src = 0, hi = 0 } }
+
+fn di_ch(cells: [SrcCell], k: int) -> str { di_cell(cells, k).ch }
+
+fn di_space(ch: str) -> bool { ch == " " || ch == "\t" || ch == "\n" || ch == "" }
+
+fn di_punct(ch: str) -> bool { "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".contains(ch) && ch != "" }
+
+/// Where the content of line `line` of block kind `kind` starts.
+fn doc_content_lo(d: Doc, line: int, kind: str, first: bool) -> int @scans {
+    let lo = doc_line_lo(d, line)
+    let cs = d.cs.slice(lo, doc_line_hi(d, line))
+    let at = di_lead_chars(cs)
+    if kind == "heading" && first {
+        let mark = if d.dialect == "memex" { "=" } else { "#" }
+        at = at + di_run(cs, at, mark)
+        at = at + di_lead_chars(cs.slice(at, cs.len()))
+    } else if kind == "quote" {
+        while (cs.get(at) ?? "") == ">" {
+            at = at + 1
+            if (cs.get(at) ?? "") == " " { at = at + 1 }
+            at = at + di_lead_chars(cs.slice(at, cs.len()))
+        }
+    } else if kind == "list" {
+        let m = di_list_marker(cs, at, d.dialect)
+        if m.kind == "list" {
+            at = at + m.width
+            at = at + di_lead_chars(cs.slice(at, cs.len()))
+        }
+    }
+    lo + di_min(at, cs.len())
+}
+
+fn di_is_item_line(d: Doc, line: int) -> bool @scans {
+    let cs = doc_line_text(d, line).chars()
+    di_list_marker(cs, di_lead_chars(cs), d.dialect).kind == "list"
+}
+
+struct ProjState {
+    vis: [str],
+    pieces: [Piece],
+    inlines: [Inline],
+    pending: bool,
+}
+
+/// Appends visible `text` for source `lo..hi`. Text pieces with adjacent
+/// sources merge.
+fn di_push(st: ProjState, lo: int, hi: int, text: str, kind: str) -> () {
+    let tcs = text.chars()
+    if tcs.len() == 0 { return }
+    if st.pending {
+        st.pending = false
+        let last = st.pieces.get(st.pieces.len() - 1)
+        if last != null {
+            let at = st.vis.len()
+            st.vis.push("\n")
+            st.pieces.push(Piece { src_lo = last!.src_hi, src_hi = di_max(lo, last!.src_hi), vis_lo = at, vis_hi = at + 1, kind = "blockbreak" })
+        }
+    }
+    let at = st.vis.len()
+    let last = st.pieces.get(st.pieces.len() - 1)
+    if last != null && (kind == "text" || kind == "code") && last!.kind == kind && last!.src_hi == lo && hi - lo == tcs.len() {
+        let lp = last!
+        st.vis.extend(tcs)
+        lp.src_hi = hi
+        lp.vis_hi = st.vis.len()
+        return
+    }
+    st.vis.extend(tcs)
+    st.pieces.push(Piece { src_lo = lo, src_hi = hi, vis_lo = at, vis_hi = st.vis.len(), kind })
+}
+
+/// The next `n`-backtick run at or after `k` and before `hi`, or -1.
+fn di_find_ticks(cells: [SrcCell], k: int, hi: int, n: int) -> int {
+    let j = k
+    while j < hi {
+        if di_ch(cells, j) == "`" {
+            let m = 0
+            while j + m < hi && di_ch(cells, j + m) == "`" { m = m + 1 }
+            if m == n { return j }
+            j = j + m
+        } else {
+            j = j + 1
+        }
+    }
+    -1
+}
+
+fn di_at(cells: [SrcCell], k: int, s: str) -> bool @scans {
+    let cs = s.chars()
+    for i in 0..cs.len() {
+        if di_ch(cells, k + i) != (cs.get(i) ?? "") { return false }
+    }
+    true
+}
+
+/// The delimiter run of an emphasis-like mark at `k`: its text and kind.
+fn di_delim(cells: [SrcCell], k: int, dialect: str) -> (str, str) {
+    let ch = di_ch(cells, k)
+    if dialect == "memex" {
+        if ch == "*" { return ("*", "strong") }
+        if ch == "_" { return ("_", "emph") }
+        return ("", "")
+    }
+    if di_at(cells, k, "**") { return ("**", "strong") }
+    if di_at(cells, k, "__") { return ("__", "strong") }
+    if di_at(cells, k, "~~") { return ("~~", "strike") }
+    if ch == "*" { return ("*", "emph") }
+    if ch == "_" { return ("_", "emph") }
+    ("", "")
+}
+
+/// The closing delimiter for `d` opened at `k`, before `hi`, or -1. The
+/// open must touch text on its right and the close on its left; a
+/// single `*` never closes inside a `**` run.
+fn di_find_close(cells: [SrcCell], k: int, hi: int, d: str, dialect: str) -> int {
+    let n = d.chars().len()
+    if di_space(di_ch(cells, k + n)) { return -1 }
+    let j = k + n + 1
+    while j + n <= hi {
+        if di_ch(cells, j) == "`" {
+            let m = 0
+            while j + m < hi && di_ch(cells, j + m) == "`" { m = m + 1 }
+            let close = di_find_ticks(cells, j + m, hi, m)
+            if close >= 0 {
+                j = close + m
+                continue
+            }
+        }
+        if di_at(cells, j, d) && !di_space(di_ch(cells, j - 1)) {
+            let mark = d.chars().get(0) ?? ""
+            let run_lo = j
+            while run_lo > k + n && di_ch(cells, run_lo - 1) == mark { run_lo = run_lo - 1 }
+            let run_hi = j
+            while run_hi < hi && di_ch(cells, run_hi) == mark { run_hi = run_hi + 1 }
+            if dialect == "memex" || run_hi - run_lo == n || n == 2 {
+                return j
+            }
+            j = run_hi
+            continue
+        }
+        j = j + 1
+    }
+    -1
+}
+
+/// Projects content cells `lo..hi` into `st`, recognizing inline containers.
+fn di_scan(st: ProjState, cells: [SrcCell], lo: int, hi: int, dialect: str) -> () @scans {
+    let k = lo
+    while k < hi {
+        let c = di_cell(cells, k)
+        let ch = c.ch
+        if ch == "\n" {
+            di_push(st, c.src, c.hi, " ", "softbreak")
+            k = k + 1
+            continue
+        }
+        if ch == "\\" {
+            let next = di_cell(cells, k + 1)
+            if k + 1 < hi && next.ch == "\n" {
+                di_push(st, c.src, next.hi, "\n", "hardbreak")
+                k = k + 2
+                continue
+            }
+            if k + 1 < hi && di_punct(next.ch) {
+                di_push(st, c.src, next.src + 1, next.ch, "escape")
+                k = k + 2
+                continue
+            }
+        }
+        if ch == "`" {
+            let n = 0
+            while k + n < hi && di_ch(cells, k + n) == "`" { n = n + 1 }
+            let close = di_find_ticks(cells, k + n, hi, n)
+            if close >= 0 {
+                st.inlines.push(Inline { kind = "code", open_lo = c.src, open_hi = di_cell(cells, k + n - 1).src + 1, close_lo = di_cell(cells, close).src, close_hi = di_cell(cells, close + n - 1).src + 1 })
+                for j in (k + n)..close {
+                    let cj = di_cell(cells, j)
+                    if cj.ch == "\n" { di_push(st, cj.src, cj.hi, " ", "softbreak") } else { di_push(st, cj.src, cj.src + 1, cj.ch, "code") }
+                }
+                k = close + n
+                continue
+            }
+            for j in k..(k + n) { di_push(st, di_cell(cells, j).src, di_cell(cells, j).src + 1, "`", "text") }
+            k = k + n
+            continue
+        }
+        let dk = di_delim(cells, k, dialect)
+        if dk.0 != "" {
+            let n = dk.0.chars().len()
+            let close = di_find_close(cells, k, hi, dk.0, dialect)
+            if close > k + n {
+                st.inlines.push(Inline { kind = dk.1, open_lo = c.src, open_hi = di_cell(cells, k + n - 1).src + 1, close_lo = di_cell(cells, close).src, close_hi = di_cell(cells, close + n - 1).src + 1 })
+                di_scan(st, cells, k + n, close, dialect)
+                k = close + n
+                continue
+            }
+        }
+        if ch == "[" && dialect == "md" {
+            let link = di_md_link(cells, k, hi)
+            if link.0 >= 0 {
+                let close_hi = di_cell(cells, link.1).src + 1
+                st.inlines.push(Inline { kind = "link", open_lo = c.src, open_hi = c.src + 1, close_lo = di_cell(cells, link.0).src, close_hi })
+                di_scan(st, cells, k + 1, link.0, dialect)
+                k = link.1 + 1
+                continue
+            }
+        }
+        if ch == "[" && dialect == "memex" && di_ch(cells, k + 1) == "[" {
+            let link = di_memex_page_link(cells, k, hi)
+            if link.0 >= 0 {
+                st.inlines.push(Inline { kind = "link", open_lo = c.src, open_hi = di_cell(cells, link.0 - 1).src + 1, close_lo = di_cell(cells, link.1).src, close_hi = di_cell(cells, link.1 + 1).src + 1 })
+                di_scan(st, cells, link.0, link.1, dialect)
+                k = link.1 + 2
+                continue
+            }
+        }
+        if ch == "#" && dialect == "memex" && di_at(cells, k, "#link(\"") {
+            let link = di_memex_url_link(cells, k, hi)
+            if link.0 >= 0 {
+                st.inlines.push(Inline { kind = "link", open_lo = c.src, open_hi = di_cell(cells, link.0 - 1).src + 1, close_lo = di_cell(cells, link.1).src, close_hi = di_cell(cells, link.1).src + 1 })
+                di_scan(st, cells, link.0, link.1, dialect)
+                k = link.1 + 1
+                continue
+            }
+        }
+        di_push(st, c.src, c.src + 1, ch, "text")
+        k = k + 1
+    }
+}
+
+/// `[label](url)` at `k`: the cell of `]` and of `)`, or (-1, -1).
+fn di_md_link(cells: [SrcCell], k: int, hi: int) -> (int, int) {
+    let j = k + 1
+    while j < hi && di_ch(cells, j) != "]" && di_ch(cells, j) != "[" { j = j + 1 }
+    if j + 1 >= hi || di_ch(cells, j) != "]" || di_ch(cells, j + 1) != "(" || j == k + 1 { return (-1, -1) }
+    let m = j + 2
+    while m < hi && di_ch(cells, m) != ")" && di_ch(cells, m) != "\n" { m = m + 1 }
+    if m >= hi || di_ch(cells, m) != ")" { return (-1, -1) }
+    (j, m)
+}
+
+/// `[[page|label]]` or `[[page]]` at `k`: the first visible cell and the
+/// cell of the closing `]]`, or (-1, -1).
+fn di_memex_page_link(cells: [SrcCell], k: int, hi: int) -> (int, int) {
+    let j = k + 2
+    let bar = -1
+    while j + 1 < hi && !di_at(cells, j, "]]") {
+        if di_ch(cells, j) == "\n" { return (-1, -1) }
+        if di_ch(cells, j) == "|" && bar < 0 { bar = j }
+        j = j + 1
+    }
+    if j + 1 >= hi || !di_at(cells, j, "]]") { return (-1, -1) }
+    let lo = if bar >= 0 { bar + 1 } else { k + 2 }
+    if lo >= j { return (-1, -1) }
+    (lo, j)
+}
+
+/// `#link("url")[label]` at `k`: the first label cell and the cell of `]`.
+fn di_memex_url_link(cells: [SrcCell], k: int, hi: int) -> (int, int) {
+    let j = k + 7
+    while j < hi && !di_at(cells, j, "\")[") {
+        if di_ch(cells, j) == "\n" { return (-1, -1) }
+        j = j + 1
+    }
+    if j >= hi { return (-1, -1) }
+    let lo = j + 3
+    let m = lo
+    while m < hi && di_ch(cells, m) != "]" { m = m + 1 }
+    if m >= hi || m == lo { return (-1, -1) }
+    (lo, m)
+}
+
+/// The content cells of block `b`: its lines after their container
+/// prefixes, joined by line-join cells.
+fn di_block_cells(d: Doc, first_line: int, last_line: int, kind: str) -> [SrcCell] @scans {
+    let cells: [SrcCell] = []
+    for line in first_line..last_line {
+        let lo = doc_content_lo(d, line, kind, line == first_line || (kind == "list" && di_is_item_line(d, line)))
+        let hi = doc_line_hi(d, line)
+        if line > first_line {
+            let prev_hi = doc_line_hi(d, line - 1)
+            cells.push(SrcCell { ch = "\n", src = prev_hi, hi = lo })
+        }
+        for at in lo..hi { cells.push(SrcCell { ch = d.cs.get(at) ?? "", src = at, hi = at + 1 }) }
+    }
+    cells
+}
+
+/// Projects blocks `b0..b1` of the document.
+// r[impl doc.projection.map]
+fn doc_project(d: Doc, b0: int, b1: int) -> Projection {
+    let st = ProjState { vis = [], pieces = [], inlines = [], pending = false }
+    for b in b0..di_min(b1, d.idx.blocks.len()) {
+        let blk = di_block(d.idx.blocks, b)
+        let span = doc_block_span(d, b)
+        if st.pieces.len() > 0 { st.pending = true }
+        if blk.kind == "blank" || blk.kind == "front" { continue }
+        if blk.kind == "fence" || blk.kind == "card" {
+            // The fence lines are hidden; each content line shows as written.
+            let closed = span.1 - span.0 >= 2 && di_closes(doc_line_text(d, span.1 - 1), blk.mark, blk.level)
+            let hi_line = if closed { span.1 - 1 } else { span.1 }
+            for line in (span.0 + 1)..hi_line {
+                let lo = doc_line_lo(d, line)
+                let hi = doc_line_hi(d, line)
+                if line > span.0 + 1 {
+                    di_push(st, lo - 1, lo, "\n", "code")
+                }
+                if hi > lo { di_push(st, lo, hi, doc_slice(d, lo, hi), "code") }
+            }
+            continue
+        }
+        if blk.kind == "rule" {
+            let lo = doc_line_lo(d, span.0)
+            di_push(st, lo, doc_line_hi(d, span.0), DI_OBJECT, "rule")
+            continue
+        }
+        if blk.kind == "table" {
+            for line in span.0..span.1 {
+                let lo = doc_line_lo(d, line)
+                let hi = doc_line_hi(d, line)
+                if line > span.0 { di_push(st, lo - 1, lo, "\n", "text") }
+                di_push(st, lo, hi, doc_slice(d, lo, hi), "text")
+            }
+            continue
+        }
+        if blk.kind == "list" {
+            // Each item is its own run, joined by a block break.
+            let lines: [int] = blk.items.map(|x| blk.start + x)
+            lines.push(span.1)
+            for k in 0..blk.items.len() {
+                let lo_line = lines.get(k) ?? span.0
+                let hi_line = lines.get(k + 1) ?? span.1
+                while hi_line > lo_line + 1 && doc_line_text(d, hi_line - 1).trim() == "" { hi_line = hi_line - 1 }
+                if k > 0 && st.pieces.len() > 0 { st.pending = true }
+                let cells = di_list_cells(d, lo_line, hi_line)
+                let body = di_task_box(st, d, cells)
+                di_scan(st, cells, body, cells.len(), d.dialect)
+            }
+            continue
+        }
+        let cells = di_block_cells(d, span.0, span.1, blk.kind)
+        di_scan(st, cells, 0, cells.len(), d.dialect)
+    }
+    Projection { vis = st.vis, pieces = st.pieces, inlines = di_sort_inlines(st.inlines) }
+}
+
+/// An item's cells; a nested item line starts a run of its own.
+fn di_list_cells(d: Doc, lo_line: int, hi_line: int) -> [SrcCell] @scans {
+    let cells: [SrcCell] = []
+    for line in lo_line..hi_line {
+        let item = di_is_item_line(d, line)
+        let lo = doc_content_lo(d, line, "list", item)
+        let hi = doc_line_hi(d, line)
+        if line > lo_line {
+            cells.push(SrcCell { ch = "\n", src = doc_line_hi(d, line - 1), hi = lo })
+        }
+        for at in lo..hi { cells.push(SrcCell { ch = d.cs.get(at) ?? "", src = at, hi = at + 1 }) }
+    }
+    cells
+}
+
+/// A Markdown task box `[ ] ` / `[x] ` at the start of an item: an atom.
+/// Answers the first cell after it.
+fn di_task_box(st: ProjState, d: Doc, cells: [SrcCell]) -> int {
+    if d.dialect != "md" || cells.len() < 3 { return 0 }
+    let mid = di_ch(cells, 1)
+    if di_ch(cells, 0) == "[" && (mid == " " || mid == "x" || mid == "X") && di_ch(cells, 2) == "]" && di_space(di_ch(cells, 3)) {
+        let hi = if di_ch(cells, 3) == " " { di_cell(cells, 3).src + 1 } else { di_cell(cells, 2).src + 1 }
+        di_push(st, di_cell(cells, 0).src, hi, if mid == " " { "☐" } else { "☑" }, "task")
+        return if di_ch(cells, 3) == " " { 4 } else { 3 }
+    }
+    0
+}
+
+fn di_sort_inlines(xs: [Inline]) -> [Inline] {
+    // Insertion order is already by open position within a block; merge by
+    // a stable selection so nested scans (pushed later) stay in place.
+    let out: [Inline] = []
+    let rest = xs.map(|x| x)
+    while rest.len() > 0 {
+        let best = 0
+        for i in 1..rest.len() {
+            if (rest.get(i)?.open_lo ?? 0) < (rest.get(best)?.open_lo ?? 0) { best = i }
+        }
+        out.push(rest.get(best) ?? Inline { kind = "", open_lo = 0, open_hi = 0, close_lo = 0, close_hi = 0 })
+        rest = rest.filter(|x: Inline| x.open_lo != (rest.get(best)?.open_lo ?? -1))
+    }
+    out
+}
+
+fn di_piece(p: Projection, i: int) -> Piece { p.pieces.get(i) ?? Piece { src_lo = 0, src_hi = 0, vis_lo = 0, vis_hi = 0, kind = "" } }
+
+fn di_atomic(kind: str) -> bool { kind != "text" && kind != "code" }
+
+fn proj_text(p: Projection) -> str { p.vis.join("") }
+
+fn proj_len(p: Projection) -> int { p.vis.len() }
+
+/// The source offset of visible position `at`. On a boundary between two
+/// pieces, `left` picks the left piece's end, else the right one's start.
+fn proj_to_source(p: Projection, at: int, left: bool) -> int {
+    let n = p.pieces.len()
+    if n == 0 { return 0 }
+    let last = di_piece(p, n - 1)
+    if at >= last.vis_hi { return last.src_hi }
+    let i = 0
+    while i < n && di_piece(p, i).vis_hi < at { i = i + 1 }
+    let piece = di_piece(p, i)
+    if at <= piece.vis_lo { return piece.src_lo }
+    if at < piece.vis_hi {
+        if !di_atomic(piece.kind) { return piece.src_lo + (at - piece.vis_lo) }
+        return if left { piece.src_lo } else { piece.src_hi }
+    }
+    if left { return piece.src_hi }
+    let next = p.pieces.get(i + 1)
+    if next == null { piece.src_hi } else { next!.src_lo }
+}
+
+/// The visible position of source offset `src`. Hidden source (markers,
+/// prefixes) maps to the visible boundary it sits at; a position inside
+/// an atom maps to the atom's start.
+fn proj_to_visible(p: Projection, src: int) -> int {
+    let n = p.pieces.len()
+    let i = 0
+    while i < n && di_piece(p, i).src_hi <= src { i = i + 1 }
+    if i >= n { return p.vis.len() }
+    let piece = di_piece(p, i)
+    if src <= piece.src_lo { return piece.vis_lo }
+    if di_atomic(piece.kind) { return piece.vis_lo }
+    piece.vis_lo + (src - piece.src_lo)
+}
+
+/// Where typing at visible `at` inserts: inside emphasis, strong, strike
+/// and code that end there, after a link that ends there.
+fn proj_caret_source(p: Projection, at: int) -> int {
+    let src = proj_to_source(p, at, true)
+    if at == 0 { return src }
+    let moved = true
+    while moved {
+        moved = false
+        for il in p.inlines {
+            if il.kind == "link" && il.close_lo == src {
+                src = il.close_hi
+                moved = true
+            }
+        }
+    }
+    src
+}
+
+/// Delimiter characters the projection shows as text: markers no pair
+/// closed. A plan never adds one, and never leaves a fence open.
+// r[impl doc.plan.balanced]
+fn doc_stray_marks(d: Doc) -> int {
+    let p = doc_project(d, 0, d.idx.blocks.len())
+    let n = 0
+    for piece in p.pieces {
+        if piece.kind != "text" { continue }
+        for k in piece.vis_lo..piece.vis_hi {
+            let ch = p.vis.get(k) ?? ""
+            if ch == "*" || ch == "`" || (ch == "~" && d.dialect == "md") { n = n + 1 }
+        }
+    }
+    for i in 0..d.idx.blocks.len() {
+        let b = di_block(d.idx.blocks, i)
+        if b.kind == "fence" || b.kind == "card" {
+            let span = doc_block_span(d, i)
+            if span.1 - span.0 < 2 || !di_closes(doc_line_text(d, span.1 - 1), b.mark, b.level) { n = n + 1 }
+        }
+    }
+    n
+}
+
+// ── Plans ────────────────────────────────────────────────────────────
+
+/// One source replacement: characters `lo..hi` become `text`.
+struct Edit {
+    lo: int,
+    hi: int,
+    text: str,
+}
+
+/// A key's edit as ascending, disjoint replacements in the old source,
+/// the caret's offset in the new source, and the rule that made it.
+struct Plan {
+    edits: [Edit],
+    caret: int,
+    rule: str,
+}
+
+fn plan_insert(at: int, text: str, rule: str) -> Plan {
+    Plan { edits = [Edit { lo = at, hi = at, text }], caret = at + text.chars().len(), rule }
+}
+
+fn plan_none(caret: int) -> Plan { Plan { edits = [], caret, rule = "none" } }
+
+/// The text after the plan's edits.
+fn plan_apply(src: str, plan: Plan) -> str {
+    let cs = src.chars()
+    let out: [str] = []
+    let at = 0
+    for e in plan.edits {
+        out.push(cs.slice(at, e.lo).join(""))
+        out.push(e.text)
+        at = e.hi
+    }
+    out.push(cs.slice(at, cs.len()).join(""))
+    out.join("")
+}
+
+/// Whether the edits are ascending, disjoint and inside `src`, and the
+/// caret lands inside the new text.
+fn plan_valid(src: str, plan: Plan) -> bool {
+    let n = src.chars().len()
+    let end = 0
+    let len = n
+    for e in plan.edits {
+        if e.lo < end || e.lo > e.hi || e.hi > n { return false }
+        len = len - (e.hi - e.lo) + e.text.chars().len()
+        end = e.hi
+    }
+    plan.caret >= 0 && plan.caret <= len
+}
+
+/// Maps an old source offset into the edited text. An offset inside a
+/// replaced range lands at the replacement's end.
+fn plan_map(plan: Plan, at: int) -> int {
+    let shift = 0
+    for e in plan.edits {
+        if at < e.lo { return at + shift }
+        if at < e.hi || (at == e.hi && e.lo == e.hi) { return e.lo + shift + e.text.chars().len() }
+        shift = shift + e.text.chars().len() - (e.hi - e.lo)
+    }
+    at + shift
+}
+
+/// The context of a caret: its block and line, where the line's content
+/// starts, and the list item or quote around it.
+struct Ctx {
+    block: int,
+    kind: str,
+    line: int,
+    line_lo: int,
+    line_hi: int,
+    content_lo: int,
+    indent: int,
+    marker: str,
+    number: int,
+    width: int,
+    task: bool,
+    quotes: int,
+    loose: bool,
+    opener: bool,
+    closer: bool,
+}
+
+fn doc_ctx(d: Doc, caret: int) -> Ctx {
+    let line = doc_line_of(d, caret)
+    let b = index_block_at_line(d.idx, line)
+    let blk = di_block(d.idx.blocks, b)
+    let lo = doc_line_lo(d, line)
+    let hi = doc_line_hi(d, line)
+    let cs = d.cs.slice(lo, hi)
+    let lead = di_lead_chars(cs)
+    let c = Ctx { block = b, kind = blk.kind, line, line_lo = lo, line_hi = hi, content_lo = lo + lead, indent = lead, marker = "", number = 0, width = 0, task = false, quotes = 0, loose = false, opener = false, closer = false }
+    if blk.kind == "fence" || blk.kind == "card" {
+        let span = doc_block_span(d, b)
+        c.opener = line == blk.start
+        c.closer = line > blk.start && line == span.1 - 1 && di_closes(doc_line_text(d, line), blk.mark, blk.level)
+        c.content_lo = lo
+        return c
+    }
+    if blk.kind == "heading" && line == blk.start {
+        c.content_lo = doc_content_lo(d, line, "heading", true)
+        return c
+    }
+    if blk.kind == "quote" {
+        let at = lead
+        while (cs.get(at) ?? "") == ">" {
+            c.quotes = c.quotes + 1
+            at = at + 1
+            if (cs.get(at) ?? "") == " " { at = at + 1 }
+        }
+        c.content_lo = lo + at
+        return c
+    }
+    if blk.kind == "list" {
+        // The item that owns this line: the nearest marker line at or
+        // above it whose indent is not deeper than the line's.
+        let l = line
+        while l >= blk.start {
+            let lcs = doc_line_text(d, l).chars()
+            let lead2 = di_lead_chars(lcs)
+            let m = di_list_marker(lcs, lead2, d.dialect)
+            if m.kind == "list" && (l == line || lead2 <= lead) {
+                c.indent = lead2
+                c.marker = m.mark
+                c.number = m.number
+                c.width = m.width
+                let after = lcs.slice(lead2 + m.width, lcs.len()).join("")
+                c.task = d.dialect == "md" && (after.starts_with("[ ]") || after.starts_with("[x]") || after.starts_with("[X]"))
+                break
+            }
+            l = l - 1
+        }
+        c.content_lo = doc_content_lo(d, line, "list", di_is_item_line(d, line))
+        let span = doc_block_span(d, b)
+        for k in span.0..span.1 {
+            if doc_line_text(d, k).trim() == "" { c.loose = true }
+        }
+    }
+    c
+}
+
+/// The marker of the item after one with `marker` and `number`.
+fn di_next_marker(c: Ctx) -> str {
+    let m = if c.marker == "." || c.marker == ")" { (c.number + 1).to_str() + c.marker } else { c.marker }
+    " ".repeat(c.indent) + m + " " + if c.task { "[ ] " } else { "" }
+}
+
+fn di_task_content(s: str) -> bool { s == "[ ]" || s == "[x]" || s == "[X]" }
+
+/// Enter: a code line, a new item, a paragraph split, or one level out.
+// r[impl doc.plan.balanced]
+fn plan_enter(d: Doc, caret: int) -> Plan @scans {
+    let c = doc_ctx(d, caret)
+    let content = doc_slice(d, di_min(c.content_lo, c.line_hi), c.line_hi).trim()
+    if c.kind == "fence" || c.kind == "card" {
+        // The fence lines stay whole: Enter on the opener opens a line
+        // below it, and on the closer a line above it (or a block after).
+        if c.closer && caret == c.line_hi { return plan_insert(caret, "\n\n", "fence.after") }
+        if c.opener { return plan_insert(c.line_hi, "\n", "code.line") }
+        if c.closer { return Plan { edits = [Edit { lo = c.line_lo, hi = c.line_lo, text = "\n" }], caret = c.line_lo, rule = "code.line" } }
+        let ind = d.cs.slice(c.line_lo, c.line_hi)
+        let pad = ind.slice(0, di_lead_chars(ind)).join("")
+        return plan_insert(caret, "\n" + pad, "code.line")
+    }
+    if c.kind == "heading" && c.line == di_block(d.idx.blocks, c.block).start {
+        if caret <= c.content_lo {
+            return Plan { edits = [Edit { lo = c.line_lo, hi = c.line_lo, text = "\n" }], caret = caret + 1, rule = "heading.down" }
+        }
+        return di_split(d, c, caret, "\n\n", "heading.split")
+    }
+    if c.kind == "list" && c.marker != "" {
+        if content == "" || (c.task && di_task_content(content)) {
+            if c.indent > 0 {
+                // An empty nested item becomes an item of its parent list.
+                let parent = doc_ctx(d, doc_line_lo(d, di_parent_item_line(d, c)))
+                return Plan { edits = [Edit { lo = c.line_lo, hi = c.line_hi, text = di_next_marker(parent) }], caret = c.line_lo + di_next_marker(parent).chars().len(), rule = "list.outdent" }
+            }
+            return Plan { edits = [Edit { lo = c.line_lo, hi = c.line_hi, text = "" }], caret = c.line_lo, rule = "list.exit" }
+        }
+        let inserted = "\n" + if c.loose { "\n" } else { "" } + di_next_marker(c)
+        return di_split(d, c, caret, inserted, "list.continue")
+    }
+    if c.kind == "quote" {
+        let prefix = "> ".repeat(c.quotes)
+        if content == "" {
+            let outer = "> ".repeat(di_max(c.quotes - 1, 0))
+            return Plan { edits = [Edit { lo = c.line_lo, hi = c.content_lo, text = outer }], caret = c.line_lo + outer.chars().len(), rule = "quote.exit" }
+        }
+        let blank = prefix.trim()
+        return di_split(d, c, caret, "\n" + blank + "\n" + prefix, "quote.split")
+    }
+    if c.kind == "para" || c.kind == "list" {
+        if content == "" { return plan_none(caret) }
+        return di_split(d, c, caret, "\n\n", "paragraph.split")
+    }
+    plan_none(caret)
+}
+
+/// A caret inside a marker (between the two `*` of `**`) moves out of
+/// it: before an open marker, after a close marker.
+fn di_outside_markers(p: Projection, caret: int) -> int {
+    let at = caret
+    for il in p.inlines {
+        if il.open_lo < at && at < il.open_hi { at = il.open_lo }
+        if il.close_lo < at && at < il.close_hi { at = il.close_hi }
+    }
+    at
+}
+
+/// A caret inside the source of an atom (between `\` and the character
+/// it escapes, inside a task box or a line's hidden prefix) moves to the
+/// atom's end, so typed text never splits it.
+fn di_outside_atoms(p: Projection, caret: int) -> int {
+    for piece in p.pieces {
+        if di_atomic(piece.kind) && piece.kind != "blockbreak" && piece.src_lo < caret && caret < piece.src_hi { return piece.src_hi }
+    }
+    caret
+}
+
+/// Inserts a break at `caret` without splitting an inline pair: each
+/// container around the caret closes before the break and opens again
+/// after it. A caret on a container's edge moves outside it first.
+fn di_split(d: Doc, c: Ctx, caret: int, inserted: str, rule: str) -> Plan {
+    let p = doc_project(d, c.block, c.block + 1)
+    let at = di_outside_markers(p, caret)
+    let moved = true
+    while moved {
+        moved = false
+        for il in p.inlines {
+            if il.open_hi == at && il.close_lo > at { at = il.open_lo; moved = true }
+            if il.close_lo == at && il.open_hi < at { at = il.close_hi; moved = true }
+        }
+    }
+    let around = p.inlines.filter(|il: Inline| il.open_hi < at && at < il.close_lo)
+    let opens = around.map(|il: Inline| doc_slice(d, il.open_lo, il.open_hi)).join("")
+    let rev = around.map(|il| il)
+    rev.reverse()
+    let closes = rev.map(|il: Inline| doc_slice(d, il.close_lo, il.close_hi)).join("")
+    let text = closes + inserted + opens
+    // A host can tell a split that had to close a pair by its rule.
+    let named = if closes == "" { rule } else { rule + "+pairs" }
+    Plan { edits = [Edit { lo = at, hi = at, text }], caret = at + text.chars().len(), rule = named }
+}
+
+/// The line of the item that holds the item at `c` (one indent level out).
+fn di_parent_item_line(d: Doc, c: Ctx) -> int {
+    let blk = di_block(d.idx.blocks, c.block)
+    let l = c.line - 1
+    while l > blk.start {
+        let cs = doc_line_text(d, l).chars()
+        let lead = di_lead_chars(cs)
+        if lead < c.indent && di_list_marker(cs, lead, d.dialect).kind == "list" { return l }
+        l = l - 1
+    }
+    blk.start
+}
+
+/// Typing: raw text, except that leading spaces at a line's content start
+/// do nothing outside code, a table pipe is escaped, and the third
+/// backtick of a fence at a line's end writes the closing fence.
+fn plan_type(d: Doc, caret: int, typed: str) -> Plan @scans {
+    let c = doc_ctx(d, caret)
+    let code = c.kind == "fence" || c.kind == "card"
+    if !code && typed.trim() == "" && typed != "" && !typed.contains("\n") && caret == c.content_lo {
+        return Plan { edits = [], caret, rule = "type.lead-space" }
+    }
+    if code && c.closer && typed.trim() != "" {
+        // Text never goes into a closing fence: it starts a paragraph below.
+        return plan_insert(c.line_hi, "\n\n" + typed, "type.after-fence")
+    }
+    if code && c.opener {
+        // Inside the fence run, typing goes after it, into the info string.
+        let lcs = d.cs.slice(c.line_lo, c.line_hi)
+        let lead = di_lead_chars(lcs)
+        let run_hi = c.line_lo + lead + di_run(lcs, lead, lcs.get(lead) ?? "`")
+        if caret < run_hi { return plan_insert(run_hi, typed, "type.info") }
+    }
+    let text = if c.kind == "table" { typed.replace("|", "\\|") } else { typed }
+    if !code && (typed == "`" || typed == "~") && caret == c.line_hi {
+        let line = doc_slice(d, c.content_lo, c.line_hi)
+        if line == typed + typed {
+            let pad = " ".repeat(di_max(c.content_lo - c.line_lo, 0))
+            let closing = "\n" + pad + typed + typed + typed
+            return Plan { edits = [Edit { lo = caret, hi = caret, text = typed + closing }], caret = caret + 1, rule = "type.fence" }
+        }
+    }
+    let p = doc_project(d, c.block, c.block + 1)
+    let at = if code { caret } else { di_outside_markers(p, di_outside_atoms(p, caret)) }
+    plan_insert(at, text, "type")
+}
+
+/// The inlines whose content is exactly the source range `lo..hi`.
+fn di_wrapping(p: Projection, lo: int, hi: int) -> [Inline] {
+    p.inlines.filter(|il: Inline| il.open_hi == lo && il.close_lo == hi)
+}
+
+/// Erases `lo..hi`. When that empties an inline container, its markers
+/// go too, so no lone delimiter is left behind.
+fn di_erase(p: Projection, lo: int, hi: int, rule: str) -> Plan {
+    let a = lo
+    let b = hi
+    let grew = true
+    let r = rule
+    while grew {
+        grew = false
+        for il in di_wrapping(p, a, b) {
+            a = il.open_lo
+            b = il.close_hi
+            grew = true
+            r = "inline.empty"
+        }
+    }
+    Plan { edits = [Edit { lo = a, hi = b, text = "" }], caret = a, rule = r }
+}
+
+fn di_proj_around(d: Doc, block: int) -> Projection {
+    doc_project(d, block, block + 1)
+}
+
+/// Block `b`'s content bounds: the source of its first and last visible
+/// characters, and where its first line's content starts and its last
+/// content line ends. A join cuts between the line bounds, so markers
+/// at either end stay whole.
+struct Bounds {
+    vis_lo: int,
+    vis_hi: int,
+    line_lo: int,
+    line_hi: int,
+}
+
+fn di_block_bounds(d: Doc, b: int) -> Bounds {
+    let p = di_proj_around(d, b)
+    let span = doc_block_span(d, b)
+    let kind = di_block(d.idx.blocks, b).kind
+    let lo = doc_content_lo(d, span.0, kind, true)
+    let hi = doc_line_hi(d, span.1 - 1)
+    if p.pieces.len() == 0 { return Bounds { vis_lo = lo, vis_hi = lo, line_lo = lo, line_hi = hi } }
+    Bounds { vis_lo = di_piece(p, 0).src_lo, vis_hi = di_piece(p, p.pieces.len() - 1).src_hi, line_lo = lo, line_hi = hi }
+}
+
+fn di_island(kind: str) -> bool { kind == "fence" || kind == "card" || kind == "table" || kind == "rule" || kind == "front" }
+
+/// Backspace: deletes the visible character before the caret, removes a
+/// heading, list or quote marker at the content start, or joins the
+/// block to the one above.
+// r[impl doc.plan.balanced]
+fn plan_backspace(d: Doc, caret: int) -> Plan @scans {
+    let c = doc_ctx(d, caret)
+    let line_text = doc_slice(d, c.line_lo, c.line_hi)
+    if line_text.trim() == "" && c.line > 0 {
+        // A blank line: take the blank lines back to the text above.
+        let at = c.line_lo
+        while at > 0 && di_space(d.cs.get(at - 1) ?? "") { at = at - 1 }
+        let above = index_block_at_line(d.idx, doc_line_of(d, di_max(at - 1, 0)))
+        if di_island(di_block(d.idx.blocks, above).kind) && at < c.line_lo { at = at + 1 }
+        if at >= caret { return plan_none(caret) }
+        return Plan { edits = [Edit { lo = at, hi = caret, text = "" }], caret = at, rule = "blank.back" }
+    }
+    if c.kind == "fence" || c.kind == "card" {
+        if c.opener || c.closer || caret == c.line_lo { return plan_none(caret) }
+        return Plan { edits = [Edit { lo = caret - 1, hi = caret, text = "" }], caret = caret - 1, rule = "code.char" }
+    }
+    if caret <= c.content_lo && c.content_lo > c.line_lo && (c.kind == "heading" || c.kind == "quote" || (c.kind == "list" && di_is_item_line(d, c.line))) {
+        if c.kind == "quote" {
+            let outer = "> ".repeat(di_max(c.quotes - 1, 0))
+            return Plan { edits = [Edit { lo = c.line_lo, hi = c.content_lo, text = outer }], caret = c.line_lo + outer.chars().len(), rule = "prefix.remove" }
+        }
+        let keep = if c.kind == "list" { " ".repeat(c.indent) } else { "" }
+        return Plan { edits = [Edit { lo = c.line_lo, hi = c.content_lo, text = keep }], caret = c.line_lo + keep.chars().len(), rule = "prefix.remove" }
+    }
+    let p = doc_project(d, di_max(c.block - 1, 0), c.block + 1)
+    let v = proj_to_visible(p, caret)
+    let own = di_block_bounds(d, c.block)
+    if caret <= own.vis_lo || v == 0 {
+        if c.block == 0 { return plan_none(caret) }
+        let prev = c.block - 1
+        let pk = di_block(d.idx.blocks, prev).kind
+        if di_island(pk) || pk == "blank" { return plan_none(caret) }
+        let prev_hi = di_block_bounds(d, prev).line_hi
+        return Plan { edits = [Edit { lo = prev_hi, hi = own.line_lo, text = "" }], caret = prev_hi, rule = "block.join" }
+    }
+    let i = 0
+    while i < p.pieces.len() && di_piece(p, i).vis_hi < v { i = i + 1 }
+    let piece = di_piece(p, i)
+    if piece.vis_lo >= v && i > 0 { piece = di_piece(p, i - 1) }
+    if piece.kind == "blockbreak" { return plan_none(caret) }
+    if di_atomic(piece.kind) { return di_erase(p, piece.src_lo, piece.src_hi, "char") }
+    let at = piece.src_lo + (v - 1 - piece.vis_lo)
+    di_erase(p, at, at + 1, "char")
+}
+
+/// Delete: removes the visible character after the caret, or joins the
+/// next block onto this one (its marker goes, this block's stays).
+fn plan_delete(d: Doc, caret: int) -> Plan @scans {
+    let c = doc_ctx(d, caret)
+    if doc_slice(d, c.line_lo, c.line_hi).trim() == "" {
+        let hi = di_min(c.line_hi + 1, doc_len(d))
+        if caret < hi && hi < doc_len(d) { return Plan { edits = [Edit { lo = caret, hi, text = "" }], caret, rule = "blank.drop" } }
+        return plan_none(caret)
+    }
+    if c.kind == "fence" || c.kind == "card" {
+        if c.opener || c.closer || caret >= c.line_hi { return plan_none(caret) }
+        return Plan { edits = [Edit { lo = caret, hi = caret + 1, text = "" }], caret, rule = "code.char" }
+    }
+    let p = doc_project(d, c.block, c.block + 2)
+    let own = di_block_bounds(d, c.block)
+    if caret >= own.vis_hi {
+        let next = c.block + 1
+        if next >= d.idx.blocks.len() { return plan_none(caret) }
+        let nk = di_block(d.idx.blocks, next).kind
+        if di_island(nk) { return plan_none(caret) }
+        let next_lo = di_block_bounds(d, next).line_lo
+        return Plan { edits = [Edit { lo = own.line_hi, hi = next_lo, text = "" }], caret = own.line_hi, rule = "block.join" }
+    }
+    let v = proj_to_visible(p, di_max(caret, own.vis_lo))
+    let i = 0
+    while i < p.pieces.len() && di_piece(p, i).vis_hi <= v { i = i + 1 }
+    let piece = di_piece(p, i)
+    if piece.kind == "blockbreak" || i >= p.pieces.len() { return plan_none(caret) }
+    if di_atomic(piece.kind) {
+        let e = di_erase(p, piece.src_lo, piece.src_hi, "char")
+        return Plan { caret = di_min(caret, e.caret), ..e }
+    }
+    let at = piece.src_lo + di_max(v - piece.vis_lo, 0)
+    let e = di_erase(p, at, at + 1, "char")
+    Plan { caret = di_min(caret, e.caret), ..e }
+}
+
+/// A cut of source `lo..hi` and the Markdown for the clipboard.
+struct Cut {
+    plan: Plan,
+    clip: str,
+}
+
+/// The ranges inside `lo..hi` that a cut keeps: the markers of every
+/// inline container the range only partly covers, and the fence lines of
+/// a fence or card it only partly covers.
+fn di_keeps(d: Doc, p: Projection, lo: int, hi: int) -> [(int, int)] {
+    let keep: [(int, int)] = []
+    for il in p.inlines {
+        let inside = lo <= il.open_lo && il.close_hi <= hi
+        let touches = il.open_lo < hi && lo < il.close_hi
+        if touches && !inside {
+            keep.push((il.open_lo, il.open_hi))
+            keep.push((il.close_lo, il.close_hi))
+        }
+    }
+    let b0 = index_block_at_line(d.idx, doc_line_of(d, lo))
+    let b1 = index_block_at_line(d.idx, doc_line_of(d, hi))
+    for b in b0..(b1 + 1) {
+        let blk = di_block(d.idx.blocks, b)
+        if blk.kind != "fence" && blk.kind != "card" { continue }
+        let span = doc_block_span(d, b)
+        let open_lo = doc_line_lo(d, span.0)
+        let close_hi = doc_line_hi(d, span.1 - 1)
+        if lo <= open_lo && close_hi <= hi { continue }
+        keep.push((open_lo, doc_line_hi(d, span.0) + 1))
+        if span.1 - span.0 >= 2 { keep.push((doc_line_lo(d, span.1 - 1) - 1, close_hi)) }
+    }
+    keep
+}
+
+/// Cuts source `lo..hi`: everything in it goes except the markers of
+/// containers it only partly covers; a container left empty loses its
+/// markers too. The clipboard gets the range with the markers it cut
+/// through reopened and closed, so it pastes as the same formatting.
+// r[impl doc.plan.balanced]
+fn plan_cut(d: Doc, lo: int, hi: int) -> Cut @scans {
+    if hi <= lo { return Cut { plan = plan_none(lo), clip = "" } }
+    let b0 = index_block_at_line(d.idx, doc_line_of(d, lo))
+    let b1 = index_block_at_line(d.idx, doc_line_of(d, hi))
+    let p = doc_project(d, b0, b1 + 1)
+    let keep = di_keeps(d, p, lo, hi)
+    // Empty containers: the visible text between the markers all goes.
+    let extra: [(int, int)] = []
+    for il in p.inlines {
+        let inside = lo <= il.open_lo && il.close_hi <= hi
+        if inside { continue }
+        if lo <= il.open_hi && il.close_lo <= hi && il.open_lo < hi && lo < il.close_hi {
+            extra.push((il.open_lo, il.close_hi))
+        }
+    }
+    // The kept ranges, ascending; the edits are the gaps between them.
+    let kept = di_merge([], keep)
+    let edits: [Edit] = []
+    let at = lo
+    for k in kept {
+        if k.hi <= lo || k.lo >= hi { continue }
+        if k.lo > at { edits.push(Edit { lo = at, hi = k.lo, text = "" }) }
+        at = di_max(at, k.hi)
+    }
+    if at < hi { edits.push(Edit { lo = at, hi, text = "" }) }
+    let wide_lo = lo
+    let wide_hi = hi
+    for x in extra {
+        wide_lo = di_min(wide_lo, x.0)
+        wide_hi = di_max(wide_hi, x.1)
+    }
+    if wide_lo < lo || wide_hi > hi {
+        edits = di_merge(edits, extra)
+    }
+    let plan = Plan { edits, caret = 0, rule = "cut" }
+    Cut { plan = Plan { caret = plan_map(plan, lo), ..plan }, clip = di_fragment(d, p, lo, hi) }
+}
+
+/// Unions erase edits with extra ranges into ascending, disjoint edits.
+fn di_merge(edits: [Edit], extra: [(int, int)]) -> [Edit] {
+    let ranges: [(int, int)] = edits.map(|e: Edit| (e.lo, e.hi))
+    ranges.extend(extra)
+    let out: [Edit] = []
+    let left = ranges.map(|r| r)
+    while left.len() > 0 {
+        let best = 0
+        for i in 1..left.len() {
+            if (left.get(i)?.0 ?? 0) < (left.get(best)?.0 ?? 0) { best = i }
+        }
+        let r = left.get(best) ?? (0, 0)
+        let rest: [(int, int)] = []
+        for i in 0..left.len() { if i != best { rest.push(left.get(i) ?? (0, 0)) } }
+        left = rest
+        let last = out.get(out.len() - 1)
+        if last != null && r.0 <= last!.hi {
+            let lp = last!
+            lp.hi = di_max(lp.hi, r.1)
+        } else {
+            out.push(Edit { lo = r.0, hi = r.1, text = "" })
+        }
+    }
+    out
+}
+
+/// The clipboard text of `lo..hi` with the inline markers it cuts through.
+fn di_fragment(d: Doc, p: Projection, lo: int, hi: int) -> str {
+    let head = ""
+    let tail = ""
+    for il in p.inlines {
+        if il.open_hi <= lo && lo < il.close_lo { head = head + doc_slice(d, il.open_lo, il.open_hi) }
+    }
+    let rev = p.inlines.map(|x| x)
+    rev.reverse()
+    for il in rev {
+        if il.open_hi < hi && hi <= il.close_lo && lo < il.close_lo { tail = tail + doc_slice(d, il.close_lo, il.close_hi) }
+    }
+    head + doc_slice(d, lo, hi) + tail
+}
+
+/// Replaces source `lo..hi` with `text`: the cut's edits, then the text
+/// where the selection started.
+fn plan_replace(d: Doc, lo: int, hi: int, text: str) -> Plan {
+    let cut = plan_cut(d, lo, hi).plan
+    let edits: [Edit] = []
+    let placed = false
+    for e in cut.edits {
+        if !placed && e.lo >= lo {
+            if e.lo == lo {
+                edits.push(Edit { text = text + e.text, ..e })
+            } else {
+                edits.push(Edit { lo, hi = lo, text })
+                edits.push(e)
+            }
+            placed = true
+        } else {
+            edits.push(e)
+        }
+    }
+    if !placed { edits.push(Edit { lo, hi = lo, text }) }
+    let plan = Plan { edits = di_sort_edits(edits), caret = 0, rule = "replace" }
+    Plan { caret = plan_map(plan, lo), ..plan }
+}
+
+fn di_sort_edits(edits: [Edit]) -> [Edit] {
+    let out: [Edit] = []
+    let left = edits.map(|e| e)
+    while left.len() > 0 {
+        let best = 0
+        for i in 1..left.len() {
+            if (left.get(i)?.lo ?? 0) < (left.get(best)?.lo ?? 0) { best = i }
+        }
+        out.push(left.get(best) ?? Edit { lo = 0, hi = 0, text = "" })
+        let rest: [Edit] = []
+        for i in 0..left.len() { if i != best { rest.push(left.get(i) ?? Edit { lo = 0, hi = 0, text = "" }) } }
+        left = rest
+    }
+    out
+}
+
+/// The markers of `mark` ("strong", "emph", "code", "strike") in a dialect.
+fn di_mark_text(mark: str, dialect: str) -> str {
+    if mark == "code" { return "`" }
+    if dialect == "memex" {
+        if mark == "strong" { return "*" }
+        if mark == "emph" { return "_" }
+        return ""
+    }
+    if mark == "strong" { return "**" }
+    if mark == "emph" { return "*" }
+    if mark == "strike" { return "~~" }
+    ""
+}
+
+/// Toggles `mark` on source `lo..hi` within one block. A selection inside
+/// a container of that kind loses the container's markers; otherwise the
+/// selection grows to cover every container it cuts through, and the
+/// markers go around it. The result never crosses a pair.
+// r[impl doc.plan.balanced]
+fn plan_toggle(d: Doc, lo: int, hi: int, mark: str) -> Plan {
+    let text = di_mark_text(mark, d.dialect)
+    if hi <= lo || text == "" { return plan_none(hi) }
+    let b = index_block_at_line(d.idx, doc_line_of(d, lo))
+    if index_block_at_line(d.idx, doc_line_of(d, hi)) != b { return plan_none(hi) }
+    let p = doc_project(d, b, b + 1)
+    for il in p.inlines {
+        if il.kind == mark && il.open_hi <= lo && hi <= il.close_lo {
+            let edits = [Edit { lo = il.open_lo, hi = il.open_hi, text = "" }, Edit { lo = il.close_lo, hi = il.close_hi, text = "" }]
+            let plan = Plan { edits, caret = 0, rule = "mark.off" }
+            return Plan { caret = plan_map(plan, hi), ..plan }
+        }
+    }
+    let a = lo
+    let z = hi
+    let grew = true
+    while grew {
+        grew = false
+        for il in p.inlines {
+            let overlaps = il.open_lo < z && a < il.close_hi
+            let inside = a <= il.open_lo && il.close_hi <= z
+            let holds = il.open_hi <= a && z <= il.close_lo
+            if overlaps && !inside && !holds {
+                a = di_min(a, il.open_lo)
+                z = di_max(z, il.close_hi)
+                grew = true
+            }
+        }
+    }
+    // Markers hug text: spaces at either end stay outside.
+    while a < z && di_space(d.cs.get(a) ?? "") { a = a + 1 }
+    while z > a && di_space(d.cs.get(z - 1) ?? "") { z = z - 1 }
+    if a >= z { return plan_none(hi) }
+    let edits = [Edit { lo = a, hi = a, text }, Edit { lo = z, hi = z, text }]
+    Plan { edits, caret = z + 2 * text.chars().len(), rule = "mark.on" }
+}
+
+// ── A document session ───────────────────────────────────────────────
+
+/// A document after a plan, and the work the index did to catch up.
+struct DocEdit {
+    doc: Doc,
+    stats: ApplyStats,
+    splice: Splice,
+    caret: int,
+}
+
+/// The line edits of a plan, in the order a right-to-left application
+/// makes them (each in the coordinates of the text at that moment).
+fn doc_line_edits(d: Doc, plan: Plan) -> [LineEdit] {
+    let out: [LineEdit] = []
+    let rev = plan.edits.map(|e| e)
+    rev.reverse()
+    for e in rev { out.push(doc_line_edit(d, e.lo, e.hi, e.text)) }
+    out
+}
+
+/// Brings a document up to date with an edit a host made (a keystroke
+/// in an editor that is not a plan), given as line edits.
+// r[impl doc.index.incremental]
+fn doc_sync(d: Doc, src: str, edits: [LineEdit]) -> DocEdit @scans {
+    let applied = index_apply(d.idx, src, edits)
+    let cs = src.chars()
+    DocEdit {
+        doc = Doc { src, cs, starts = di_starts(cs), idx = applied.index, dialect = d.dialect },
+        stats = applied.stats,
+        splice = applied.splice,
+        caret = 0,
+    }
+}
+
+/// Applies a plan to a document and brings its index up to date
+/// incrementally.
+fn doc_apply(d: Doc, plan: Plan) -> DocEdit @scans {
+    let e = doc_sync(d, plan_apply(d.src, plan), doc_line_edits(d, plan))
+    DocEdit { caret = plan.caret, ..e }
+}
