@@ -188,3 +188,7 @@ pages over the MCP server's HTTP endpoint (`POST /agent/issue` with
 | `memex_ui_find` | | Read the semantic UI tree: nodes by id, role, name, value and state (a query `q`) |
 | `memex_ui_act` | (`action`) | Do one action on one node; `if_user_seq` stops it when the person used the page |
 | `memex_ui_diff` | | The UI tree changes since your last call with the same `mark` |
+| `memex_tweak_list` | | The value sites of a code card: id, kind, value, unit, range and choices |
+| `memex_tweak_apply` | | Set one site as one splice; `done: false` shows a live step; `if_user_seq` stops it when the person used the page |
+| `memex_tweak_diff` | | The steps of the open gesture and each changed site |
+| `memex_tweak_final` | (`action`) | End the open gesture with `commit` or `revert` |

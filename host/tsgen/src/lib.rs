@@ -427,7 +427,7 @@ fn collect_sibling_decls(root: &Path, use_name: &str, paths: &Paths, decls: &mut
 /// Batch output merges rules and components into src. Within a source
 /// tree, preserve the path from a nested module to its sibling kit.
 fn sibling_import(module: &str, clean: &str) -> String {
-    let clean = clean.strip_prefix("../rules/").unwrap_or(clean);
+    let clean = clean.strip_prefix("../rules/").or_else(|| clean.strip_prefix("../memex/")).unwrap_or(clean);
     let out_dir = Path::new(module).parent().unwrap_or_else(|| Path::new("."));
     let target = out_dir.join(format!("{clean}.gen.ts"));
     names::relative_import(module, &target.to_string_lossy())
