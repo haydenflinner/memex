@@ -416,18 +416,21 @@ fn collect_sibling_decls(root: &Path, use_name: &str, paths: &Paths, decls: &mut
     if let Some(err) = errors.first() {
         return Err(format!("sibling `{}` did not parse: {err}", candidate.display()));
     }
-    let stem = Path::new(clean)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(clean);
-    let out_dir = Path::new(paths.module).parent().unwrap_or_else(|| Path::new("."));
-    let target_gen = out_dir.join(format!("{stem}.gen.ts"));
-    let spec = names::relative_import(paths.module, &target_gen.to_string_lossy());
+    let spec = sibling_import(paths.module, clean);
     for stmt in ast.own_stmts() {
         let StmtKind::Item(item) = stmt.kind() else { continue };
         register_item_decl(item, decls, Some(&spec));
     }
     Ok(())
+}
+
+/// Batch output merges rules and components into src. Within a source
+/// tree, preserve the path from a nested module to its sibling kit.
+fn sibling_import(module: &str, clean: &str) -> String {
+    let clean = clean.strip_prefix("../rules/").unwrap_or(clean);
+    let out_dir = Path::new(module).parent().unwrap_or_else(|| Path::new("."));
+    let target = out_dir.join(format!("{clean}.gen.ts"));
+    names::relative_import(module, &target.to_string_lossy())
 }
 
 /// The shared stub file of ambient JS globals, from the repository root.
@@ -545,9 +548,7 @@ fn collect_sibling_namespace(root: &Path, use_name: &str, alias: &str, paths: &P
     if let Some(err) = errors.first() {
         return Err(format!("sibling `{}` did not parse: {err}", candidate.display()));
     }
-    let stem = Path::new(clean).file_name().and_then(|s| s.to_str()).unwrap_or(clean);
-    let out_dir = Path::new(paths.module).parent().unwrap_or_else(|| Path::new("."));
-    let spec = names::relative_import(paths.module, &out_dir.join(format!("{stem}.gen.ts")).to_string_lossy());
+    let spec = sibling_import(paths.module, clean);
     let mut kit_types: BTreeSet<String> = BTreeSet::new();
     for stmt in ast.own_stmts() {
         let StmtKind::Item(item) = stmt.kind() else { continue };

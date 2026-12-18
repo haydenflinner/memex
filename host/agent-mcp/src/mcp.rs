@@ -23,7 +23,9 @@ Read pages with memex_read (no navigation) or subscribe to nina:// resources; me
 same changes. Edits land live and undoable (memex_edit undo). memex_see snapshot shows you the page as
 an image. memex_share mints links, sends a page to a circle and publishes a frozen snapshot. A key scoped
 below `all` names the page in every call. Social acts (messages, friend requests, party, status) speak as
-the user and need a key with scope all.";
+the user and need a key with scope all. memex_ui_find reads the page's semantic UI tree (the one screen
+readers read); memex_ui_act does one action on one node by id, and refuses with user_intervened when you
+send the if_user_seq you read and the person used the page since then.";
 
 const RESOURCES: &[(&str, &str, &str, &str)] = &[
     ("nina://pages", "pages", "Pages", "The workspace's pages (name, id, open)."),
@@ -579,6 +581,13 @@ async fn tool_call(mcp: &Arc<Mcp>, name: &str, args: &Value) -> Result<Value, St
     }
     let (op, op_args) = tools::route(name, args)?;
     let result = mcp.issue_op(&op, op_args, None).await?;
+    // A `user_intervened` refusal keeps its shape and gains the next step.
+    // r[impl a11y.tree.if-user-seq]
+    let result = if crate::ui::is_ui_tool(name) {
+        crate::ui::shape(name, result)
+    } else {
+        result
+    };
     Ok(tool_content(&result))
 }
 

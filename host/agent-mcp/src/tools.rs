@@ -38,7 +38,7 @@ pub fn is_code_tool(name: &str) -> bool {
 }
 
 pub fn tools() -> Value {
-    json!([
+    let mut list = json!([
         {
             "name": "memex_status",
             "description": "Bridge + app health: whether a live Memex window is attached, what this agent's keycard covers (`keycard`: id, scope, powers, expiry), the open page, mode, who the agent is acting as, and the workspace's pages: `pageCount` and the first 20 names in `pages` (`memex_read` with uri nina://pages lists them all). Call first — everything else needs a connected app (open http://localhost:5173/?agent=4311).",
@@ -361,7 +361,13 @@ pub fn tools() -> Value {
             },
             "annotations": { "readOnlyHint": true },
         },
-    ])
+    ]);
+    // The UI tree tools build their own entries (ui.rs): one more array
+    // element here would deepen the json! macro's recursion.
+    if let Some(l) = list.as_array_mut() {
+        l.extend(crate::ui::tools());
+    }
+    list
 }
 
 fn str(d: impl Into<Value>) -> Value {
@@ -707,6 +713,10 @@ pub fn route(name: &str, a: &Value) -> Result<(String, Value), String> {
             pick(SELF_OPS, "identity")?;
             Ok(("self".into(), a))
         }
+        // r[impl a11y.tree.agent-tools]
+        "memex_ui_find" => Ok(("ui_find".into(), crate::ui::find_args(&a)?)),
+        "memex_ui_act" => Ok(("ui_act".into(), crate::ui::act_args(&a)?)),
+        "memex_ui_diff" => Ok(("ui_diff".into(), crate::ui::diff_args(&a)?)),
         _ => Err(format!("no tool {name}")),
     }
 }
@@ -1032,6 +1042,25 @@ mod tests {
         assert_eq!(op, "batch");
         assert_eq!(a["ops"][0]["op"], "move");
         assert!(ops.contains(&json!("batch")));
+    }
+
+    // r[verify a11y.tree.agent-tools]
+    #[test]
+    fn the_ui_tools_route_to_the_app_ops() {
+        for (name, op) in [
+            ("memex_ui_find", "ui_find"),
+            ("memex_ui_act", "ui_act"),
+            ("memex_ui_diff", "ui_diff"),
+        ] {
+            assert!(tool(name).is_object(), "{name} missing from tools()");
+            assert_eq!(route(name, &json!({})).unwrap().0, op);
+        }
+        let call = json!({"node": "#1a2", "action": "toggle", "if_user_seq": 4});
+        let (op, a) = route("memex_ui_act", &call).unwrap();
+        assert_eq!((op.as_str(), a), ("ui_act", call));
+        // A malformed call never reaches the tab.
+        assert!(route("memex_ui_act", &json!({"node": "#1a2", "if_user_seq": "4"})).is_err());
+        assert!(route("memex_ui_find", &json!({"q": "role=spaceship"})).is_err());
     }
 
     #[test]
