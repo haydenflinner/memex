@@ -59,6 +59,8 @@ Inspect the program the browser gets with `tools/memex page source FILE.memex`. 
 
 ## Write Lina
 
+Use `use std::ecs::*;` to schedule ordinary functions. Return updated components or resources by default. Use `x: inout T` or `x: inout Res<T>` when a system edits a value in place. Return `Cmd` values for structural changes. Order writers with `.after(fn_name)` and check `plan.waves()`. Keep the world from `plan.step(world).world`, or call `world.run(plan)`. Components hold native values, units included. See [runtime schedules](docs/features/263-ecs-runtime-schedule.memex).
+
 ```lina
 struct Goal { ids: [int], kinds: [str] }
 fn goal(ids: [int], kinds: [str]) -> Goal { Goal { ids, kinds } }

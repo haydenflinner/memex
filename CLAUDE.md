@@ -13,6 +13,8 @@ For scripts, import `std::cli`. Declare defaults and tags such as `@help("Input 
 
 For in-process pipelines, import `std::vm`. Use `vm::run_source` for text or `vm::run_file` with caller permission `FsRead`. Inspect `RunOutcome.ok` and `diagnostics`. Pass output to the next stage through `RunOpts.stdin`. A child starts without host access and can receive only a subset of its parent's permissions. See [the example](docs/features/257-in-vm-child-dispatch.memex).
 
+For games and data pipelines, see [std::ecs](docs/features/263-ecs-runtime-schedule.memex). Build a `Schedule` from pure functions. Use an `inout` parameter only when a system edits a value in place. Compile the schedule once per configuration. Each step returns a new world and a run report.
+
 Keep apps, lessons, and docs in `.memex` pages. Write all new logic, scripts, tools, probes, and tests in Lina. Use `.lina` kits for shared code and `host/web/memex/*.lina` with `tsgen` for browser modules. Ratchet 7 (`no-new-js-ts`) forbids new hand-written JavaScript and TypeScript. Never track `.gen.*` files or generated shims.
 
 Use `tools/memex` for repo tasks and `tools/lina` for standalone Lina. Use `tools/build-lock` for heavy work. Never pass `--no-lock`.
