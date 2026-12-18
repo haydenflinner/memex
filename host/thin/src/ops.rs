@@ -1874,7 +1874,16 @@ async fn typeset(ops: &Ops, a: &Value) -> Result<Value, String> {
     let scale = arg_num(a, "scale").unwrap_or(4.0) as f32;
     let ink = arg_str(a, "color").unwrap_or_else(|| "#1b1b1b".into());
     let mut slot = ops.typesetter.lock().await;
-    let ts = slot.get_or_insert_with(Typesetter::new);
+    let ts = slot.get_or_insert_with(|| {
+        let mut ts = Typesetter::new();
+        let pkg_dir = std::env::var_os("MEMEX_TYPST_PACKAGES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("host/web/public/typst-packages"));
+        if pkg_dir.is_dir() {
+            let _ = ts.add_package_dir(&pkg_dir);
+        }
+        ts
+    });
     match ts.render(&markup, w, scale, &ink) {
         Ok(Some(r)) => Ok(json!({
             "w": r.width, "h": r.height, "ppp": r.ppp,

@@ -17,3 +17,6 @@ export const typesetPdf = missing;
 export const typesetCheck = missing;
 export const typesetMemoryBytes = missing;
 export const typesetAddFont = missing;
+export const typesetAddPackage = missing;
+export const typesetAddPackageFile = missing;
+export const typesetHasPackage = missing;

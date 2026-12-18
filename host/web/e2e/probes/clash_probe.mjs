@@ -111,7 +111,7 @@ function analyze({ cards, doms, texts, paged }) {
                     `text-clash: ${a.label} × ${b.label} @${Math.round(a.x)},${Math.round(a.y)} (${Math.round(ox)}×${Math.round(oy)})`,
                 );
         }
-    const CONTENT_KINDS = new Set(['prose', 'code', 'data', 'chart', 'repl']);
+    const CONTENT_KINDS = new Set(['prose', 'code', 'data', 'repl']);
     for (const t of trects)
         for (const c of flat) {
             if (!CONTENT_KINDS.has(c.kind)) continue;

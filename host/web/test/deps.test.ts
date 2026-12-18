@@ -105,22 +105,22 @@ const moves = (k: string, scene: string) => rows.get(k)?.has(scene) ?? false;
 // chart 0 draws the metered baseline table: no *const* touches it, but
 // the table itself is a knob. Nudging `kwh` redraws every bar
 {
-    const mv = movers(rows, 'show_chart_0');
+    const mv = movers(rows, 'show_baseline_chart');
     check('baseline chart moves with its table', mv.length > 0 && mv.every((m) => m.name.startsWith('baseline')), mv.map((m) => m.name).join());
-    check('the kwh column alone does it', moves('baseline.kwh', 'show_chart_0'));
+    check('the kwh column alone does it', moves('baseline.kwh', 'show_baseline_chart'));
 }
-check('sun profile feeds the solar model', moves('sun.psh', 'show_chart_1') || moves('sun.psh', 'show_chart_2') || (rows.get('sun.psh')?.size ?? 0) > 0);
-check('GRANT moves the payback band', moves('GRANT', 'show_chart_3'));
+check('sun profile feeds the solar model', moves('sun.psh', 'show_monthly_chart') || moves('sun.psh', 'show_savings_chart') || (rows.get('sun.psh')?.size ?? 0) > 0);
+check('GRANT moves the payback band', moves('GRANT', 'show_payback_chart'));
 check('GRANT moves the scorecard', moves('GRANT', 'score'));
-check('SOLAR_KW moves the monthly chart', moves('SOLAR_KW', 'show_chart_1'));
-check('BULBS_TOTAL only touches the lamps check', !moves('BULBS_TOTAL', 'show_chart_3') && moves('BULBS_TOTAL', 'score'));
-check('MC_RUNS reshapes the histogram', moves('MC_RUNS', 'show_chart_5'));
-check('PAYBACK_MAX moves the histogram rule but not the savings chart', moves('PAYBACK_MAX', 'show_chart_5') && !moves('PAYBACK_MAX', 'show_chart_2'));
-const top = movers(rows, 'show_chart_3').slice(0, 15).map((m) => m.name);
+check('SOLAR_KW moves the monthly chart', moves('SOLAR_KW', 'show_monthly_chart'));
+check('BULBS_TOTAL only touches the lamps check', !moves('BULBS_TOTAL', 'show_payback_chart') && moves('BULBS_TOTAL', 'score'));
+check('MC_RUNS reshapes the histogram', moves('MC_RUNS', 'show_hist_chart'));
+check('PAYBACK_MAX moves the histogram rule but not the savings chart', moves('PAYBACK_MAX', 'show_hist_chart') && !moves('PAYBACK_MAX', 'show_savings_chart'));
+const top = movers(rows, 'show_payback_chart').slice(0, 15).map((m) => m.name);
 check('payback curve is driven by the money knobs', ['GRANT', 'SOLAR_W_COST', 'KWH_PRICE'].every((k) => top.includes(k)), top.join());
 
 // element-level: a single bar of the tornado / one hist bin
-const g = rows.get('GRANT')!.get('show_chart_3')!;
+const g = rows.get('GRANT')!.get('show_payback_chart')!;
 check('element deltas are per prim', g.elems.size > 0 && g.elems.size <= 200 && g.score > 0);
 
 process.exit(failed ? 1 : 0);

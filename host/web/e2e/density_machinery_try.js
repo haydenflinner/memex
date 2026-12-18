@@ -50,10 +50,9 @@ try {
     const ids = await ev(`(() => {
         __lit.doc.addCard(3000, 40, 260, 'paper', 'letter');
         const src = __lit.doc.addCard(40, 80, 650, 'data', 'rows\\ncity,qty\\nalpha,3\\nbeta,5\\ngamma,8\\ndelta,13\\nepsilon,21\\nzeta,34\\neta,55');
-        const ch = __lit.doc.addCard(40, 390, 650, 'chart', 'from data("rows")\\nmark line\\nx city\\ny qty\\ntitle quantity by city');
         const fi = __lit.doc.addCard(40, 700, 650, 'file', 'report.pdf\\nfile application/pdf url:adaptive-density/nina-progress-report.pdf');
         __lit.doc.dirty(); __lit.syncCards(); __lit.kick();
-        return { src, ch, fi };
+        return { src, fi };
     })()`);
 
     await d.waitFor(`!!document.querySelector('[data-card-id="${ids.src}"] .datagrid')`, { timeout: 30000, label: 'wide data grid' });
@@ -83,20 +82,6 @@ try {
     s = await shape(ids.src);
     check('narrow data degrades to a truthful token', s.token && !s.grid && !s.sum && s.text.includes('rows') && s.text.includes('7×2'), JSON.stringify(s));
 
-    // Chart: full keeps the chart face; summary keeps the figure but drops
-    // its width grip; token keeps the chart's identity rather than its pixels.
-    await d.waitFor(`!!document.querySelector('[data-card-id="${ids.ch}"] .chartview')`, { timeout: 30000, label: 'wide chart face' });
-    s = await shape(ids.ch);
-    check('chart at full width uses the chart face', s.chart && !s.chartToken, JSON.stringify(s));
-    await setW(ids.ch, 400, 180);
-    await d.waitFor(`!!document.querySelector('[data-card-id="${ids.ch}"] .chartview.densitysummary')`, { timeout: 20000, label: 'chart summary form' });
-    s = await shape(ids.ch);
-    check('chart summary keeps the figure but drops interaction chrome', s.chartSum && !s.grip && !s.chartToken, JSON.stringify(s));
-    await setW(ids.ch, 180, 70);
-    await d.waitFor(`!!document.querySelector('[data-card-id="${ids.ch}"] .charttoken')`, { timeout: 20000, label: 'chart token form' });
-    s = await shape(ids.ch);
-    check('narrow chart degrades to title plus mark', s.chartToken && !s.chart && s.text.includes('quantity by city') && s.text.includes('line'), JSON.stringify(s));
-
     // File: the viewer itself is the expensive/detail-rich form.
     await d.waitFor(`!!document.querySelector('[data-card-id="${ids.fi}"] iframe.fileview')`, { timeout: 20000, label: 'wide file viewer' });
     await setW(ids.fi, 400, 170);
@@ -124,7 +109,7 @@ try {
             text: el.textContent ?? '',
         })) : [];
         return rows;`);
-    check('print clone carries print-medium density audits', pr.length >= 3 && pr.every((r) => r.medium === 'print' && r.interactive === 'false'), JSON.stringify(pr));
+    check('print clone carries print-medium density audits', pr.length >= 2 && pr.every((r) => r.medium === 'print' && r.interactive === 'false'), JSON.stringify(pr));
     check('print keeps the same geometric ontology rather than degrading by medium', pr.some((r) => r.variant === 'full'), JSON.stringify(pr));
 } catch (e) {
     console.error(e?.stack ?? e);

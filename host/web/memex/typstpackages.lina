@@ -1,0 +1,327 @@
+// Lazy Typst `@namespace/name:version` package loader for web typesetting.
+// Packages (including LGPL `@preview/cetz:0.5.3`) ship as separate,
+// user-replaceable runtime assets under `/typst-packages/` and are NEVER
+// statically compiled into WASM. On first import in a prose card or print
+// document, this loader resolves transitive dependencies from
+// `/typst-packages/manifest.json`, fetches or reads each verified `.tar.gz`
+// from IndexedDB CAS (keyed by SHA-256), unpacks its files, and injects them
+// into the typeset workers.
+// r[impl app.prose.packages] r[impl app.prose.packages-lgpl-separate] r[impl app.prose.gribouille]
+
+fn gunzipSync(_p0: Bytes) -> Bytes @ts(import, "fflate") { bytes_new(0) }
+
+const evalClient: JsAny @ts(import, "./evalclient") = null;
+
+struct TypstPkgEntry @ts(optional, compiler, tarSha256) {
+    spec: str,
+    namespace: str,
+    name: str,
+    version: str,
+    entrypoint: str,
+    url: str,
+    dir: str,
+    sha256: str,
+    tarSha256: str?,
+    license: str,
+    authors: [str],
+    repository: str,
+    compiler: str?,
+    deps: [str],
+}
+
+struct TypstPkgManifest {
+    version: float,
+    packages: [TypstPkgEntry],
+}
+
+const PKG_SPEC_RE: Regex @ts(private) = re"/\"(@[A-Za-z0-9_-]+\\/[A-Za-z0-9_-]+:\\d+\\.\\d+\\.\\d+)\"/g";
+
+/// Extract every distinct `@namespace/name:version` package spec referenced
+/// in one or more Typst markup strings.
+fn neededTypstPackages(texts: [str]) -> [str] {
+    let seen: Set<str> = js_new_typed("Set", "string");
+    for text in texts {
+        if ((not text) or (not text.contains("@"))) {
+            continue;
+        }
+        for m in js_match_all(text, PKG_SPEC_RE) {
+            let spec = js_at(m, 1);
+            if spec {
+                seen.add(spec);
+            }
+        }
+    }
+    return [...seen];
+}
+
+const manifestPromise: Promise<TypstPkgManifest>? @ts(private) @ts(mutable) = null;
+
+fn loadTypstPackageManifest() -> Promise<TypstPkgManifest> {
+    if manifestPromise == null {
+        manifestPromise = fetch("/typst-packages/manifest.json").then(|r: JsAny| {
+            if (not r.ok) {
+                raise error_new("typst package manifest: http " + str_of(r.status));
+            }
+            return js_as(r.json(), "Promise<TypstPkgManifest>");
+        });
+    }
+    return manifestPromise;
+}
+
+fn idbOpen() -> Promise<IDBDatabase?> @ts(private) {
+    if (js_typeof(indexedDB) == "undefined") {
+        return Promise.resolve(null);
+    }
+    return Promise::new(|resolve: JsAny| {
+        let req = indexedDB.open("memex-typst-packages", 1);
+        req.onupgradeneeded = || req.result.createObjectStore("packages");
+        req.onsuccess = || resolve(req.result);
+        req.onerror = || resolve(null);
+    });
+}
+
+async fn idbGet(sha: str) -> ArrayBuffer? @ts(private) {
+    let db = (await idbOpen());
+    if (not db) {
+        return null;
+    }
+    js_finally(|| {
+        return (await Promise::new(|resolve: JsAny| {
+            let tx = db.transaction("packages", "readonly");
+            let req = tx.objectStore("packages").get(sha);
+            req.onsuccess = || resolve((req.result?.bytes ?? null));
+            req.onerror = || resolve(null);
+        }));
+    }, || {
+        db.close();
+    });
+}
+
+async fn idbPut(sha: str, bytes: ArrayBuffer, spec: str) -> () @ts(private) {
+    let db = (await idbOpen());
+    if (not db) {
+        return;
+    }
+    js_finally(|| {
+        (await js_new_typed("Promise", "void", |resolve: JsAny| {
+            let tx = db.transaction("packages", "readwrite");
+            tx.objectStore("packages").put({ bytes: bytes, spec: spec, at: date_now() }, sha);
+            tx.oncomplete = || resolve();
+            tx.onerror = || resolve();
+        }));
+    }, || {
+        db.close();
+    });
+}
+
+async fn sha256Hex(bytes: ArrayBuffer) -> str @ts(private) {
+    let digest = (await crypto.subtle.digest("SHA-256", bytes));
+    return [...bytes_new(digest)].map(|b: float| b.to_radix(16).pad_start(2, "0")).join("");
+}
+
+fn readAscii(buf: Bytes, start: float, len: float) -> str @ts(private) {
+    let end = start;
+    let limit = (start + len);
+    while ((end < limit) and (js_at(buf, end) != 0)) {
+        end += 1;
+    }
+    let out = "";
+    for i in start..end {
+        out += str_from_char_code((js_at(buf, i))!);
+    }
+    return out;
+}
+
+fn bytesToBase64(bytes: Bytes) -> str @ts(private) {
+    let chunk = 16384;
+    let parts: [str] = [];
+    let i = 0;
+    while (i < bytes.len()) {
+        let end = (bytes.len()).min((i + chunk));
+        let bin = "";
+        for j in i..end {
+            bin += str_from_char_code((js_at(bytes, j))!);
+        }
+        parts.push(bin);
+        i = end;
+    }
+    return btoa(parts.join(""));
+}
+
+/// Unpack a POSIX/USTAR tar byte buffer into `{relPath: base64}`.
+fn unpackTarToBase64Map(tar: Bytes) -> {str} {
+    let out: {str} = dict::new();
+    let off = 0;
+    let total = tar.len();
+    let paxPath = "";
+    while ((off + 512) <= total) {
+        let allZero = true;
+        for i in 0..512 {
+            if (js_at(tar, (off + i)) != 0) {
+                allZero = false;
+                break;
+            }
+        }
+        if allZero {
+            break;
+        }
+        let name = readAscii(tar, off, 100);
+        let sizeStr = readAscii(tar, (off + 124), 12).trim();
+        let size = (if sizeStr { parseInt(sizeStr, 8) } else { 0 });
+        let typeflag = js_at(tar, (off + 156));
+        let prefix = readAscii(tar, (off + 345), 155);
+        let full = (if paxPath { paxPath } else { (if prefix { prefix + "/" + name } else { name }) });
+        paxPath = "";
+        let dataStart = (off + 512);
+        let dataEnd = (dataStart + size);
+        let blocks = (((size + 511) / 512)).floor();
+        let nextOff = (dataStart + (blocks * 512));
+        // PAX extended header ('x' = 120): look for `path=...`
+        if (typeflag == 120) {
+            let pax = TextDecoder::new().decode(tar.subarray(dataStart, dataEnd));
+            let m = js_exec(re"/\\d+ path=([^\\n]+)/", pax);
+            if m {
+                paxPath = js_at(m, 1);
+            }
+        } else if ((typeflag == 0) or (typeflag == 48)) {
+            let rel = full.replace(re"/^(?:\\.\\/|\\/)+/", "");
+            if (rel and (not rel.ends_with("/"))) {
+                out[rel] = bytesToBase64(tar.subarray(dataStart, dataEnd));
+            }
+        }
+        off = nextOff;
+    }
+    return out;
+}
+
+const pkgFilesJsonCache @ts(private) = js_new_typed("Map", "string, Promise<string>");
+
+const injectedDefault @ts(private) = js_new_typed("Set", "string");
+
+fn isGzipHeader(buf: Bytes) -> bool @ts(private) {
+    ((buf.len() >= 2) and (js_at(buf, 0) == 31)) and (js_at(buf, 1) == 139)
+}
+
+async fn fetchAndUnpackPackage(entry: TypstPkgEntry) -> str @ts(private) {
+    // Key the IndexedDB CAS on the uncompressed tar SHA-256 when present so
+    // servers that set `Content-Encoding: gzip` on `.tar.gz` (making browser
+    // `fetch()` transparently gunzip) and servers that send raw gzip bytes
+    // both verify strictly and share one cache entry without re-gunzipping.
+    let cacheKey = (entry.tarSha256 ?? entry.sha256);
+    let tar: Bytes? = null;
+    let cached: ArrayBuffer? = (await idbGet(cacheKey));
+    if cached {
+        let cachedBytes = bytes_new(cached);
+        let got = (await sha256Hex(cached));
+        if ((entry.tarSha256 and (got == entry.tarSha256)) and (not isGzipHeader(cachedBytes))) {
+            tar = cachedBytes;
+        } else if ((got == entry.sha256) and isGzipHeader(cachedBytes)) {
+            tar = gunzipSync(cachedBytes);
+        }
+    }
+    if (not tar) {
+        let r = (await fetch(entry.url));
+        if (not r.ok) {
+            raise error_new(entry.spec + ": package fetch failed with http " + str_of(r.status));
+        }
+        let fetched = (await r.arrayBuffer());
+        let fetchedBytes = bytes_new(fetched);
+        let unpacked: Bytes = bytes_new(0);
+        if isGzipHeader(fetchedBytes) {
+            let got = (await sha256Hex(fetched));
+            if (got != entry.sha256) {
+                raise error_new(entry.spec + ": sha256 mismatch, expected " + entry.sha256.slice(0, 12) + "… got " + got.slice(0, 12) + "…");
+            }
+            unpacked = gunzipSync(fetchedBytes);
+            if entry.tarSha256 {
+                let tarBuf = js_as(unpacked.buffer.slice(unpacked.byteOffset, (unpacked.byteOffset + unpacked.byteLength)), "ArrayBuffer");
+                let tarGot = (await sha256Hex(tarBuf));
+                if (tarGot != entry.tarSha256) {
+                    raise error_new(entry.spec + ": tar sha256 mismatch, expected " + entry.tarSha256.slice(0, 12) + "… got " + tarGot.slice(0, 12) + "…");
+                }
+            }
+        } else if entry.tarSha256 {
+            let tarGot = (await sha256Hex(fetched));
+            if (tarGot != entry.tarSha256) {
+                raise error_new(entry.spec + ": tar sha256 mismatch, expected " + entry.tarSha256.slice(0, 12) + "… got " + tarGot.slice(0, 12) + "…");
+            }
+            unpacked = fetchedBytes;
+        } else {
+            raise error_new(entry.spec + ": expected gzip payload but got non-gzip bytes without tarSha256");
+        }
+        let cacheBuf = js_as(unpacked.buffer.slice(unpacked.byteOffset, (unpacked.byteOffset + unpacked.byteLength)), "ArrayBuffer");
+        (await idbPut(cacheKey, cacheBuf, entry.spec));
+        tar = unpacked;
+    }
+    let files = unpackTarToBase64Map(tar!);
+    return json_stringify(files);
+}
+
+fn packageFilesJson(entry: TypstPkgEntry) -> Promise<str> @ts(private) {
+    let hit = pkgFilesJsonCache.get(entry.spec);
+    if hit {
+        return hit;
+    }
+    let p = fetchAndUnpackPackage(entry).catch(|e: JsAny| {
+        pkgFilesJsonCache.delete(entry.spec);
+        raise e;
+    });
+    pkgFilesJsonCache.set(entry.spec, p);
+    return p;
+}
+
+fn resolveOrder(roots: [str], manifest: TypstPkgManifest) -> [TypstPkgEntry] @ts(private) {
+    let bySpec: Map<str, TypstPkgEntry> = js_new_typed("Map", "string, TypstPkgEntry");
+    for p in manifest.packages {
+        bySpec.set(p.spec, p);
+    }
+    let visited: Set<str> = js_new_typed("Set", "string");
+    let ordered: [TypstPkgEntry] = [];
+    let visit: (str) -> () = |spec: str| {
+        if visited.has(spec) {
+            return;
+        }
+        let entry = bySpec.get(spec);
+        if (not entry) {
+            return;
+        }
+        visited.add(spec);
+        for dep in entry.deps {
+            visit(dep);
+        }
+        ordered.push(entry);
+    };
+    for root in roots {
+        visit(root);
+    }
+    return ordered;
+}
+
+/// Ensure every `@preview/...` package referenced by `texts` (plus its
+/// transitive dependencies) is fetched, verified, cached in IndexedDB, and
+/// injected into `evalClient` (plus `extraClient` when given, e.g. the print
+/// projection worker). Returns immediately with zero network requests when
+/// `texts` imports no Typst packages.
+async fn ensureTypstPackages(texts: [str], extraClient?: JsAny) -> () {
+    let specs = neededTypstPackages(texts);
+    if (not specs.len()) {
+        return;
+    }
+    let manifest = (await loadTypstPackageManifest());
+    let ordered = resolveOrder(specs, manifest);
+    for entry in ordered {
+        let needDefault = (not injectedDefault.has(entry.spec));
+        let needExtra = (extraClient and (not extraClient.hasPackage?.(entry.spec)));
+        if ((not needDefault) and (not needExtra)) {
+            continue;
+        }
+        let filesJson = (await packageFilesJson(entry));
+        if needDefault {
+            (await evalClient.addPackage(entry.spec, filesJson));
+            injectedDefault.add(entry.spec);
+        }
+        if needExtra {
+            (await extraClient.addPackage(entry.spec, filesJson));
+        }
+    }
+}

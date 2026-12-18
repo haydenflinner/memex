@@ -49,11 +49,8 @@
     import { WBC_SCHEME } from './wbcells';
     import { FIG_SCHEME } from './figbox';
 
-    import { primsToSvg } from './chartsvg';
     import { cardDensity } from './app/density';
     import { inspectHtml } from './inspectkit';
-    import 'uplot/dist/uPlot.min.css';
-    import { uchart, uchartData } from './uchart';
     import { estCardHeight } from './cardsize';
     import { cancelWarm } from './fullglue';
     import { hasModuleUse, includeSites } from './includes';
@@ -249,8 +246,8 @@
     import { quickCapture } from './app/sharein';
     import { gooseOnReads, gooseOnKernelError } from './app/goose';
     import { symReveal, openEnumForm, commitEnum, symLoopToTailRecurse, notePulses, pickNote, popOutTable, symRename } from './app/symmenu.svelte';
-    import { chartSizeOf, chartGripDown, chartGripMove, chartGripUp, OUT_SCALE, inPaged } from './app/charts';
-    import { depHoverConst, depHoverDataCol, depHoverChart, depHoverScene, outOver, chartOver } from './app/deplighting';
+    import { OUT_SCALE, inPaged } from './app/charts';
+    import { depHoverConst, depHoverDataCol, depHoverScene, outOver } from './app/deplighting';
     import { printMemo } from './app/memo';
     import { editAsset, jumpToShowDef, jumpToShowOut } from './app/assets';
     import { explorer as dxExplorer, openVizExplorer, openFigExplorer, pinGraphCached, pinText, exploreKey, srNodes } from './app/diagramexplorer.gen.svelte';
@@ -1442,7 +1439,6 @@
                     class:zoomed={vp.cardZoom === card.id && !!vp.cardZoomBox}
                     class:mergeconflict={hist.mergeConflicts.includes(card.id)}
                     class:offsheet={!vp.infinite && cardOffSheet(card, pageCardH(card), vp.paperW, vp.paperH, vp.sheetStride, vp.docPaged, vp.pageCount)}
-                    class:chartopen={card.kind === 'chart' && rt.chartEditId === card.id}
                     class:sel={crd.cardSel.includes(card.id)}
                     class:flowhide={!!ui.flowRank && !ui.flowRank.has(card.id)}
                     class:flowface={!!ui.flowRank && ui.flowFaces.has(card.id)}
@@ -2450,82 +2446,6 @@
                                     <div class="datahint">type a header line, then a line per row — spaces, tabs or commas; <code>qty (lb)</code> gives a column its unit. A blank line, then questions: <code>sum(qty)</code>. Or paste a spreadsheet range right on top.</div>
                                 {/if}
                             </div>
-                        {/if}
-                    {:else if card.kind === 'chart'}
-                        <!-- The card IS the chart: the generated fn's
-                             prims render as inline SVG (crisp at any
-                             DPI, moves with the card). Double-click the
-                             chart to reveal the spec; `◧` goes back. -->
-                        {#if rt.chartEditId === card.id}
-                            <!-- svelte-ignore a11y_no_static_element_interactions -->
-                            <div class="chartcap" ondblclick={() => (rt.chartEditId = null)}>
-                                ◧ spec — <button class="chartdone" onclick={() => (rt.chartEditId = null)}>done</button>
-                            </div>
-                            {@render sourceEditor()}
-                        {:else}
-                            {@const scene = rt.chartScenes.get(card.id)}
-                            {@const cd = cardDensity(card)}
-                            {#if cd?.variant === 'token'}
-                                {@const cm = m.chartMetaText(card.text)}
-                                <div class="densitytokenface charttoken" data-density-variant={cd.variant} title={cd.reason}>◧ {cm.title} <span>{cm.mark}</span></div>
-                            {:else}
-                            <!-- svelte-ignore a11y_no_static_element_interactions, a11y_mouse_events_have_key_events -->
-                            <div
-                                class="chartview"
-                                class:densitysummary={cd?.variant === 'summary'}
-                                data-density-variant={cd?.variant}
-                                data-card={card.id}
-                                onmouseover={(e) => chartOver(card.id, e)}
-                                onmouseleave={() => void depHoverChart(null)}
-                                title="double-click to edit the spec"
-                                ondblclick={() => (rt.chartEditId = card.id)}
-                            >
-                                {#if scene?.error}
-                                    <div class="charterr">◧ {scene.error}</div>
-                                {:else if scene?.prims.length}
-                                    {@const ud = uchartData(scene.prims)}
-                                    {@const nat = ud ? null : primsToSvg(scene.prims, 1000)}
-                                    {@const own = rt.chartDraft?.id === card.id ? rt.chartDraft.pct : chartSizeOf(card.text)}
-                                    {@const shown = own ?? Math.min(100, Math.round(((ud ? 460 : (nat?.w ?? 0)) * OUT_SCALE * 100) / (card.w - 4)))}
-                                    {@const chartW = ui.phoneFlow ? Math.max(220, Math.min(ui.flowColPx - 4, ((card.w - 4) * shown) / 100)) : ((card.w - 4) * shown) / 100}
-                                    <div class="chartfig" style:width="{chartW}px">
-                                        {#if ud}
-                                            <div use:uchart={{ d: ud, w: chartW, theme: ui.theme }}></div>
-                                        {:else if nat}
-                                            {@html nat.svg.replace(/ width="[^"]*" height="[^"]*"/, '')}
-                                        {/if}
-                                        {#if cd?.variant !== 'summary'}
-                                            <div
-                                                class="chartgrip"
-                                                role="slider"
-                                                tabindex="-1"
-                                                aria-label="chart width"
-                                                aria-valuenow={shown}
-                                                title="drag to resize — {shown}% of the column"
-                                                onpointerdown={(e) => chartGripDown(e, card, shown)}
-                                                onpointermove={chartGripMove}
-                                                onpointerup={chartGripUp}
-                                                onpointercancel={chartGripUp}
-                                                ondblclick={(e) => e.stopPropagation()}
-                                            >◢</div>
-                                        {/if}
-                                    </div>
-                                {:else}
-                                    <!-- Skeleton at the stored bounds —
-                                         the scene lands into the same
-                                         footprint it rendered at, so the
-                                         page doesn't jump when it arrives. -->
-                                    {@const skw = chartSizeOf(card.text) ?? 100}
-                                    <div
-                                        class="chartfig chartskel"
-                                        style:width="{((card.w - 4) * skw) / 100}px"
-                                        style:height="{card.h || 160}px"
-                                    >
-                                        <span aria-hidden="true">◧</span>
-                                    </div>
-                                {/if}
-                            </div>
-                            {/if}
                         {/if}
                     {:else if card.kind === 'chat'}
                         <!-- Ephemeral chat — lines live in `chatLogs`
@@ -8337,7 +8257,7 @@
                         header={dqPrev.rows[0] ?? []}
                         rows={dqPrev.rows.slice(1)}
                         onemit={(src) => emitDataCard(dqCard.id, 'code', src)}
-                        onemitChart={(spec) => emitDataCard(dqCard.id, 'chart', spec)}
+                        onemitChart={(spec) => emitDataCard(dqCard.id, 'prose', spec)}
                         onclose={() => (crd.dataQuery = null)}
                     />
                 {/await}
@@ -8713,7 +8633,6 @@
     @import './app/styles/cards-comic.css';
     @import './app/styles/cards-markdown.css';
     @import './app/styles/cards-data.css';
-    @import './app/styles/cards-chart.css';
     @import './app/styles/cards-container.css';
     @import './app/styles/cardbar.css';
     @import "./app/styles/sprite-caption.css";

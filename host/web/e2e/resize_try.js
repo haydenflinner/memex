@@ -442,22 +442,6 @@ try {
     })()`);
     check('renderer-owned h written back', tallState.h > 0, JSON.stringify(tallState));
 
-    // -- 8. chart skeleton holds bounds until the scene lands ---------
-    await d.eval(
-        `window.__skelSeen = !!document.querySelector('.chartskel');
-         new MutationObserver(() => { if (document.querySelector('.chartskel')) window.__skelSeen = true; })
-            .observe(document.body, { subtree: true, childList: true });`,
-    );
-    const CH = await mkLive(950, 1000, 320, 'chart', 'from data("x")\nmark bar\nx a\ny b', 'chart');
-    await d.waitFor(
-        `document.querySelector('.card[data-card-id="${CH}"] .chartview')`,
-        { timeout: 8000, label: 'chart view mounted' },
-    );
-    // The MutationObserver above is the condition, the skeleton mounts
-    // the frame the scene compile takes, whenever that lands.
-    await d.waitFor(`window.__skelSeen === true`, { timeout: 8000, label: 'chart skeleton painted' });
-    check('chart skeleton painted before the scene', true);
-
     const errs = (d.consoleErrors ?? []).filter((e) => !/127\.0\.0\.1:7347|favicon|ERR_CONNECTION_REFUSED/.test(e));
     check('no app console errors', errs.length === 0, errs.slice(0, 3).join(' | '));
 } finally {

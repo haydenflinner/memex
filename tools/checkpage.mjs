@@ -32,7 +32,7 @@
 // per page, then one line per problem. `--prose-only` skips the code
 // compile (about 4 s a page on the bridge) and typesets prose alone.
 // r[impl app.prose.check]
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,7 +44,7 @@ const { parseTable } = await import(join(web, 'src', 'tablekit.ts'));
 const { includeNames } = await import(join(web, 'src', 'includes.ts'));
 const { litResolver } = await import(join(web, 'scripts', 'pagesrc.ts'));
 const { typePrelude } = await import(join(web, 'src', 'typeprelude.ts'));
-const { usesLiveEnv, envPrelude } = await import(join(web, 'src', 'liveenv.ts'));
+const { usesLiveEnv, envPrelude, mergeDataEnv } = await import(join(web, 'src', 'liveenv.ts'));
 const { wbMarkup } = await import(join(web, 'src', 'wbcells.ts'));
 const { isTriggerCard } = await import(join(web, 'src', 'triggers.ts'));
 const { isTapeCard } = await import(join(web, 'src', 'cardpayload.ts'));
@@ -93,6 +93,26 @@ async function typesetter() {
     tsMod = await import(join(tsPkg, 'literate_typeset_wasm.js'));
     tsMod.initSync({ module: readFileSync(join(tsPkg, 'literate_typeset_wasm_bg.wasm')) });
     if (!tsMod.typesetCheck) console.error('checkpage: this typeset module predates typesetCheck; prose errors carry no line (npm run wasm:typeset)');
+    // Load staged offline Typst packages if present and supported by the module.
+    const pkgRoot = join(web, 'public', 'typst-packages');
+    const manifestPath = join(pkgRoot, 'manifest.json');
+    if (tsMod.typesetAddPackage && existsSync(manifestPath)) {
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        const walk = (base, dir, out) => {
+            for (const name of readdirSync(dir)) {
+                const full = join(dir, name);
+                if (statSync(full).isDirectory()) walk(base, full, out);
+                else out[full.slice(base.length + 1).replace(/\\/g, '/')] = readFileSync(full).toString('base64');
+            }
+        };
+        for (const p of manifest.packages ?? []) {
+            const dir = join(pkgRoot, p.namespace, p.name, p.version);
+            if (!existsSync(dir)) continue;
+            const files = {};
+            walk(dir, dir, files);
+            tsMod.typesetAddPackage(p.spec, JSON.stringify(files));
+        }
+    }
     return tsMod;
 }
 
@@ -117,7 +137,7 @@ async function proseErrors(cards) {
         const foreign = new Set();
         for (const [id, ls] of labels) if (id !== c.id) for (const l of ls) if (!mine.has(l)) foreign.add(l);
         const stand = foreign.size ? [...foreign].map((l) => `#metadata(none)<${l}>`).join('') + '\n' : '';
-        const prelude = base + stand + (usesLiveEnv(c.text) ? envPrelude(null, c.text) : '');
+        const prelude = base + stand + (usesLiveEnv(c.text) ? envPrelude(mergeDataEnv(null, cards), c.text) : '');
         const markup = wbMarkup(c.text);
         if (ts.typesetCheck) {
             const d = JSON.parse(ts.typesetCheck(prelude, markup, true));
@@ -162,7 +182,6 @@ async function checkOne(page) {
     const srcs = new Map(); // name -> source
     // --prose-only typesets prose alone: no kits to fetch
     const queue = proseOnly ? [] : [...includeNames(own)];
-    if (!proseOnly) for (const c of cards) if (c.kind === 'chart') queue.push('chart-kit');
     while (queue.length) {
         const name = queue.shift();
         if (srcs.has(name)) continue;

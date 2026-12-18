@@ -22,7 +22,7 @@ try {
     await d.openPage('zz-dataquery');
 
     const id = await ev(`(() => {
-        const cid = __lit.doc.addCard(120, 900, 460, 'data',
+        const cid = __lit.doc.addCard(120, 900, 560, 'data',
             'bills\\nmonth,kwh,region\\njan,420,west\\nfeb,510,west\\nmar,300,east');
         __lit.doc.dirty();
         __lit.syncCards();
@@ -34,7 +34,7 @@ try {
 
     // 1, ƒ opens the builder.
     await ev(`document.querySelector('[data-card-id="${id}"] .databtns button[title^="query builder"]').click()`);
-    await d.waitFor(`!!document.querySelector('.dqmenu')`, { label: 'builder open' });
+    await d.waitFor(`!!document.querySelector('.dqmenu .dqsrc')`, { label: 'builder open' });
     const preview0 = await ev(`document.querySelector('.dqmenu .dqsrc')?.textContent`);
     check('preview shows the bare query', /query \{/.test(preview0) && /data\("bills"\)!/.test(preview0), preview0?.slice(0, 120));
 
@@ -89,14 +89,14 @@ try {
     check('code card emitted', !!emitted && /let bills_table = query \{/.test(emitted), emitted?.slice(0, 160));
     check('query body in the card', /query \{\s*data\("bills"\)!\s*filter kwh > 400\s*derive|query \{/.test(emitted ?? '') && /filter kwh > 400/.test(emitted) && /sort -kwh/.test(emitted) && /take 2/.test(emitted), emitted);
 
-    // 4, builder again, pick x/y, emit a chart card.
+    // 4, builder again, pick x/y, emit a Gribouille plot prose card.
     await ev(`document.querySelector('[data-card-id="${id}"] .databtns button[title^="query builder"]').click()`);
-    await d.waitFor(`!!document.querySelector('.dqmenu')`, { label: 'builder reopens' });
+    await d.waitFor(`!!document.querySelector('.dqmenu .dqsrc')`, { label: 'builder reopens' });
     const chartDisabled = await ev(`(() => {
-        const b = [...document.querySelectorAll('.dqmenu button')].find((b) => b.textContent === '+ chart card');
+        const b = [...document.querySelectorAll('.dqmenu button')].find((b) => b.textContent === '+ plot card');
         return b?.disabled ?? null;
     })()`);
-    check('chart disabled until x picked', chartDisabled === true, String(chartDisabled));
+    check('plot disabled until x picked', chartDisabled === true, String(chartDisabled));
     await ev(`(() => {
         const row = [...document.querySelectorAll('.dqmenu .dqrow')]
             .find((r) => [...r.querySelectorAll('.dqlabel')].some((l) => l.textContent === 'chart'));
@@ -104,16 +104,16 @@ try {
         selects[1].value = 'month'; selects[1].dispatchEvent(new Event('change', { bubbles: true }));
         selects[2].value = 'kwh';   selects[2].dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
-    await d.holds(`[...document.querySelectorAll('.dqmenu button')].find((b) => b.textContent === '+ chart card')?.disabled === false`, { timeout: 3000 });
+    await d.holds(`[...document.querySelectorAll('.dqmenu button')].find((b) => b.textContent === '+ plot card')?.disabled === false`, { timeout: 3000 });
     await ev(`(() => {
-        [...document.querySelectorAll('.dqmenu button')].find((b) => b.textContent === '+ chart card').click();
+        [...document.querySelectorAll('.dqmenu button')].find((b) => b.textContent === '+ plot card').click();
     })()`);
-    await d.holds(`__lit.cards.some((k) => k.kind === 'chart' && k.text.includes('x month'))`, { timeout: 5000 });
+    await d.holds(`__lit.cards.some((k) => k.kind === 'prose' && k.text.includes('gribouille') && k.text.includes('m.bills'))`, { timeout: 5000 });
     const chart = await ev(`(() => {
-        const c = __lit.cards.find((k) => k.kind === 'chart' && k.text.includes('x month'));
+        const c = __lit.cards.find((k) => k.kind === 'prose' && k.text.includes('gribouille') && k.text.includes('m.bills'));
         return c ? c.text : null;
     })()`);
-    check('chart card emitted', !!chart && /from data\("bills"\)/.test(chart) && /mark bar/.test(chart) && /y kwh/.test(chart), chart);
+    check('Gribouille prose chart card emitted', !!chart && /#import "@preview\/gribouille:0\.11\.0": \*/.test(chart) && /data: m\.bills/.test(chart) && /x: "month"/.test(chart) && /y: "kwh"/.test(chart), chart);
 
     // the emitted query actually compiles: no `live:` status error and
     // no cm-errline on the emitted card's editor.

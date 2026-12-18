@@ -101,7 +101,7 @@ const LABEL = /<([\p{L}\p{N}_][\p{L}\p{N}_\-.:]*)>/gu;
 const labelsIn = (t: string) => new Set([...t.matchAll(LABEL)].map((m) => m[1]));
 
 /// Kinds the view cannot show without the live page.
-const LIVE_KINDS = new Set(['chart', 'widget', 'game', 'geomap', 'metrics', 'notary', 'printproj', 'sheet', 'vfs', 'shell', 'goose']);
+const LIVE_KINDS = new Set(['widget', 'game', 'geomap', 'metrics', 'notary', 'printproj', 'sheet', 'vfs', 'shell', 'goose']);
 
 function tableHtml(text: string): string {
     const t = parseTable(text);

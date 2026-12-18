@@ -131,6 +131,31 @@ pub fn typeset_add_font(data: &[u8]) -> u32 {
     literate_typeset::inject_font(data.to_vec()) as u32
 }
 
+/// Register all files of a runtime Typst package (`spec` like
+/// `@preview/gribouille:0.11.0`, `files_json` as `{relPath: base64}`).
+/// Packages are fetched lazily on demand from separate user-replaceable
+/// assets and never statically embedded in the WASM binary.
+// r[impl app.prose.packages]
+#[wasm_bindgen(js_name = typesetAddPackage)]
+pub fn typeset_add_package(spec: &str, files_json: &str) -> Result<u32, JsError> {
+    let map = wire::files_from_json(files_json).map_err(|e| JsError::new(&e))?;
+    Ok(literate_typeset::inject_package_files(spec, map) as u32)
+}
+
+/// Register a single raw binary/text file of a runtime Typst package without
+/// base64 overhead (ideal for package WASM plugins like `cetz_core.wasm`).
+#[wasm_bindgen(js_name = typesetAddPackageFile)]
+pub fn typeset_add_package_file(spec: &str, rel_path: &str, data: &[u8]) -> u32 {
+    literate_typeset::inject_package_file(spec, rel_path, data.to_vec());
+    1
+}
+
+/// Whether a runtime Typst package is already registered in this module.
+#[wasm_bindgen(js_name = typesetHasPackage)]
+pub fn typeset_has_package(spec: &str) -> bool {
+    literate_typeset::has_injected_package(spec)
+}
+
 /// Extract Nina's normalization metrics for one font blob as JSON. The
 /// first face is measured at its default variable-font instance.
 #[wasm_bindgen(js_name = typesetFontMetrics)]

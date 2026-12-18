@@ -94,10 +94,10 @@ try {
         // a `js` card reads like code in edit mode; its draw-mode self is
         // whatever `init`/`view` mounts — the source height is the honest
         // estimate.
-        if (kind === 'code' || kind === 'cpp' || kind === 'goose' || kind === 'chart' || kind === 'js')
+        if (kind === 'code' || kind === 'cpp' || kind === 'goose' || kind === 'js')
             return (
                 44 +
-                text.split('\n').length * (kind === 'chart' ? 22 : 26) +
+                text.split('\n').length * 26 +
                 // a `/// sketch` marker's line is already counted — add the
                 // slot it mounts under the code, minus that row
                 codeSketchMarks(text).reduce((a, s) => a + s.height - 26 + 20, 0)
@@ -205,19 +205,19 @@ try {
     d(['widget', 'data', 'md', 'markdown', 'chat', 'form', 'table', 'mcq', 'answer', 'vfs', 'sheet', 'sim',
         'webkey', 'venture', 'geomap', 'printproj', 'livecards', 'vision', 'metrics', 'notary', 'tty',
         // cardqi registrations with a flow face
-        'dicequery'], K.FLOW_NATIVE_SET, 'FLOW_NATIVE');
-    d(['prose|sprite|audio|video|frame|image|plate|handwriting|flip|portal|container|spawn|slide|world|gem|model|chart|code|markdown|data|js|table|seq|link|canvas|game|text'.split('|'),
+        'dicequery', 'source'], K.FLOW_NATIVE_SET, 'FLOW_NATIVE');
+    d(['prose|sprite|audio|video|frame|image|plate|handwriting|flip|portal|container|spawn|slide|world|gem|model|code|markdown|data|js|table|seq|link|canvas|game|text'.split('|'),
         'device', 'geomap', 'speech', 'printproj', 'livecards', 'vision'].flat(), K.BOOT_KINDS, 'boot classes');
     d(['code', 'cpp', 'goose', 'repl', 'shell', 'python', 'spawn', 'bento'], K.CODE_KIND_SET, 'CODE_KINDS');
     d(['code', 'goose', 'cpp', 'bento'], K.EAGER_KIND_SET, 'EAGER_KINDS');
     // The comic lettering kinds (36f507ce7) typeset like prose and are watched.
     d(['prose', 'markdown', 'md', 'speech', 'thought', 'caption', 'shout'], K.WATCH_KIND_SET, 'WATCH_KINDS (+ md)');
-    d(['data', 'chart', 'table', 'repl', 'shell', 'python', 'sim', 'game', 'world', 'live', 'widget', 'portal', 'cpp', 'goose',
+    d(['data', 'table', 'repl', 'shell', 'python', 'sim', 'game', 'world', 'live', 'widget', 'portal', 'cpp', 'goose',
         'glasses', 'tty', 'bento'], K.PULL_KIND_SET, 'FULL_PULL_KINDS');
-    // 13 hand-kept colours (with md), plus 12 from the added kinds.
-    ok('KIND_COLORS', K.KIND_COLOR.code === '#31456b' && K.KIND_COLOR.video === '#31556b' && K.KIND_COLOR.md === '#5a5648' && Object.keys(K.KIND_COLOR).length === 25,
+    // 12 hand-kept colours (with md, chart retired), plus 12 from the added kinds.
+    ok('KIND_COLORS', K.KIND_COLOR.code === '#31456b' && K.KIND_COLOR.video === '#31556b' && K.KIND_COLOR.md === '#5a5648' && Object.keys(K.KIND_COLOR).length === 24,
         `${Object.keys(K.KIND_COLOR).length} colours`);
-    d(['code', 'prose', 'data', 'chart', 'image', 'sheet', 'speech', 'glasses'], K.MAIN_KIND_IDS, 'main dropdown kinds');
+    d(['code', 'prose', 'data', 'image', 'sheet', 'speech', 'glasses'], K.MAIN_KIND_IDS, 'main dropdown kinds');
     // The table's more_groups list fixes the order, so a demotion that moves
     // rows does not reorder the menu.
     const groups = K.MORE_KIND_GROUPS.map((g: { label: string }) => g.label).join('|');

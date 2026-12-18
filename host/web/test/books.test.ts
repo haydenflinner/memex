@@ -49,12 +49,31 @@ if (page) {
   shippedSpec = bundle.bundleSpecByName;
 }
 
+function walkPkgFiles(dir: string, prefix: string, cb: (rel: string, data: Uint8Array) => void) {
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, ent.name);
+    const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+    if (ent.isDirectory()) walkPkgFiles(full, rel, cb);
+    else if (ent.isFile()) cb(rel, new Uint8Array(readFileSync(full)));
+  }
+}
+
 async function openPage() {
-  const { default: init, PageHandle } = await import("../../wasm/pkg/literate_wasm.js");
-  await init({
+  const wasm = await import("../../wasm/pkg/literate_wasm.js");
+  await wasm.default({
     module_or_path: readFileSync(join(web, "../wasm/pkg/literate_wasm_bg.wasm")),
   });
-  return new PageHandle();
+  const pkgRoot = join(web, "public/typst-packages");
+  const manifestPath = join(pkgRoot, "manifest.json");
+  if (existsSync(manifestPath) && typeof wasm.typesetAddPackageFile === "function") {
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    for (const p of manifest.packages ?? []) {
+      const dir = join(pkgRoot, p.namespace, p.name, p.version);
+      if (!existsSync(dir)) continue;
+      walkPkgFiles(dir, "", (rel, data) => wasm.typesetAddPackageFile(p.spec, rel, data));
+    }
+  }
+  return new wasm.PageHandle();
 }
 
 let failed = 0;
@@ -163,7 +182,7 @@ for (const dir of DIRS) {
     let solvedSrc: string | undefined;
     if (
       !cards.some((c) =>
-        ["code", "data", "chart", "widget", "mcq", "answer"].includes(c.kind),
+        ["code", "data", "widget", "mcq", "answer"].includes(c.kind),
       )
     ) {
       check(`${name}: prose only`, true);
@@ -256,6 +275,8 @@ for (const dir of DIRS) {
         ? envPrelude(
             JSON.parse(page.liveDrawsSource(solvedSrc, null, false, true))
               .env,
+            undefined,
+            cards,
           )
         : "";
     const badProse = prose

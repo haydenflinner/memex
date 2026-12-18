@@ -112,7 +112,7 @@
     <div class="symactions">
         <input class="dqfn" bind:value={m.fnName} spellcheck="false" />
         <button onclick={() => props.onemit(m.tableSrc)}>+ table card</button>
-        <button disabled={!m.chartSrc} title={m.chartSrc ? 'emit a chart card' : 'pick an x (and y) column first'} onclick={() => m.emitChart()}>+ chart card</button>
+        <button disabled={!m.chartSrc} title={m.chartSrc ? 'emit a Gribouille plot card' : 'pick an x and y column first'} onclick={() => m.emitChart()}>+ plot card</button>
         <button onclick={() => m.copy()}>{m.copied ? 'copied ✓' : 'copy'}</button>
     </div>
 {/if}

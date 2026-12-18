@@ -33,7 +33,7 @@ enum Op {
     },
 }
 
-const KINDS: [&str; 5] = ["code", "prose", "data", "markdown", "chart"];
+const KINDS: [&str; 4] = ["code", "prose", "data", "markdown"];
 
 fn arb_op() -> impl Strategy<Value = Op> {
     prop_oneof![
