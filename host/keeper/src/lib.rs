@@ -1275,21 +1275,10 @@ impl World {
                     stale.push(page);
                     continue;
                 }
-                let (count, bytes) = {
-                    let mut fr = self
-                        .db
-                        .prepare_cached(
-                            "SELECT COUNT(*), COALESCE(SUM(length(bytes)), 0) FROM sealed_log \
-                             WHERE key = ?1 AND seq >= ?2",
-                        )
-                        .map_err(to_io)?;
-                    let (c, b): (i64, i64) = fr
-                        .query_row(rusqlite::params![page, base], |r| {
-                            Ok((r.get(0)?, r.get(1)?))
-                        })
-                        .map_err(to_io)?;
-                    (c.max(0) as u64, b.max(0) as u64)
-                };
+                // Rows past the base, plus the page's stored batch
+                // signatures (`sealedlog::append`).
+                let (count, bytes) =
+                    sealedlog::stats_from(&self.db, &page, base.max(0) as u64).map_err(to_io)?;
                 self.sealed_total += bytes;
                 *self.owner_bytes.entry(owner.clone()).or_default() += bytes;
                 let mut log = sealed::Log::new(owner);
@@ -3408,6 +3397,8 @@ impl World {
                 id,
             );
         }
+        // The cap and the quotas check the bytes as sent; the charge is
+        // what the log stores (`sealedlog::append`), at most that.
         let len = bytes.len() as u64;
         let owner = log.owner.clone();
         if self.owner_bytes.get(&owner).copied().unwrap_or(0) + len > OWNER_SEALED_BYTES
@@ -3417,14 +3408,18 @@ impl World {
             return deny_put(remote_id, page, "quota", id);
         }
         let log = self.logs.get_mut(page).expect("checked");
-        if let Err(e) = sealedlog::append(&self.db, page, log.end(), &person, &head.id, &bytes) {
-            eprintln!("keeper: append {page}: {e}");
-            return deny_put(remote_id, page, "write", id);
-        }
-        log.stored(bytes.len());
+        let end = log.end();
+        let charged = match sealedlog::append(&self.db, page, end, &person, &head.id, &bytes) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("keeper: append {page}: {e}");
+                return deny_put(remote_id, page, "write", id);
+            }
+        };
+        log.stored(charged as usize);
         self.woke.insert(page.to_string());
-        *self.owner_bytes.entry(owner).or_default() += len;
-        self.sealed_total += len;
+        *self.owner_bytes.entry(owner).or_default() += charged;
+        self.sealed_total += charged;
         self.wrote(remote_id, page, &head.id)
     }
 

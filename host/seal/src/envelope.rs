@@ -165,7 +165,8 @@ struct EnvelopeV3 {
     ct: Vec<u8>,
 }
 
-fn encode(head: &EnvelopeHead, ct: &[u8]) -> Result<Vec<u8>> {
+/// Postcard bytes of an envelope. `sigdedup` re-encodes with it.
+pub(crate) fn encode(head: &EnvelopeHead, ct: &[u8]) -> Result<Vec<u8>> {
     if head.v == 2 {
         return postcard::to_allocvec(&EnvelopeV2 {
             head: head.clone().into(),
@@ -180,7 +181,7 @@ fn encode(head: &EnvelopeHead, ct: &[u8]) -> Result<Vec<u8>> {
     .map_err(|e| Error::Decode(e.to_string()))
 }
 
-fn decode(bytes: &[u8]) -> Result<(EnvelopeHead, Vec<u8>)> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<(EnvelopeHead, Vec<u8>)> {
     match bytes.first() {
         Some(2) => {
             let env: EnvelopeV2 =

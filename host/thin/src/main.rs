@@ -29,6 +29,7 @@ mod importpdf;
 mod invite;
 mod importurl;
 mod memory;
+mod mesh;
 mod note_picture;
 mod ophelp;
 mod ops;
@@ -3521,6 +3522,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    mesh::init(&ep).await;
     let agent_name = who.name.clone();
     let mut core = match Core::load(state_path.clone(), host_id.clone(), who, &device_secret) {
         Ok(c) => c,

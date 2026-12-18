@@ -89,8 +89,13 @@ async fn fetch_kept(url: &str) -> Result<Fetched, String> {
         .user_agent("nina-thin (import)")
         .build()
         .map_err(|e| format!("import: http client: {e}"))?;
+    // A `.mesh` host is fetched through a loopback forward. The receipt
+    // keeps the name the user gave.
+    let target = crate::mesh::rewrite(url)
+        .await
+        .map_err(|e| format!("import: {e}"))?;
     let res = client
-        .get(url)
+        .get(&target)
         .send()
         .await
         .map_err(|e| format!("import: could not fetch {url}: {e}"))?;
@@ -127,7 +132,12 @@ async fn fetch_kept(url: &str) -> Result<Fetched, String> {
         .unwrap_or("")
         .trim()
         .to_string();
-    let final_uri = res.url().to_string();
+    let final_uri =
+        if target != url && reqwest::Url::parse(&target).ok().as_ref() == Some(res.url()) {
+            url.to_string()
+        } else {
+            res.url().to_string()
+        };
     let bytes = res
         .bytes()
         .await

@@ -30,6 +30,7 @@ pub mod keycard;
 pub mod objval;
 pub mod pqhybrid;
 pub mod roster;
+pub mod sigdedup;
 pub mod suite;
 
 /// Crate-wide error.
