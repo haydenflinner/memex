@@ -1,0 +1,505 @@
+// trigram-kit: a verified trigram term matcher.
+//
+// Ported from Makepad `libs/search` (MIT OR Apache-2.0). The browser
+// ejects this file with tsgen (`./trigram-kit.ts`), and native tools load
+// the same file with `use "../host/web/memex/trigram-kit";`. It uses only
+// the subset that both runtimes run the same way: no string ordering, no
+// string length, no computed dict keys and no direct list reads.
+//
+// Why trigrams that are verified:
+// - A trigram posting list only shortlists terms. Each candidate is then
+//   compared with the query text, so a trigram collision never becomes a
+//   hit. A Bloom filter or a fuzzy n-gram score gives false positives that
+//   a person sees as wrong results.
+// - The shortlist is the intersection of the query's trigram lists, so a
+//   search touches only the terms that hold every trigram. A regex or
+//   substring scan over every term in every document costs O(N * M).
+//
+// Why two folds:
+// - `fold` changes only the case. Code, file paths and mail addresses
+//   keep their punctuation and accents, so `a.b@c.io` and `src/main.rs`
+//   stay one term and match as written.
+// - `fold_words` also removes accents, joins apostrophes and breaks words
+//   at punctuation, so "Déjà Vu", "deja vu" and "DEJA-VU" are one spelling.
+//
+// Differences from the Rust original:
+// - Makepad finds prefix candidates in a sorted term list. Lina sorts
+//   strings by code point and TypeScript by UTF-16 unit, so this kit keeps
+//   a posting list for the first one and two letters of each term instead.
+// - An empty query term matches nothing. The original matches every term.
+// - `cancel` receives the count of candidates it has looked at, so a test
+//   can stop the scan at a known point.
+
+/// A query term is equal to the term.
+const EXACT: int = 1
+/// The term starts with the query term.
+const PREFIX: int = 2
+/// The term holds the query term after its first letter.
+const SUBSTRING: int = 3
+
+/// `cancel` is asked once in each run of this many candidates.
+const CANCEL_EVERY: int = 256
+
+/// Plain folding: words over code, paths and mail. Fold the case only.
+const CODE: str = "code"
+/// Word folding: words over prose and titles. Fold case, accents and punctuation.
+const WORDS: str = "words"
+
+/// The unaccented spelling of an accented lower-case Latin letter.
+const UNACCENT: {str} = {
+    "à": "a", "á": "a", "â": "a", "ã": "a", "ä": "a", "å": "a", "ā": "a", "ă": "a", "ą": "a",
+    "æ": "ae",
+    "ç": "c", "ć": "c", "č": "c", "ĉ": "c", "ċ": "c",
+    "ď": "d", "đ": "d", "ð": "d",
+    "è": "e", "é": "e", "ê": "e", "ë": "e", "ē": "e", "ė": "e", "ę": "e", "ě": "e",
+    "ğ": "g", "ĝ": "g", "ġ": "g", "ģ": "g",
+    "ì": "i", "í": "i", "î": "i", "ï": "i", "ī": "i", "į": "i", "ı": "i",
+    "ķ": "k",
+    "ł": "l", "ĺ": "l", "ļ": "l", "ľ": "l",
+    "ñ": "n", "ń": "n", "ň": "n", "ņ": "n",
+    "ò": "o", "ó": "o", "ô": "o", "õ": "o", "ö": "o", "ø": "o", "ō": "o", "ő": "o",
+    "œ": "oe",
+    "ŕ": "r", "ř": "r",
+    "ś": "s", "š": "s", "ş": "s", "ș": "s",
+    "ß": "ss",
+    "ť": "t", "ţ": "t", "ț": "t",
+    "þ": "th",
+    "ù": "u", "ú": "u", "û": "u", "ü": "u", "ū": "u", "ů": "u", "ű": "u", "ų": "u",
+    "ý": "y", "ÿ": "y",
+    "ź": "z", "ż": "z", "ž": "z",
+}
+
+/// One term that matched a query term, by its id in a `TermIndex`.
+struct TermHit { id: int, tier: int }
+
+/// The result of one term scan. `candidates` counts the terms that the
+/// trigram shortlist gave; `hits` holds the ones that passed the check.
+struct TermScan { hits: [TermHit], candidates: int }
+
+/// A document that matched a query, with its best tier and the term that gave it.
+struct DocHit { doc: int, tier: int, term: str }
+
+/// The result of one document search over all query terms.
+struct Found { hits: [DocHit], candidates: int, verified: int }
+
+/// A query term, prepared once and reused for each index or worker.
+struct Query { atom: str, needle: str, grams: [str], case_sensitive: bool, substring: bool }
+
+/// The vocabulary: each distinct folded term once, with its trigram and
+/// head posting lists. Term ids count up from 0, so every list is in
+/// ascending order with no sort.
+struct TermIndex {
+    words: [str],
+    spellings: [str],
+    ids: {int},
+    grams: {[int]},
+    heads: {[int]},
+}
+
+/// Documents over a `TermIndex`: the documents that hold each term, and
+/// the terms in each document.
+struct DocIndex {
+    terms: TermIndex,
+    postings: {[int]},
+    docs: {[int]},
+}
+
+// A dict key that no TypeScript object member can shadow (`__proto__`).
+fn slot(s: str) -> str { "~" + s }
+
+fn int_slot(n: int) -> str { "~" + n.to_str() }
+
+fn code_of(c: str) -> int {
+    let code = c.ord()
+    code ?? 0
+}
+
+/// True for a letter or a digit, the same test as Rust `char::is_alphanumeric`
+/// for Latin, Greek, Cyrillic, CJK and the common symbol blocks. Each range
+/// below is punctuation, a symbol or a space.
+fn is_word_char(c: str) -> bool {
+    let n = code_of(c)
+    if n < 128 {
+        return (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+    }
+    if n < 192 {
+        // Latin-1 punctuation, except the ordinals, superscripts, micro and fractions.
+        return [170, 178, 179, 181, 185, 186, 188, 189, 190].contains(n)
+    }
+    if n == 215 || n == 247 { return false }
+    if n >= 0x2000 && n <= 0x206F { return false }
+    if n >= 0x20A0 && n <= 0x20FF { return false }
+    if n >= 0x2190 && n <= 0x2BFF { return false }
+    if n >= 0x2E00 && n <= 0x2E7F { return false }
+    if n >= 0x3000 && n <= 0x3004 { return false }
+    if n >= 0x3008 && n <= 0x3020 { return false }
+    if n >= 0xFE10 && n <= 0xFE6F { return false }
+    if n >= 0xFF00 && n <= 0xFF0F { return false }
+    if n >= 0xFF1A && n <= 0xFF20 { return false }
+    if n >= 0xFF3B && n <= 0xFF40 { return false }
+    if n >= 0xFF5B && n <= 0xFF65 { return false }
+    if n == 0xFEFF { return false }
+    if n >= 0x1F000 && n <= 0x1FAFF { return false }
+    true
+}
+
+/// A mark that `fold_words` drops: a combining accent written apart from
+/// its letter, or an apostrophe ("Don't" is "dont").
+fn is_dropped(c: str) -> bool {
+    let n = code_of(c)
+    (n >= 0x300 && n <= 0x36F) || n == 39 || n == 96 || n == 0x2018 || n == 0x2019 || n == 0x2BC
+}
+
+/// Case folding only, for code, paths and mail. See `fold_words` to fold spellings.
+// r[impl search.trigram.fold-plain]
+fn fold(text: str) -> str { text.to_lower() }
+
+/// Text folded for word search across spellings: lower case without
+/// accents. Each run of characters that are not letters or digits is one
+/// space. "Beyoncé — Déjà Vu" is "beyonce deja vu".
+// r[impl search.trigram.fold-words]
+fn fold_words(text: str) -> str {
+    let out: [str] = []
+    let space = true
+    for ch in text.chars() {
+        let n = code_of(ch)
+        if n < 128 {
+            // ASCII: the common case, with no table lookups.
+            if (n >= 97 && n <= 122) || (n >= 48 && n <= 57) {
+                out.push(ch)
+                space = false
+            } else if n >= 65 && n <= 90 {
+                out.push(ch.to_lower())
+                space = false
+            } else if !space && n != 39 && n != 96 {
+                out.push(" ")
+                space = true
+            }
+            continue
+        }
+        for c in ch.to_lower().chars() {
+            if is_dropped(c) { continue }
+            let base = UNACCENT.get(c)
+            if base != null {
+                out.push(base ?? "")
+                space = false
+            } else if is_word_char(c) {
+                // Other scripts match as written.
+                out.push(c)
+                space = false
+            } else if !space {
+                out.push(" ")
+                space = true
+            }
+        }
+    }
+    let folded = out.join("")
+    folded.strip_suffix(" ") ?? folded
+}
+
+/// The distinct trigrams of `text`, in the order they first occur.
+/// Text shorter than three characters has none.
+fn trigrams(text: str) -> [str] {
+    let cs = text.chars()
+    let out: [str] = []
+    let seen: {bool} = {:}
+    for i in 2..cs.len() {
+        let g = (cs.get(i - 2) ?? "") + (cs.get(i - 1) ?? "") + (cs.get(i) ?? "")
+        if !seen.contains_key(slot(g)) {
+            seen.insert(slot(g), true);
+            out.push(g)
+        }
+    }
+    out
+}
+
+/// Distinct terms of `text`, in order, without empty ones.
+fn distinct(words: [str]) -> [str] {
+    let out: [str] = []
+    let seen: {bool} = {:}
+    for w in words {
+        if w != "" && !seen.contains_key(slot(w)) {
+            seen.insert(slot(w), true);
+            out.push(w)
+        }
+    }
+    out
+}
+
+/// The distinct tokens of `text` between spaces, tabs and line breaks.
+/// A document repeats its words, so each fold below runs once per token.
+fn tokens(text: str) -> [str] {
+    let words: [str] = []
+    for line in text.split("\n") {
+        for part in line.split("\t") {
+            for w in part.split(" ") { words.push(w.trim()) }
+        }
+    }
+    distinct(words)
+}
+
+/// Terms for code, paths and mail: split at white space, fold the case only.
+fn code_terms(text: str) -> [str] {
+    let words: [str] = []
+    for w in tokens(text) { words.push(fold(w)) }
+    distinct(words)
+}
+
+/// Terms for prose and titles: fold spellings, split at each word break.
+/// The same terms as splitting `fold_words(text)`: white space is a word
+/// break in both.
+fn word_terms(text: str) -> [str] {
+    let words: [str] = []
+    for t in tokens(text) {
+        for w in fold_words(t).split(" ") { words.push(w) }
+    }
+    distinct(words)
+}
+
+/// The terms of `text` in `mode` (`CODE` or `WORDS`).
+fn terms_of(text: str, mode: str) -> [str] {
+    if mode == WORDS { word_terms(text) } else { code_terms(text) }
+}
+
+/// The folded needle for one query term in `mode`.
+fn needle_of(atom: str, mode: str) -> str {
+    if mode == WORDS { fold_words(atom) } else { fold(atom) }
+}
+
+fn term_index() -> TermIndex {
+    TermIndex { words = [], spellings = [], ids = {:}, grams = {:}, heads = {:} }
+}
+
+fn add_to(lists: {[int]}, key: str, id: int) -> () {
+    let list = lists.get(slot(key)) ?? []
+    list.push(id)
+    lists.insert(slot(key), list);
+}
+
+/// The id of `spelling` in the index. A new term gets the next id and goes
+/// into the trigram and head lists of its folded form.
+fn add_term(ix: TermIndex, spelling: str) -> int {
+    let folded = fold(spelling)
+    let known = ix.ids.get(slot(folded))
+    if known != null { return known ?? 0 }
+    let id = ix.words.len()
+    ix.ids.insert(slot(folded), id);
+    ix.words.push(folded)
+    ix.spellings.push(spelling)
+    for g in trigrams(folded) { add_to(ix.grams, g, id) }
+    let cs = folded.chars()
+    if cs.len() >= 1 { add_to(ix.heads, "1" + (cs.get(0) ?? ""), id) }
+    if cs.len() >= 2 { add_to(ix.heads, "2" + (cs.get(0) ?? "") + (cs.get(1) ?? ""), id) }
+    id
+}
+
+/// Prepare one query term. With `substring` false only exact and prefix
+/// hits count. `case_sensitive` compares the original spelling.
+fn prepare(atom: str, case_sensitive: bool, substring: bool) -> Query {
+    let needle = fold(atom)
+    Query { atom, needle, grams = trigrams(needle), case_sensitive, substring }
+}
+
+/// True when the ascending list `xs` holds `x` (binary search).
+fn has_sorted(xs: [int], x: int) -> bool {
+    let lo = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) ~/ 2
+        let v = xs.get(mid) ?? 0
+        if v == x { return true }
+        if v < x { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// The tier of `word` for `pattern`, or 0 when `word` does not hold it.
+fn tier_of(word: str, pattern: str, substring: bool) -> int {
+    if word == pattern { return EXACT }
+    if word.starts_with(pattern) { return PREFIX }
+    if substring && word.contains(pattern) { return SUBSTRING }
+    0
+}
+
+/// The terms that the trigram and head lists shortlist for `q`, ascending
+/// and distinct. These are candidates only: the caller checks each one.
+// r[impl search.trigram.short]
+fn shortlist(ix: TermIndex, q: Query) -> [int] {
+    if q.needle == "" { return [] }
+    if q.grams.len() > 0 {
+        // Every term that holds the needle holds each of its trigrams.
+        let lists: [[int]] = []
+        for g in q.grams {
+            let list = ix.grams.get(slot(g))
+            if list == null { return [] }
+            lists.push(list ?? [])
+        }
+        let first = 0
+        for i in 1..lists.len() {
+            if (lists.get(i) ?? []).len() < (lists.get(first) ?? []).len() { first = i }
+        }
+        let out: [int] = []
+        for id in lists.get(first) ?? [] {
+            let all = true
+            for i in 0..lists.len() {
+                if i != first && !has_sorted(lists.get(i) ?? [], id) {
+                    all = false
+                    break
+                }
+            }
+            if all { out.push(id) }
+        }
+        return out
+    }
+    if q.substring {
+        // One or two letters: no trigram, so every term is a candidate.
+        let out: [int] = []
+        for id in 0..ix.words.len() { out.push(id) }
+        return out
+    }
+    let cs = q.needle.chars()
+    let head = if cs.len() == 1 { "1" + (cs.get(0) ?? "") } else { "2" + (cs.get(0) ?? "") + (cs.get(1) ?? "") }
+    ix.heads.get(slot(head)) ?? []
+}
+
+/// Scan the vocabulary for one prepared term. The scan asks `cancel` once
+/// in each run of `CANCEL_EVERY` candidates and gives `null` when it says
+/// yes. A cancelled scan returns no partial hits.
+/// Hits are in tier order (exact, prefix, substring), then by term id.
+// r[impl search.trigram.verified]
+// r[impl search.trigram.tiers]
+// r[impl search.trigram.cancel]
+fn match_terms(ix: TermIndex, q: Query, cancel: (int) -> bool) -> TermScan? @scans {
+    let ids = shortlist(ix, q)
+    let tiers: [[TermHit]] = [[], [], []]
+    let step = 0
+    for id in ids {
+        if step mod CANCEL_EVERY == 0 && cancel(step) { return null }
+        step = step + 1
+        let word = if q.case_sensitive { ix.spellings.get(id) ?? "" } else { ix.words.get(id) ?? "" }
+        let pattern = if q.case_sensitive { q.atom } else { q.needle }
+        let t = tier_of(word, pattern, q.substring)
+        if t > 0 { (tiers.get(t - 1) ?? []).push(TermHit { id, tier = t }) }
+    }
+    TermScan { hits = tiers.flatten(), candidates = ids.len() }
+}
+
+fn doc_index() -> DocIndex {
+    DocIndex { terms = term_index(), postings = {:}, docs = {:} }
+}
+
+/// Remove `doc` and its terms from the index. A term stays in the
+/// vocabulary with no documents.
+fn index_remove(ix: DocIndex, doc: int) -> () {
+    let terms = ix.docs.get(int_slot(doc))
+    if terms == null { return }
+    for id in terms ?? [] {
+        let list = ix.postings.get(int_slot(id)) ?? []
+        ix.postings.insert(int_slot(id), list.filter(|d: int| d != doc));
+    }
+    ix.docs.remove(int_slot(doc));
+}
+
+/// Put `doc` into the index with `words` (terms from `terms_of`). A doc
+/// already in the index is replaced.
+// r[impl search.trigram.index]
+fn index_insert(ix: DocIndex, doc: int, words: [str]) -> () @scans {
+    index_remove(ix, doc)
+    let ids: [int] = []
+    for w in distinct(words) {
+        let id = add_term(ix.terms, w)
+        if !ids.contains(id) { ids.push(id) }
+        let list = ix.postings.get(int_slot(id)) ?? []
+        let last = list.get(list.len() - 1) ?? -1
+        if last < doc {
+            list.push(doc)
+            ix.postings.insert(int_slot(id), list);
+        } else if !has_sorted(list, doc) {
+            ix.postings.insert(int_slot(id), [list, [doc]].flatten().sorted());
+        }
+    }
+    ix.docs.insert(int_slot(doc), ids.sorted());
+}
+
+/// The number of documents in the index.
+fn doc_count(ix: DocIndex) -> int { ix.docs.len() }
+
+/// Search the documents for every term of `text` in `mode` (AND). A
+/// document's tier is its worst term's best tier, so "every term exact"
+/// ranks first. Hits are in tier order, then by document id.
+/// `candidates` and `verified` add up over the query terms.
+// r[impl search.trigram.modes]
+fn search_docs(ix: DocIndex, text: str, mode: str, cancel: (int) -> bool) -> Found? {
+    let atoms = terms_of(text, mode)
+    if atoms.len() == 0 { return Found { hits = [], candidates = 0, verified = 0 } }
+    let best: {int} = {:}
+    let names: {str} = {:}
+    let keep: [int] = []
+    let candidates = 0
+    let verified = 0
+    let first = true
+    for atom in atoms {
+        let scan = match_terms(ix.terms, prepare(atom, false, true), cancel)
+        if scan == null { return null }
+        let s = scan ?? TermScan { hits = [], candidates = 0 }
+        candidates = candidates + s.candidates
+        verified = verified + s.hits.len()
+        // The best tier of this atom in each document.
+        let here: {int} = {:}
+        let docs: [int] = []
+        for h in s.hits {
+            for d in ix.postings.get(int_slot(h.id)) ?? [] {
+                let was = here.get(int_slot(d))
+                if was == null {
+                    here.insert(int_slot(d), h.tier);
+                    docs.push(d)
+                    if first { names.insert(int_slot(d), ix.terms.words.get(h.id) ?? ""); }
+                }
+            }
+        }
+        let next: [int] = []
+        for d in (if first { docs.sorted() } else { keep }) {
+            let t = here.get(int_slot(d))
+            if t != null {
+                let now = t ?? 0
+                let before = best.get(int_slot(d)) ?? 0
+                best.insert(int_slot(d), if now > before { now } else { before });
+                next.push(d)
+            }
+        }
+        keep = next
+        first = false
+    }
+    let tiers: [[DocHit]] = [[], [], []]
+    for d in keep {
+        let t = best.get(int_slot(d)) ?? SUBSTRING
+        (tiers.get(t - 1) ?? []).push(DocHit { doc = d, tier = t, term = names.get(int_slot(d)) ?? "" })
+    }
+    Found { hits = tiers.flatten(), candidates, verified }
+}
+
+/// Never cancel.
+fn never_cancel(_n: int) -> bool { false }
+
+/// The tier label a person reads.
+fn tier_name(tier: int) -> str {
+    if tier == EXACT { "exact" } else if tier == PREFIX { "prefix" } else if tier == SUBSTRING { "substring" } else { "none" }
+}
+
+// Makepad's own folding cases.
+check fold_words("Beyoncé — Déjà Vu!") == "beyonce deja vu"
+check fold_words("  Mötley   Crüe ") == "motley crue"
+check fold_words("Straße") == "strasse"
+check fold_words("坂本 龍一") == "坂本 龍一"
+check fold_words("De\u{301}ja\u{300} Vu") == "deja vu"
+check fold_words("İstanbul") == "istanbul"
+check fold_words("Don't Stop") == "dont stop"
+check fold_words("Don’t Stop") == fold_words("Dont Stop")
+check fold_words("STRASSE") == fold_words("Straße")
+check fold_words("GROẞ") == "gross"
+check fold("Src/Main.RS") == "src/main.rs"
+check fold("Déjà") == "déjà"
+check code_terms("Mail Ann.Lee@Example.com\tsrc/Main.rs") == ["mail", "ann.lee@example.com", "src/main.rs"]
+check word_terms("Ann.Lee@Example.com") == ["ann", "lee", "example", "com"]
+check trigrams("abcab") == ["abc", "bca", "cab"]
+check trigrams("ab") == []
