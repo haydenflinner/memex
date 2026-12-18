@@ -6,7 +6,7 @@
 //   #cover(..)  #how-to-read()  front matter
 //   #chapter("id", tier)        start a chapter (sets default tier)
 //   #chapter-glance()           per-chapter level summary
-//   #r("a.b", ..)[body]         a requirement (tracey-visible)
+//   #r("a.b", ..)[body]         a requirement (traced by tools/memex spec trace)
 //   #refr("a.b")                clickable reference to a requirement
 //   #dfn[..] #note[..] #drift[..] #example[..]   prose helpers
 //   #level-map()  #req-index()  back matter
@@ -164,8 +164,8 @@
   )
 }
 
-// A requirement. `id` is the stable tracey id; `level` is the RFC 2119 level
-// tracey tracks ("must" / "should" / "may", omit for pure definitions).
+// A requirement. `id` is the stable requirement id; `level` is the RFC 2119 level
+// tracked by `tools/memex spec trace` ("must" / "should" / "may", omit for pure definitions).
 #let r(
   id,
   title: none,
@@ -507,7 +507,7 @@
   grid(
     columns: (1fr, auto),
     align: (left + bottom, right + bottom),
-    text(font: sans, size: 8.5pt, fill: muted)[Draft #version · #date#linebreak()Requirements traced with tracey],
+    text(font: sans, size: 8.5pt, fill: muted)[Draft #version · #date#linebreak()Requirements traced in Lina],
     context text(font: serif, size: 28pt, weight: 600, fill: ink, number-type: "lining", str(all-reqs().len())) + text(font: sans, size: 8pt, fill: muted)[ requirements],
   )
   pagebreak()
