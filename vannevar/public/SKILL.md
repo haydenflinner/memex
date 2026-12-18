@@ -131,7 +131,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 ## 3. Standard Library Surface (Auto-Extracted from `lina/crates/library/src/`)
 
 - **Prelude natives (13):** `filled, print [io], warn [io], panic, todo, echo, sum, avg, count, sum_by, avg_by, count_by, dbg [io]`
-- **Shipped `.lina` pacts & types (37):** `pact Approx, pact Arbitrary, struct Columns, struct Dual, pact AbelianGroup, struct Stream, struct Post, struct Posts, struct Tally, struct Integrator, struct Differentiator, struct Delayer, struct Linear, struct ZMap, struct ZFilter, struct ZFlatMap, struct ZJoin, struct ZDistinct, struct ZGroupSum, struct ZFixpoint, pact Show, pact Iter, pact Ord, struct Range, struct Cell, pact Add, pact Sub, pact Mul, pact Div, pact Rem, pact Neg, pact Pow, pact Callable, pact Face, struct Props, struct View, struct BoxModel`
+- **Shipped `.lina` pacts & types (59):** `pact Approx, pact Arbitrary, struct Columns, struct Dual, struct Entity, struct Res, struct Events, struct View, struct Cell, struct World, struct WorldView, struct Cmd, struct Slot, struct Column, struct Node, struct SystemDesc, struct Edge, struct Schedule, struct Request, struct Graph, struct Plan, struct Run, struct StepResult, struct Loan, struct Frame, struct Mark, struct Scene, struct Anchor, pact AbelianGroup, struct Stream, struct Post, struct Posts, struct Tally, struct Integrator, struct Differentiator, struct Delayer, struct Linear, struct ZMap, struct ZFilter, struct ZFlatMap, struct ZJoin, struct ZDistinct, struct ZGroupSum, struct ZFixpoint, pact Show, pact Iter, pact Ord, struct Range, pact Add, pact Sub, pact Mul, pact Div, pact Rem, pact Neg, pact Pow, pact Callable, pact Face, struct Props, struct BoxModel`
 
 | Module | Effects | Natives |
 |---|---|---|
@@ -165,7 +165,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | `std::time` | `io` | `now_ms [io], sleep_ms [io], utc_iso [io]` |
 | `std::ws` | `net` | `connect [net], send_text [net], send_binary [net], recv [net], close [net], is_open [net], listen [net], accept [net], unlisten [net]` |
 
-## 4. Formal Specification Rule Index (1413 `#r(...)` Rules Auto-Extracted)
+## 4. Formal Specification Rule Index (1421 `#r(...)` Rules Auto-Extracted)
 
 Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonical rules from `spec/chapters/*.memex`:
 
@@ -313,7 +313,7 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.enum.bare.clash`: A bare variant that also names something is an error (`04-lina.memex`)
 - _(+41 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
-### Language & Page Model (1157)
+### Language & Page Model (1165)
 - `model.page`: The page is the unit (`01-model.memex`)
 - `model.sheet`: One coordinate system (`01-model.memex`)
 - `model.card`: Content lives in cards (`01-model.memex`)
@@ -338,5 +338,5 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `model.durable`: An action happens once, whatever crashes (`01-model.memex`)
 - `model.trace`: A run can be read back as its spacetime (`01-model.memex`)
 - `model.vocab`: One word, one idea (`01-model.memex`)
-- _(+1133 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+1141 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
