@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use literate_page::{History, Ink, Page, PageText, Point, StrokeHandle};
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "eval")]
+mod live;
+
 #[cfg(feature = "tape")]
 mod tape;
 

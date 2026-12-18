@@ -27,6 +27,7 @@ pub mod ro_mount;
 pub mod routing;
 mod seam;
 pub mod tls;
+pub mod x402;
 
 pub use bridge::{csv_row, BridgeClient, BridgeConfig};
 pub use cron::{CronSchedule, UtcMinute};

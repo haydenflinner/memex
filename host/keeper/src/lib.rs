@@ -785,6 +785,7 @@ pub struct World {
     /// live `dial.ext.<N>` record holds it. Rebuilt from `objects` at
     /// open; the first stored claim wins.
     dial_owners: BTreeMap<String, String>,
+    operator_grant: Option<dial::Grant>,
     /// The VAPID public key a device subscribes to Web Push with, from
     /// `vapid.key` in the state dir (made at open when absent).
     vapid_public: Option<String>,
@@ -1140,6 +1141,7 @@ impl World {
             obj_seqs: BTreeMap::new(),
             obj_counts: HashMap::new(),
             dial_owners: BTreeMap::new(),
+            operator_grant: None,
             vapid_public: push::vapid_load_or_create(dir).ok().map(|v| v.public),
             ring_pushes: Vec::new(),
             ring_sent: HashMap::new(),
@@ -1423,6 +1425,9 @@ impl World {
                 if !o.gone {
                     *self.obj_counts.entry(o.person.clone()).or_default() += 1;
                     if let Ok(ext) = dial::check_record(&o.id, &o.chans) {
+                        if ext == dial::OPERATOR_EXT && o.person == self.person {
+                            self.operator_grant = self.operator_grant_for(&o, now_ms()).ok().flatten();
+                        }
                         claims.push((o.at, ext, o.person.clone()));
                     }
                 }
@@ -4352,6 +4357,12 @@ impl World {
         // the winner so the sender can rebuild past it.
         if let Some((seq, sig, at, _)) = &held {
             if sig == &rec.sig {
+                // A copied signature on altered routing metadata is not a retry.
+                if dial::ext_of(&rec.id) == Some(dial::OPERATOR_EXT)
+                    && names::check_obj(&rec, &self.rosters, Mode::Replay).is_err()
+                {
+                    return answer(&rec.id, false, Some("bad signature"), None, None);
+                }
                 return answer(&rec.id, true, None, Some(*seq), Some(*at));
             }
             if *seq >= rec.seq {
@@ -4416,6 +4427,15 @@ impl World {
                 return answer(&rec.id, false, Some(why), None, None);
             }
         }
+        let operator = dial_ext.as_deref() == Some(dial::OPERATOR_EXT);
+        let grant = if operator {
+            match self.operator_grant_for(&rec, now) {
+                Ok(grant) => grant,
+                Err(why) => return answer(&rec.id, false, Some(why), None, None),
+            }
+        } else {
+            None
+        };
         // A live object counts against its person's caps; a tombstone
         // frees the slot (a revive counts fresh).
         let was_live = held.as_ref().is_some_and(|(_, _, _, gone)| !*gone);
@@ -4490,6 +4510,9 @@ impl World {
         }
         self.obj_seqs
             .insert(k, (rec.seq, rec.sig.clone(), rec.at, rec.gone));
+        if operator {
+            self.operator_grant = grant;
+        }
         if let Some(ext) = dial_ext {
             if !rec.gone {
                 self.dial_owners.insert(ext, rec.person.clone());
@@ -4557,6 +4580,32 @@ impl World {
         }
     }
 
+    // r[impl dial.operator.delegate]
+    // Called only after check_obj verifies the signer against its roster.
+    fn operator_grant_for(&self, rec: &Obj, now: i64) -> Result<Option<dial::Grant>, &'static str> {
+        if rec.person != self.person {
+            return Err("reserved");
+        }
+        if rec.seq == 0 || rec.seq > 9_007_199_254_740_991 {
+            return Err("bad Operator sequence");
+        }
+        let grant = dial::Grant::read(rec)?;
+        if let Some(g) = &grant {
+            if self.is_gone(&g.person) || !self.rosters.get(&g.person).is_some_and(|r| r.kind == Kind::Person) {
+                return Err("unknown Operator");
+            }
+            if !g.active(now) {
+                return Err("expired Operator grant");
+            }
+        }
+        Ok(grant)
+    }
+
+    fn operator_at(&self, now: i64) -> &str {
+        self.operator_grant.as_ref().filter(|g| g.active(now) && !self.is_gone(&g.person))
+            .map_or(self.person.as_str(), |g| g.person.as_str())
+    }
+
     /// A ring on `dial:ring:<N>` that no device of the number's owner
     /// heard lately becomes a ring push to the owner's registered
     /// devices. Operator 0 with no claim belongs to the keeper's person.
@@ -4571,10 +4620,12 @@ impl World {
         else {
             return false;
         };
-        let owner = match self.dial_owners.get(&ext) {
-            Some(p) => p.clone(),
-            None if ext == dial::OPERATOR_EXT && !self.person.is_empty() => self.person.clone(),
-            None => return false,
+        let owner = if ext == dial::OPERATOR_EXT && !self.person.is_empty() {
+            self.operator_at(now).to_owned()
+        } else if let Some(person) = self.dial_owners.get(&ext) {
+            person.clone()
+        } else {
+            return false;
         };
         let chan = format!("{}{ext}", ringpush::RING_CHAN_PREFIX);
         let live = self.peers.iter().any(|(id, p)| {
@@ -4714,6 +4765,11 @@ impl World {
         })()
         .unwrap_or_default();
         for (person, id) in gone {
+            // A deleted assignment must still defeat replay of a signed
+            // open grant. Keep this single sequence even after the TTL.
+            if person == self.person && dial::ext_of(&id) == Some(dial::OPERATOR_EXT) {
+                continue;
+            }
             let _ = self.db.execute(
                 "DELETE FROM objects WHERE person = ?1 AND id = ?2 AND gone != 0",
                 rusqlite::params![person, id],

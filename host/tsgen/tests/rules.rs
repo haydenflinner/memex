@@ -11,6 +11,8 @@
 //!    guards freshness, and deleted `.lina` sources have their orphaned
 //!    `.gen.*` outputs pruned.
 
+use parse::lex::{Lexer, TokKind};
+use shared::Located;
 use std::{fs, path::Path, process::Command};
 use tsgen::{
     Paths,
@@ -72,6 +74,32 @@ fn no_gen_files_are_tracked_in_git() {
         tracked.len(),
         &tracked[..tracked.len().min(5)]
     );
+}
+
+// r[verify lina.eject.dot-member]
+// Inspect tokens independently of code generation, including unused functions.
+// Components also contain CSS selectors, so rely on AST ejection for those.
+#[test]
+fn no_kebab_case_dot_members_in_typescript_modules() {
+    let mut hazards = Vec::new();
+    for job in discover(repo()) {
+        if matches!(job.kind, TargetKind::Component) {
+            continue;
+        }
+        let src = fs::read_to_string(repo().join(&job.source)).unwrap();
+        let mut after_dot = false;
+        for token in Lexer::new(&src, 0, job.source.clone()) {
+            if after_dot
+                && let TokKind::Ident(name) = token.kind
+                && name.contains('-')
+            {
+                let line = src[..token.location.span().start()].matches('\n').count() + 1;
+                hazards.push(format!("{}:{line}: .{name}", job.source));
+            }
+            after_dot = matches!(token.kind, TokKind::Dot);
+        }
+    }
+    assert!(hazards.is_empty(), "Space subtraction or use a string key:\n{}", hazards.join("\n"));
 }
 
 #[test]

@@ -871,7 +871,7 @@ pub fn eject(src: &str, paths: &Paths) -> Result<Ejected, Vec<Refusal>> {
 
 /// Same as `eject`, resolving sibling `use "..."` files relative to `root`.
 pub fn eject_in(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Vec<Refusal>> {
-    eject_any(root, src, paths, false)
+    eject_any(root, src, paths, false, None)
 }
 
 /// Eject a tests-only file (`host/web/checks/x.test.lina`) to one
@@ -880,10 +880,18 @@ pub fn eject_in(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Vec<Re
 /// checks all go into the tests file. Import specifiers are written
 /// relative to the tests file.
 pub fn eject_tests_in(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Vec<Refusal>> {
-    eject_any(root, src, paths, true)
+    eject_any(root, src, paths, true, None)
 }
 
-fn eject_any(root: &Path, src: &str, paths: &Paths, test_only: bool) -> Result<Ejected, Vec<Refusal>> {
+/// r[impl page.live-image]
+/// A browser module only sees the ambient stubs supplied by the caller.
+/// TypeScript's transpileModule erases types before the browser imports it.
+pub fn eject_live(path: &str, src: &str, globals: &str) -> Result<String, Vec<Refusal>> {
+    let paths = Paths { source: path, module: "live.ts", tests: None };
+    eject_any(Path::new(""), src, &paths, false, Some(globals)).map(|e| e.module)
+}
+
+fn eject_any(root: &Path, src: &str, paths: &Paths, test_only: bool, ambient: Option<&str>) -> Result<Ejected, Vec<Refusal>> {
     let lines = LineIndex::new(src);
     let (ast, errors) = parse::keep_spreads(|| Parser::new(Lexer::new(src, 0, paths.source.to_string())).into_ast());
     if !errors.is_empty() {
@@ -903,16 +911,34 @@ fn eject_any(root: &Path, src: &str, paths: &Paths, test_only: bool) -> Result<E
     for stmt in own {
         let StmtKind::Item(item) = stmt.kind() else { continue };
         if let ItemKind::Use(Use::Host(u)) = item.kind() {
-            if let Err(why) = register_host_use(root, u, paths, &mut decls) {
+            if ambient.is_some() {
+                use_errors.push((item.span().start(), "live modules require explicit @ts imports".into()));
+            } else if let Err(why) = register_host_use(root, u, paths, &mut decls) {
                 use_errors.push((item.span().start(), why));
             }
         } else {
             register_item_decl(item, &mut decls, None);
         }
     }
-    preload_js_globals(root, src, paths, &mut decls);
+    if let Some(globals) = ambient {
+        let (stubs, _) = parse::keep_spreads(|| Parser::new(Lexer::new(globals, 0, JS_GLOBALS.to_string())).into_ast());
+        let named = bare_idents(src);
+        for stmt in stubs.own_stmts() {
+            if let StmtKind::Item(item) = stmt.kind()
+                && ts_global_attr(item.attrs()).is_some()
+                && let Some(name) = stub_name(item)
+                && named.contains(name) && !decls.declares(name)
+            {
+                register_item_decl(item, &mut decls, None);
+            }
+        }
+    } else {
+        preload_js_globals(root, src, paths, &mut decls);
+    }
 
     let mut g = emit::Gen::new(src, &lines, &decls);
+    g.live_hooks = ambient.is_none() && !test_only && paths.source.starts_with("host/web/memex/")
+        && !paths.source.ends_with(".svelte.lina") && !paths.source.ends_with("/liveimage.lina");
     for (at, why) in use_errors {
         g.refuse(at, "use", &why);
     }
@@ -1013,8 +1039,23 @@ fn eject_any(root: &Path, src: &str, paths: &Paths, test_only: bool) -> Result<E
     if let Some(fh) = lines.file_header(src) {
         blocks.push(fh);
     }
-    if !import_lines.is_empty() {
+    if ambient.is_some() {
+        let names = g.bindings();
+        blocks.push(format!("const {{ {names} }} = (globalThis as any).__memexLive[{}].bindings();", names::quote(paths.source)));
+    } else if !import_lines.is_empty() {
         blocks.push(import_lines.join("\n"));
+    }
+    if !g.hooks.is_empty() {
+        let key = names::quote(paths.source);
+        let vars = g.bindings();
+        let hooks = &g.hooks;
+        // var permits calls through an import cycle before registration.
+        blocks.push(format!(
+            "var __liveSlot: any = typeof window === 'undefined' ? null : \
+             (((globalThis as any).__memexLive ??= Object.create(null))[{key}] ??= {{}});\n\
+             if (__liveSlot) {{\n    Object.assign(__liveSlot, {{ bindings: () => ({{ {vars} }}), hooks: {hooks:?} }});\n    \
+             if (__liveSlot.ready) queueMicrotask(__liveSlot.ready);\n}}"
+        ));
     }
     let has_export = items.iter().any(|it| it.lines().any(|l| l.starts_with("export ")));
     blocks.extend(items);
@@ -1177,5 +1218,36 @@ impl<'a> LineIndex<'a> {
         let start = self.starts[line - 1];
         let end = self.starts.get(line).copied().unwrap_or(self.src.len());
         self.src[start..end].trim_end_matches(['\r', '\n'])
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    // r[verify page.live-image]
+    #[test]
+    fn no_disk_or_recursive_dispatch() {
+        let src = r#"fn read() -> int @ts(import, "./data") { 0 }
+fn twice() -> int { read() * 2 }"#;
+        let output = super::eject_live("missing/app.lina", src, "").unwrap();
+        assert!(output.contains("const { read }"));
+        assert!(output.contains("export function twice"));
+        assert!(!output.contains("__liveSlot"));
+        assert!(super::eject_live("missing/app.lina", "use \"./disk\";", "").is_err());
+    }
+
+    #[test]
+    fn live_editor_hooks_compile_with_only_ambient_stubs() {
+        let globals = include_str!("../../web/memex/js-globals.lina");
+        for (key, src) in [
+            ("pointer", include_str!("../../web/memex/app/pointer.lina")),
+            ("sourceface", include_str!("../../web/memex/app/sourceface.lina")),
+            ("gotodef", include_str!("../../web/memex/gotodef.lina")),
+            ("symhi", include_str!("../../web/memex/symhi.lina")),
+            ("symbolmenu", include_str!("../../web/memex/symbolmenu.lina")),
+        ] {
+            let module = super::eject_live(key, src, globals).unwrap();
+            assert!(module.contains(".bindings()"));
+            assert!(!module.lines().any(|line| line.starts_with("import ")));
+        }
     }
 }

@@ -17,6 +17,8 @@ pub mod bulk;
 pub mod cad;
 pub mod cache;
 pub mod capillary;
+#[cfg(feature = "gen")]
+pub mod source_image;
 pub mod case;
 pub mod html;
 pub mod chan;

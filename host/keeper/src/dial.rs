@@ -25,6 +25,43 @@ pub const EXT_PREFIX: &str = "dial.ext.";
 pub const DIR_CHAN: &str = "dial:dir";
 /// Extension `0`, the Operator.
 pub const OPERATOR_EXT: &str = "0";
+
+/// The public channel list is signed. The keeper never parses the value.
+/// Replacing the record without a grant reclaims the line.
+// r[impl dial.operator.delegate]
+#[derive(Debug, PartialEq)]
+pub(crate) struct Grant {
+    pub person: String,
+    pub until: u64,
+}
+
+impl Grant {
+    pub fn read(rec: &crate::Obj) -> Result<Option<Self>, &'static str> {
+        if rec.gone {
+            return Ok(None);
+        }
+        if !rec.to.is_empty() {
+            return Err("private Operator record");
+        }
+        let mut grants = rec.chans.iter().filter_map(|c| c.strip_prefix("dial:grant:"));
+        let Some(raw) = grants.next() else {
+            return Ok(None);
+        };
+        let (person, deadline) = raw.split_once(':').ok_or("bad Operator grant")?;
+        let until: u64 = deadline.parse().map_err(|_| "bad Operator grant")?;
+        if grants.next().is_some() || !crate::names::is_id(person) || person == rec.person
+            || until > 9_007_199_254_740_991 || deadline != until.to_string()
+        {
+            return Err("bad Operator grant");
+        }
+        Ok(Some(Self { person: person.to_owned(), until }))
+    }
+
+    pub fn active(&self, now: i64) -> bool {
+        self.until == 0 || self.until > now.max(0) as u64
+    }
+}
+
 /// Numbers no person but the keeper's own may claim.
 pub const RESERVED_EXTS: &[&str] = &["0", "000", "911", "112", "999", "411"];
 /// Live extensions one person other than the keeper's own may hold.
@@ -107,6 +144,17 @@ pub fn admit_claim(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // r[verify dial.operator.delegate]
+    #[test]
+    fn operator_expiry_is_exclusive_and_zero_is_open() {
+        let mut grant = Grant { person: "pat".into(), until: 100 };
+        assert!(grant.active(99));
+        assert!(!grant.active(100));
+        assert!(!grant.active(101));
+        grant.until = 0;
+        assert!(grant.active(i64::MAX));
+    }
 
     #[test]
     fn canon_rules() {

@@ -18,7 +18,7 @@
     let ringClosedBusy = $state(false);
     let ringClosedNote = $state('');
     $effect(() => {
-        if (canRingClosed && operator0.isAdmin) void ringWhenClosedOn().then((on) => (ringClosedOn = on));
+        if (canRingClosed && operator0.isOwnerOf('0')) void ringWhenClosedOn().then((on) => (ringClosedOn = on));
     });
     async function toggleRingClosed() {
         ringClosedBusy = true;
@@ -153,7 +153,7 @@
             : (m.activeDir?.group_participants ?? m.activeRoom?.participants ?? 0)
     );
     const canManageActiveExt = $derived(
-        !!props.ownerPreview || (operator0.backendOnline ? operator0.isOwnerOf(m.activeExt) : m.ownerUnlocked)
+        operator0.backendOnline ? operator0.isOwnerOf(m.activeExt) : m.ownerUnlocked
     );
     const totalInboxCount = $derived(
         operator0.backendOnline ? m.activeInbox.length : operator0.state.voicemails.length
@@ -878,18 +878,60 @@
                         {/if}
                     </div>
 
+                    {#if isOpZero && operator0.backendOnline}
+                        {@const holder = m.activeDir?.owner_person}
+                        <div class="op0-section" data-testid="operator0-holder">
+                            <h3>Who answers 0?</h3>
+                            <p style="overflow-wrap:anywhere">
+                                {#if holder}
+                                    {operator0.operatorLabel} · {holder}
+                                {:else}
+                                    The keeper account
+                                {/if}
+                            </p>
+                            {#if operator0.operatorUntil}
+                                <p>Returns to the keeper on {new Date(operator0.operatorUntil).toLocaleString()}.</p>
+                            {/if}
+                            {#if operator0.isAdmin}
+                                <label class="op0-field">
+                                    <span>Who should get calls and new voicemail?</span>
+                                    <input bind:value={m.operatorTarget} data-testid="operator0-recipient" placeholder="@name or account ID" />
+                                </label>
+                                <label class="op0-field">
+                                    <span>How long?</span>
+                                    <select bind:value={m.operatorHours}>
+                                        <option value={0}>Until I take it back</option>
+                                        <option value={1}>One hour</option>
+                                        <option value={24}>24 hours</option>
+                                    </select>
+                                </label>
+                                <div class="op0-btn-row">
+                                    <button type="button" class="op0-primary" data-testid="operator0-hand-over"
+                                        disabled={m.operatorBusy || !m.operatorTarget.trim()}
+                                        onclick={() => void m.ownerPublishOperatorLine(m.operatorTarget.trim(), m.operatorHours)}>
+                                        Hand over the line
+                                    </button>
+                                    {#if holder && holder !== operator0.identityId}
+                                        <button type="button" class="op0-secondary" data-testid="operator0-reclaim"
+                                            disabled={m.operatorBusy} onclick={() => void m.ownerPublishOperatorLine()}>
+                                            Take back the line
+                                        </button>
+                                    {/if}
+                                </div>
+                                {#if m.ownerStatus}
+                                    <p class="op0-owner-status" role="status">{m.ownerStatus}</p>
+                                {/if}
+                            {/if}
+                        </div>
+                    {/if}
                     {#if isOpZero && operator0.isAdmin && !m.activeDir}
                         <div class="op0-section" data-testid="operator0-publish-line">
-                            <h3>No Operator line on this network yet</h3>
-                            <p class="op0-empty">This device holds the keeper's own person. Publish #0 so that callers reach it.</p>
+                            <p class="op0-empty">To answer here, list the keeper account in the directory.</p>
                             <div class="op0-btn-row">
                                 <button type="button" class="op0-primary" data-testid="operator0-publish-line-btn" onclick={() => void m.ownerPublishOperatorLine()}>
                                     Publish the Operator line
                                 </button>
                             </div>
-                            {#if m.ownerStatus}
-                                <p class="op0-owner-status" role="status">{m.ownerStatus}</p>
-                            {/if}
                         </div>
                     {/if}
 
@@ -904,7 +946,7 @@
                                 {/each}
                             </div>
                         </div>
-                    {:else}
+                    {:else if canManageActiveExt}
                         <div class="op0-tabs" role="tablist">
                             <button
                                 type="button"
@@ -951,7 +993,7 @@
                                 </div>
                             </div>
 
-                            {#if isOpZero && operator0.isAdmin && canRingClosed}
+                            {#if isOpZero && operator0.isOwnerOf('0') && canRingClosed}
                                 <div class="op0-section" data-testid="operator0-ring-closed">
                                     <h3>Ring when this tab is closed</h3>
                                     <p class="op0-empty">
@@ -1096,7 +1138,7 @@
                                 </div>
                             {/if}
 
-                            {#if m.ownerStatus}
+                            {#if m.ownerStatus && !(isOpZero && operator0.isAdmin)}
                                 <p class="op0-owner-status" role="status">{m.ownerStatus}</p>
                             {/if}
                         {:else}

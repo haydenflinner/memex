@@ -768,6 +768,7 @@ struct HostState {
     session_ttl_secs: u64,
     queue_lease_ms: u64,
     clip_root: PathBuf,
+    payments: Option<Arc<crate::x402::Gate>>,
     admin_secret: Option<String>,
     admin_revoked: std::collections::BTreeSet<String>,
 }
@@ -1018,6 +1019,8 @@ impl WebHost {
             session_ttl_secs: cfg.session_ttl_secs.max(1),
             queue_lease_ms: cfg.queue_lease_ms.max(50),
             clip_root: storage_root.join("captures"),
+            payments: crate::x402::Gate::load(cfg.admin_keycard_secret.clone())
+                .map_err(|e| WebHostError::Boot(e.to_string()))?,
             admin_secret: cfg.admin_keycard_secret.clone().filter(|s| !s.is_empty()),
             admin_revoked: cfg.admin_revoked.iter().cloned().collect(),
         };
@@ -1660,9 +1663,23 @@ impl WebHost {
 
     /// Send one HTTP request in-process through Laravel's middleware and router.
     pub async fn send(&self, req: LocalRequest) -> LocalResponse {
+        let mut paid = Vec::new();
+        if let Some(gate) = &self.state.payments {
+            let proof = req.headers.iter().find(|(n,_)| n.eq_ignore_ascii_case("payment-signature"))
+                .map(|(_,v)| v.as_str()).unwrap_or("");
+            let uri = req.uri.parse::<axum::http::Uri>().ok();
+            let path = uri.as_ref().and_then(|u| u.path_and_query()).map(|p| p.as_str()).unwrap_or("/");
+            match gate.admit(path, proof).await {
+                Ok(h) => paid = h,
+                Err((status,raw_headers)) => return LocalResponse {
+                    status, headers: raw_headers.iter().cloned().collect(), raw_headers, body: vec![],
+                },
+            }
+        }
         let method = Method::from_bytes(req.method.as_bytes()).unwrap_or(Method::GET);
         let mut t = self.app.request(method, &req.uri);
         for (k, v) in req.headers {
+            if self.state.payments.is_some() && k.eq_ignore_ascii_case("payment-signature") { continue }
             t = t.header(&k, v);
         }
         if let Some(ip_str) = req.remote_ip {
@@ -1683,6 +1700,11 @@ impl WebHost {
                 headers.insert(lower.clone(), vs.to_owned());
                 raw_headers.push((lower, vs.to_owned()));
             }
+        }
+        for (k,v) in paid {
+            raw_headers.retain(|(name,_)| name != &k);
+            raw_headers.push((k.clone(), v.clone()));
+            headers.insert(k,v);
         }
         let body = resp.text().into_bytes();
         LocalResponse {

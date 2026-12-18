@@ -36,6 +36,44 @@ fn refused(src: &str, construct: &str, needle: &str) {
     assert_eq!((got[0].construct.as_str(), got[0].line, got[0].col), (construct, line, col), "{}", got[0]);
 }
 
+// r[verify lina.eject.dot-member]
+#[test]
+fn unspaced_minus_points_to_the_member_and_explains_both_repairs() {
+    for (src, name) in [
+        ("fn scale(marker: JsAny, game: JsAny, k: float) -> float @ts { ((marker.x-game.x)*k).round() }", "x-game"),
+        ("fn drift(v: JsAny, time: float) -> float @ts { (v.currentTime-time).abs() }", "currentTime-time"),
+    ] {
+        let errors = refusals(src);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = &errors[0];
+        assert_eq!((error.line, error.col), (1, src.find(name).unwrap() + 1));
+        assert_eq!(error.construct, format!("dot member `{name}`"));
+        assert!(error.why.contains("kebab-case") && error.why.contains("a.x - b"), "{error}");
+        assert!(error.why.contains(&format!("js_get(a, \"{name}\")")), "{error}");
+        assert!(error.why.contains(&format!("a[\"{name}\"]")), "{error}");
+    }
+}
+
+#[test]
+fn dot_calls_optional_chains_and_writes_reject_hyphens() {
+    for body in ["a.x-b()", "a?.x-b", "a?.x-b()", "a.x-b = 1; a"] {
+        refused(&format!("fn f(a: JsAny) -> JsAny {{ {body} }}"), "dot member `x-b`", "x-b");
+    }
+}
+
+// r[verify lina.eject.dot-member]
+#[test]
+fn spaced_subtraction_keeps_its_group_and_string_keys_keep_their_hyphen() {
+    let out = module(r#"
+fn scale(marker: JsAny, game: JsAny, k: float) -> float @ts { ((marker.x - game.x) * k).round() }
+fn lookup(obj: JsAny) -> JsAny @ts { js_get(obj, "data-id") }
+fn property(obj: JsAny) -> JsAny @ts { obj["data-id"] }
+"#);
+    assert!(out.contains("Math.round((marker.x - game.x) * k)"), "{out}");
+    assert!(out.contains("obj.get('data-id')"), "{out}");
+    assert!(out.contains("obj['data-id']"), "{out}");
+}
+
 // ------------------------------------------------------------- types
 
 #[test]
