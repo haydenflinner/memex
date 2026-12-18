@@ -56,14 +56,14 @@ pub fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(px * 4);
-            for c in raw.chunks_exact(3) {
+            for c in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(&[c[0], c[1], c[2], 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(px * 4);
-            for c in raw.chunks_exact(2) {
+            for c in raw.as_chunks::<2>().0 {
                 out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
             }
             out
@@ -318,8 +318,8 @@ pub struct DecodedArchive {
 /// Convert premultiplied RGBA8 to straight RGBA8 for portable archive/PNG export.
 pub fn straight_from_premul(premul: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; premul.len()];
-    for (src, dst) in premul.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        dst.copy_from_slice(&unpremul_rgba8([src[0], src[1], src[2], src[3]]));
+    for (src, dst) in premul.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
+        dst.copy_from_slice(&unpremul_rgba8(*src));
     }
     out
 }
@@ -327,16 +327,18 @@ pub fn straight_from_premul(premul: &[u8]) -> Vec<u8> {
 /// Convert straight RGBA8 to premultiplied RGBA8 for internal tile storage.
 pub fn premul_from_straight(straight: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; straight.len()];
-    for (src, dst) in straight.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        dst.copy_from_slice(&premul_rgba8([src[0], src[1], src[2], src[3]]));
+    for (src, dst) in straight.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
+        dst.copy_from_slice(&premul_rgba8(*src));
     }
     out
 }
 
-/// Pack layers + composite preview into a portable ZIP archive (`manifest.json`, `preview.png`, `pixels/*.raw`).
+pub type ArchiveLayer = (u64, String, bool, f32, BlendMode, Vec<u8>, Option<Vec<u8>>);
+
+/// Pack layers and their composite preview into a portable ZIP archive.
 pub fn pack_archive(
     canvas: CanvasRect,
-    layers: &[(u64, String, bool, f32, BlendMode, Vec<u8>, Option<Vec<u8>>)],
+    layers: &[ArchiveLayer],
     composite_straight_rgba: &[u8],
 ) -> Result<Vec<u8>, String> {
     let mut manifest_layers = Vec::with_capacity(layers.len());

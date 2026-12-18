@@ -82,7 +82,7 @@ pub fn scanline_contiguous_mask(
             if cy > 0 {
                 let up_idx = idx - wi;
                 let up_ok = !visited[up_idx]
-                    && clip_mask.map_or(true, |c| c[up_idx] != 0)
+                    && clip_mask.is_none_or(|c| c[up_idx] != 0)
                     && color_matches(rgba, up_idx * 4, seed, tol);
                 if !span_above && up_ok {
                     stack.push((x, cy - 1));
@@ -95,7 +95,7 @@ pub fn scanline_contiguous_mask(
             if cy + 1 < hi {
                 let dn_idx = idx + wi;
                 let dn_ok = !visited[dn_idx]
-                    && clip_mask.map_or(true, |c| c[dn_idx] != 0)
+                    && clip_mask.is_none_or(|c| c[dn_idx] != 0)
                     && color_matches(rgba, dn_idx * 4, seed, tol);
                 if !span_below && dn_ok {
                     stack.push((x, cy + 1));

@@ -214,7 +214,7 @@ impl GpuContext {
         let need_new = pres
             .canvas_tex
             .as_ref()
-            .map_or(true, |(tw, th, _, _)| *tw != canvas_w || *th != canvas_h);
+            .is_none_or(|(tw, th, _, _)| *tw != canvas_w || *th != canvas_h);
         if need_new {
             let tex = inner.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("paint-core:canvas"),

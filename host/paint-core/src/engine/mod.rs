@@ -433,7 +433,7 @@ impl PaintEngine {
         let rgba = tiles.read_rect(bounds.x0(), bounds.y0(), bounds.width, bounds.height);
         let mut mask = vec![0u8; (bounds.width * bounds.height) as usize];
         let mut any = false;
-        for (i, px) in rgba.chunks_exact(4).enumerate() {
+        for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
             mask[i] = px[3];
             if px[3] > 0 {
                 any = true;
