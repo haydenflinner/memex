@@ -1,0 +1,1409 @@
+/// tools/memex-spec/trace.lina — Pure-Lina formal requirement traceability engine.
+///
+/// Subsumes external Tracey + `.config/tracey/config.styx` + `stage_lina_markers`.
+/// Reads `spec/chapters/*.memex` directly (via `extract_prose_typ_checked` so code
+/// fences are excluded and line numbers stay 1-to-1 with `.memex`), scans tracked
+/// and unignored source/test files via `git ls-files` / `git grep`, parses
+/// `r[impl ...]`, `r[verify ...]`, `r[test ...]`, and `r[depends ...]` inside
+/// comments only (skipping string literals and backtick code spans), and reports
+/// coverage + validation diagnostics with a shrink-only unknown-rule ratchet.
+// r[impl spec.trace.native]
+
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+
+// ------------------------------------------------------------------ Prose extraction
+
+fn is_card_fence_kind(tag: str) -> bool {
+    tag == "lina"
+        || tag == "mimas"
+        || tag == "mim"
+        || tag == "text"
+        || tag == "data"
+        || tag == "widget"
+        || tag == "sheet"
+        || tag == "shell"
+        || tag == "python"
+        || tag == "markdown"
+        || tag == "vfs"
+        || tag == "goose"
+        || tag == "game"
+        || tag == "geomap"
+        || tag == "image"
+        || tag == "audio"
+        || tag == "exercise"
+        || tag == "mcq"
+        || tag == "answer"
+        || tag == "metrics"
+        || tag == "notary"
+        || tag == "printproj"
+        || tag == "prose"
+        || tag == "prompt"
+        || tag == "pack"
+        || tag == "save"
+}
+
+fn opening_fence_kind(line: str) -> str {
+    if !line.starts_with("```") {
+        return "";
+    }
+    let tag = line.slice(3, line.len()).trim();
+    if is_card_fence_kind(tag) { tag } else { "" }
+}
+
+fn is_fence_close(line: str) -> bool {
+    line.starts_with("```") && line.slice(3, line.len()).trim() == ""
+}
+
+fn is_nonempty_fence_open(line: str) -> bool {
+    line.starts_with("```") && line.slice(3, line.len()).trim() != ""
+}
+
+fn is_layout_directive(line: str) -> bool {
+    let t = line.trim();
+    t.starts_with("---- lines") || t.starts_with("---- width")
+}
+
+fn adjust_chapter_paths(line: str) -> str {
+    line
+        .replace("\"../memex-spec.typ\"", "\"../../memex-spec.typ\"")
+        .replace("\"../fig/", "\"../../fig/")
+}
+
+/// Extract Typst prose from a `.memex` chapter while preserving 1-to-1 line numbers.
+/// Returns `(extracted_typ, unclosed_fence_kind)` where `unclosed_fence_kind == ""`
+/// means all card fences closed cleanly.
+fn extract_prose_typ_checked(src: str) -> (str, str) {
+    let lines = src.split("\n");
+    let out: [str] = [];
+    let in_block = "";
+    let md_inner = false;
+
+    for line in lines {
+        if in_block == "" {
+            let fk = opening_fence_kind(line);
+            if fk != "" {
+                in_block = fk;
+                out.push("// [nina:" + fk + "]");
+            } else if is_layout_directive(line) {
+                out.push("// [nina:directive]");
+            } else {
+                out.push(adjust_chapter_paths(line));
+            }
+        } else if in_block == "prose" {
+            if is_fence_close(line) {
+                in_block = "";
+                out.push("// [/nina:prose]");
+            } else if is_layout_directive(line) {
+                out.push("// [nina:directive]");
+            } else {
+                out.push(adjust_chapter_paths(line));
+            }
+        } else if in_block == "markdown" {
+            if md_inner && is_fence_close(line) {
+                md_inner = false;
+            } else if !md_inner && is_nonempty_fence_open(line) {
+                md_inner = true;
+            } else if !md_inner && is_fence_close(line) {
+                in_block = "";
+            }
+            out.push("//");
+        } else {
+            if is_fence_close(line) {
+                in_block = "";
+            }
+            out.push("//");
+        }
+    }
+
+    (out.join("\n"), in_block)
+}
+
+fn extract_prose_typ(src: str) -> str {
+    let (typ, _unclosed) = extract_prose_typ_checked(src);
+    typ
+}
+
+// ------------------------------------------------------------------ Data model
+
+struct RuleDef {
+    id: str,
+    rev: int,
+    level: str,
+    file: str,
+    line: int,
+}
+
+struct MarkerRef {
+    verb: str,
+    id: str,
+    rev: int,
+    file: str,
+    line: int,
+    in_test: bool,
+    in_impl: bool,
+}
+
+struct TraceDiag {
+    kind: str,
+    rule_id: str,
+    file: str,
+    line: int,
+    message: str,
+}
+
+struct TraceResult {
+    rules: [RuleDef],
+    rules_by_id: {RuleDef},
+    markers: [MarkerRef],
+    impl_by_id: {[MarkerRef]},
+    verify_by_id: {[MarkerRef]},
+    depends_by_id: {[MarkerRef]},
+    errors: [TraceDiag],
+    warnings: [TraceDiag],
+    chapters: int,
+    files_scanned: int,
+    impl_covered: int,
+    verify_covered: int,
+}
+
+// ------------------------------------------------------------------ Helpers
+
+fn trace_basename(path: str) -> str {
+    let parts = path.split("/");
+    parts[parts.len() - 1]
+}
+
+fn count_newlines(s: str) -> int {
+    if !s.contains("\n") {
+        return 0;
+    }
+    s.split("\n").len() - 1
+}
+
+/// Split an id with optional `+N` revision suffix into `(base_id, rev)`.
+/// Default revision is 1 when no `+N` suffix is present.
+fn split_id_rev(raw: str) -> (str, int) {
+    match raw.split_once("+") {
+        null => (raw, 1),
+        pair => {
+            let (base, rev_s) = pair!;
+            if re"^[0-9]+$".is_match(rev_s) {
+                let r = rev_s.to_int() ?? 1;
+                (base, if r > 0 { r } else { 1 })
+            } else {
+                (raw, 1)
+            }
+        }
+    }
+}
+
+fn is_valid_rule_id(raw: str) -> bool {
+    re"^[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\+[0-9]+)?$".is_match(raw)
+}
+
+/// Parse lines from `unknown-rule-baseline.txt` (ignoring blank lines and `#` comments).
+fn parse_allowlist(text: str) -> [str] {
+    let out: [str] = [];
+    for raw in text.split("\n") {
+        let t = raw.trim();
+        if t == "" || t.starts_with("#") {
+            continue;
+        }
+        out.push(t);
+    }
+    out
+}
+
+fn load_allowlist(root: str) -> [str] {
+    let p = root + "/tools/memex-spec/unknown-rule-baseline.txt";
+    let txt = fs::read(p) absolve |_| "";
+    parse_allowlist(txt)
+}
+
+// ------------------------------------------------------------------ Rule extraction
+
+/// Parse `#r("id", ...)` / `#req("id", ...)` definitions from extracted Typst prose.
+/// Line numbers are 1-based and match the `.memex` source 1-to-1.
+fn parse_rules_from_prose(prose: str, rel_file: str) -> [RuleDef] {
+    let out: [RuleDef] = [];
+    let lines = prose.split("\n");
+    let rx_rule = re"#(?:r|req)\s*\(\s*\"([^\"]+)\"";
+    let rx_level = re"level\s*:\s*\"(must|should|may)\"";
+    let i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.contains("#r") && !line.trim().starts_with("//") {
+            let caps = rx_rule.captures_all(line);
+            for cap in caps {
+                if cap.len() < 2 { continue; }
+                let raw_id = cap[1].trim();
+                if !is_valid_rule_id(raw_id) { continue; }
+                let (id, rev) = split_id_rev(raw_id);
+                let header_ctx = line;
+                if !line.contains(")[") && i + 1 < lines.len() {
+                    header_ctx = header_ctx + " " + lines[i + 1];
+                    if !lines[i + 1].contains(")[") && i + 2 < lines.len() {
+                        header_ctx = header_ctx + " " + lines[i + 2];
+                    }
+                }
+                let lcaps = rx_level.captures(header_ctx);
+                let level = if lcaps.len() >= 2 { lcaps[1] } else { "" };
+                out.push(RuleDef {
+                    id,
+                    rev,
+                    level,
+                    file = rel_file,
+                    line = i + 1,
+                });
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract the Typst body inside `[...]` for a single rule starting at 1-based `start_line`.
+fn extract_rule_body_at(prose: str, start_line: int) -> str {
+    let lines = prose.split("\n");
+    if start_line < 1 || start_line > lines.len() {
+        return "";
+    }
+    let end_idx = start_line - 1 + 120;
+    if end_idx > lines.len() { end_idx = lines.len(); }
+    let chunk = lines.slice(start_line - 1, end_idx).join("\n");
+
+    let n = chunk.len();
+    let p = 0;
+    let in_paren = false;
+    let paren_depth = 0;
+    let in_str = false;
+    let body_start = -1;
+    while p < n {
+        let ch = chunk.slice(p, p + 1);
+        if in_str {
+            if ch == "\\" && p + 1 < n {
+                p += 2;
+                continue;
+            }
+            if ch == "\"" {
+                in_str = false;
+            }
+            p += 1;
+            continue;
+        }
+        if ch == "\"" {
+            in_str = true;
+            p += 1;
+            continue;
+        }
+        if !in_paren {
+            if ch == "(" {
+                in_paren = true;
+                paren_depth = 1;
+            }
+            p += 1;
+            continue;
+        }
+        if ch == "(" {
+            paren_depth += 1;
+        } else if ch == ")" {
+            paren_depth -= 1;
+            if paren_depth == 0 {
+                let q = p + 1;
+                while q < n && (chunk.slice(q, q + 1) == " " || chunk.slice(q, q + 1) == "\t" || chunk.slice(q, q + 1) == "\n") {
+                    q += 1;
+                }
+                if q < n && chunk.slice(q, q + 1) == "[" {
+                    body_start = q + 1;
+                }
+                break;
+            }
+        }
+        p += 1;
+    }
+
+    if body_start < 0 {
+        return "";
+    }
+
+    let depth = 1;
+    let q = body_start;
+    let in_code = false;
+    while q < n && depth > 0 {
+        let ch = chunk.slice(q, q + 1);
+        if ch == "\\" && !in_code && q + 1 < n {
+            q += 2;
+            continue;
+        }
+        if ch == "`" {
+            in_code = !in_code;
+            q += 1;
+            continue;
+        }
+        if !in_code {
+            if ch == "[" {
+                depth += 1;
+            } else if ch == "]" {
+                depth -= 1;
+                if depth == 0 {
+                    return chunk.slice(body_start, q).trim();
+                }
+            }
+        }
+        q += 1;
+    }
+    chunk.slice(body_start, n).trim()
+}
+
+/// Load all `#r(...)` rules from `spec/chapters/*.memex`.
+/// Returns `(rules, chapters, unclosed_errors)`.
+fn load_spec_rules(root: str) -> ([RuleDef], int, [TraceDiag]) {
+    let chap_dir = root + "/spec/chapters";
+    let entries = fs::list_dir(chap_dir)!;
+    let names: [str] = [];
+    for entry in entries {
+        let name = trace_basename(entry);
+        if name.ends_with(".memex") && fs::is_file(chap_dir + "/" + name) {
+            names.push(name);
+        }
+    }
+    names = names.sorted();
+
+    let all_rules: [RuleDef] = [];
+    let errs: [TraceDiag] = [];
+    for name in names {
+        let rel = "spec/chapters/" + name;
+        let src = fs::read(chap_dir + "/" + name)!;
+        let (prose, unclosed) = extract_prose_typ_checked(src);
+        if unclosed != "" {
+            errs.push(TraceDiag {
+                kind = "unclosed_fence",
+                rule_id = "",
+                file = rel,
+                line = 1,
+                message = f"{rel}: unclosed ```{unclosed} fence",
+            });
+        }
+        for r in parse_rules_from_prose(prose, rel) {
+            all_rules.push(r);
+        }
+    }
+    (all_rules, names.len(), errs)
+}
+
+// ------------------------------------------------------------------ Declarative path globs
+
+fn is_excluded_path(f: str) -> bool {
+    f.starts_with("node_modules/")
+        || f.contains("/node_modules/")
+        || f.starts_with("target/")
+        || f.contains("/target/")
+        || f.starts_with("spec/build/")
+}
+
+fn has_single_segment_after(f: str, prefix: str) -> bool {
+    f.starts_with(prefix) && !f.slice(prefix.len(), f.len()).contains("/")
+}
+
+/// Declarative `test_include` rules ported from `.config/tracey/config.styx`,
+/// plus native `.lina` test files (`host/web/e2e/**/*.lina`, `**/*.test.lina`, `**/tests/**/*.lina`).
+fn is_test_path(f: str) -> bool {
+    if f.ends_with(".lina") {
+        return f.starts_with("host/web/e2e/")
+            || f.ends_with(".test.lina")
+            || f.contains("/tests/");
+    }
+    if f.ends_with(".rs") {
+        if f.starts_with("host/") && (f.ends_with("/tests.rs") || f.contains("/tests/")) {
+            return true;
+        }
+        if f.starts_with("lina/crates/") && f.contains("/tests/") {
+            return true;
+        }
+        return false;
+    }
+    if f.ends_with(".ts") {
+        return f.starts_with("host/web/test/");
+    }
+    if f.ends_with(".js") {
+        return f.starts_with("host/web/e2e/") || f == "tools/spacetime/trace.test.js";
+    }
+    if f.ends_with(".py") {
+        return f == "bots/society/await-wake.test.py"
+            || f == "bots/society/wake-tiering-e2e.py"
+            || f == "tools/foreman-loop/test_foreman_loop.py"
+            || f == "bots/society/driver-keys.test.py";
+    }
+    if f.ends_with(".java") {
+        return f.starts_with("host/android/test/")
+            || f.starts_with("host/android/app/src/test/")
+            || f.starts_with("host/android/app/src/androidTest/");
+    }
+    if f.ends_with(".swift") {
+        return has_single_segment_after(f, "host/ipad/Tests/");
+    }
+    false
+}
+
+/// Declarative `include` rules ported from `.config/tracey/config.styx`,
+/// plus native non-test `.lina` files.
+fn is_impl_path(f: str) -> bool {
+    if f.ends_with(".lina") {
+        return !is_test_path(f);
+    }
+    if f.ends_with(".rs") {
+        if f.starts_with("host/") || f.starts_with("lina/crates/") {
+            return true;
+        }
+        return f == "deps/iroh/iroh-relay/src/server/addr_limits.rs"
+            || f == "deps/iroh/iroh-relay/src/main.rs"
+            || f == "deps/iroh/iroh-relay/src/server.rs";
+    }
+    if f.ends_with(".ts") {
+        return f.starts_with("host/web/src/") || f.starts_with("host/web/scripts/");
+    }
+    if f.ends_with(".js") {
+        return f == "host/web/public/vmedia-sw.js"
+            || f == "tools/spacetime/viewer/viewer.js"
+            || has_single_segment_after(f, "tools/spacetime/")
+            || has_single_segment_after(f, "host/web/openbridge/");
+    }
+    if f.ends_with(".sh") {
+        return f == "host/deploy/start-presence.sh"
+            || f == "bots/society/await-wake.sh"
+            || f == "spec/build.sh";
+    }
+    if f.ends_with(".py") {
+        return f == "tools/foreman-loop/foreman_loop.py"
+            || f == "bots/society/driver.py"
+            || f == "tools/spacetime/foreman_spacetime.py";
+    }
+    if f.ends_with(".java") {
+        return f.starts_with("host/android/app/java/");
+    }
+    if f.ends_with(".swift") {
+        return has_single_segment_after(f, "host/ipad/Sources/");
+    }
+    false
+}
+
+const IROH_PATHS: [str] = [
+    "deps/iroh/iroh-relay/src/server/addr_limits.rs",
+    "deps/iroh/iroh-relay/src/main.rs",
+    "deps/iroh/iroh-relay/src/server.rs",
+];
+
+/// Collect candidate files to scan (`(files_to_read, total_eligible_count)`).
+/// Uses `git ls-files` for exact eligible counts and `git grep -l` (plus all
+/// untracked `--others` files) so we only read files that actually contain
+/// `r[impl|verify|test|depends` markers, skipping `target/` and `node_modules/`.
+fn collect_files_to_scan(root: str) -> ([(str, bool, bool)], int) @scans {
+    let all_raw = process::run("git", [
+        "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "--",
+        "*.rs", "*.ts", "*.js", "*.lina", "*.py", "*.sh", "*.java", "*.swift",
+    ])!;
+    let eligible: {bool} = dict::new();
+    let total_eligible = 0;
+    for line in all_raw.split("\n") {
+        let f = line.trim();
+        if f == "" || is_excluded_path(f) || (f in eligible) { continue; }
+        if !is_test_path(f) && !is_impl_path(f) { continue; }
+        eligible[f] = true;
+        total_eligible += 1;
+    }
+
+    // Tracked files containing a marker hint (fast C parallel grep in git).
+    let grep_raw = process::run("git", [
+        "-C", root, "grep", "-l", "-E", "r\\[(impl|verify|test|depends)[[:space:]]", "--",
+        "*.rs", "*.ts", "*.js", "*.lina", "*.py", "*.sh", "*.java", "*.swift",
+    ]) absolve |_| "";
+    // Also include all untracked (non-ignored) eligible files so new files are never missed.
+    let others_raw = process::run("git", [
+        "-C", root, "ls-files", "--others", "--exclude-standard", "--",
+        "*.rs", "*.ts", "*.js", "*.lina", "*.py", "*.sh", "*.java", "*.swift",
+    ]) absolve |_| "";
+
+    let to_read: [(str, bool, bool)] = [];
+    let queued: {bool} = dict::new();
+    for src_list in [grep_raw, others_raw] {
+        for line in src_list.split("\n") {
+            let f = line.trim();
+            if f == "" || !(f in eligible) || (f in queued) { continue; }
+            queued[f] = true;
+            to_read.push((f, is_impl_path(f), is_test_path(f)));
+        }
+    }
+
+    if fs::exists(root + "/lina/.git") {
+        let lina_all = process::run("git", [
+            "-C", root + "/lina", "ls-files", "--cached", "--others", "--exclude-standard", "--",
+            "*.rs", "*.lina",
+        ]) absolve |_| "";
+        let lina_elig: {bool} = dict::new();
+        for line in lina_all.split("\n") {
+            let name = line.trim();
+            if name == "" { continue; }
+            let f = "lina/" + name;
+            if is_excluded_path(f) || (f in eligible) || (f in lina_elig) { continue; }
+            if !is_test_path(f) && !is_impl_path(f) { continue; }
+            lina_elig[f] = true;
+            total_eligible += 1;
+        }
+        let lina_grep = process::run("git", [
+            "-C", root + "/lina", "grep", "-l", "-E", "r\\[(impl|verify|test|depends)[[:space:]]", "--",
+            "*.rs", "*.lina",
+        ]) absolve |_| "";
+        let lina_others = process::run("git", [
+            "-C", root + "/lina", "ls-files", "--others", "--exclude-standard", "--",
+            "*.rs", "*.lina",
+        ]) absolve |_| "";
+        for src_list in [lina_grep, lina_others] {
+            for line in src_list.split("\n") {
+                let name = line.trim();
+                if name == "" { continue; }
+                let f = "lina/" + name;
+                if !(f in lina_elig) || (f in queued) { continue; }
+                queued[f] = true;
+                to_read.push((f, is_impl_path(f), is_test_path(f)));
+            }
+        }
+    }
+
+    for p in IROH_PATHS {
+        if !(p in eligible) && !(p in queued) && fs::is_file(root + "/" + p) {
+            total_eligible += 1;
+            queued[p] = true;
+            to_read.push((p, true, false));
+        }
+    }
+
+    (to_read, total_eligible)
+}
+
+// ------------------------------------------------------------------ Comment-aware marker scanner
+
+fn has_raw_marker_hint(s: str) -> bool {
+    s.contains("r[impl")
+        || s.contains("r[verify")
+        || s.contains("r[test")
+        || s.contains("r[depends")
+}
+
+/// Extract all `r[verb id...]` markers from one comment text starting at 1-based `base_line`.
+/// Backtick code spans (e.g. `` `r[impl id]` ``) in doc comments are ignored.
+fn parse_markers_in_comment(
+    comment: str,
+    base_line: int,
+    rel_file: str,
+    in_impl: bool,
+    in_test: bool,
+) -> [MarkerRef] {
+    let out: [MarkerRef] = [];
+    let rx_code = re"`[^`]*`";
+    let rx_marker = re"(?:^|[^A-Za-z0-9_])r\[(impl|verify|test|depends)\s+([^\]]+)\]";
+    let rx_sep = re"[\s,]+";
+    let clines = comment.split("\n");
+    let offset = 0;
+    while offset < clines.len() {
+        let cl = clines[offset];
+        if has_raw_marker_hint(cl) {
+            let cleaned = if cl.contains("`") { rx_code.replace_all(cl, " ") } else { cl };
+            if has_raw_marker_hint(cleaned) {
+                let caps = rx_marker.captures_all(cleaned);
+                for cap in caps {
+                    if cap.len() < 3 { continue; }
+                    let verb = cap[1];
+                    let body = cap[2].trim();
+                    let parts = rx_sep.split(body);
+                    for raw in parts {
+                        let tok = raw.trim();
+                        if tok == "" || !is_valid_rule_id(tok) { continue; }
+                        let (id, rev) = split_id_rev(tok);
+                        out.push(MarkerRef {
+                            verb,
+                            id,
+                            rev,
+                            file = rel_file,
+                            line = base_line + offset,
+                            in_test,
+                            in_impl,
+                        });
+                    }
+                }
+            }
+        }
+        offset += 1;
+    }
+    out
+}
+
+/// Extract comment token(s) on a single line for fast-path files that have no
+/// multiline strings or block comments.
+fn single_line_comment_of(line: str, path: str) -> str @scans {
+    if path.ends_with(".py") {
+        let rx = re"\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|#.*";
+        for tok in rx.find_all(line) {
+            if tok.starts_with("#") { return tok; }
+        }
+        return "";
+    }
+    if path.ends_with(".sh") {
+        let rx = re"\"(?:\\\\.|[^\"\\\\])*\"|'[^']*'|#.*";
+        for tok in rx.find_all(line) {
+            if tok.starts_with("#") { return tok; }
+        }
+        return "";
+    }
+    if path.ends_with(".ts") || path.ends_with(".js") {
+        let rx = re"//.*|`(?:\\\\.|[^`\\\\])*`|\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|(?:[=(:,!&|?;]|\breturn\s)\s*/(?:\\\\.|\[(?:\\\\.|[^\]])*\]|[^/*\\\\])(?:\\\\.|\[(?:\\\\.|[^\]])*\]|[^/\\\\])*/[a-zA-Z]*";
+        for tok in rx.find_all(line) {
+            if tok.starts_with("//") { return tok; }
+        }
+        return "";
+    }
+    // `.rs`, `.lina`, `.java`, `.swift`
+    let rx = re"\"(?:\\\\.|[^\"\\\\])*\"|//.*";
+    for tok in rx.find_all(line) {
+        if tok.starts_with("//") { return tok; }
+    }
+    ""
+}
+
+/// True when `src` is guaranteed to have no multiline string literals or block comments
+/// that could hide or span across a marker line, allowing the fast single-line path.
+fn can_use_fast_line_scan(path: str, src: str) -> bool {
+    if path.ends_with(".py") {
+        return !src.contains("\"\"\"") && !src.contains("'''") && !src.contains("\\\n");
+    }
+    if path.ends_with(".sh") {
+        return false;
+    }
+    if src.contains("/*") {
+        return false;
+    }
+    if path.ends_with(".ts") || path.ends_with(".js") {
+        if src.contains("\\\n") {
+            return false;
+        }
+        if !src.contains("`") {
+            return true;
+        }
+        return !re"(?m)^(?:[^`\\\\\\n]|`(?:\\\\.|[^`\\\\\\n])*`)*`(?:\\\\.|[^`\\\\\\n])*$".is_match(src);
+    }
+    if path.ends_with(".java") || path.ends_with(".swift") {
+        return !src.contains("\"\"\"");
+    }
+    // `.rs` and `.lina`: safe when there are no raw/triple/continued multiline strings
+    // and no unescaped newline inside a `"..."` literal.
+    if src.contains("r#\"")
+        || src.contains("r##\"")
+        || src.contains("r###\"")
+        || src.contains("r####\"")
+        || src.contains("\"\"\"")
+        || src.contains("\\\n") {
+        return false;
+    }
+    // In `.lina`, double-quoted strings do not span lines without backslash escapes.
+    if path.ends_with(".lina") {
+        return true;
+    }
+    // In `.rs`, safe whenever there is no raw string `r"` and no line has an unclosed `"`.
+    // (Lines containing `'"'` have an odd quote count and safely fall back to the full lexer.)
+    if src.contains("r\"") {
+        return false;
+    }
+    !re"(?m)^(?:[^\"\\\\\\n]|\"(?:\\\\.|[^\"\\\\\\n])*\")*\"(?:\\\\.|[^\"\\\\\\n])*$".is_match(src)
+}
+
+/// Full lexical scan (handles multiline raw strings, multiline `"..."`, template literals,
+/// triple-quoted strings, JS/TS regex literals, and multiline `/* ... */` block comments).
+fn lex_tokens_and_gaps(path: str, src: str) -> ([str], [str], str) {
+    if path.ends_with(".rs") {
+        let rx = re"b?r####\"[\s\S]*?\"####|b?r###\"[\s\S]*?\"###|b?r##\"[\s\S]*?\"##|b?r#\"[\s\S]*?\"#|b?r\"[^\"]*\"|\"(?:\\\\[\s\S]|[^\"\\\\])*\"|b?'(?:\\\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\\])'|//[^\\n]*|/\*[\s\S]*?\*/";
+        let toks = rx.find_all(src);
+        let any_hit = false;
+        for tok in toks {
+            if (tok.starts_with("//") || tok.starts_with("/*")) && has_raw_marker_hint(tok) {
+                any_hit = true;
+                break;
+            }
+        }
+        if !any_hit { return ([], [], "//"); }
+        return (toks, rx.split(src), "//");
+    }
+    if path.ends_with(".ts") || path.ends_with(".js") {
+        let rx = re"//[^\\n]*|/\*[\s\S]*?\*/|`(?:\\\\[\s\S]|[^`\\\\])*`|\"(?:\\\\[\s\S]|[^\"\\\\])*\"|'(?:\\\\[\s\S]|[^'\\\\])*'|(?:[=(:,!&|?;\\n]|\breturn\s)\s*/(?:\\\\.|\[(?:\\\\.|[^\]\\n])*\]|[^/*\\\\\\n])(?:\\\\.|\[(?:\\\\.|[^\]\\n])*\]|[^/\\\\\\n])*/[a-zA-Z]*";
+        let toks = rx.find_all(src);
+        let any_hit = false;
+        for tok in toks {
+            if (tok.starts_with("//") || tok.starts_with("/*")) && has_raw_marker_hint(tok) {
+                any_hit = true;
+                break;
+            }
+        }
+        if !any_hit { return ([], [], "//"); }
+        return (toks, rx.split(src), "//");
+    }
+    if path.ends_with(".py") {
+        let rx = re"\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\\\[\s\S]|[^\"\\\\])*\"|'(?:\\\\[\s\S]|[^'\\\\])*'|#[^\\n]*";
+        let toks = rx.find_all(src);
+        let any_hit = false;
+        for tok in toks {
+            if tok.starts_with("#") && has_raw_marker_hint(tok) {
+                any_hit = true;
+                break;
+            }
+        }
+        if !any_hit { return ([], [], "#"); }
+        return (toks, rx.split(src), "#");
+    }
+    if path.ends_with(".sh") {
+        let rx = re"\"(?:\\\\[\s\S]|[^\"\\\\])*\"|'[^']*'|#[^\\n]*";
+        let toks = rx.find_all(src);
+        let any_hit = false;
+        for tok in toks {
+            if tok.starts_with("#") && has_raw_marker_hint(tok) {
+                any_hit = true;
+                break;
+            }
+        }
+        if !any_hit { return ([], [], "#"); }
+        return (toks, rx.split(src), "#");
+    }
+    // `.lina`, `.java`, `.swift`
+    let rx = re"\"\"\"[\s\S]*?\"\"\"|\"(?:\\\\[\s\S]|[^\"\\\\])*\"|//[^\\n]*|/\*[\s\S]*?\*/";
+    let toks = rx.find_all(src);
+    let any_hit = false;
+    for tok in toks {
+        if (tok.starts_with("//") || tok.starts_with("/*")) && has_raw_marker_hint(tok) {
+            any_hit = true;
+            break;
+        }
+    }
+    if !any_hit { return ([], [], "//"); }
+    (toks, rx.split(src), "//")
+}
+
+fn is_comment_token(tok: str, comment_kind: str) -> bool {
+    if comment_kind == "#" {
+        return tok.starts_with("#");
+    }
+    tok.starts_with("//") || tok.starts_with("/*")
+}
+
+/// Comment-aware marker scanner for one file's source text.
+/// Ignores markers inside string literals (double/single/raw/template/triple-quoted)
+/// and backtick code spans inside comments.
+fn scan_markers_in_source(src: str, rel_file: str, in_impl: bool, in_test: bool) -> [MarkerRef] {
+    if !has_raw_marker_hint(src) {
+        return [];
+    }
+
+    if can_use_fast_line_scan(rel_file, src) {
+        let rx_hit = re"(?m)^[^\\n]*r\\[(?:impl|verify|test|depends)\\s[^\\n]*$";
+        let hits = rx_hit.find_all(src);
+        if hits.len() == 0 {
+            return [];
+        }
+        let gaps = rx_hit.split(src);
+        let out: [MarkerRef] = [];
+        let line = 1;
+        let i = 0;
+        while i < hits.len() {
+            if i < gaps.len() {
+                line += count_newlines(gaps[i]);
+            }
+            let comment = single_line_comment_of(hits[i], rel_file);
+            if comment != "" && has_raw_marker_hint(comment) {
+                for m in parse_markers_in_comment(comment, line, rel_file, in_impl, in_test) {
+                    out.push(m);
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    let (tokens, gaps, comment_kind) = lex_tokens_and_gaps(rel_file, src);
+    if tokens.len() == 0 {
+        return [];
+    }
+
+    let out: [MarkerRef] = [];
+    let line = 1;
+    let i = 0;
+    while i < tokens.len() {
+        if i < gaps.len() {
+            line += count_newlines(gaps[i]);
+        }
+        let tok = tokens[i];
+        if is_comment_token(tok, comment_kind) && has_raw_marker_hint(tok) {
+            for m in parse_markers_in_comment(tok, line, rel_file, in_impl, in_test) {
+                out.push(m);
+            }
+        }
+        line += count_newlines(tok);
+        i += 1;
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Full trace + validation
+
+/// Validate rules and markers and assemble coverage statistics.
+/// - `allowlist`: pre-existing undefined rule IDs grandfathered as warnings unless `strict_mode` is true.
+///   Any allowlisted ID that is now defined in the spec or no longer referenced by any marker fails
+///   validation (`stale_allowlist`) so the allowlist can only shrink.
+/// - Any NEW unknown rule ID, duplicate rule ID, stale `+N` revision, or `impl_in_test` always fails.
+fn analyze_trace(
+    rules: [RuleDef],
+    markers: [MarkerRef],
+    chapters: int,
+    files_scanned: int,
+    initial_errors: [TraceDiag],
+    allowlist: [str],
+    strict_mode: bool,
+) -> TraceResult {
+    let errors: [TraceDiag] = [];
+    let warnings: [TraceDiag] = [];
+    for e in initial_errors {
+        errors.push(e);
+    }
+
+    let allow_set: {bool} = dict::new();
+    let allow_used: {bool} = dict::new();
+    for id in allowlist {
+        allow_set[id] = true;
+    }
+
+    let rules_by_id: {RuleDef} = dict::new();
+    for r in rules {
+        if r.id in rules_by_id {
+            let prev = rules_by_id[r.id]!;
+            errors.push(TraceDiag {
+                kind = "duplicate_rule",
+                rule_id = r.id,
+                file = r.file,
+                line = r.line,
+                message = f"duplicate rule '{r.id}' at {r.file}:{r.line} (first defined at {prev.file}:{prev.line})",
+            });
+        } else {
+            rules_by_id[r.id] = r;
+        }
+    }
+
+    let impl_by_id: {[MarkerRef]} = dict::new();
+    let verify_by_id: {[MarkerRef]} = dict::new();
+    let depends_by_id: {[MarkerRef]} = dict::new();
+
+    for m in markers {
+        if !(m.id in rules_by_id) {
+            let diag = TraceDiag {
+                kind = "unknown_rule",
+                rule_id = m.id,
+                file = m.file,
+                line = m.line,
+                message = f"unknown rule '{m.id}' referenced by r[{m.verb} {m.id}] at {m.file}:{m.line}",
+            };
+            if (m.id in allow_set) && !strict_mode {
+                allow_used[m.id] = true;
+                warnings.push(diag);
+            } else {
+                if m.id in allow_set {
+                    allow_used[m.id] = true;
+                }
+                errors.push(diag);
+            }
+            continue;
+        }
+        let def = rules_by_id[m.id]!;
+        if m.rev != def.rev {
+            errors.push(TraceDiag {
+                kind = "stale_revision",
+                rule_id = m.id,
+                file = m.file,
+                line = m.line,
+                message = f"stale revision for '{m.id}' at {m.file}:{m.line}: marker references +{m.rev}, spec is at +{def.rev}",
+            });
+        }
+        if m.verb == "impl" {
+            if m.in_test && !m.in_impl {
+                errors.push(TraceDiag {
+                    kind = "impl_in_test",
+                    rule_id = m.id,
+                    file = m.file,
+                    line = m.line,
+                    message = f"r[impl {m.id}] in test-only file {m.file}:{m.line} (use r[verify {m.id}] in tests)",
+                });
+            }
+            let cur = impl_by_id[m.id] ?? [];
+            cur.push(m);
+            impl_by_id[m.id] = cur;
+        } else if m.verb == "verify" || m.verb == "test" {
+            let cur = verify_by_id[m.id] ?? [];
+            cur.push(m);
+            verify_by_id[m.id] = cur;
+        } else if m.verb == "depends" {
+            let cur = depends_by_id[m.id] ?? [];
+            cur.push(m);
+            depends_by_id[m.id] = cur;
+        }
+    }
+
+    // Ratchet check: every entry in the baseline allowlist must still be an active
+    // undefined reference. Remove fixed or deleted entries so the list strictly shrinks.
+    for id in allowlist {
+        if id in rules_by_id {
+            errors.push(TraceDiag {
+                kind = "stale_allowlist",
+                rule_id = id,
+                file = "tools/memex-spec/unknown-rule-baseline.txt",
+                line = 1,
+                message = f"allowlisted rule '{id}' is now defined in spec/chapters/; remove it from tools/memex-spec/unknown-rule-baseline.txt",
+            });
+        } else if !(id in allow_used) {
+            errors.push(TraceDiag {
+                kind = "stale_allowlist",
+                rule_id = id,
+                file = "tools/memex-spec/unknown-rule-baseline.txt",
+                line = 1,
+                message = f"allowlisted rule '{id}' is no longer referenced; remove it from tools/memex-spec/unknown-rule-baseline.txt",
+            });
+        }
+    }
+
+    let impl_covered = 0;
+    let verify_covered = 0;
+    for r in rules {
+        if r.id in impl_by_id {
+            impl_covered += 1;
+        }
+        if r.id in verify_by_id {
+            verify_covered += 1;
+        }
+    }
+
+    TraceResult {
+        rules,
+        rules_by_id,
+        markers,
+        impl_by_id,
+        verify_by_id,
+        depends_by_id,
+        errors,
+        warnings,
+        chapters,
+        files_scanned,
+        impl_covered,
+        verify_covered,
+    }
+}
+
+fn run_trace_scan(root: str, strict_mode: bool) -> TraceResult @scans {
+    let (rules, chapters, init_errs) = load_spec_rules(root);
+    let allowlist = load_allowlist(root);
+    let (to_read, total_eligible) = collect_files_to_scan(root);
+    let all_markers: [MarkerRef] = [];
+    for cand in to_read {
+        let (rel, in_i, in_t) = cand;
+        let src = fs::read(root + "/" + rel) absolve |_| "";
+        if !has_raw_marker_hint(src) {
+            continue;
+        }
+        let ms = scan_markers_in_source(src, rel, in_i, in_t);
+        for m in ms {
+            all_markers.push(m);
+        }
+    }
+    analyze_trace(rules, all_markers, chapters, total_eligible, init_errs, allowlist, strict_mode)
+}
+
+// ------------------------------------------------------------------ Formatting & CLI commands
+
+fn format_pct(num: int, den: int) -> str {
+    if den <= 0 {
+        return "0.0";
+    }
+    let tenths = ((num.to_float() * 1000.0) / den.to_float()).round().to_int();
+    let whole = (tenths.to_float() / 10.0).floor().to_int();
+    let frac = tenths - whole * 10;
+    f"{whole}.{frac}"
+}
+
+fn diag_to_json(d: TraceDiag) -> Value {
+    let ed: {Value} = dict::new();
+    ed["kind"] = Value::String(d.kind);
+    ed["rule_id"] = Value::String(d.rule_id);
+    ed["file"] = Value::String(d.file);
+    ed["line"] = Value::Number(d.line.to_float());
+    ed["message"] = Value::String(d.message);
+    Value::Object(ed)
+}
+
+fn format_trace_json(res: TraceResult) -> str {
+    let total = res.rules.len();
+    let uncovered = total - res.impl_covered;
+    let impl_pct = if total > 0 { (res.impl_covered.to_float() * 100.0) / total.to_float() } else { 0.0 };
+    let verify_pct = if total > 0 { (res.verify_covered.to_float() * 100.0) / total.to_float() } else { 0.0 };
+
+    let err_vals: [Value] = [];
+    for e in res.errors {
+        err_vals.push(diag_to_json(e));
+    }
+    let warn_vals: [Value] = [];
+    for w in res.warnings {
+        warn_vals.push(diag_to_json(w));
+    }
+
+    let root: {Value} = dict::new();
+    root["ok"] = Value::Bool(res.errors.len() == 0);
+    root["chapters"] = Value::Number(res.chapters.to_float());
+    root["files_scanned"] = Value::Number(res.files_scanned.to_float());
+    root["rules"] = Value::Number(total.to_float());
+    root["impl_covered"] = Value::Number(res.impl_covered.to_float());
+    root["impl_uncovered"] = Value::Number(uncovered.to_float());
+    root["impl_pct"] = Value::Number((impl_pct * 10.0).round() / 10.0);
+    root["verify_covered"] = Value::Number(res.verify_covered.to_float());
+    root["verify_pct"] = Value::Number((verify_pct * 10.0).round() / 10.0);
+    root["markers"] = Value::Number(res.markers.len().to_float());
+    root["error_count"] = Value::Number(res.errors.len().to_float());
+    root["warning_count"] = Value::Number(res.warnings.len().to_float());
+    root["errors"] = Value::Array(err_vals);
+    root["warnings"] = Value::Array(warn_vals);
+    parse::to_json(Value::Object(root)) absolve |_| "{}"
+}
+
+fn cmd_trace(root: str, json_mode: bool, strict_mode: bool) -> int @scans {
+    let res = run_trace_scan(root, strict_mode);
+    let total = res.rules.len();
+    let uncovered = total - res.impl_covered;
+    let ok = res.errors.len() == 0;
+
+    if json_mode {
+        print(format_trace_json(res));
+        return if ok { 0 } else { 1 };
+    }
+
+    let impl_pct = format_pct(res.impl_covered, total);
+    let verify_pct = format_pct(res.verify_covered, total);
+    print(f"nina/main: {res.impl_covered} of {total} requirements are covered ({impl_pct}%). {uncovered} have no implementation reference. {res.verify_covered} of {total} have a verification reference ({verify_pct}%).");
+    print(f"scanned {res.chapters} chapters and {res.files_scanned} files ({res.markers.len()} markers).");
+    if res.warnings.len() > 0 {
+        let uniq_warn: {bool} = dict::new();
+        for w in res.warnings {
+            uniq_warn[w.rule_id] = true;
+        }
+        print(f"note: {res.warnings.len()} allowlisted pre-existing unknown-rule site(s) across {uniq_warn.keys().len()} ID(s) (pass --strict to fail on them).");
+    }
+    if ok {
+        print("✓ nina/main: No validation errors found (0 errors)");
+        return 0;
+    }
+    print(f"✗ nina/main: {res.errors.len()} validation error(s):");
+    for e in res.errors {
+        print(f"  - [{e.kind}] {e.message}");
+    }
+    1
+}
+
+fn cmd_rule(root: str, rule_id: str, json_mode: bool) -> int @scans {
+    let (base_id, _) = split_id_rev(rule_id.trim());
+    let (rules, _chapters, _errs) = load_spec_rules(root);
+    let found_def: RuleDef? = null;
+    for r in rules {
+        if r.id == base_id {
+            found_def = r;
+            break;
+        }
+    }
+    if found_def == null {
+        if json_mode {
+            let d: {Value} = dict::new();
+            d["ok"] = Value::Bool(false);
+            d["error"] = Value::String(f"rule not found: {base_id}");
+            print(parse::to_json(Value::Object(d)) absolve |_| "{}");
+        } else {
+            print(f"memex spec rule: unknown requirement '{base_id}'");
+        }
+        return 1;
+    }
+
+    let def = found_def!;
+    let src = fs::read(root + "/" + def.file) absolve |_| "";
+    let prose = extract_prose_typ(src);
+    let body = extract_rule_body_at(prose, def.line);
+
+    // Targeted scan: only inspect eligible files that mention `base_id`.
+    let grep_raw = process::run("git", [
+        "-C", root, "grep", "-l", "-F", base_id, "--",
+        "*.rs", "*.ts", "*.js", "*.lina", "*.py", "*.sh", "*.java", "*.swift",
+    ]) absolve |_| "";
+    let others_raw = process::run("git", [
+        "-C", root, "ls-files", "--others", "--exclude-standard", "--",
+        "*.rs", "*.ts", "*.js", "*.lina", "*.py", "*.sh", "*.java", "*.swift",
+    ]) absolve |_| "";
+    let cands: [str] = [];
+    let seen: {bool} = dict::new();
+    for src_list in [grep_raw, others_raw] {
+        for line in src_list.split("\n") {
+            let f = line.trim();
+            if f == "" || is_excluded_path(f) || (f in seen) { continue; }
+            if !is_impl_path(f) && !is_test_path(f) { continue; }
+            seen[f] = true;
+            cands.push(f);
+        }
+    }
+    if fs::exists(root + "/lina/.git") {
+        let lina_grep = process::run("git", [
+            "-C", root + "/lina", "grep", "-l", "-F", base_id, "--",
+            "*.rs", "*.lina",
+        ]) absolve |_| "";
+        let lina_others = process::run("git", [
+            "-C", root + "/lina", "ls-files", "--others", "--exclude-standard", "--",
+            "*.rs", "*.lina",
+        ]) absolve |_| "";
+        for src_list in [lina_grep, lina_others] {
+            for line in src_list.split("\n") {
+                let name = line.trim();
+                if name == "" { continue; }
+                let f = "lina/" + name;
+                if is_excluded_path(f) || (f in seen) { continue; }
+                if !is_impl_path(f) && !is_test_path(f) { continue; }
+                seen[f] = true;
+                cands.push(f);
+            }
+        }
+    }
+    for p in IROH_PATHS {
+        if !(p in seen) && fs::is_file(root + "/" + p) {
+            seen[p] = true;
+            cands.push(p);
+        }
+    }
+
+    let impls: [MarkerRef] = [];
+    let verifies: [MarkerRef] = [];
+    let depends: [MarkerRef] = [];
+    for rel in cands.sorted() {
+        let fsrc = fs::read(root + "/" + rel) absolve |_| "";
+        if !fsrc.contains(base_id) || !has_raw_marker_hint(fsrc) { continue; }
+        let ms = scan_markers_in_source(fsrc, rel, is_impl_path(rel), is_test_path(rel));
+        for m in ms {
+            if m.id != base_id { continue; }
+            if m.verb == "impl" {
+                impls.push(m);
+            } else if m.verb == "verify" || m.verb == "test" {
+                verifies.push(m);
+            } else if m.verb == "depends" {
+                depends.push(m);
+            }
+        }
+    }
+
+    if json_mode {
+        let impl_arr: [Value] = [];
+        for m in impls {
+            let md: {Value} = dict::new();
+            md["file"] = Value::String(m.file);
+            md["line"] = Value::Number(m.line.to_float());
+            md["rev"] = Value::Number(m.rev.to_float());
+            impl_arr.push(Value::Object(md));
+        }
+        let ver_arr: [Value] = [];
+        for m in verifies {
+            let md: {Value} = dict::new();
+            md["file"] = Value::String(m.file);
+            md["line"] = Value::Number(m.line.to_float());
+            md["rev"] = Value::Number(m.rev.to_float());
+            ver_arr.push(Value::Object(md));
+        }
+        let dep_arr: [Value] = [];
+        for m in depends {
+            let md: {Value} = dict::new();
+            md["file"] = Value::String(m.file);
+            md["line"] = Value::Number(m.line.to_float());
+            md["rev"] = Value::Number(m.rev.to_float());
+            dep_arr.push(Value::Object(md));
+        }
+        let d: {Value} = dict::new();
+        d["ok"] = Value::Bool(true);
+        d["id"] = Value::String(def.id);
+        d["rev"] = Value::Number(def.rev.to_float());
+        d["level"] = Value::String(def.level);
+        d["file"] = Value::String(def.file);
+        d["line"] = Value::Number(def.line.to_float());
+        d["text"] = Value::String(body);
+        d["impl"] = Value::Array(impl_arr);
+        d["verify"] = Value::Array(ver_arr);
+        d["depends"] = Value::Array(dep_arr);
+        print(parse::to_json(Value::Object(d)) absolve |_| "{}");
+        return 0;
+    }
+
+    let rev_tag = if def.rev > 1 { f"+{def.rev}" } else { "" };
+    print(f"# {def.id}{rev_tag}");
+    if body != "" {
+        print("");
+        print(body);
+    }
+    print("");
+    print(f"Defined in: {def.file}:{def.line}");
+    print("");
+    print("## nina/main");
+    print("Impl references:");
+    if impls.len() == 0 {
+        print("  (none)");
+    } else {
+        for m in impls {
+            print(f"  - {m.file}:{m.line}");
+        }
+    }
+    print("Verify references:");
+    if verifies.len() == 0 {
+        print("  (none)");
+    } else {
+        for m in verifies {
+            print(f"  - {m.file}:{m.line}");
+        }
+    }
+    if depends.len() > 0 {
+        print("Depends references:");
+        for m in depends {
+            print(f"  - {m.file}:{m.line}");
+        }
+    }
+    0
+}
+
+// ------------------------------------------------------------------ Inline unit checks
+// r[verify spec.trace.native]
+
+check split_id_rev("foo.bar") == ("foo.bar", 1)
+check split_id_rev("foo.bar+3") == ("foo.bar", 3)
+check is_valid_rule_id("include.order")
+check is_valid_rule_id("sec.suite+2")
+check !is_valid_rule_id("…")
+check !is_valid_rule_id("<id>")
+check !is_valid_rule_id("...")
+check format_pct(1398, 2790) == "50.1"
+check format_pct(1738, 2790) == "62.3"
+check format_pct(0, 0) == "0.0"
+
+// Rule extraction skips code fences and preserves 1-to-1 line numbers
+check {
+    let prose = extract_prose_typ("= Ch\n```lina\n#r(\"in.fence\")[nope]\n```\n#r(\"a.b\", level: \"must\")[Must do X.]\n#r(\"c.d+2\", level: \"should\")[Should do Y.]");
+    let rs = parse_rules_from_prose(prose, "spec/chapters/test.memex");
+    rs.len() == 2 && rs[0].id == "a.b" && rs[0].line == 5 && rs[0].rev == 1 && rs[0].level == "must" && rs[1].id == "c.d" && rs[1].line == 6 && rs[1].rev == 2 && rs[1].level == "should"
+}
+
+check {
+    let prose = "#r(\"a.b\", title: \"Has (parens)\", level: \"must\")[\n  The #term(\"page\", [pages]) MUST work.\n]\n";
+    extract_rule_body_at(prose, 1) == "The #term(\"page\", [pages]) MUST work."
+}
+
+// Comment vs string literal skipping (C-style, Rust raw strings, backtick doc spans)
+check {
+    let src = "let s = \"// r[impl in.string]\";\n// r[impl real.one]\nlet raw = r#\"\n// r[impl in.raw]\n\"#;\n// docs: `r[impl in.backticks]`\n/* r[verify real.two] */\n";
+    let ms = scan_markers_in_source(src, "host/foo/src/lib.rs", true, false);
+    ms.len() == 2 && ms[0].id == "real.one" && ms[0].line == 2 && ms[0].verb == "impl" && ms[1].id == "real.two" && ms[1].line == 7 && ms[1].verb == "verify"
+}
+
+// Lina fast-path comment vs string skipping
+check {
+    let src = "check f(\"// r[verify in.str]\") == 1\n// r[impl lina.real]\n";
+    let ms = scan_markers_in_source(src, "tools/memex-spec/foo.lina", true, false);
+    ms.len() == 1 && ms[0].id == "lina.real" && ms[0].line == 2
+}
+
+// JS/TS regex literals containing quotes/backticks do not swallow following comments
+check {
+    let src = "const CODE = /```[\\s\\S]*?```|`[^`\\n]*`/g;\nconst toks = s.match(/\"[^\"\\s]*\"/g);\n// r[verify js.after.regex]\n";
+    let ms = scan_markers_in_source(src, "host/web/test/foo.test.ts", false, true);
+    ms.len() == 1 && ms[0].id == "js.after.regex" && ms[0].line == 3
+}
+
+// Python and Shell `#` comments (skipping strings and triple-quoted strings)
+check {
+    let src = "x = \"# r[impl py.str]\"\n'''\n# r[impl py.triple]\n'''\n# r[verify py.real]\n";
+    let ms = scan_markers_in_source(src, "tools/foreman-loop/test_foreman_loop.py", false, true);
+    ms.len() == 1 && ms[0].id == "py.real" && ms[0].line == 5 && ms[0].verb == "verify"
+}
+
+check {
+    let src = "echo \"# r[impl sh.str]\"\n# r[impl sh.real]\n";
+    let ms = scan_markers_in_source(src, "spec/build.sh", true, false);
+    ms.len() == 1 && ms[0].id == "sh.real" && ms[0].line == 2 && ms[0].verb == "impl"
+}
+
+// Multi-marker lines (repeated `r[...]` and comma/space-separated ids)
+check {
+    let src = "// r[impl a.one] r[impl a.two]\n// r[verify b.one, b.two+2]\n// r[test b.three] r[depends a.one]\n";
+    let ms = scan_markers_in_source(src, "host/foo/src/lib.rs", true, false);
+    ms.len() == 6
+        && ms[0].id == "a.one" && ms[1].id == "a.two"
+        && ms[2].id == "b.one" && ms[3].id == "b.two" && ms[3].rev == 2
+        && ms[4].verb == "test" && ms[4].id == "b.three"
+        && ms[5].verb == "depends" && ms[5].id == "a.one"
+}
+
+// Path classification: test vs impl (including native `.lina`)
+check is_test_path("host/web/e2e/boot_smoke.lina") && !is_impl_path("host/web/e2e/boot_smoke.lina")
+check is_test_path("tools/foo/bar.test.lina") && !is_impl_path("tools/foo/bar.test.lina")
+check is_test_path("host/foo/tests/x.lina") && !is_impl_path("host/foo/tests/x.lina")
+check is_impl_path("host/web/memex/cardqi.lina") && !is_test_path("host/web/memex/cardqi.lina")
+check is_impl_path("lina/crates/solve/src/builtin.lina") && !is_test_path("lina/crates/solve/src/builtin.lina")
+check is_excluded_path("host/web/node_modules/foo.js") && is_excluded_path("host/target/debug/x.rs")
+
+// Validation: duplicate rule ID failure
+check {
+    let rs = [
+        RuleDef { id = "dup.rule", rev = 1, level = "must", file = "a.memex", line = 10 },
+        RuleDef { id = "dup.rule", rev = 1, level = "must", file = "b.memex", line = 20 },
+    ];
+    let res = analyze_trace(rs, [], 2, 0, [], [], false);
+    res.errors.len() == 1 && res.errors[0].kind == "duplicate_rule"
+}
+
+// Validation: dangling unknown ref failure (not allowlisted)
+check {
+    let rs = [RuleDef { id = "known.rule", rev = 1, level = "must", file = "a.memex", line = 10 }];
+    let ms = [MarkerRef { verb = "impl", id = "missing.rule", rev = 1, file = "host/x.rs", line = 4, in_test = false, in_impl = true }];
+    let res = analyze_trace(rs, ms, 1, 1, [], [], false);
+    res.errors.len() == 1 && res.errors[0].kind == "unknown_rule"
+}
+
+// Validation: allowlisted unknown ref warns by default and fails under --strict
+check {
+    let rs = [RuleDef { id = "known.rule", rev = 1, level = "must", file = "a.memex", line = 10 }];
+    let ms = [MarkerRef { verb = "impl", id = "legacy.rule", rev = 1, file = "host/x.rs", line = 4, in_test = false, in_impl = true }];
+    let r_def = analyze_trace(rs, ms, 1, 1, [], ["legacy.rule"], false);
+    let r_strict = analyze_trace(rs, ms, 1, 1, [], ["legacy.rule"], true);
+    r_def.errors.len() == 0 && r_def.warnings.len() == 1 && r_strict.errors.len() == 1 && r_strict.errors[0].kind == "unknown_rule"
+}
+
+// Validation: stale allowlist entry (unreferenced OR newly defined) fails ratchet
+check {
+    let rs = [RuleDef { id = "now.defined", rev = 1, level = "must", file = "a.memex", line = 10 }];
+    let res = analyze_trace(rs, [], 1, 0, [], ["now.defined", "gone.ref"], false);
+    res.errors.len() == 2 && res.errors[0].kind == "stale_allowlist" && res.errors[1].kind == "stale_allowlist"
+}
+
+// Validation: stale `+N` revision failure
+check {
+    let rs = [RuleDef { id = "rev.rule", rev = 2, level = "must", file = "a.memex", line = 10 }];
+    let ms = [MarkerRef { verb = "impl", id = "rev.rule", rev = 1, file = "host/x.rs", line = 4, in_test = false, in_impl = true }];
+    let res = analyze_trace(rs, ms, 1, 1, [], [], false);
+    res.errors.len() == 1 && res.errors[0].kind == "stale_revision"
+}
+
+// Validation: `r[impl]` inside test-only file fails
+check {
+    let rs = [RuleDef { id = "t.rule", rev = 1, level = "must", file = "a.memex", line = 10 }];
+    let ms = [MarkerRef { verb = "impl", id = "t.rule", rev = 1, file = "host/web/e2e/foo.lina", line = 9, in_test = true, in_impl = false }];
+    let res = analyze_trace(rs, ms, 1, 1, [], [], false);
+    res.errors.len() == 1 && res.errors[0].kind == "impl_in_test"
+}
