@@ -3235,14 +3235,19 @@ impl PageHandle {
 
     /// Dispatch a message over a spliced `source` with the page's cards
     /// (`[{id, kind, text, x, y, w, h}]`): `msg` is `{name, target, ev?}`.
-    /// Answers `{handled, region, passed, ops, fault}`; the web applies
-    /// `ops` through the agent op dispatcher (`app/pageops.ts`).
+    /// Answers `{handled, region, passed, ops, local, fault}`; the web
+    /// applies `ops` through the agent op dispatcher (`app/pageops.ts`)
+    /// and keeps `local` in the viewer's store. A card may carry the
+    /// viewer's `local` values beside its fields.
     // r[impl page.on.run]
     #[wasm_bindgen(js_name = pageDispatch)]
     pub fn page_dispatch(&self, source: &str, cards_json: &str, msg_json: &str) -> Result<String, JsError> {
-        let cards: Vec<literate_eval::pagemod::Card> = serde_json::from_str(cards_json).map_err(err)?;
+        // r[impl ui.face.local.store]
+        let cards: Vec<literate_eval::facelocal::CardIn> =
+            serde_json::from_str(cards_json).map_err(err)?;
+        let (cards, locals) = literate_eval::facelocal::split_locals(cards);
         let msg: literate_eval::pagemod::Msg = serde_json::from_str(msg_json).map_err(err)?;
-        let out = literate_eval::pagemod::dispatch(source, cards, &msg);
+        let out = literate_eval::pagemod::dispatch_local(source, cards, &msg, &locals);
         serde_json::to_string(&out).map_err(err)
     }
 
@@ -3252,8 +3257,12 @@ impl PageHandle {
     // r[impl page.kind.defined]
     #[wasm_bindgen(js_name = pageFaces)]
     pub fn page_faces(&self, source: &str, cards_json: &str) -> Result<String, JsError> {
-        let cards: Vec<literate_eval::pagemod::Card> = serde_json::from_str(cards_json).map_err(err)?;
-        serde_json::to_string(&literate_eval::pagemod::faces(source, cards)).map_err(err)
+        // r[impl ui.face.local.store]
+        let cards: Vec<literate_eval::facelocal::CardIn> =
+            serde_json::from_str(cards_json).map_err(err)?;
+        let (cards, locals) = literate_eval::facelocal::split_locals(cards);
+        let out = literate_eval::pagemod::faces_local(source, cards, &locals);
+        serde_json::to_string(&out).map_err(err)
     }
 
     /// Run a spliced `source`'s top level over the page's cards and

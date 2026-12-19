@@ -6,6 +6,14 @@
 // packets. Delivery is in order and once per frame; a packet's first
 // frame is the oldest its sender still carries, so anything before it was
 // either delivered or given up on, and the receiver moves past it.
+//
+// An outage longer than GIN_WINDOW leaves frames that no newest window
+// carries. After a peer acks a frame, each packet to it names `b`: the
+// oldest frame the sender still holds for that peer. The receiver skips
+// only to `b`. While that peer's ack stays still and its backlog is longer than
+// the window, every second packet carries the oldest frames after the
+// ack. The receiver fills the hole, its ack moves to the head, and the
+// packets go back to the newest window.
 /// One frame of one player's input. `s` numbers this sender's frames on
 /// the page; `f` is the game frame it applies at (-1 outside rollback),
 /// `e` the rollback epoch (0 outside rollback). Rollback frames also
@@ -22,10 +30,14 @@ struct GameFrameT1 @ts(private) @ts(optional, a, k) {
     k: (float, str)?,
 }
 
-struct GamePacketT2 @ts(private) {
+/// `b` is the oldest frame the sender still holds for this peer. With no
+/// `b` (a peer that never acked, or an older sender), the receiver
+/// skips to the packet's first frame.
+struct GamePacketT2 @ts(private) @ts(optional, b) {
     page: str,
     ack: float,
     fr: [GameFrame],
+    b: float?,
 }
 
 struct PushT3 @ts(private) {
@@ -44,6 +56,10 @@ const GIN_BYTES = 1100;
 
 const GIN_TAG = 71;
 
+/// Pushes with no ack move before a backlog past the window gets repair
+/// packets.
+const GIN_STUCK = 3;
+
 const enc @ts(private) = TextEncoder::new();
 
 const dec @ts(private) = TextDecoder::new();
@@ -53,6 +69,8 @@ struct Lane @ts(class) @ts(private) {
     out: [GameFrame],
     /// Per peer: the highest `s` it has acked.
     acked: Map<str, float>,
+    /// Per peer: `next` when its ack last moved.
+    moved: Map<str, float>,
     /// Per peer: the highest `s` delivered from it, and frames that
     /// arrived ahead of a gap.
     got: Map<str, float>,
@@ -69,6 +87,10 @@ impl Lane {
     }
 
     fn __init_acked() -> JsAny @ts(field_init, "acked") {
+        js_new_typed("Map", "string, number")
+    }
+
+    fn __init_moved() -> JsAny @ts(field_init, "moved") {
         js_new_typed("Map", "string, number")
     }
 
@@ -138,7 +160,11 @@ fn gamePacketOf(v: Json) -> GamePacket? {
         }
         fr.push(out);
     }
-    return { page: p.page, ack: p.ack, fr: fr };
+    let out: GamePacket = { page: p.page, ack: p.ack, fr: fr };
+    if json_is_num(p.b) {
+        out.b = p.b;
+    }
+    return out;
 }
 
 type FrameBody @ts(private) @ts(raw_type, "Omit<GameFrame, 's'>") = JsAny;
@@ -167,14 +193,24 @@ impl InputLanes {
         while (l.out.len() and (js_at(l.out, 0).s <= floor)) {
             js_shift(l.out);
         }
+        // r[impl game.rollback.lane-repair]
         return peers.map(|peer| {
+            let known = l.acked.has(peer);
             let acked = (js_get(l.acked, peer) ?? -1);
             let rem = l.out.filter(|x| (x.s > acked));
-            let fr = rem.slice_from((rem.len() - GIN_WINDOW));
-            let packet = || ({ page: page, ack: (js_get(l.got, peer) ?? -1), fr: fr });
+            let stuck = ((l.next - (js_get(l.moved, peer) ?? 0)) >= GIN_STUCK);
+            let repair = ((((known and stuck) and (rem.len() > GIN_WINDOW))) and ((l.next % 2) == 1));
+            let fr = (if repair { rem.slice(0, GIN_WINDOW) } else { rem.slice_from((rem.len() - GIN_WINDOW)) });
+            let packet = || -> GamePacket {
+                let p: GamePacket = { page: page, ack: (js_get(l.got, peer) ?? -1), fr: fr };
+                if known {
+                    p.b = (acked + 1);
+                }
+                p
+            };
             let bytes = encodeGamePacket(packet());
             while ((bytes.byteLength > GIN_BYTES) and (fr.len() > 1)) {
-                fr = fr.slice_from(1);
+                fr = (if repair { fr.slice(0, (fr.len() - 1)) } else { fr.slice_from(1) });
                 bytes = encodeGamePacket(packet());
             }
             return { peer: peer, packet: packet(), bytes: (if (bytes.byteLength > GIN_BYTES) { null } else { bytes }) };
@@ -185,12 +221,13 @@ impl InputLanes {
         let l = self.lane(p.page);
         if (p.ack > ((js_get(l.acked, peer) ?? -1))) {
             l.acked.set(peer, p.ack);
+            l.moved.set(peer, l.next);
         }
         if (not p.fr.len()) {
             return [];
         }
         let got = (js_get(l.got, peer) ?? -1);
-        got = (got).max((Math.min(...p.fr.map(|x| x.s)) - 1));
+        got = (got).max((((p.b ?? Math.min(...p.fr.map(|x| x.s)))) - 1));
         let early: Map<float, GameFrame> = (js_get(l.early, peer) ?? js_new_typed("Map", "number, GameFrame"));
         l.early.set(peer, early);
         for x in p.fr {
@@ -220,6 +257,7 @@ impl InputLanes {
     fn drop(self, peer: str) -> () {
         for l in self.lanes.values() {
             l.acked.delete(peer);
+            l.moved.delete(peer);
             l.got.delete(peer);
             l.early.delete(peer);
         }
@@ -327,6 +365,49 @@ let gi_dropped = || -> [float] {
     let a2 = InputLanes::new();
     b.receive("A", js_at(a2.push("p", gi_frame(7), ["B"]), 0).packet).map(|x| x.f)
 };
+// r[verify game.rollback.lane-repair]
+// An outage past the window: A and B both push every step, and `lose(i)`
+// drops both packets of step i. `swap(i)` holds A's packet back until
+// after the next one arrives. The last push shows A's ack for B.
+let gi_lane = |n: float, lose: (float) -> bool, swap: (float) -> bool| -> JsAny {
+    let a = InputLanes::new();
+    let b = InputLanes::new();
+    let got: [float] = [];
+    let held: [GamePacket] = [];
+    let repairs = 0;
+    for i in gi_range(n) {
+        let out = js_at(a.push("p", gi_frame(i), ["B"]), 0);
+        if not lose(i) {
+            let pk: GamePacket = js_as(decodeGamePacket(js_as(out.bytes, "Uint8Array")), "GamePacket");
+            if js_at(pk.fr, 0).s < i - GIN_WINDOW + 1 {
+                repairs += 1;
+            }
+            if swap(i) {
+                held.push(pk);
+            } else {
+                for x in [pk, ...held.splice(0)] {
+                    for fr in b.receive("A", x) {
+                        got.push(fr.f);
+                    }
+                }
+            }
+        }
+        let back = js_at(b.push("p", gi_frame(i), ["A"]), 0);
+        if not lose(i) {
+            a.receive("B", back.packet);
+        }
+    }
+    let last = js_at(a.push("p", gi_frame(n), ["B"]), 0).packet;
+    { got, repairs, last: last.fr.map(|x| x.s), b: last.b }
+};
+// 40 steps with nothing through either way
+let gi_out40 = gi_lane(80, |i: float| i >= 10 and i < 50, |_i: float| false);
+// 60 steps with nothing through, then pairs of packets arrive swapped
+let gi_out60 = gi_lane(120, |i: float| i >= 10 and i < 70, |i: float| i >= 70 and i % 2 == 0);
+// 100 steps with nothing through: the repair takes more than one round
+let gi_out100 = gi_lane(200, |i: float| i >= 10 and i < 110, |_i: float| false);
+// a clean link never needs a repair packet
+let gi_clean = gi_lane(80, |_i: float| false, |_i: float| false);
 // every frame arrives once, in order, with no loss
 check gi_run(50, |_i: float| false) == gi_range(50)
 // a dropped datagram is covered by the next one
@@ -345,3 +426,15 @@ check gi_cp.out.packet.fr.len() < 20
 check gi_cp.huge.bytes == null
 check gi_cp.huge.packet.fr.len() == 1
 check gi_dropped() == [7]
+check gi_out40.got == gi_range(80)
+check gi_out40.repairs >= 1
+check gi_out40.last == [80]
+check gi_out40.b == 80
+check gi_out60.got == gi_range(120)
+check gi_out60.repairs >= 1
+check gi_out60.last == [120]
+check gi_out60.b == 120
+check gi_out100.got == gi_range(200)
+check gi_out100.last == [200]
+check gi_clean.got == gi_range(80)
+check gi_clean.repairs == 0

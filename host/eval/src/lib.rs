@@ -27,6 +27,7 @@ pub mod diag;
 pub mod drag;
 pub mod hostcall;
 pub mod explore;
+pub mod facelocal;
 pub mod fuzz;
 pub mod fx;
 pub mod game;

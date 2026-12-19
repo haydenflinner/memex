@@ -70,6 +70,7 @@
     import { sam } from './samkit.svelte';
     import ArrivalsPill from './ArrivalsPill.svelte';
     import GuestBar from './GuestBar.gen.svelte';
+    import AddonBar from './AddonBar.gen.svelte';
     import CopyBar from './CopyBar.gen.svelte';
     import Plan9Desk from './Plan9Desk.gen.svelte';
     import UpstreamPullModal from './UpstreamPullModal.svelte';
@@ -3813,6 +3814,7 @@
 <ArrivalsPill />
 <FlightPill />
 <GuestBar />
+<AddonBar />
 <CopyBar />
 <Plan9Desk from="bar" />
 <UpstreamPullModal />

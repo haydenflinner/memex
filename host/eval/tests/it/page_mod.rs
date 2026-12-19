@@ -303,3 +303,53 @@ fn a_page_hears_host_commands_first() {
     assert_eq!(out.passed, vec!["command".to_string()]);
     assert!(out.handled.is_empty() && out.ops.is_empty());
 }
+
+/// A widget model with `page_writes` hands its pending vault writes to
+/// the host once: the click records one `vault` op, and the saved model
+/// keeps no pending write, so the next click files nothing again.
+// r[verify feed.archive.vault]
+#[test]
+fn a_widget_files_its_vault_writes_once() {
+    let src = r#"use ui;
+struct Shelf { n: int, pending: [(str, str)] = [] }
+impl Shelf {
+    fn archive(self) -> Shelf { Shelf { n = self.n + 1, pending = self.pending + [("archive/a-post", "= A post\n[[feeds/blog]]")] } }
+    fn page_writes(self) -> ([(str, str)], Shelf) { (self.pending, Shelf { pending = [], ..self }) }
+}
+impl ui::Face for Shelf {
+    fn view(self) -> ui::View<Shelf> { ui::button(f"archive ({self.n})", |m: Shelf| m.archive()) }
+}
+let shelf = Shelf { n = 0 };
+"#;
+    let cs = vec![Card {
+        id: "w1".into(),
+        kind: "code".into(),
+        text: src.into(),
+        y: 0.0,
+        h: 80.0,
+        ..Card::default()
+    }];
+    let press = Msg {
+        name: "ui:0".into(),
+        target: "w1".into(),
+        ev: Some(PageEv {
+            kind: "click".into(),
+            ..PageEv::default()
+        }),
+    };
+    let out = dispatch(src, cs.clone(), &press);
+    assert_eq!(out.fault, None, "{out:?}");
+    let vault: Vec<_> = out.ops.iter().filter(|o| o["op"] == "vault").collect();
+    assert_eq!(
+        vault,
+        vec![&json!({"op": "vault", "page": "archive/a-post", "text": "= A post\n[[feeds/blog]]"})]
+    );
+    let saved = out
+        .ops
+        .iter()
+        .find(|o| o["op"] == "prop")
+        .expect("the model saves");
+    let model: serde_json::Value = serde_json::from_str(saved["value"].as_str().unwrap()).unwrap();
+    assert_eq!(model["pending"], json!([]), "{model}");
+    assert_eq!(model["n"], 1, "{model}");
+}

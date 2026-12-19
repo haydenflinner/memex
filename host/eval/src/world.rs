@@ -141,6 +141,9 @@ pub enum Wv {
     PeerJoin { id: String },
     /// A presence left.
     PeerLeave { id: String },
+    /// The player opened a zine (a click, or `e` at it). `id` is the id
+    /// `world::zine` returned; the host has already opened its card.
+    Open { id: String },
 }
 
 /// The actuator surface. Everything a `use world` program can ask the
@@ -294,6 +297,35 @@ pub enum WorldCmd {
     JcarReset {
         id: String,
     },
+    /// A freestanding bookcase: a static frame with shelves and `label`
+    /// on its top board, turned `yaw` radians about y.
+    Bookcase {
+        id: String,
+        label: String,
+        x: f64,
+        z: f64,
+        yaw: f64,
+    },
+    /// A zine on a shelf: a thin cover that opens `card` on the 2D sheet
+    /// when the player clicks it or presses `e` at it. `read` (0..1)
+    /// fades the cover a little and `dog_ear` folds one corner. A zine
+    /// shows no count.
+    Zine {
+        id: String,
+        card: String,
+        title: String,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f64,
+        read: f64,
+        dog_ear: bool,
+    },
+    /// The room's walls show this photo: an image card's id or media
+    /// name, or "" for the page's first image card.
+    Backdrop {
+        media: String,
+    },
 }
 
 /// Host↔world channel for one [`World`] session. The [`crate::game::GameIo`]
@@ -339,7 +371,7 @@ fn input<'gc>(ctx: Ctx<'gc>) -> WorldInput {
 }
 
 /// `world::events()`. Drain the frame's event list:
-/// `Wv::Contact{…}`/`Enter`/`Exit`/`Grab`/`Drop`/`Bucket`/`PeerJoin`/`PeerLeave`.
+/// `Wv::Contact{…}`/`Enter`/`Exit`/`Grab`/`Drop`/`Bucket`/`PeerJoin`/`PeerLeave`/`Open`.
 #[native]
 #[effects(doc)]
 fn events<'gc>(ctx: Ctx<'gc>) -> Vec<Wv> {
@@ -707,6 +739,85 @@ fn tint<'gc>(ctx: Ctx<'gc>, id: &str, color: crate::game::ColorArg) {
     );
 }
 
+/// `world::bookcase(label, x, z, yaw?)` → prop id. A freestanding
+/// bookcase with shelves, standing on the floor at (x, z).
+#[native]
+#[effects(doc)]
+#[must_use]
+fn bookcase<'gc>(ctx: Ctx<'gc>, label: &str, x: f64, z: f64, yaw: Option<f64>) -> String {
+    crate::runtime::refuse(ctx, "world::bookcase", crate::runtime::Runtime::World);
+    let n = io(ctx).spawn_n.get() + 1;
+    io(ctx).spawn_n.set(n);
+    let id = format!("case-{n}");
+    cmd(
+        ctx,
+        WorldCmd::Bookcase {
+            id: id.clone(),
+            label: label.to_string(),
+            x,
+            z,
+            yaw: yaw.unwrap_or(0.0),
+        },
+    );
+    id
+}
+
+// r[impl feed.room.zines]
+/// `world::zine(card, title, x, y, z, yaw?, read?, dog_ear?)` → prop id.
+/// A zine cover on a shelf. A click or `e` opens `card` (a card id, or
+/// the title of a card on the page) on the 2D sheet and sends
+/// `Wv::Open`. `read` (0..1) fades the cover; no zine shows a count.
+#[native]
+#[effects(doc)]
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+fn zine<'gc>(
+    ctx: Ctx<'gc>,
+    card: &str,
+    title: &str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: Option<f64>,
+    read: Option<f64>,
+    dog_ear: Option<bool>,
+) -> String {
+    crate::runtime::refuse(ctx, "world::zine", crate::runtime::Runtime::World);
+    let n = io(ctx).spawn_n.get() + 1;
+    io(ctx).spawn_n.set(n);
+    let id = format!("zine-{n}");
+    cmd(
+        ctx,
+        WorldCmd::Zine {
+            id: id.clone(),
+            card: card.to_string(),
+            title: title.to_string(),
+            x,
+            y,
+            z,
+            yaw: yaw.unwrap_or(0.0),
+            read: read.unwrap_or(0.0).clamp(0.0, 1.0),
+            dog_ear: dog_ear.unwrap_or(false),
+        },
+    );
+    id
+}
+
+/// `world::backdrop(media?)`. Show a photo on the room's walls: an
+/// image card's id or media name. None or "" takes the page's first
+/// image card, so a photo dropped on the page becomes the backdrop.
+#[native]
+#[effects(doc)]
+fn backdrop<'gc>(ctx: Ctx<'gc>, media: Option<&str>) {
+    crate::runtime::refuse(ctx, "world::backdrop", crate::runtime::Runtime::World);
+    cmd(
+        ctx,
+        WorldCmd::Backdrop {
+            media: media.unwrap_or("").to_string(),
+        },
+    );
+}
+
 /// `world::win(text?)`. Mark the level won and banner it.
 #[native]
 #[effects(doc)]
@@ -811,6 +922,9 @@ pub fn install<'gc>(api: &mut Api<'_, 'gc>) {
     w.add(board);
     w.add(park);
     w.add(tint);
+    w.add(bookcase);
+    w.add(zine);
+    w.add(backdrop);
     w.add(banner);
     w.add(status);
     w.add(win);
@@ -996,6 +1110,7 @@ pub fn input_from_json(v: &serde_json::Value) -> (WorldInput, Vec<Wv>) {
                         "bucket" => Some(Wv::Bucket { id: f("id") }),
                         "peer_join" => Some(Wv::PeerJoin { id: f("id") }),
                         "peer_leave" => Some(Wv::PeerLeave { id: f("id") }),
+                        "open" => Some(Wv::Open { id: f("id") }),
                         _ => None,
                     }
                 })
@@ -1319,6 +1434,121 @@ while !world::quitting() {
             "drones should be under fly: {cmds:?}"
         );
     }
+
+    // r[verify feed.room.layout]
+    // r[verify feed.room.zines]
+    /// The bundled `feed-room` page builds the reading room from
+    /// feed-kit's `room()`: freestanding bookcases, zines that carry no
+    /// count, the wall photo, and a greeting that says who is there.
+    #[test]
+    fn feed_room_world_compiles_and_greets() {
+        let src = include_str!("../../web/games/feed-room.lina");
+        let kit = include_str!("../../web/games/feed-kit.lina");
+        let src = crate::splice_includes(src, |inc| (inc == "feed-kit").then(|| kit.to_string()))
+            .unwrap();
+        let mut w = World::compile(&src).unwrap();
+        let cmds = w.feed_and_frame(WorldInput::default(), vec![]).unwrap();
+        assert!(
+            cmds.iter().any(|c| matches!(c, WorldCmd::Tp { .. })),
+            "the reader should stand before the shelves: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, WorldCmd::Banner { sticky: true, .. })),
+            "the room should show its sticky banner: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, WorldCmd::Status { text } if text.contains("alone"))),
+            "an empty room should say so: {cmds:?}"
+        );
+        let cases = cmds
+            .iter()
+            .filter(|c| matches!(c, WorldCmd::Bookcase { .. }))
+            .count();
+        assert_eq!(cases, 3, "one bookcase per tag tab: {cmds:?}");
+        let zines: Vec<(String, String, f64, bool)> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                WorldCmd::Zine {
+                    id,
+                    title,
+                    read,
+                    dog_ear,
+                    z,
+                    ..
+                } => {
+                    assert!(
+                        *z > 1.0 && *z < 16.0,
+                        "a zine stands inside the room: {c:?}"
+                    );
+                    Some((id.clone(), title.clone(), *read, *dog_ear))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(zines.len(), 5, "every shown post is a zine: {zines:?}");
+        assert!(zines.iter().all(|(_, _, r, _)| (0.0..=1.0).contains(r)));
+        assert!(
+            zines.iter().any(|(_, _, _, d)| *d),
+            "a read zine folds a corner"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(c, WorldCmd::Backdrop { .. })),
+            "the room asks for its wall photo: {cmds:?}"
+        );
+        // Opening a zine names it in the status line.
+        let (id, title, _, _) = zines[0].clone();
+        let cmds = w
+            .feed_and_frame(WorldInput::default(), vec![Wv::Open { id }])
+            .unwrap();
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, WorldCmd::Status { text } if text == &format!("reading {title}"))
+            ),
+            "an opened zine says what is open: {cmds:?}"
+        );
+    }
+
+    // r[verify feed.room.zines]
+    /// The zine command crosses the wasm boundary with its card, its
+    /// read fade and its folded corner, and the read fade stays in 0..1.
+    #[test]
+    fn zine_and_backdrop_commands_serialize() {
+        let src = r#"use world;
+let a = world::zine("card-1", "A zine", 0.5, 1.2, 3.0, 0.0, 4.0, true);
+let b = world::bookcase("📚 Blogs", 0.0, 2.0);
+world::backdrop();
+world::yield_frame();
+"#;
+        let mut w = World::compile(src).unwrap();
+        let cmds = w.feed_and_frame(WorldInput::default(), vec![]).unwrap();
+        let v: Vec<serde_json::Value> = cmds
+            .iter()
+            .map(|c| serde_json::to_value(c).unwrap())
+            .collect();
+        let zine = v
+            .iter()
+            .find(|c| c["kind"] == "zine")
+            .expect("a zine command");
+        assert_eq!(zine["card"], "card-1");
+        assert_eq!(zine["read"], 1.0);
+        assert_eq!(zine["dog_ear"], true);
+        let case = v
+            .iter()
+            .find(|c| c["kind"] == "bookcase")
+            .expect("a bookcase command");
+        assert_eq!(case["yaw"], 0.0);
+        assert_ne!(zine["id"], case["id"], "every prop gets its own id");
+        let back = v
+            .iter()
+            .find(|c| c["kind"] == "backdrop")
+            .expect("a backdrop command");
+        assert_eq!(
+            back["media"], "",
+            "no media means the page's first image card"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1333,6 +1563,19 @@ mod json_tests {
         }));
         assert_eq!(evs.len(), 3);
         assert!(matches!(evs[0], Wv::Grab { .. }));
+    }
+
+    #[test]
+    fn input_json_decodes_open() {
+        let (_i, evs) = input_from_json(&serde_json::json!({
+            "events": [{"kind":"open","id":"zine-4"}],
+        }));
+        assert_eq!(
+            evs,
+            vec![Wv::Open {
+                id: "zine-4".into()
+            }]
+        );
     }
 
     #[test]

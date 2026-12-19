@@ -104,6 +104,17 @@ pub struct Widget {
     pub kind: Option<String>,
     pub from_text: bool,
     pub canvas: bool,
+    /// The model has `fn page_writes(self) -> ([(str, str)], Self)`: the
+    /// adapter drains its pending vault writes after each update and
+    /// records each one as a `page::vault` op.
+    pub writes: bool,
+    /// The model splits per-viewer local state from the shared model:
+    /// it has `fn local(self) -> L` and `fn with_local(self, l: L) -> Self`
+    /// (the `FaceLocal` host pact checks them). The adapter then keeps
+    /// `L` in the viewer's local store and only the shared part in the
+    /// card prop. A canvas widget never splits.
+    // r[impl ui.face.local.optin]
+    pub local: bool,
 }
 
 impl Manifest {
@@ -344,7 +355,17 @@ fn manifest_with(source: &str, lib: &Library<()>) -> Result<Manifest, String> {
                     let model = res.adts[*a].name.clone();
                     if models.contains(&model) && own(id.location.span.start) {
                         let canvas = canvases.contains(&model);
-                        widgets.push(Widget { model, binding: Some(id.lexeme.clone()), kind: None, from_text: false, canvas });
+                        let writes = methods.get(&model).is_some_and(|ms| ms.contains(&format!("{model}::page_writes")));
+                        let local = !canvas && splits_local(&methods, &model);
+                        widgets.push(Widget {
+                            model,
+                            binding: Some(id.lexeme.clone()),
+                            kind: None,
+                            from_text: false,
+                            canvas,
+                            writes,
+                            local,
+                        });
                     }
                 }
                 StmtKind::Item(item) => {
@@ -357,7 +378,17 @@ fn manifest_with(source: &str, lib: &Library<()>) -> Result<Manifest, String> {
                     if models.contains(&model) {
                         let kind = attr.args.first().cloned().unwrap_or_else(|| model.to_lowercase());
                         let from_text = methods.get(&model).is_some_and(|ms| ms.contains(&format!("{model}::from_text")));
-                        widgets.push(Widget { model, binding: None, kind: Some(kind), from_text, canvas: false });
+                        let writes = methods.get(&model).is_some_and(|ms| ms.contains(&format!("{model}::page_writes")));
+                        let local = splits_local(&methods, &model);
+                        widgets.push(Widget {
+                            model,
+                            binding: None,
+                            kind: Some(kind),
+                            from_text,
+                            canvas: false,
+                            writes,
+                            local,
+                        });
                     }
                 }
                 _ => {}
@@ -467,6 +498,18 @@ fn manifest_with(source: &str, lib: &Library<()>) -> Result<Manifest, String> {
             .map(String::from)
             .collect(),
     })
+}
+
+/// Does `model` split per-viewer local state from its shared model?
+/// Both halves of the split must be there: `local` reads the viewer's
+/// part and `with_local` puts one back.
+// r[impl ui.face.local.optin]
+fn splits_local(methods: &BTreeMap<String, Vec<String>>, model: &str) -> bool {
+    let Some(ms) = methods.get(model) else {
+        return false;
+    };
+    let has = |m: &str| ms.contains(&format!("{model}::{m}"));
+    has("local") && has("with_local")
 }
 
 fn item_start(item: &Item) -> usize {

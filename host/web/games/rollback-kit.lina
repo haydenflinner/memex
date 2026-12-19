@@ -1,0 +1,745 @@
+```
+rollback-kit. Rollback netcode in the style of GGPO, as pure Lina.
+Include it with `use "rollback-kit";`. It needs no other kit.
+
+Each player runs the same deterministic game. A player does not wait
+for the inputs of the other players. When an input is late, the game
+guesses it: the player holds the same keys as in the last frame that
+arrived. When the real input arrives and differs from the guess, the
+game goes back to its copy of the state at that frame and runs the
+frames again with the real inputs. That is a rollback.
+
+The inputs travel in small packets over the live links. They never
+become page writes, so they add nothing to the page's log at the
+host. This kit is a model of the protocol that the rollback host
+runs (`host/eval/src/rollback.rs`, `host/web/memex/ginput.lina` and
+`host/web/memex/app/gamenet.lina`). It has fixed-size packets and a
+network simulator that delays, drops and reorders them, so its rules
+have checks that run offline. The rollback lab page uses it.
+```
+
+// r[impl game.rollback]
+
+# constants
+
+```
+The constants match the browser host where it has one:
+`RB_DELAY`, `RB_MAX_PREDICT`, `RB_WAIT_GAP` and `RB_CHECK` in
+`app/gamesess.lina`, and `RB_CHECK_EVERY` in `checkpoint-kit`
+(feature 264).
+The browser's input lane carries up to 32 frames that a peer has
+not acknowledged (`GIN_WINDOW`). This model carries a fixed 8.
+```
+/// Inputs in one packet: the newest frame and up to 7 before it.
+const RB_REDUNDANCY = 8;
+/// Frames between two state hash checks.
+const RB_CHECK = 30;
+/// Frames between an input and the frame it applies to.
+const RB_DELAY = 2;
+/// The most frames a peer may run on guessed input.
+const RB_MAX_PREDICT = 8;
+/// The fewest frames between two waits for time sync.
+const RB_WAIT_GAP = 10;
+/// One frame at 60 Hz, in microseconds.
+const RB_FRAME_US = 16667;
+/// Slots in each input ring.
+const RB_HIST = 128;
+/// Ticks with no new `ack` before a sender resends lost frames.
+const RB_ACK_STUCK = 3;
+/// The first byte of a packet: "R".
+const RB_TAG = 82;
+/// One packet: tag, sender, count, start, ack, advantage, check
+/// frame, check hash and the inputs.
+const RB_PACKET_BYTES = 28;
+
+# the arena
+
+```
+A small arena. Each player moves an avatar. A ball bounces off the
+walls, and a player who reaches it scores and kicks it away. Every
+value is an int, so each peer computes the same bits.
+
+An input is 5 bits: left, right, up, down and dash.
+```
+const RB_LEFT = 1;
+const RB_RIGHT = 2;
+const RB_UP = 4;
+const RB_DOWN = 8;
+const RB_DASH_BIT = 16;
+const RB_FIELD = 4096;
+const RB_SPEED = 48;
+const RB_DASH = 96;
+const RB_REACH = 192;
+const RB_PRIME = 1000000007;
+
+struct RbAvatar { x: int, y: int, score: int }
+struct RbWorld { avatars: [RbAvatar], bx: int, by: int, bvx: int, bvy: int, seed: int }
+
+fn rb_bit(v: int, b: int) -> bool { (v ~/ b).wrap(2) == 1 }
+fn rb_lcg(s: int) -> int { (s * 1103515245 + 12345).wrap(2147483648) }
+fn rb_clamp(v: int, lo: int, hi: int) -> int { v.max(lo).min(hi) }
+
+/// The arena at frame 0 for `n` players.
+fn rb_world(n: int, seed: int) -> RbWorld {
+    let avatars = for i in 0..n collect RbAvatar { x = 512 + i.wrap(2) * 3072, y = 512 + (i ~/ 2) * 3072, score = 0 };
+    let s1 = rb_lcg(seed.wrap(2147483648) + 1);
+    let s2 = rb_lcg(s1);
+    RbWorld { avatars, bx = 2048, by = 2048, bvx = 40 + s1.wrap(24), bvy = -28 - s2.wrap(24), seed = s2 }
+}
+
+fn rb_move(a: RbAvatar, inp: int) -> RbAvatar {
+    let sp = if rb_bit(inp, RB_DASH_BIT) { RB_DASH } else { RB_SPEED };
+    let dx = (if rb_bit(inp, RB_RIGHT) { sp } else { 0 }) - (if rb_bit(inp, RB_LEFT) { sp } else { 0 });
+    let dy = (if rb_bit(inp, RB_DOWN) { sp } else { 0 }) - (if rb_bit(inp, RB_UP) { sp } else { 0 });
+    RbAvatar { x = rb_clamp(a.x + dx, 0, RB_FIELD), y = rb_clamp(a.y + dy, 0, RB_FIELD), score = a.score }
+}
+
+/// One frame. A pure function: it makes a new world and never changes
+/// `w`, so a saved world stays valid after later frames.
+fn rb_step(w: RbWorld, inputs: [int]) -> RbWorld @scans {
+    let moved = for (i, a) in w.avatars.enumerate() collect rb_move(a, inputs[i]);
+    let bx = w.bx + w.bvx;
+    let by = w.by + w.bvy;
+    let bvx = w.bvx;
+    let bvy = w.bvy;
+    if bx < 0 { bx = -bx; bvx = -bvx; } else if bx > RB_FIELD { bx = 2 * RB_FIELD - bx; bvx = -bvx; }
+    if by < 0 { by = -by; bvy = -bvy; } else if by > RB_FIELD { by = 2 * RB_FIELD - by; bvy = -bvy; }
+    let hit = -1;
+    for (i, a) in moved.enumerate() {
+        if hit < 0 && (bx - a.x).abs() <= RB_REACH && (by - a.y).abs() <= RB_REACH { hit = i; }
+    }
+    let seed = w.seed;
+    if hit >= 0 {
+        seed = rb_lcg(seed);
+        let kick = seed.wrap(17) - 8;
+        let a = moved[hit];
+        let sx = if bx >= a.x { 1 } else { -1 };
+        let sy = if by >= a.y { 1 } else { -1 };
+        bvx = sx * rb_clamp(bvx.abs() + kick, 24, 96);
+        bvy = sy * rb_clamp(bvy.abs() - kick, 24, 96);
+        bx = rb_clamp(a.x + sx * (RB_REACH + 1), 0, RB_FIELD);
+        by = rb_clamp(a.y + sy * (RB_REACH + 1), 0, RB_FIELD);
+    }
+    let avatars = for (i, a) in moved.enumerate() collect if i == hit { RbAvatar { score = a.score + 1, ..a } } else { a };
+    RbWorld { avatars, bx, by, bvx, bvy, seed }
+}
+
+fn rb_mix(h: int, v: int) -> int { (h * 31 + v.wrap(RB_PRIME)).wrap(RB_PRIME) }
+
+/// The state hash that peers compare. It reads every field.
+fn rb_hash(w: RbWorld) -> int @scans {
+    let h = 17;
+    for a in w.avatars { h = rb_mix(rb_mix(rb_mix(h, a.x), a.y), a.score); }
+    rb_mix(rb_mix(rb_mix(rb_mix(rb_mix(h, w.bx), w.by), w.bvx), w.bvy), w.seed)
+}
+
+/// The keys `player` holds at `frame` in the test sessions. They
+/// change every 9 frames, so some guesses are wrong.
+fn rb_script(player: int, frame: int, seed: int) -> int {
+    if frame < 0 { return 0; }
+    let s = rb_lcg(rb_lcg((seed + player * 7919 + (frame ~/ 9) * 104729).wrap(2147483648)));
+    if s.wrap(4) == 0 { 0 } else { (s ~/ 4).wrap(32) }
+}
+
+let rb_w0 = rb_world(2, 7);
+let rb_w1 = rb_step(rb_w0, [RB_RIGHT, RB_DOWN + RB_DASH_BIT]);
+check rb_w1.avatars[0].x == rb_w0.avatars[0].x + RB_SPEED
+check rb_w1.avatars[1].y == rb_w0.avatars[1].y + RB_DASH
+check rb_hash(rb_step(rb_w0, [0, 0])) == rb_hash(rb_step(rb_w0, [0, 0]))
+check rb_hash(rb_w1) != rb_hash(rb_step(rb_w0, [0, 0]))
+check rb_hash(rb_w0) == rb_hash(rb_world(2, 7))
+check rb_bit(RB_LEFT + RB_DASH_BIT, RB_DASH_BIT)
+check !rb_bit(RB_LEFT, RB_RIGHT)
+
+# packets
+
+```
+A packet is 28 bytes. It carries the sender's input for up to 8
+frames from `start`, and `ack`: the newest frame of the receiver's
+input that the sender holds with every frame before it. A dropped
+packet costs nothing when a later one arrives, because the later one
+carries the same frames again. There is no resend and no queue.
+
+The window is normally the newest frames the receiver has not
+acknowledged. On a slow link the receiver's `ack` is older than the
+window only because the packets are still in flight. When the `ack`
+also stops moving for `RB_ACK_STUCK` ticks, the receiver lost frames,
+and every second packet repairs the loss: it carries the 8 frames after
+the `ack`. So a burst of lost packets longer than 8 frames heals too.
+
+`adv` is the sender's frame advantage over the receiver, for time
+sync. `ck_frame` and `ck_hash` are the sender's newest state hash
+check. -1 is sent as 4294967295.
+```
+struct RbPacket { sender: int, start: int, count: int, ack: int, adv: int, ck_frame: int, ck_hash: int, inputs: [int] }
+
+fn rb_u32(v: int) -> [int] {
+    let u = if v < 0 { v + 4294967296 } else { v };
+    [u.wrap(256), (u ~/ 256).wrap(256), (u ~/ 65536).wrap(256), (u ~/ 16777216).wrap(256)]
+}
+
+fn rb_read_i32(b: [int], at: int) -> int {
+    let u = b[at] + b[at + 1] * 256 + b[at + 2] * 65536 + b[at + 3] * 16777216;
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+/// The 28 bytes of a packet.
+fn rb_encode(p: RbPacket) -> [int] {
+    let ins = for i in 0..RB_REDUNDANCY collect if i < p.count { p.inputs[i].wrap(256) } else { 0 };
+    [RB_TAG, p.sender.wrap(256), p.count] + rb_u32(p.start) + rb_u32(p.ack) + [rb_clamp(p.adv, -127, 127) + 128] + rb_u32(p.ck_frame) + rb_u32(p.ck_hash) + ins
+}
+
+/// The packet in `b`, or null when `b` is not one.
+fn rb_decode(b: [int]) -> RbPacket? {
+    if b.len() != RB_PACKET_BYTES || b[0] != RB_TAG { return null; }
+    if b.any(|x| x < 0 || x > 255) { return null; }
+    let count = b[2];
+    if count > RB_REDUNDANCY { return null; }
+    let inputs = for i in 0..count collect b[20 + i];
+    RbPacket {
+        sender = b[1], start = rb_read_i32(b, 3), count, ack = rb_read_i32(b, 7), adv = b[11] - 128,
+        ck_frame = rb_read_i32(b, 12), ck_hash = rb_read_i32(b, 16), inputs,
+    }
+}
+
+/// The frames of input a packet carries, as (frame, input) pairs.
+fn rb_frames_of(p: RbPacket) -> [(int, int)] {
+    for i in 0..p.count collect (p.start + i, p.inputs[i])
+}
+
+let rb_pk = RbPacket { sender = 3, start = 70000, count = 3, ack = -1, adv = -5, ck_frame = 60, ck_hash = 987654321, inputs = [1, 18, 31] };
+let rb_bytes = rb_encode(rb_pk);
+check rb_bytes.len() == RB_PACKET_BYTES
+check rb_decode(rb_bytes) == rb_pk
+check rb_frames_of(rb_pk) == [(70000, 1), (70001, 18), (70002, 31)]
+check rb_decode([0] + rb_bytes) == null
+check rb_decode([RB_TAG + 1] + for i in 1..RB_PACKET_BYTES collect rb_bytes[i]) == null
+
+# the peer
+
+```
+One player's session. It keeps:
+
+  · rings of every player's known input, and of the input it used
+    for each frame it ran (a real input or a guess)
+  · a ring of worlds, one before each frame it ran. A world is a
+    value: `rb_step` never changes one, so a saved world is a copy
+  · `local_frame`, the next frame it runs, `confirmed_frame`, the
+    newest frame it ran on real input from every player, and
+    `remote_frame`, the end of each player's unbroken run of input
+  · counters for the lab and the checks
+
+`fault_from` makes this peer's game wrong from that frame on. Only
+the desync checks use it.
+```
+struct RbStats {
+    rollbacks: int, resimmed: int, deepest: int, recovered: int, predicted: int,
+    waits: int, packets_in: int, packets_out: int, stale: int,
+}
+
+struct RbCk { frame: int, hash: int, from: int }
+
+struct RbPeer {
+    me: int, n: int, delay: int, max_rb: int, input_seed: int,
+    world: RbWorld, local_frame: int, confirmed_frame: int,
+    remote_frame: [int],
+    in_tag: [[int]], in_val: [[int]],
+    used_tag: [[int]], used_val: [[int]],
+    snap_tag: [int], snaps: [RbWorld],
+    acked: [int], ack_moved: [int], their_adv: [int],
+    sent: int, last_wait: int,
+    conf_hash: [int],
+    my_ck_frame: int, my_ck_hash: int,
+    pending_ck: [RbCk],
+    desync_at: int, desync_with: int,
+    fault_from: int,
+    stats: RbStats,
+}
+
+fn rb_snap_slots(max_rb: int) -> int { max_rb + 4 }
+
+/// A peer for player `me` of `n`. Frames before `delay` are neutral
+/// for every player on every peer, so they start known.
+fn rb_peer(me: int, n: int, delay: int, max_rb: int, world_seed: int, input_seed: int) -> RbPeer @scans {
+    let slots = rb_snap_slots(max_rb);
+    let w = rb_world(n, world_seed);
+    let p = RbPeer {
+        me, n, delay, max_rb, input_seed,
+        world = w, local_frame = 0, confirmed_frame = -1,
+        remote_frame = for _ in 0..n collect delay - 1,
+        in_tag = for _ in 0..n collect (for _ in 0..RB_HIST collect -1),
+        in_val = for _ in 0..n collect (for _ in 0..RB_HIST collect 0),
+        used_tag = for _ in 0..n collect (for _ in 0..RB_HIST collect -1),
+        used_val = for _ in 0..n collect (for _ in 0..RB_HIST collect 0),
+        snap_tag = for _ in 0..slots collect -1,
+        snaps = for _ in 0..slots collect w,
+        acked = for _ in 0..n collect delay - 1,
+        ack_moved = for _ in 0..n collect 0,
+        their_adv = for _ in 0..n collect 0,
+        sent = 0, last_wait = -RB_WAIT_GAP,
+        conf_hash = [],
+        my_ck_frame = -1, my_ck_hash = 0,
+        pending_ck = [],
+        desync_at = -1, desync_with = -1,
+        fault_from = -1,
+        stats = RbStats { rollbacks = 0, resimmed = 0, deepest = 0, recovered = 0, predicted = 0, waits = 0, packets_in = 0, packets_out = 0, stale = 0 },
+    };
+    for q in 0..n {
+        for f in 0..delay {
+            p.in_tag[q][f.wrap(RB_HIST)] = f;
+        }
+    }
+    p
+}
+
+fn rb_known(p: RbPeer, q: int, f: int) -> bool { f >= 0 && p.in_tag[q][f.wrap(RB_HIST)] == f }
+
+/// The input to run for player `q` at frame `f`: the real one when it
+/// is known. Else a guess: the end of the player's unbroken run of
+/// real input.
+fn rb_input(p: RbPeer, q: int, f: int) -> int {
+    if rb_known(p, q, f) { return p.in_val[q][f.wrap(RB_HIST)]; }
+    let last = p.remote_frame[q];
+    if rb_known(p, q, last) { p.in_val[q][last.wrap(RB_HIST)] } else { 0 }
+}
+
+/// The fault that the desync checks inject: one avatar drifts.
+fn rb_fault(w: RbWorld) -> RbWorld {
+    let avatars = for (i, a) in w.avatars.enumerate() collect if i == 0 { RbAvatar { x = rb_clamp(a.x + 1, 0, RB_FIELD), ..a } } else { a };
+    RbWorld { avatars, ..w }
+}
+
+/// Save the world before frame `f`, run `f`, and note each input used.
+fn rb_sim_frame(p: RbPeer, f: int) @scans {
+    let slots = rb_snap_slots(p.max_rb);
+    p.snap_tag[f.wrap(slots)] = f;
+    p.snaps[f.wrap(slots)] = p.world;
+    let inputs = for q in 0..p.n collect rb_input(p, q, f);
+    for q in 0..p.n {
+        p.used_tag[q][f.wrap(RB_HIST)] = f;
+        p.used_val[q][f.wrap(RB_HIST)] = inputs[q];
+    }
+    let w = rb_step(p.world, inputs);
+    if p.fault_from >= 0 && f >= p.fault_from { w = rb_fault(w); }
+    p.world = w;
+}
+
+/// The world before frame `f`, if this peer still holds it.
+fn rb_state_before(p: RbPeer, f: int) -> RbWorld? {
+    if f == p.local_frame { return p.world; }
+    let slot = f.wrap(rb_snap_slots(p.max_rb));
+    if p.snap_tag[slot] == f { p.snaps[slot] } else { null }
+}
+
+# rollback
+
+```
+When a real input arrives for a frame this peer already ran, and it
+differs from the input used, the peer loads the world before that
+frame and runs every frame up to `local_frame` again. The depth of a
+rollback is never more than `max_rb`, because time sync stops a peer
+before it guesses more frames than that.
+```
+// r[impl game.rollback.resim]
+fn rb_rollback(p: RbPeer, from: int) {
+    let start = rb_state_before(p, from);
+    if start == null { return; }
+    p.world = start!;
+    let depth = p.local_frame - from;
+    p.stats.rollbacks += 1;
+    p.stats.resimmed += depth;
+    p.stats.deepest = p.stats.deepest.max(depth);
+    for f in from..p.local_frame { rb_sim_frame(p, f); }
+}
+
+# hash checks
+
+```
+Every `RB_CHECK` frames each peer hashes the world on real input and
+sends the hash in its packets. A peer that holds a different hash for
+the same frame records a desync: the frame and the peer. Two peers
+compare the world before frame `f`, the state after `f - 1`.
+```
+// r[impl game.rollback.check]
+fn rb_compare(p: RbPeer, ck: RbCk) {
+    if ck.frame <= 0 { return; }
+    if ck.frame - 1 > p.confirmed_frame {
+        if !p.pending_ck.any(|c| c.frame == ck.frame && c.from == ck.from) { p.pending_ck.push(ck); }
+        return;
+    }
+    if p.desync_at < 0 && p.conf_hash[ck.frame - 1] != ck.hash {
+        p.desync_at = ck.frame;
+        p.desync_with = ck.from;
+    }
+}
+
+/// Move `confirmed_frame` up to the newest frame with real input from
+/// every player. Log the hash of each new confirmed state.
+fn rb_confirm(p: RbPeer) {
+    let newest = p.local_frame - 1;
+    for q in 0..p.n { newest = newest.min(p.remote_frame[q]); }
+    let f = p.confirmed_frame + 1;
+    while f <= newest {
+        let after = rb_state_before(p, f + 1);
+        p.conf_hash.push(if after == null { -1 } else { rb_hash(after!) });
+        if (f + 1).wrap(RB_CHECK) == 0 {
+            p.my_ck_frame = f + 1;
+            p.my_ck_hash = p.conf_hash[f];
+        }
+        f += 1;
+    }
+    p.confirmed_frame = p.confirmed_frame.max(newest);
+    let waiting = p.pending_ck;
+    p.pending_ck = waiting.filter(|c| c.frame - 1 > p.confirmed_frame);
+    for c in waiting {
+        if c.frame - 1 <= p.confirmed_frame { rb_compare(p, c); }
+    }
+}
+
+# time sync
+
+```
+A peer must wait in two cases. It waits when it would run more than
+`max_rb` frames past a player's newest real input. It also waits one
+frame when it is ahead of a player by 2 frames or more: its own
+advantage over that player minus that player's advantage over it.
+After such a wait it runs at least `RB_WAIT_GAP` frames before the
+next one. This keeps two clocks that run at different rates near each
+other, the way `rbWait` in `app/gamenet.lina` does.
+```
+// r[impl game.rollback.pacing]
+fn rb_should_wait(p: RbPeer) -> bool {
+    let skew = -1000;
+    for q in 0..p.n {
+        if q != p.me {
+            let ahead = p.local_frame - p.remote_frame[q];
+            if ahead > p.max_rb { return true; }
+            skew = skew.max(ahead - p.their_adv[q]);
+        }
+    }
+    if skew >= 2 && p.local_frame - p.last_wait >= RB_WAIT_GAP {
+        p.last_wait = p.local_frame;
+        return true;
+    }
+    false
+}
+
+/// One tick of this peer's frame timer: wait, or take the local input for
+/// frame `local_frame + delay` and run frame `local_frame`. True when
+/// a frame ran.
+fn rb_tick(p: RbPeer) -> bool {
+    if rb_should_wait(p) {
+        p.stats.waits += 1;
+        return false;
+    }
+    let f = p.local_frame;
+    let mine = f + p.delay;
+    p.in_tag[p.me][mine.wrap(RB_HIST)] = mine;
+    p.in_val[p.me][mine.wrap(RB_HIST)] = rb_script(p.me, mine, p.input_seed);
+    p.remote_frame[p.me] = mine;
+    for q in 0..p.n {
+        if q != p.me && !rb_known(p, q, f) { p.stats.predicted += 1; }
+    }
+    rb_sim_frame(p, f);
+    p.local_frame = f + 1;
+    rb_confirm(p);
+    true
+}
+
+# send and receive
+
+```
+The packet for player `q` carries the newest frames of this peer's
+input that `q` has not acknowledged, at most 8 of them. When `q`'s
+acknowledgement is older than that window and has not moved for
+`RB_ACK_STUCK` ticks, every second packet carries the 8 frames after
+it instead.
+```
+// r[impl game.rollback.packet]
+fn rb_packet_for(p: RbPeer, q: int) -> RbPacket @scans {
+    let newest = p.remote_frame[p.me];
+    let ack_q = p.acked[q];
+    let start = (newest - RB_REDUNDANCY + 1).max(ack_q + 1).max(0);
+    let stuck = p.sent - p.ack_moved[q] >= RB_ACK_STUCK;
+    if ack_q + 1 < newest - RB_REDUNDANCY + 1 && stuck && p.sent.wrap(2) == 1 { start = ack_q + 1; }
+    let count = rb_clamp(newest - start + 1, 0, RB_REDUNDANCY);
+    let inputs = for i in 0..count collect p.in_val[p.me][(start + i).wrap(RB_HIST)];
+    let adv = p.local_frame - p.remote_frame[q];
+    RbPacket { sender = p.me, start, count, ack = p.remote_frame[q], adv, ck_frame = p.my_ck_frame, ck_hash = p.my_ck_hash, inputs }
+}
+
+/// Take in a packet. Store each frame that is not known yet. A frame
+/// from an older slot counts as recovered by redundancy. Move the
+/// sender's `remote_frame` to the end of its unbroken run. Roll back
+/// from the first frame whose real input differs from the input used.
+fn rb_receive(p: RbPeer, pk: RbPacket) {
+    let q = pk.sender;
+    if q < 0 || q >= p.n || q == p.me { return; }
+    p.stats.packets_in += 1;
+    if pk.ack > p.acked[q] {
+        p.acked[q] = pk.ack;
+        p.ack_moved[q] = p.sent;
+    }
+    p.their_adv[q] = pk.adv;
+    let newest = pk.start + pk.count - 1;
+    let earliest = -1;
+    for (f, v) in rb_frames_of(pk) {
+        if f <= p.remote_frame[q] || rb_known(p, q, f) || f >= p.local_frame + RB_HIST ~/ 2 {
+            p.stats.stale += 1;
+        } else {
+            p.in_tag[q][f.wrap(RB_HIST)] = f;
+            p.in_val[q][f.wrap(RB_HIST)] = v;
+            if f < newest { p.stats.recovered += 1; }
+            let ran = f < p.local_frame && p.used_tag[q][f.wrap(RB_HIST)] == f;
+            if ran && p.used_val[q][f.wrap(RB_HIST)] != v && (earliest < 0 || f < earliest) { earliest = f; }
+        }
+    }
+    while rb_known(p, q, p.remote_frame[q] + 1) { p.remote_frame[q] += 1; }
+    if earliest >= 0 { rb_rollback(p, earliest); }
+    rb_confirm(p);
+    rb_compare(p, RbCk { frame = pk.ck_frame, hash = pk.ck_hash, from = q });
+}
+
+# a late joiner
+
+```
+A spectator who joins late gets a handoff: the world before the
+first frame that is not confirmed, and that frame's number. It then
+runs only confirmed frames, with the inputs that a player sends it.
+Its hashes match the players' from the handoff on.
+```
+struct RbHandoff { frame: int, world: RbWorld }
+struct RbSpectator { frame: int, world: RbWorld, hashes: [int] }
+
+// r[impl game.rollback.handoff]
+fn rb_handoff(p: RbPeer) -> RbHandoff? {
+    let f = p.confirmed_frame + 1;
+    let w = rb_state_before(p, f);
+    if w == null { null } else { RbHandoff { frame = f, world = w! } }
+}
+
+fn rb_spectate(h: RbHandoff) -> RbSpectator { RbSpectator { frame = h.frame, world = h.world, hashes = [] } }
+
+/// Run the spectator over every frame that `src` confirmed.
+fn rb_follow(s: RbSpectator, src: RbPeer) {
+    while s.frame <= src.confirmed_frame {
+        let f = s.frame;
+        let inputs = for q in 0..src.n collect src.in_val[q][f.wrap(RB_HIST)];
+        s.world = rb_step(s.world, inputs);
+        s.hashes.push(rb_hash(s.world));
+        s.frame = f + 1;
+    }
+}
+
+# the network simulator
+
+```
+A run puts the peers on a simulated network. Each link delays a
+packet by `latency_ms`, plus up to `jitter_ms`, plus `extra_ms_from0`
+on links from player 0. It drops `loss_pct` percent at random and
+every packet from number `burst_from` up to `burst_from + burst_len`
+on each link. Jitter delivers packets out of order. Each peer has its
+own clock period, so one clock can run fast. The random numbers come
+from `net.seed`, so a run gives the same result each time.
+
+A run counts its page log writes in `log_writes`. Nothing in the
+rollback path writes one, and the checks hold it at 0.
+```
+struct RbNet { latency_ms: int, jitter_ms: int, loss_pct: int, burst_from: int, burst_len: int, extra_ms_from0: int, seed: int }
+
+struct RbSetup {
+    n: int, delay: int, max_rb: int, frames: int, periods_us: [int], net: RbNet,
+    fault_peer: int, fault_frame: int, world_seed: int, input_seed: int,
+}
+
+struct RbMsg { at_us: int, seq: int, link: int, k: int, to: int, bytes: [int] }
+
+struct RbRun {
+    setup: RbSetup, peers: [RbPeer], wire: [RbMsg], now_us: int, next_us: [int], rng: int,
+    link_sent: [int], link_last: [int], seq: int,
+    dropped: int, delivered: int, reordered: int, sent_bytes: int, log_writes: int,
+}
+
+/// A clean network: no delay, no loss.
+fn rb_net(latency_ms: int) -> RbNet {
+    RbNet { latency_ms, jitter_ms = 0, loss_pct = 0, burst_from = 0, burst_len = 0, extra_ms_from0 = 0, seed = 1 }
+}
+
+/// A session of `n` players for `frames` frames on `net`, with the
+/// host's input delay and prediction limit.
+fn rb_setup(n: int, frames: int, net: RbNet) -> RbSetup {
+    RbSetup {
+        n, delay = RB_DELAY, max_rb = RB_MAX_PREDICT, frames, net,
+        periods_us = for _ in 0..n collect RB_FRAME_US,
+        fault_peer = -1, fault_frame = -1, world_seed = 11, input_seed = 5,
+    }
+}
+
+fn rb_start(s: RbSetup) -> RbRun {
+    let peers = for i in 0..s.n collect rb_peer(i, s.n, s.delay, s.max_rb, s.world_seed, s.input_seed);
+    if s.fault_peer >= 0 { peers[s.fault_peer].fault_from = s.fault_frame; }
+    RbRun {
+        setup = s, peers, wire = [], now_us = 0,
+        next_us = for i in 0..s.n collect i * 997,
+        rng = rb_lcg(s.net.seed.wrap(2147483648) + 3),
+        link_sent = for _ in 0..s.n * s.n collect 0,
+        link_last = for _ in 0..s.n * s.n collect -1,
+        seq = 0, dropped = 0, delivered = 0, reordered = 0, sent_bytes = 0, log_writes = 0,
+    }
+}
+
+fn rb_send(r: RbRun, from: int, to: int, bytes: [int]) {
+    let net = r.setup.net;
+    let link = from * r.setup.n + to;
+    let k = r.link_sent[link];
+    r.link_sent[link] = k + 1;
+    r.sent_bytes += bytes.len();
+    if net.burst_len > 0 && k >= net.burst_from && k < net.burst_from + net.burst_len {
+        r.dropped += 1;
+        return;
+    }
+    r.rng = rb_lcg(r.rng);
+    if r.rng.wrap(100) < net.loss_pct {
+        r.dropped += 1;
+        return;
+    }
+    r.rng = rb_lcg(r.rng);
+    let jitter = if net.jitter_ms > 0 { r.rng.wrap(net.jitter_ms * 1000 + 1) } else { 0 };
+    let extra = if from == 0 { net.extra_ms_from0 } else { 0 };
+    r.wire.push(RbMsg { at_us = r.now_us + (net.latency_ms + extra) * 1000 + jitter, seq = r.seq, link, k, to, bytes });
+    r.seq += 1;
+}
+
+fn rb_min_frame(r: RbRun) -> int { r.peers.fold(r.peers[0].local_frame, |a, p| a.min(p.local_frame)) }
+
+/// Run until every peer ran `frames` frames, or until the time
+/// limit. Each step goes to the next event: a delivery or a tick.
+fn rb_run_to(r: RbRun, frames: int) {
+    let n = r.setup.n;
+    let limit = r.now_us + (frames + 60) * RB_FRAME_US * 4;
+    while rb_min_frame(r) < frames && r.now_us < limit {
+        let t = r.next_us.fold(r.next_us[0], |a, b| a.min(b));
+        for m in r.wire { if m.at_us < t { t = m.at_us; } }
+        r.now_us = t;
+        let due = r.wire.filter(|m| m.at_us == t);
+        if due.len() > 0 {
+            r.wire = r.wire.filter(|m| m.at_us != t);
+            for m in due {
+                let pk = rb_decode(m.bytes);
+                if pk != null {
+                    if m.k < r.link_last[m.link] { r.reordered += 1; }
+                    r.link_last[m.link] = r.link_last[m.link].max(m.k);
+                    r.delivered += 1;
+                    rb_receive(r.peers[m.to], pk!);
+                }
+            }
+        }
+        for i in 0..n {
+            if r.next_us[i] == t {
+                let p = r.peers[i];
+                let _ = rb_tick(p);
+                for j in 0..n {
+                    if j != i {
+                        let bytes = rb_encode(rb_packet_for(p, j));
+                        p.stats.packets_out += 1;
+                        rb_send(r, i, j, bytes);
+                    }
+                }
+                p.sent += 1;
+                r.next_us[i] = t + r.setup.periods_us[i];
+            }
+        }
+    }
+}
+
+fn rb_run(s: RbSetup) -> RbRun {
+    let r = rb_start(s);
+    rb_run_to(r, s.frames);
+    r
+}
+
+# proof
+
+```
+The oracle runs the arena once, in order, on the true inputs, with no
+network. A run is right when every confirmed hash on every peer
+equals the oracle's hash for that frame.
+```
+fn rb_oracle(s: RbSetup, frames: int) -> [int] {
+    let w = rb_world(s.n, s.world_seed);
+    let out = [];
+    for f in 0..frames {
+        let inputs = for q in 0..s.n collect if f < s.delay { 0 } else { rb_script(q, f, s.input_seed) };
+        w = rb_step(w, inputs);
+        out.push(rb_hash(w));
+    }
+    out
+}
+
+/// The newest frame that every peer confirmed.
+fn rb_common(r: RbRun) -> int { r.peers.fold(r.peers[0].confirmed_frame, |a, p| a.min(p.confirmed_frame)) }
+
+/// Frames where some peer's confirmed hash differs from the oracle.
+fn rb_mismatches(r: RbRun) -> int {
+    let last = rb_common(r);
+    let truth = rb_oracle(r.setup, last + 1);
+    let bad = 0;
+    for p in r.peers {
+        for f in 0..=last {
+            if p.conf_hash[f] != truth[f] { bad += 1; }
+        }
+    }
+    bad
+}
+
+/// True when all peers agree with the oracle on every common
+/// confirmed frame, and no peer saw a desync.
+fn rb_converged(r: RbRun) -> bool {
+    rb_common(r) >= 0 && rb_mismatches(r) == 0 && r.peers.all(|p| p.desync_at < 0)
+}
+
+fn rb_total(r: RbRun, pick: (RbStats) -> int) -> int { r.peers.map(|p| pick(p.stats)).sum() }
+
+# log cost
+
+```
+The price of each path, per hour. A page write is a sealed envelope
+of about 3,400 bytes with its post-quantum signature, and an open page
+flushes at most about 8.3 writes a second (`app/chanroute.lina`).
+Input written to the page at 60 Hz by two players costs about 204 MB
+of log an hour and fills a 256 MB log in about 1.3 hours. Rollback
+input costs 0 bytes of log. On the wire it costs 28 bytes a frame on
+each directed link: about 6 MB an hour for each link, before the
+QUIC and UDP headers.
+```
+const RB_ENVELOPE_BYTES = 3400;
+const RB_FLUSH_HZ = 1000.0 / 120.0;
+const RB_LOG_CAP_BYTES = 268435456;
+const RB_HZ = 60;
+
+/// Log bytes an hour when `writers` players write input to the page
+/// `hz` times a second.
+fn rb_crdt_log_per_hour(writers: int, hz: float) -> float {
+    writers.to_float() * hz.min(RB_FLUSH_HZ) * RB_ENVELOPE_BYTES.to_float() * 3600.0
+}
+
+/// Log bytes an hour for rollback input: none, at any rate.
+// r[impl game.rollback.log-cost]
+fn rb_rollback_log_per_hour(_players: int) -> int { 0 }
+
+/// Wire bytes an hour for rollback input, over every directed link.
+fn rb_wire_per_hour(players: int) -> int { players * (players - 1) * RB_PACKET_BYTES * RB_HZ * 3600 }
+
+/// Hours until the page log is full, at `per_hour` bytes an hour.
+fn rb_hours_to_cap(per_hour: float) -> float {
+    if per_hour <= 0.0 { -1.0 } else { RB_LOG_CAP_BYTES.to_float() / per_hour }
+}
+
+let rb_crdt_2p = rb_crdt_log_per_hour(2, 60.0);
+check rb_crdt_2p ≈ 204000000.0
+check rb_hours_to_cap(rb_crdt_2p) > 1.3
+check rb_hours_to_cap(rb_crdt_2p) < 1.35
+check rb_rollback_log_per_hour(4) == 0
+check rb_hours_to_cap(rb_rollback_log_per_hour(2).to_float()) == -1.0
+check rb_wire_per_hour(2) == 12096000
+check rb_wire_per_hour(4) == 72576000
