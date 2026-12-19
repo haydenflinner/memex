@@ -1,0 +1,430 @@
+/// tools/memex-rbe/cutoff.lina — Level-1 semantic digest & dependency extractor.
+///
+/// Implements Buck2/Bazel-style early-cutoff input fingerprinting for `.lina`
+/// and `.memex` sources alongside raw SHA-256 digests for arbitrary host files.
+/// Comments (`//`, nested `/* */`) and non-semantic whitespace outside literals
+/// are stripped before hashing, so formatting or comment-only edits preserve
+/// the semantic digest and produce zero downstream invalidations.
+///
+/// Optional Capillary bridge: when a host `lina` binary supports
+/// `check --stats --files`, callers can layer structural/type-level digests on
+/// top of this fast cross-platform token canonicalizer.
+
+use std::crypto;
+
+/// Result of fingerprinting one input file.
+struct FileFingerprint {
+    path: str,
+    raw_sha256: str,
+    semantic_sha256: str,
+    mode: str,
+    bytes: int,
+}
+
+fn is_ws(ch: str) -> bool {
+    ch == " " || ch == "\t" || ch == "\r" || ch == "\n"
+}
+
+fn is_ident_start(ch: str) -> bool {
+    let b = ch.trim();
+    if b == "" { return false; }
+    (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch == "_"
+}
+
+fn is_ident_cont(ch: str) -> bool {
+    is_ident_start(ch) || (ch >= "0" && ch <= "9")
+}
+
+/// Normalize a path like `a/b/../c/./d` into `a/c/d` with forward slashes.
+fn rbe_norm_path(path: str) -> str {
+    let slash = path.replace("\\", "/");
+    let abs = slash.starts_with("/");
+    let out: [str] = [];
+    for seg in slash.split("/") {
+        if seg == "" || seg == "." { continue; }
+        if seg == ".." {
+            if out.len() > 0 && out[out.len() - 1] != ".." {
+                out.pop();
+            } else if !abs {
+                out.push("..");
+            }
+            continue;
+        }
+        out.push(seg);
+    }
+    let joined = out.join("/");
+    if abs { "/" + joined } else { joined }
+}
+
+fn rbe_dirname(path: str) -> str {
+    let norm = rbe_norm_path(path);
+    let parts = norm.split("/");
+    if parts.len() <= 1 { return ""; }
+    let kept = parts.slice(0, parts.len() - 1).join("/");
+    if kept == "" && norm.starts_with("/") { "/" } else { kept }
+}
+
+fn rbe_join(base: str, rel: str) -> str @scans {
+    if rel.starts_with("/") { return rbe_norm_path(rel); }
+    if base == "" { return rbe_norm_path(rel); }
+    rbe_norm_path(base + "/" + rel)
+}
+
+/// Lex-aware canonical tokenizer for Lina source.
+/// Strips `//` line comments, nested `/* */` block comments, and non-semantic
+/// whitespace while preserving string/char literals, escapes, identifiers,
+/// numbers, and multi-character operators verbatim.
+fn lina_canonical_tokens(src: str) -> [str] {
+    let cs = src.chars();
+    let n = cs.len();
+    let out: [str] = [];
+    let i = 0;
+
+    while i < n {
+        let ch = cs[i];
+
+        // Skip whitespace outside literals.
+        if is_ws(ch) {
+            i += 1;
+            continue;
+        }
+
+        // Line comment: // ... \n
+        if ch == "/" && i + 1 < n && cs[i + 1] == "/" {
+            i += 2;
+            while i < n && cs[i] != "\n" {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment (supports nesting): /* ... */
+        if ch == "/" && i + 1 < n && cs[i + 1] == "*" {
+            let depth = 1;
+            i += 2;
+            while i < n && depth > 0 {
+                if cs[i] == "/" && i + 1 < n && cs[i + 1] == "*" {
+                    depth += 1;
+                    i += 2;
+                } else if cs[i] == "*" && i + 1 < n && cs[i + 1] == "/" {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Prefixed string literal: f"...", t"...", r"...", b"...", re"..."
+        if is_ident_start(ch) {
+            let start = i;
+            let j = i + 1;
+            while j < n && is_ident_cont(cs[j]) {
+                j += 1;
+            }
+            let word = cs.slice(start, j).join("");
+            if j < n && cs[j] == "\"" && (word == "f" || word == "t" || word == "r" || word == "b" || word == "re") {
+                let buf: [str] = [word, "\""];
+                j += 1;
+                while j < n {
+                    let sc = cs[j];
+                    buf.push(sc);
+                    if sc == "\\" && j + 1 < n {
+                        j += 1;
+                        buf.push(cs[j]);
+                        j += 1;
+                        continue;
+                    }
+                    if sc == "\"" {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                out.push(buf.join(""));
+                i = j;
+                continue;
+            }
+            out.push(word);
+            i = j;
+            continue;
+        }
+
+        // Plain string literal: "..."
+        if ch == "\"" {
+            let buf: [str] = ["\""];
+            i += 1;
+            while i < n {
+                let sc = cs[i];
+                buf.push(sc);
+                if sc == "\\" && i + 1 < n {
+                    i += 1;
+                    buf.push(cs[i]);
+                    i += 1;
+                    continue;
+                }
+                if sc == "\"" {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(buf.join(""));
+            continue;
+        }
+
+        // Char literal: 'x' or '\n'
+        if ch == "'" {
+            let buf: [str] = ["'"];
+            i += 1;
+            while i < n {
+                let sc = cs[i];
+                buf.push(sc);
+                if sc == "\\" && i + 1 < n {
+                    i += 1;
+                    buf.push(cs[i]);
+                    i += 1;
+                    continue;
+                }
+                if sc == "'" {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(buf.join(""));
+            continue;
+        }
+
+        // Number literal (keep digits, underscores, dots if followed by digit, unit suffix letters).
+        if ch >= "0" && ch <= "9" {
+            let start = i;
+            i += 1;
+            while i < n {
+                let nc = cs[i];
+                if (nc >= "0" && nc <= "9") || nc == "_" || is_ident_start(nc) {
+                    i += 1;
+                } else if nc == "." && i + 1 < n && cs[i + 1] >= "0" && cs[i + 1] <= "9" {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push(cs.slice(start, i).join(""));
+            continue;
+        }
+
+        // Multi-character operators / punctuation.
+        if i + 1 < n {
+            let two = ch + cs[i + 1];
+            if two == "==" || two == "!=" || two == "<=" || two == ">=" ||
+               two == "&&" || two == "||" || two == "->" || two == "=>" ||
+               two == "::" || two == ".." || two == "+=" || two == "-=" ||
+               two == "*=" || two == "/=" || two == "??" || two == "~/" {
+                if i + 2 < n && two == ".." && cs[i + 2] == "=" {
+                    out.push("..=");
+                    i += 3;
+                } else {
+                    out.push(two);
+                    i += 2;
+                }
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
+/// Extract ` ```lina ` and ` ```data ` card contents from a `.memex` page.
+/// Prose outside fences is excluded so prose-only edits cut off cleanly.
+fn extract_memex_cards(src: str) -> ([str], [str]) {
+    let lina_cards: [str] = [];
+    let data_cards: [str] = [];
+    let lines = src.lines();
+    let mode = "";
+    let cur: [str] = [];
+
+    for raw in lines {
+        let trimmed = raw.trim();
+        if mode == "" {
+            if trimmed == "```lina" {
+                mode = "lina";
+                cur = [];
+            } else if trimmed == "```data" {
+                mode = "data";
+                cur = [];
+            }
+        } else {
+            if trimmed == "```" {
+                if mode == "lina" {
+                    lina_cards.push(cur.join("\n"));
+                } else {
+                    data_cards.push(cur.join("\n"));
+                }
+                mode = "";
+                cur = [];
+            } else {
+                cur.push(raw);
+            }
+        }
+    }
+    (lina_cards, data_cards)
+}
+
+/// Compute raw SHA-256 and semantics-preserving digest for a source file.
+fn fingerprint_source(path: str, raw: str) -> FileFingerprint {
+    let raw_hash = crypto::sha256(raw);
+    let byte_len = raw.len();
+    if path.ends_with(".lina") {
+        let toks = lina_canonical_tokens(raw);
+        let sem_hash = crypto::sha256("lina-tokens-v1\n" + toks.join("\0"));
+        return FileFingerprint {
+            path,
+            raw_sha256 = raw_hash,
+            semantic_sha256 = sem_hash,
+            mode = "lina-tokens",
+            bytes = byte_len,
+        };
+    }
+    if path.ends_with(".memex") {
+        let (lina_cards, data_cards) = extract_memex_cards(raw);
+        let code_parts: [str] = [];
+        for card in lina_cards {
+            code_parts.push(lina_canonical_tokens(card).join("\0"));
+        }
+        let data_parts: [str] = [];
+        for dc in data_cards {
+            let clean_rows: [str] = [];
+            for row in dc.lines() {
+                let r = row.trim();
+                if r != "" { clean_rows.push(r); }
+            }
+            data_parts.push(clean_rows.join("\n"));
+        }
+        let payload = "memex-cards-v1\nCODE\n" + code_parts.join("\n---\n") + "\nDATA\n" + data_parts.join("\n---\n");
+        let sem_hash = crypto::sha256(payload);
+        return FileFingerprint {
+            path,
+            raw_sha256 = raw_hash,
+            semantic_sha256 = sem_hash,
+            mode = "memex-cards",
+            bytes = byte_len,
+        };
+    }
+    FileFingerprint {
+        path,
+        raw_sha256 = raw_hash,
+        semantic_sha256 = raw_hash,
+        mode = "raw",
+        bytes = byte_len,
+    }
+}
+
+/// Extract quoted local `use "..."` module specifiers from Lina source text.
+/// Ignores `use std::...;` and host module imports without quotes.
+fn extract_use_specs_from_lina(src: str) -> [str] {
+    let out: [str] = [];
+    for raw in src.lines() {
+        let line = raw.trim();
+        if !line.starts_with("use ") { continue; }
+        let rest = line[4..].trim();
+        if !rest.starts_with("\"") { continue; }
+        match rest[1..].split_once("\"") {
+            null => {},
+            pair => {
+                let spec = pair!.0;
+                if spec != "" && !out.contains(spec) {
+                    out.push(spec);
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Extract quoted local `use "..."` specifiers from a `.lina` or `.memex` file.
+fn extract_use_specs(path: str, src: str) -> [str] {
+    if path.ends_with(".memex") {
+        let (lina_cards, _) = extract_memex_cards(src);
+        let out: [str] = [];
+        for card in lina_cards {
+            for spec in extract_use_specs_from_lina(card) {
+                if !out.contains(spec) {
+                    out.push(spec);
+                }
+            }
+        }
+        return out;
+    }
+    extract_use_specs_from_lina(src)
+}
+
+/// Resolve a quoted `use` specifier relative to `from_file`.
+/// Returns candidate repo-relative paths (`.lina` and `.memex` variants).
+fn candidate_use_paths(from_file: str, spec: str) -> [str] @scans {
+    let base = rbe_dirname(from_file);
+    let raw = rbe_join(base, spec);
+    if raw.ends_with(".lina") || raw.ends_with(".memex") {
+        return [raw];
+    }
+    [raw + ".lina", raw + ".memex"]
+}
+
+// ── Inline self-checks ────────────────────────────────────────────────────
+
+check rbe_norm_path("a/b/../c/./d") == "a/c/d"
+check rbe_norm_path("./tools/memex-rbe/demo/core.lina") == "tools/memex-rbe/demo/core.lina"
+check rbe_dirname("tools/memex-rbe/demo/core.lina") == "tools/memex-rbe/demo"
+check rbe_join("tools/memex-rbe/demo", "./core") == "tools/memex-rbe/demo/core"
+
+check {
+    let a = fingerprint_source("core.lina", "fn add(x: int, y: int) -> int { x + y }\n");
+    let b = fingerprint_source("core.lina", "// header comment\n\nfn add(x: int,  y: int) -> int {\n    /* nested /* comment */ ok */\n    x + y // inline\n}\n\n");
+    a.raw_sha256 != b.raw_sha256 && a.semantic_sha256 == b.semantic_sha256 && a.mode == "lina-tokens"
+}
+
+check {
+    let a = fingerprint_source("core.lina", "fn add(x: int, y: int) -> int { x + y }");
+    let b = fingerprint_source("core.lina", "fn add(x: int, y: int) -> int { x + y + 1 }");
+    a.semantic_sha256 != b.semantic_sha256
+}
+
+check {
+    // Strings containing comment-like text or whitespace MUST stay significant.
+    let a = fingerprint_source("msg.lina", "let s = \"hello // world\";");
+    let b = fingerprint_source("msg.lina", "let s = \"hello /* world */\";");
+    let c = fingerprint_source("msg.lina", "let s = \"hello  // world\";");
+    a.semantic_sha256 != b.semantic_sha256 && a.semantic_sha256 != c.semantic_sha256
+}
+
+check {
+    // Escaped quotes inside strings must not terminate literal early.
+    let a = fingerprint_source("esc.lina", "let s = \"a\\\" // b\"; // trailing");
+    let b = fingerprint_source("esc.lina", "let s = \"a\\\" // b\";");
+    a.semantic_sha256 == b.semantic_sha256
+}
+
+check {
+    let a = fingerprint_source("doc.memex", "= Title\n\nSome prose.\n\n```lina\nlet x = 1\n```\n");
+    let b = fingerprint_source("doc.memex", "= Better Title\n\nDifferent prose!\n\n```lina\n// comment\nlet x = 1\n```\n");
+    let c = fingerprint_source("doc.memex", "= Title\n\n```lina\nlet x = 2\n```\n");
+    a.raw_sha256 != b.raw_sha256 && a.semantic_sha256 == b.semantic_sha256 && a.semantic_sha256 != c.semantic_sha256
+}
+
+check {
+    let a = fingerprint_source("data.txt", "hello world\n");
+    let b = fingerprint_source("data.txt", "hello  world\n");
+    a.mode == "raw" && a.semantic_sha256 == a.raw_sha256 && a.semantic_sha256 != b.semantic_sha256
+}
+
+check extract_use_specs("a/test.lina", "use std::fs;\nuse \"./core\";\n  use \"../shared/kit\" as k;\n") == ["./core", "../shared/kit"]
+check candidate_use_paths("tools/memex-rbe/demo/test.lina", "./core") == ["tools/memex-rbe/demo/core.lina", "tools/memex-rbe/demo/core.memex"]
+check {
+    let page = "= Demo\n\n```lina\nuse \"./kit\";\nlet v = 1\n```\n";
+    extract_use_specs("pages/demo.memex", page) == ["./kit"]
+}

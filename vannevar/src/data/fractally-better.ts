@@ -1,5 +1,6 @@
-// The 12 facets for the diamond and /foundations, and the numbers for the
-// 3.5M-game chess GPU benchmark. The same file is in vannevar/ and site/.
+// The 12 facets for the diamond and /foundations, the numbers for the
+// 3.5M-game chess GPU benchmark, and the 1M-entity ECS vs. Rust Bevy
+// benchmark numbers.
 
 export type ClusterId = 'language' | 'data-speed' | 'studio-sync' | 'proof-class';
 
@@ -397,5 +398,107 @@ export const DRAKE_BENCHMARK_ROWS: DrakeBenchmarkRow[] = [
     vsDuckDbParquet: '21.9×',
     vsDuckDbRam: '7.68×',
     highlight: true,
+  },
+];
+
+export interface EcsLogBar {
+  mode: string;
+  labelTop: string;
+  labelBottom: string;
+  ms: number;
+  display: string;
+  eps: string;
+  vsFastest: string;
+  group: 'cpu' | 'bevy' | 'fused' | 'lina' | 'lina-hero';
+}
+
+export const ECS_BENCH_SPEC = {
+  machine: 'Apple M3 Max (14 CPU cores, 30 GPU cores, 36 GB unified memory, Metal 4)',
+  entities: '1,000,000',
+  frames: '300',
+  systems: 'gravity, integrate, bounce (f32)',
+  mask: 'every 10th entity tagged Frozen (ecs_mask)',
+  command:
+    'cargo run --release --features bevy,metal-air -- --entities 1000000 --frames 300 --modes oop,soa_systems,soa_fused,soa_fused_mt,bevy,bevy_par,wgpu,metal_air,dxil',
+  commandDir: 'host/shokado-cluster/ecs-bench',
+  checksum: '624272812.368',
+  maxDiff: '0',
+  bevyDelta: '2.0e-6',
+  vmLanes: 16,
+  wgpuLowerMs: '1.248 ms',
+  wgpuUploadMs: '2.491 ms',
+  wgpuBytes: '2,180 B WGSL',
+  airLowerMs: '1.902 ms',
+  airBytes: '2,733 B AIR blob',
+  airSlots: '0..5',
+  dxilLowerMs: '0.876 ms',
+  dxilBytes: '3,036 B DXIL blob',
+  vsOop: '27.2×',
+  vsBevy1T: '27.1×',
+  vsBevy14T: '6.6×',
+  vsFused14T: '4.2×',
+  vsWgpu: '1.8×',
+};
+
+export const ECS_LOG_BARS: EcsLogBar[] = [
+  {
+    mode: 'oop',
+    labelTop: 'OOP CPU',
+    labelBottom: '1 thread',
+    ms: 1.974,
+    display: '1.9740 ms',
+    eps: '506.6M/s',
+    vsFastest: '27.2×',
+    group: 'cpu',
+  },
+  {
+    mode: 'bevy',
+    labelTop: 'Rust Bevy',
+    labelBottom: 'bevy_ecs 0.19.1 · 1T',
+    ms: 1.9691,
+    display: '1.9691 ms',
+    eps: '507.8M/s',
+    vsFastest: '27.1×',
+    group: 'bevy',
+  },
+  {
+    mode: 'bevy_par',
+    labelTop: 'Rust Bevy',
+    labelBottom: 'par_iter_mut · 14T',
+    ms: 0.4833,
+    display: '0.4833 ms',
+    eps: '2.07B/s',
+    vsFastest: '6.6×',
+    group: 'bevy',
+  },
+  {
+    mode: 'soa_fused_mt',
+    labelTop: 'Fused SoA',
+    labelBottom: 'CPU · 14T',
+    ms: 0.3079,
+    display: '0.3079 ms',
+    eps: '3.25B/s',
+    vsFastest: '4.2×',
+    group: 'fused',
+  },
+  {
+    mode: 'wgpu',
+    labelTop: 'Lina WGSL',
+    labelBottom: 'wgpu Metal',
+    ms: 0.1337,
+    display: '0.1337 ms',
+    eps: '7.48B/s',
+    vsFastest: '1.8×',
+    group: 'lina',
+  },
+  {
+    mode: 'metal_air',
+    labelTop: 'Lina Metal',
+    labelBottom: 'Native AIR',
+    ms: 0.0727,
+    display: '0.0727 ms',
+    eps: '13.75B/s',
+    vsFastest: '1.0×',
+    group: 'lina-hero',
   },
 ];

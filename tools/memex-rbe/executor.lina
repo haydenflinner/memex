@@ -1,0 +1,359 @@
+/// tools/memex-rbe/executor.lina — Pluggable `Executor` abstraction for
+/// local and remote multi-OS content-addressed action execution.
+///
+/// Implemented transports:
+///   - `local`:     isolated temp dir on the coordinator machine
+///   - `ssh` posix: minimal CAS tar.gz streamed over SSH stdin into
+///                  `/tmp/memex-rbe-<run>-<slug>` with automatic trap cleanup
+///   - `ssh` win-gitbash: minimal CAS tar.gz streamed over SSH stdin to Git Bash
+///                        into `$TEMP/memex-rbe-<run>-<slug>` with trap cleanup
+///
+/// Extension seams (not yet wired):
+///   - `iroh-cas`:  peer-to-peer CAS blob transfer via `host/store` + `deps/iroh`
+///   - `agentsd`:   Keycard-gated remote action execution via `memex-agentsd`
+
+use "./cas";
+use "./graph";
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ExitStatus;
+use std::process::SpawnOpts;
+use std::time;
+
+const MARK_OS = "__MEMEX_RBE_OS__:";
+const MARK_HOST = "__MEMEX_RBE_HOST__:";
+const MARK_RC = "__MEMEX_RBE_RC__:";
+const MARK_OUT_START = "__MEMEX_RBE_OUT_START__";
+const MARK_OUT_END = "__MEMEX_RBE_OUT_END__";
+const MARK_ERR_START = "__MEMEX_RBE_ERR_START__";
+const MARK_ERR_END = "__MEMEX_RBE_ERR_END__";
+const MARK_FILE = "__MEMEX_RBE_FILE__:";
+
+struct ExecutorRequest {
+    run_id: str,
+    action_key: str,
+    target_id: str,
+    platform: str,
+    runner: RunnerCfg,
+    action: ActionSpec,
+    bundle_b64: str,
+    cas_files: int,
+    cas_bytes: int,
+}
+
+struct RunningJob {
+    req: ExecutorRequest,
+    child: Child,
+    log_path: str,
+    start_ms: int,
+    failed_spawn: str,
+}
+
+/// POSIX single-quote escaping.
+fn sh_q(s: str) -> str {
+    "'" + s.replace("'", "'\\''") + "'"
+}
+
+fn rbe_slug(s: str) -> str {
+    s.replace("/", "_").replace(":", "_").replace(" ", "_").replace(".", "_")
+}
+
+/// Build the command string that runs inside the isolated `$WORK` directory.
+fn build_action_cmd(action: ActionSpec, lina_bin: str) -> str {
+    let env_prefix = "";
+    for k in action.env.keys().sorted() {
+        env_prefix = env_prefix + f"export {k}={sh_q(action.env[k]!)} && ";
+    }
+    let lina_ref = if lina_bin != "" { sh_q(lina_bin) } else { "lina" };
+    if action.kind == "lina-run" {
+        let arg_str = if action.args.len() > 0 {
+            " -- " + action.args.map(|a| sh_q(a)).join(" ")
+        } else {
+            ""
+        };
+        return env_prefix + f"{lina_ref} run {sh_q(action.entry)}{arg_str}";
+    }
+    if action.kind == "lina-check" {
+        return env_prefix + f"{lina_ref} check {sh_q(action.entry)}";
+    }
+    if action.kind == "cmd" {
+        return env_prefix + f"LINA={lina_ref} {action.cmd}";
+    }
+    "true"
+}
+
+/// Build a self-contained POSIX / Git-Bash script that:
+///  1. Creates a fresh isolated work dir (`trap 'rm -rf "$WORK"' EXIT`)
+///  2. Extracts ONLY the minimal base64 CAS tar.gz bundle into `$WORK`
+///  3. Runs the action, capturing stdout & stderr separately
+///  4. Emits sentinel-framed OS proof, hostname, rc, stdout, stderr, and output files
+fn build_remote_script(req: ExecutorRequest) -> str {
+    let work_name = f"memex-rbe-{rbe_slug(req.run_id)}-{rbe_slug(req.target_id)}-{req.platform}";
+    let work_root = if req.runner.shell == "win-gitbash" {
+        "$(cygpath -u \"${TEMP:-/tmp}\" 2>/dev/null || echo \"${TEMP:-/tmp}\")"
+    } else {
+        "/tmp"
+    };
+    let act_cmd = build_action_cmd(req.action, req.runner.lina);
+    let out_collect = "";
+    for outp in req.action.outputs {
+        let qp = sh_q(outp);
+        out_collect = out_collect +
+            f"if [ -f {qp} ]; then\n" +
+            f"  printf '%s%s:%s\\n' '{MARK_FILE}' {qp} \"$(base64 < {qp} | tr -d '\\r\\n')\"\n" +
+            "fi\n";
+    }
+    let script = [
+        "set -u",
+        f"WORK=\"{work_root}/{work_name}-$$\"",
+        "mkdir -p \"$WORK\" || exit 97",
+        "trap 'rm -rf \"$WORK\"' EXIT",
+        "cd \"$WORK\" || exit 96",
+        "base64 -d <<'__RBE_BUNDLE_EOF__' | tar -xzf - -C \"$WORK\"",
+        req.bundle_b64,
+        "__RBE_BUNDLE_EOF__",
+        "TAR_RC=$?",
+        "if [ \"$TAR_RC\" -ne 0 ]; then",
+        f"  echo '{MARK_RC}'\"$TAR_RC\"",
+        f"  echo '{MARK_ERR_START}'",
+        "  echo 'failed to extract minimal CAS bundle'",
+        f"  echo '{MARK_ERR_END}'",
+        "  exit \"$TAR_RC\"",
+        "fi",
+        "export RBE_WORK=\"$WORK\"",
+        f"export RBE_PLATFORM={sh_q(req.platform)}",
+        f"export RBE_TARGET={sh_q(req.target_id)}",
+        f"( {act_cmd} ) > \"$WORK/.rbe_stdout\" 2> \"$WORK/.rbe_stderr\"",
+        "ACT_RC=$?",
+        f"echo '{MARK_OS}'\"$(uname -srm 2>/dev/null | tr -d '\\r')\"",
+        f"echo '{MARK_HOST}'\"$(hostname 2>/dev/null | tr -d '\\r')\"",
+        f"echo '{MARK_RC}'\"$ACT_RC\"",
+        f"echo '{MARK_OUT_START}'",
+        "cat \"$WORK/.rbe_stdout\" 2>/dev/null || true",
+        f"echo '{MARK_OUT_END}'",
+        f"echo '{MARK_ERR_START}'",
+        "cat \"$WORK/.rbe_stderr\" 2>/dev/null || true",
+        f"echo '{MARK_ERR_END}'",
+        out_collect,
+        "exit 0",
+    ].join("\n") + "\n";
+    script
+}
+
+/// Spawn one action asynchronously so multi-platform waves run in parallel.
+fn spawn_action(req: ExecutorRequest, log_path: str) -> RunningJob {
+    let start_ms = time::now_ms();
+    let script = build_remote_script(req);
+    let failed = "";
+
+    let child = if req.runner.transport == "local" {
+        let c = process::spawn(
+            "sh",
+            ["-c", f"exec bash -s > {sh_q(log_path)} 2>&1"],
+            SpawnOpts::new().stdin("pipe").detached(true),
+        ) absolve |e| { failed = f"{e}"; Child { id = -1 } };
+        if failed == "" {
+            c.write_stdin(script) absolve |e| { failed = f"{e}"; };
+            c.close_stdin();
+        }
+        c
+    } else if req.runner.transport == "ssh" {
+        let ssh_cmd = if req.runner.shell == "win-gitbash" {
+            f"exec ssh -o BatchMode=yes -o ConnectTimeout=10 {sh_q(req.runner.host)} '\"C:\\Program Files\\Git\\bin\\bash.exe\" -s' > {sh_q(log_path)} 2>&1"
+        } else {
+            f"exec ssh -o BatchMode=yes -o ConnectTimeout=10 {sh_q(req.runner.host)} 'bash -s' > {sh_q(log_path)} 2>&1"
+        };
+        let c = process::spawn(
+            "sh",
+            ["-c", ssh_cmd],
+            SpawnOpts::new().stdin("pipe").detached(true),
+        ) absolve |e| { failed = f"{e}"; Child { id = -1 } };
+        if failed == "" {
+            c.write_stdin(script) absolve |e| { failed = f"{e}"; };
+            c.close_stdin();
+        }
+        c
+    } else if req.runner.transport == "iroh-cas" {
+        failed = "iroh-cas transport seam is declared but not yet wired (use local or ssh)";
+        Child { id = -1 }
+    } else if req.runner.transport == "agentsd" {
+        failed = "agentsd transport seam is declared but not yet wired (use local or ssh)";
+        Child { id = -1 }
+    } else {
+        failed = f"unknown executor transport: {req.runner.transport}";
+        Child { id = -1 }
+    };
+
+    RunningJob { req, child, log_path, start_ms, failed_spawn = failed }
+}
+
+/// Extract sentinel-framed result from a finished job's log output.
+fn parse_sentinel_output(raw: str, req: ExecutorRequest, duration_ms: int, cache_dir: str) -> ActionResult {
+    let os_info = "";
+    let host_info = "";
+    let rc = -1;
+    let out_lines: [str] = [];
+    let err_lines: [str] = [];
+    let output_digests: {str} = dict::new();
+    let mode = "";
+
+    for raw_line in raw.lines() {
+        let line = if raw_line.ends_with("\r") { raw_line.slice(0, raw_line.len() - 1) } else { raw_line };
+        if mode == "" {
+            if line.starts_with(MARK_OS) {
+                os_info = line[MARK_OS.len()..];
+            } else if line.starts_with(MARK_HOST) {
+                host_info = line[MARK_HOST.len()..];
+            } else if line.starts_with(MARK_RC) {
+                let nstr = line[MARK_RC.len()..].trim();
+                rc = (parse::from_json(nstr) absolve |_| Value::Null).int_or(-1);
+            } else if line == MARK_OUT_START {
+                mode = "out";
+            } else if line == MARK_ERR_START {
+                mode = "err";
+            } else if line.starts_with(MARK_FILE) {
+                let rest = line[MARK_FILE.len()..];
+                match rest.split_once(":") {
+                    null => {},
+                    pair => {
+                        let rel = pair!.0;
+                        let b64 = pair!.1;
+                        let decoded = bytes::from_base64(b64) absolve |_| bytes::zeros(0);
+                        let digest = crypto::sha256_bytes(decoded);
+                        if cache_dir != "" {
+                            let _ = cas_put_bytes(cache_dir, decoded) absolve |_| ("", 0);
+                        }
+                        output_digests[rel] = digest;
+                    },
+                }
+            }
+        } else if mode == "out" {
+            if line == MARK_OUT_END {
+                mode = "";
+            } else {
+                out_lines.push(line);
+            }
+        } else if mode == "err" {
+            if line == MARK_ERR_END {
+                mode = "";
+            } else {
+                err_lines.push(line);
+            }
+        }
+    }
+
+    let full_os = if os_info != "" && host_info != "" {
+        f"{os_info} ({host_info})"
+    } else if os_info != "" {
+        os_info
+    } else {
+        "unknown"
+    };
+
+    ActionResult {
+        schema = AC_SCHEMA,
+        action_key = req.action_key,
+        target_id = req.target_id,
+        platform = req.platform,
+        exit_code = rc,
+        stdout = out_lines.join("\n") + if out_lines.len() > 0 { "\n" } else { "" },
+        stderr = err_lines.join("\n") + if err_lines.len() > 0 { "\n" } else { "" },
+        duration_ms,
+        runner_id = req.runner.id,
+        os_info = full_os,
+        output_digests,
+        output_summary_digest = compute_output_summary_digest(output_digests),
+        timestamp_ms = time::now_ms(),
+        cas_files = req.cas_files,
+        cas_bytes = req.cas_bytes,
+    }
+}
+
+/// Wait for a spawned job and parse its structured `ActionResult`.
+fn wait_job(job: RunningJob, cache_dir: str) -> ActionResult {
+    if job.failed_spawn != "" {
+        return ActionResult {
+            schema = AC_SCHEMA,
+            action_key = job.req.action_key,
+            target_id = job.req.target_id,
+            platform = job.req.platform,
+            exit_code = 127,
+            stdout = "",
+            stderr = job.failed_spawn,
+            duration_ms = time::now_ms() - job.start_ms,
+            runner_id = job.req.runner.id,
+            os_info = "spawn-error",
+            output_digests = dict::new(),
+            output_summary_digest = "",
+            timestamp_ms = time::now_ms(),
+            cas_files = job.req.cas_files,
+            cas_bytes = job.req.cas_bytes,
+        };
+    }
+    let _st = job.child.wait() absolve |_| ExitStatus { code = null, signal = null };
+    let dur = time::now_ms() - job.start_ms;
+    let raw = fs::read(job.log_path) absolve |_| "";
+    fs::remove(job.log_path) absolve |_why| {};
+    parse_sentinel_output(raw, job.req, dur, cache_dir)
+}
+
+/// Probe a runner's `lina --version` for ActionKey `tool_digest`.
+fn probe_tool_digest(runner: RunnerCfg) -> str {
+    let lina_ref = if runner.lina != "" { sh_q(runner.lina) } else { "lina" };
+    let out = if runner.transport == "local" {
+        process::run("sh", ["-c", f"{lina_ref} --version 2>/dev/null || echo unknown"]) absolve |_| "unknown"
+    } else if runner.transport == "ssh" {
+        if runner.shell == "win-gitbash" {
+            process::run("sh", ["-c", f"ssh -o BatchMode=yes -o ConnectTimeout=8 {sh_q(runner.host)} '\"C:\\Program Files\\Git\\bin\\bash.exe\" -lc \"{runner.lina} --version\"' 2>/dev/null || echo unknown"]) absolve |_| "unknown"
+        } else {
+            process::run("sh", ["-c", f"ssh -o BatchMode=yes -o ConnectTimeout=8 {sh_q(runner.host)} '{lina_ref} --version' 2>/dev/null || echo unknown"]) absolve |_| "unknown"
+        }
+    } else {
+        "unknown"
+    };
+    let clean = out.trim().replace("\r", "");
+    // Keep only the first line starting with lina or fallback to last non-empty line.
+    let ver = "unknown";
+    for ln in clean.lines() {
+        let t = ln.trim();
+        if t.starts_with("lina") {
+            ver = t;
+            break;
+        }
+        if t != "" && !t.starts_with("**") {
+            ver = t;
+        }
+    }
+    crypto::sha256(f"tool-v1|{runner.platform}|{ver}")
+}
+
+// ── Inline self-checks ────────────────────────────────────────────────────
+
+check sh_q("it's ok") == "'it'\\''s ok'"
+check rbe_slug("foo/bar:baz") == "foo_bar_baz"
+check build_action_cmd(ActionSpec { kind = "lina-run", entry = "a/t.lina", args = ["--flag"], cmd = "", env = dict::new(), outputs = [] }, "/bin/lina") == "'/bin/lina' run 'a/t.lina' -- '--flag'"
+check {
+    let req = ExecutorRequest {
+        run_id = "r1", action_key = "ak1", target_id = "t1", platform = "linux",
+        runner = RunnerCfg { id = "lin", platform = "linux", transport = "ssh", shell = "posix", host = "u@h", lina = "/bin/lina", slots = 1, tags = [] },
+        action = ActionSpec { kind = "lina-run", entry = "t1.lina", args = [], cmd = "", env = dict::new(), outputs = [] },
+        bundle_b64 = "H4sI", cas_files = 2, cas_bytes = 123,
+    };
+    let raw = [
+        "__MEMEX_RBE_OS__:Linux 6.18 x86_64",
+        "__MEMEX_RBE_HOST__:runner-host",
+        "__MEMEX_RBE_RC__:0",
+        "__MEMEX_RBE_OUT_START__",
+        "PASS ok",
+        "__MEMEX_RBE_OUT_END__",
+        "__MEMEX_RBE_ERR_START__",
+        "__MEMEX_RBE_ERR_END__",
+    ].join("\n") + "\n";
+    let res = parse_sentinel_output(raw, req, 88, "");
+    res.exit_code == 0 && res.os_info == "Linux 6.18 x86_64 (runner-host)" && res.stdout == "PASS ok\n" && res.duration_ms == 88
+}
