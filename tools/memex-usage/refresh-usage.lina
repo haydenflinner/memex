@@ -181,6 +181,260 @@ fn agy_bucket_to_val(b: AgyBucket) -> Value {
     Value::Object(m)
 }
 
+fn nonneg_int(v: Value) -> int {
+    let n = v.int_or(0);
+    if n < 0 { 0 } else { n }
+}
+
+fn agy_bucket_from_val(v: Value) -> AgyBucket? {
+    if v.as_dict() == null { return null; }
+    let calls = nonneg_int(v.get("calls"));
+    let uncached_in = nonneg_int(v.get("uncached_in"));
+    let cached_in = nonneg_int(v.get("cached_in"));
+    let output = nonneg_int(v.get("output"));
+    let thinking = nonneg_int(v.get("thinking"));
+    let response_out = nonneg_int(v.get("response_out"));
+    let subagent_calls = nonneg_int(v.get("subagent_calls"));
+    let total_in = uncached_in + cached_in;
+    let total_tokens = total_in + output;
+    if calls == 0 && total_tokens == 0 { return null; }
+    AgyBucket {
+        calls = calls,
+        uncached_in = uncached_in,
+        cached_in = cached_in,
+        total_in = total_in,
+        output = output,
+        thinking = thinking,
+        response_out = response_out,
+        total_tokens = total_tokens,
+        subagent_calls = subagent_calls,
+    }
+}
+
+fn agy_bucket_eq(a: AgyBucket, b: AgyBucket) -> bool {
+    a.calls == b.calls
+        && a.uncached_in == b.uncached_in
+        && a.cached_in == b.cached_in
+        && a.total_in == b.total_in
+        && a.output == b.output
+        && a.thinking == b.thinking
+        && a.response_out == b.response_out
+        && a.total_tokens == b.total_tokens
+        && a.subagent_calls == b.subagent_calls
+}
+
+/// Whole-bucket max so accounting invariants (`total_in == uncached_in + cached_in`,
+/// `total_tokens == total_in + output`) stay intact across merged snapshots.
+fn agy_bucket_beats(cand: AgyBucket, base: AgyBucket) -> bool {
+    if cand.total_tokens != base.total_tokens { return cand.total_tokens > base.total_tokens; }
+    if cand.calls != base.calls { return cand.calls > base.calls; }
+    cand.output > base.output
+}
+
+fn agy_bucket_max(live: AgyBucket, archived: AgyBucket) -> AgyBucket {
+    if agy_bucket_beats(archived, live) { archived } else { live }
+}
+
+fn is_ascii_digit_str(s: str) -> bool {
+    if s == "" { return false; }
+    let i = 0;
+    while i < s.len() {
+        let ch = s.slice(i, i + 1);
+        if ch < "0" || ch > "9" { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn is_iso_day_key(s: str) -> bool {
+    s.len() == 10
+        && s.slice(4, 5) == "-"
+        && s.slice(7, 8) == "-"
+        && is_ascii_digit_str(s.slice(0, 4))
+        && is_ascii_digit_str(s.slice(5, 7))
+        && is_ascii_digit_str(s.slice(8, 10))
+}
+
+fn resolve_agy_cache_path(override_opt: str?) -> Path {
+    let cli_val = override_opt ?? "";
+    if cli_val != "" { return Path::new(cli_val); }
+    let env_val = sys::env("MEMEX_USAGE_AGY_CACHE") ?? "";
+    if env_val != "" { return Path::new(env_val); }
+    get_cache_dir() / "antigravity_daily_cache_v1.json"
+}
+
+fn parse_agy_daily_archive(v: Value) -> {AgyBucket} {
+    let out: {AgyBucket} = dict::new();
+    if v.as_dict() == null { return out; }
+    if v.get("version").int_or(0) != 1 { return out; }
+    if let cd? = v.get("closed_days").as_dict() {
+        for day in cd.keys().sorted() {
+            if !is_iso_day_key(day) { continue; }
+            if let b? = agy_bucket_from_val(cd[day]!) {
+                out[day] = b;
+            }
+        }
+    }
+    out
+}
+
+fn encode_agy_daily_archive(closed_days: {AgyBucket}) -> Value {
+    let cdm: {Value} = dict::new();
+    for day in closed_days.keys().sorted() {
+        let b = closed_days[day]!;
+        if !is_iso_day_key(day) { continue; }
+        if b.calls == 0 && b.total_tokens == 0 { continue; }
+        cdm[day] = agy_bucket_to_val(b);
+    }
+    let root: {Value} = dict::new();
+    root["version"] = Value::Number(1.0);
+    root["closed_days"] = Value::Object(cdm);
+    Value::Object(root)
+}
+
+fn load_agy_daily_archive(path: Path) -> {AgyBucket} {
+    parse_agy_daily_archive(load_json_cache(path))
+}
+
+fn save_agy_daily_archive(path: Path, closed_days: {AgyBucket}) {
+    save_json_cache(path, encode_agy_daily_archive(closed_days));
+}
+
+/// Merge live scanned Antigravity daily totals with archived closed-day totals.
+///
+/// Rules:
+/// - Closed days (`day < as_of_date`): pick the whole winning bucket via
+///   `agy_bucket_max(live, archived)` so pruned SQLite/vscdb files never erase or
+///   shrink history, while a fuller live rescan can still upgrade a partial day.
+/// - Today (`day == as_of_date`): always use the live scanned total (never serve
+///   stale archived values and never freeze today into the closed-day archive).
+/// - Future days (`day > as_of_date`): live only, never archived as closed.
+fn merge_agy_daily_archive(
+    live_by_day: {AgyBucket},
+    archived_by_day: {AgyBucket},
+    as_of_date: str,
+) -> ({AgyBucket}, {AgyBucket}, int) {
+    let all_days: {bool} = dict::new();
+    for d in live_by_day.keys() { all_days[d] = true; }
+    for d in archived_by_day.keys() { all_days[d] = true; }
+
+    let merged: {AgyBucket} = dict::new();
+    let next_archive: {AgyBucket} = dict::new();
+    let restored = 0;
+
+    for day in all_days.keys().sorted() {
+        let has_live = day in live_by_day;
+        let has_arch = day in archived_by_day;
+        let live_b = if has_live { live_by_day[day]! } else { empty_agy_bucket() };
+        let arch_b = if has_arch { archived_by_day[day]! } else { empty_agy_bucket() };
+
+        if day < as_of_date {
+            let pick_arch = has_arch && (!has_live || agy_bucket_beats(arch_b, live_b));
+            let winner = if pick_arch { arch_b } else { live_b };
+            if winner.calls > 0 || winner.total_tokens > 0 {
+                merged[day] = winner;
+                if is_iso_day_key(day) {
+                    next_archive[day] = winner;
+                }
+                if pick_arch { restored += 1; }
+            }
+        } else {
+            // Today (and any future date relative to as_of_date): live only, never archived.
+            if has_live && (live_b.calls > 0 || live_b.total_tokens > 0) {
+                merged[day] = live_b;
+            }
+        }
+    }
+    (merged, next_archive, restored)
+}
+
+// Inline unit checks for Antigravity closed-day archival invariants.
+check {
+    // (a) Closed days survive when their source DB disappears; higher archive beats pruned partial live.
+    let live: {AgyBucket} = dict::new();
+    let arch: {AgyBucket} = dict::new();
+    let pruned_day = AgyBucket { calls = 12, uncached_in = 1000, cached_in = 4000, total_in = 5000, output = 500, thinking = 200, response_out = 300, total_tokens = 5500, subagent_calls = 3 };
+    let partial_old = AgyBucket { calls = 2, uncached_in = 100, cached_in = 200, total_in = 300, output = 50, thinking = 20, response_out = 30, total_tokens = 350, subagent_calls = 0 };
+    let fuller_arch = AgyBucket { calls = 5, uncached_in = 400, cached_in = 600, total_in = 1000, output = 100, thinking = 40, response_out = 60, total_tokens = 1100, subagent_calls = 1 };
+    let fuller_live = AgyBucket { calls = 8, uncached_in = 800, cached_in = 1200, total_in = 2000, output = 200, thinking = 90, response_out = 110, total_tokens = 2200, subagent_calls = 2 };
+    let old_upgrade = AgyBucket { calls = 3, uncached_in = 200, cached_in = 300, total_in = 500, output = 60, thinking = 20, response_out = 40, total_tokens = 560, subagent_calls = 0 };
+    arch["2026-12-16"] = pruned_day;
+    live["2026-12-17"] = partial_old;
+    arch["2026-12-17"] = fuller_arch;
+    live["2026-12-18"] = fuller_live;
+    arch["2026-12-18"] = old_upgrade;
+    let (merged, next_arch, restored) = merge_agy_daily_archive(live, arch, "2026-12-19");
+    restored == 2
+        && agy_bucket_eq(merged["2026-12-16"]!, pruned_day)
+        && agy_bucket_eq(merged["2026-12-17"]!, fuller_arch)
+        && agy_bucket_eq(merged["2026-12-18"]!, fuller_live)
+        && agy_bucket_eq(next_arch["2026-12-16"]!, pruned_day)
+        && agy_bucket_eq(next_arch["2026-12-17"]!, fuller_arch)
+        && agy_bucket_eq(next_arch["2026-12-18"]!, fuller_live)
+}
+
+check {
+    // (b) Live today always wins (even if smaller than stale archived today) and is never archived.
+    let live: {AgyBucket} = dict::new();
+    let arch: {AgyBucket} = dict::new();
+    let live_today = AgyBucket { calls = 4, uncached_in = 200, cached_in = 300, total_in = 500, output = 100, thinking = 40, response_out = 60, total_tokens = 600, subagent_calls = 0 };
+    let stale_today = AgyBucket { calls = 99, uncached_in = 9000, cached_in = 9000, total_in = 18000, output = 900, thinking = 300, response_out = 600, total_tokens = 18900, subagent_calls = 0 };
+    let live_future = AgyBucket { calls = 1, uncached_in = 10, cached_in = 20, total_in = 30, output = 5, thinking = 2, response_out = 3, total_tokens = 35, subagent_calls = 0 };
+    live["2026-12-19"] = live_today;
+    arch["2026-12-19"] = stale_today;
+    live["2026-12-20"] = live_future;
+    let (merged, next_arch, restored) = merge_agy_daily_archive(live, arch, "2026-12-19");
+    restored == 0
+        && agy_bucket_eq(merged["2026-12-19"]!, live_today)
+        && agy_bucket_eq(merged["2026-12-20"]!, live_future)
+        && !("2026-12-19" in next_arch)
+        && !("2026-12-20" in next_arch)
+}
+
+check {
+    // (b2) Absent live today does not resurrect stale archived today.
+    let live: {AgyBucket} = dict::new();
+    let arch: {AgyBucket} = dict::new();
+    arch["2026-12-19"] = AgyBucket { calls = 5, uncached_in = 100, cached_in = 100, total_in = 200, output = 20, thinking = 10, response_out = 10, total_tokens = 220, subagent_calls = 0 };
+    let (merged, next_arch, restored) = merge_agy_daily_archive(live, arch, "2026-12-19");
+    restored == 0 && !("2026-12-19" in merged) && !("2026-12-19" in next_arch)
+}
+
+check {
+    // (c) Malformed, wrong-version, bad-key, and negative-count cache payloads degrade gracefully.
+    let v_null = parse_agy_daily_archive(Value::Null);
+    let v_bad_ver = parse_agy_daily_archive(parse::from_json("{\"version\":99,\"closed_days\":{\"2026-12-18\":{\"calls\":1,\"uncached_in\":10,\"cached_in\":0,\"output\":5}}}")!);
+    let v_bad_cd = parse_agy_daily_archive(parse::from_json("{\"version\":1,\"closed_days\":\"not-an-object\"}")!);
+    let v_mixed = parse_agy_daily_archive(parse::from_json("{\"version\":1,\"closed_days\":{\"bad-date\":{\"calls\":1,\"uncached_in\":10,\"cached_in\":0,\"output\":5},\"2026-12-17\":\"oops\",\"2026-12-18\":{\"calls\":2,\"uncached_in\":-5,\"cached_in\":100,\"output\":25,\"thinking\":10,\"response_out\":15}}}")!);
+    let good = v_mixed["2026-12-18"]!;
+    v_null.keys().len() == 0
+        && v_bad_ver.keys().len() == 0
+        && v_bad_cd.keys().len() == 0
+        && v_mixed.keys().len() == 1
+        && good.calls == 2
+        && good.uncached_in == 0
+        && good.cached_in == 100
+        && good.total_in == 100
+        && good.total_tokens == 125
+        && good.cached_in <= good.total_in
+}
+
+check {
+    // (d) JSON archive encodes and decodes identically across round-trip.
+    let src: {AgyBucket} = dict::new();
+    let d1 = AgyBucket { calls = 10, uncached_in = 1234, cached_in = 5678, total_in = 6912, output = 456, thinking = 123, response_out = 333, total_tokens = 7368, subagent_calls = 2 };
+    let d2 = AgyBucket { calls = 3, uncached_in = 99, cached_in = 0, total_in = 99, output = 11, thinking = 0, response_out = 11, total_tokens = 110, subagent_calls = 0 };
+    src["2026-12-18"] = d2;
+    src["2026-12-17"] = d1;
+    let json1 = parse::to_json(encode_agy_daily_archive(src))!;
+    let decoded = parse_agy_daily_archive(parse::from_json(json1)!);
+    let json2 = parse::to_json(encode_agy_daily_archive(decoded))!;
+    decoded.keys().len() == 2
+        && agy_bucket_eq(decoded["2026-12-17"]!, d1)
+        && agy_bucket_eq(decoded["2026-12-18"]!, d2)
+        && json1 == json2
+}
+
 struct AgyRootSummary {
     root_cascade_id: str,
     title: str,
@@ -834,6 +1088,8 @@ fn load_orca_sessions() -> OrcaLoad {
 struct AgyResult {
     db_files_scanned: int,
     unique_calls: int,
+    closed_days_cached: int,
+    archived_days_restored: int,
     first_ts: str,
     last_ts: str,
     totals: AgyBucket,
@@ -848,25 +1104,37 @@ struct AgyResult {
     top_conversations: [AgyRootSummary],
 }
 
-fn analyze_antigravity(native_to_orca: {OrcaSession}, tz_name: str) -> AgyResult {
+fn analyze_antigravity(
+    native_to_orca: {OrcaSession},
+    tz_name: str,
+    as_of_date: str,
+    cache_path_opt: str?,
+    sources_opt: [(str, [Path])]?,
+) -> AgyResult {
     let home = home_dir();
-    let app_dbs = (home / ".gemini" / "antigravity" / "conversations").glob("*.db") absolve |_| [];
-    let cli_dbs = (home / ".gemini" / "antigravity-cli" / "conversations").glob("*.db") absolve |_| [];
-    let orca_dbs = (home / "Library" / "Application Support" / "orca" / "agy-sessions").glob("*/conversations/*.db") absolve |_| [];
-    let sources: [(str, [Path])] = [
-        ("antigravity-app", app_dbs),
-        ("antigravity-cli", cli_dbs),
-        ("orca-agy", orca_dbs),
-    ];
+    let sources: [(str, [Path])] = if let custom? = sources_opt {
+        custom
+    } else {
+        let app_dbs = (home / ".gemini" / "antigravity" / "conversations").glob("*.db") absolve |_| [];
+        let cli_dbs = (home / ".gemini" / "antigravity-cli" / "conversations").glob("*.db") absolve |_| [];
+        let orca_dbs = (home / "Library" / "Application Support" / "orca" / "agy-sessions").glob("*/conversations/*.db") absolve |_| [];
+        [
+            ("antigravity-app", app_dbs),
+            ("antigravity-cli", cli_dbs),
+            ("orca-agy", orca_dbs),
+        ]
+    };
 
     let summary_titles: {str} = dict::new();
     let sum_dbs: [Path] = [];
-    let p_s1 = home / ".gemini" / "antigravity" / "conversation_summaries.db";
-    if p_s1.exists() { sum_dbs.push(p_s1); }
-    let p_s2 = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db";
-    if p_s2.exists() { sum_dbs.push(p_s2); }
-    let orca_sums = (home / "Library" / "Application Support" / "orca" / "agy-sessions").glob("*/conversation_summaries.db") absolve |_| [];
-    for s in orca_sums { sum_dbs.push(s); }
+    if sources_opt == null {
+        let p_s1 = home / ".gemini" / "antigravity" / "conversation_summaries.db";
+        if p_s1.exists() { sum_dbs.push(p_s1); }
+        let p_s2 = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db";
+        if p_s2.exists() { sum_dbs.push(p_s2); }
+        let orca_sums = (home / "Library" / "Application Support" / "orca" / "agy-sessions").glob("*/conversation_summaries.db") absolve |_| [];
+        for s in orca_sums { sum_dbs.push(s); }
+    }
 
     for sdb in sum_dbs {
         let db = Sqlite::open(sdb) absolve |_| Sqlite { id = -1 };
@@ -1085,9 +1353,20 @@ fn analyze_antigravity(native_to_orca: {OrcaSession}, tz_name: str) -> AgyResult
         });
     }
 
+    // Always read and preserve the closed-day archive (analogous to Claude's stats-cache.json)
+    // so pruned Antigravity DB files never erase historical daily totals, even on --no-cache runs.
+    let agy_cache_path = resolve_agy_cache_path(cache_path_opt);
+    let archived_days = load_agy_daily_archive(agy_cache_path);
+    let (merged_by_day, next_archive, archived_days_restored) = merge_agy_daily_archive(by_day, archived_days, as_of_date);
+    if next_archive.keys().len() > 0 {
+        save_agy_daily_archive(agy_cache_path, next_archive);
+    }
+
     AgyResult {
         db_files_scanned = db_files_scanned,
         unique_calls = seen_requests.keys().len(),
+        closed_days_cached = next_archive.keys().len(),
+        archived_days_restored = archived_days_restored,
         first_ts = if min_ts >= 0 { ts_to_local_iso(min_ts.to_float(), tz_name) } else { "" },
         last_ts = if max_ts >= 0 { ts_to_local_iso(max_ts.to_float(), tz_name) } else { "" },
         totals = totals,
@@ -1098,7 +1377,7 @@ fn analyze_antigravity(native_to_orca: {OrcaSession}, tz_name: str) -> AgyResult
         by_source = by_source,
         by_source_order = by_source_order,
         by_hour = by_hour,
-        by_day = by_day,
+        by_day = merged_by_day,
         top_conversations = top_convs,
     }
 }
@@ -1577,12 +1856,13 @@ fn analyze_devin_full_history(
     if max_rid >= scan_start_rid && max_rid > 0 {
         rows_scanned = max_rid - scan_start_rid + 1;
         // Chunked row_id scan keeps memory flat even on 19 GB DBs, extracting only tiny $.metadata in SQLite.
+        // Hoist SQL compilation out of the chunk loop; bound `?` placeholders take (cur_lo, cur_hi) per pass.
+        let chunk_sql = node_chunk(scan_start_rid, max_rid).sql;
         let chunk_sz = 25000;
         let cur_lo = scan_start_rid;
         while cur_lo <= max_rid {
             let cur_hi = (cur_lo + chunk_sz - 1).min(max_rid);
-            let chunk = node_chunk(cur_lo,cur_hi);
-            let mrows = db.query(chunk.sql,(cur_lo,cur_hi)) absolve |_| [];
+            let mrows = db.query(chunk_sql, (cur_lo, cur_hi)) absolve |_| [];
 
             for mr in mrows {
                 let md_raw = mr["md_json"]!.str_or("");
@@ -2330,6 +2610,8 @@ fn build_snapshot_json(
     let am: {Value} = dict::new();
     am["db_files_scanned"] = Value::Number(agy.db_files_scanned.to_float());
     am["unique_calls"] = Value::Number(agy.unique_calls.to_float());
+    am["closed_days_cached"] = Value::Number(agy.closed_days_cached.to_float());
+    am["archived_days_restored"] = Value::Number(agy.archived_days_restored.to_float());
     am["first_ts"] = Value::String(agy.first_ts);
     am["last_ts"] = Value::String(agy.last_ts);
     am["totals"] = agy_bucket_to_val(agy.totals);
@@ -2589,7 +2871,8 @@ fn run_self_tests() {
         sessions_active_today_by_provider = dict::new(), aggregates = Value::Object(dict::new()),
     };
     let fake_agy = AgyResult {
-        db_files_scanned = 0, unique_calls = 0, first_ts = "", last_ts = "",
+        db_files_scanned = 0, unique_calls = 0, closed_days_cached = 0, archived_days_restored = 0,
+        first_ts = "", last_ts = "",
         totals = empty_agy_bucket(), totals_in_orca = empty_agy_bucket(), totals_outside_orca = empty_agy_bucket(),
         by_model = dict::new(), by_model_order = [], by_source = dict::new(), by_source_order = [],
         by_hour = dict::new(), by_day = dict::new(),
@@ -2621,7 +2904,40 @@ fn run_self_tests() {
     let (patched, names) = patch_lit_data_blocks(sample_lit, patch_blocks);
     assert_true(names == ["usage_meta", "daily_history"] && patched.contains("a,2") && patched.contains("\"2026-12-08,42\"") && patched.contains("let x = 1;"), "lit patcher");
 
-    print("refresh-usage.lina: 7/7 self-tests ok");
+    // 8. Antigravity closed-day archive file round-trip, missing/malformed fallback, and DB deletion survival
+    let agy_td = Path::mkdtemp("memex-usage-agy-test-")!;
+    let agy_cache_p = agy_td / "agy_daily_cache.json";
+    // Missing cache degrades gracefully
+    assert_true(load_agy_daily_archive(agy_cache_p).keys().len() == 0, "agy missing cache empty");
+    // Malformed JSON degrades gracefully
+    agy_cache_p.write_text("{not valid json!!!")!;
+    assert_true(load_agy_daily_archive(agy_cache_p).keys().len() == 0, "agy malformed json empty");
+    // Remove and test real save -> load round-trip + closed day survives empty live scan
+    let _ = agy_cache_p.remove() absolve |_| ();
+    let empty_live: {AgyBucket} = dict::new();
+    let seed_arch: {AgyBucket} = dict::new();
+    let saved_day = AgyBucket { calls = 7, uncached_in = 500, cached_in = 1500, total_in = 2000, output = 250, thinking = 100, response_out = 150, total_tokens = 2250, subagent_calls = 1 };
+    seed_arch["2026-12-18"] = saved_day;
+    save_agy_daily_archive(agy_cache_p, seed_arch);
+    let reloaded = load_agy_daily_archive(agy_cache_p);
+    assert_true(reloaded.keys().len() == 1 && agy_bucket_eq(reloaded["2026-12-18"]!, saved_day), "agy cache file round-trip");
+    // Simulate all source DBs deleted on 2026-12-19: closed day 2026-12-18 survives via analyze_antigravity
+    let agy_after_prune = analyze_antigravity(empty_n2o, tz_ny, "2026-12-19", agy_cache_p.to_string(), []);
+    assert_true(agy_after_prune.db_files_scanned == 0, "agy pruned scan zero files");
+    assert_true(agy_after_prune.closed_days_cached == 1 && agy_after_prune.archived_days_restored == 1, "agy closed day restored");
+    assert_true(agy_bucket_eq(agy_after_prune.by_day["2026-12-18"]!, saved_day), "agy closed day preserved");
+    assert_true(!("2026-12-19" in agy_after_prune.by_day), "agy empty today absent");
+    // Verify file content still equals encoded form identically
+    let disk_txt1 = agy_cache_p.read_text()!;
+    let disk_re = parse_agy_daily_archive(parse::from_json(disk_txt1)!);
+    let disk_txt2 = parse::to_json(encode_agy_daily_archive(disk_re))!;
+    assert_true(disk_txt1 == disk_txt2, "agy disk json round-trip identical");
+    // Verify empty live + no cache works gracefully when day is live today
+    let (m_live, na_live, rest_live) = merge_agy_daily_archive(empty_live, reloaded, "2026-12-18");
+    assert_true(rest_live == 0 && !("2026-12-18" in m_live) && na_live.keys().len() == 0, "agy today never uses stale archive");
+    let _ = agy_td.remove() absolve |_| ();
+
+    print("refresh-usage.lina: 8/8 self-tests ok");
 }
 
 // ------------------------------------------------------------------ CLI main
@@ -2646,6 +2962,7 @@ fn main() {
         cli::list_opt("extra-repo", "", "Another repo to scan (repeatable)"),
         cli::opt("git-ref", "", "origin/master", "Git ref for churn"),
         cli::opt("lit", "", "", "Page to write (default host/web/lessons/agent-token-usage.memex)"),
+        cli::opt("agy-cache", "", "", "Antigravity closed-day archive cache JSON path (default $MEMEX_USAGE_AGY_CACHE or cache dir)"),
         cli::opt("json-out", "", "", "Also write the JSON here"),
     ]), args);
     let days_cap = cl.int("days");
@@ -2658,6 +2975,7 @@ fn main() {
     let no_cache = cl.bool("no-cache");
     let include_private = cl.bool("include-private");
     let lit_arg = cl.maybe("lit") ?? default_lit.to_string();
+    let agy_cache_arg = cl.maybe("agy-cache");
     let do_write = cl.bool("write");
     let do_json = cl.bool("json");
     let json_out = cl.str("json-out");
@@ -2688,7 +3006,7 @@ fn main() {
 
     let orca_load = load_orca_sessions();
     let t1 = time::now_ms() / 1000.0;
-    let agy = analyze_antigravity(orca_load.native_to_orca, tz_name);
+    let agy = analyze_antigravity(orca_load.native_to_orca, tz_name, as_of_date, agy_cache_arg, null);
     let t2 = time::now_ms() / 1000.0;
     let claude = analyze_claude(orca_load.native_to_orca, as_of_date, window_7d, tz_name, use_cache);
     let t3 = time::now_ms() / 1000.0;
@@ -2799,7 +3117,7 @@ fn main() {
 
     let tot_sec = t5 - t0;
     print(f"Nina Usage Refresh ({history_start}..{as_of_date}, {history_days.len()}d, tz={tz_name}) in {tot_sec.format(2)}s [orca {(t1 - t0).format(2)}s · agy {(t2 - t1).format(2)}s · claude {(t3 - t2).format(2)}s · devin {(t4 - t3).format(2)}s · git {(t5 - t4).format(2)}s]");
-    print(f"  Antigravity: {fmt_commas(agy.unique_calls)} calls · {(agy.totals.total_tokens.to_float() / 1000000000.0).format(3)}B tot · {(agy.totals.output.to_float() / 1000000.0).format(2)}M out");
+    print(f"  Antigravity: {fmt_commas(agy.unique_calls)} calls · {(agy.totals.total_tokens.to_float() / 1000000000.0).format(3)}B tot · {(agy.totals.output.to_float() / 1000000.0).format(2)}M out (closed days cached: {agy.closed_days_cached}, restored: {agy.archived_days_restored})");
     print(f"  Claude:      {fmt_commas(claude.totals_all.calls)} calls (all) · {(claude.totals_all.total_tokens.to_float() / 1000000000.0).format(3)}B tot · {(claude.totals_all.output.to_float() / 1000000.0).format(2)}M out · archive {claude.archive.len()}d (cache hits: {claude.cache_hits}/{claude.files_scanned})");
     print(f"  Devin:       {fmt_commas(devin.totals_all.calls)} calls (all nodes) · {(devin.totals_all.total_tokens.to_float() / 1000000000.0).format(3)}B tot · {(devin.totals_all.output.to_float() / 1000000.0).format(2)}M out (closed days cached: {devin.closed_days_cached}, live rows: {fmt_commas(devin.rows_scanned_live)})");
     let tot_add = 0;

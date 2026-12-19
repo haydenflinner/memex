@@ -30,7 +30,7 @@
             </li>
         {/each}
         <li class="here">
-            <h1 class="rbtitle" aria-current="page" title={props.current}>{props.current}</h1>
+            <h1 class="rbtitle db-title-static" aria-current="page" title={props.current}>{props.current}</h1>
         </li>
     </ol>
 </nav>
@@ -38,6 +38,8 @@
 <style>
     .crumbs {
         min-width: 0;
+        flex: 1 1 auto;
+        overflow: hidden;
     }
     ol {
         display: flex;

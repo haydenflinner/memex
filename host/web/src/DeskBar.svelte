@@ -4,7 +4,7 @@
     // Top-left: Vannevar Home mark + Inline editable Page Title + Shelf pill + Saved status.
     // Top-right: Desk switcher + Read | Annotate | Edit segmented pill + Share/QR + Settings.
     // Chips that do not apply to the open page stay away (sprite lens, sharing layers).
-    // r[impl app.mode.three] r[impl app.chrome.contextual]
+    // r[impl app.mode.three] r[impl app.chrome.contextual] r[impl app.chrome.breadcrumbs]
     import { APP_NAME } from './brand.ts';
     import { app } from './app/state/app.svelte';
     import { ui } from './app/state/ui.svelte';
@@ -21,6 +21,7 @@
     import { enterPresent } from './app/presentmode';
     import { doUndo, doRedo } from './app/undo';
     import QuickdialDock from './QuickdialDock.gen.svelte';
+    import Breadcrumbs from './Breadcrumbs.svelte';
     import AnnoLayers from './AnnoLayers.svelte';
     import Plan9Desk from './Plan9Desk.gen.svelte';
     import SpriteLensOverlay from './SpriteLensOverlay.gen.svelte';
@@ -72,7 +73,9 @@
         {/if}
 
         <div class="db-identity">
-            {#if m.canEdit && !ui.editLocked}
+            {#if ui.readMode}
+                <Breadcrumbs current={m.titleValue} narrow={m.compactBar} />
+            {:else if m.canEdit && !ui.editLocked}
                 <input
                     class="db-title"
                     type="text"
