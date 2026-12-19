@@ -13,7 +13,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     lina-src = {
-      url = "github:haydenflinner/lina/052dce031fd0f3c0f6c1d35bed29ad413be21ebe";
+      url = "github:haydenflinner/lina/c71836fbe6b99c46a8b61c546caa0c7d49979364";
       flake = false;
     };
     polars-src = {
@@ -108,8 +108,13 @@
               pkgs.cmake
               pkgs.python3
               pkgs.sccache
+              # ctags and ast-grep serve Rust, TypeScript and Typst only.
+              # Lina symbols and structure come from the compiler:
+              # `tools/memex meta` (lina iface, lina meta query, lina meta
+              # lint). The tree-sitter CLI built only the old Lina grammar
+              # and is not in the shell. lina-cpp links its C++ parser as a
+              # crate (arborium-tree-sitter) and needs no CLI.
               pkgs.universal-ctags
-              pkgs.tree-sitter
               pkgs.ast-grep
               pkgs.gzip
               pkgs.brotli # wasm-guard --dist decodes .br assets

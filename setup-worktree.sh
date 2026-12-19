@@ -223,13 +223,15 @@ fi
 
 # -- 5. ctags symbol index ----------------------------------------------------
 
-# ./.ctags.d holds optlib langdefs for Mimas (.lina/.lina) and Typst
-# (.typ/.memex, including #r("id") requirement ids and #gl/#term vocab);
-# uctags auto-loads them from the worktree root. Runs after submodule
+# ./.ctags.d holds the optlib langdef for Typst (.typ/.memex, including
+# #r("id") requirement ids and #gl/#term vocab); uctags auto-loads it
+# from the worktree root. The index serves Rust, TypeScript and Typst.
+# Lina files are not in it: the compiler answers for them
+# (`tools/memex meta query fns --where name=NAME`). Runs after submodule
 # checkout so --recurse-submodules sees the vendored sources. .json is
 # excluded: its parser tags every key of every package-lock.
 if command -v ctags >/dev/null 2>&1; then
-    git ls-files --recurse-submodules | grep -v '\.json$' |
+    git ls-files --recurse-submodules | grep -v '\.json$' | grep -v '\.lina$' |
         ctags -L - -f tags --extras=+F &&
         echo "tags: $(grep -vc '^!' tags) entries"
 else
@@ -239,19 +241,14 @@ fi
 echo
 git submodule status
 
-# -- 6. tree-sitter-mimas parser ------------------------------------------------
+# -- 6. Lina structure queries --------------------------------------------------
 
-# tools/tree-sitter-lina is a real tree-sitter grammar for Mimas.
-# Building it produces lina.dylib, which sgconfig.yml registers as an
-# ast-grep custom language: `ast-grep --custom-languages allow scan`
-# then runs structural queries over .lina. Parser generation is a
-# grammar-JS compile, seconds, no cargo.
-if command -v tree-sitter >/dev/null 2>&1; then
-    (cd tools/tree-sitter-lina && tree-sitter generate && tree-sitter build) &&
-        echo "tree-sitter-mimas: built lina.dylib"
-else
-    echo "tree-sitter CLI not found — skipping mimas parser (brew install tree-sitter)"
-fi
+# Structural queries over .lina come from the compiler, not from a second
+# grammar: `tools/memex meta tables`, `tools/memex meta query` and
+# `tools/memex meta lint` read the parser and the Capillary session in
+# lina/crates. No step builds a parser here. tools/tree-sitter-lina keeps
+# its grammar source for editors, but setup no longer compiles it and
+# ast-grep no longer loads it.
 
 # -- 7. racer wasm ----------------------------------------------------------------
 
