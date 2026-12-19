@@ -110,7 +110,31 @@ impl DaemonState {
     }
 
     /// Handle a single `human` JSON control-plane RPC request.
+    // r[impl otel.agents-rpc]
     pub fn handle_rpc(&self, req: RpcRequest) -> RpcResponse {
+        let Some(trace_path) = crate::otel::trace_out_path() else {
+            return self.dispatch_rpc(req);
+        };
+        let start_ns = crate::otel::now_unix_ns();
+        let method = req.method.clone();
+        let req_id = req.id.clone();
+        let traceparent = req.traceparent.clone();
+        let resp = self.dispatch_rpc(req);
+        crate::otel::emit_rpc_span_to(
+            &trace_path,
+            traceparent.as_deref(),
+            &method,
+            &req_id,
+            &self.host_id,
+            start_ns,
+            resp.ok,
+            resp.code.as_deref(),
+            resp.error.as_deref(),
+        );
+        resp
+    }
+
+    fn dispatch_rpc(&self, req: RpcRequest) -> RpcResponse {
         if req.protocol != AGENTS_PROTOCOL {
             return RpcResponse::err(
                 req.id,
@@ -677,5 +701,29 @@ mod tests {
         assert_eq!(st.events_after(None, 1).len(), 1);
         assert_eq!(st.events_after(Some("ag-1"), 0).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // r[verify otel.agents-rpc]
+    #[test]
+    fn rpc_request_traceparent_is_optional_and_backward_compatible() {
+        let legacy_json = json!({
+            "id": "r1",
+            "protocol": AGENTS_PROTOCOL,
+            "method": "health",
+        })
+        .to_string();
+        let legacy: RpcRequest = serde_json::from_str(&legacy_json).expect("legacy rpc");
+        assert!(legacy.traceparent.is_none());
+
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let traced_json = json!({
+            "id": "r2",
+            "protocol": AGENTS_PROTOCOL,
+            "method": "health",
+            "traceparent": tp,
+        })
+        .to_string();
+        let traced: RpcRequest = serde_json::from_str(&traced_json).expect("traced rpc");
+        assert_eq!(traced.traceparent.as_deref(), Some(tp));
     }
 }

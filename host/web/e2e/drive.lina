@@ -18,7 +18,10 @@
 /// neither set it reuses the worktree devnet or starts one for the suite.
 
 use "../../../tools/lib/cdp";
+use "../memex/otel-kit";
 use std::Path;
+use std::bytes;
+use std::fs;
 use std::net;
 use std::http;
 use std::http::HttpServer;
@@ -245,6 +248,119 @@ impl Checks {
     }
 }
 
+/// Optional trace recorder activated when `MEMEX_TRACE_OUT` is set.
+/// Silent no-op when `MEMEX_TRACE_OUT` is unset.
+struct E2eTrace {
+    out_path: str,
+    root: TraceContext,
+    root_start_ns: int,
+    next_seq: int,
+    spans: [OtelSpan],
+    failed: bool,
+    closed: bool,
+}
+
+fn e2e_trace_init_from_env(out_path: str, parent_env: str, now_ms: int, label: str) -> E2eTrace? {
+    if out_path == "" { return null; }
+    let parsed_opt = otel_parse_traceparent(parent_env);
+    let root = match parsed_opt {
+        null => otel_new_root_context(now_ms, label),
+        p => otel_child_span(p!, 0, label),
+    };
+    E2eTrace {
+        out_path,
+        root,
+        root_start_ns: now_ms * 1000000,
+        next_seq: 1,
+        spans: [],
+        failed: false,
+        closed: false,
+    }
+}
+
+fn e2e_trace_start(label: str) -> E2eTrace? {
+    let out = (sys::env("MEMEX_TRACE_OUT") ?? "").trim();
+    if out == "" { return null; }
+    let parent_raw = (sys::env("TRACEPARENT") ?? "").trim();
+    e2e_trace_init_from_env(out, parent_raw, time::now_ms(), label)
+}
+
+fn e2e_trace_append_line(path: str, span: OtelSpan) {
+    let p = Path(path);
+    let parent = p.parent();
+    if parent != null {
+        fs::make_dir(parent!.to_string()) absolve |_exists| {};
+    }
+    fs::append_bytes(path, bytes::from_utf8(otel_span_to_jsonl(span) + "\n")) absolve |_| {};
+}
+
+fn e2e_trace_record(t: E2eTrace, op: str, start_ms: int, end_ms: int, status: str, err_msg: str, attrs: [OtelAttr]) -> OtelSpan {
+    let child = otel_child_span(t.root, t.next_seq, op);
+    t.next_seq = t.next_seq + 1;
+    let span = otel_make_span(
+        t.root.trace_id,
+        child.span_id,
+        t.root.span_id,
+        "e2e",
+        op,
+        start_ms * 1000000,
+        end_ms * 1000000,
+        status,
+        err_msg,
+        attrs,
+    );
+    t.spans.push(span);
+    if span.status == "error" { t.failed = true; }
+    span
+}
+
+fn e2e_trace_finish_root(t: E2eTrace, end_ms: int) -> OtelSpan {
+    let status = if t.failed { "error" } else { "ok" };
+    let err_msg = if t.failed { "one or more E2E spans failed" } else { "" };
+    let span = otel_make_span(
+        t.root.trace_id,
+        t.root.span_id,
+        "",
+        "e2e",
+        "suite",
+        t.root_start_ns,
+        end_ms * 1000000,
+        status,
+        err_msg,
+        [],
+    );
+    t.spans.push(span);
+    t.closed = true;
+    span
+}
+
+// r[verify otel.e2e-waterfall]
+check {
+    e2e_trace_init_from_env("", "", 100, "noop") == null
+}
+check {
+    let parent_raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let t_opt = e2e_trace_init_from_env("trace.jsonl", parent_raw, 1000, "suite");
+    match t_opt {
+        null => false,
+        t => {
+            let s1 = e2e_trace_record(t!, "boot", 1000, 1020, "ok", "", []);
+            let s2 = e2e_trace_record(t!, "assert_no_errors", 1020, 1025, "error", "1 page error", []);
+            let root_s = e2e_trace_finish_root(t!, 1025);
+            let wf = otel_waterfall_summary(t!.spans);
+            t!.root.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+                && s1.trace_id == root_s.trace_id
+                && s2.span_id != s1.span_id
+                && s2.parent_span_id == root_s.span_id
+                && t!.failed
+                && wf.contains("[FAIL] e2e::suite")
+                && wf.contains("[OK] e2e::boot")
+                && wf.contains("[FAIL] e2e::assert_no_errors")
+                && wf.contains("error=1 page error")
+        },
+    }
+}
+
 /// One browser tab driving the app.
 struct Drive {
     cdp: Cdp,
@@ -254,25 +370,50 @@ struct Drive {
     /// attached worker is not stopped as idle, so its conditions hold).
     sw: WsConn?,
     sw_id: int,
+    /// Optional W3C/JSONL trace recorder enabled when `MEMEX_TRACE_OUT` is set.
+    trace: E2eTrace?,
 }
 
 impl Drive {
+    /// Current W3C `traceparent` header when tracing is active, else `""`.
+    fn traceparent(self) -> str {
+        match self.trace {
+            null => "",
+            t => otel_format_traceparent(t!.root),
+        }
+    }
+
+    /// Record one child span in `MEMEX_TRACE_OUT` (no-op when tracing is off).
+    fn trace_step(self, op: str, start_ms: int, status: str, err_msg: str, attrs: [OtelAttr]) {
+        match self.trace {
+            null => (),
+            t => {
+                let span = e2e_trace_record(t!, op, start_ms, time::now_ms(), status, err_msg, attrs);
+                e2e_trace_append_line(t!.out_path, span);
+            },
+        }
+    }
+
     /// Starts Chrome and plants the same per-document defaults `drive.js` does.
     fn launch(opts: DriveOpts) -> Drive! {
+        let trace = e2e_trace_start("drive.launch");
         let co = CdpOpts::default();
         co.shell = opts.shell;
         co.headless = opts.headless;
         co.profile = opts.profile;
         co.args = opts.args;
         co.chrome = opts.chrome;
+        let t0 = time::now_ms();
         let c = cdp_launch(co)?;
-        let d = Drive { cdp: c, buttons: 0, sw: null, sw_id: 0 };
+        let d = Drive { cdp: c, buttons: 0, sw: null, sw_id: 0, trace };
         let err = "";
         d.init(opts) absolve |e| { err = f"{e}"; };
         if err != "" {
-            cdp_close(c);
+            d.trace_step("launch.init", t0, "error", err, []);
+            d.close();
             raise t"{err}";
         }
+        d.trace_step("launch.init", t0, "ok", "", []);
         d
     }
 
@@ -298,8 +439,20 @@ impl Drive {
         return;
     }
 
-    /// Quits Chrome and removes its temp profile. Never raises.
+    /// Quits Chrome, flushes any active trace waterfall, and removes its temp profile. Never raises.
     fn close(self) @scans {
+        match self.trace {
+            null => (),
+            t => {
+                if !t!.closed {
+                    let root_span = e2e_trace_finish_root(t!, time::now_ms());
+                    e2e_trace_append_line(t!.out_path, root_span);
+                    if t!.failed {
+                        print(otel_waterfall_summary(t!.spans));
+                    }
+                }
+            },
+        }
         if self.sw != null {
             ws::close(self.sw!) absolve |_| {};
         }
@@ -308,7 +461,14 @@ impl Drive {
 
     /// Navigates to `url` (it does not wait for the app; see `boot`).
     fn open(self, url: str) -> ()! @scans {
-        cdp_navigate(self.cdp, url)?;
+        let t0 = time::now_ms();
+        let err = "";
+        cdp_navigate(self.cdp, url) absolve |e| { err = f"{e}"; };
+        if err != "" {
+            self.trace_step("open", t0, "error", err, [OtelAttr { key = "url", val = url }]);
+            raise t"{err}";
+        }
+        self.trace_step("open", t0, "ok", "", [OtelAttr { key = "url", val = url }]);
         return;
     }
 
@@ -446,6 +606,7 @@ impl Drive {
     /// Navigates to `url` and waits for the app. `nomint` adds `?nomint=1`, so
     /// the dev boot skips the background bundle mint.
     fn boot(self, url: str, nomint: bool, timeout_ms: int) -> ()! @scans {
+        let t0 = time::now_ms();
         let target = url;
         if nomint && !url.contains("nomint") {
             target = url + (if url.contains("?") { "&" } else { "?" }) + "nomint=1";
@@ -454,8 +615,16 @@ impl Drive {
         if paint != "" && !target.contains("paint=") {
             target = target + (if target.contains("?") { "&" } else { "?" }) + "paint=" + paint;
         }
-        self.open(target)?;
-        self.wait_for_app(timeout_ms)?;
+        let err = "";
+        self.open(target) absolve |e| { err = f"{e}"; };
+        if err == "" {
+            self.wait_for_app(timeout_ms) absolve |e| { err = f"{e}"; };
+        }
+        if err != "" {
+            self.trace_step("boot", t0, "error", err, [OtelAttr { key = "url", val = target }]);
+            raise t"{err}";
+        }
+        self.trace_step("boot", t0, "ok", "", [OtelAttr { key = "url", val = target }]);
         return;
     }
 
@@ -472,8 +641,17 @@ impl Drive {
 
     /// Opens a page by name through the app's own path and waits for it.
     fn open_page(self, name: str, timeout_ms: int) -> ()! @scans {
-        cdp_eval(self.cdp, "__lit.openPage(" + js_str(name) + ")")?;
-        self.wait_for_page(name, timeout_ms)?;
+        let t0 = time::now_ms();
+        let err = "";
+        cdp_eval(self.cdp, "__lit.openPage(" + js_str(name) + ")") absolve |e| { err = f"{e}"; Value::Null };
+        if err == "" {
+            self.wait_for_page(name, timeout_ms) absolve |e| { err = f"{e}"; };
+        }
+        if err != "" {
+            self.trace_step("open_page", t0, "error", err, [OtelAttr { key = "page", val = name }]);
+            raise t"{err}";
+        }
+        self.trace_step("open_page", t0, "ok", "", [OtelAttr { key = "page", val = name }]);
         return;
     }
 
@@ -571,7 +749,14 @@ impl Drive {
 
     /// Clicks the first element matching the CSS selector `sel`.
     fn click(self, sel: str) -> ()! @scans {
-        self.click_query("document.querySelector(" + js_str(sel) + ")")?;
+        let t0 = time::now_ms();
+        let err = "";
+        self.click_query("document.querySelector(" + js_str(sel) + ")") absolve |e| { err = f"{e}"; };
+        if err != "" {
+            self.trace_step("click", t0, "error", err, [OtelAttr { key = "selector", val = sel }]);
+            raise t"{err}";
+        }
+        self.trace_step("click", t0, "ok", "", [OtelAttr { key = "selector", val = sel }]);
         return;
     }
 
@@ -1135,12 +1320,16 @@ impl Drive {
 
     /// Raises when any uncaught exception, console.error or Log error arrived.
     fn assert_no_errors(self) -> ()! @scans {
+        let t0 = time::now_ms();
         cdp_pump(self.cdp, 0);
         let errs = self.cdp.console_errors;
         if errs.len() > 0 {
             let head = errs.slice(0, if errs.len() < 5 { errs.len() } else { 5 }).map(|e| cdp_short(e.split("\n")[0], 200)).join("\n  ");
-            raise t"{errs.len()} page error(s):\n  {head}";
+            let msg = f"{errs.len()} page error(s):\n  {head}";
+            self.trace_step("assert_no_errors", t0, "error", msg, []);
+            raise t"{msg}";
         }
+        self.trace_step("assert_no_errors", t0, "ok", "", []);
         return;
     }
 }

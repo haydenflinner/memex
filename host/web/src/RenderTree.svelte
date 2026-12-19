@@ -243,5 +243,9 @@
 
 <style>
     @import "./app/styles/cards-rendertree.css";
+    @import "./app/styles/desks/vault.css";
+    @import "./app/styles/desks/diagram.css";
+    @import "./app/styles/desks/trace-harness.css";
+    @import "./app/styles/desks/bots.css";
     @import "./app/styles/cards-repl.css";
 </style>

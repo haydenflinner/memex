@@ -1,8 +1,23 @@
 /// tools/lib/build-lock.lina: serialize heavy builds under a kernel-held file lock.
 ///
-///     tools/build-lock <cmd...>     run cmd while this process holds the lock
-///     tools/build-lock --try cmd    run cmd if the lock is free, else exit 75 at once
-///     tools/build-lock --status     print "free" or "held by pid <pid> (<cmd>) since <time> ..."
+///     tools/build-lock [--scope <rust|wasm|web|e2e|all>] <cmd...>
+///     tools/build-lock [--scope <...>] --try cmd
+///     tools/build-lock [--scope <...>] --status
+///
+/// SCOPES. Omitting `--scope` preserves the legacy global lock at
+/// $DSA_BUILD_LOCK (default /tmp/dsa-build.lock). Passing `--scope` picks a
+/// scoped lock so disjoint workloads run concurrently alongside each other
+/// while sharing the same memory/disk gates:
+///
+///   rust  -> /tmp/dsa-build-rust.lock
+///   wasm  -> /tmp/dsa-build-wasm.lock
+///   web   -> /tmp/dsa-build-web.lock
+///   e2e   -> /tmp/dsa-build-e2e.lock
+///   all   -> global lock + rust -> wasm -> web -> e2e in canonical order
+///
+/// The strict order global -> rust -> wasm -> web -> e2e prevents deadlock
+/// between legacy callers, single-scope callers, and `--scope all` callers.
+/// DSA_BUILD_SCOPE sets a default scope when `--scope` is omitted.
 ///
 /// `tools/build-lock` is a small shell file that starts this one. Use this
 /// file's functions from a test with `use "build-lock"`; an import runs no
@@ -188,7 +203,7 @@ fn is_build(args: [str]) -> bool {
     if re"[ /]memex spec( (pdf|build|html|png))? $".is_match(s) {
         return true;
     }
-    re"[ /]memex (wasm|verify ([^ ]+ )*(devwasm|typeset-bin|spec-pdf|wasm-(fast|lite(-dev)?|release)|[a-z0-9]+-wasm(-release)?)) ".is_match(s)
+    re"[ /]memex (wasm|web build(-lit)?|verify ([^ ]+ )*(devwasm|typeset-bin|spec-pdf|wasm-(fast|lite(-dev)?|release)|[a-z0-9]+-wasm(-release)?)) ".is_match(s)
 }
 
 const SHORT_HOLD = 300;
@@ -335,6 +350,166 @@ fn paths_for(lock: str) -> Paths {
         qshort = qdir + "/.shortseq",
         qbase = qdir + "/.compilebase",
     }
+}
+
+// ---------------------------------------------------------------- scopes
+
+// r[impl toc.merge-trains.scoped-lock]
+const CANONICAL_SCOPES: [str] = ["rust", "wasm", "web", "e2e"];
+
+/// Normalize a scope token ("rust", "wasm", "web", "e2e", or "all").
+/// Returns "" for an unknown scope.
+fn normalize_scope(raw: str) -> str {
+    let s = raw.trim().to_lower();
+    if s == "all" || CANONICAL_SCOPES.contains(s) { s } else { "" }
+}
+
+/// Sort and deduplicate scopes into fixed canonical lock order:
+/// rust -> wasm -> web -> e2e.
+fn canonical_scope_order(scopes: [str]) -> [str] {
+    let out: [str] = [];
+    for canon in CANONICAL_SCOPES {
+        if scopes.contains(canon) || scopes.contains("all") {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+/// Expand a single normalized scope into the concrete lock scope names to
+/// acquire in canonical order.
+fn expand_scope(scope: str) -> [str] {
+    if scope == "all" {
+        return ["rust", "wasm", "web", "e2e"];
+    }
+    if CANONICAL_SCOPES.contains(scope) {
+        return [scope];
+    }
+    []
+}
+
+/// Derive the scoped lock file path from a base lock path.
+/// For `/tmp/dsa-build.lock` and `"rust"`, returns `/tmp/dsa-build-rust.lock`.
+/// For `/tmp/x/lock` and `"web"`, returns `/tmp/x/lock-web`.
+fn scope_lock_path(base_lock: str, scope: str) -> str {
+    if scope == "" || scope == "all" {
+        return base_lock;
+    }
+    if base_lock.ends_with(".lock") {
+        base_lock.slice(0, base_lock.len() - 5) + "-" + scope + ".lock"
+    } else {
+        base_lock + "-" + scope
+    }
+}
+
+/// True when two lock requests touch at least one shared lock file.
+/// Disjoint single scopes (e.g. "rust" vs "web") do not conflict.
+/// "all" (or "" legacy global) conflicts with every scope.
+fn locks_conflict(base_lock: str, scope_a: str, scope_b: str) -> bool {
+    let a_all = scope_a == "" || scope_a == "all";
+    let b_all = scope_b == "" || scope_b == "all";
+    if a_all || b_all {
+        return true;
+    }
+    let pa = scope_lock_path(base_lock, scope_a);
+    let pb = scope_lock_path(base_lock, scope_b);
+    pa == pb
+}
+
+/// The ordered lock paths to acquire for `scope`.
+/// - "" (omitted/legacy): `[base_lock]`
+/// - single scope: `[scope_lock_path(base_lock, scope)]`
+/// - "all": `[base_lock, rust, wasm, web, e2e]` (global first, then canonical)
+fn lock_paths_for_scope(base_lock: str, scope: str) -> [Paths] {
+    if scope == "" {
+        return [paths_for(base_lock)];
+    }
+    if scope == "all" {
+        let out: [Paths] = [paths_for(base_lock)];
+        for sc in CANONICAL_SCOPES {
+            out.push(paths_for(scope_lock_path(base_lock, sc)));
+        }
+        return out;
+    }
+    [paths_for(scope_lock_path(base_lock, scope))]
+}
+
+/// True when the scopes already held by an ancestor cover `requested`.
+fn scope_covered(held_csv: str, requested: str) -> bool {
+    let held = held_csv.trim();
+    if held == "" {
+        return false;
+    }
+    let parts = held.split(",").map(|x: str| x.trim()).filter(|x: str| x != "");
+    if parts.contains("all") {
+        return true;
+    }
+    if requested == "" || requested == "all" {
+        return false;
+    }
+    parts.contains(requested)
+}
+
+/// Parsed leading CLI flags before the command.
+struct CliFlags {
+    scope: str,
+    status_mode: bool,
+    try_mode: bool,
+    skip: int,
+    error: str,
+}
+
+fn parse_leading_flags(args: [str], env_scope: str) -> CliFlags {
+    let scope = "";
+    let status_mode = false;
+    let try_mode = false;
+    let i = 0;
+    let saw_scope = false;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            i += 1;
+            break;
+        } else if a == "--status" {
+            status_mode = true;
+            i += 1;
+        } else if a == "--try" {
+            try_mode = true;
+            i += 1;
+        } else if a == "--scope" {
+            if i + 1 >= args.len() {
+                return CliFlags { scope = "", status_mode, try_mode, skip = i, error = "build-lock: --scope needs a value (rust|wasm|web|e2e|all)" };
+            }
+            let norm = normalize_scope(args[i + 1]);
+            if norm == "" {
+                return CliFlags { scope = "", status_mode, try_mode, skip = i, error = f"build-lock: unknown scope {args[i + 1]} (expected rust|wasm|web|e2e|all)" };
+            }
+            scope = norm;
+            saw_scope = true;
+            i += 2;
+        } else if a.starts_with("--scope=") {
+            let raw = a.slice(8, a.len());
+            let norm = normalize_scope(raw);
+            if norm == "" {
+                return CliFlags { scope = "", status_mode, try_mode, skip = i, error = f"build-lock: unknown scope {raw} (expected rust|wasm|web|e2e|all)" };
+            }
+            scope = norm;
+            saw_scope = true;
+            i += 1;
+        } else if a.starts_with("-") {
+            return CliFlags { scope = "", status_mode, try_mode, skip = i, error = f"build-lock: unknown flag {a}" };
+        } else {
+            break;
+        }
+    }
+    if !saw_scope && env_scope.trim() != "" {
+        let norm = normalize_scope(env_scope);
+        if norm == "" {
+            return CliFlags { scope = "", status_mode, try_mode, skip = i, error = f"build-lock: unknown DSA_BUILD_SCOPE {env_scope} (expected rust|wasm|web|e2e|all)" };
+        }
+        scope = norm;
+    }
+    CliFlags { scope, status_mode, try_mode, skip = i, error = "" }
 }
 
 fn base_of(path: str) -> str {
@@ -940,10 +1115,23 @@ struct Held {
     marker: str,
     lock: FileLock,
     wrote_meta: bool,
+    scope: str,
+    extra_locks: [FileLock],
 }
 
-/// Undo the holder's state and exit. The lock goes before the ticket: the
-/// next ticket then finds the lock free.
+/// Release any secondary scoped locks held for `--scope all`, in reverse order.
+fn release_extra_locks(locks: [FileLock]) {
+    let i = locks.len() - 1;
+    while i >= 0 {
+        if locks[i].id >= 0 {
+            locks[i].unlock();
+        }
+        i -= 1;
+    }
+}
+
+/// Undo the holder's state and exit. The locks go before the ticket: the
+/// next ticket then finds the locks free.
 fn leave(h: Held, rc: int) {
     if h.wrote_meta {
         drop_file(h.p.meta);
@@ -951,6 +1139,7 @@ fn leave(h: Held, rc: int) {
     if h.marker != "" {
         drop_file(h.marker);
     }
+    release_extra_locks(h.extra_locks);
     if h.lock.id >= 0 {
         h.lock.unlock();
     }
@@ -1033,6 +1222,7 @@ fn run_held(h: Held, cmd_args: [str], try_mode: bool, hold: Hold, wd: str, start
     let env: {str} = dict::new();
     env["DSA_LOCK_INSIDE"] = "1";
     env["DSA_LOCK_HELD_PATH"] = p.lock;
+    env["DSA_LOCK_HELD_SCOPES"] = if h.scope == "" || h.scope == "all" { "all" } else { h.scope };
     env["DSA_LOCK_HOLD"] = hold.text;
     env["DSA_LOCK_TICK"] = hold.tick;
     env["DSA_LOCK_TICKS"] = f"{hold.ticks}";
@@ -1115,7 +1305,7 @@ fn run_inside(cmd_args: [str]) -> int {
 }
 
 fn usage() {
-    sys::eprint("usage: build-lock [--status|--try] <cmd...>");
+    sys::eprint("usage: build-lock [--scope <rust|wasm|web|e2e|all>] [--status|--try] <cmd...>");
     sys::exit(2);
 }
 
@@ -1214,6 +1404,36 @@ check signal_number("SIGTERM") == 15 && signal_number("SIGKILL") == 9 && signal_
 check base_of("/tmp/x/lock") == "lock" && dir_of("/tmp/x/lock") == "/tmp/x" && dir_of("lock") == "." && dir_of("/lock") == "/"
 check paths_for("/tmp/l").meta == "/tmp/l.holder" && paths_for("/tmp/l").qbase == "/tmp/l.queue/.compilebase"
 
+// Scopes, canonical lock ordering, and conflict checks.
+check normalize_scope("RUST") == "rust" && normalize_scope("web") == "web" && normalize_scope("all") == "all" && normalize_scope("bogus") == ""
+check canonical_scope_order(["e2e", "web", "rust", "wasm", "rust"]) == ["rust", "wasm", "web", "e2e"]
+check canonical_scope_order(["all"]) == ["rust", "wasm", "web", "e2e"]
+check expand_scope("all") == ["rust", "wasm", "web", "e2e"] && expand_scope("web") == ["web"] && expand_scope("nope") == []
+check scope_lock_path("/tmp/dsa-build.lock", "rust") == "/tmp/dsa-build-rust.lock"
+check scope_lock_path("/tmp/dsa-build.lock", "wasm") == "/tmp/dsa-build-wasm.lock"
+check scope_lock_path("/tmp/dsa-build.lock", "web") == "/tmp/dsa-build-web.lock"
+check scope_lock_path("/tmp/dsa-build.lock", "e2e") == "/tmp/dsa-build-e2e.lock"
+check scope_lock_path("/tmp/dsa-build.lock", "all") == "/tmp/dsa-build.lock"
+check scope_lock_path("/tmp/test/lock", "web") == "/tmp/test/lock-web"
+check !locks_conflict("/tmp/dsa-build.lock", "rust", "web")
+check !locks_conflict("/tmp/dsa-build.lock", "wasm", "e2e")
+check locks_conflict("/tmp/dsa-build.lock", "rust", "rust")
+check locks_conflict("/tmp/dsa-build.lock", "all", "web")
+check locks_conflict("/tmp/dsa-build.lock", "", "rust")
+check lock_paths_for_scope("/tmp/dsa-build.lock", "all").map(|x: Paths| x.lock) == [
+    "/tmp/dsa-build.lock",
+    "/tmp/dsa-build-rust.lock",
+    "/tmp/dsa-build-wasm.lock",
+    "/tmp/dsa-build-web.lock",
+    "/tmp/dsa-build-e2e.lock",
+]
+check scope_covered("all", "rust") && scope_covered("rust", "rust") && !scope_covered("rust", "web") && !scope_covered("web", "all")
+check parse_leading_flags(["--scope", "web", "--try", "npm", "test"], "").scope == "web"
+check parse_leading_flags(["--scope=rust", "cargo", "build"], "").scope == "rust"
+check parse_leading_flags(["--scope=bad", "true"], "").error.contains("unknown scope bad")
+check parse_leading_flags(["true"], "e2e").scope == "e2e"
+check parse_leading_flags(["--scope", "web", "true"], "rust").scope == "web"
+
 // ---------------------------------------------------------------- main
 
 fn main() @scans {
@@ -1227,8 +1447,34 @@ fn main() @scans {
     if args[0] == "--watchdog" {
         watchdog(args);
     }
-    let p = paths_for(sys::env("DSA_BUILD_LOCK") ?? "/tmp/dsa-build.lock");
-    if args[0] == "--status" {
+    let base_lock = sys::env("DSA_BUILD_LOCK") ?? "/tmp/dsa-build.lock";
+    let flags = parse_leading_flags(args, sys::env("DSA_BUILD_SCOPE") ?? "");
+    if flags.error != "" {
+        sys::eprint(flags.error);
+        sys::exit(2);
+    }
+    let scope = flags.scope;
+    let target_paths = lock_paths_for_scope(base_lock, scope);
+    let p = target_paths[0];
+    if flags.status_mode {
+        if scope == "all" {
+            let busy = false;
+            for sp in target_paths {
+                sweep_stale(sp);
+                if !sweep_legacy(sp) {
+                    sys::exit(1);
+                }
+                let line = holder_line(sp);
+                if line != "" {
+                    busy = true;
+                    print(f"{base_of(sp.lock)}: {line}");
+                }
+            }
+            if !busy {
+                print("free");
+            }
+            sys::exit(0);
+        }
         sweep_stale(p);
         if !sweep_legacy(p) {
             sys::exit(1);
@@ -1237,15 +1483,10 @@ fn main() @scans {
         print(if line == "" { "free" } else { line });
         sys::exit(0);
     }
-    let try_mode = args[0] == "--try";
-    let skip = if try_mode || args[0] == "--" { 1 } else { 0 };
-    if skip == 0 && args[0].starts_with("-") {
-        sys::eprint(f"build-lock: unknown flag {args[0]}");
-        sys::exit(2);
-    }
+    let try_mode = flags.try_mode;
     let cmd_args: [str] = [];
     for i in args.len() {
-        if i >= skip {
+        if i >= flags.skip {
             cmd_args.push(args[i]);
         }
     }
@@ -1254,9 +1495,14 @@ fn main() @scans {
     }
     sys::trap_signals(["SIGINT", "SIGTERM", "SIGHUP"]) absolve |_why| {};
 
-    // Re-entry: an ancestor holds the same lock path for the whole subtree.
+    // Re-entry: an ancestor holds this exact lock path or a superset scope.
     let held_path = sys::env("DSA_LOCK_HELD_PATH") ?? "";
-    if (sys::env("DSA_LOCK_INSIDE") ?? "") == "1" && (held_path == "" || held_path == p.lock) {
+    let held_scopes = sys::env("DSA_LOCK_HELD_SCOPES") ?? "";
+    let inside = (sys::env("DSA_LOCK_INSIDE") ?? "") == "1";
+    let covered_by_path = scope == "" && (held_path == "" || held_path == p.lock);
+    let covered_by_scope = scope != "" && scope_covered(held_scopes, scope);
+    let legacy_held_all = inside && held_path == base_lock && held_scopes == "";
+    if inside && (covered_by_path || covered_by_scope || legacy_held_all) {
         sys::exit(run_inside(cmd_args));
     }
 
@@ -1267,13 +1513,15 @@ fn main() @scans {
     let wd = fs::realpath(".") absolve |_| ".";
     let started = now_s();
 
-    sweep_stale(p);
-    if !sweep_legacy(p) {
-        sys::exit(1);
+    for sp in target_paths {
+        sweep_stale(sp);
+        if !sweep_legacy(sp) {
+            sys::exit(1);
+        }
     }
 
     let me = sys::pid();
-    let h = Held { p, ticket = "", marker = f"{p.lock}.held.{me}", lock = FileLock { id = -1 }, wrote_meta = false };
+    let h = Held { p, ticket = "", marker = f"{p.lock}.held.{me}", lock = FileLock { id = -1 }, wrote_meta = false, scope, extra_locks = [] };
     let beat_ms = to_ms(seconds_or(sys::env("DSA_LOCK_BEAT") ?? "", "60"));
     let poll_ms = to_ms(seconds_or(sys::env("DSA_LOCK_QUEUE_POLL") ?? "", "1"));
     let cap = count_or(sys::env("DSA_LOCK_COMPILE_BYPASS") ?? "", 2);
@@ -1333,6 +1581,35 @@ fn main() @scans {
             let who = holder_line(p);
             sys::eprint("build-lock: still waiting — " + (if who == "" { "holder unknown" } else { who }));
             next_beat = time::now_ms() + beat_ms;
+        }
+    }
+
+    // For `--scope all`, acquire each scope lock in fixed canonical order
+    // (rust -> wasm -> web -> e2e) after the global lock so deadlocks cannot occur.
+    if target_paths.len() > 1 {
+        for idx in 1..target_paths.len() {
+            let sp = target_paths[idx];
+            loop {
+                match fs::try_lock_exclusive(sp.lock) {
+                    null => {},
+                    l => {
+                        h.extra_locks.push(l!);
+                        break;
+                    },
+                }
+                if try_mode {
+                    leave(h, 75);
+                }
+                let sig = nap(if poll_ms < 20 { poll_ms } else { 20 });
+                if sig != "" {
+                    leave(h, 128 + signal_number(sig));
+                }
+                if time::now_ms() >= next_beat {
+                    let who = holder_line(sp);
+                    sys::eprint(f"build-lock: still waiting on {base_of(sp.lock)} — " + (if who == "" { "holder unknown" } else { who }));
+                    next_beat = time::now_ms() + beat_ms;
+                }
+            }
         }
     }
 
