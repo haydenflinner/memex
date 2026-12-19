@@ -1,0 +1,390 @@
+/// tools/memex-win/win-env.lina — Windows build toolchain env, C: disk guard, and MSVC .pdb pruner.
+///
+/// Usage:
+///   tools/lina run tools/memex-win/win-env.lina                              # print exports (sh syntax)
+///   tools/lina run tools/memex-win/win-env.lina -- --ps1                     # print PowerShell assignments
+///   tools/lina run tools/memex-win/win-env.lina -- --powershell              # alias for --ps1
+///   tools/lina run tools/memex-win/win-env.lina -- --check                   # validate current env vars
+///   tools/lina run tools/memex-win/win-env.lina -- --disk-guard [--min-free-gb 20] [--drive C]
+///   tools/lina run tools/memex-win/win-env.lina -- --prune-pdb [--dry-run] [--root PATH]
+///   tools/lina run tools/memex-win/win-env.lina -- --disk-guard --prune-pdb  # prune then enforce free GiB
+///   tools/lina run tools/memex-win/win-env.lina -- test                      # run inline self-checks
+
+use std::fs;
+use std::Path;
+use std::process;
+use std::sys;
+
+const GIB_BYTES: float = 1073741824.0;
+const MIB_BYTES: float = 1048576.0;
+const DEFAULT_MIN_FREE_GB: float = 20.0;
+
+struct EnvPair {
+    key: str,
+    val: str,
+    why: str,
+}
+
+struct PruneStats {
+    pdb_files: int,
+    pdb_bytes: int,
+    inc_dirs: int,
+    inc_bytes: int,
+}
+
+fn strip_verbatim_norm(p: str) -> str {
+    let s = p.replace("\\", "/");
+    if s.starts_with("//?/UNC/") {
+        s = "//" + s[8..];
+    } else if s.starts_with("//?/") || s.starts_with("//./") {
+        s = s[4..];
+    }
+    while s.len() > 1 && s.ends_with("/") && !(s.len() == 3 && s[1] == ":") {
+        s = s[0..s.len() - 1];
+    }
+    s
+}
+
+fn join_entry(dir: str, entry: str) -> str {
+    let d = strip_verbatim_norm(dir);
+    let e = strip_verbatim_norm(entry);
+    if e.starts_with("/") || (e.len() >= 2 && e[1] == ":") {
+        return e;
+    }
+    if e.starts_with(f"{d}/") {
+        return e;
+    }
+    f"{d}/{e}"
+}
+
+fn is_within_dir(root: str, candidate: str) -> bool {
+    let r = strip_verbatim_norm(root).to_lower();
+    let c = strip_verbatim_norm(candidate).to_lower();
+    c == r || c.starts_with(f"{r}/")
+}
+
+fn is_pdb_file(path: str) -> bool {
+    strip_verbatim_norm(path).to_lower().ends_with(".pdb")
+}
+
+fn drive_letter_of(path: str, fallback: str) -> str {
+    let s = strip_verbatim_norm(path);
+    if s.len() >= 2 && s[1] == ":" {
+        return s[0..1].to_upper();
+    }
+    let fb = fallback.trim().replace(":", "").to_upper();
+    if fb.len() >= 1 { fb[0..1] } else { "C" }
+}
+
+fn safe_target_dir(repo_root: str) -> str {
+    let root = strip_verbatim_norm(repo_root);
+    if root == "" { return ""; }
+    f"{root}/host/target"
+}
+
+fn required_win_env(wasi_sdk: str, archive_dir: str) -> [EnvPair] {
+    let sdk = strip_verbatim_norm(wasi_sdk);
+    let arch = strip_verbatim_norm(archive_dir);
+    let out: [EnvPair] = [
+        EnvPair { key: "CMAKE_GENERATOR", val: "Visual Studio 16 2019", why: "pin C++ toolset for cmake-rs / flatc-fork" },
+        EnvPair { key: "CARGO_HTTP_CHECK_REVOKE", val: "false", why: "avoid Windows Schannel CRL revocation stalls" },
+        EnvPair { key: "CARGO_HTTP_MULTIPLEXING", val: "false", why: "avoid Windows Schannel HTTP/2 download stalls" },
+        EnvPair { key: "CARGO_NET_GIT_FETCH_WITH_CLI", val: "true", why: "use system git TLS for cargo git deps" },
+        EnvPair { key: "CARGO_PROFILE_TEST_DEBUG", val: "0", why: "skip multi-GB MSVC .pdb debug symbols for test builds" },
+        EnvPair { key: "CARGO_PROFILE_DEV_DEBUG", val: "0", why: "skip multi-GB MSVC .pdb debug symbols for dev builds" },
+        EnvPair { key: "CARGO_INCREMENTAL", val: "0", why: "prevent multi-GB incremental cache growth on C:" },
+    ];
+    if sdk != "" {
+        out.push(EnvPair { key: "CC_wasm32_unknown_unknown", val: f"{sdk}/bin/clang.exe", why: "wasi-sdk clang for wasm32 C crates" });
+        out.push(EnvPair { key: "AR_wasm32_unknown_unknown", val: f"{sdk}/bin/llvm-ar.exe", why: "wasi-sdk llvm-ar for wasm32 C crates" });
+        out.push(EnvPair { key: "CFLAGS_wasm32_unknown_unknown", val: "--sysroot=", why: "empty sysroot for freestanding wasm32 C builds" });
+    }
+    if arch != "" {
+        out.push(EnvPair { key: "MEMEX_WIN_ARCHIVE_DIR", val: arch, why: "optional archive/spillover dir (e.g. D:) while active builds stay on C:" });
+    }
+    out
+}
+
+fn render_exports(pairs: [EnvPair], ps1: bool) -> str {
+    let lines: [str] = [];
+    for p in pairs {
+        if ps1 {
+            lines.push(f"$env:{p.key} = \"{p.val}\"");
+        } else {
+            lines.push(f"export {p.key}=\"{p.val}\"");
+        }
+    }
+    lines.join("\n")
+}
+
+fn missing_keys(pairs: [EnvPair], lookup: (str) -> str?) -> [str] {
+    let missing: [str] = [];
+    for p in pairs {
+        let got = lookup(p.key) ?? "";
+        if got != p.val {
+            missing.push(p.key);
+        }
+    }
+    missing
+}
+
+fn parse_free_bytes(raw: str) -> int {
+    let s = raw.trim();
+    if s == "" { return -1; }
+    s.to_int() ?? -1
+}
+
+fn parse_df_avail_bytes(raw: str) -> int {
+    let lines = raw.trim().split("\n");
+    if lines.len() < 2 { return -1; }
+    let last = lines[lines.len() - 1].trim();
+    let cols: [str] = [];
+    for tok in last.split(" ") {
+        let t = tok.trim();
+        if t != "" { cols.push(t); }
+    }
+    if cols.len() < 4 { return -1; }
+    let kb = cols[3].to_int() ?? -1;
+    if kb < 0 { return -1; }
+    kb * 1024
+}
+
+fn bytes_to_gib(bytes: int) -> float {
+    bytes.to_float() / GIB_BYTES
+}
+
+fn format_one_decimal(v: float) -> str {
+    let tenths = ((v * 10.0) + 0.5).to_int();
+    let frac = tenths mod 10;
+    let whole = ((tenths - frac) / 10).to_int();
+    f"{whole}.{frac}"
+}
+
+fn query_free_bytes(drive: str, path_hint: str) -> int @scans {
+    if sys::os() == "windows" {
+        let d = drive_letter_of(path_hint, drive);
+        let cmd = f"(Get-PSDrive -Name '{d}').Free";
+        let raw = process::run("powershell", ["-NoProfile", "-Command", cmd]) absolve |_ps_err| "";
+        let parsed = parse_free_bytes(raw);
+        if parsed >= 0 {
+            return parsed;
+        }
+        let msys_path = f"/{d.to_lower()}";
+        let df_raw = process::run("df", ["-Pk", msys_path]) absolve |_df_err| "";
+        return parse_df_avail_bytes(df_raw);
+    }
+    let target = if path_hint != "" { path_hint } else { "." };
+    let df_raw = process::run("df", ["-Pk", target]) absolve |_df_err| "";
+    parse_df_avail_bytes(df_raw)
+}
+
+fn arg_value(args: [str], flag: str, fallback: str) -> str {
+    let i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == flag && i + 1 < args.len() {
+            return args[i + 1];
+        }
+        let pref = f"{flag}=";
+        if a.starts_with(pref) {
+            return a[pref.len()..];
+        }
+        i += 1;
+    }
+    fallback
+}
+
+fn parse_min_free_gb(raw: str) -> float {
+    let s = raw.trim();
+    if s == "" { return DEFAULT_MIN_FREE_GB; }
+    let v = s.to_float() ?? DEFAULT_MIN_FREE_GB;
+    if v <= 0.0 { DEFAULT_MIN_FREE_GB } else { v }
+}
+
+fn dir_size_bytes(dir: str) -> int @scans {
+    let total = 0;
+    let entries = fs::list_dir(dir) absolve |_err| [];
+    for e in entries {
+        let full = join_entry(dir, e);
+        if fs::is_dir(full) {
+            total += dir_size_bytes(full);
+        } else if fs::is_file(full) {
+            total += fs::size(full) absolve |_sz| 0;
+        }
+    }
+    total
+}
+
+fn collect_pdb_files(target_root: str, cur_dir: str, out: [str]) @scans {
+    if !is_within_dir(target_root, cur_dir) {
+        return;
+    }
+    let entries = fs::list_dir(cur_dir) absolve |_err| [];
+    for e in entries {
+        let full = join_entry(cur_dir, e);
+        if !is_within_dir(target_root, full) {
+            continue;
+        }
+        if fs::is_dir(full) {
+            collect_pdb_files(target_root, full, out);
+        } else if fs::is_file(full) && is_pdb_file(full) {
+            out.push(full);
+        }
+    }
+}
+
+fn prune_repo_target(repo_root: str, dry_run: bool) -> PruneStats @scans {
+    let stats = PruneStats { pdb_files: 0, pdb_bytes: 0, inc_dirs: 0, inc_bytes: 0 };
+    let target_root = safe_target_dir(repo_root);
+    if target_root == "" || !fs::is_dir(target_root) {
+        return stats;
+    }
+
+    // 1. Prune incremental caches strictly inside repo's host/target/{debug,release}/incremental
+    for rel in ["debug/incremental", "release/incremental"] {
+        let inc = f"{target_root}/{rel}";
+        if is_within_dir(target_root, inc) && fs::is_dir(inc) {
+            let sz = dir_size_bytes(inc);
+            stats.inc_dirs += 1;
+            stats.inc_bytes += sz;
+            if !dry_run {
+                fs::remove_dir(inc) absolve |_rm_err| {};
+            }
+        }
+    }
+
+    // 2. Prune stale MSVC .pdb symbol files strictly inside repo's host/target
+    let pdbs: [str] = [];
+    collect_pdb_files(target_root, target_root, pdbs);
+    for pdb in pdbs {
+        if !is_within_dir(target_root, pdb) {
+            continue;
+        }
+        let sz = fs::size(pdb) absolve |_sz_err| 0;
+        stats.pdb_files += 1;
+        stats.pdb_bytes += sz;
+        if !dry_run {
+            fs::remove(pdb) absolve |_rm_err| {};
+        }
+    }
+    stats
+}
+
+fn default_repo_root() -> str {
+    let here = Path::here();
+    let p1 = here.parent() ?? Path(".");
+    let p2 = p1.parent() ?? Path(".");
+    strip_verbatim_norm(p2.to_string())
+}
+
+fn main() {
+    let args = sys::args();
+    if args.contains("test") {
+        print("win-env self-test ok");
+        return;
+    }
+
+    let do_prune = args.contains("--prune-pdb");
+    let do_guard = args.contains("--disk-guard");
+    let dry_run = args.contains("--dry-run");
+    let repo_root = strip_verbatim_norm(arg_value(args, "--root", default_repo_root()));
+    let drive = drive_letter_of(repo_root, arg_value(args, "--drive", "C"));
+    let min_gb = parse_min_free_gb(arg_value(args, "--min-free-gb", "20"));
+    let archive_dir = strip_verbatim_norm(sys::env("MEMEX_WIN_ARCHIVE_DIR") ?? "");
+
+    if do_prune || do_guard {
+        let before_bytes = query_free_bytes(drive, repo_root);
+        let before_gib = if before_bytes >= 0 { bytes_to_gib(before_bytes) } else { -1.0 };
+
+        if do_prune {
+            let target_root = safe_target_dir(repo_root);
+            let mode = if dry_run { "dry-run" } else { "pruned" };
+            let st = prune_repo_target(repo_root, dry_run);
+            let total_mib = (st.pdb_bytes + st.inc_bytes).to_float() / MIB_BYTES;
+            print(f"prune-pdb ({mode}): target={target_root} pdb_files={st.pdb_files} inc_dirs={st.inc_dirs} space={format_one_decimal(total_mib)} MiB");
+        }
+
+        let after_bytes = if do_prune && !dry_run { query_free_bytes(drive, repo_root) } else { before_bytes };
+        let after_gib = if after_bytes >= 0 { bytes_to_gib(after_bytes) } else { -1.0 };
+
+        if archive_dir != "" {
+            let arch_drive = drive_letter_of(archive_dir, "D");
+            let arch_bytes = query_free_bytes(arch_drive, archive_dir);
+            let arch_gib = if arch_bytes >= 0 { f"{format_one_decimal(bytes_to_gib(arch_bytes))} GiB" } else { "unknown" };
+            let arch_state = if fs::is_dir(archive_dir) { "ready" } else { "missing (create before spillover)" };
+            print(f"archive-dir: {archive_dir} ({arch_state}, drive {arch_drive}: free={arch_gib}; active builds stay on {drive}:)");
+        }
+
+        if do_guard {
+            let scope_label = if sys::os() == "windows" { f"drive {drive}:" } else { f"fs ({repo_root})" };
+            if after_gib < 0.0 {
+                print(f"disk-guard: could not query free space on {scope_label}");
+                sys::exit(1);
+            }
+            let status = if after_gib < min_gb {
+                "FAIL"
+            } else if after_gib < min_gb + 5.0 {
+                "WARN"
+            } else {
+                "OK"
+            };
+            print(f"disk-guard [{status}]: {scope_label} free={format_one_decimal(after_gib)} GiB (before={format_one_decimal(before_gib)} GiB, min={format_one_decimal(min_gb)} GiB)");
+            if after_gib < min_gb {
+                print("disk-guard: run `tools/lina run tools/memex-win/win-env.lina -- --prune-pdb` and keep CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0");
+                sys::exit(1);
+            }
+        }
+        return;
+    }
+
+    let sdk = sys::env("WASI_SDK_PATH") ?? "";
+    let pairs = required_win_env(sdk, archive_dir);
+    if args.contains("--check") {
+        let miss = missing_keys(pairs, |k| sys::env(k));
+        if miss.len() == 0 {
+            print(f"ok: all {pairs.len()} Windows build env var(s) match");
+            return;
+        }
+        print(f"missing/mismatched ({miss.len()}): " + miss.join(", "));
+        sys::exit(1);
+    }
+    let ps1 = args.contains("--ps1") || args.contains("--powershell");
+    print(render_exports(pairs, ps1));
+}
+
+check strip_verbatim_norm("\\\\?\\C:\\Users\\dev\\repo\\") == "C:/Users/dev/repo"
+check strip_verbatim_norm("C:\\tools\\wasi-sdk\\") == "C:/tools/wasi-sdk"
+check is_within_dir("C:/repo/host/target", "C:\\repo\\host\\target\\debug\\foo.pdb")
+check !is_within_dir("C:/repo/host/target", "C:/other/host/target/debug/foo.pdb")
+check !is_within_dir("C:/repo/host/target", "C:/repo/host/target2/debug/foo.pdb")
+check is_pdb_file("C:/repo/host/target/debug/deps/tsgen.PDB")
+check !is_pdb_file("C:/repo/host/target/debug/tsgen.exe")
+check safe_target_dir("\\\\?\\C:\\Users\\dev\\repo") == "C:/Users/dev/repo/host/target"
+check drive_letter_of("D:\\archive", "C") == "D"
+check drive_letter_of("/tmp/repo", "C") == "C"
+check required_win_env("", "").len() == 7
+check required_win_env("C:\\tools\\wasi-sdk\\", "").len() == 10
+check required_win_env("C:\\tools\\wasi-sdk\\", "D:\\memex-archive\\").len() == 11
+check required_win_env("C:\\tools\\wasi-sdk\\", "")[4].key == "CARGO_PROFILE_TEST_DEBUG"
+check required_win_env("C:\\tools\\wasi-sdk\\", "")[4].val == "0"
+check required_win_env("C:\\tools\\wasi-sdk\\", "")[5].key == "CARGO_PROFILE_DEV_DEBUG"
+check required_win_env("C:\\tools\\wasi-sdk\\", "")[6].key == "CARGO_INCREMENTAL"
+check required_win_env("C:\\tools\\wasi-sdk\\", "")[7].val == "C:/tools/wasi-sdk/bin/clang.exe"
+check required_win_env("", "D:\\archive")[7].key == "MEMEX_WIN_ARCHIVE_DIR"
+check render_exports(required_win_env("", ""), false).contains("export CARGO_PROFILE_TEST_DEBUG=\"0\"")
+check render_exports(required_win_env("", ""), false).contains("export CARGO_PROFILE_DEV_DEBUG=\"0\"")
+check render_exports(required_win_env("", ""), false).contains("export CARGO_INCREMENTAL=\"0\"")
+check render_exports(required_win_env("", ""), true).contains("$env:CARGO_PROFILE_TEST_DEBUG = \"0\"")
+check render_exports(required_win_env("", ""), true).contains("$env:CARGO_HTTP_CHECK_REVOKE = \"false\"")
+check missing_keys(required_win_env("", ""), |_| null).len() == 7
+check missing_keys(required_win_env("", ""), |k| if k == "CMAKE_GENERATOR" { "Visual Studio 16 2019" } else { null }).len() == 6
+check parse_free_bytes("32212254720\r\n") == 32212254720
+check parse_free_bytes("not-a-number") == -1
+check parse_df_avail_bytes("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 488245288 200000000 31457280 87% /\n") == 32212254720
+check format_one_decimal(bytes_to_gib(32212254720)) == "30.0"
+check parse_min_free_gb("25") == 25.0
+check parse_min_free_gb("bad") == 20.0
+check arg_value(["--disk-guard", "--min-free-gb", "25"], "--min-free-gb", "20") == "25"
+check arg_value(["--disk-guard", "--min-free-gb=30"], "--min-free-gb", "20") == "30"
+
+main();

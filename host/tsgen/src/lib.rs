@@ -446,7 +446,7 @@ pub(crate) fn kit_module_spec(
     use_name: &str,
     clean: &str,
 ) -> Result<String, String> {
-    let source_dir = paths.source.rsplit_once('/').map_or("", |(d, _)| d);
+    let source_dir = paths.source.rsplit_once(['/', '\\']).map_or("", |(d, _)| d);
     let kit = names::normalize(&format!("{source_dir}/{clean}"));
     let kit_path = kit.join("/");
     if let Some(module) = batch::rule_module_for(&format!("{kit_path}.lina")) {
@@ -1325,7 +1325,7 @@ fn respec(spec: &str, module: &str, tests: &str) -> String {
     if !(spec.starts_with("./") || spec.starts_with("../")) {
         return spec.to_string();
     }
-    let dir = module.rsplit_once('/').map_or("", |(d, _)| d);
+    let dir = module.rsplit_once(['/', '\\']).map_or("", |(d, _)| d);
     let target = if dir.is_empty() { spec.to_string() } else { format!("{dir}/{spec}") };
     let out = names::relative_import(tests, &target);
     if out.starts_with('.') { out } else { format!("./{out}") }

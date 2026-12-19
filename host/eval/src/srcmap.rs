@@ -63,10 +63,10 @@ pub fn locate(file: &str, manifest: &str, line: u32) -> Option<SrcLink> {
     };
     // Roots arrive longest-first from build.rs, so a nested repo matches before the outer one.
     let repo = repos().find(|r| abs.starts_with(r.root))?;
-    let rel = abs.strip_prefix(repo.root).ok()?.to_str()?;
+    let rel = abs.strip_prefix(repo.root).ok()?.to_str()?.replace('\\', "/");
     Some(SrcLink {
         url: format!("{}/blob/{}/{}#L{}", repo.url, repo.sha, rel, line),
-        file: rel.to_string(),
+        file: rel,
         line,
     })
 }

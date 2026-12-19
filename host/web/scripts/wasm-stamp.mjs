@@ -18,7 +18,9 @@ const REPO_ROOT = resolve(WEB, '../..');
 const NINA_BIN = join(REPO_ROOT, 'tools/nina');
 
 function ninaBgJson(args) {
-    const out = execFileSync(NINA_BIN, ['bg', ...args], {
+    const cmd = process.platform === 'win32' ? 'sh' : NINA_BIN;
+    const argv = process.platform === 'win32' ? [NINA_BIN, 'bg', ...args] : ['bg', ...args];
+    const out = execFileSync(cmd, argv, {
         cwd: REPO_ROOT,
         encoding: 'utf8',
         maxBuffer: 32 * 1024 * 1024,

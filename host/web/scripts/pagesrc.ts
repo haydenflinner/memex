@@ -3,7 +3,7 @@
 // `chart`/`widget` cells lower to generated Mimas (datakit/widgetkit).
 // Shared by page-render and the env tests.
 import { readFileSync, existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseChapter, type ChapterCell } from '../src/chapter.ts';
 import { gatherImports, importTarget } from '../src/includes.ts';
@@ -15,7 +15,7 @@ export const web = join(dirname(fileURLToPath(import.meta.url)), '..');
 /// Return only this file. The outer splice owns the dependency graph.
 export function litResolver(extraDirs: string[] = []) {
     const dirs = [...extraDirs, 'lessons', 'lessons/env', 'games', 'memex', 'story', 'mel'].map((d) =>
-        d.startsWith('/') ? d : join(web, d),
+        isAbsolute(d) ? d : join(web, d),
     );
     return (name: string): string | null => {
         const target = importTarget(name);
