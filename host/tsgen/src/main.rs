@@ -32,6 +32,12 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
+            if std::env::var("LINA_TSGEN_CACHE_STATS").is_ok_and(|v| v == "1") {
+                eprintln!(
+                    "tsgen: chunk cache hits={} misses={} entries={}",
+                    rep.cache_hits, rep.cache_misses, rep.cache_entries
+                );
+            }
             if check_only {
                 println!("tsgen: {} module(s) fresh ({ms}ms)", rep.total);
             } else if rep.removed > 0 {

@@ -1,0 +1,508 @@
+/// target-prune.lina — Pure-Lina worktree Cargo `target/` disk pruner.
+///
+/// Dry-run by default. With `--apply`, removes only idle, unlocked, non-current,
+/// non-pinned worktree `target/` directories beyond the MRU `--cap`.
+///
+/// Protections (fail-closed):
+///   - Current worktree (never pruned)
+///   - Explicitly pinned worktrees via `--keep <name>`, `MEMEX_KEEP_TARGETS`,
+///     or a `.keep-target` file in the worktree or its `target/` dir
+///   - Active build locks (`.cargo-lock`, `*.lock`, or live process referencing path)
+///   - Fresh mtime inside `--cooldown-hours` (default: 6h)
+///   - Top `--cap` (default: 3) most-recently-used local `target/` directories
+///
+/// Usage:
+///   tools/lina run tools/memex-worktree/target-prune.lina -- [--root DIR] [--cap N] [--cooldown-hours H] [--keep NAME]... [--apply] [--json]
+///   tools/lina run tools/memex-worktree/target-prune.lina -- --self-test
+
+use std::fs;
+use std::json;
+use std::process;
+use std::sys;
+use std::time;
+
+struct TargetCandidate {
+    worktree: str,
+    name: str,
+    path: str,
+    size_kb: int,
+    age_hours: float,
+    mtime_s: int,
+    protected: bool,
+    reason: str,
+    action: str,
+}
+
+struct PruneReport {
+    root: str,
+    current_worktree: str,
+    dry_run: bool,
+    cap: int,
+    cooldown_hours: float,
+    total_found: int,
+    protected_count: int,
+    prune_count: int,
+    reclaimable_kb: int,
+    reclaimable_gib: float,
+    deleted_count: int,
+    candidates: [TargetCandidate],
+}
+
+fn norm_path(p: str) -> str @scans {
+    let s = p.trim();
+    while s.len() > 1 && s.ends_with("/") {
+        s = s.slice(0, s.len() - 1);
+    }
+    s
+}
+
+fn dir_join(a: str, b: str) -> str @scans {
+    let na = norm_path(a);
+    if na == "" { return b; }
+    if na == "/" { return "/" + b; }
+    na + "/" + b
+}
+
+fn parent_dir(p: str) -> str {
+    let np = norm_path(p);
+    let parts = np.split("/");
+    if parts.len() <= 1 { return "/"; }
+    let out: [str] = [];
+    for i in 0..(parts.len() - 1) {
+        out.push(parts[i]);
+    }
+    let joined = out.join("/");
+    if joined == "" { "/" } else { joined }
+}
+
+fn base_name(p: str) -> str {
+    let np = norm_path(p);
+    let parts = np.split("/");
+    parts[parts.len() - 1]
+}
+
+fn parse_int_prefix(s: str) -> int {
+    let t = s.trim();
+    let num = "";
+    for i in 0..t.len() {
+        let ch = t.slice(i, i + 1);
+        if ch >= "0" && ch <= "9" {
+            num = num + ch;
+        } else {
+            break;
+        }
+    }
+    if num == "" { 0 } else { num.to_int() ?? 0 }
+}
+
+fn run_out(cmd: str, args: [str]) -> process::Output {
+    process::output(cmd, args) absolve |why| process::Output { code = -1, stdout = "", stderr = f"{why}" }
+}
+
+fn dir_size_kb(path: str) -> int {
+    let res = run_out("du", ["-sk", path]);
+    if res.code != 0 { return 0; }
+    let first = res.stdout.lines();
+    if first.len() == 0 { return 0; }
+    parse_int_prefix(first[0])
+}
+
+fn path_mtime_s(path: str) -> int {
+    // Try BSD stat (macOS), then GNU stat (Linux).
+    let mac = run_out("stat", ["-f", "%m", path]);
+    if mac.code == 0 {
+        let v = parse_int_prefix(mac.stdout);
+        if v > 0 { return v; }
+    }
+    let gnu = run_out("stat", ["-c", "%Y", path]);
+    if gnu.code == 0 {
+        return parse_int_prefix(gnu.stdout);
+    }
+    0
+}
+
+fn live_process_text() -> str {
+    let res = run_out("ps", ["-axo", "args"]);
+    if res.code != 0 { return ""; }
+    res.stdout
+}
+
+fn has_live_reference(ps_text: str, wt_path: str, target_path: str) -> bool @scans {
+    if ps_text == "" { return false; }
+    for line in ps_text.lines() {
+        if line.contains("target-prune.lina") || line.contains("worktree target-prune") { continue; }
+        if line.contains(target_path) { return true; }
+        if line.contains(wt_path) && (line.contains("cargo") || line.contains("rustc") || line.contains("wasm-pack") || line.contains("build-lock")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_lock_marker(target_path: str) -> bool {
+    for rel in [".cargo-lock", "build.lock", "debug/.cargo-lock", "release/.cargo-lock"] {
+        let p = dir_join(target_path, rel);
+        if fs::exists(p) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pinned(name: str, wt_path: str, target_path: str, keep_names: [str]) -> bool {
+    if keep_names.contains(name) || keep_names.contains(wt_path) {
+        return true;
+    }
+    if fs::exists(dir_join(wt_path, ".keep-target")) || fs::exists(dir_join(target_path, ".keep-target")) {
+        return true;
+    }
+    false
+}
+
+fn discover_target_dirs(root: str) -> [(str, str, str)] {
+    let out: [(str, str, str)] = [];
+    if !fs::exists(root) { return out; }
+    let res = run_out("find", [root, "-maxdepth", "2", "-mindepth", "1", "-type", "d"]);
+    if res.code != 0 { return out; }
+    let seen: {bool} = dict::new();
+    let root_norm = norm_path(root);
+    for line in res.stdout.lines() {
+        let p = norm_path(line);
+        if p == "" || p == root_norm { continue; }
+        let pdir = parent_dir(p);
+        if pdir != root_norm { continue; }
+        let name = base_name(p);
+        for sub in ["host/target", "target", "lina/target"] {
+            let tdir = dir_join(p, sub);
+            if fs::is_dir(tdir) && !(tdir in seen) {
+                seen[tdir] = true;
+                out.push((p, name, tdir));
+            }
+        }
+    }
+    out
+}
+
+fn sort_candidates_mru(xs: [TargetCandidate]) -> [TargetCandidate] {
+    let out: [TargetCandidate] = [];
+    for x in xs { out.push(x); }
+    let n = out.len();
+    for i in 1..n {
+        let cur = out[i];
+        let j = i - 1;
+        while j >= 0 && (out[j].mtime_s < cur.mtime_s || (out[j].mtime_s == cur.mtime_s && out[j].path > cur.path)) {
+            out[j + 1] = out[j];
+            j -= 1;
+        }
+        out[j + 1] = cur;
+    }
+    out
+}
+
+fn plan_prune(
+    root: str,
+    current_wt: str,
+    cap: int,
+    cooldown_hours: float,
+    keep_names: [str],
+    now_s: int,
+    ps_text: str,
+    dry_run: bool,
+) -> PruneReport {
+    let cur_norm = norm_path(current_wt);
+    let raw = discover_target_dirs(root);
+    let items: [TargetCandidate] = [];
+    for entry in raw {
+        let wt_path = entry.0;
+        let name = entry.1;
+        let tdir = entry.2;
+        let size_kb = dir_size_kb(tdir);
+        let mtime_s = path_mtime_s(tdir);
+        let age_s = if mtime_s > 0 && now_s > mtime_s { now_s - mtime_s } else { 0 };
+        let age_hours = (age_s * 1.0) / 3600.0;
+        items.push(TargetCandidate {
+            worktree = wt_path,
+            name,
+            path = tdir,
+            size_kb,
+            age_hours,
+            mtime_s,
+            protected = false,
+            reason = "",
+            action = "prune",
+        });
+    }
+    items = sort_candidates_mru(items);
+
+    // Pass 1: hard-protect current, pinned, locked, live-process, and cooldown dirs
+    // before allocating any remaining MRU cap slots.
+    let pass1: [TargetCandidate] = [];
+    let kept_mru = 0;
+    for c in items {
+        let prot = false;
+        let reason = "";
+        if norm_path(c.worktree) == cur_norm {
+            prot = true;
+            reason = "current-worktree";
+        } else if is_pinned(c.name, c.worktree, c.path, keep_names) {
+            prot = true;
+            reason = "pinned";
+        } else if has_lock_marker(c.path) {
+            prot = true;
+            reason = "locked";
+        } else if has_live_reference(ps_text, c.worktree, c.path) {
+            prot = true;
+            reason = "live-process";
+        } else if c.age_hours < cooldown_hours {
+            prot = true;
+            reason = f"cooldown(<{cooldown_hours}h)";
+        }
+        if prot {
+            kept_mru += 1;
+            pass1.push(TargetCandidate {
+                protected = true,
+                reason,
+                action = "keep",
+                ..c
+            });
+        } else {
+            pass1.push(c);
+        }
+    }
+
+    // Pass 2: fill remaining MRU slots up to `cap`, mark everything else for pruning.
+    let protected_count = 0;
+    let prune_count = 0;
+    let reclaimable_kb = 0;
+    let planned: [TargetCandidate] = [];
+    for c in pass1 {
+        if c.protected {
+            protected_count += 1;
+            planned.push(c);
+        } else if kept_mru < cap {
+            kept_mru += 1;
+            protected_count += 1;
+            planned.push(TargetCandidate {
+                protected = true,
+                reason = f"mru-cap({kept_mru}/{cap})",
+                action = "keep",
+                ..c
+            });
+        } else {
+            prune_count += 1;
+            reclaimable_kb += c.size_kb;
+            planned.push(TargetCandidate {
+                protected = false,
+                reason = "idle-over-cap",
+                action = if dry_run { "would-prune" } else { "pruned" },
+                ..c
+            });
+        }
+    }
+
+    PruneReport {
+        root = norm_path(root),
+        current_worktree = cur_norm,
+        dry_run,
+        cap,
+        cooldown_hours,
+        total_found = planned.len(),
+        protected_count,
+        prune_count,
+        reclaimable_kb,
+        reclaimable_gib = (reclaimable_kb * 1.0) / 1048576.0,
+        deleted_count = 0,
+        candidates = planned,
+    }
+}
+
+fn apply_prune(report: PruneReport) -> PruneReport {
+    if report.dry_run { return report; }
+    let deleted = 0;
+    let out: [TargetCandidate] = [];
+    for c in report.candidates {
+        if c.protected {
+            out.push(c);
+            continue;
+        }
+        let res = run_out("rm", ["-rf", c.path]);
+        if res.code == 0 {
+            deleted += 1;
+            out.push(TargetCandidate { action = "pruned", ..c });
+        } else {
+            out.push(TargetCandidate { action = "error", reason = f"rm-exit-{res.code}", ..c });
+        }
+    }
+    PruneReport {
+        deleted_count = deleted,
+        candidates = out,
+        ..report
+    }
+}
+
+fn round2(x: float) -> str {
+    let tenths = ((x * 100.0) + 0.5).to_int();
+    let whole = tenths div 100;
+    let frac = tenths mod 100;
+    let fstr = if frac < 10 { f"0{frac}" } else { f"{frac}" };
+    f"{whole}.{fstr}"
+}
+
+fn print_report(rep: PruneReport) {
+    let mode = if rep.dry_run { "DRY-RUN" } else { "APPLY" };
+    print(f"target-prune ({mode}) root={rep.root}");
+    print(f"  found={rep.total_found} cap={rep.cap} cooldown={round2(rep.cooldown_hours)}h protected={rep.protected_count} prune={rep.prune_count} reclaimable={round2(rep.reclaimable_gib)} GiB");
+    for c in rep.candidates {
+        let gib = round2((c.size_kb * 1.0) / 1048576.0);
+        let age = round2(c.age_hours);
+        print(f"  [{c.action}] {c.name}  {gib} GiB  age={age}h  reason={c.reason}  path={c.path}");
+    }
+    if !rep.dry_run {
+        print(f"  deleted={rep.deleted_count}");
+    }
+}
+
+fn rm_mock_tree(d: str) {
+    if !fs::exists(d) { return; }
+    let _ = run_out("rm", ["-rf", d]);
+}
+
+fn run_self_test() -> (int, int) {
+    let passed = 0;
+    let failed = 0;
+    let ok = |label: str, cond: bool| {
+        if cond { passed += 1; } else { failed += 1; print(f"FAIL: {label}"); }
+    };
+
+    let tmp = f"/tmp/memex-wt-prune-test-{sys::pid()}";
+    rm_mock_tree(tmp);
+    for sub in ["cur/host/target", "pinned-flag/host/target", "pinned-file/host/target", "locked/host/target", "live/host/target", "fresh/host/target", "idle-a/host/target", "idle-b/host/target"] {
+        let p = dir_join(tmp, sub);
+        fs::make_dir(p)!;
+        fs::write(dir_join(p, "artifact.bin"), "0123456789abcdef")!;
+    }
+    fs::write(dir_join(tmp, "pinned-file/.keep-target"), "keep\n")!;
+    fs::write(dir_join(tmp, "locked/host/target/.cargo-lock"), "")!;
+
+    let now_s = 1800000000;
+    // Set explicit old mtimes via touch -t (YYYYMMDDhhmm) on older candidates.
+    // Use relative timestamps by picking `now_s = current epoch + 48h` for old dirs,
+    // and touch `fresh` to current epoch while shifting others far into the past.
+    let old_stamp = "202501010000";
+    for d in ["cur", "pinned-flag", "pinned-file", "locked", "live", "idle-a", "idle-b"] {
+        let tp = dir_join(tmp, d + "/host/target");
+        let touched = run_out("touch", ["-t", old_stamp, tp]);
+        if touched.code != 0 {
+            return (passed, failed + 1);
+        }
+    }
+    let real_now = (time::now_ms() div 1000);
+    let ps_mock = f"/usr/bin/cargo build --manifest-path {dir_join(tmp, "live")}/Cargo.toml\n";
+
+    // Dry-run: cap=2, cooldown=6h
+    let rep = plan_prune(
+        tmp,
+        dir_join(tmp, "cur"),
+        2,
+        6.0,
+        ["pinned-flag"],
+        real_now,
+        ps_mock,
+        true,
+    );
+    ok("found 8 target dirs", rep.total_found == 8);
+    ok("current protected", rep.candidates.any(|c| c.name == "cur" && c.reason == "current-worktree"));
+    ok("pinned flag protected", rep.candidates.any(|c| c.name == "pinned-flag" && c.reason == "pinned"));
+    ok("pinned file protected", rep.candidates.any(|c| c.name == "pinned-file" && c.reason == "pinned"));
+    ok("locked protected", rep.candidates.any(|c| c.name == "locked" && c.reason == "locked"));
+    ok("live process protected", rep.candidates.any(|c| c.name == "live" && c.reason == "live-process"));
+    ok("fresh cooldown protected", rep.candidates.any(|c| c.name == "fresh" && c.reason.starts_with("cooldown")));
+    ok("idle-a pruned in dry-run", rep.candidates.any(|c| c.name == "idle-a" && c.action == "would-prune"));
+    ok("idle-b pruned in dry-run", rep.candidates.any(|c| c.name == "idle-b" && c.action == "would-prune"));
+    ok("dry-run keeps dirs on disk", fs::exists(dir_join(tmp, "idle-a/host/target")) && fs::exists(dir_join(tmp, "idle-b/host/target")));
+
+    // MRU cap protects idle-a when cap=7 (6 protected + 1 idle = 7)
+    let rep_cap = plan_prune(tmp, dir_join(tmp, "cur"), 7, 6.0, ["pinned-flag"], real_now, ps_mock, true);
+    ok("mru cap keeps 1 idle", rep_cap.prune_count == 1 && rep_cap.candidates.any(|c| c.reason.starts_with("mru-cap")));
+
+    // Apply deletes ONLY idle-a and idle-b
+    let applied = apply_prune(plan_prune(tmp, dir_join(tmp, "cur"), 2, 6.0, ["pinned-flag"], real_now, ps_mock, false));
+    ok("apply deleted 2", applied.deleted_count == 2);
+    ok("idle dirs deleted", !fs::exists(dir_join(tmp, "idle-a/host/target")) && !fs::exists(dir_join(tmp, "idle-b/host/target")));
+    ok("protected dirs preserved", fs::exists(dir_join(tmp, "cur/host/target")) && fs::exists(dir_join(tmp, "pinned-flag/host/target")) && fs::exists(dir_join(tmp, "pinned-file/host/target")) && fs::exists(dir_join(tmp, "locked/host/target")) && fs::exists(dir_join(tmp, "live/host/target")) && fs::exists(dir_join(tmp, "fresh/host/target")));
+
+    let _unused = now_s;
+    rm_mock_tree(tmp);
+    (passed, failed)
+}
+
+fn main() {
+    let args = sys::args();
+    if args.contains("--help") || args.contains("-h") {
+        print("usage: memex worktree target-prune [--root DIR] [--cap N] [--cooldown-hours H] [--keep NAME]... [--apply] [--json] [--self-test]");
+        sys::exit(0);
+    }
+    if args.contains("--self-test") || (args.len() > 0 && args[0] == "self-test") {
+        let (p, f) = run_self_test();
+        print(f"target-prune self-test: {p} passed, {f} failed");
+        if f > 0 { sys::exit(1); }
+        sys::exit(0);
+    }
+
+    let cwd = norm_path(fs::cwd()!);
+    let root = parent_dir(cwd);
+    let cap = 3;
+    let cooldown_hours = 6.0;
+    let dry_run = true;
+    let as_json = false;
+    let keep_names: [str] = [];
+    let env_keep = sys::env("MEMEX_KEEP_TARGETS") ?? "";
+    if env_keep.trim() != "" {
+        for k in env_keep.split(",") {
+            let kt = k.trim();
+            if kt != "" { keep_names.push(kt); }
+        }
+    }
+
+    let i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--apply" {
+            dry_run = false;
+            i += 1;
+        } else if a == "--dry-run" {
+            dry_run = true;
+            i += 1;
+        } else if a == "--json" {
+            as_json = true;
+            i += 1;
+        } else if a == "--root" && i + 1 < args.len() {
+            root = norm_path(args[i + 1]);
+            i += 2;
+        } else if a == "--cap" && i + 1 < args.len() {
+            cap = args[i + 1].to_int() ?? 3;
+            i += 2;
+        } else if a == "--cooldown-hours" && i + 1 < args.len() {
+            cooldown_hours = (args[i + 1].to_float() ?? 6.0);
+            i += 2;
+        } else if a == "--keep" && i + 1 < args.len() {
+            keep_names.push(args[i + 1].trim());
+            i += 2;
+        } else {
+            print(f"unknown argument: {a}");
+            sys::exit(2);
+        }
+    }
+
+    let now_s = time::now_ms() div 1000;
+    let ps_text = live_process_text();
+    let rep = apply_prune(plan_prune(root, cwd, cap, cooldown_hours, keep_names, now_s, ps_text, dry_run));
+    if as_json {
+        print(json::encode(rep)!);
+    } else {
+        print_report(rep);
+    }
+    sys::exit(0);
+}
+
+main();

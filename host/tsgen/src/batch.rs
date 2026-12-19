@@ -15,7 +15,7 @@
 //! `// tsgen-shim: other.ts` (a path next to the module) or
 //! `// tsgen-shim: none`. A named path wins over another module's default.
 
-use crate::{Paths, eject_in, eject_store_in, eject_svelte_in, eject_tests_in};
+use crate::{Paths, cache::ChunkCache, eject_in_cached, eject_store_in, eject_svelte_in, eject_tests_in};
 use parse::lex::{Lexer, TokKind};
 use std::collections::BTreeSet;
 use std::fs;
@@ -193,6 +193,9 @@ pub struct BatchReport {
     pub removed: usize,
     pub stale: Vec<String>,
     pub errors: Vec<String>,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub cache_entries: usize,
 }
 
 fn is_gen_file(path: &Path) -> bool {
@@ -398,6 +401,7 @@ pub fn run_all(repo_root: &Path, check_only: bool) -> BatchReport {
     for (path, &i) in &shims {
         shim_of[i] = Some(path.clone());
     }
+    let mut chunk_cache = ChunkCache::with_disk_dir(repo_root.join(".memex-cache/tsgen-chunks"));
     for (job, shim) in jobs.into_iter().zip(shim_of) {
         let src_path = repo_root.join(&job.source);
         let src = match fs::read_to_string(&src_path) {
@@ -413,7 +417,7 @@ pub fn run_all(repo_root: &Path, check_only: bool) -> BatchReport {
             tests: job.tests.as_deref(),
         };
         let res = match job.kind {
-            TargetKind::Rule => eject_in(repo_root, &src, &paths),
+            TargetKind::Rule => eject_in_cached(repo_root, &src, &paths, &mut chunk_cache),
             TargetKind::Component => eject_svelte_in(repo_root, &src, &paths),
             TargetKind::Store => eject_store_in(repo_root, &src, &paths),
             TargetKind::TestsOnly => eject_tests_in(repo_root, &src, &paths),
@@ -512,6 +516,11 @@ pub fn run_all(repo_root: &Path, check_only: bool) -> BatchReport {
             }
         }
     }
+    let _ = chunk_cache.save_dirty();
+    let st = chunk_cache.stats();
+    rep.cache_hits = st.hits;
+    rep.cache_misses = st.misses;
+    rep.cache_entries = st.entries;
     rep
 }
 

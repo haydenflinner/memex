@@ -134,6 +134,10 @@ pub struct Gen<'a> {
     /// Types the module declares that a check or fixture names: the tests
     /// file imports them with `import type` (r[impl tsgen.check.type-import]).
     pub used_types: BTreeSet<String>,
+    /// Optional per-function emitted TS chunk cache keyed on `CodegenKey::hex()`.
+    pub fn_cache: Option<&'a mut crate::cache::ChunkCache>,
+    /// Optional function name -> `CodegenKey::hex()` map (`Tier::Tsgen`).
+    pub codegen_keys: BTreeMap<String, String>,
 }
 
 impl<'a> Gen<'a> {
@@ -162,6 +166,8 @@ impl<'a> Gen<'a> {
             enclosing_lets: Vec::new(),
             collects: Vec::new(),
             used_types: BTreeSet::new(),
+            fn_cache: None,
+            codegen_keys: BTreeMap::new(),
         }
     }
 
@@ -497,7 +503,75 @@ impl<'a> Gen<'a> {
                 } else {
                     let is_async = ts_has_flag(item.attrs(), "async");
                     let exported = self.exported_items && !self.decls.private_names.contains(&f.name.lexeme);
-                    self.function_full(f, at, exported, is_async)
+                    let cache_key = self
+                        .codegen_keys
+                        .get(&f.name.lexeme)
+                        .map(|base| crate::cache::keyed_with_flags_live(base, exported, is_async, self.live_hooks));
+                    let track_cache = !self.in_check
+                        && cache_key.is_some()
+                        && self.fn_cache.is_some();
+                    if track_cache
+                        && let (Some(key), Some(cache)) = (cache_key.as_deref(), self.fn_cache.as_mut())
+                        && let Some(hit) = cache.get(key)
+                    {
+                        let code = hit.code.clone();
+                        let imports = hit.imports.clone();
+                        let hooks = hit.hooks.clone();
+                        for imp in imports {
+                            let bucket = self.used_imports.entry(imp.spec).or_default();
+                            if bucket.default_name.is_none() {
+                                bucket.default_name = imp.default_name;
+                            }
+                            if bucket.namespace_name.is_none() {
+                                bucket.namespace_name = imp.namespace_name;
+                            }
+                            bucket.types.extend(imp.types);
+                            bucket.vals.extend(imp.vals);
+                        }
+                        self.hooks.extend(hooks);
+                        return [self.lines.comments_above(at), vec![code]].concat().join("\n");
+                    }
+                    let refusals_before = self.refusals.len();
+                    let hooks_before = self.hooks.len();
+                    let saved_imports = track_cache.then(|| std::mem::take(&mut self.used_imports));
+                    let emitted = self.function_full(f, at, exported, is_async);
+                    if let Some(mut prior_imports) = saved_imports {
+                        let own_imports = std::mem::replace(&mut self.used_imports, BTreeMap::new());
+                        let mut cached_imports = Vec::new();
+                        for (spec, own) in own_imports {
+                            let bucket = prior_imports.entry(spec.clone()).or_default();
+                            if bucket.default_name.is_none() {
+                                bucket.default_name = own.default_name.clone();
+                            }
+                            if bucket.namespace_name.is_none() {
+                                bucket.namespace_name = own.namespace_name.clone();
+                            }
+                            bucket.types.extend(own.types.iter().cloned());
+                            bucket.vals.extend(own.vals.iter().cloned());
+                            cached_imports.push(crate::cache::CachedImport {
+                                spec,
+                                default_name: own.default_name,
+                                namespace_name: own.namespace_name,
+                                types: own.types,
+                                vals: own.vals,
+                            });
+                        }
+                        self.used_imports = prior_imports;
+                        if self.refusals.len() == refusals_before
+                            && let (Some(key), Some(cache)) = (cache_key, self.fn_cache.as_mut())
+                        {
+                            let own_hooks = self.hooks[hooks_before..].to_vec();
+                            cache.put(
+                                key,
+                                crate::cache::CachedFn {
+                                    code: emitted.clone(),
+                                    imports: cached_imports,
+                                    hooks: own_hooks,
+                                },
+                            );
+                        }
+                    }
+                    emitted
                 }
             }
             ItemKind::Const(c) => self.const_item(c, at),

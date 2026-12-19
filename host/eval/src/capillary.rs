@@ -2,7 +2,7 @@
 //! No page code runs here. Each caller owns its memo lifetime.
 use lina::native;
 use lina::vm::{Ctx, api::Api};
-use solve::query::{QueryDb, Report};
+use solve::query::{QueryDb, Report, Tier};
 use std::collections::BTreeMap;
 
 // r[impl page.capillary]
@@ -60,8 +60,58 @@ fn compare<'gc>(_ctx: Ctx<'gc>, names: Vec<String>, before: Vec<String>, after: 
     rows
 }
 
+/// Return sorted `def_name -> CodegenKey::hex()` entries for every definition
+/// checked by the last passing revision of `db` for `tier`.
+// r[impl capillary.codegen-key.host]
+pub fn codegen_keys(db: &QueryDb, tier: Tier) -> BTreeMap<String, String> {
+    db.codegen_keys(tier)
+        .into_iter()
+        .map(|(name, key)| (name, key.hex()))
+        .collect()
+}
+
+fn parse_tier(name: &str) -> Option<Tier> {
+    match name {
+        "bytecode" => Some(Tier::Bytecode),
+        "jit" => Some(Tier::Jit),
+        "tsgen" => Some(Tier::Tsgen),
+        _ => None,
+    }
+}
+
+/// Analyze `names`/`sources` and return sorted `"def=hex"` codegen keys for
+/// the requested tier (`"bytecode"`, `"jit"`, or `"tsgen"`).
+#[native]
+#[effects()]
+#[must_use]
+fn codegen_keys_for<'gc>(
+    _ctx: Ctx<'gc>,
+    names: Vec<String>,
+    sources: Vec<String>,
+    tier: String,
+) -> Vec<String> {
+    if names.is_empty() || names.len() != sources.len() {
+        return Vec::new();
+    }
+    let Some(tier) = parse_tier(&tier) else {
+        return Vec::new();
+    };
+    let mut db = QueryDb::default();
+    let pages = names.iter().cloned().zip(sources).collect();
+    let report = analyze(&mut db, &names[0], &pages);
+    if report.artifact.is_none() {
+        return Vec::new();
+    }
+    codegen_keys(&db, tier)
+        .into_iter()
+        .map(|(name, hex)| format!("{name}={hex}"))
+        .collect()
+}
+
 pub(crate) fn install<'gc>(api: &mut Api<'_, 'gc>) {
-    api.module("capillary").add(compare);
+    let mut module = api.module("capillary");
+    module.add(compare);
+    module.add(codegen_keys_for);
 }
 
 #[cfg(test)]
@@ -101,5 +151,26 @@ mod tests {
         assert_eq!(analyze(&mut db, "entry", &pages).stats.cycles, 1);
         pages.insert("kit".into(), "fn rate() -> int { 2 }".into());
         assert_eq!(analyze(&mut db, "entry", &pages).artifact, first.artifact);
+    }
+
+    // r[verify capillary.codegen-key.host]
+    #[test]
+    fn codegen_keys_separate_tiers_and_survive_whitespace() {
+        let mut db = QueryDb::default();
+        let mut pages = BTreeMap::from([
+            ("entry".into(), "use \"kit\";\nfn due() -> int { rate() }".into()),
+            ("kit".into(), "fn rate() -> int { 2 }".into()),
+        ]);
+        assert!(analyze(&mut db, "entry", &pages).artifact.is_some());
+        let bc = codegen_keys(&db, Tier::Bytecode);
+        let jit = codegen_keys(&db, Tier::Jit);
+        let ts = codegen_keys(&db, Tier::Tsgen);
+        assert!(bc.contains_key("entry::due"));
+        assert_ne!(bc["entry::due"], jit["entry::due"]);
+        assert_ne!(bc["entry::due"], ts["entry::due"]);
+        assert_ne!(jit["entry::due"], ts["entry::due"]);
+        pages.insert("kit".into(), "fn rate() -> int {   2   }\n// comment\n".into());
+        assert!(analyze(&mut db, "entry", &pages).artifact.is_some());
+        assert_eq!(codegen_keys(&db, Tier::Tsgen)["entry::due"], ts["entry::due"]);
     }
 }
