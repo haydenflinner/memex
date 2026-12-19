@@ -74,6 +74,7 @@
     import { parseDialRoute, type ParsedDialRoute } from './operator0.gen';
     import { openOrCreateUserDialRoutePage, syncActiveDocToDialRoute, type OpenDialRouteDetail } from './app/dialroutepage.gen';
     import Toasts from './Toasts.svelte';
+    import GlyphPicker from './GlyphPicker.svelte';
     import HeraldDock from './HeraldDock.svelte';
     import OutboxPill from './OutboxPill.gen.svelte';
     import FlightPill from './FlightPill.gen.svelte';
@@ -159,7 +160,7 @@
     import { peerTile, localTile } from './app/peers';
     import { cardMapH, miniGo } from './app/minimap';
     import { nudgeInk, fontScrub, commitFontEdit, focusEl, setFullFonts } from './app/fonts';
-    import { toggleCodeStyle } from './app/codestyle';
+    import { toggleCodeStyle, toggleGlyphView } from './app/codestyle';
     import { toggleChrome, ribToggle, ribAutoclose } from './app/chrome';
     import { secColor, btnColor, toolColor, tbColorHex, openToolPage, tbPark, pickDraw } from './app/lens';
     import { ageGradient, ageT, AGE_TICKS } from './agescale';
@@ -1562,6 +1563,16 @@
                                         : 'showing braces — click for Python-style indentation (only your view changes)'}
                                     onclick={() => toggleCodeStyle()}
                                 >{ui.codeStyle === 'indent' ? 'def :' : '{ }'}</button>
+                                <!-- Words ↔ Glyphs display toggle: yours alone; source text & def_hash never change -->
+                                <button
+                                    class="barbtn glyph-toggle"
+                                    data-testid="glyph-view-toggle"
+                                    aria-pressed={ui.glyphView === 'glyphs'}
+                                    title={ui.glyphView === 'glyphs'
+                                        ? 'showing Glyphs — click for Words (display only, source stays words)'
+                                        : 'showing Words — click for Glyphs (display only, source stays words)'}
+                                    onclick={() => toggleGlyphView()}
+                                >{ui.glyphView === 'glyphs' ? 'Glyphs' : 'Words'}</button>
                             {/if}
                             {#if card.kind === 'code' || session?.includes}
                                 <!-- `use`/`#include` pin affordance — 📎 toggles live
@@ -4298,6 +4309,7 @@
                 />
             {/await}
         {/if}
+        <GlyphPicker />
         {#if soc.social}
             <Toasts
                 toasts={soc.socialToasts}
@@ -8710,6 +8722,7 @@
     @import './app/styles/graph-map.css';
     @import './app/styles/rail-controls.css';
     @import './app/styles/editor-marks.css';
+    @import './app/styles/glyphs.css';
     @import './app/styles/meaning.css';
     @import './app/styles/debugger.css';
     @import './app/styles/replay.css';

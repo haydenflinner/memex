@@ -259,6 +259,25 @@
                 </div>
 
                 <div class="ss-group">
+                    <div class="ss-label">Code glyph display</div>
+                    <p class="ss-hint">Show Lina identifiers as words or paired glyphs. Your saved source text stays unchanged.</p>
+                    <div class="ss-seg" role="radiogroup" aria-label="Code glyph display">
+                        <button
+                            role="radio"
+                            aria-checked={ui.glyphView !== 'glyphs'}
+                            data-testid="glyph-view-words"
+                            onclick={() => m.setGlyphView('words')}
+                        >Words</button>
+                        <button
+                            role="radio"
+                            aria-checked={ui.glyphView === 'glyphs'}
+                            data-testid="glyph-view-glyphs"
+                            onclick={() => m.setGlyphView('glyphs')}
+                        >Glyphs</button>
+                    </div>
+                </div>
+
+                <div class="ss-group">
                     <div class="ss-label">Quick shortcuts</div>
                     <dl class="ss-keys">
                         <div><dt>Command palette</dt><dd>⌘K or Space</dd></div>

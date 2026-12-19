@@ -28,6 +28,7 @@
     >
         <input
             class="chatin"
+            data-glyph-ctx="chat"
             bind:value={m.draft}
             placeholder={props.onSend ? 'say something…' : (props.hint ?? 'join the library to chat')}
             disabled={!props.onSend}

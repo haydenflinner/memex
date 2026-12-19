@@ -45,6 +45,7 @@
                 {@render linkButtons()}
                 <p class="muted" data-testid="share-can">People who open this link can view the page and draw their own notes on it.</p>
             {/if}
+            <button class="act" data-testid="share-copy-for-me" onclick={() => props.onCopyPage()}><UiIcon name="copy" /> Make a copy that is yours</button>
             <p class="muted">Join to add people, make a link or invite your agent.</p>
             <button class="go wide" data-testid="share-join" onclick={() => props.onJoin()}>Join</button>
         </section>
