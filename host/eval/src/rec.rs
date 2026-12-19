@@ -199,7 +199,7 @@ let digits_sum = hylo_split(
     |n: int| if n < 10 { Split::Leaf(n) } else { Split::Branch(0, [n ~/ 10, n mod 10]) },
     |node: Split<int, int, int>| match node {
         Split::Leaf(d) => d,
-        Split::Branch(_, parts) => parts.fold(0, |a, b| a + b),
+        Split::Branch(_, parts) => parts.collapse(0, |a, b| a + b),
     },
 );
 check digits_sum == 15
