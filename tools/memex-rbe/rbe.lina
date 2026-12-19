@@ -1,0 +1,556 @@
+/// tools/memex-rbe/rbe.lina — Buck2/Bazel-style distributed incremental build
+/// and test runner with two-level early cutoff, separated CAS + Action Cache,
+/// automatic import/dependency extraction, transitive `rdeps`, and parallel
+/// multi-platform execution (macOS, Linux, Windows).
+///
+/// Usage:
+///   tools/lina run tools/memex-rbe/rbe.lina -- run --graph G.json --runners R.json [--root DIR] [--cache DIR] [--target ID] [--platform P] [--explain] [--json]
+///   tools/lina run tools/memex-rbe/rbe.lina -- plan --graph G.json --runners R.json [--root DIR] [--cache DIR] [--target ID] [--platform P] [--explain] [--json]
+///   tools/lina run tools/memex-rbe/rbe.lina -- gc --cache DIR
+///   tools/lina run tools/memex-rbe/rbe.lina -- --self-test
+
+use "./cutoff";
+use "./cas";
+use "./graph";
+use "./executor";
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::sys;
+use std::time;
+
+struct CliCfg {
+    cmd: str,
+    graph_path: str,
+    runners_path: str,
+    root_dir: str,
+    cache_dir: str,
+    filter_target: str,
+    filter_platform: str,
+    explain: bool,
+    json_out: bool,
+    no_probe: bool,
+}
+
+fn dir_of_path(path: str) -> str {
+    let norm = rbe_norm_path(path);
+    let d = rbe_dirname(norm);
+    if d == "" { "." } else { d }
+}
+
+fn parse_cli(args: [str]) -> CliCfg! {
+    let cmd = "run";
+    let graph_path = "";
+    let runners_path = sys::env("MEMEX_RBE_RUNNERS") ?? "";
+    let root_dir = "";
+    let cache_dir = sys::env("MEMEX_RBE_CACHE") ?? ".memex-rbe-cache";
+    let filter_target = "";
+    let filter_platform = "";
+    let explain = false;
+    let json_out = false;
+    let no_probe = false;
+
+    let i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--self-test" {
+            cmd = "self-test";
+        } else if a == "run" || a == "plan" || a == "gc" || a == "help" {
+            if i == 0 { cmd = a; }
+        } else if a == "--plan" {
+            cmd = "plan";
+        } else if a == "--explain" {
+            explain = true;
+        } else if a == "--json" {
+            json_out = true;
+        } else if a == "--no-probe" {
+            no_probe = true;
+        } else if a == "--graph" && i + 1 < args.len() {
+            i += 1;
+            graph_path = args[i];
+        } else if a == "--runners" && i + 1 < args.len() {
+            i += 1;
+            runners_path = args[i];
+        } else if a == "--root" && i + 1 < args.len() {
+            i += 1;
+            root_dir = args[i];
+        } else if a == "--cache" && i + 1 < args.len() {
+            i += 1;
+            cache_dir = args[i];
+        } else if a == "--target" && i + 1 < args.len() {
+            i += 1;
+            filter_target = args[i];
+        } else if a == "--platform" && i + 1 < args.len() {
+            i += 1;
+            filter_platform = args[i];
+        } else if a == "--help" || a == "-h" {
+            cmd = "help";
+        } else {
+            raise t"unknown argument: {a}";
+        }
+        i += 1;
+    }
+
+    if root_dir == "" && graph_path != "" {
+        root_dir = dir_of_path(graph_path);
+    }
+
+    CliCfg {
+        cmd, graph_path, runners_path, root_dir, cache_dir,
+        filter_target, filter_platform, explain, json_out, no_probe,
+    }
+}
+
+/// Read all input files + transitive `use "..."` dependencies under `root_dir`.
+fn load_graph_files(graph: Graph, root_dir: str) -> ({str}, {FileFingerprint})! {
+    let texts: {str} = dict::new();
+    let fps: {FileFingerprint} = dict::new();
+    let queue: [str] = [];
+    let seen: {bool} = dict::new();
+
+    for t in graph.targets {
+        for f in t.inputs {
+            let norm = rbe_norm_path(f);
+            if norm != "" && !(norm in seen) {
+                seen[norm] = true;
+                queue.push(norm);
+            }
+        }
+        if t.action.entry != "" {
+            let en = rbe_norm_path(t.action.entry);
+            if !(en in seen) {
+                seen[en] = true;
+                queue.push(en);
+            }
+        }
+    }
+
+    let idx = 0;
+    while idx < queue.len() {
+        let rel = queue[idx];
+        idx += 1;
+        let abs = rbe_join(root_dir, rel);
+        if !fs::is_file(abs) {
+            raise t"missing input file '{rel}' (resolved to '{abs}')";
+        }
+        let raw = fs::read(abs)?;
+        texts[rel] = raw;
+        fps[rel] = fingerprint_source(rel, raw);
+        for spec in extract_use_specs(rel, raw) {
+            for cand in candidate_use_paths(rel, spec) {
+                if !(cand in seen) {
+                    let cabs = rbe_join(root_dir, cand);
+                    if fs::is_file(cabs) {
+                        seen[cand] = true;
+                        queue.push(cand);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (texts, fps)
+}
+
+/// Collect host env values for keys declared on any target.
+fn collect_env_values(graph: Graph) -> {str} {
+    let out: {str} = dict::new();
+    for t in graph.targets {
+        for k in t.env_keys {
+            if !(k in out) {
+                out[k] = sys::env(k) ?? "";
+            }
+        }
+    }
+    out
+}
+
+/// Probe `lina --version` for each platform referenced by the graph (cached in state).
+fn resolve_tool_digests(graph: Graph, runners: [RunnerCfg], cache_dir: str, no_probe: bool) -> {str} {
+    let out: {str} = dict::new();
+    let needed: {bool} = dict::new();
+    for t in graph.targets {
+        for p in t.platforms { needed[p] = true; }
+    }
+    let tc_path = f"{cache_dir}/state/tool-digests.json";
+    let saved: {str} = dict::new();
+    if fs::is_file(tc_path) {
+        let v = parse::from_json(fs::read(tc_path) absolve |_| "{}") absolve |_| Value::Null;
+        match v.as_dict() {
+            null => {},
+            d? => { for k in d.keys() { saved[k] = d[k]!.str_or(""); } },
+        }
+    }
+
+    for p in needed.keys().sorted() {
+        if no_probe {
+            out[p] = saved[p] ?? f"tool:{p}:unprobed";
+            continue;
+        }
+        match match_runner(runners, p) {
+            null => { out[p] = f"tool:{p}:none"; },
+            rn? => {
+                let probed = probe_tool_digest(rn);
+                if probed == crypto::sha256(f"tool-v1|{rn.platform}|unknown") && p in saved {
+                    out[p] = saved[p]!;
+                } else {
+                    out[p] = probed;
+                    saved[p] = probed;
+                }
+            },
+        }
+    }
+    if !no_probe {
+        let obj: {Value} = dict::new();
+        for k in saved.keys().sorted() {
+            obj[k] = Value::String(saved[k]!);
+        }
+        let _ = write_atomic_str(tc_path, (parse::to_json(Value::Object(obj)) absolve |_| "{}") + "\n") absolve |_| false;
+    }
+    out
+}
+
+/// Print Buck2/Bazel-style explain summary.
+fn print_explain(graph: Graph, plan: PlanSummary, title: str) {
+    print(f"=== memex-rbe {title}: {graph.name} ===");
+    print(f"DICE graph digest: {plan.dice_digest.slice(0, 12)}");
+    print(f"Inputs: {plan.unchanged_files.len()} unchanged, {plan.cutoff_l1_files.len()} L1-cutoff, {plan.changed_files.len()} changed");
+    if plan.cutoff_l1_files.len() > 0 {
+        print(f"  L1 early cutoff files: {plan.cutoff_l1_files.join(", ")}");
+    }
+    if plan.changed_files.len() > 0 {
+        print(f"  Changed files:         {plan.changed_files.join(", ")}");
+    }
+    if plan.affected_targets.len() > 0 {
+        print(f"  Affected rdeps:        {plan.affected_targets.join(", ")}");
+    } else if plan.cutoff_l1_targets.len() > 0 {
+        print(f"  L1 cutoff targets:     {plan.cutoff_l1_targets.join(", ")} (0 downstream invalidations)");
+    }
+    print("Planned actions:");
+    for a in plan.actions {
+        let ak = a.action_key.slice(0, 12);
+        print(f"  [{a.status}] {a.target_id} ({a.platform}) -> {a.runner_id}  ak={ak}  ({a.reason})");
+    }
+}
+
+/// Execute all dirty `(target, platform)` actions in parallel DAG waves,
+/// respecting Level-2 output cutoff between waves.
+fn execute_run(cfg: CliCfg) -> int! {
+    let t_start = time::now_ms();
+    let graph = load_graph(cfg.graph_path)?;
+    let runners = load_runners(cfg.runners_path)?;
+    let (texts, fps) = load_graph_files(graph, cfg.root_dir)?;
+    let prev_snap = snapshot_load(cfg.cache_dir);
+    let env_values = collect_env_values(graph);
+    let tool_digests = resolve_tool_digests(graph, runners, cfg.cache_dir, cfg.no_probe);
+
+    let plan = evaluate_plan(
+        graph, runners, texts, fps, prev_snap, cfg.cache_dir,
+        tool_digests, env_values, cfg.filter_target, cfg.filter_platform,
+    )?;
+
+    if cfg.explain || cfg.cmd == "plan" {
+        if !cfg.json_out {
+            print_explain(graph, plan, if cfg.cmd == "plan" { "plan" } else { "explain" });
+        }
+    }
+
+    if cfg.cmd == "plan" {
+        if cfg.json_out {
+            let acts: [Value] = [];
+            for a in plan.actions {
+                let d: {Value} = dict::new();
+                d["target_id"] = Value::String(a.target_id);
+                d["platform"] = Value::String(a.platform);
+                d["runner_id"] = Value::String(a.runner_id);
+                d["action_key"] = Value::String(a.action_key);
+                d["status"] = Value::String(a.status);
+                d["reason"] = Value::String(a.reason);
+                acts.push(Value::Object(d));
+            }
+            let out: {Value} = dict::new();
+            out["graph"] = Value::String(graph.name);
+            out["changed_files"] = Value::Array(plan.changed_files.map(|x| Value::String(x)));
+            out["cutoff_l1_files"] = Value::Array(plan.cutoff_l1_files.map(|x| Value::String(x)));
+            out["affected_targets"] = Value::Array(plan.affected_targets.map(|x| Value::String(x)));
+            out["actions"] = Value::Array(acts);
+            print(parse::to_json(Value::Object(out))?);
+        }
+        return 0;
+    }
+
+    // Store raw bytes of all input files in CAS (deduplicated by SHA-256).
+    let file_cas_digest: {str} = dict::new();
+    for rel in fps.keys().sorted() {
+        let abs = rbe_join(cfg.root_dir, rel);
+        let (dg, _) = cas_put_file(cfg.cache_dir, abs)?;
+        file_cas_digest[rel] = dg;
+    }
+
+    let run_id = f"{time::now_ms()}";
+    let bundle_dir = f"{cfg.cache_dir}/tmp-bundles-{run_id}";
+    fs::make_dir(bundle_dir)?;
+
+    let to_run = plan.actions.filter(|a| a.status == "RUN");
+    let hits = plan.actions.filter(|a| a.status == "HIT_AC");
+    let unmatched = plan.actions.filter(|a| a.status == "UNMATCHED");
+
+    // Pre-build one minimal CAS tar.gz bundle per dirty target.
+    let target_bundle_b64: {str} = dict::new();
+    let target_bundle_files: {int} = dict::new();
+    let target_bundle_bytes: {int} = dict::new();
+    let seen_b: {bool} = dict::new();
+    for a in to_run {
+        if a.target_id in seen_b { continue; }
+        seen_b[a.target_id] = true;
+        let rt = plan.resolved[a.target_id]!;
+        let closure: {str} = dict::new();
+        for rel in rt.files {
+            closure[rel] = file_cas_digest[rel]!;
+        }
+        let (tgz_path, nf, nb) = build_cas_bundle(cfg.cache_dir, closure, bundle_dir, rbe_slug(a.target_id))?;
+        let raw_tgz = fs::read_bytes(tgz_path)?;
+        target_bundle_b64[a.target_id] = bytes::to_base64(raw_tgz);
+        target_bundle_files[a.target_id] = nf;
+        target_bundle_bytes[a.target_id] = nb;
+    }
+
+    // Group dirty actions by DAG depth wave; launch every action in a wave in parallel!
+    let max_depth = 0;
+    for a in to_run {
+        if a.depth > max_depth { max_depth = a.depth; }
+    }
+
+    let results: [ActionResult] = [];
+    let failed_count = 0;
+    let total_exec_ms = 0;
+    let wave_start_ms = time::now_ms();
+    let cutoff_l2_saved: [str] = [];
+    let depth = 0;
+
+    // Collect output digests for Level-2 cutoff check when upstream wave finishes.
+    let latest_out_digest: {str} = dict::new();
+    for k in prev_snap.targets.keys() {
+        let pt = prev_snap.targets[k]!;
+        if pt.output_summary_digest != "" {
+            latest_out_digest[k] = pt.output_summary_digest;
+        }
+    }
+
+    while depth <= max_depth && to_run.len() > 0 {
+        let wave = to_run.filter(|a| a.depth == depth);
+        if wave.len() == 0 {
+            depth += 1;
+            continue;
+        }
+        let jobs: [RunningJob] = [];
+        for a in wave {
+            let t = graph.by_id[a.target_id]!;
+            let rt = plan.resolved[a.target_id]!;
+            let effective_ak = a.action_key;
+
+            // Level-2 dynamic output cutoff check: when upstream deps have an
+            // output_summary_digest, compute the action key from what they emitted
+            // (not what they read). If an upstream rebuilt to identical bytes,
+            // downstream hits the Action Cache with zero re-execution!
+            if depth > 0 {
+                let dep_tokens: [str] = [];
+                for d in rt.effective_deps {
+                    if d in latest_out_digest {
+                        dep_tokens.push(f"{d}=out:{latest_out_digest[d]!}");
+                    }
+                }
+                if dep_tokens.len() > 0 {
+                    let td = tool_digests[a.platform] ?? "tool:unknown";
+                    let ed = compute_env_digest(t.env_keys, env_values);
+                    effective_ak = compute_action_key(t, a.platform, rt.input_semantic_digest, dep_tokens, td, ed);
+                    match ac_get(cfg.cache_dir, effective_ak) {
+                        null => {},
+                        cached_res? => {
+                            hits.push(PlannedAction {
+                                target_id = a.target_id,
+                                kind = a.kind,
+                                platform = a.platform,
+                                runner_id = cached_res.runner_id,
+                                action_key = effective_ak,
+                                status = "CUTOFF_L2",
+                                reason = "Level-2 output cutoff (upstream output digest unchanged)",
+                                depth = a.depth,
+                            });
+                            cutoff_l2_saved.push(f"{a.target_id} ({a.platform})");
+                            continue;
+                        },
+                    }
+                }
+            }
+
+            let rn = match_runner(runners, a.platform)!;
+            let req = ExecutorRequest {
+                run_id,
+                action_key = effective_ak,
+                target_id = a.target_id,
+                platform = a.platform,
+                runner = rn,
+                action = t.action,
+                bundle_b64 = target_bundle_b64[a.target_id]!,
+                cas_files = target_bundle_files[a.target_id]!,
+                cas_bytes = target_bundle_bytes[a.target_id]!,
+            };
+            let log_p = f"{bundle_dir}/log-{rbe_slug(a.target_id)}-{a.platform}.txt";
+            jobs.push(spawn_action(req, log_p));
+        }
+
+        // Wait for all parallel jobs in this wave to complete.
+        for job in jobs {
+            let res = wait_job(job, cfg.cache_dir);
+            total_exec_ms += res.duration_ms;
+            results.push(res);
+            if res.exit_code == 0 {
+                let _ = ac_put(cfg.cache_dir, res)?;
+                if res.output_summary_digest != "" {
+                    latest_out_digest[res.target_id] = res.output_summary_digest;
+                }
+            } else {
+                failed_count += 1;
+            }
+        }
+        depth += 1;
+    }
+
+    let makespan_ms = time::now_ms() - wave_start_ms;
+    let _ = process::run("rm", ["-rf", bundle_dir]) absolve |_| "";
+
+    // Update persistent snapshot only when all executed actions succeeded.
+    if failed_count == 0 && unmatched.len() == 0 {
+        let next_snap = empty_snapshot();
+        for rel in fps.keys().sorted() {
+            let fp = fps[rel]!;
+            next_snap.files[rel] = PrevFile {
+                raw_sha256 = fp.raw_sha256,
+                semantic_sha256 = fp.semantic_sha256,
+                mode = fp.mode,
+            };
+        }
+        for a in plan.actions {
+            let rt = plan.resolved[a.target_id]!;
+            next_snap.targets[a.target_id] = PrevTarget {
+                action_key = a.action_key,
+                output_summary_digest = latest_out_digest[a.target_id] ?? "",
+                input_digest = rt.input_semantic_digest,
+            };
+        }
+        let _ = snapshot_save(cfg.cache_dir, next_snap)?;
+    }
+
+    let total_ms = time::now_ms() - t_start;
+    if cfg.json_out {
+        let r_arr: [Value] = [];
+        for r in results {
+            r_arr.push(action_result_to_json(r));
+        }
+        let h_arr: [Value] = [];
+        for h in hits {
+            let d: {Value} = dict::new();
+            d["target_id"] = Value::String(h.target_id);
+            d["platform"] = Value::String(h.platform);
+            d["runner_id"] = Value::String(h.runner_id);
+            d["action_key"] = Value::String(h.action_key);
+            d["status"] = Value::String(h.status);
+            d["reason"] = Value::String(h.reason);
+            h_arr.push(Value::Object(d));
+        }
+        let out: {Value} = dict::new();
+        out["ok"] = Value::Bool(failed_count == 0 && unmatched.len() == 0);
+        out["executed"] = Value::Number(results.len().to_float());
+        out["cached"] = Value::Number(hits.len().to_float());
+        out["failed"] = Value::Number(failed_count.to_float());
+        out["unmatched"] = Value::Number(unmatched.len().to_float());
+        out["changed_files"] = Value::Array(plan.changed_files.map(|x| Value::String(x)));
+        out["cutoff_l1_files"] = Value::Array(plan.cutoff_l1_files.map(|x| Value::String(x)));
+        out["cutoff_l2_saved"] = Value::Array(cutoff_l2_saved.map(|x| Value::String(x)));
+        out["affected_targets"] = Value::Array(plan.affected_targets.map(|x| Value::String(x)));
+        out["makespan_ms"] = Value::Number(makespan_ms.to_float());
+        out["sum_duration_ms"] = Value::Number(total_exec_ms.to_float());
+        out["total_ms"] = Value::Number(total_ms.to_float());
+        out["results"] = Value::Array(r_arr);
+        out["hits"] = Value::Array(h_arr);
+        print(parse::to_json(Value::Object(out))?);
+    } else {
+        print(f"=== memex-rbe run summary: {graph.name} ===");
+        for r in results {
+            let st = if r.exit_code == 0 { "PASS" } else { "FAIL" };
+            let ak = r.action_key.slice(0, 12);
+            print(f"  [{st}] {r.target_id} ({r.platform}) runner={r.runner_id} ak={ak} {r.duration_ms}ms cas={r.cas_files}f/{r.cas_bytes}B os=\"{r.os_info}\"");
+            if r.stdout.trim() != "" {
+                for ln in r.stdout.trim().lines() {
+                    print(f"         stdout: {ln}");
+                }
+            }
+            if r.exit_code != 0 && r.stderr.trim() != "" {
+                for ln in r.stderr.trim().lines() {
+                    print(f"         stderr: {ln}");
+                }
+            }
+        }
+        for u in unmatched {
+            print(f"  [UNMATCHED] {u.target_id} ({u.platform}): {u.reason}");
+        }
+        if cutoff_l2_saved.len() > 0 {
+            print(f"  Level-2 output cutoff saved: {cutoff_l2_saved.join(", ")}");
+        }
+        print(f"Totals: executed={results.len()} cached={hits.len()} failed={failed_count} unmatched={unmatched.len()} makespan={makespan_ms}ms sum={total_exec_ms}ms wall={total_ms}ms");
+    }
+
+    if failed_count > 0 || unmatched.len() > 0 { 1 } else { 0 }
+}
+
+fn main() {
+    let args = sys::args();
+    let cfg = parse_cli(args) absolve |e| {
+        print(f"memex-rbe error: {e}");
+        sys::exit(2);
+        CliCfg { cmd = "help", graph_path = "", runners_path = "", root_dir = "", cache_dir = "", filter_target = "", filter_platform = "", explain = false, json_out = false, no_probe = false }
+    };
+
+    if cfg.cmd == "help" {
+        print("memex-rbe: distributed incremental build & test runner");
+        print("  run  --graph G.json --runners R.json [--root DIR] [--cache DIR] [--target ID] [--platform P] [--explain] [--json] [--no-probe]");
+        print("  plan --graph G.json --runners R.json [--root DIR] [--cache DIR] [--target ID] [--platform P] [--explain] [--json] [--no-probe]");
+        print("  gc   --cache DIR");
+        print("  --self-test");
+        return;
+    }
+
+    if cfg.cmd == "self-test" {
+        print("memex-rbe self-test: inline module checks passed");
+        return;
+    }
+
+    if cfg.cmd == "gc" {
+        let (cas_n, ac_n) = cache_stats(cfg.cache_dir);
+        print(f"cache={cfg.cache_dir} cas_blobs={cas_n} ac_entries={ac_n}");
+        return;
+    }
+
+    if cfg.graph_path == "" {
+        print("memex-rbe error: --graph is required");
+        sys::exit(2);
+    }
+    if cfg.runners_path == "" {
+        print("memex-rbe error: --runners (or MEMEX_RBE_RUNNERS) is required");
+        sys::exit(2);
+    }
+
+    let code = execute_run(cfg) absolve |e| {
+        print(f"memex-rbe error: {e}");
+        1
+    };
+    if code != 0 {
+        sys::exit(code);
+    }
+}
+
+main();

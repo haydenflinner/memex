@@ -1,0 +1,780 @@
+/// tools/memex-rbe/graph.lina — Unified declarative target & platform graph,
+/// automatic import/dependency closure extraction, transitive `rdeps` selection,
+/// two-level early cutoff (Level-1 semantic + Level-2 output), REAPI-style
+/// ActionKey computation, and DICE core integration (`tools/lib/dice_cluster.lina`).
+
+use "./cutoff";
+use "./cas";
+use "../lib/dice_cluster";
+use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+
+const ACTION_KEY_SCHEMA = "memex-rbe-ak-v1";
+
+/// How one target executes on a matched runner.
+struct ActionSpec {
+    kind: str,        // "lina-run" | "lina-check" | "cmd" | "none"
+    entry: str,       // relative path for lina-run / lina-check
+    args: [str],      // extra args for lina-run or cmd
+    cmd: str,         // shell command for kind == "cmd"
+    env: {str},       // explicit env vars included in ActionKey
+    outputs: [str],   // declared output paths relative to action work dir
+}
+
+/// One declarative target node in the build/test graph.
+struct Target {
+    id: str,
+    kind: str,        // "lib" | "module" | "test" | "build"
+    inputs: [str],    // declared repo-relative input files
+    deps: [str],      // explicit dependency target IDs (augmented by auto-imports)
+    platforms: [str], // e.g. ["macos", "linux", "windows"] or ["local"]
+    env_keys: [str],  // host env vars folded into ActionKey
+    action: ActionSpec,
+}
+
+/// Declarative graph file loaded from JSON.
+struct Graph {
+    name: str,
+    targets: [Target],
+    by_id: {Target},
+}
+
+/// Runner fleet entry loaded from untracked local config (`--runners` / env var).
+/// Future transports ("iroh-cas", "agentsd") plug into the same schema.
+struct RunnerCfg {
+    id: str,
+    platform: str,    // "macos" | "linux" | "windows" | "local"
+    transport: str,   // "local" | "ssh" | "iroh-cas" | "agentsd"
+    shell: str,       // "posix" | "win-gitbash"
+    host: str,        // ssh target for transport == "ssh"
+    lina: str,        // path to lina binary on that runner
+    slots: int,       // concurrent actions allowed on this runner
+    tags: [str],
+}
+
+/// Resolved input closure and effective dependencies for one target.
+struct ResolvedTarget {
+    id: str,
+    files: [str],                 // sorted unique repo-relative file closure
+    effective_deps: [str],        // explicit deps + auto-inferred import deps
+    auto_deps: [str],             // subset of effective_deps inferred from `use`
+    input_semantic_digest: str,   // SHA-256 of sorted (rel, semantic_sha256)
+    input_raw_digest: str,        // SHA-256 of sorted (rel, raw_sha256)
+}
+
+/// One planned `(target, platform)` execution item.
+struct PlannedAction {
+    target_id: str,
+    kind: str,
+    platform: str,
+    runner_id: str,
+    action_key: str,
+    status: str,      // "HIT_AC" | "RUN" | "CUTOFF_L1" | "CUTOFF_L2" | "UNMATCHED" | "MODULE_ONLY"
+    reason: str,
+    depth: int,
+}
+
+/// Complete change-detection & scheduling plan for `--explain` / `--plan` / `run`.
+struct PlanSummary {
+    changed_files: [str],
+    cutoff_l1_files: [str],
+    unchanged_files: [str],
+    affected_targets: [str],
+    cutoff_l1_targets: [str],
+    cutoff_l2_targets: [str],
+    actions: [PlannedAction],
+    resolved: {ResolvedTarget},
+    file_fps: {FileFingerprint},
+    rdeps: {[str]},
+    dice_digest: str,
+}
+
+fn s_arr(v: Value) -> [str] {
+    let out: [str] = [];
+    match v.as_array() {
+        null => {},
+        xs? => {
+            for x in xs {
+                out.push(x.str_or(""));
+            }
+        },
+    }
+    out
+}
+
+fn s_map(v: Value) -> {str} {
+    let out: {str} = dict::new();
+    match v.as_dict() {
+        null => {},
+        d? => {
+            for k in d.keys() {
+                out[k] = d[k]!.str_or("");
+            }
+        },
+    }
+    out
+}
+
+fn parse_graph(text: str) -> Graph! {
+    let v = parse::from_json(text)?;
+    let name = v.get("name").str_or("unnamed-graph");
+    let targets: [Target] = [];
+    let by_id: {Target} = dict::new();
+    match v.get("targets").as_array() {
+        null => { raise t"graph JSON missing 'targets' array"; },
+        ts? => {
+            for tv in ts {
+                let id = tv.get("id").str_or("");
+                if id == "" { raise t"target missing 'id'"; }
+                let av = tv.get("action");
+                let act = ActionSpec {
+                    kind = av.get("kind").str_or("none"),
+                    entry = rbe_norm_path(av.get("entry").str_or("")),
+                    args = s_arr(av.get("args")),
+                    cmd = av.get("cmd").str_or(""),
+                    env = s_map(av.get("env")),
+                    outputs = s_arr(av.get("outputs")).map(|o| rbe_norm_path(o)),
+                };
+                let t = Target {
+                    id,
+                    kind = tv.get("kind").str_or("test"),
+                    inputs = s_arr(tv.get("inputs")).map(|p| rbe_norm_path(p)),
+                    deps = s_arr(tv.get("deps")),
+                    platforms = s_arr(tv.get("platforms")),
+                    env_keys = s_arr(tv.get("env_keys")),
+                    action = act,
+                };
+                targets.push(t);
+                by_id[id] = t;
+            }
+        },
+    }
+    Graph { name, targets, by_id }
+}
+
+fn load_graph(path: str) -> Graph! {
+    let text = fs::read(path)?;
+    parse_graph(text)
+}
+
+fn parse_runners(text: str) -> [RunnerCfg]! {
+    let v = parse::from_json(text)?;
+    let out: [RunnerCfg] = [];
+    match v.get("runners").as_array() {
+        null => { raise t"runners JSON missing 'runners' array"; },
+        ns? => {
+            for nv in ns {
+                let id = nv.get("id").str_or("");
+                if id == "" { raise t"runner missing 'id'"; }
+                let slots = nv.get("slots").int_or(1);
+                out.push(RunnerCfg {
+                    id,
+                    platform = nv.get("platform").str_or("local"),
+                    transport = nv.get("transport").str_or("local"),
+                    shell = nv.get("shell").str_or("posix"),
+                    host = nv.get("host").str_or(""),
+                    lina = nv.get("lina").str_or(""),
+                    slots = if slots > 0 { slots } else { 1 },
+                    tags = s_arr(nv.get("tags")),
+                });
+            }
+        },
+    }
+    out
+}
+
+fn load_runners(path: str) -> [RunnerCfg]! {
+    let text = fs::read(path)?;
+    parse_runners(text)
+}
+
+/// Find the best runner matching `platform` (supports `"local"` fallback).
+fn match_runner(runners: [RunnerCfg], platform: str) -> RunnerCfg? @scans {
+    for r in runners {
+        if r.platform == platform {
+            return r;
+        }
+    }
+    if platform == "local" {
+        for r in runners {
+            if r.transport == "local" {
+                return r;
+            }
+        }
+    }
+    null
+}
+
+/// Build reverse dependency map: `dep_id -> [target_ids that depend on dep_id]`.
+fn compute_rdeps(targets: [Target], resolved: {ResolvedTarget}) -> {[str]} {
+    let rdeps: {[str]} = dict::new();
+    for t in targets {
+        rdeps[t.id] = [];
+    }
+    for t in targets {
+        let deps = match resolved.get(t.id) {
+            null => t.deps,
+            rt? => rt.effective_deps,
+        };
+        for d in deps {
+            if d in rdeps {
+                let lst = rdeps[d]!;
+                if !lst.contains(t.id) {
+                    lst.push(t.id);
+                    rdeps[d] = lst;
+                }
+            }
+        }
+    }
+    for k in rdeps.keys() {
+        rdeps[k] = rdeps[k]!.sorted();
+    }
+    rdeps
+}
+
+/// Compute transitive reverse-dependency closure starting from `seeds`.
+fn affected_rdeps_closure(rdeps: {[str]}, seeds: [str]) -> [str] {
+    let seen: {bool} = dict::new();
+    let queue: [str] = [];
+    for s in seeds {
+        if !(s in seen) {
+            seen[s] = true;
+            queue.push(s);
+        }
+    }
+    let idx = 0;
+    while idx < queue.len() {
+        let cur = queue[idx];
+        idx += 1;
+        match rdeps.get(cur) {
+            null => {},
+            dependents? => {
+                for nxt in dependents {
+                    if !(nxt in seen) {
+                        seen[nxt] = true;
+                        queue.push(nxt);
+                    }
+                }
+            },
+        }
+    }
+    seen.keys().sorted()
+}
+
+fn topo_visit(
+    id: str,
+    by_id: {Target},
+    resolved: {ResolvedTarget},
+    state: {int},
+    order: [str],
+    depths: {int},
+) -> int! @scans {
+    let st = state[id] ?? 0;
+    if st == 1 { raise t"dependency cycle involving target '{id}'"; }
+    if st == 2 { return depths[id] ?? 0; }
+    state[id] = 1;
+    let deps = match resolved.get(id) {
+        null => by_id[id]!.deps,
+        rt? => rt.effective_deps,
+    };
+    let max_dep = -1;
+    for d in deps {
+        if d in by_id {
+            let dd = topo_visit(d, by_id, resolved, state, order, depths)?;
+            if dd > max_dep { max_dep = dd; }
+        }
+    }
+    state[id] = 2;
+    let depth = max_dep + 1;
+    depths[id] = depth;
+    order.push(id);
+    depth
+}
+
+/// Topological sort with explicit cycle detection. Returns `(order, depths)`.
+fn topo_sort_with_depths(targets: [Target], resolved: {ResolvedTarget}) -> ([str], {int})! {
+    let state: {int} = dict::new(); // 0=unvisited, 1=visiting, 2=done
+    let order: [str] = [];
+    let depths: {int} = dict::new();
+    let by_id: {Target} = dict::new();
+    for t in targets {
+        by_id[t.id] = t;
+    }
+
+    for t in targets.map(|x| x.id).sorted() {
+        let _ = topo_visit(t, by_id, resolved, state, order, depths)?;
+    }
+    (order, depths)
+}
+
+/// Build an owner map: declared repo-relative file -> owning target IDs.
+/// Modules/libs are preferred as owners when a file is declared in multiple targets.
+fn build_file_owners(targets: [Target]) -> {[str]} {
+    let owners: {[str]} = dict::new();
+    for t in targets {
+        for f in t.inputs {
+            let lst = owners[f] ?? [];
+            if !lst.contains(t.id) {
+                lst.push(t.id);
+                owners[f] = lst;
+            }
+        }
+    }
+    owners
+}
+
+/// Walk `use "..."` imports starting from a target's inputs and action entry.
+/// Works purely against `file_texts` so unit tests run completely offline!
+fn resolve_target_with_texts(
+    t: Target,
+    file_texts: {str},
+    file_fps: {FileFingerprint},
+    owners: {[str]},
+    known_targets: {Target},
+) -> ResolvedTarget {
+    let seen_files: {bool} = dict::new();
+    let queue: [str] = [];
+    for f in t.inputs {
+        let norm = rbe_norm_path(f);
+        if norm != "" && !(norm in seen_files) {
+            seen_files[norm] = true;
+            queue.push(norm);
+        }
+    }
+    if t.action.entry != "" {
+        let en = rbe_norm_path(t.action.entry);
+        if !(en in seen_files) {
+            seen_files[en] = true;
+            queue.push(en);
+        }
+    }
+
+    let auto_deps: [str] = [];
+    let effective_deps: [str] = [];
+    for d in t.deps {
+        if !effective_deps.contains(d) {
+            effective_deps.push(d);
+        }
+    }
+
+    let idx = 0;
+    while idx < queue.len() {
+        let cur = queue[idx];
+        idx += 1;
+        match file_texts.get(cur) {
+            null => {},
+            src? => {
+                for spec in extract_use_specs(cur, src) {
+                    for cand in candidate_use_paths(cur, spec) {
+                        if cand in file_texts {
+                            if !(cand in seen_files) {
+                                seen_files[cand] = true;
+                                queue.push(cand);
+                            }
+                            // Synthesize target dependency edge when imported file belongs to another target.
+                            match owners.get(cand) {
+                                null => {},
+                                ows? => {
+                                    for ow in ows {
+                                        if ow != t.id && ow in known_targets {
+                                            if !effective_deps.contains(ow) {
+                                                effective_deps.push(ow);
+                                                auto_deps.push(ow);
+                                            }
+                                        }
+                                    }
+                                },
+                            }
+                            break;
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    let files = seen_files.keys().sorted();
+    let sem_parts: [str] = [];
+    let raw_parts: [str] = [];
+    for f in files {
+        match file_fps.get(f) {
+            null => {
+                sem_parts.push(f"{f}=missing");
+                raw_parts.push(f"{f}=missing");
+            },
+            fp? => {
+                sem_parts.push(f"{f}={fp.semantic_sha256}");
+                raw_parts.push(f"{f}={fp.raw_sha256}");
+            },
+        }
+    }
+    ResolvedTarget {
+        id = t.id,
+        files,
+        effective_deps = effective_deps.sorted(),
+        auto_deps = auto_deps.sorted(),
+        input_semantic_digest = crypto::sha256("inputs-sem-v1\n" + sem_parts.join("\n")),
+        input_raw_digest = crypto::sha256("inputs-raw-v1\n" + raw_parts.join("\n")),
+    }
+}
+
+/// Compute REAPI-style ActionKey for one `(target, platform)` pair.
+fn compute_action_key(
+    t: Target,
+    platform: str,
+    input_semantic_digest: str,
+    dep_digests: [str],
+    tool_digest: str,
+    env_digest: str,
+) -> str @scans {
+    let act_env_parts: [str] = [];
+    for k in t.action.env.keys().sorted() {
+        act_env_parts.push(f"{k}={t.action.env[k]!}");
+    }
+    let payload = [
+        ACTION_KEY_SCHEMA,
+        f"target={t.id}",
+        f"kind={t.kind}",
+        f"platform={platform}",
+        f"action_kind={t.action.kind}",
+        f"entry={t.action.entry}",
+        f"args={t.action.args.join("\0")}",
+        f"cmd={t.action.cmd}",
+        f"outputs={t.action.outputs.sorted().join("\0")}",
+        f"action_env={act_env_parts.join("\0")}",
+        f"inputs={input_semantic_digest}",
+        f"deps={dep_digests.sorted().join("\0")}",
+        f"tool={tool_digest}",
+        f"env={env_digest}",
+    ].join("\n");
+    crypto::sha256(payload)
+}
+
+/// Compute deterministic digest for a runner's selected environment keys.
+fn compute_env_digest(env_keys: [str], env_values: {str}) -> str {
+    if env_keys.len() == 0 { return "env:empty"; }
+    let parts: [str] = [];
+    for k in env_keys.sorted() {
+        parts.push(f"{k}={env_values[k] ?? ""}");
+    }
+    crypto::sha256("env-v1\n" + parts.join("\n"))
+}
+
+/// Evaluate the entire graph using Buck2 DICE (`dice_cluster.lina`) semantics,
+/// Level-1 semantic early cutoff, Level-2 output cutoff, transitive `rdeps`,
+/// and Action Cache lookup. Pure w.r.t. target execution (read-only on AC).
+fn evaluate_plan(
+    graph: Graph,
+    runners: [RunnerCfg],
+    file_texts: {str},
+    file_fps: {FileFingerprint},
+    prev_snap: Snapshot,
+    cache_dir: str,
+    tool_digests: {str},
+    env_values: {str},
+    filter_target: str,
+    filter_platform: str,
+) -> PlanSummary! {
+    let owners = build_file_owners(graph.targets);
+    let resolved: {ResolvedTarget} = dict::new();
+    for t in graph.targets {
+        resolved[t.id] = resolve_target_with_texts(t, file_texts, file_fps, owners, graph.by_id);
+    }
+
+    let rdeps = compute_rdeps(graph.targets, resolved);
+    let (order, depths) = topo_sort_with_depths(graph.targets, resolved)?;
+
+    // Classify every file against prev_snap (detect Level-1 early cutoff!).
+    let changed_files: [str] = [];
+    let cutoff_l1_files: [str] = [];
+    let unchanged_files: [str] = [];
+    for path in file_fps.keys().sorted() {
+        let fp = file_fps[path]!;
+        match prev_snap.files.get(path) {
+            null => { changed_files.push(path); },
+            pf? => {
+                if fp.raw_sha256 == pf.raw_sha256 {
+                    unchanged_files.push(path);
+                } else if fp.semantic_sha256 == pf.semantic_sha256 {
+                    cutoff_l1_files.push(path);
+                } else {
+                    changed_files.push(path);
+                }
+            },
+        }
+    }
+
+    // Identify direct seed targets for changed vs L1-cutoff files.
+    let direct_seeds: [str] = [];
+    let cutoff_l1_targets: [str] = [];
+    for t in graph.targets {
+        let rt = resolved[t.id]!;
+        let has_sem_change = false;
+        let has_l1_only = false;
+        for f in rt.files {
+            if changed_files.contains(f) {
+                has_sem_change = true;
+            } else if cutoff_l1_files.contains(f) {
+                has_l1_only = true;
+            }
+        }
+        if has_sem_change {
+            direct_seeds.push(t.id);
+        } else if has_l1_only {
+            cutoff_l1_targets.push(t.id);
+        }
+    }
+
+    let affected_targets = affected_rdeps_closure(rdeps, direct_seeds);
+
+    // Feed graph + semantic input digests into DICE core (`tools/lib/dice_cluster.lina`).
+    let st = new_cluster("memex-rbe", "local");
+    let (st1, _) = step(st, Event::Declare {
+        key = "__root__", cmd = "", deps = [], needs = [], class = "background",
+    });
+    st = st1;
+    for id in order {
+        let t = graph.by_id[id]!;
+        let rt = resolved[id]!;
+        let ik = f"in:{id}";
+        let (sa, _) = step(st, Event::Input { key = ik, hash = rt.input_semantic_digest });
+        let dep_keys: [str] = [ik];
+        for d in rt.effective_deps {
+            if d in graph.by_id { dep_keys.push(d); }
+        }
+        let (sb, _) = step(sa, Event::Declare {
+            key = id,
+            cmd = f"{t.action.kind}:{t.action.entry}:{t.action.cmd}",
+            deps = dep_keys,
+            needs = ["rbe"],
+            class = "background",
+        });
+        st = sb;
+        if t.action.kind != "none" {
+            let (sc, _) = step(st, Event::Want { waiter = "cli", key = id });
+            st = sc;
+        }
+    }
+    let dice_digest = digest(st);
+
+    // Compute ActionKeys in topological order & probe Action Cache.
+    let actions: [PlannedAction] = [];
+    let cutoff_l2_targets: [str] = [];
+    let target_dep_token: {str} = dict::new();
+
+    for id in order {
+        let t = graph.by_id[id]!;
+        let rt = resolved[id]!;
+
+        // Build dependency tokens: prefer upstream output_summary_digest (Level-2 cutoff!).
+        let dep_tokens: [str] = [];
+        for d in rt.effective_deps {
+            if d in target_dep_token {
+                dep_tokens.push(target_dep_token[d]!);
+            }
+        }
+
+        // Pure module/lib node with no executable action: propagate semantic digest.
+        if t.action.kind == "none" || t.platforms.len() == 0 {
+            target_dep_token[id] = f"{id}=mod:{rt.input_semantic_digest}";
+            if filter_target == "" || filter_target == id {
+                actions.push(PlannedAction {
+                    target_id = id,
+                    kind = t.kind,
+                    platform = "none",
+                    runner_id = "-",
+                    action_key = crypto::sha256(f"{id}:{rt.input_semantic_digest}"),
+                    status = if cutoff_l1_targets.contains(id) { "CUTOFF_L1" } else { "MODULE_ONLY" },
+                    reason = if cutoff_l1_targets.contains(id) {
+                        "comment/whitespace-only edit; semantic digest unchanged"
+                    } else {
+                        "virtual module node (no action)"
+                    },
+                    depth = depths[id] ?? 0,
+                });
+            }
+            continue;
+        }
+
+        let env_digest = compute_env_digest(t.env_keys, env_values);
+        let first_ak = "";
+        let last_out_digest = "";
+        let any_hit = false;
+
+        for plat in t.platforms {
+            if filter_target != "" && filter_target != id { continue; }
+            if filter_platform != "" && filter_platform != plat { continue; }
+
+            let runner = match_runner(runners, plat);
+            let tool_digest = tool_digests[plat] ?? "tool:unknown";
+            let ak = compute_action_key(t, plat, rt.input_semantic_digest, dep_tokens, tool_digest, env_digest);
+            if first_ak == "" { first_ak = ak; }
+
+            match runner {
+                null => {
+                    actions.push(PlannedAction {
+                        target_id = id,
+                        kind = t.kind,
+                        platform = plat,
+                        runner_id = "NONE",
+                        action_key = ak,
+                        status = "UNMATCHED",
+                        reason = f"no runner configured for platform '{plat}'",
+                        depth = depths[id] ?? 0,
+                    });
+                },
+                rn? => {
+                    let cached = if cache_dir != "" { ac_get(cache_dir, ak) } else { null };
+                    match cached {
+                        null => {
+                            let reason = if !(id in prev_snap.targets) {
+                                "cold (no prior Action Cache entry)"
+                            } else if direct_seeds.contains(id) {
+                                "direct semantic input change"
+                            } else if affected_targets.contains(id) {
+                                "transitive rdeps invalidation"
+                            } else {
+                                "Action Cache miss (toolchain/env/dep changed)"
+                            };
+                            actions.push(PlannedAction {
+                                target_id = id,
+                                kind = t.kind,
+                                platform = plat,
+                                runner_id = rn.id,
+                                action_key = ak,
+                                status = "RUN",
+                                reason,
+                                depth = depths[id] ?? 0,
+                            });
+                        },
+                        res? => {
+                            any_hit = true;
+                            if res.output_summary_digest != "" {
+                                last_out_digest = res.output_summary_digest;
+                            }
+                            let reason = if cutoff_l1_targets.contains(id) {
+                                "Level-1 early cutoff (semantic digest preserved)"
+                            } else {
+                                "Action Cache hit"
+                            };
+                            actions.push(PlannedAction {
+                                target_id = id,
+                                kind = t.kind,
+                                platform = plat,
+                                runner_id = res.runner_id,
+                                action_key = ak,
+                                status = "HIT_AC",
+                                reason,
+                                depth = depths[id] ?? 0,
+                            });
+                        },
+                    }
+                },
+            }
+        }
+
+        // Propagate Level-2 output digest when available (else semantic digest + action_key).
+        if last_out_digest != "" {
+            target_dep_token[id] = f"{id}=out:{last_out_digest}";
+        } else if any_hit {
+            target_dep_token[id] = f"{id}=ac:{first_ak}";
+        } else {
+            match prev_snap.targets.get(id) {
+                null => {
+                    target_dep_token[id] = f"{id}=in:{rt.input_semantic_digest}";
+                },
+                pt? => {
+                    if pt.output_summary_digest != "" && !direct_seeds.contains(id) {
+                        target_dep_token[id] = f"{id}=out:{pt.output_summary_digest}";
+                    } else {
+                        target_dep_token[id] = f"{id}=in:{rt.input_semantic_digest}";
+                    }
+                },
+            }
+        }
+    }
+
+    PlanSummary {
+        changed_files,
+        cutoff_l1_files,
+        unchanged_files,
+        affected_targets,
+        cutoff_l1_targets,
+        cutoff_l2_targets,
+        actions,
+        resolved,
+        file_fps,
+        rdeps,
+        dice_digest,
+    }
+}
+
+// ── Inline self-checks ────────────────────────────────────────────────────
+
+check {
+    let g_json = "{\"name\":\"t\",\"targets\":[{\"id\":\"core\",\"kind\":\"module\",\"inputs\":[\"core.lina\"],\"deps\":[],\"platforms\":[],\"action\":{\"kind\":\"none\"}},{\"id\":\"t_multi\",\"kind\":\"test\",\"inputs\":[\"t_multi.lina\"],\"deps\":[],\"platforms\":[\"macos\",\"linux\",\"windows\"],\"action\":{\"kind\":\"lina-run\",\"entry\":\"t_multi.lina\"}},{\"id\":\"t_sib\",\"kind\":\"test\",\"inputs\":[\"t_sib.lina\"],\"deps\":[],\"platforms\":[\"macos\",\"linux\",\"windows\"],\"action\":{\"kind\":\"lina-run\",\"entry\":\"t_sib.lina\"}}]}";
+    let g = parse_graph(g_json)!;
+    let r_json = "{\"runners\":[{\"id\":\"m\",\"platform\":\"macos\",\"transport\":\"local\"},{\"id\":\"l\",\"platform\":\"linux\",\"transport\":\"ssh\"},{\"id\":\"w\",\"platform\":\"windows\",\"transport\":\"ssh\"}]}";
+    let rs = parse_runners(r_json)!;
+    let texts: {str} = dict::new();
+    texts["core.lina"] = "fn val() -> int { 1 }";
+    texts["t_multi.lina"] = "use \"./core\";\ncheck val() == 1";
+    texts["t_sib.lina"] = "check 2 + 2 == 4";
+    let fps: {FileFingerprint} = dict::new();
+    for k in texts.keys() { fps[k] = fingerprint_source(k, texts[k]!); }
+    let plan = evaluate_plan(g, rs, texts, fps, empty_snapshot(), "", dict::new(), dict::new(), "", "")!;
+    // Auto-import linked t_multi -> core, NOT t_sib -> core!
+    plan.resolved["t_multi"]!.auto_deps == ["core"] &&
+    plan.resolved["t_sib"]!.auto_deps == [] &&
+    plan.rdeps["core"]! == ["t_multi"] &&
+    plan.actions.filter(|a| a.status == "RUN").len() == 6
+}
+
+check {
+    // Level-1 early cutoff: comment/whitespace edit in core keeps semantic digest & produces 0 affected targets.
+    let g_json = "{\"name\":\"c\",\"targets\":[{\"id\":\"core\",\"kind\":\"module\",\"inputs\":[\"core.lina\"],\"deps\":[],\"platforms\":[],\"action\":{\"kind\":\"none\"}},{\"id\":\"t_dep\",\"kind\":\"test\",\"inputs\":[\"t_dep.lina\"],\"deps\":[],\"platforms\":[\"macos\",\"linux\",\"windows\"],\"action\":{\"kind\":\"lina-run\",\"entry\":\"t_dep.lina\"}}]}";
+    let g = parse_graph(g_json)!;
+    let rs = parse_runners("{\"runners\":[{\"id\":\"m\",\"platform\":\"macos\"},{\"id\":\"l\",\"platform\":\"linux\"},{\"id\":\"w\",\"platform\":\"windows\"}]}")!;
+    let t1: {str} = dict::new();
+    t1["core.lina"] = "fn v() -> int { 7 }";
+    t1["t_dep.lina"] = "use \"./core\";\ncheck v() == 7";
+    let fp1: {FileFingerprint} = dict::new();
+    for k in t1.keys() { fp1[k] = fingerprint_source(k, t1[k]!); }
+    let prev = empty_snapshot();
+    for k in fp1.keys() {
+        prev.files[k] = PrevFile { raw_sha256 = fp1[k]!.raw_sha256, semantic_sha256 = fp1[k]!.semantic_sha256, mode = fp1[k]!.mode };
+    }
+    let t2: {str} = dict::new();
+    t2["core.lina"] = "// doc comment added\n\nfn v() -> int {  7  } // trailing\n";
+    t2["t_dep.lina"] = t1["t_dep.lina"]!;
+    let fp2: {FileFingerprint} = dict::new();
+    for k in t2.keys() { fp2[k] = fingerprint_source(k, t2[k]!); }
+    let plan = evaluate_plan(g, rs, t2, fp2, prev, "", dict::new(), dict::new(), "", "")!;
+    plan.cutoff_l1_files == ["core.lina"] &&
+    plan.changed_files == [] &&
+    plan.affected_targets == [] &&
+    plan.cutoff_l1_targets == ["core", "t_dep"]
+}
+
+check {
+    // Level-2 output cutoff: downstream ActionKey depends on upstream output_summary_digest,
+    // NOT upstream input digest when output digest is known.
+    let d_target = Target {
+        id = "downstream", kind = "test", inputs = [], deps = ["gen"],
+        platforms = ["linux"], env_keys = [],
+        action = ActionSpec { kind = "cmd", entry = "", args = [], cmd = "true", env = dict::new(), outputs = [] },
+    };
+    let k1 = compute_action_key(d_target, "linux", "inA", ["gen=out:deadbeef"], "t1", "e1");
+    let k2 = compute_action_key(d_target, "linux", "inA", ["gen=out:deadbeef"], "t1", "e1");
+    let k3 = compute_action_key(d_target, "linux", "inA", ["gen=out:cafebabe"], "t1", "e1");
+    k1 == k2 && k1 != k3
+}
+
+check {
+    // Cycle detection rejects cyclic graphs cleanly.
+    let g = parse_graph("{\"name\":\"cyc\",\"targets\":[{\"id\":\"a\",\"deps\":[\"b\"],\"action\":{\"kind\":\"none\"}},{\"id\":\"b\",\"deps\":[\"a\"],\"action\":{\"kind\":\"none\"}}]}")!;
+    let res = topo_sort_with_depths(g.targets, dict::new()) absolve |_| ([], dict::new());
+    res.0.len() == 0
+}
