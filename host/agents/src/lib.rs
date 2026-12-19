@@ -1,0 +1,16 @@
+//! `memex-agents`: headless daemon implementing `memex.agents.v1`.
+//!
+//! Selective MIT extraction of driver, account-isolation, and guard patterns
+//! from `nodelike/sikemux` (MIT, Copyright (c) 2026 nodelike), re-homed behind
+//! Memex's Keycard verifier (`literate-seal`), `0600` loopback Unix socket,
+//! RFC 8949 CBOR event stream (`ciborium`), and system `git` subprocess helpers.
+
+pub mod accounts;
+pub mod auth;
+pub mod driver;
+pub mod drivers;
+pub mod guard;
+pub mod ipc;
+pub mod protocol;
+
+pub const PROTOCOL: &str = protocol::AGENTS_PROTOCOL;

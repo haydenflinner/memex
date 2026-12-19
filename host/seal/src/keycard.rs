@@ -62,9 +62,12 @@ pub struct Grant {
     pub id: String,
     pub parent: String,
     pub label: String,
-    /// `all`, `shelf:<p>[,<p>]`, `page:<path>`, `sqlite:<db>:<t>[,<t>]`.
+    /// `all`, `shelf:<p>[,<p>]`, `page:<path>`, `sqlite:<db>:<t>[,<t>]`,
+    /// `agent:<id|*>`, `harness:<claude|codex|antigravity|devin|acp|*>`,
+    /// or `worktree:<repo>:<branch>`.
     pub scope: String,
-    /// Canonical, comma separated, from `read`, `append`, `edit`.
+    /// Canonical, comma separated, from `read`, `append`, `edit`,
+    /// `agent.read`, `agent.approve`, `agent.steer`, `agent.spawn`, `agent.bypass`.
     pub powers: String,
     pub delegate: bool,
     pub ttl: String,
@@ -176,6 +179,34 @@ fn check_scope(scope: &str) -> Result<(), KeycardError> {
             }
             Ok(())
         }
+        "agent" => {
+            if body == "*" || (name_ok(body) && !body.contains(['*', ':'])) {
+                Ok(())
+            } else {
+                err(format!("bad agent scope '{scope}'"))
+            }
+        }
+        "harness" => {
+            if matches!(
+                body,
+                "*" | "claude" | "codex" | "antigravity" | "devin" | "acp"
+            ) {
+                Ok(())
+            } else {
+                err(format!("bad harness scope '{scope}'"))
+            }
+        }
+        "worktree" => {
+            let parts: Vec<&str> = body.split(':').collect();
+            if parts.len() != 2 || !name_ok(parts[0]) || parts[0].contains('*') {
+                return err(format!("bad worktree scope '{scope}'"));
+            }
+            let branch = parts[1];
+            if !name_ok(branch) || (branch.contains('*') && !branch.ends_with('*')) {
+                return err(format!("bad worktree branch pattern '{scope}'"));
+            }
+            Ok(())
+        }
         _ => err(format!("bad scope '{scope}'")),
     }
 }
@@ -234,14 +265,53 @@ pub fn scope_widens(parent: &str, child: &str) -> Option<String> {
                 .find(|t| !pt.contains(t))
                 .map(|t| format!("scope widens: table {t} is not in {pts}"))
         }
+        ("agent", "agent") => {
+            if pb == "*" || pb == cb {
+                None
+            } else {
+                no()
+            }
+        }
+        ("harness", "harness") => {
+            if pb == "*" || pb == cb {
+                None
+            } else {
+                no()
+            }
+        }
+        ("worktree", "worktree") => {
+            let (prepo, pbranch) = pb.split_once(':').unwrap_or((pb, ""));
+            let (crepo, cbranch) = cb.split_once(':').unwrap_or((cb, ""));
+            if prepo != crepo {
+                return Some(format!("scope widens: repo {crepo} is not {prepo}"));
+            }
+            if pat_covers_pat(pbranch, cbranch) {
+                None
+            } else {
+                Some(format!("scope widens: branch {pbranch} does not cover {cbranch}"))
+            }
+        }
         _ => no(),
     }
 }
 
+const AGENT_POWERS: [&str; 5] = [
+    "agent.read",
+    "agent.approve",
+    "agent.steer",
+    "agent.spawn",
+    "agent.bypass",
+];
+
 fn norm_powers(raw: &str) -> Result<String, KeycardError> {
     let ps = list(raw);
-    if let Some(p) = ps.iter().find(|p| !matches!(**p, "read" | "append" | "edit")) {
-        return err(format!("power must be read, append or edit (got '{p}')"));
+    if let Some(p) = ps
+        .iter()
+        .find(|p| !matches!(**p, "read" | "append" | "edit") && !AGENT_POWERS.contains(p))
+    {
+        return err(format!(
+            "power must be read, append, edit, or agent.{{read,approve,steer,spawn,bypass}} (got '{p}')"
+        ));
     }
     let mut out = Vec::new();
     if ps.contains(&"read") || ps.contains(&"edit") {
@@ -252,6 +322,12 @@ fn norm_powers(raw: &str) -> Result<String, KeycardError> {
     }
     if ps.contains(&"edit") {
         out.push("edit");
+    }
+    // Agent powers are strictly explicit: `agent.bypass` is never implied by `agent.steer`.
+    for ap in AGENT_POWERS {
+        if ps.contains(&ap) {
+            out.push(ap);
+        }
     }
     Ok(out.join(","))
 }
@@ -581,6 +657,33 @@ fn allows_one(g: &Grant, action: &str, target: &str) -> bool {
             _ => false,
         };
     }
+    if let Some(agent_id) = target.strip_prefix("agent:") {
+        return match k {
+            "all" => true,
+            "agent" => body == "*" || body == agent_id,
+            _ => false,
+        };
+    }
+    if let Some(harness) = target.strip_prefix("harness:") {
+        return match k {
+            "all" => true,
+            "harness" => body == "*" || body == harness,
+            _ => false,
+        };
+    }
+    if let Some(rest) = target.strip_prefix("worktree:") {
+        let Some((repo, branch)) = rest.split_once(':') else {
+            return false;
+        };
+        return match k {
+            "all" => true,
+            "worktree" => {
+                let (grepo, gbranch) = body.split_once(':').unwrap_or((body, ""));
+                grepo == repo && pat_covers_path(gbranch, branch)
+            }
+            _ => false,
+        };
+    }
     match k {
         "all" => true,
         "shelf" => list(body).iter().any(|p| pat_covers_path(p, target)),
@@ -846,5 +949,65 @@ mod tests {
         assert!(allows(&r, "read", "sqlite:shop:payroll"));
         assert!(!allows(&r, "edit", "sqlite:shop:payroll"));
         assert!(!allows(&r, "append", "sqlite:shop:payroll"));
+    }
+
+    // r[verify memex.agents.keycard-scope]
+    #[test]
+    fn agent_scopes_and_powers_narrow_without_implicit_bypass() {
+        assert_eq!(scope_widens("agent:*", "agent:ag-1"), None);
+        assert!(scope_widens("agent:ag-1", "agent:ag-2").is_some());
+        assert_eq!(scope_widens("harness:*", "harness:devin"), None);
+        assert!(scope_widens("harness:claude", "harness:codex").is_some());
+        assert_eq!(
+            scope_widens("worktree:dsa:feat/*", "worktree:dsa:feat/p1a"),
+            None
+        );
+        assert!(scope_widens("worktree:dsa:feat/*", "worktree:other:feat/p1a").is_some());
+        assert!(scope_widens("worktree:dsa:feat/*", "worktree:dsa:main").is_some());
+        assert_eq!(scope_widens("all", "agent:ag-1"), None);
+        assert!(scope_widens("agent:*", "all").is_some());
+
+        let g = grant(
+            "k_ag",
+            "",
+            "agent:*",
+            "agent.read,agent.approve,agent.steer,agent.spawn",
+            true,
+            "24h",
+            NOW + 86_400_000,
+        );
+        check_grant(&g).unwrap();
+        let tok = mint(SECRET, &g).unwrap();
+        let k = verify(&tok, SECRET, &none(), NOW).unwrap();
+        assert!(allows(&k, "agent.steer", "agent:ag-1"));
+        assert!(allows(&k, "agent.spawn", "agent:ag-1"));
+        assert!(!allows(&k, "agent.bypass", "agent:ag-1"));
+
+        let bypass_child = grant(
+            "k_bypass",
+            "k_ag",
+            "agent:ag-1",
+            "agent.steer,agent.bypass",
+            false,
+            "2h",
+            NOW + 7_200_000,
+        );
+        let err = shrink(&tok, &bypass_child).unwrap_err();
+        assert!(err.0.contains("power widens: agent.bypass"), "{err}");
+
+        let ok_child = grant(
+            "k_narrow",
+            "k_ag",
+            "agent:ag-1",
+            "agent.read,agent.approve",
+            false,
+            "2h",
+            NOW + 7_200_000,
+        );
+        let child_tok = shrink(&tok, &ok_child).unwrap();
+        let child_k = verify(&child_tok, SECRET, &none(), NOW).unwrap();
+        assert!(allows(&child_k, "agent.approve", "agent:ag-1"));
+        assert!(!allows(&child_k, "agent.approve", "agent:ag-2"));
+        assert!(!allows(&child_k, "agent.steer", "agent:ag-1"));
     }
 }
