@@ -1,0 +1,515 @@
+/// tools/memex-web/chunk-budget.lina — the first-load chunk budget (item 281).
+///
+/// The first-load plan (host/web/rules/chunkplan.lina) gives every module one
+/// coarse chunk. This tool checks that the plan holds, in two places:
+///
+///   --source   (default) Reads the static imports of `host/web/src` from
+///              `main.ts` and `App.svelte`. It needs no build: only the files
+///              that `tools/memex tsgen` ejects. It fails when the first load
+///              reaches the paint engine, the code editor or a bar that only
+///              shows in a call. It also fails when a module that the plan
+///              names for a lazy group is imported statically and is not in
+///              the list of known cases (HELD_OK).
+///   --dist DIR Reads a built bundle: `index.html`, `warm-manifest.json` and
+///              the files in `assets/`. It fails when the page loads too many
+///              files or too many bytes at once, when a boot chunk imports a
+///              lazy chunk, or when a warm list is wrong.
+///   --self-test  Unit checks of the parsers. No repo access.
+///
+///   tools/memex web chunks
+///   tools/memex web chunks --why sonif
+///   tools/memex web chunks --dist host/web/.devnet/dag-bundle-check
+///   tools/memex web chunks --self-test
+///
+/// Exit 0: the plan holds. Exit 1: a check failed. Exit 2: an input is missing.
+
+use std::cli;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::Path;
+use std::process;
+use std::sys;
+use "../../host/web/rules/chunkplan";
+
+struct Args {
+    dist: str = "" @help("A built bundle to check (the directory with index.html)"),
+    source: bool = false @help("Check the source import graph (the default with no --dist)"),
+    why: str = "" @help("Print the import chain that reaches each module whose path contains this text"),
+    list: bool = false @help("Print every module the first load reaches, with its group and size"),
+    max_files: int = 8 @help("The most script files index.html may load at once"),
+    max_gz_kib: int = 1150 @help("The most gzip KiB of script that index.html may load at once"),
+    self_test: bool = false @help("Run the unit checks and exit"),
+}
+
+/// The item's goal for the scripts a page loads at once, in gzip KiB. The
+/// tool reports it. `--max-gz-kib` is the ceiling that fails.
+const TARGET_GZ_KIB: int = 600;
+
+/// Before the plan: files, raw MiB and gzip MiB that index.html preloaded.
+const BASELINE: str = "106 files, 3.53 MiB raw, 1.12 MiB gzip";
+
+// ── the source import graph ─────────────────────────────────────────────────
+
+struct Edges { stat: [str], dynamic: [str] }
+
+fn dirname(p: str) -> str {
+    let parts = p.split("/");
+    parts.slice(0, parts.len() - 1).join("/")
+}
+
+fn norm(p: str) -> str {
+    let out: [str] = [];
+    for seg in p.split("/") {
+        if seg == "." || seg == "" { continue; }
+        if seg == ".." {
+            if out.len() > 0 { out.pop(); }
+            continue;
+        }
+        out.push(seg);
+    }
+    "/" + out.join("/")
+}
+
+/// The script text of a Svelte file, or the file itself for a module.
+fn script_text(path: str, src: str) -> str {
+    if !path.ends_with(".svelte") { return src; }
+    let out = "";
+    for m in re"(?s)<script[^>]*>(.*?)</script>".captures_all(src) {
+        if m.len() >= 2 { out = out + m[1] + "\n"; }
+    }
+    out
+}
+
+/// Whether an import clause names only types (`type { A }`, `{ type A, type B }`).
+/// The bundler erases such an import, so it is no edge.
+fn clause_is_type(clause: str) -> bool {
+    let c = clause.trim();
+    if c.starts_with("type ") || c.starts_with("type{") { return true; }
+    if c.starts_with("{") && c.ends_with("}") {
+        let inner = c.slice(1, c.len() - 1);
+        let names = inner.split(",").map(|s| s.trim()).filter(|s| s != "");
+        if names.len() > 0 && names.all(|s| s.starts_with("type ")) { return true; }
+    }
+    false
+}
+
+/// The static and dynamic import specifiers of one file.
+fn extract(path: str, raw: str) -> Edges {
+    let src = script_text(path, raw);
+    let no_block = re"(?s)/\*.*?\*/".replace_all(src, " ");
+    let text = re"(?m)(^|[^:\\\])//[^\\n]*".replace_all(no_block, "$1");
+    let stat: [str] = [];
+    let dynamic: [str] = [];
+    for m in re"(?m)^[ \t]*import\s*['\"]([^'\"]+)['\"]".captures_all(text) {
+        if m.len() >= 2 { stat.push(m[1]); }
+    }
+    for m in re"(?m)^[ \t]*(?:import|export)\b([^;='\"()]*?)\bfrom\s*['\"]([^'\"]+)['\"]".captures_all(text) {
+        if m.len() >= 3 && !clause_is_type(m[1]) { stat.push(m[2]); }
+    }
+    for m in re"\bimport\s*\(\s*['\"]([^'\"]+)['\"]\s*\)".captures_all(text) {
+        if m.len() >= 2 { dynamic.push(m[1]); }
+    }
+    Edges { stat, dynamic }
+}
+
+/// The wasm packages that vite.config.ts aliases. Each loads on its own.
+const ALIASES: [str] = ["literate-wasm", "literate-wasm-lite", "literate-net", "literate-seal-wasm", "literate-mls-wasm", "lit-nu", "literate-typeset-wasm-pkg", "lit-py", "littlejs", "rapier3d", "rapier2d", "racer"];
+
+/// A specifier as a graph node: a file path, `npm:<package>`, `alias:<name>`,
+/// or "" for something the bundler does not put in a script chunk.
+fn resolve(from: str, spec0: str) -> str {
+    let q = spec0.split("?");
+    let spec = q[0];
+    let query = if q.len() > 1 { q[1] } else { "" };
+    if query.contains("worker") || query.contains("url") { return ""; }
+    if spec.starts_with(".") {
+        let base = norm(dirname(from) + "/" + spec);
+        for ext in ["", ".ts", ".js", ".svelte", ".svelte.ts", ".json", ".mjs"] {
+            let cand = base + ext;
+            if fs::is_file(cand) { return cand; }
+        }
+        return "";
+    }
+    if spec.starts_with("/") || spec.starts_with("node:") || spec.starts_with("virtual:") { return ""; }
+    let segs = spec.split("/");
+    if ALIASES.contains(segs[0]) { return "alias:" + segs[0]; }
+    if spec.starts_with("@") && segs.len() >= 2 { return "npm:" + segs[0] + "/" + segs[1]; }
+    "npm:" + segs[0]
+}
+
+fn is_code(p: str) -> bool {
+    p.ends_with(".ts") || p.ends_with(".js") || p.ends_with(".svelte") || p.ends_with(".mjs")
+}
+
+/// What one entry reaches through static imports: the modules in the order
+/// found, and for each module the module that first imported it.
+struct Reach { order: [str], parent: {str} }
+
+fn reach(entry: str) -> Reach @scans {
+    let parent: {str} = dict::new();
+    let order: [str] = [entry];
+    parent[entry] = "";
+    let i = 0;
+    while i < order.len() {
+        let cur = order[i];
+        i += 1;
+        if cur.starts_with("npm:") || cur.starts_with("alias:") || !is_code(cur) { continue; }
+        let e = extract(cur, fs::read(cur) absolve |_| "");
+        for s in e.stat {
+            let r = resolve(cur, s);
+            if r != "" && !(r in parent) {
+                parent[r] = cur;
+                order.push(r);
+            }
+        }
+    }
+    Reach { order, parent }
+}
+
+/// The plan's name for a graph node (`src/x.gen.ts`, `npm:svelte`).
+fn key_of(web: str, node: str) -> str {
+    if node.starts_with("npm:") || node.starts_with("alias:") { return node; }
+    node.replace(web, "")
+}
+
+// ── what the first load must not reach ──────────────────────────────────────
+
+/// The paint engine: the GPU backend, its baked shaders and the executor.
+// r[verify app.load.chunks.paint-async]
+fn is_paint_heavy(key: str) -> bool {
+    re"^src/paint/(backend|shaders_baked|engine|gpu|gpuexec)(\.gen)?\.ts$".is_match(key)
+}
+
+/// The code editor: CodeMirror, its parser, and the card editor built on it.
+// r[verify app.load.chunks.editor-async]
+fn is_editor_heavy(key: str) -> bool {
+    key.starts_with("npm:@codemirror/") || key.starts_with("npm:@lezer/") || key == "npm:codemirror"
+        || re"^src/(app/cardeditor|cmext)(\.gen)?(\.svelte)?\.ts$".is_match(key)
+}
+
+/// Bars and buttons that show only in a call, to a guest, or for an arrival.
+// r[verify app.load.chunks.comms-async]
+fn is_comms_chrome(key: str) -> bool {
+    ["ArrivalsPill", "GuestBar", "CopyBar", "CallCaptureButton"].contains(stem_of(key))
+}
+
+/// Modules that the plan names for a lazy group and that the app still
+/// imports statically, by stem. Each one stays in a boot chunk until its
+/// importers load it with `import()`. This list only shrinks: a new name
+/// needs a reason, and a module that leaves the first load must leave the
+/// list. `host/web/lessons/todo.memex` has a row for each group below.
+const HELD_OK: [str] = [
+    // The read view highlights code before an editor exists.
+    "syntaxcore", "cmfont",
+    // `brushpages` parses brush pages at once for App, app/cards and app/live.
+    "paint/brush", "paint/color", "paint/history", "paint/scene",
+    // Small clients of the engine that the desk calls without a wait.
+    "brushkit", "gradient", "thumbs", "ninabrushes", "kritakit",
+    // Docks and desks that App.svelte and DeskBar render with a static import.
+    "QuickdialDock", "quickdial", "HeraldDock", "ui/heralddock", "herald", "app/heraldfeed",
+    "Plan9Desk", "plan9state", "app/plan9ux", "SpriteLensOverlay", "spritelens",
+    // Call and session state that many modules read without a wait.
+    "app/callui", "app/callcapture", "app/arrivalsui", "call", "rtccall", "voice", "voicegate", "mls",
+    // Media helpers with many static importers (`sonif` has 17, `video` has 7).
+    "sonif", "sonify", "video", "app/videocards", "comic", "lfmkit", "samkit", "mlxkit", "hwr", "geomap",
+];
+
+/// One held module by its stem (`sonif` for `src/sonif.svelte.ts` and its
+/// ejected twin `src/sonif.gen.svelte.ts`).
+struct Held { stem: str, group: str, bytes: int, via: str }
+
+struct SourceReport {
+    modules: int,
+    bytes: int,
+    npm: int,
+    banned: [str],
+    held: [Held],
+    new_held: [str],
+    gone_held: [str],
+    by_group: {int},
+}
+
+fn source_report(root: str, want_list: bool, why: str) -> SourceReport @scans {
+    let web = norm(root + "/host/web") + "/";
+    let main_entry = norm(web + "src/main.ts");
+    let app_entry = norm(web + "src/App.svelte");
+    let boot = reach(main_entry);
+    let app = reach(app_entry);
+    let order: [str] = [];
+    let seen: {bool} = dict::new();
+    for n in [boot.order, app.order].flatten() {
+        if !(n in seen) {
+            seen[n] = true;
+            order.push(n);
+        }
+    }
+    let banned: [str] = [];
+    let held: [Held] = [];
+    let by_group: {int} = dict::new();
+    let bytes = 0;
+    let npm = 0;
+    for n in order {
+        let key = key_of(web, n);
+        let in_boot = n in boot.parent;
+        let size = if key.starts_with("npm:") || key.starts_with("alias:") { 0 } else { (fs::read(n) absolve |_| "").len() };
+        bytes += size;
+        if key.starts_with("npm:") { npm += 1; }
+        let group = chunk_for(key, in_boot, true, []);
+        by_group[group] = (by_group[group] ?? 0) + size;
+        if is_paint_heavy(key) { banned.push(f"paint engine: {key}"); }
+        if is_editor_heavy(key) { banned.push(f"code editor: {key}"); }
+        if is_comms_chrome(key) { banned.push(f"call chrome: {key}"); }
+        let named = lazy_group(key);
+        if named != "" && !is_paint_heavy(key) && !is_editor_heavy(key) && !is_comms_chrome(key) {
+            let stem = stem_of(key);
+            let at = held.position(|h| h.stem == stem);
+            if at != null {
+                held[at!].bytes += size;
+            } else {
+                let from = app.parent[n] ?? (boot.parent[n] ?? "");
+                held.push(Held { stem, group: named, bytes: size, via: key_of(web, from) });
+            }
+        }
+        if want_list { print(f"{size}\t{group}\t{key}"); }
+        if why != "" && key.contains(why) {
+            let chain: [str] = [];
+            let cur = n;
+            let par = if n in app.parent { app.parent } else { boot.parent };
+            while cur != "" {
+                chain.push(key_of(web, cur));
+                cur = par[cur] ?? "";
+            }
+            print(chain.join("\n   <- "));
+            print("");
+        }
+    }
+    let held_keys = held.map(|h| h.stem);
+    let new_held = held_keys.filter(|k| !HELD_OK.contains(k));
+    let gone_held = HELD_OK.filter(|k| !held_keys.contains(k));
+    SourceReport { modules: order.len(), bytes, npm, banned, held, new_held, gone_held, by_group }
+}
+
+fn kib(n: int) -> str {
+    f"{(n.to_float() / 1024.0).round().to_int()}"
+}
+
+fn run_source(root: str, a: Args) -> int {
+    let web = norm(root + "/host/web") + "/";
+    if !fs::is_file(web + "src/chunkplan.gen.ts") {
+        print("chunk-budget: host/web/src has no ejected modules. Run `tools/memex tsgen` first.");
+        return 2;
+    }
+    let rep = source_report(root, a.list, a.why);
+    print(f"chunk-budget (source): the first load reaches {rep.modules} modules ({rep.npm} npm packages), {kib(rep.bytes)} KiB of source.");
+    for g in EAGER_GROUPS {
+        print(f"  {g}: {kib(rep.by_group[g] ?? 0)} KiB of source");
+    }
+    let held_bytes = 0;
+    for h in rep.held { held_bytes += h.bytes; }
+    print(f"  held in a boot chunk by a static import: {rep.held.len()} modules, {kib(held_bytes)} KiB of source");
+    for h in rep.held {
+        print(f"    {h.group}\t{kib(h.bytes)} KiB\t{h.stem}\t<- {h.via}");
+    }
+    let bad = 0;
+    for b in rep.banned {
+        print(f"FAIL: the first load reaches the {b}. Find the chain with --why, then load it with import().");
+        bad += 1;
+    }
+    for k in rep.new_held {
+        print(f"FAIL: {k} belongs to a lazy group but a boot module imports it statically. Load it with import(), or add it to HELD_OK with the reason.");
+        bad += 1;
+    }
+    for k in rep.gone_held {
+        print(f"FAIL: {k} is in HELD_OK but the first load no longer reaches it. Remove it from HELD_OK.");
+        bad += 1;
+    }
+    if bad == 0 { print("chunk-budget (source): ok"); }
+    if bad > 0 { 1 } else { 0 }
+}
+
+// ── a built bundle ──────────────────────────────────────────────────────────
+
+/// The script files that a page loads at once: the module scripts and the
+/// `modulepreload` links of its `index.html`, as written there.
+fn eager_scripts(html: str) -> [str] {
+    let out: [str] = [];
+    for m in re"<(?:script|link)\b[^>]*>".captures_all(html) {
+        let tag = m[0];
+        let is_script = tag.starts_with("<script") && tag.contains("type=\"module\"");
+        let is_preload = tag.starts_with("<link") && tag.contains("rel=\"modulepreload\"");
+        if !is_script && !is_preload { continue; }
+        let u = re"\b(?:src|href)=\"([^\"]+)\"".captures(tag);
+        if u.len() >= 2 && !out.contains(u[1]) { out.push(u[1]); }
+    }
+    out
+}
+
+/// The JSON of the `#chunk-warm` data block, or "" when the page has none.
+fn warm_block(html: str) -> str {
+    let m = re"(?s)<script type=\"application/json\" id=\"chunk-warm\">(.*?)</script>".captures(html);
+    if m.len() < 2 { return ""; }
+    m[1]
+}
+
+/// A URL from index.html as a path under the bundle directory.
+fn asset_rel(url: str) -> str {
+    let parts = url.split("assets/");
+    if parts.len() < 2 { return url; }
+    "assets/" + parts.slice(1, parts.len()).join("assets/")
+}
+
+fn strs(v: Value) -> [str] {
+    (v.as_array() ?? []).map(|x| x.str_or(""))
+}
+
+fn gz_len(path: str) -> int {
+    let out = process::run("sh", ["-c", "gzip -9 -c \"$1\" | wc -c", "sh", path]) absolve |_| "0";
+    out.trim().to_int() ?? 0
+}
+
+/// Text that survives a minifier: an error message of the CodeMirror view.
+const EDITOR_MARK: str = "Calls to EditorView.update are not allowed while an update is in progress";
+
+fn run_dist(dist: str, a: Args) -> int @scans {
+    let html = fs::read(f"{dist}/index.html") absolve |_| "";
+    let man_text = fs::read(f"{dist}/warm-manifest.json") absolve |_| "";
+    if html == "" || man_text == "" {
+        print(f"chunk-budget: {dist} has no index.html or no warm-manifest.json. Build the bundle first (`tools/memex verify web-bundle`).");
+        return 2;
+    }
+    let man = parse::from_json(man_text) absolve |_| Value::Null;
+    let eager = strs(man.get("eager"));
+    let tier1 = strs(man.get("tier1"));
+    let tier2 = strs(man.get("tier2"));
+    let leaks = strs(man.get("leaks"));
+    let bad: [str] = [];
+    let total = 0;
+    let expect = |ok: bool, name: str| {
+        total += 1;
+        if !ok { bad.push(name); }
+    };
+
+    // What the page itself asks for at once.
+    let scripts = eager_scripts(html).map(|u| asset_rel(u)).filter(|f| f.ends_with(".js"));
+    let raw = 0;
+    let gz = 0;
+    let editor_in_boot = false;
+    print(f"chunk-budget (dist): {dist}");
+    for f in scripts {
+        let body = fs::read(f"{dist}/{f}") absolve |_| "";
+        let g = gz_len(f"{dist}/{f}");
+        raw += body.len();
+        gz += g;
+        if body.contains(EDITOR_MARK) { editor_in_boot = true; }
+        print(f"  at once\t{kib(body.len())} KiB\t{kib(g)} KiB gz\t{f}");
+    }
+    print(f"  at once: {scripts.len()} script files, {kib(raw)} KiB raw, {kib(gz)} KiB gzip. Before the plan: {BASELINE}. Goal: {TARGET_GZ_KIB} KiB gzip.");
+    if gz > TARGET_GZ_KIB * 1024 {
+        print(f"  NOTE: the goal of {TARGET_GZ_KIB} KiB gzip is not met yet ({kib(gz)} KiB). The ceiling that fails is --max-gz-kib {a.max_gz_kib}.");
+    }
+
+    // r[verify app.load.chunks]
+    expect(scripts.len() > 0, "index.html names its module scripts");
+    expect(scripts.len() <= a.max_files, f"index.html loads at most {a.max_files} script files at once (it loads {scripts.len()})");
+    expect(gz <= a.max_gz_kib * 1024, f"index.html loads at most {a.max_gz_kib} KiB gzip of script at once (it loads {kib(gz)})");
+    expect(leaks.len() == 0, f"no boot chunk imports a lazy chunk statically ({leaks.join(", ")})");
+    let lazy_names = [TIER1_GROUPS, TIER2_GROUPS].flatten();
+    let wrong = scripts.filter(|f| lazy_names.any(|g| f.contains(f"/{g}-")));
+    expect(wrong.len() == 0, f"index.html loads no lazy group at once ({wrong.join(", ")})");
+    let not_listed = scripts.filter(|f| !eager.contains(f));
+    expect(not_listed.len() == 0, f"every script of index.html is in the manifest's eager list ({not_listed.join(", ")})");
+    let not_linked = eager.filter(|f| f.ends_with(".js") && !scripts.contains(f));
+    expect(not_linked.len() == 0, f"index.html links every eager script, so none waits for `main` to run ({not_linked.join(", ")})");
+    // r[verify app.load.chunks.editor-async]
+    expect(!editor_in_boot, "no script that loads at once holds the code editor");
+    let editor_files = tier1.filter(|f| f.contains("/editor-cm-"));
+    expect(editor_files.len() == 1, "the build has one editor-cm chunk in tier 1");
+    if editor_files.len() == 1 {
+        expect((fs::read(f"{dist}/{editor_files[0]}") absolve |_| "").contains(EDITOR_MARK), "the editor-cm chunk holds the code editor");
+    }
+    // r[verify app.load.chunks.paint-async]
+    expect(tier1.filter(|f| f.contains("/paint-engine-")).len() == 1, "the build has one paint-engine chunk in tier 1");
+
+    // r[verify app.load.warm.manifest]
+    expect(man.get("build").str_or("") != "", "the manifest names its build");
+    expect(tier2.any(|f| f.contains("/comms-collab-")), "tier 2 holds the comms-collab chunk");
+    expect(tier2.any(|f| f.contains("/media-3d-geo-")), "tier 2 holds the media-3d-geo chunk");
+    let both = tier1.filter(|f| tier2.contains(f) || eager.contains(f));
+    expect(both.len() == 0 && !tier2.any(|f| eager.contains(f)), f"no file is in two lists ({both.join(", ")})");
+    let missing = [eager, tier1, tier2].flatten().filter(|f| !fs::is_file(f"{dist}/{f}"));
+    expect(missing.len() == 0, f"every listed file is in the bundle ({missing.join(", ")})");
+    // r[verify app.load.warm.never]
+    let never = [tier1, tier2].flatten().filter(|f| never_warm(f) || f.ends_with(".wasm"));
+    expect(never.len() == 0, f"no warm list holds a book or a wasm file ({never.join(", ")})");
+    let block = parse::from_json(warm_block(html)) absolve |_| Value::Null;
+    expect(block.get("build").str_or("-") == man.get("build").str_or(""), "the page's chunk-warm block names the same build");
+    expect(strs(block.get("tier1")).map(|u| asset_rel(u)) == tier1, "the page's tier 1 list is the manifest's");
+    expect(strs(block.get("tier2")).map(|u| asset_rel(u)) == tier2, "the page's tier 2 list is the manifest's");
+
+    let t1 = 0;
+    for f in tier1 { t1 += (fs::read(f"{dist}/{f}") absolve |_| "").len(); }
+    let t2 = 0;
+    for f in tier2 { t2 += (fs::read(f"{dist}/{f}") absolve |_| "").len(); }
+    print(f"  tier 1: {tier1.len()} files, {kib(t1)} KiB raw. tier 2: {tier2.len()} files, {kib(t2)} KiB raw.");
+    for b in bad { print(f"FAIL: {b}"); }
+    print(f"chunk-budget (dist): {total - bad.len()}/{total} checks ok");
+    if bad.len() > 0 { 1 } else { 0 }
+}
+
+// ── self-test ───────────────────────────────────────────────────────────────
+
+fn self_test() -> int {
+    let bad: [str] = [];
+    let total = 0;
+    let expect = |ok: bool, name: str| {
+        total += 1;
+        if !ok { bad.push(name); }
+    };
+
+    expect(norm("/a/b/../c/./d") == "/a/c/d", "norm folds . and ..");
+    expect(dirname("/a/b/c.ts") == "/a/b", "dirname drops the file");
+    expect(clause_is_type("type { A }") && clause_is_type("{ type A, type B }"), "a clause of types only is a type import");
+    expect(!clause_is_type("{ type A, b }") && !clause_is_type("x"), "a clause with a value is a value import");
+
+    let e = extract("a.ts", "import './side';\nimport { a } from './a';\nimport type { T } from './t';\nimport { type U } from './u';\nexport { b } from './b';\n// import { c } from './c';\n/* import d from './d'; */\nconst m = await import('./lazy');\n");
+    expect(e.stat == ["./side", "./a", "./b"], f"static imports: side effects, values and re-exports ({e.stat.join(",")})");
+    expect(e.dynamic == ["./lazy"], "a dynamic import is not a static edge");
+    let sv = extract("A.svelte", "<script lang=\"ts\">\nimport B from './B.svelte';\n</script>\n{#await import('./C.svelte') then m}{/await}\nimport no from './no';\n");
+    expect(sv.stat == ["./B.svelte"], "a Svelte file gives the imports of its script only");
+    expect(resolve("/x/a.ts", "svelte/store") == "npm:svelte" && resolve("/x/a.ts", "@codemirror/view") == "npm:@codemirror/view", "a bare specifier is its package");
+    expect(resolve("/x/a.ts", "literate-wasm-lite") == "alias:literate-wasm-lite", "a wasm alias is not an npm package");
+    expect(resolve("/x/a.ts", "./w.ts?worker") == "", "a worker import is no script edge");
+
+    expect(is_paint_heavy("src/paint/backend.gen.ts") && is_paint_heavy("src/paint/shaders_baked.gen.ts") && !is_paint_heavy("src/paint/brush.gen.ts"), "the paint engine is the backend, its shaders and the executor");
+    expect(is_editor_heavy("npm:@codemirror/state") && is_editor_heavy("npm:@lezer/common") && is_editor_heavy("src/app/cardeditor.gen.svelte.ts") && !is_editor_heavy("src/syntaxcore.gen.ts"), "the code editor is CodeMirror and the card editor");
+    expect(is_comms_chrome("src/GuestBar.gen.svelte") && is_comms_chrome("src/ArrivalsPill.svelte") && !is_comms_chrome("src/DeskBar.svelte"), "call chrome is the four gated bars");
+
+    let html = "<head><script type=\"module\" crossorigin src=\"/assets/main-AAAAAAAA.js\"></script>\n<link rel=\"modulepreload\" crossorigin href=\"/assets/boot-core-BBBBBBBB.js\">\n<link rel=\"modulepreload\" crossorigin href=\"/assets/boot-core-BBBBBBBB.js\" />\n<link rel=\"stylesheet\" href=\"/assets/main-CCCCCCCC.css\">\n<script type=\"application/json\" id=\"chunk-warm\">{\"build\":\"b1\",\"tier1\":[],\"tier2\":[]}</script></head>";
+    expect(eager_scripts(html) == ["/assets/main-AAAAAAAA.js", "/assets/boot-core-BBBBBBBB.js"], "the eager scripts are the module scripts and the preload links, once each");
+    expect(warm_block(html) == "{\"build\":\"b1\",\"tier1\":[],\"tier2\":[]}", "the chunk-warm block is read from the page");
+    expect(warm_block("<head></head>") == "", "a dev page has no chunk-warm block");
+    expect(asset_rel("/~nina/assets/x-1.js") == "assets/x-1.js" && asset_rel("./assets/x-1.js") == "assets/x-1.js", "a URL maps to a file under the bundle");
+    expect(kib(2048) == "2", "sizes print in KiB");
+
+    for b in bad { print(f"FAIL: {b}"); }
+    print(f"chunk-budget self-test: {total - bad.len()}/{total} checks ok");
+    if bad.len() > 0 { 1 } else { 0 }
+}
+
+fn main() {
+    let a: Args = cli::parse_or_exit("chunk-budget", "Check the first-load chunk plan against the source graph or a built bundle", sys::args());
+    if a.self_test { sys::exit(self_test()); }
+    let root = f"{Path::here().parent()!.parent()!}";
+    let rc = 0;
+    if a.dist == "" || a.source || a.why != "" || a.list {
+        rc = run_source(root, a);
+    }
+    if a.dist != "" {
+        let d = run_dist(a.dist, a);
+        if d > rc { rc = d; }
+    }
+    sys::exit(rc);
+}
+
+main()

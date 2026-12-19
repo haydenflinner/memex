@@ -191,31 +191,120 @@ async function networkFirst(e, u) {
 // chunks are skipped: bundled dev compiles one per tab, and a second
 // ask for the same tab returns a different body.
 let warming = Promise.resolve();
+async function warmOne(s, nav) {
+    let u;
+    try {
+        u = new URL(s);
+    } catch {
+        return;
+    }
+    if (u.origin !== self.location.origin || notShell(u) || u.pathname.endsWith('/@vite/lazy')) return;
+    if (!nav && !SHELL_FILE.test(u.pathname)) return;
+    const hv = !nav && versioned(u) && heavy(u);
+    const name = hv ? ASSET_CACHE : SHELL_CACHE;
+    const key = hv ? u.href : shellKey(u);
+    await clearing;
+    if (await (await caches.open(name)).match(key, { ignoreVary: true })) return;
+    const res = await fetch(key);
+    if (!keepable(res, nav)) return;
+    if (nav) await (clearing = clearing.then(() => keepDoc(key, res)).catch(() => {}));
+    else await keep(name, key, res, true);
+}
 function warm(urls, doc) {
-    const one = async (s, nav) => {
-        let u;
-        try {
-            u = new URL(s);
-        } catch {
-            return;
-        }
-        if (u.origin !== self.location.origin || notShell(u) || u.pathname.endsWith('/@vite/lazy')) return;
-        if (!nav && !SHELL_FILE.test(u.pathname)) return;
-        const hv = !nav && versioned(u) && heavy(u);
-        const name = hv ? ASSET_CACHE : SHELL_CACHE;
-        const key = hv ? u.href : shellKey(u);
-        await clearing;
-        if (await (await caches.open(name)).match(key, { ignoreVary: true })) return;
-        const res = await fetch(key);
-        if (!keepable(res, nav)) return;
-        if (nav) await (clearing = clearing.then(() => keepDoc(key, res)).catch(() => {}));
-        else await keep(name, key, res, true);
-    };
     const list = [...(doc ? [[doc, true]] : []), ...urls.map((s) => [s, false])];
     warming = warming.then(async () => {
-        for (const [s, nav] of list) await one(s, nav).catch(() => {});
+        for (const [s, nav] of list) await warmOne(s, nav).catch(() => {});
     });
     return warming;
+}
+
+// The tier-2 chunk warm (docs/features/284-first-load-chunk-plan.memex).
+// After first paint a tab on a good link posts the tier-2 list of its build
+// (`chunk-warm`): the comms and media chunks that a later visit can need.
+// The worker fetches each file into the offline shell cache. No tab imports
+// a file from this list, so no tab parses or holds one. The worker takes
+// only hashed scripts and styles of this origin. It does not take a wasm
+// file, and it does not use the asset cache.
+// r[impl app.load.warm.tier2-cache-only]
+const WARM_MAX = 96;
+// The record of what was warmed: `{ build, urls }`. Its name starts with
+// `__`, so no request for it is ever served from the cache (`notShell`).
+const warmRecordKey = () => new URL('__chunk-warm', self.registration.scope).href;
+const warmable = (s) => {
+    let u;
+    try {
+        u = new URL(s);
+    } catch {
+        return false;
+    }
+    return u.origin === self.location.origin && !u.search && !notShell(u) && versioned(u) && /\.(m?js|css)$/.test(u.pathname);
+};
+
+async function warmRecord() {
+    try {
+        const hit = await (await caches.open(SHELL_CACHE)).match(warmRecordKey());
+        const v = hit ? await hit.json() : null;
+        return v && typeof v.build === 'string' && Array.isArray(v.urls) ? v : null;
+    } catch {
+        return null;
+    }
+}
+
+// The cache holds the tier-2 files of one build. When the build changes,
+// the files that only the old build named are deleted (rules/chunkplan.lina
+// `stale_warm`). `live` is every file the new build can ask for.
+// r[impl app.load.warm.evict]
+async function dropStaleWarm(old, live) {
+    const c = await caches.open(SHELL_CACHE);
+    for (const s of old.urls) if (!live.has(s)) await c.delete(s);
+    await c.delete(warmRecordKey());
+}
+
+/** The kept index.html names the entry file of its build. A list from a tab
+ *  of an older build does not match it and is ignored. */
+async function ofKeptBuild(build) {
+    const doc = await (await caches.open(SHELL_CACHE)).match(new URL(self.registration.scope).href, { ignoreVary: true });
+    if (!doc) return true;
+    const html = await doc.text();
+    return build.split(',').every((f) => html.includes(f));
+}
+
+function chunkWarm(build, urls) {
+    const run = warming.then(async () => {
+        await clearing;
+        if (!build || !urls.length || !(await ofKeptBuild(build))) return false;
+        const old = await warmRecord();
+        if (old && old.build !== build) await dropStaleWarm(old, new Set(urls));
+        // One file after the other, behind every warm queued so far.
+        for (const s of urls) await warmOne(s, false).catch(() => {});
+        const c = await caches.open(SHELL_CACHE);
+        for (const s of urls) if (!(await c.match(s, { ignoreVary: true }))) return false;
+        await c.put(warmRecordKey(), new Response(JSON.stringify({ build, urls }), { headers: { 'Content-Type': 'application/json' } }));
+        return true;
+    }).catch(() => false);
+    warming = run.then(() => {});
+    return run;
+}
+
+// A new worker starts with a new deploy. When a record of an older build is
+// here, the worker reads the manifest of the build on the server and deletes
+// the files that build does not name. With no network, a dev server (no
+// manifest) or the same build, it changes nothing.
+// r[impl app.load.warm.evict]
+async function evictStaleWarm() {
+    const old = await warmRecord();
+    if (!old) return;
+    let man = null;
+    try {
+        const res = await fetch(new URL('warm-manifest.json', self.registration.scope), { cache: 'no-store' });
+        if (res.ok) man = await res.json();
+    } catch {
+        return;
+    }
+    if (typeof man?.build !== 'string' || man.build === old.build) return;
+    const files = [man.eager, man.tier1, man.tier2].flatMap((l) => (Array.isArray(l) ? l : []));
+    await clearing;
+    await dropStaleWarm(old, new Set(files.map((f) => new URL(f, self.registration.scope).href)));
 }
 
 self.addEventListener('message', (e) => {
@@ -224,6 +313,13 @@ self.addEventListener('message', (e) => {
     // message is an event, and an event keeps this worker awake while
     // the browser is still pulling the stream.
     if (d?.t === 'vmedia-awake') return;
+    if (d?.t === 'chunk-warm') {
+        const list = Array.isArray(d.urls) ? d.urls.filter((s) => typeof s === 'string' && warmable(s)).slice(0, WARM_MAX) : [];
+        // The port hears 'kept' when every file is in the cache.
+        const done = e.ports[0];
+        e.waitUntil(chunkWarm(typeof d.build === 'string' ? d.build : '', list).then((ok) => done?.postMessage(ok ? 'kept' : 'not kept')));
+        return;
+    }
     if (d?.t !== 'shell-warm') return;
     const urls = Array.isArray(d.urls) ? d.urls.filter((s) => typeof s === 'string') : [];
     // A port, when given, hears when every warm queued so far is done.
@@ -232,7 +328,7 @@ self.addEventListener('message', (e) => {
 });
 
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (e) => e.waitUntil(Promise.all([self.clients.claim(), evictStaleWarm().catch(() => {})])));
 
 // Web Push. The payload is JSON when the keeper sent one; a bare push
 // still shows a generic visible notification because Chrome requires
