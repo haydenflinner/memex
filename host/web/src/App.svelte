@@ -7779,6 +7779,27 @@
             </ul>
         </div>
     {/if}
+    {#if game.playMenu && !deskmode.legacyRail}
+        <div class="scrim" onclick={() => (game.playMenu = null)} role="presentation"></div>
+        <ul
+            class="playmenu"
+            style="position:fixed;top:64px;left:50%;transform:translateX(-50%);"
+            role="menu"
+            tabindex="-1"
+            use:focusEl
+            onkeydown={playMenuKey}
+        >
+            {#each game.playMenu as g, i}
+                <li>
+                    <button
+                        class="pgrow"
+                        class:sel={i === game.playSel}
+                        onclick={(e) => void pickGame(g, e.isTrusted)}
+                    >{g}</button>
+                </li>
+            {/each}
+        </ul>
+    {/if}
     {#if ui.cmdMenu}
         <!-- SPC cmd-menu: every command fuzzy-filterable, mnemonic
              chords shown as hints. Typing a chord exactly pins its
