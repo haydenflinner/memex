@@ -237,6 +237,13 @@ pub fn mac_capabilities() -> Vec<CapDesc> {
             available: true,
         },
         CapDesc {
+            name: "panel.daily_open_full",
+            scope: "panel",
+            params_schema: r#"{"page":"str"}"#,
+            description: "Focus the full Memex window and open a daily/YYYY-MM-DD page.",
+            available: true,
+        },
+        CapDesc {
             name: "panel.slot_register",
             scope: "panel",
             params_schema: r#"{"window_id":"str","kind":"str","title":"str","home":"WindowHome?"}"#,
@@ -697,6 +704,35 @@ impl HostBridge {
                     })),
                 }
             }
+            "panel.daily_open_full" => {
+                let raw_page = req
+                    .get("page")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !raw_page.starts_with("daily/")
+                    || raw_page.contains("..")
+                    || raw_page.chars().any(char::is_whitespace)
+                    || raw_page.len() <= "daily/".len()
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "invalid_daily_page",
+                        "error": "panel.daily_open_full requires a valid daily/YYYY-MM-DD page path",
+                        "page": raw_page,
+                    }));
+                }
+                let mut st = self.state.lock().expect("host bridge lock");
+                st.visible = true;
+                st.focused = true;
+                Ok(json!({
+                    "ok": true,
+                    "window_id": st.window_id,
+                    "page": raw_page,
+                    "visible": st.visible,
+                    "focused": st.focused,
+                }))
+            }
             "panel.slot_register" => {
                 let id = req
                     .get("window_id")
@@ -816,6 +852,7 @@ impl HostBridge {
                     | "panel.daily_toggle"
                     | "panel.daily_pin"
                     | "panel.daily_hotkey"
+                    | "panel.daily_open_full"
                     | "panel.slot_register"
                     | "panel.slot_list"
                     | "clipboard.read"
@@ -931,6 +968,7 @@ mod tests {
             "panel.daily_toggle",
             "panel.daily_pin",
             "panel.daily_hotkey",
+            "panel.daily_open_full",
             "panel.slot_register",
             "panel.slot_list",
             "dictation.focus",
@@ -1166,6 +1204,20 @@ mod tests {
 
         let hidden = bridge.handle(&json!({ "op": "panel.daily_hide" })).unwrap();
         assert_eq!(hidden["visible"], false);
+
+        let bad_open = bridge
+            .handle(&json!({ "op": "panel.daily_open_full", "page": "../secrets" }))
+            .unwrap();
+        assert_eq!(bad_open["ok"], false);
+        assert_eq!(bad_open["code"], "invalid_daily_page");
+
+        let ok_open = bridge
+            .handle(&json!({ "op": "panel.daily_open_full", "page": "daily/2026-12-19" }))
+            .unwrap();
+        assert_eq!(ok_open["ok"], true);
+        assert_eq!(ok_open["window_id"], "win-mac-main");
+        assert_eq!(ok_open["page"], "daily/2026-12-19");
+        assert_eq!(ok_open["focused"], true);
     }
 
     // r[verify host.window.origin-gate]

@@ -862,10 +862,16 @@ pub fn clipboard_read() -> io::Result<Value> {
             }
         }
         let refs: Vec<&str> = type_names.iter().map(String::as_str).collect();
+        let change_count: isize = msg_send![pb, changeCount];
+        let (_, source_app) = frontmost_app();
         if is_concealed_pasteboard_types(&refs) {
             return Ok(json!({
                 "ok": true,
+                "kind": "concealed",
                 "concealed": true,
+                "change_count": change_count,
+                "types": type_names,
+                "source_app": source_app,
                 "text": "",
             }));
         }
@@ -885,9 +891,14 @@ pub fn clipboard_read() -> io::Result<Value> {
                     .into_owned()
             }
         };
+        let kind = if text.is_empty() { "empty" } else { "text" };
         Ok(json!({
             "ok": true,
+            "kind": kind,
             "concealed": false,
+            "change_count": change_count,
+            "types": type_names,
+            "source_app": source_app,
             "text": text,
         }))
     }
@@ -897,7 +908,11 @@ pub fn clipboard_read() -> io::Result<Value> {
 pub fn clipboard_read() -> io::Result<Value> {
     Ok(json!({
         "ok": true,
+        "kind": "empty",
         "concealed": false,
+        "change_count": 0,
+        "types": [],
+        "source_app": "stub",
         "text": "",
         "platform_stub": true,
     }))
