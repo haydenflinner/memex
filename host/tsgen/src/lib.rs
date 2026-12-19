@@ -7,6 +7,7 @@
 //! as if a person wrote it. A codebase moves to Nina one file at a time.
 
 pub mod batch;
+pub mod cache;
 mod checks;
 mod emit;
 mod names;
@@ -111,6 +112,8 @@ pub(crate) struct Decls {
     /// `use "kit" as k;`: the alias `k` and the `kit.gen.ts` module it names.
     /// The kit's items sit in the tables above as `k::name`.
     pub namespaces: BTreeMap<String, String>,
+    /// Content digests of sibling `.lina` kits and `js_globals.lina` loaded into `Decls`.
+    pub dep_digests: BTreeMap<String, String>,
 }
 
 impl Decls {
@@ -417,6 +420,10 @@ fn collect_sibling_decls(root: &Path, use_name: &str, paths: &Paths, decls: &mut
         return Err(format!("sibling `{}` did not parse: {err}", candidate.display()));
     }
     let spec = kit_module_spec(paths, use_name, clean)?;
+    decls.dep_digests.insert(
+        format!("sib:{spec}"),
+        cache::cache_key_from_parts(&src, "", &[]),
+    );
     for stmt in ast.own_stmts() {
         let StmtKind::Item(item) = stmt.kind() else { continue };
         register_item_decl(item, decls, Some(&spec));
@@ -589,6 +596,12 @@ pub(crate) fn preload_js_globals(root: &Path, src: &str, paths: &Paths, decls: &
         return;
     }
     let Some(file) = js_globals_file(root, paths.source) else { return };
+    if let Ok(raw) = std::fs::read_to_string(&file) {
+        decls.dep_digests.insert(
+            "js_globals".to_string(),
+            cache::cache_key_from_parts(&raw, "", &[]),
+        );
+    }
     let items = js_global_items(&file);
     if items.is_empty() {
         return;
@@ -618,6 +631,10 @@ fn collect_sibling_namespace(root: &Path, use_name: &str, alias: &str, paths: &P
         return Err(format!("sibling `{}` did not parse: {err}", candidate.display()));
     }
     let spec = kit_module_spec(paths, use_name, clean)?;
+    decls.dep_digests.insert(
+        format!("ns:{alias}:{spec}"),
+        cache::cache_key_from_parts(&src, "", &[]),
+    );
     let mut kit_types: BTreeSet<String> = BTreeSet::new();
     for stmt in ast.own_stmts() {
         let StmtKind::Item(item) = stmt.kind() else { continue };
@@ -940,7 +957,17 @@ pub fn eject(src: &str, paths: &Paths) -> Result<Ejected, Vec<Refusal>> {
 
 /// Same as `eject`, resolving sibling `use "..."` files relative to `root`.
 pub fn eject_in(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Vec<Refusal>> {
-    eject_any(root, src, paths, false, None)
+    eject_any(root, src, paths, false, None, None)
+}
+
+/// Same as `eject_in`, reusing per-function emitted chunks from `fn_cache`.
+pub fn eject_in_cached(
+    root: &Path,
+    src: &str,
+    paths: &Paths,
+    fn_cache: &mut cache::ChunkCache,
+) -> Result<Ejected, Vec<Refusal>> {
+    eject_any(root, src, paths, false, None, Some(fn_cache))
 }
 
 /// Eject a tests-only file (`host/web/checks/x.test.lina`) to one
@@ -949,7 +976,7 @@ pub fn eject_in(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Vec<Re
 /// checks all go into the tests file. Import specifiers are written
 /// relative to the tests file.
 pub fn eject_tests_in(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, Vec<Refusal>> {
-    eject_any(root, src, paths, true, None)
+    eject_any(root, src, paths, true, None, None)
 }
 
 /// r[impl page.live-image]
@@ -957,10 +984,103 @@ pub fn eject_tests_in(root: &Path, src: &str, paths: &Paths) -> Result<Ejected, 
 /// TypeScript's transpileModule erases types before the browser imports it.
 pub fn eject_live(path: &str, src: &str, globals: &str) -> Result<String, Vec<Refusal>> {
     let paths = Paths { source: path, module: "live.ts", tests: None };
-    eject_any(Path::new(""), src, &paths, false, Some(globals)).map(|e| e.module)
+    eject_any(Path::new(""), src, &paths, false, Some(globals), None).map(|e| e.module)
 }
 
-fn eject_any(root: &Path, src: &str, paths: &Paths, test_only: bool, ambient: Option<&str>) -> Result<Ejected, Vec<Refusal>> {
+fn decls_context_key(src: &str, paths: &Paths, own: &[parse::Stmt], decls: &Decls) -> String {
+    use std::fmt::Write as _;
+    let mut ctx = String::new();
+    let _ = writeln!(ctx, "v3|{}|{}", paths.source, paths.module);
+    for stmt in own {
+        let StmtKind::Item(item) = stmt.kind() else {
+            continue;
+        };
+        let sp = item.span();
+        if sp.end() > src.len() {
+            continue;
+        }
+        match item.kind() {
+            ItemKind::Tests(_) => {}
+            ItemKind::Function(f) => {
+                // Hash attrs + signature header without body bytes or NodeIds so
+                // editing one function body keeps sibling functions cached.
+                let head_end = f.body.span().start().min(sp.end()).max(sp.start());
+                let _ = writeln!(ctx, "FHEAD|{}", &src[sp.start()..head_end]);
+            }
+            _ => {
+                let _ = writeln!(ctx, "OWN|{}", &src[sp.start()..sp.end()]);
+            }
+        }
+    }
+    for (k, d) in &decls.dep_digests {
+        let _ = writeln!(ctx, "DEP|{k}|{d}");
+    }
+    for (k, imp) in &decls.imported {
+        let _ = writeln!(
+            ctx,
+            "I|{k}|{}|{}|{}|{}|{}|{}",
+            imp.module, imp.ts_name, imp.local_name, imp.is_type, imp.is_default, imp.is_namespace
+        );
+    }
+    for (a, s) in &decls.namespaces {
+        let _ = writeln!(ctx, "NS|{a}|{s}");
+    }
+    for (k, v) in &decls.globals {
+        let _ = writeln!(ctx, "G|{k}|{v}");
+    }
+    for n in &decls.classes {
+        let _ = writeln!(ctx, "CL|{n}");
+    }
+    for (k, v) in &decls.class_extends {
+        let _ = writeln!(ctx, "CE|{k}|{v}");
+    }
+    for n in &decls.async_fns {
+        let _ = writeln!(ctx, "AS|{n}");
+    }
+    for n in &decls.init_fns {
+        let _ = writeln!(ctx, "IN|{n}");
+    }
+    for n in &decls.mutable_consts {
+        let _ = writeln!(ctx, "MC|{n}");
+    }
+    for n in &decls.extern_structs {
+        let _ = writeln!(ctx, "ES|{n}");
+    }
+    for n in &decls.private_names {
+        let _ = writeln!(ctx, "PR|{n}");
+    }
+    for (k, v) in &decls.string_enums {
+        let _ = writeln!(ctx, "SE|{k}|{v:?}");
+    }
+    for (k, (f, s)) in &decls.tagged_enums {
+        let _ = writeln!(ctx, "TE|{k}|{f}|{s:?}");
+    }
+    for (k, v) in &decls.optional_fields {
+        let _ = writeln!(ctx, "OF|{k}|{v:?}");
+    }
+    for (k, v) in &decls.renamed_fields {
+        let _ = writeln!(ctx, "RF|{k}|{v:?}");
+    }
+    for (k, v) in &decls.raw_types {
+        let _ = writeln!(ctx, "RT|{k}|{v}");
+    }
+    for (k, v) in &decls.raw_returns {
+        let _ = writeln!(ctx, "RR|{k}|{v}");
+    }
+    for n in &decls.local_names {
+        let _ = writeln!(ctx, "LN|{n}");
+    }
+    cache::cache_key_from_parts(&ctx, "", &[])
+}
+
+fn eject_any(
+    root: &Path,
+    src: &str,
+    paths: &Paths,
+    test_only: bool,
+    ambient: Option<&str>,
+    fn_cache: Option<&mut cache::ChunkCache>,
+) -> Result<Ejected, Vec<Refusal>> {
     let lines = LineIndex::new(src);
     let (ast, errors) = parse::keep_spreads(|| Parser::new(Lexer::new(src, 0, paths.source.to_string())).into_ast());
     if !errors.is_empty() {
@@ -1008,6 +1128,28 @@ fn eject_any(root: &Path, src: &str, paths: &Paths, test_only: bool, ambient: Op
     let mut g = emit::Gen::new(src, &lines, &decls);
     g.live_hooks = ambient.is_none() && !test_only && paths.source.starts_with("host/web/memex/")
         && !paths.source.ends_with(".svelte.lina") && !paths.source.ends_with("/liveimage.lina");
+    if let Some(cache) = fn_cache
+        && !test_only
+        && cache::enabled()
+    {
+        let ctx_key = decls_context_key(src, paths, own, &decls);
+        for stmt in own {
+            if let StmtKind::Item(item) = stmt.kind()
+                && let ItemKind::Function(f) = item.kind()
+                && ts_import_attr(item.attrs()).is_none()
+                && ts_global_attr(item.attrs()).is_none()
+                && ts_reexport_attr(item.attrs()).is_none()
+            {
+                let sp = item.span();
+                if sp.end() <= src.len() {
+                    let fn_src = &src[sp.start()..sp.end()];
+                    let key = cache::cache_key_from_parts(&ctx_key, fn_src, &[&f.name.lexeme]);
+                    g.codegen_keys.insert(f.name.lexeme.clone(), key);
+                }
+            }
+        }
+        g.fn_cache = Some(cache);
+    }
     for (at, why) in use_errors {
         g.refuse(at, "use", &why);
     }
