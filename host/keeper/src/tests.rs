@@ -4098,3 +4098,35 @@ fn a_ring_nobody_hears_becomes_a_push() {
     put_obj(&mut w, &bob, ring(1, "dial.call.c"));
     assert_eq!(w.take_ring_pushes().len(), 1);
 }
+
+// r[verify keeper.transport.flaps]
+#[test]
+fn a_direct_path_that_dies_young_counts_as_a_flap() {
+    assert!(is_flap(0));
+    assert!(is_flap(FLAP_MS - 1));
+    assert!(!is_flap(FLAP_MS));
+    let mut t = TransportMetrics::default();
+    t.transport_initial("relay");
+    // The ~10 s cycle: up on WebRTC, back to the relay 10 s later, twice.
+    for _ in 0..2 {
+        t.transport_selected("relay", "webrtc", 3_000);
+        t.transport_selected("webrtc", "relay", 13_000);
+        t.transport_direct_lost(10_000);
+    }
+    // An honest late downgrade, after five minutes direct.
+    t.transport_selected("relay", "webrtc", 20_000);
+    t.transport_selected("webrtc", "relay", 320_000);
+    t.transport_direct_lost(300_000);
+    let j = t.json();
+    assert_eq!(j["downgrades"], 3);
+    assert_eq!(j["flaps"], 2, "only the young drops are flaps");
+    assert_eq!(j["current"]["relay"], 1);
+}
+
+// r[verify keeper.transport.flaps]
+#[test]
+fn the_keeper_and_the_browser_ladder_agree_on_a_flap() {
+    // host/net/src/ladder.rs STABLE_MS. The two crates share no code, so
+    // this pins the number both ends count with.
+    assert_eq!(FLAP_MS, 30_000);
+}

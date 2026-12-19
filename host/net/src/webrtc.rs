@@ -26,6 +26,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
+use crate::ladder::{IceDrop, Ladder, Next};
+
 /// Shared ALPN for JSEP signaling connections (matches the native crate).
 pub(crate) const JSEP_ALPN: &[u8] = b"iroh-webrtc-transport/signal/0";
 /// Custom transport id registered with iroh (matches the native crate).
@@ -110,6 +112,10 @@ pub(crate) struct Tunnel {
     /// stops it re-offering a channel the owner just dropped. A fresh
     /// attach (own re-offer, or the peer's repair offer) clears it.
     repair_hold: Mutex<HashSet<Vec<u8>>>,
+    /// Each peer's repair ladder (`ladder.rs`): flap counting, repair
+    /// backoff, and the relay hold that stops a ~10 s flap cycle.
+    // r[impl net.webrtc.repair-ladder]
+    ladders: Mutex<HashMap<Vec<u8>, Ladder>>,
     in_tx: futures_channel::mpsc::UnboundedSender<InboundPacket>,
     in_rx: Mutex<futures_channel::mpsc::UnboundedReceiver<InboundPacket>>,
 }
@@ -211,6 +217,7 @@ impl Tunnel {
             repair_tx,
             repair_rx: Mutex::new(Some(repair_rx)),
             repair_hold: Mutex::new(HashSet::new()),
+            ladders: Mutex::new(HashMap::new()),
             direct_stats: Mutex::new(HashMap::new()),
             in_tx,
             in_rx: Mutex::new(in_rx),
@@ -230,6 +237,10 @@ impl Tunnel {
         wasm_bindgen_futures::spawn_local(async move {
             use futures_util::StreamExt;
             while let Some(req) = rx.next().await {
+                // A hold armed after this request queued wins.
+                if !tunnel.may_offer(&req.key) {
+                    continue;
+                }
                 // Between arm and pump a repair may already have landed,
                 // or the channel recovered: re-check before spending an
                 // offer.
@@ -284,6 +295,19 @@ impl Tunnel {
                 let _ = tunnel.repair_tx.unbounded_send(RepairReq { key, addr });
             }
         });
+    }
+
+    /// Run `f` on `key`'s ladder, made on first use.
+    fn with_ladder<T>(&self, key: &[u8], f: impl FnOnce(&mut Ladder) -> T) -> T {
+        let mut ladders = self.ladders.lock().expect("ladders");
+        f(ladders.entry(key.to_vec()).or_default())
+    }
+
+    /// May a re-offer or refresh dial JSEP to `key` now? False while the
+    /// ladder holds the peer on the relay after repeated flaps.
+    pub(crate) fn may_offer(&self, key: &[u8]) -> bool {
+        let now = wall_ms();
+        self.with_ladder(key, |l| l.may_offer(now))
     }
 
     /// Wire an open (or opening) data channel into the transport: inbound
@@ -348,6 +372,9 @@ impl Tunnel {
         //  - `disconnected` may heal on its own: keep the channel, arm a
         //    grace-period timer. If ICE hasn't recovered by then, the
         //    re-offer replaces it.
+        //  The repair delay comes from the peer's ladder (`ladder.rs`): a
+        //  channel that keeps dying young backs off, and after
+        //  `FLAP_LIMIT` such channels the peer holds on the relay.
         let pc_state = pc.clone();
         let repair = Arc::clone(self);
         let repair_key = key.clone();
@@ -360,24 +387,38 @@ impl Tunnel {
             {
                 evict(&format!("dropped: ice={ice:?} conn={conn:?}"));
             }
-            if matches!(ice, Ice::Closed) || matches!(conn, Conn::Closed) {
+            let now = wall_ms();
+            let (why, base) = if matches!(ice, Ice::Closed) || matches!(conn, Conn::Closed) {
                 if let Ok(mut hold) = repair.repair_hold.lock() {
                     hold.insert(repair_key.clone());
                 }
+                (IceDrop::Closed, 0)
             } else if matches!(ice, Ice::Failed) || matches!(conn, Conn::Failed) {
-                repair.arm_repair(
-                    repair_key.clone(),
-                    gen,
-                    FAILED_REPAIR_MS + role.repair_offset() + repair_jitter(),
-                    repair_addr.clone(),
-                );
+                (IceDrop::Failed, FAILED_REPAIR_MS)
             } else if matches!(ice, Ice::Disconnected) || matches!(conn, Conn::Disconnected) {
-                repair.arm_repair(
+                (IceDrop::Disconnected, DISCONNECTED_REPAIR_MS)
+            } else {
+                if matches!(ice, Ice::Connected | Ice::Completed) {
+                    repair.with_ladder(&repair_key, |l| l.on_healthy(now));
+                }
+                return;
+            };
+            let base = u64::try_from(base).unwrap_or(0);
+            match repair.with_ladder(&repair_key, |l| l.on_drop(now, why, base)) {
+                Next::Repair { after_ms } => repair.arm_repair(
                     repair_key.clone(),
                     gen,
-                    DISCONNECTED_REPAIR_MS + role.repair_offset() + repair_jitter(),
+                    i32::try_from(after_ms).unwrap_or(i32::MAX)
+                        + role.repair_offset()
+                        + repair_jitter(),
                     repair_addr.clone(),
-                );
+                ),
+                Next::Hold { until_ms } => dbg(&format!(
+                    "repair: channel flapped {}x, holding on the relay for {}ms",
+                    crate::ladder::FLAP_LIMIT,
+                    until_ms.saturating_sub(now)
+                )),
+                Next::Nothing => {}
             }
         }) as Box<dyn FnMut()>);
         pc.set_oniceconnectionstatechange(Some(onstate.as_ref().unchecked_ref()));
@@ -387,6 +428,13 @@ impl Tunnel {
         // timers armed against an older attach's generation.
         if let Ok(mut hold) = self.repair_hold.lock() {
             hold.remove(&key);
+        }
+        let flaps = self.with_ladder(&key, |l| {
+            l.on_attach(wall_ms());
+            l.flaps()
+        });
+        if flaps > 0 {
+            dbg(&format!("attach after {flaps} short-lived channel(s)"));
         }
         // Measure the selected ICE pair once SCTP is up. The summary is
         // coarse on purpose: candidate types and path class, never the
@@ -1334,6 +1382,17 @@ async fn selected_pair_stats(pc: &web_sys::RtcPeerConnection) -> Option<String> 
 
 pub(crate) fn dbg(msg: &str) {
     web_sys::console::log_1(&JsValue::from_str(&format!("[rtc] {msg}")));
+}
+
+/// Wall-clock milliseconds, for the repair ladder. `Date.now()` keeps
+/// counting while a tab sleeps, which `performance.now()` may not.
+fn wall_ms() -> u64 {
+    let ms = js_sys::Date::now();
+    if ms.is_finite() && ms > 0.0 {
+        ms as u64
+    } else {
+        0
+    }
 }
 
 /// `performance.now()` — milliseconds since page navigation, for the

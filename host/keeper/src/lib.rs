@@ -686,10 +686,24 @@ pub struct TransportMetrics {
     closed_direct: u64,
     closed_after_downgrade: u64,
     path_events_lagged: u64,
+    /// Downgrades off a direct path that had held for less than
+    /// [`FLAP_MS`]: a WebRTC channel that keeps dying young.
+    flaps: u64,
 }
 
 fn direct_kind(kind: &str) -> bool {
     kind == "webrtc" || kind == "ip"
+}
+
+/// A direct path that drops sooner than this after it was selected is a
+/// flap. Matches the browser's repair ladder (`host/net/src/ladder.rs`
+/// `STABLE_MS`), so both ends count the same event.
+pub const FLAP_MS: u64 = 30_000;
+
+/// Is a downgrade after `direct_for_ms` on the direct path a flap?
+// r[impl keeper.transport.flaps]
+pub fn is_flap(direct_for_ms: u64) -> bool {
+    direct_for_ms < FLAP_MS
 }
 
 impl TransportMetrics {
@@ -726,6 +740,14 @@ impl TransportMetrics {
 
     pub fn transport_lagged(&mut self) { self.path_events_lagged += 1; }
 
+    /// A direct path dropped back to the relay after `direct_for_ms`.
+    /// Counted beside `transport_selected`'s downgrade.
+    pub fn transport_direct_lost(&mut self, direct_for_ms: u64) {
+        if is_flap(direct_for_ms) {
+            self.flaps += 1;
+        }
+    }
+
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "links_total": self.links_total,
@@ -744,6 +766,7 @@ impl TransportMetrics {
                 "after_downgrade": self.closed_after_downgrade,
             },
             "path_events_lagged": self.path_events_lagged,
+            "flaps": self.flaps,
         })
     }
 }

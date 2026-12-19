@@ -137,15 +137,15 @@ export function sidePkgGaps() {
 }
 
 /// Delegate stale WASM / side-pkg verification & rebuilds to the single
-/// front door (`tools/nina verify dev-ready`) instead of maintaining a private
+/// front door (`tools/memex verify dev-ready`) instead of maintaining a private
 /// rebuild pipeline here. Uses CoW artifact cache materialization + ARTIFACT.json
 /// + build-lock automatically.
-function verifyDevReadyViaNina() {
+function verifyDevReadyViaMemex() {
     const root = join(web, '../..');
-    const ninaBin = join(root, 'tools/nina');
-    if (!existsSync(ninaBin)) return false;
-    console.warn('[serve] stale or incomplete WASM packages — delegating to `tools/nina verify dev-ready`');
-    const r = spawnSync(ninaBin, ['verify', 'dev-ready'], {
+    const memexBin = join(root, 'tools/memex');
+    if (process.platform === 'win32' || !existsSync(memexBin)) return false;
+    console.warn('[serve] stale or incomplete WASM packages — delegating to `tools/memex verify dev-ready`');
+    const r = spawnSync(memexBin, ['verify', 'dev-ready'], {
         cwd: root,
         stdio: ['ignore', 'inherit', 'inherit'],
     });
@@ -256,7 +256,7 @@ export async function serve({ args = [], quiet = true, port: wantPort = null } =
     const mayRebuild =
         process.env.LIT_WASM_REBUILD !== '0' && !process.env.LIT_BASE && process.env.DSA_LOCK_INSIDE !== '1';
     let gaps = sidePkgGaps();
-    if ((stale || gaps.length) && mayRebuild && verifyDevReadyViaNina()) {
+    if ((stale || gaps.length) && mayRebuild && verifyDevReadyViaMemex()) {
         stale = wasmStale();
         gaps = sidePkgGaps();
     }
@@ -265,10 +265,10 @@ export async function serve({ args = [], quiet = true, port: wantPort = null } =
             `[serve] wasm ${stale.which.join(' + ')} not built from these eval/mimas sources ` +
                 `(pkg ${new Date(stale.pkg).toISOString()}, src ${new Date(stale.src).toISOString()}; ` +
                 `a SOURCES stamp decides by content, else mtimes) ` +
-                `— expect phantom live:× pills; run \`tools/nina verify dev-ready\``,
+                `— expect phantom live:× pills; run \`tools/memex verify dev-ready\``,
         );
     for (const g of gaps)
-        console.warn(`[serve] ${g.spec} is stale or incomplete (${g.missing.join(', ')}): vite may fail before the page boots — run \`tools/nina verify dev-ready\``);
+        console.warn(`[serve] ${g.spec} is stale or incomplete (${g.missing.join(', ')}): vite may fail before the page boots — run \`tools/memex verify dev-ready\``);
     if (wasmDevProfile())
         console.warn(
             `[serve] wasm/pkg-lite is a DEBUG build (wasm:lite:dev) ` +

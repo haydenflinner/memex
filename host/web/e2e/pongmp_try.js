@@ -70,6 +70,11 @@ try {
     await B.eval(`__lit.game.start()`, true);
     await A.waitFor(`__lit.game.frames() > 5`, { timeout: 15000, label: 'A running' });
     await B.waitFor(`__lit.game.frames() > 5`, { timeout: 15000, label: 'B running' });
+    // B opened A's shared page (`library-*`, foreign): the `peers` capability
+    // gate holds live and durable channel frames until B clicks Allow.
+    await B.waitFor(`(__lit.visit.capAsk()?.caps ?? []).includes('peers')`, { timeout: 15000, label: 'B peers ask' });
+    await B.clickQuery(`[...document.querySelectorAll('[aria-label="page capability permission"] button')].find((b) => b.textContent.trim() === 'Allow')`);
+    await B.waitFor(`!(__lit.visit.capAsk()?.caps ?? []).includes('peers')`, { timeout: 15000, label: 'B peers granted' });
     ok('game running on both', true);
 
     // Seat claims resolve through the merged "seats" map, the
@@ -150,13 +155,19 @@ try {
     const seatB2 = await seatOf(B);
     ok('B rejoins under the same user and takes a seat', seatB2 !== 'spectator' && seatB2 !== '?', `B=${seatB2}`);
 
-    // The wire under it all: chan:pong frames live on both docs,
-    // proof the sync is the embedded-CRDT op-log, not magic.
+    // The wire under it all: durable chan:pong holds name claims and score
+    // on both docs, while live ~pong (beats, seats, paddles, ball) rides
+    // the live links and never enters the page doc.
     const [fa, fb] = [
         await A.eval(`__lit.doc.page.chanFrames('pong').length`, true),
         await B.eval(`__lit.doc.page.chanFrames('pong').length`, true),
     ];
     ok('chan frames on both sides', fa > 0 && fb > 0, `A=${fa} B=${fb}`);
+    const [la, lb] = [
+        await A.eval(`__lit.doc.page.chanFrames('~pong').length`, true),
+        await B.eval(`__lit.doc.page.chanFrames('~pong').length`, true),
+    ];
+    ok('live ~pong channel never enters page doc', la === 0 && lb === 0, `A=${la} B=${lb}`);
 } catch (e) {
     for (const [n, d] of [['A', A], ['B', B]]) console.log(`  [${n}] ` + (await d.eval(`JSON.stringify({ rb: __lit.game.rb?.() ?? null, fx: __lit.pageFx, peers: __lit.net().peers })`).catch((x) => String(x))));
     ok('run', false, String(e).slice(0, 400));
