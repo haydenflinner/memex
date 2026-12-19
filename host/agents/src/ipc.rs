@@ -1,0 +1,558 @@
+//! Private `0600` Unix domain socket loopback IPC server (`memex.agents.v1`).
+//!
+//! - Control plane: line-delimited `human` JSON (`RpcRequest` / `RpcResponse`).
+//! - Event stream: bounded `after_seq` ring buffer storing `AgentEvent` records
+//!   whose payloads are deterministic RFC 8949 CBOR (`ciborium 0.2.2`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::accounts::AccountStore;
+use crate::auth::{self, AgentTarget, GateConfig};
+use crate::driver::EventSink;
+use crate::guard::redact_secrets;
+use crate::protocol::{
+    encode_cbor, now_ms, AccountQuota, AgentEvent, AgentHandle, AgentState, ApprovalRequest,
+    HarnessKind, LaunchSpec, PermissionMode, PromptPayload, RpcRequest, RpcResponse, SteerOutcome,
+    ViewMode, AGENTS_PROTOCOL,
+};
+
+const MAX_EVENT_RING: usize = 4096;
+
+/// Shared daemon state served over the `0600` Unix domain socket.
+pub struct DaemonState {
+    pub host_id: String,
+    pub gate: GateConfig,
+    pub accounts: AccountStore,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    next_seq: u64,
+    user_seq: u64,
+    agents: BTreeMap<String, AgentHandle>,
+    approvals: BTreeMap<String, ApprovalRequest>,
+    quotas: BTreeMap<String, AccountQuota>,
+    events: VecDeque<AgentEvent>,
+}
+
+impl DaemonState {
+    pub fn new(host_id: impl Into<String>, gate: GateConfig, accounts: AccountStore) -> Arc<Self> {
+        Arc::new(Self {
+            host_id: host_id.into(),
+            gate,
+            accounts,
+            inner: Mutex::new(Inner {
+                next_seq: 1,
+                user_seq: 1,
+                agents: BTreeMap::new(),
+                approvals: BTreeMap::new(),
+                quotas: BTreeMap::new(),
+                events: VecDeque::with_capacity(256),
+            }),
+        })
+    }
+
+    /// Push a CBOR-encoded event into the bounded `after_seq` ring buffer.
+    pub fn push_event(&self, agent_id: &str, kind: &str, payload: &Value) -> AgentEvent {
+        let safe_payload = redact_value(payload);
+        let payload_cbor = encode_cbor(&safe_payload).unwrap_or_default();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = guard.next_seq;
+        guard.next_seq += 1;
+        let ev = AgentEvent {
+            seq,
+            agent_id: agent_id.to_owned(),
+            ts_ms: now_ms(),
+            kind: kind.to_owned(),
+            payload_cbor,
+        };
+        if guard.events.len() >= MAX_EVENT_RING {
+            guard.events.pop_front();
+        }
+        guard.events.push_back(ev.clone());
+        ev
+    }
+
+    /// Replay events strictly after `after_seq`, optionally filtered by `agent_id`.
+    pub fn events_after(&self, agent_id: Option<&str>, after_seq: u64) -> Vec<AgentEvent> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .events
+            .iter()
+            .filter(|ev| ev.seq > after_seq && agent_id.is_none_or(|id| ev.agent_id == id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn roster(&self) -> Vec<AgentHandle> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.agents.values().cloned().collect()
+    }
+
+    pub fn quotas(&self) -> Vec<AccountQuota> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.quotas.values().cloned().collect()
+    }
+
+    pub fn user_seq(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.user_seq
+    }
+
+    /// Handle a single `human` JSON control-plane RPC request.
+    pub fn handle_rpc(&self, req: RpcRequest) -> RpcResponse {
+        if req.protocol != AGENTS_PROTOCOL {
+            return RpcResponse::err(
+                req.id,
+                "bad_protocol",
+                format!("expected protocol '{AGENTS_PROTOCOL}'"),
+            );
+        }
+        let now = now_ms();
+        match req.method.as_str() {
+            "health" => RpcResponse::ok(
+                req.id,
+                json!({
+                    "ok": true,
+                    "protocol": AGENTS_PROTOCOL,
+                    "host_id": self.host_id,
+                    "agents": self.roster().len(),
+                }),
+            ),
+            "roster" => {
+                let target = AgentTarget {
+                    agent_id: "*",
+                    harness: &HarnessKind::Claude,
+                    worktree: None,
+                };
+                if let Err(e) =
+                    auth::authorize(&self.gate, &req.keycard, auth::POWER_READ, &target, 0, now)
+                {
+                    return RpcResponse::err(req.id, "forbidden", e.to_string());
+                }
+                RpcResponse::ok(req.id, json!({ "agents": self.roster() }))
+            }
+            "quotas" => {
+                let target = AgentTarget {
+                    agent_id: "*",
+                    harness: &HarnessKind::Claude,
+                    worktree: None,
+                };
+                if let Err(e) =
+                    auth::authorize(&self.gate, &req.keycard, auth::POWER_READ, &target, 0, now)
+                {
+                    return RpcResponse::err(req.id, "forbidden", e.to_string());
+                }
+                RpcResponse::ok(req.id, json!({ "quotas": self.quotas() }))
+            }
+            "subscribe" => {
+                let agent_id = req.params.get("agent_id").and_then(Value::as_str);
+                let after_seq = req
+                    .params
+                    .get("after_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let target = AgentTarget {
+                    agent_id: agent_id.unwrap_or("*"),
+                    harness: &HarnessKind::Claude,
+                    worktree: None,
+                };
+                if let Err(e) =
+                    auth::authorize(&self.gate, &req.keycard, auth::POWER_READ, &target, 0, now)
+                {
+                    return RpcResponse::err(req.id, "forbidden", e.to_string());
+                }
+                let events = self.events_after(agent_id, after_seq);
+                let encoded: Vec<Value> = events
+                    .into_iter()
+                    .map(|ev| {
+                        json!({
+                            "seq": ev.seq,
+                            "agent_id": ev.agent_id,
+                            "ts_ms": ev.ts_ms,
+                            "kind": ev.kind,
+                            "payload_cbor_b64": data_encoding::BASE64URL_NOPAD.encode(&ev.payload_cbor),
+                        })
+                    })
+                    .collect();
+                RpcResponse::ok(req.id, json!({ "events": encoded }))
+            }
+            "spawn" => self.rpc_spawn(req, now),
+            "prompt" => self.rpc_prompt(req, now),
+            "steer" => self.rpc_steer(req, now),
+            "cancel" => self.rpc_cancel(req, now),
+            "answer_approval" => self.rpc_answer_approval(req, now),
+            "set_permission_mode" => self.rpc_set_permission_mode(req, now),
+            other => RpcResponse::err(
+                req.id,
+                "unknown_method",
+                format!("unknown method '{other}'"),
+            ),
+        }
+    }
+
+    fn rpc_spawn(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let spec: LaunchSpec = match serde_json::from_value(req.params) {
+            Ok(s) => s,
+            Err(e) => return RpcResponse::err(req.id, "bad_params", e.to_string()),
+        };
+        let keycard = if spec.keycard.is_empty() {
+            &req.keycard
+        } else {
+            &spec.keycard
+        };
+        let agent_id = format!("ag-{}", uuid::Uuid::new_v4().simple());
+        let target = AgentTarget {
+            agent_id: &agent_id,
+            harness: &spec.harness,
+            worktree: None,
+        };
+        if let Err(e) = auth::authorize(&self.gate, keycard, auth::POWER_SPAWN, &target, 0, now) {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        if spec.permission_mode == PermissionMode::Bypass {
+            if let Err(e) =
+                auth::authorize(&self.gate, keycard, auth::POWER_BYPASS, &target, 0, now)
+            {
+                return RpcResponse::err(req.id, "forbidden", e.to_string());
+            }
+        }
+        let account = crate::protocol::AccountRef {
+            id: spec.account_id.clone(),
+            harness: spec.harness.clone(),
+            label: format!("{} · {}", spec.harness.display_name(), spec.account_id),
+            org_id: None,
+        };
+        let handle = AgentHandle {
+            agent_id: agent_id.clone(),
+            host_id: self.host_id.clone(),
+            harness: spec.harness.clone(),
+            account,
+            session_id: spec
+                .resume_session_id
+                .unwrap_or_else(|| format!("sess-{}", uuid::Uuid::new_v4().simple())),
+            cwd: spec.cwd,
+            worktree_branch: None,
+            view_mode: ViewMode::Chat,
+            permission_mode: spec.permission_mode,
+            state: AgentState::Idle,
+            model: spec.model.unwrap_or_else(|| "default".into()),
+            effort: spec.effort,
+        };
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.agents.insert(agent_id.clone(), handle.clone());
+        }
+        self.push_event(&agent_id, "state", &json!({ "state": "idle" }));
+        RpcResponse::ok(req.id, json!({ "agent": handle }))
+    }
+
+    fn rpc_prompt(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing agent_id");
+        };
+        let payload: PromptPayload = match req.params.get("payload") {
+            Some(v) => match serde_json::from_value(v.clone()) {
+                Ok(p) => p,
+                Err(e) => return RpcResponse::err(req.id, "bad_params", e.to_string()),
+            },
+            None => return RpcResponse::err(req.id, "bad_params", "missing payload"),
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = guard.agents.get_mut(agent_id) else {
+            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        };
+        let target = AgentTarget {
+            agent_id,
+            harness: &handle.harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let next_turn = match handle.state {
+            AgentState::Working { turn } => turn + 1,
+            _ => 1,
+        };
+        handle.state = AgentState::Working { turn: next_turn };
+        drop(guard);
+        self.push_event(
+            agent_id,
+            "text_delta",
+            &json!({ "message_id": payload.message_id, "text": redact_secrets(&payload.text), "turn": next_turn }),
+        );
+        RpcResponse::ok(req.id, json!({ "turn": next_turn }))
+    }
+
+    fn rpc_steer(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing agent_id");
+        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = guard.agents.get(agent_id) else {
+            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        };
+        let target = AgentTarget {
+            agent_id,
+            harness: &handle.harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let outcome = match handle.state {
+            AgentState::Working { .. } => SteerOutcome::Injected,
+            _ => SteerOutcome::PromptRequired,
+        };
+        RpcResponse::ok(req.id, json!({ "outcome": outcome }))
+    }
+
+    fn rpc_cancel(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing agent_id");
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = guard.agents.get_mut(agent_id) else {
+            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        };
+        let target = AgentTarget {
+            agent_id,
+            harness: &handle.harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        handle.state = AgentState::Idle;
+        drop(guard);
+        self.push_event(agent_id, "turn_end", &json!({ "cancelled": true }));
+        RpcResponse::ok(req.id, json!({ "cancelled": true }))
+    }
+
+    fn rpc_answer_approval(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(ask_id) = req.params.get("ask_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing ask_id");
+        };
+        let option_id = req.params.get("option_id").and_then(Value::as_str);
+        let if_user_seq = req.params.get("if_user_seq").and_then(Value::as_u64);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ask) = guard.approvals.get(ask_id).cloned() else {
+            return RpcResponse::err(
+                req.id,
+                "not_found",
+                format!("approval '{ask_id}' not found"),
+            );
+        };
+        let Some(harness) = guard.agents.get(&ask.agent_id).map(|h| h.harness.clone()) else {
+            return RpcResponse::err(req.id, "not_found", "agent not found");
+        };
+        let target = AgentTarget {
+            agent_id: &ask.agent_id,
+            harness: &harness,
+            worktree: None,
+        };
+        if let Err(e) = auth::authorize(
+            &self.gate,
+            &req.keycard,
+            auth::POWER_APPROVE,
+            &target,
+            0,
+            now,
+        ) {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        if let Some(want) = if_user_seq {
+            if want != guard.user_seq {
+                return RpcResponse::err(
+                    req.id,
+                    "stale_user_seq",
+                    format!("expected user_seq={}, got {want}", guard.user_seq),
+                );
+            }
+        }
+        guard.approvals.remove(ask_id);
+        guard.user_seq += 1;
+        if let Some(handle) = guard.agents.get_mut(&ask.agent_id) {
+            handle.state = AgentState::Idle;
+        }
+        drop(guard);
+        self.push_event(
+            &ask.agent_id,
+            "approval",
+            &json!({ "ask_id": ask_id, "option_id": option_id }),
+        );
+        RpcResponse::ok(req.id, json!({ "answered": true }))
+    }
+
+    fn rpc_set_permission_mode(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing agent_id");
+        };
+        let mode: PermissionMode = match req.params.get("mode") {
+            Some(v) => match serde_json::from_value(v.clone()) {
+                Ok(m) => m,
+                Err(e) => return RpcResponse::err(req.id, "bad_params", e.to_string()),
+            },
+            None => return RpcResponse::err(req.id, "bad_params", "missing mode"),
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = guard.agents.get_mut(agent_id) else {
+            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        };
+        let target = AgentTarget {
+            agent_id,
+            harness: &handle.harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize_permission_mode(&self.gate, &req.keycard, mode, &target, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        handle.permission_mode = mode;
+        drop(guard);
+        self.push_event(agent_id, "state", &json!({ "permission_mode": mode }));
+        RpcResponse::ok(req.id, json!({ "ok": true }))
+    }
+}
+
+impl EventSink for DaemonState {
+    fn emit(&self, agent_id: &str, kind: &str, payload: &Value) {
+        let _ = self.push_event(agent_id, kind, payload);
+    }
+
+    fn state(&self, agent_id: &str, state: AgentState) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(handle) = guard.agents.get_mut(agent_id) {
+                handle.state = state.clone();
+            }
+        }
+        let _ = self.push_event(agent_id, "state", &json!({ "state": state }));
+    }
+
+    fn ask(&self, request: ApprovalRequest) {
+        let agent_id = request.agent_id.clone();
+        if let Ok(mut guard) = self.inner.lock() {
+            guard
+                .approvals
+                .insert(request.ask_id.clone(), request.clone());
+        }
+        let _ = self.push_event(&agent_id, "approval", &json!({ "request": request }));
+    }
+
+    fn quota(&self, quota: AccountQuota) {
+        let key = quota.account.id.clone();
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.quotas.insert(key.clone(), quota.clone());
+        }
+        let _ = self.push_event(&key, "quota", &json!({ "quota": quota }));
+    }
+
+    fn raw_event(&self, event: AgentEvent) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.events.len() >= MAX_EVENT_RING {
+                guard.events.pop_front();
+            }
+            guard.events.push_back(event);
+        }
+    }
+}
+
+fn redact_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_secrets(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, val)| (k.clone(), redact_value(val)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Bind a private `0600` Unix domain socket listener.
+pub fn bind_private_socket(path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        crate::accounts::ensure_private_dir(parent)?;
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(listener)
+}
+
+/// Serve line-delimited JSON RPC calls on `socket_path` until shutdown.
+pub async fn serve_unix(state: Arc<DaemonState>, socket_path: PathBuf) -> io::Result<()> {
+    let listener = bind_private_socket(&socket_path)?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = handle_conn(st, stream).await;
+        });
+    }
+}
+
+async fn handle_conn(state: Arc<DaemonState>, stream: UnixStream) -> io::Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<RpcRequest>(&line) {
+            Ok(req) => state.handle_rpc(req),
+            Err(e) => RpcResponse::err("?", "parse_error", e.to_string()),
+        };
+        let encoded = serde_json::to_string(&resp).unwrap_or_else(|_| {
+            "{\"id\":\"?\",\"ok\":false,\"code\":\"encode_error\",\"error\":\"failed to serialize\"}".into()
+        });
+        writer.write_all(encoded.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::decode_cbor;
+
+    #[test]
+    fn cbor_event_ring_and_after_seq_replay() {
+        let dir = std::env::temp_dir().join(format!("memex-agents-ipc-{}", uuid::Uuid::new_v4()));
+        let store = AccountStore::open(dir.clone()).expect("store");
+        let st = DaemonState::new("mac-test", GateConfig::dev_loopback("secret"), store);
+        let ev1 = st.push_event("ag-1", "text_delta", &json!({ "text": "hello cog_secret" }));
+        let ev2 = st.push_event("ag-2", "state", &json!({ "state": "idle" }));
+        assert_eq!(ev1.seq, 1);
+        assert_eq!(ev2.seq, 2);
+
+        let decoded: Value = decode_cbor(&ev1.payload_cbor).expect("cbor decode");
+        assert_eq!(decoded["text"], "hello cog_[REDACTED]");
+        assert_eq!(st.events_after(None, 1).len(), 1);
+        assert_eq!(st.events_after(Some("ag-1"), 0).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
