@@ -433,3 +433,36 @@ export function applyAll(cmds: Cmd[], limit: number, mode: Mode): number {
 ";
     assert_eq!(strip_header(&got.module), expected);
 }
+
+// r[verify e2e.no-raw-js.browser-rpc]
+#[test]
+fn golden_browser_rpc_registry() {
+    let src = r#"
+pub fn sum_scores(xs: [int]) -> int @ts(browser) {
+    xs.fold(0, |acc: int, x: int| acc + x)
+}
+"#;
+    let p = Paths {
+        source: "host/web/memex/rpc_demo.lina",
+        module: "src/rpc_demo.gen.ts",
+        tests: None,
+    };
+    let got1 = eject(src, &p).unwrap_or_else(|r| panic!("refused: {r:?}"));
+    let got2 = eject(src, &p).unwrap_or_else(|r| panic!("refused: {r:?}"));
+    assert_eq!(got1.module, got2.module, "browser RPC hash must be deterministic");
+    let body = strip_header(&got1.module);
+    assert!(body.contains("export function sumScores("), "expected camelCase fn export:\n{body}");
+    assert!(
+        body.contains("export interface __MemexBrowserRpcEntry"),
+        "expected RPC interface:\n{body}"
+    );
+    assert!(body.contains("'sum_scores': { hash: '"), "expected keyed RPC entry:\n{body}");
+    assert!(
+        body.contains("fn: (...args) => sumScores(...(args as Parameters<typeof sumScores>))"),
+        "expected typed wrapper:\n{body}"
+    );
+    assert!(
+        body.contains("globalThis as any).__memexBrowserRpc"),
+        "expected global registry install:\n{body}"
+    );
+}

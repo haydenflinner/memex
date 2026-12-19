@@ -83,6 +83,8 @@ pub(crate) struct Decls {
     pub class_extends: BTreeMap<String, String>,
     /// Functions marked `@ts(async)` that eject as `async function ...: Promise<T>`.
     pub async_fns: BTreeSet<String>,
+    /// Functions marked `@browser` exported in the typed `__memexBrowserRpc` registry.
+    pub browser_fns: BTreeSet<String>,
     /// Functions marked `@ts(init)` whose body statements emit directly at top level.
     pub init_fns: BTreeSet<String>,
     /// Top-level bindings marked `@ts(mutable)` (emit `let` instead of `const`).
@@ -226,6 +228,15 @@ pub(crate) fn ts_optional_fields(attrs: &[Attribute]) -> BTreeSet<String> {
 
 pub(crate) fn ts_has_flag(attrs: &[Attribute], flag: &str) -> bool {
     attrs.iter().any(|a| a.name.lexeme == "ts" && a.args.first().map(String::as_str) == Some(flag))
+}
+
+// r[impl e2e.no-raw-js.browser-rpc]
+/// True when an item carries `@ts(browser)` or `@browser` (typed browser RPC entry).
+pub(crate) fn is_browser_fn(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.name.lexeme == "browser"
+            || (a.name.lexeme == "ts" && a.args.first().map(String::as_str) == Some("browser"))
+    })
 }
 
 /// Parse `@ts(global)` or `@ts(global, "jsName")`.
@@ -860,6 +871,9 @@ pub(crate) fn register_item_decl(item: &Item, decls: &mut Decls, from_sibling: O
             if ts_has_flag(item.attrs(), "async") {
                 decls.async_fns.insert(name.clone());
             }
+            if is_browser_fn(item.attrs()) {
+                decls.browser_fns.insert(name.clone());
+            }
             if let Some(rr) = ts_ret_raw_attr(item.attrs()) {
                 decls.raw_returns.insert(name.clone(), rr);
             }
@@ -1036,6 +1050,9 @@ fn decls_context_key(src: &str, paths: &Paths, own: &[parse::Stmt], decls: &Decl
     }
     for n in &decls.async_fns {
         let _ = writeln!(ctx, "AS|{n}");
+    }
+    for n in &decls.browser_fns {
+        let _ = writeln!(ctx, "BR|{n}");
     }
     for n in &decls.init_fns {
         let _ = writeln!(ctx, "IN|{n}");
@@ -1268,9 +1285,40 @@ fn eject_any(
              if (__liveSlot.ready) queueMicrotask(__liveSlot.ready);\n}}"
         ));
     }
+    let mut browser_entries: Vec<(String, String, String)> = Vec::new();
     let has_export = items.iter().any(|it| it.lines().any(|l| l.starts_with("export ")));
+    for stmt in own {
+        if let StmtKind::Item(item) = stmt.kind()
+            && let ItemKind::Function(f) = item.kind()
+            && is_browser_fn(item.attrs())
+            && ts_import_attr(item.attrs()).is_none()
+            && ts_global_attr(item.attrs()).is_none()
+        {
+            let sp = item.span();
+            let fn_src = if sp.end() <= src.len() { &src[sp.start()..sp.end()] } else { "" };
+            let name = f.name.lexeme.clone();
+            let ts_name = names::camel(&name);
+            let hash = cache::cache_key_from_parts(paths.source, fn_src, &[&name]);
+            browser_entries.push((name, ts_name, hash));
+        }
+    }
     blocks.extend(items);
-    if !has_export && import_lines.is_empty() {
+    if !browser_entries.is_empty() {
+        let mut reg = String::from(
+            "export interface __MemexBrowserRpcEntry {\n    hash: string;\n    fn: (...args: any[]) => unknown;\n}\n\nexport const __memexBrowserRpc: Record<string, __MemexBrowserRpcEntry> = {\n",
+        );
+        for (name, ts_name, hash) in &browser_entries {
+            let key = names::quote(name);
+            let h = names::quote(hash);
+            reg.push_str(&format!(
+                "    {key}: {{ hash: {h}, fn: (...args) => {ts_name}(...(args as Parameters<typeof {ts_name}>)) }},\n"
+            ));
+        }
+        reg.push_str(
+            "};\nif (typeof globalThis !== 'undefined') {\n    const __rpc = ((globalThis as any).__memexBrowserRpc ??= Object.create(null));\n    Object.assign(__rpc, __memexBrowserRpc);\n}",
+        );
+        blocks.push(reg);
+    } else if !has_export && import_lines.is_empty() {
         blocks.push("export {};".into());
     }
     let module = blocks.join("\n\n") + "\n";

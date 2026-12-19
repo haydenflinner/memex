@@ -1,0 +1,690 @@
+/// host/web/e2e/pngstats.lina — pure-Lina host-side PNG header/pixel decoder
+/// and visual statistics helpers for E2E suites.
+///
+/// Retires browser `<canvas>` / `new Image()` / `getImageData()` round-trips
+/// when inspecting captured `Page.captureScreenshot` PNG bytes. Supports
+/// RFC 1950 zlib streams with RFC 1951 stored, fixed Huffman, and dynamic
+/// Huffman blocks, plus all five PNG scanline filters (None, Sub, Up, Average,
+/// Paeth) for 8-bit grayscale (0), RGB (2), grayscale+alpha (4), and RGBA (6).
+///
+///     use "pngstats";
+///
+///     let hdr = png_parse_header(bytes::from_base64(b64)?)?;
+///     let st = png_stats_base64(b64, 24)?;
+///     ensure(st.edges > 12, "screenshot has foreground detail")?;
+
+use std::archive;
+use std::bytes;
+use std::bytes::Bytes;
+use std::fs;
+
+/// Parsed PNG IHDR metadata (without inflating IDAT).
+struct PngHeader {
+    width: int,
+    height: int,
+    bit_depth: int,
+    color_type: int,
+    compression: int,
+    filter: int,
+    interlace: int,
+}
+
+/// Decoded 8-bit RGBA image stored row-major (`width * height * 4` bytes).
+struct PngImage {
+    width: int,
+    height: int,
+    rgba: [int],
+}
+
+/// Host-computed summary stats for a decoded screenshot or clip.
+struct PngStats {
+    width: int,
+    height: int,
+    pixels: int,
+    /// Horizontal pixel pairs whose max RGB channel delta exceeds `edge_threshold`.
+    edges: int,
+    /// Deterministic 32-bit signed rolling RGB hash (matches canvas pixel probes).
+    hash: int,
+    /// Pixels whose RGB differs from the top-left corner pixel by > `edge_threshold`.
+    non_bg: int,
+}
+
+struct PngBitStream {
+    data: [int],
+    pos: int,
+    buf: int,
+    cnt: int,
+}
+
+impl PngBitStream {
+    fn new(data: [int], start: int) -> PngBitStream {
+        PngBitStream { data: data, pos: start, buf: 0, cnt: 0 }
+    }
+
+    fn read_bits(self, n: int) -> int! {
+        while self.cnt < n {
+            if self.pos >= self.data.len() {
+                raise "deflate: unexpected end of bitstream";
+            }
+            self.buf = self.buf | (self.data[self.pos] << self.cnt);
+            self.pos += 1;
+            self.cnt += 8;
+        }
+        let mask = (1 << n) - 1;
+        let val = self.buf & mask;
+        self.buf = self.buf >> n;
+        self.cnt = self.cnt - n;
+        val
+    }
+
+    fn align_byte(self) {
+        let drop = self.cnt mod 8;
+        if drop > 0 {
+            self.buf = self.buf >> drop;
+            self.cnt = self.cnt - drop;
+        }
+    }
+
+    fn read_byte_aligned(self) -> int! {
+        self.align_byte();
+        if self.cnt >= 8 {
+            let v = self.buf & 255;
+            self.buf = self.buf >> 8;
+            self.cnt = self.cnt - 8;
+            return v;
+        }
+        if self.pos >= self.data.len() {
+            raise "deflate: unexpected end of stream";
+        }
+        let v = self.data[self.pos];
+        self.pos += 1;
+        v
+    }
+}
+
+struct PngHuffTable {
+    max_bits: int,
+    counts: [int],
+    symbols: [int],
+}
+
+fn png_build_huffman(lengths: [int]) -> PngHuffTable! {
+    let max_b = 15;
+    let counts: [int] = [];
+    for _ in 0..(max_b + 1) {
+        counts.push(0);
+    }
+    for len in lengths {
+        if len > 0 && len <= max_b {
+            counts[len] = counts[len] + 1;
+        }
+    }
+    let offsets: [int] = [];
+    for _ in 0..(max_b + 1) {
+        offsets.push(0);
+    }
+    let total = 0;
+    for b in 1..(max_b + 1) {
+        offsets[b] = total;
+        total = total + counts[b];
+    }
+    let symbols: [int] = [];
+    for _ in 0..total {
+        symbols.push(0);
+    }
+    let sym = 0;
+    while sym < lengths.len() {
+        let len = lengths[sym];
+        if len > 0 && len <= max_b {
+            symbols[offsets[len]] = sym;
+            offsets[len] = offsets[len] + 1;
+        }
+        sym += 1;
+    }
+    PngHuffTable { max_bits: max_b, counts: counts, symbols: symbols }
+}
+
+fn png_decode_huff(bs: PngBitStream, tbl: PngHuffTable) -> int! {
+    let code = 0;
+    let first = 0;
+    let index = 0;
+    let len = 1;
+    while len <= tbl.max_bits {
+        let bit = bs.read_bits(1)?;
+        code = (code << 1) | bit;
+        let count = tbl.counts[len];
+        if code - count < first {
+            return tbl.symbols[index + (code - first)];
+        }
+        index = index + count;
+        first = (first + count) << 1;
+        len += 1;
+    }
+    raise "deflate: invalid Huffman code";
+}
+
+fn png_fixed_lit_table() -> PngHuffTable! {
+    let lens: [int] = [];
+    let i = 0;
+    while i <= 143 { lens.push(8); i += 1; }
+    while i <= 255 { lens.push(9); i += 1; }
+    while i <= 279 { lens.push(7); i += 1; }
+    while i <= 287 { lens.push(8); i += 1; }
+    png_build_huffman(lens)
+}
+
+fn png_fixed_dist_table() -> PngHuffTable! {
+    let lens: [int] = [];
+    for _ in 0..32 { lens.push(5); }
+    png_build_huffman(lens)
+}
+
+fn png_decode_block_tables(bs: PngBitStream, cl_order: [int]) -> (PngHuffTable, PngHuffTable)! @scans {
+    let hlit = bs.read_bits(5)? + 257;
+    let hdist = bs.read_bits(5)? + 1;
+    let hclen = bs.read_bits(4)? + 4;
+    let cl_lens: [int] = [];
+    for _ in 0..19 { cl_lens.push(0); }
+    let ci = 0;
+    while ci < hclen {
+        cl_lens[cl_order[ci]] = bs.read_bits(3)?;
+        ci += 1;
+    }
+    let cl_tbl = png_build_huffman(cl_lens)?;
+    let total_codes = hlit + hdist;
+    let all_lens: [int] = [];
+    while all_lens.len() < total_codes {
+        let sym = png_decode_huff(bs, cl_tbl)?;
+        if sym < 16 {
+            all_lens.push(sym);
+        } else if sym == 16 {
+            if all_lens.len() == 0 { raise "deflate: repeat with no previous length"; }
+            let prev = all_lens[all_lens.len() - 1];
+            let rep = bs.read_bits(2)? + 3;
+            for _ in 0..rep { all_lens.push(prev); }
+        } else if sym == 17 {
+            let rep = bs.read_bits(3)? + 3;
+            for _ in 0..rep { all_lens.push(0); }
+        } else if sym == 18 {
+            let rep = bs.read_bits(7)? + 11;
+            for _ in 0..rep { all_lens.push(0); }
+        } else {
+            raise "deflate: bad code-length symbol";
+        }
+    }
+    (png_build_huffman(all_lens.slice(0, hlit))?, png_build_huffman(all_lens.slice(hlit, total_codes))?)
+}
+
+fn png_inflate_stream(zdata: [int]) -> [int]! {
+    if zdata.len() < 6 {
+        raise "zlib: stream too short";
+    }
+    let cmf = zdata[0];
+    let flg = zdata[1];
+    if (cmf & 15) != 8 || ((cmf * 256 + flg) mod 31) != 0 {
+        raise "zlib: bad header";
+    }
+    let start = if (flg & 32) != 0 { 6 } else { 2 };
+    let bs = PngBitStream::new(zdata, start);
+    let out: [int] = [];
+
+    let len_base = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ];
+    let len_extra = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    let dist_base = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    let dist_extra = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ];
+    let cl_order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+    let done = false;
+    while !done {
+        let bfinal = bs.read_bits(1)?;
+        let btype = bs.read_bits(2)?;
+        if btype == 0 {
+            let lo = bs.read_byte_aligned()?;
+            let hi = bs.read_byte_aligned()?;
+            let _nlo = bs.read_byte_aligned()?;
+            let _nhi = bs.read_byte_aligned()?;
+            let n = lo | (hi << 8);
+            for _ in 0..n {
+                out.push(bs.read_byte_aligned()?);
+            }
+        } else if btype == 1 || btype == 2 {
+            let (lit_tbl, dist_tbl) = if btype == 1 {
+                (png_fixed_lit_table()?, png_fixed_dist_table()?)
+            } else {
+                png_decode_block_tables(bs, cl_order)?
+            };
+            let block_done = false;
+            while !block_done {
+                let sym = png_decode_huff(bs, lit_tbl)?;
+                if sym < 256 {
+                    out.push(sym);
+                } else if sym == 256 {
+                    block_done = true;
+                } else {
+                    let li = sym - 257;
+                    if li < 0 || li >= len_base.len() {
+                        raise "deflate: length code out of range";
+                    }
+                    let length = len_base[li] + (if len_extra[li] > 0 { bs.read_bits(len_extra[li])? } else { 0 });
+                    let di = png_decode_huff(bs, dist_tbl)?;
+                    if di < 0 || di >= dist_base.len() {
+                        raise "deflate: distance code out of range";
+                    }
+                    let dist = dist_base[di] + (if dist_extra[di] > 0 { bs.read_bits(dist_extra[di])? } else { 0 });
+                    if dist > out.len() {
+                        raise "deflate: distance exceeds output";
+                    }
+                    for _ in 0..length {
+                        let src = out[out.len() - dist];
+                        out.push(src);
+                    }
+                }
+            }
+        } else {
+            raise "deflate: invalid block type 3";
+        }
+        if bfinal == 1 { done = true; }
+    }
+    out
+}
+
+fn png_paeth(a: int, b: int, c: int) -> int {
+    let p = a + b - c;
+    let pa = if p >= a { p - a } else { a - p };
+    let pb = if p >= b { p - b } else { b - p };
+    let pc = if p >= c { p - c } else { c - p };
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+fn png_u32_be(raw: [int], off: int) -> int {
+    ((raw[off] * 256 + raw[off + 1]) * 256 + raw[off + 2]) * 256 + raw[off + 3]
+}
+
+fn png_check_sig(raw: [int]) -> ()! {
+    if raw.len() < 33 {
+        raise "png: file too small";
+    }
+    if raw[0] != 137 || raw[1] != 80 || raw[2] != 78 || raw[3] != 71 ||
+       raw[4] != 13 || raw[5] != 10 || raw[6] != 26 || raw[7] != 10 {
+        raise "png: invalid signature";
+    }
+    return;
+}
+
+/// Parses only the PNG signature and IHDR chunk without inflating IDAT.
+fn png_parse_header(data: Bytes) -> PngHeader! {
+    let raw = bytes::to_list(data);
+    png_check_sig(raw)?;
+    let pos = 8;
+    while pos + 12 <= raw.len() {
+        let clen = png_u32_be(raw, pos);
+        let body = pos + 8;
+        if body + clen + 4 > raw.len() {
+            raise "png: truncated chunk";
+        }
+        if raw[pos + 4] == 73 && raw[pos + 5] == 72 && raw[pos + 6] == 68 && raw[pos + 7] == 82 {
+            if clen < 13 { raise "png: IHDR too short"; }
+            return PngHeader {
+                width: png_u32_be(raw, body),
+                height: png_u32_be(raw, body + 4),
+                bit_depth: raw[body + 8],
+                color_type: raw[body + 9],
+                compression: raw[body + 10],
+                filter: raw[body + 11],
+                interlace: raw[body + 12],
+            };
+        }
+        pos = body + clen + 4;
+    }
+    raise "png: missing IHDR chunk";
+}
+
+/// Reads and parses only the IHDR header of a PNG file on disk.
+fn png_header_file(path: str) -> PngHeader! {
+    png_parse_header(fs::read_bytes(path)?)
+}
+
+/// Decodes an 8-bit non-interlaced PNG (color types 0, 2, 4, 6) into RGBA bytes.
+fn png_decode_bytes(data: Bytes) -> PngImage! {
+    let raw = bytes::to_list(data);
+    png_check_sig(raw)?;
+    let width = 0;
+    let height = 0;
+    let bit_depth = 0;
+    let color_type = 0;
+    let interlace = 0;
+    let idat: [int] = [];
+    let pos = 8;
+    while pos + 12 <= raw.len() {
+        let clen = png_u32_be(raw, pos);
+        let c0 = raw[pos + 4];
+        let c1 = raw[pos + 5];
+        let c2 = raw[pos + 6];
+        let c3 = raw[pos + 7];
+        let body = pos + 8;
+        if body + clen + 4 > raw.len() {
+            raise "png: truncated chunk";
+        }
+        if c0 == 73 && c1 == 72 && c2 == 68 && c3 == 82 {
+            if clen < 13 { raise "png: IHDR too short"; }
+            width = png_u32_be(raw, body);
+            height = png_u32_be(raw, body + 4);
+            bit_depth = raw[body + 8];
+            color_type = raw[body + 9];
+            interlace = raw[body + 12];
+        } else if c0 == 73 && c1 == 68 && c2 == 65 && c3 == 84 {
+            for k in 0..clen {
+                idat.push(raw[body + k]);
+            }
+        } else if c0 == 73 && c1 == 69 && c2 == 78 && c3 == 68 {
+            break;
+        }
+        pos = body + clen + 4;
+    }
+    if width <= 0 || height <= 0 || bit_depth != 8 || interlace != 0 {
+        raise t"png: unsupported image ({width}x{height} depth={bit_depth} interlace={interlace})";
+    }
+    let bpp = match color_type {
+        0 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => { raise t"png: unsupported color type {color_type}"; },
+    };
+    let inflated = png_inflate_stream(idat)?;
+    let stride = width * bpp;
+    let expected = height * (stride + 1);
+    if inflated.len() < expected {
+        raise t"png: inflated too short ({inflated.len()} < {expected})";
+    }
+    let recon: [int] = [];
+    for y in 0..height {
+        let row_in = y * (stride + 1);
+        let ftype = inflated[row_in];
+        let row_out = y * stride;
+        for x in 0..stride {
+            let filt = inflated[row_in + 1 + x];
+            let a = if x >= bpp { recon[row_out + x - bpp] } else { 0 };
+            let b = if y > 0 { recon[(y - 1) * stride + x] } else { 0 };
+            let c = if x >= bpp && y > 0 { recon[(y - 1) * stride + x - bpp] } else { 0 };
+            let val = match ftype {
+                0 => filt,
+                1 => (filt + a) & 255,
+                2 => (filt + b) & 255,
+                3 => (filt + ((a + b) >> 1)) & 255,
+                4 => (filt + png_paeth(a, b, c)) & 255,
+                _ => { raise t"png: unknown filter {ftype}"; },
+            };
+            recon.push(val);
+        }
+    }
+    let rgba: [int] = [];
+    let total_px = width * height;
+    if color_type == 6 {
+        rgba = recon;
+    } else if color_type == 2 {
+        for p in 0..total_px {
+            let o = p * 3;
+            rgba.push(recon[o]);
+            rgba.push(recon[o + 1]);
+            rgba.push(recon[o + 2]);
+            rgba.push(255);
+        }
+    } else if color_type == 0 {
+        for p in 0..total_px {
+            let g = recon[p];
+            rgba.push(g);
+            rgba.push(g);
+            rgba.push(g);
+            rgba.push(255);
+        }
+    } else {
+        for p in 0..total_px {
+            let o = p * 2;
+            let g = recon[o];
+            rgba.push(g);
+            rgba.push(g);
+            rgba.push(g);
+            rgba.push(recon[o + 1]);
+        }
+    }
+    PngImage { width, height, rgba }
+}
+
+/// Decodes a base64-encoded PNG (such as CDP `Page.captureScreenshot` output).
+fn png_decode_base64(b64: str) -> PngImage! {
+    png_decode_bytes(bytes::from_base64(b64)?)
+}
+
+/// Reads and decodes a PNG file on disk.
+fn png_decode_file(path: str) -> PngImage! {
+    png_decode_bytes(fs::read_bytes(path)?)
+}
+
+/// Returns `(r, g, b, a)` at `(x, y)` in a decoded `PngImage`.
+fn png_pixel_at(img: PngImage, x: int, y: int) -> (int, int, int, int)! {
+    if x < 0 || x >= img.width || y < 0 || y >= img.height {
+        raise t"png_pixel_at: ({x}, {y}) out of bounds for {img.width}x{img.height}";
+    }
+    let o = (y * img.width + x) * 4;
+    (img.rgba[o], img.rgba[o + 1], img.rgba[o + 2], img.rgba[o + 3])
+}
+
+/// Converts `n` to a signed 32-bit integer (`i32` wrap semantics).
+fn png_to_i32(n: int) -> int {
+    let u = n & 4294967295;
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+/// One step of the 32-bit rolling RGB pixel hash (matches `Math.imul(h, 31) + r*3 + g*5 + b | 0`).
+fn png_hash_step(h: int, r: int, g: int, b: int) -> int {
+    png_to_i32(h * 31 + r * 3 + g * 5 + b)
+}
+
+fn png_abs_i(n: int) -> int {
+    if n < 0 { -n } else { n }
+}
+
+fn png_max_rgb_delta(r0: int, g0: int, b0: int, r1: int, g1: int, b1: int) -> int {
+    let dr = png_abs_i(r1 - r0);
+    let dg = png_abs_i(g1 - g0);
+    let db = png_abs_i(b1 - b0);
+    let m = if dr > dg { dr } else { dg };
+    if db > m { db } else { m }
+}
+
+/// Computes `edges`, rolling `hash`, and `non_bg` count directly on the host.
+fn png_stats(img: PngImage, edge_threshold: int) -> PngStats {
+    let w = img.width;
+    let h = img.height;
+    let total = w * h;
+    let rgba = img.rgba;
+    let edges = 0;
+    let hash = 0;
+    let non_bg = 0;
+    let bg_r = if total > 0 { rgba[0] } else { 0 };
+    let bg_g = if total > 0 { rgba[1] } else { 0 };
+    let bg_b = if total > 0 { rgba[2] } else { 0 };
+    let row_bytes = w * 4;
+    let i = 4;
+    while i < total * 4 {
+        let r = rgba[i];
+        let g = rgba[i + 1];
+        let b = rgba[i + 2];
+        let pr = rgba[i - 4];
+        let pg = rgba[i - 3];
+        let pb = rgba[i - 2];
+        if (i mod row_bytes) != 0 && png_max_rgb_delta(pr, pg, pb, r, g, b) > edge_threshold {
+            edges += 1;
+        }
+        if png_max_rgb_delta(bg_r, bg_g, bg_b, r, g, b) > edge_threshold {
+            non_bg += 1;
+        }
+        hash = png_hash_step(hash, r, g, b);
+        i += 4;
+    }
+    PngStats { width: w, height: h, pixels: total, edges, hash, non_bg }
+}
+
+fn png_stats_bytes(data: Bytes, edge_threshold: int) -> PngStats! {
+    png_stats(png_decode_bytes(data)?, edge_threshold)
+}
+
+fn png_stats_base64(b64: str, edge_threshold: int) -> PngStats! {
+    png_stats(png_decode_base64(b64)?, edge_threshold)
+}
+
+fn png_stats_file(path: str, edge_threshold: int) -> PngStats! {
+    png_stats(png_decode_file(path)?, edge_threshold)
+}
+
+// ── Inline test helpers (used solely by offline `check` assertions) ──────────
+
+fn png_test_crc32(data: [int]) -> int {
+    let c = 4294967295;
+    for b in data {
+        c = c xor b;
+        for _ in 0..8 {
+            c = if (c & 1) == 1 { 3988292384 xor (c >> 1) } else { c >> 1 };
+        }
+    }
+    c xor 4294967295
+}
+
+fn png_test_adler32(data: [int]) -> int {
+    let a = 1;
+    let b = 0;
+    for v in data {
+        a = (a + v) mod 65521;
+        b = (b + a) mod 65521;
+    }
+    b * 65536 + a
+}
+
+fn png_test_be32(n: int) -> [int] {
+    [(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
+fn png_test_chunk(kind: str, data: [int]) -> [int] {
+    let body = bytes::to_list(bytes::from_utf8(kind));
+    body.extend(data);
+    let out = png_test_be32(data.len());
+    out.extend(body);
+    out.extend(png_test_be32(png_test_crc32(body)));
+    out
+}
+
+fn png_test_encode(w: int, h: int, color_type: int, scanlines: [int], stored: bool) -> Bytes! {
+    let z: [int] = [];
+    if stored {
+        let n = scanlines.len();
+        z.extend([120, 1, 1, n & 255, (n >> 8) & 255, (n xor 255) & 255, ((n >> 8) xor 255) & 255]);
+        z.extend(scanlines);
+        z.extend(png_test_be32(png_test_adler32(scanlines)));
+    } else {
+        let gz = archive::gzip_compress(bytes::from_list(scanlines)?, null)?;
+        z.extend([120, 156]);
+        z.extend(bytes::to_list(bytes::slice(gz, 10, bytes::len(gz) - 8)));
+        z.extend(png_test_be32(png_test_adler32(scanlines)));
+    }
+    let ihdr = png_test_be32(w);
+    ihdr.extend(png_test_be32(h));
+    ihdr.extend([8, color_type, 0, 0, 0]);
+    let png = [137, 80, 78, 71, 13, 10, 26, 10];
+    png.extend(png_test_chunk("IHDR", ihdr));
+    png.extend(png_test_chunk("IDAT", z));
+    png.extend(png_test_chunk("IEND", []));
+    bytes::from_list(png)
+}
+
+// ── Inline offline checks ────────────────────────────────────────────────────
+
+// r[verify e2e.no-raw-js.png-stats]
+check png_paeth(10, 20, 10) == 20
+check png_paeth(50, 10, 20) == 50
+check png_paeth(10, 10, 10) == 10
+check png_max_rgb_delta(0, 0, 0, 10, 30, 20) == 30
+check png_to_i32(2147483647) == 2147483647
+check png_to_i32(2147483648) == -2147483648
+check png_hash_step(0, 10, 20, 30) == 10 * 3 + 20 * 5 + 30
+
+// Stored deflate + filter None (2x2 RGBA)
+check {
+    let raw = [
+        0, 255, 0, 0, 255,  0, 255, 0, 255,
+        0, 0, 0, 255, 255,  255, 255, 255, 255,
+    ];
+    let png = png_test_encode(2, 2, 6, raw, true)!;
+    let hdr = png_parse_header(png)!;
+    let img = png_decode_bytes(png)!;
+    let p00 = png_pixel_at(img, 0, 0)!;
+    let p10 = png_pixel_at(img, 1, 0)!;
+    let p01 = png_pixel_at(img, 0, 1)!;
+    let p11 = png_pixel_at(img, 1, 1)!;
+    let st = png_stats(img, 24);
+    hdr.width == 2 && hdr.height == 2 && hdr.bit_depth == 8 && hdr.color_type == 6
+        && p00 == (255, 0, 0, 255) && p10 == (0, 255, 0, 255)
+        && p01 == (0, 0, 255, 255) && p11 == (255, 255, 255, 255)
+        && st.edges == 2 && st.non_bg == 3
+}
+
+// Compressed deflate (zlib via gzip_compress) + RGB (color_type 2) + filters Sub/Up/Avg/Paeth
+check {
+    // Desired 4x4 RGB pixels:
+    // row0 (filter 1 Sub):   (10,20,30),(100,20,30),(100,20,30),(200,20,30)
+    // row1 (filter 2 Up):    (10,20,30),(100,20,30),(100,20,30),(200,20,30)
+    // row2 (filter 3 Avg):   delta=0 -> p0=(5,10,15), p1=(52,15,22), p2=(76,17,26), p3=(138,18,28)
+    // row3 (filter 4 Paeth): delta=0 -> p3=(138,18,28) (copy of row2[3])
+    let raw = [
+        1, 10, 20, 30,  90, 0, 0,  0, 0, 0,  100, 0, 0,
+        2, 0, 0, 0,     0, 0, 0,   0, 0, 0,  0, 0, 0,
+        3, 0, 0, 0,     0, 0, 0,   0, 0, 0,  0, 0, 0,
+        4, 0, 0, 0,     0, 0, 0,   0, 0, 0,  0, 0, 0,
+    ];
+    let png = png_test_encode(4, 4, 2, raw, false)!;
+    let img = png_decode_bytes(png)!;
+    let p00 = png_pixel_at(img, 0, 0)!;
+    let p10 = png_pixel_at(img, 1, 0)!;
+    let p31 = png_pixel_at(img, 3, 1)!;
+    let p33 = png_pixel_at(img, 3, 3)!;
+    let st = png_stats_bytes(png, 24)!;
+    p00 == (10, 20, 30, 255) && p10 == (100, 20, 30, 255) && p31 == (200, 20, 30, 255) && p33 == (138, 18, 28, 255)
+        && st.width == 4 && st.height == 4 && st.pixels == 16 && st.edges > 0
+}
+
+// Flat image has 0 edges and distinct hash from modified image
+check {
+    let flat_raw = [
+        0, 128, 128, 128,  128, 128, 128,  128, 128, 128,  128, 128, 128,
+        0, 128, 128, 128,  128, 128, 128,  128, 128, 128,  128, 128, 128,
+    ];
+    let edge_raw = [
+        0, 128, 128, 128,  10, 20, 30,     240, 200, 180,  240, 200, 180,
+        0, 128, 128, 128,  10, 20, 30,     240, 200, 180,  240, 200, 180,
+    ];
+    let st_flat = png_stats_bytes(png_test_encode(4, 2, 2, flat_raw, true)!, 24)!;
+    let st_edge = png_stats_bytes(png_test_encode(4, 2, 2, edge_raw, true)!, 24)!;
+    st_flat.edges == 0 && st_flat.non_bg == 0 && st_edge.edges == 4 && st_edge.hash != st_flat.hash
+}
+
+// Bad signature raises a clear error
+check {
+    let ok = true;
+    png_parse_header(bytes::from_utf8("not a png at all and long enough to pass len check")) absolve |_| {
+        ok = false;
+        PngHeader { width = 0, height = 0, bit_depth = 0, color_type = 0, compression = 0, filter = 0, interlace = 0 }
+    };
+    !ok
+}
