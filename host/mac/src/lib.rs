@@ -19,6 +19,7 @@
 //!   view through the responder chain). When it closes Quick goes back to
 //!   a menu-bar-less accessory.
 
+pub mod llm;
 pub mod url;
 #[cfg(target_os = "macos")]
 mod project;
@@ -424,6 +425,7 @@ mod mac {
             // soon as it boots.
             let _: () = msg_send![web, setNavigationDelegate: delegate];
             let _: () = msg_send![window, setContentView: web];
+            bridge::bind_web(web);
             load(web, url)?;
             Ok(Memex { window, web, _delegate: delegate })
         }

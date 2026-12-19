@@ -80,6 +80,15 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, WKUIDelegate,
 {
   let server = MemexServer(root: Bundle.main.bundleURL.appendingPathComponent("dist"))
   lazy var project = ProjectFsBridge(events: server.events)
+  lazy var llm = LlmBridge { [weak self] payload in
+    guard let self,
+      let bytes = try? JSONSerialization.data(withJSONObject: payload, options: []),
+      let json = String(data: bytes, encoding: .utf8)
+    else { return }
+    DispatchQueue.main.async {
+      self.web?.evaluateJavaScript("window.__memexNativeLlmEvent?.(\(json))")
+    }
+  }
   private let pencil = PencilBridge()
   private var web: WKWebView!
   private var destination: URL?
@@ -94,6 +103,8 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, WKUIDelegate,
     let handler = Handler(self)
     configuration.userContentController.addScriptMessageHandler(
       handler, contentWorld: .page, name: "memexProject")
+    configuration.userContentController.addScriptMessageHandler(
+      handler, contentWorld: .page, name: "memexLlm")
     configuration.userContentController.addScriptMessageHandler(
       handler, contentWorld: .page, name: "ipadShare")
     #if DEBUG
@@ -292,6 +303,11 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, WKUIDelegate,
         origin.port == editor.server.origin?.port, let body = message.body as? String
       else {
         reply(nil, "Unknown editor.")
+        return
+      }
+      // r[impl host.native.llm-origin-gate]
+      if message.name == "memexLlm" {
+        editor.llm.request(body, reply: reply)
         return
       }
       if message.name == "ipadShare" {
