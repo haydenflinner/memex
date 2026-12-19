@@ -24,6 +24,59 @@ fn host_bridge() -> Arc<HostBridge> {
     Arc::clone(HOST_BRIDGE.get_or_init(|| Arc::new(HostBridge::new())))
 }
 
+/// Mirror `panel.daily_*` bridge actions onto the live AppKit `NSPanel`.
+fn sync_daily_native_panel(request: &Value, reply: &Value) {
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let op = request
+        .get("op")
+        .and_then(Value::as_str)
+        .or_else(|| request.get("cap").and_then(Value::as_str))
+        .unwrap_or("");
+    let base = ORIGIN
+        .with(|o| o.borrow().clone())
+        .trim_end_matches(":0")
+        .to_string();
+    let base = if base.is_empty() {
+        crate::HOSTED.to_string()
+    } else {
+        base
+    };
+    match op {
+        "panel.daily_summon" => {
+            if let Some(home) = reply
+                .get("home")
+                .and_then(crate::host_bridge::WindowHome::from_json)
+            {
+                let pinned = reply.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+                let url = crate::url::page_url(&base, &home.page);
+                let _ = panel::summon_daily(&url, &home, pinned, (1., 1., 1.));
+            }
+        }
+        "panel.daily_hide" => panel::hide_daily(),
+        "panel.daily_toggle" => {
+            if reply.get("visible").and_then(Value::as_bool) == Some(true) {
+                if let Some(home) = reply
+                    .get("home")
+                    .and_then(crate::host_bridge::WindowHome::from_json)
+                {
+                    let pinned = reply.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+                    let url = crate::url::page_url(&base, &home.page);
+                    let _ = panel::summon_daily(&url, &home, pinned, (1., 1., 1.));
+                }
+            } else {
+                panel::hide_daily();
+            }
+        }
+        "panel.daily_pin" => {
+            let pinned = reply.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+            panel::set_slot_pinned(crate::quick_panel::DAILY_PANEL_SLOT_ID, pinned);
+        }
+        _ => {}
+    }
+}
+
 unsafe extern "C" {
     #[link_name = "_dispatch_main_q"]
     static DISPATCH_MAIN_QUEUE: u8;
@@ -394,7 +447,11 @@ extern "C-unwind" fn receive(
         let result = if name == "memexLlm" {
             llm_manager().handle(&request, llm_event_sink())
         } else if name == "memexHost" {
-            host_bridge().handle(&request)
+            let reply = host_bridge().handle(&request);
+            if let Ok(ref data) = reply {
+                sync_daily_native_panel(&request, data);
+            }
+            reply
         } else {
             handle(&request, this)
         };

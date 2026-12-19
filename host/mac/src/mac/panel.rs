@@ -7,18 +7,19 @@
 use super::*;
 use crate::host_bridge::{WindowBounds, WindowHome};
 use crate::quick_panel::{
-    QUICK_PANEL_AUTOSAVE, QUICK_PANEL_TITLE, ScreenFrame, clamp_bounds_to_screen,
+    DAILY_PANEL_AUTOSAVE, DAILY_PANEL_SLOT_ID, DAILY_PANEL_TITLE, FLOATING_WINDOW_LEVEL,
+    NORMAL_WINDOW_LEVEL, QUICK_PANEL_AUTOSAVE, QUICK_PANEL_TITLE, ScreenFrame,
+    clamp_bounds_to_screen, daily_window_level,
 };
 use std::collections::HashMap;
 
 // r[impl host.mac.quick-panel]
+// r[impl daily.mac-panel]
 // NSWindowStyleMask: titled | closable | resizable | utilityWindow.
 // Deliberately omits nonactivatingPanel so dictation apps find the focused text field.
 const QUICK_PANEL_STYLE: usize = 1 | 2 | 8 | (1 << 4);
 // NSWindowCollectionBehavior: canJoinAllSpaces | fullScreenAuxiliary | transient.
 const QUICK_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 8) | (1 << 3);
-// NSFloatingWindowLevel.
-const FLOATING_WINDOW_LEVEL: isize = 3;
 
 struct PanelSlotHandle {
     panel: *mut AnyObject,
@@ -84,6 +85,7 @@ unsafe fn make_panel(
     title: &str,
     autosave_name: &str,
     bounds: &WindowBounds,
+    pinned: bool,
     ground: (f64, f64, f64),
 ) -> Result<PanelSlotHandle, String> {
     unsafe {
@@ -108,8 +110,8 @@ unsafe fn make_panel(
         }
         let _: () = msg_send![panel, setReleasedWhenClosed: false];
         let _: () = msg_send![panel, setTitle: ns_string(title)];
-        let _: () = msg_send![panel, setFloatingPanel: true];
-        let _: () = msg_send![panel, setLevel: FLOATING_WINDOW_LEVEL];
+        let _: () = msg_send![panel, setFloatingPanel: pinned];
+        let _: () = msg_send![panel, setLevel: daily_window_level(pinned)];
         let _: () = msg_send![panel, setCollectionBehavior: QUICK_COLLECTION_BEHAVIOR];
         let _: () = msg_send![panel, setHidesOnDeactivate: false];
         let _: () = msg_send![panel, setContentMinSize: Size { w: 360.0, h: 240.0 }];
@@ -164,6 +166,19 @@ pub fn summon_slot(
     home: &WindowHome,
     ground: (f64, f64, f64),
 ) -> Result<WindowBounds, String> {
+    summon_slot_with_pin(slot_id, url, title, autosave_name, home, true, ground)
+}
+
+/// Summon or create a floating `NSPanel` slot with explicit pin-on-top level.
+pub fn summon_slot_with_pin(
+    slot_id: &str,
+    url: &str,
+    title: &str,
+    autosave_name: &str,
+    home: &WindowHome,
+    pinned: bool,
+    ground: (f64, f64, f64),
+) -> Result<WindowBounds, String> {
     let screen = unsafe { current_screen_frame() };
     let desired = home.bounds.clone().unwrap_or(WindowBounds {
         x: screen.x + (screen.w - 720.0).max(0.0) * 0.5,
@@ -178,13 +193,15 @@ pub fn summon_slot(
         if let Some(handle) = map.get(slot_id) {
             unsafe {
                 let _: () = msg_send![handle.panel, setTitle: ns_string(title)];
+                let _: () = msg_send![handle.panel, setFloatingPanel: pinned];
+                let _: () = msg_send![handle.panel, setLevel: daily_window_level(pinned)];
                 apply_frame(handle.panel, &bounds);
                 let _: () = msg_send![handle.panel, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
                 activate_for_dictation();
             }
             return Ok(bounds);
         }
-        let handle = unsafe { make_panel(url, title, autosave_name, &bounds, ground)? };
+        let handle = unsafe { make_panel(url, title, autosave_name, &bounds, pinned, ground)? };
         unsafe {
             let _: () = msg_send![handle.panel, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
             activate_for_dictation();
@@ -210,6 +227,41 @@ pub fn summon_quick(
     )
 }
 
+/// Summon the always-on-top Floating Daily Note `NSPanel` (`win-mac-daily`).
+pub fn summon_daily(
+    url: &str,
+    home: &WindowHome,
+    pinned: bool,
+    ground: (f64, f64, f64),
+) -> Result<WindowBounds, String> {
+    summon_slot_with_pin(
+        DAILY_PANEL_SLOT_ID,
+        url,
+        DAILY_PANEL_TITLE,
+        DAILY_PANEL_AUTOSAVE,
+        home,
+        pinned,
+        ground,
+    )
+}
+
+/// Update pin-on-top window level on a live floating `NSPanel` slot.
+pub fn set_slot_pinned(slot_id: &str, pinned: bool) {
+    let level = if pinned {
+        FLOATING_WINDOW_LEVEL
+    } else {
+        NORMAL_WINDOW_LEVEL
+    };
+    PANELS.with(|slots| {
+        if let Some(handle) = slots.borrow().get(slot_id) {
+            unsafe {
+                let _: () = msg_send![handle.panel, setFloatingPanel: pinned];
+                let _: () = msg_send![handle.panel, setLevel: level];
+            }
+        }
+    });
+}
+
 /// Hide a floating `NSPanel` slot without destroying its web session.
 pub fn hide_slot(slot_id: &str) {
     PANELS.with(|slots| {
@@ -224,6 +276,11 @@ pub fn hide_slot(slot_id: &str) {
 /// Hide the unified `"Memex"` quick-view panel.
 pub fn hide_quick() {
     hide_slot(crate::quick_panel::QUICK_PANEL_WINDOW_ID);
+}
+
+/// Hide the Floating Daily Note sticky panel without dropping its web session.
+pub fn hide_daily() {
+    hide_slot(DAILY_PANEL_SLOT_ID);
 }
 
 /// Return whether the specified `NSPanel` slot is currently visible.
