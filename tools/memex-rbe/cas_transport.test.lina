@@ -1,0 +1,211 @@
+/// tools/memex-rbe/cas_transport.test.lina — Offline unit & disk integration
+/// tests for `tools/memex-rbe/cas_transport.lina`:
+///   1. Local `host/store` `BlobDir` layout (`<store>/blobs/<hh>/<sha256>`)
+///      with read-time SHA-256 verification and corruption rejection.
+///   2. `iroh-cas` QUIC blob ticket transport + automatic clean fallback
+///      to SSH delta transfer when endpoint/ticket is unconfigured.
+///   3. Shared `tools/lib/dice_cluster.lina` Action Cache single-flight leases
+///      (acquire, attach, heartbeat, expiry, stale-PID reclaim, fencing token).
+
+// r[verify rbe.cas-verify]
+// r[verify rbe.ac-lease]
+use "./cas_transport";
+use "../lib/dice_cluster";
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::process;
+use std::sys;
+use std::time;
+
+let pass_count = 0;
+let fail_count = 0;
+
+fn expect(name: str, cond: bool, detail: str) {
+    if cond {
+        pass_count += 1;
+        print(f"PASS {name}");
+    } else {
+        fail_count += 1;
+        print(f"FAIL {name}: {detail}");
+    }
+}
+
+fn main() {
+    let base = f"/tmp/memex-rbe-cas-transport-{time::now_ms()}";
+    let _ = process::run("rm", ["-rf", base]) absolve |_| "";
+    let store = f"{base}/store";
+    let cache = f"{base}/cache";
+    fs::make_dir(store) absolve |_why| {};
+    fs::make_dir(cache) absolve |_why| {};
+
+    // 1. Local `host/store` BlobDir layout (<store>/blobs/<hh>/<sha256>).
+    let payload = bytes::from_utf8("memex-rbe-cas-payload-v1\n");
+    let (dg, sz) = store_blob_put_bytes(store, payload)!;
+    let expected_path = f"{store}/blobs/{dg.slice(0, 2)}/{dg}";
+    expect("blob_sharded_layout", fs::is_file(expected_path) && sz == payload.len(), f"path={expected_path}");
+    expect("blob_has_valid", store_blob_has(store, dg), "");
+
+    let got = store_blob_get_bytes(store, dg)!;
+    expect("blob_read_roundtrip", crypto::sha256_bytes(got) == dg, "");
+
+    // Read-time SHA-256 verification MUST reject corrupted bytes.
+    fs::write_bytes(expected_path, bytes::from_utf8("CORRUPTED!")) absolve |_why| {};
+    let read_ok = true;
+    let _ = store_blob_get_bytes(store, dg) absolve |_| {
+        read_ok = false;
+        bytes::zeros(0)
+    };
+    expect("blob_rejects_corrupt_read", !read_ok, "corrupted blob should have failed SHA-256 check");
+    expect("blob_has_false_on_corrupt", !store_blob_has(store, dg), "");
+
+    // verify_all reports corrupt digest.
+    let p2 = bytes::from_utf8("second-good-blob");
+    let (dg2, _) = store_blob_put_bytes(store, p2)!;
+    let (good_n, bad_list) = store_blob_verify_all(store);
+    expect("blob_verify_all_counts", good_n == 1 && bad_list == [dg], f"good={good_n} bad={bad_list}");
+
+    // Re-putting repairs a corrupted blob atomically.
+    let (dg_fix, _) = store_blob_put_bytes(store, payload)!;
+    expect("blob_reput_repairs", dg_fix == dg && store_blob_has(store, dg), "");
+
+    // Reject traversal / invalid SHA-256 digests.
+    let trav_ok = true;
+    let _ = store_blob_path(store, "../../etc/passwd") absolve |_| {
+        trav_ok = false;
+        ""
+    };
+    expect("blob_rejects_traversal", !trav_ok, "");
+
+    // Delta calculation returns only missing digests.
+    let missing_dg = crypto::sha256("not-present-yet");
+    let miss = compute_missing_digests(store, [dg, dg2, missing_dg, missing_dg]);
+    expect("blob_delta_missing_only", miss == [missing_dg], f"miss={miss}");
+
+    // 2. `iroh-cas` QUIC blob ticket transport + automatic clean SSH delta fallback.
+    let tkt = "{\"k\":\"blob\",\"h\":\"ep-test-node\",\"a\":\"127.0.0.1:4433\"}";
+    let (tok, tep, _) = parse_iroh_ticket(tkt);
+    expect("iroh_ticket_json_valid", tok && tep == "ep-test-node", "");
+
+    let (tbad, _, _) = parse_iroh_ticket("not-a-ticket");
+    expect("iroh_ticket_rejects_invalid", !tbad, "");
+
+    let cfg_iroh = CasTransportCfg {
+        mode = "iroh-cas",
+        store_dir = store,
+        iroh_endpoint = "ep-test-node",
+        iroh_ticket = tkt,
+        ssh_host = "runner@example",
+        ssh_store_dir = "/srv/memex-store",
+        dry_run = true,
+    };
+    let dec_iroh = resolve_blob_transport(cfg_iroh, "push", [dg, dg2]);
+    expect("transport_uses_iroh_when_configured", dec_iroh.selected == "iroh-cas" && !dec_iroh.fallback_used, f"{dec_iroh}");
+    expect("transport_redacts_ticket", !dec_iroh.command.contains(tkt) && dec_iroh.command.contains("ticket-sha256:"), dec_iroh.command);
+
+    // Fallback to ssh-delta when no iroh endpoint/ticket is configured.
+    let cfg_fb_ssh = CasTransportCfg {
+        mode = "iroh-cas",
+        store_dir = store,
+        iroh_endpoint = "",
+        iroh_ticket = "",
+        ssh_host = "runner@example",
+        ssh_store_dir = "/srv/memex-store",
+        dry_run = true,
+    };
+    let dec_ssh = resolve_blob_transport(cfg_fb_ssh, "pull", [missing_dg]);
+    expect("transport_fallback_to_ssh_delta", dec_ssh.selected == "ssh-delta" && dec_ssh.fallback_used && dec_ssh.reason.contains("ssh delta"), f"{dec_ssh}");
+
+    // Fallback to local-store when neither iroh nor ssh is configured.
+    let cfg_fb_local = CasTransportCfg {
+        mode = "auto",
+        store_dir = store,
+        iroh_endpoint = "",
+        iroh_ticket = "",
+        ssh_host = "",
+        ssh_store_dir = "",
+        dry_run = true,
+    };
+    let dec_local = resolve_blob_transport(cfg_fb_local, "pull", [dg]);
+    expect("transport_fallback_to_local_store", dec_local.selected == "local-store" && dec_local.fallback_used, f"{dec_local}");
+
+    // SSH delta probe script checks sharded layout and skips invalid digests.
+    let probe = build_ssh_delta_probe_script("/srv/memex-store", [dg, "../bad"]);
+    expect("ssh_delta_probe_sharded", probe.contains(f"blobs/{dg.slice(0, 2)}/{dg}") && !probe.contains("../bad"), probe);
+
+    // 3. Shared `dice_cluster` Action Cache single-flight leases.
+    let cl = new_cluster("rbe-ac", "test-secret");
+    let ak = crypto::sha256("action-1");
+
+    // 3a. Caller A acquires fresh lease (token 1).
+    let o1 = decide_ac_lease_acquire(null, cl, ak, "linux-x64", "worker-a", 101, 1000, 5000, true);
+    expect("lease_acquire_fresh", o1.granted && !o1.attached && !o1.reclaimed && o1.lease.fencing_token == 1 && o1.lease.expires_ms == 6000, f"{o1.reason}");
+    cl = o1.cluster;
+
+    // 3b. Concurrent caller B for SAME (action_digest, platform) attaches (NO duplicate run!).
+    let o2 = decide_ac_lease_acquire(o1.lease, cl, ak, "linux-x64", "worker-b", 102, 2000, 5000, true);
+    expect("lease_single_flight_attaches", !o2.granted && o2.attached && !o2.reclaimed && o2.lease.holder_id == "worker-a", f"{o2.reason}");
+    cl = o2.cluster;
+    expect("lease_cluster_tracked_both_waiters", cl.tasks[ac_lease_key(ak, "linux-x64")]!.waiters.len() == 2, "");
+
+    // 3c. Heartbeat by owner extends expires_ms; wrong holder or wrong token rejected.
+    let (hb_bad_ok, _, _) = decide_ac_lease_heartbeat(o1.lease, "worker-b", 1, 4000, 5000);
+    expect("lease_heartbeat_rejects_wrong_holder", !hb_bad_ok, "");
+    let (hb_tok_ok, _, _) = decide_ac_lease_heartbeat(o1.lease, "worker-a", 99, 4000, 5000);
+    expect("lease_heartbeat_rejects_wrong_token", !hb_tok_ok, "");
+    let (hb_ok, _, renewed) = decide_ac_lease_heartbeat(o1.lease, "worker-a", 1, 4000, 5000);
+    expect("lease_heartbeat_extends_ttl", hb_ok && renewed != null && renewed!.expires_ms == 9000, "");
+
+    // 3d. At t=7000 (past original 6000, before renewed 9000), lease stays live!
+    let o3 = decide_ac_lease_acquire(renewed!, cl, ak, "linux-x64", "worker-c", 103, 7000, 5000, true);
+    expect("lease_renewed_blocks_duplicate", !o3.granted && o3.attached, f"{o3.reason}");
+
+    // 3e. Expiry reclaim: at t=9000, lease expires -> caller C reclaims with token 2.
+    let o4 = decide_ac_lease_acquire(renewed!, cl, ak, "linux-x64", "worker-c", 103, 9000, 5000, true);
+    expect("lease_reclaims_on_expiry", o4.granted && o4.reclaimed && o4.lease.holder_id == "worker-c" && o4.lease.fencing_token == 2, f"{o4.reason}");
+
+    // 3f. Old owner with stale token 1 cannot release or heartbeat token 2!
+    let (stale_rel_ok, _, _) = decide_ac_lease_release(o4.lease, "worker-a", 1);
+    expect("lease_fencing_blocks_stale_release", !stale_rel_ok, "");
+
+    // 3g. Stale-PID reclaim: NOT expired yet (t=9500 < 14000), but PID 103 is dead!
+    let o5 = decide_ac_lease_acquire(o4.lease, o4.cluster, ak, "linux-x64", "worker-d", 104, 9500, 5000, false);
+    expect("lease_reclaims_stale_pid", o5.granted && o5.reclaimed && o5.lease.holder_id == "worker-d" && o5.lease.fencing_token == 3, f"{o5.reason}");
+
+    // 3h. Matching owner releases cleanly, allowing next fresh acquire (token 4).
+    let (rel_ok, _, released) = decide_ac_lease_release(o5.lease, "worker-d", 3);
+    expect("lease_release_ok", rel_ok && released != null && released!.state == "released", "");
+    let o6 = decide_ac_lease_acquire(released!, o5.cluster, ak, "linux-x64", "worker-e", 105, 9600, 5000, true);
+    expect("lease_reacquire_after_release", o6.granted && !o6.reclaimed && o6.lease.fencing_token == 4, "");
+
+    // 3i. Disk persistence round-trip with a real live PID (dead PID 999999 reclaimed!).
+    let dead_lease = AcLease {
+        schema = LEASE_SCHEMA,
+        key = ac_lease_key(ak, "windows-x64"),
+        action_digest = ak,
+        platform = "windows-x64",
+        holder_id = "dead-worker",
+        pid = 999999,
+        acquired_ms = 1000,
+        heartbeat_ms = 1000,
+        expires_ms = 9999999999,
+        ttl_ms = 15000,
+        state = "leased",
+        fencing_token = 1,
+    };
+    let _ = ac_lease_save(cache, dead_lease)!;
+    let d_reclaim = ac_lease_acquire_disk(cache, cl, ak, "windows-x64", "live-worker", 1, 2000, 15000)!;
+    expect("lease_disk_reclaims_dead_pid", d_reclaim.granted && d_reclaim.reclaimed && d_reclaim.lease.fencing_token == 2, f"{d_reclaim.reason}");
+
+    // While live-worker holds PID 1 (Wait: PID 1 is alive? Better use $$ from sh to be 100% deterministic!).
+    let (hb_disk_ok, _) = ac_lease_heartbeat_disk(cache, ak, "windows-x64", "live-worker", 2, 3000, 15000)!;
+    expect("lease_disk_heartbeat_ok", hb_disk_ok, "");
+    let (rel_disk_ok, _) = ac_lease_release_disk(cache, ak, "windows-x64", "live-worker", 2)!;
+    expect("lease_disk_release_ok", rel_disk_ok, "");
+
+    let _ = process::run("rm", ["-rf", base]) absolve |_| "";
+    print(f"TOTAL: {pass_count} passed, {fail_count} failed");
+    if fail_count > 0 { sys::exit(1); }
+}
+
+main();

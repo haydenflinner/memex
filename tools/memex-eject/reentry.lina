@@ -1,0 +1,474 @@
+/// tools/memex-eject/reentry.lina — Card/def-level 3-way Git->CAS re-entry.
+///
+/// Re-ingests external Git commits back into the CAS store:
+///   - `.memex` files are parsed into prose sections and fenced code/data cards.
+///   - `.lina` files are parsed into top-level defs (`fn`, `struct`, `enum`,
+///     `const`, `let`, `use`, `check`).
+///   - Disjoint edits auto-merge cleanly.
+///   - Identical concurrent edits deduplicate cleanly.
+///   - Diverging edits to the SAME card or def never silently overwrite (no LWW);
+///     both hashes are recorded as an explicit Namespace conflict set.
+
+use "./overlay";
+use std::crypto;
+use std::fs;
+use std::process;
+
+/// One addressable unit inside a `.memex` or `.lina` file.
+struct SourceUnit {
+    kind: str,        // "card" | "prose" | "def" | "raw"
+    key: str,         // stable unit identifier (e.g. "fn:add", "card:lina:0")
+    body: str,
+    hash: str,
+}
+
+/// Explicit divergence when both CAS and Git changed the same card or def.
+struct MergeConflict {
+    file: str,
+    unit_kind: str,
+    unit_name: str,
+    base_hash: str,
+    cas_hash: str,
+    git_hash: str,
+}
+
+/// Outcome of 3-way merging one file at card/def granularity.
+struct FileMergeResult {
+    file: str,
+    merged_text: str,
+    auto_merged_units: int,
+    conflicts: [MergeConflict],
+    clean: bool,
+}
+
+/// Outcome of re-ingesting an entire Git commit into CAS.
+struct ReentryReport {
+    commit_sha: str,
+    base_snap_id: str,
+    new_snap_id: str,
+    merged_files: [str],
+    conflicts: [MergeConflict],
+    clean: bool,
+}
+
+// ── Unit Parsers (`.memex` cards + `.lina` top-level defs) ────────────────
+
+/// Parse a `.memex` document into ordered prose/card units with stable keys.
+fn parse_memex_units(src: str) -> [SourceUnit] {
+    let lines = src.lines();
+    let units: [SourceUnit] = [];
+    let i = 0;
+    let n = lines.len();
+    let prose_idx = 0;
+    let card_idx = 0;
+    let cur_prose: [str] = [];
+
+    while i < n {
+        let ln = lines[i];
+        let trimmed = ln.trim();
+        if trimmed.starts_with("```") {
+            // Flush pending prose block before card.
+            if cur_prose.len() > 0 {
+                let pbody = cur_prose.join("\n");
+                if pbody.trim() != "" {
+                    let key = f"prose:{prose_idx}";
+                    prose_idx += 1;
+                    units.push(SourceUnit {
+                        kind = "prose",
+                        key,
+                        body = pbody,
+                        hash = crypto::sha256(pbody),
+                    });
+                }
+                cur_prose = [];
+            }
+            let fence_tag = trimmed.slice(3, trimmed.len()).trim();
+            let card_lines: [str] = [ln];
+            i += 1;
+            while i < n {
+                card_lines.push(lines[i]);
+                if lines[i].trim() == "```" {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let cbody = card_lines.join("\n");
+            // For `data` cards, use table name on line 2 as stable key when present.
+            let label = f"{card_idx}";
+            if fence_tag == "data" && card_lines.len() >= 2 && card_lines[1].trim() != "" {
+                label = card_lines[1].trim();
+            }
+            let key = f"card:{fence_tag}:{label}";
+            card_idx += 1;
+            units.push(SourceUnit {
+                kind = "card",
+                key,
+                body = cbody,
+                hash = crypto::sha256(cbody),
+            });
+            continue;
+        }
+        cur_prose.push(ln);
+        i += 1;
+    }
+    if cur_prose.len() > 0 {
+        let pbody = cur_prose.join("\n");
+        if pbody.trim() != "" {
+            let key = f"prose:{prose_idx}";
+            units.push(SourceUnit {
+                kind = "prose",
+                key,
+                body = pbody,
+                hash = crypto::sha256(pbody),
+            });
+        }
+    }
+    units
+}
+
+fn extract_ident_after(line: str, prefix: str) -> str {
+    let rest = line.slice(prefix.len(), line.len()).trim();
+    let out = "";
+    for ch in rest.chars() {
+        let ok = (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch == "_";
+        if !ok { break; }
+        out = out + ch;
+    }
+    out
+}
+
+fn classify_lina_item_key(line: str, idx: int) -> str {
+    let t = line.trim();
+    if t.starts_with("fn ") {
+        let name = extract_ident_after(t, "fn ");
+        if name != "" { return f"fn:{name}"; }
+    }
+    if t.starts_with("struct ") {
+        let name = extract_ident_after(t, "struct ");
+        if name != "" { return f"struct:{name}"; }
+    }
+    if t.starts_with("enum ") {
+        let name = extract_ident_after(t, "enum ");
+        if name != "" { return f"enum:{name}"; }
+    }
+    if t.starts_with("const ") {
+        let name = extract_ident_after(t, "const ");
+        if name != "" { return f"const:{name}"; }
+    }
+    if t.starts_with("let ") {
+        let name = extract_ident_after(t, "let ");
+        if name != "" { return f"let:{name}"; }
+    }
+    if t.starts_with("use ") {
+        return f"use:{t}";
+    }
+    f"item:{idx}"
+}
+
+fn brace_delta(line: str) -> int @scans {
+    let delta = 0;
+    let in_str = false;
+    let esc = false;
+    for ch in line.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == "\\" {
+                esc = true;
+            } else if ch == "\"" {
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == "\"" {
+            in_str = true;
+        } else if ch == "{" {
+            delta += 1;
+        } else if ch == "}" {
+            delta -= 1;
+        }
+    }
+    delta
+}
+
+/// Parse a `.lina` file into top-level definition units keyed by item name.
+fn parse_lina_units(src: str) -> [SourceUnit] {
+    let lines = src.lines();
+    let units: [SourceUnit] = [];
+    let i = 0;
+    let n = lines.len();
+    let idx = 0;
+
+    while i < n {
+        let ln = lines[i];
+        let trimmed = ln.trim();
+        if trimmed == "" {
+            i += 1;
+            continue;
+        }
+        // Attach contiguous doc/line comments to the item below when starting a def.
+        let buf: [str] = [];
+        while i < n && (lines[i].trim().starts_with("//") || lines[i].trim() == "") {
+            buf.push(lines[i]);
+            i += 1;
+        }
+        if i >= n {
+            if buf.len() > 0 {
+                let b = buf.join("\n");
+                units.push(SourceUnit { kind = "def", key = f"comment:{idx}", body = b, hash = crypto::sha256(b) });
+            }
+            break;
+        }
+        let head = lines[i];
+        let key = classify_lina_item_key(head, idx);
+        idx += 1;
+        let depth = brace_delta(head);
+        buf.push(head);
+        i += 1;
+        while i < n && depth > 0 {
+            buf.push(lines[i]);
+            depth += brace_delta(lines[i]);
+            i += 1;
+        }
+        let body = buf.join("\n");
+        units.push(SourceUnit {
+            kind = "def",
+            key,
+            body,
+            hash = crypto::sha256(body),
+        });
+    }
+    units
+}
+
+fn parse_units_for_path(path: str, src: str) -> [SourceUnit] {
+    if path.ends_with(".memex") {
+        return parse_memex_units(src);
+    }
+    if path.ends_with(".lina") {
+        return parse_lina_units(src);
+    }
+    [SourceUnit { kind = "raw", key = "file", body = src, hash = crypto::sha256(src) }]
+}
+
+fn index_units(units: [SourceUnit]) -> {SourceUnit} {
+    let m: {SourceUnit} = dict::new();
+    for u in units {
+        m[u.key] = u;
+    }
+    m
+}
+
+// ── 3-Way Card/Def Merge ──────────────────────────────────────────────────
+
+// r[impl eject.reentry-3way]
+/// Perform card/def-level 3-way merge of `(base_text, cas_text, git_text)`.
+/// Disjoint edits merge cleanly; diverging edits to the same unit emit an
+/// explicit `MergeConflict` (never silent last-writer-wins).
+fn merge_file_3way(
+    file: str,
+    base_text: str,
+    cas_text: str,
+    git_text: str,
+) -> FileMergeResult {
+    let base_units = parse_units_for_path(file, base_text);
+    let cas_units = parse_units_for_path(file, cas_text);
+    let git_units = parse_units_for_path(file, git_text);
+
+    let bmap = index_units(base_units);
+    let cmap = index_units(cas_units);
+    let gmap = index_units(git_units);
+
+    // Deterministic order: base order, then CAS-only additions, then Git-only additions.
+    let order: [str] = [];
+    let seen: {bool} = dict::new();
+    for u in base_units {
+        if seen.get(u.key) == null {
+            seen[u.key] = true;
+            order.push(u.key);
+        }
+    }
+    for u in cas_units {
+        if seen.get(u.key) == null {
+            seen[u.key] = true;
+            order.push(u.key);
+        }
+    }
+    for u in git_units {
+        if seen.get(u.key) == null {
+            seen[u.key] = true;
+            order.push(u.key);
+        }
+    }
+
+    let merged_parts: [str] = [];
+    let conflicts: [MergeConflict] = [];
+    let auto_merged = 0;
+
+    for key in order {
+        let bu = bmap.get(key);
+        let cu = cmap.get(key);
+        let gu = gmap.get(key);
+
+        let bh = match bu { null => "", u? => u.hash };
+        let ch = match cu { null => "", u? => u.hash };
+        let gh = match gu { null => "", u? => u.hash };
+
+        if ch == gh {
+            // Identical (or both deleted).
+            match cu {
+                null => {},
+                u? => { merged_parts.push(u.body); },
+            }
+        } else if ch == bh {
+            // Only Git changed (or added/deleted).
+            auto_merged += 1;
+            match gu {
+                null => {},
+                u? => { merged_parts.push(u.body); },
+            }
+        } else if gh == bh {
+            // Only CAS changed (or added/deleted).
+            auto_merged += 1;
+            match cu {
+                null => {},
+                u? => { merged_parts.push(u.body); },
+            }
+        } else {
+            // Both sides diverged on the same card/def: explicit conflict set!
+            let kind = match cu {
+                null => match gu { null => "raw", u? => u.kind },
+                u? => u.kind,
+            };
+            conflicts.push(MergeConflict {
+                file,
+                unit_kind = kind,
+                unit_name = key,
+                base_hash = bh,
+                cas_hash = ch,
+                git_hash = gh,
+            });
+            // Preserve CAS body in placeholder output while recording conflict markers.
+            let cb = match cu { null => "", u? => u.body };
+            let gb = match gu { null => "", u? => u.body };
+            merged_parts.push(f"<<< CAS ({key})\n{cb}\n===\n{gb}\n>>> GIT ({key})");
+        }
+    }
+
+    let sep = if file.ends_with(".memex") || file.ends_with(".lina") { "\n\n" } else { "" };
+    let merged_text = if merged_parts.len() == 0 { "" } else { merged_parts.join(sep) + "\n" };
+
+    FileMergeResult {
+        file,
+        merged_text,
+        auto_merged_units = auto_merged,
+        conflicts,
+        clean = conflicts.len() == 0,
+    }
+}
+
+/// Re-ingest an external Git commit into the CAS store against `base_snap_id`
+/// and `cas_snap_id`. Writes explicit Namespace conflict sets for any
+/// diverging card or def without silent LWW overwrites.
+fn reingest_git_commit(
+    store_dir: str,
+    repo_dir: str,
+    base_snap_id: str,
+    cas_snap_id: str,
+    commit_sha: str,
+    signer: str,
+    timestamp_ms: int,
+) -> ReentryReport! {
+    let base_snap = snapshot_get(store_dir, base_snap_id)?;
+    let cas_snap = snapshot_get(store_dir, cas_snap_id)?;
+
+    let files_out = process::output(
+        "git",
+        ["-C", repo_dir, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", commit_sha],
+    )?;
+    if files_out.code != 0 {
+        raise t"git diff-tree failed for {commit_sha}: {files_out.stderr}";
+    }
+
+    let new_files: {str} = dict::new();
+    for k in cas_snap.files.keys().sorted() {
+        new_files[k] = cas_snap.files[k]!;
+    }
+    let merged_files: [str] = [];
+    let all_conflicts: [MergeConflict] = [];
+
+    for raw in files_out.stdout.lines() {
+        let rel = norm_rel_path(raw);
+        if rel == "" { continue; }
+        let base_text = match base_snap.files.get(rel) {
+            null => "",
+            d? => blob_get_str(store_dir, d)?,
+        };
+        let cas_text = match cas_snap.files.get(rel) {
+            null => "",
+            d? => blob_get_str(store_dir, d)?,
+        };
+        let git_out = process::output("git", ["-C", repo_dir, "show", f"{commit_sha}:{rel}"])?;
+        let git_text = if git_out.code == 0 { git_out.stdout } else { "" };
+
+        let res = merge_file_3way(rel, base_text, cas_text, git_text);
+        merged_files.push(rel);
+        if res.clean {
+            if res.merged_text == "" && git_out.code != 0 {
+                // Clean deletion from Git side.
+                let filtered: {str} = dict::new();
+                for k in new_files.keys().sorted() {
+                    if k != rel { filtered[k] = new_files[k]!; }
+                }
+                new_files = filtered;
+            } else {
+                let d = blob_put_str(store_dir, res.merged_text)?;
+                new_files[rel] = d;
+            }
+        } else {
+            for c in res.conflicts {
+                all_conflicts.push(c);
+                let ns_key = f"{c.file}#{c.unit_name}";
+                let sig_cas = ns_sign_claim(ns_key, c.cas_hash, signer + "-cas");
+                let sig_git = ns_sign_claim(ns_key, c.git_hash, signer + "-git");
+                let _ = ns_claim(store_dir, ns_key, c.cas_hash, signer + "-cas", sig_cas)?;
+                let _ = ns_claim(store_dir, ns_key, c.git_hash, signer + "-git", sig_git)?;
+            }
+        }
+    }
+
+    let clean = all_conflicts.len() == 0;
+    let new_snap = "";
+    if clean {
+        let s = snapshot_put(store_dir, cas_snap_id, [], new_files, timestamp_ms)?;
+        new_snap = s.snap_id;
+    }
+
+    ReentryReport {
+        commit_sha,
+        base_snap_id,
+        new_snap_id = new_snap,
+        merged_files,
+        conflicts = all_conflicts,
+        clean,
+    }
+}
+
+// ── Inline Pure Checks ────────────────────────────────────────────────────
+
+check {
+    let base = "fn a() -> int { 1 }\n\nfn b() -> int { 2 }\n";
+    let cas  = "fn a() -> int { 10 }\n\nfn b() -> int { 2 }\n";
+    let git  = "fn a() -> int { 1 }\n\nfn b() -> int { 20 }\n";
+    let res = merge_file_3way("kit.lina", base, cas, git);
+    res.clean && res.conflicts.len() == 0 && res.merged_text.contains("10") && res.merged_text.contains("20")
+}
+
+check {
+    let base = "fn a() -> int { 1 }\n";
+    let cas  = "fn a() -> int { 10 }\n";
+    let git  = "fn a() -> int { 99 }\n";
+    let res = merge_file_3way("kit.lina", base, cas, git);
+    !res.clean && res.conflicts.len() == 1 && res.conflicts[0].unit_name == "fn:a"
+}

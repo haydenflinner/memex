@@ -1,0 +1,137 @@
+/// tools/memex-eject/cow_pool.test.lina — Offline tests for the 2–4 slot
+/// CoW build pool: acquire, contention rejection, ownership enforcement,
+/// stale-PID reaping, expired-lease reaping, dry-run, clean reset preserving
+/// warm `host/target`, and zero mutation of real workspace directories.
+
+use "./cow_pool";
+use "./overlay";
+use std::fs;
+use std::parse;
+use std::process;
+use std::time;
+
+fn expect(cond: bool, msg: str) -> bool! {
+    if !cond {
+        raise t"FAIL: {msg}";
+    }
+    true
+}
+
+fn current_pid() -> int {
+    let out = process::output("sh", ["-c", "echo $PPID"]) absolve |_| process::Output { code = 1, stdout = "0", stderr = "" };
+    let v = out.stdout.trim().to_int() ?? 0;
+    if v > 0 { v } else { 1 }
+}
+
+fn run_tests() -> int! {
+    let passed = 0;
+    let base = f"/tmp/memex-cow-pool-test-{time::now_ms()}";
+    let pool = f"{base}/pool";
+    let seed = f"{base}/seed";
+    let _ = process::run("rm", ["-rf", base]) absolve |_| "";
+    fs::make_dir(f"{seed}/docs")?;
+    fs::write(f"{seed}/docs/hello.memex", "= Hello CoW\n")?;
+    let alive_pid = current_pid();
+    let now = 100000;
+
+    // 1. Reject slot counts outside 2..4
+    let low_err = false;
+    let _ = pool_init(pool, 1, false) absolve |_| {
+        low_err = true;
+        PoolConfig { schema = POOL_SCHEMA, slot_count = 0, clone_mode = CLONE_COPY, created_ms = 0 }
+    };
+    let high_err = false;
+    let _ = pool_init(pool, 5, false) absolve |_| {
+        high_err = true;
+        PoolConfig { schema = POOL_SCHEMA, slot_count = 0, clone_mode = CLONE_COPY, created_ms = 0 }
+    };
+    expect(low_err && high_err, "slot_count must be bounded to 2..4")?;
+    passed += 1;
+
+    // 2. Dry-run init does not create files
+    let dry_cfg = pool_init(f"{base}/dry-pool", 2, true)?;
+    expect(dry_cfg.slot_count == 2 && !fs::is_dir(f"{base}/dry-pool"), "dry-run init must not mutate disk")?;
+    passed += 1;
+
+    // 3. Init 2-slot pool & acquire both slots + contention rejection on 3rd
+    let cfg = pool_init(pool, 2, false)?;
+    expect(cfg.slot_count == 2, "2 slots created")?;
+    expect(fs::is_dir(slot_warm_target_dir(pool, 0)) && fs::is_dir(slot_warm_target_dir(pool, 1)), "warm-target dirs created")?;
+
+    let a0 = pool_acquire(pool, "agent-a", "item-1", alive_pid, 60000, now, false)?;
+    expect(a0.ok && a0.slot_id == 0, "acquired slot 0")?;
+    let a1 = pool_acquire(pool, "agent-b", "item-2", alive_pid, 60000, now, false)?;
+    expect(a1.ok && a1.slot_id == 1, "acquired slot 1")?;
+    let a2 = pool_acquire(pool, "agent-c", "item-3", alive_pid, 60000, now, false)?;
+    expect(!a2.ok && a2.slot_id == -1 && a2.reason.contains("busy"), "3rd acquire rejected under contention")?;
+    passed += 1;
+
+    // 4. Release rejects wrong owner; reset rejects actively leased slot
+    let (bad_rel, _) = pool_release(pool, 0, "agent-wrong", alive_pid)?;
+    expect(!bad_rel, "wrong owner cannot release slot")?;
+    let busy_reset = pool_reset_slot(pool, 0, seed, now, false)?;
+    expect(!busy_reset.ok, "cannot reset actively leased slot")?;
+    let (ok_rel, _) = pool_release(pool, 0, "agent-a", alive_pid)?;
+    expect(ok_rel, "owner releases slot 0")?;
+    passed += 1;
+
+    // 5. Stale PID detection & automatic reaping on acquire
+    let stale_pid = 9999999; // guaranteed non-existent in standard POSIX PID space
+    let stale_lease = SlotLease {
+        schema = LEASE_SCHEMA,
+        slot_id = 0,
+        holder = "dead-agent",
+        item_id = "item-dead",
+        owner_pid = stale_pid,
+        acquired_ms = now,
+        expires_ms = now + 60000,
+    };
+    let _ = write_atomic_str(slot_lease_path(pool, 0), parse::to_json(lease_to_json(stale_lease))? + "\n")?;
+    let st_before = pool_status(pool, now)?;
+    expect(st_before[0].state == "stale-pid", "dead PID detected as stale-pid")?;
+    let a_reap = pool_acquire(pool, "agent-d", "item-4", alive_pid, 60000, now, false)?;
+    expect(a_reap.ok && a_reap.slot_id == 0 && a_reap.reaped_stale == 1, "stale lease reaped and re-acquired")?;
+    let _ = pool_release(pool, 0, "agent-d", alive_pid)?;
+    passed += 1;
+
+    // 6. Expired TTL lease reaping
+    let exp_lease = SlotLease {
+        schema = LEASE_SCHEMA,
+        slot_id = 0,
+        holder = "slow-agent",
+        item_id = "item-exp",
+        owner_pid = alive_pid,
+        acquired_ms = now,
+        expires_ms = now + 100,
+    };
+    let _ = write_atomic_str(slot_lease_path(pool, 0), parse::to_json(lease_to_json(exp_lease))? + "\n")?;
+    let st_exp = pool_status(pool, now + 500)?;
+    expect(st_exp[0].state == "expired", "past-TTL lease detected as expired")?;
+    let reaped = pool_reap_stale(pool, now + 500)?;
+    expect(reaped == [0], "expired lease reaped")?;
+    passed += 1;
+
+    // 7. Dry-run reset + real CoW reset preserving warm-target sentinel
+    let wt0 = slot_warm_target_dir(pool, 0);
+    fs::write(f"{wt0}/warm-artifact.bin", "KEEP-ME")?;
+    fs::write(f"{slot_workspace_dir(pool, 0)}/stale.txt", "DELETE-ME")?;
+
+    let dry_reset = pool_reset_slot(pool, 0, seed, now, true)?;
+    expect(dry_reset.ok && dry_reset.dry_run && dry_reset.warm_target_preserved, "dry-run reset succeeds")?;
+    expect(fs::is_file(f"{slot_workspace_dir(pool, 0)}/stale.txt"), "dry-run reset does not delete workspace files")?;
+
+    let real_reset = pool_reset_slot(pool, 0, seed, now, false)?;
+    expect(real_reset.ok && real_reset.warm_target_preserved, "real reset succeeds preserving warm target")?;
+    expect(!fs::is_file(f"{slot_workspace_dir(pool, 0)}/stale.txt"), "stale workspace file removed")?;
+    expect(fs::read(f"{slot_workspace_dir(pool, 0)}/docs/hello.memex")? == "= Hello CoW\n", "seed cloned into workspace")?;
+    expect(fs::read(f"{wt0}/warm-artifact.bin")? == "KEEP-ME", "warm target preserved untouched")?;
+    expect(fs::read(f"{seed}/docs/hello.memex")? == "= Hello CoW\n", "seed dir untouched")?;
+    // r[verify eject.cow-pool]
+    passed += 1;
+
+    let _ = process::run("rm", ["-rf", base]) absolve |_| "";
+    print(f"cow_pool.test.lina: {passed} passed, 0 failed");
+    0
+}
+
+let _ = run_tests()!;

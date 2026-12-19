@@ -1,0 +1,714 @@
+/// tools/memex-rbe/targets.lina — Adapter that parses the split
+/// `tools/memex-cli/targets/*.csv` registry directly into RBE `Graph` action
+/// nodes (`lina`, `rust-crate`, `wasm`, `web-bundle`, `chrome-e2e`).
+///
+/// Features:
+///   - Parses all sorted `tools/memex-cli/targets/*.csv` fragments directly
+///     without reading or editing `tools/memex-cli.memex`
+///   - Resolves hermetic input closures (`Cargo.toml`, `Cargo.lock`, crate
+///     sources, `host/web` build configs, `file:`, `dir:`, `ts:`, `page:`)
+///   - Enforces OS/platform affinity (`macos-arm64`, `linux-x64`, `windows-x64`)
+///   - Honors `tools/build-lock` etiquette in generated commands (never `--no-lock`)
+
+// r[impl rbe.targets-affinity]
+use "./cutoff";
+use "./graph";
+use std::fs;
+
+const TARGETS_CSV_HEADER = "name,kind,purity,cwd,lock,needs,inputs,outputs,deps,cmd,summary";
+const TARGETS_CSV_COLS = 11;
+
+const PLAT_MACOS = "macos-arm64";
+const PLAT_LINUX = "linux-x64";
+const PLAT_WINDOWS = "windows-x64";
+
+const ALL_PLATFORMS = ["macos-arm64", "linux-x64", "windows-x64"];
+
+/// One parsed row from `tools/memex-cli/targets/<domain>.csv`.
+struct TargetRow {
+    name: str,
+    kind: str,        // "build" | "check" | "test" | "page"
+    purity: str,      // "pure" | "impure-env" | "bench"
+    cwd: str,         // "root" | "web" | "spec" | "vannevar" | "site"
+    lock: str,        // "yes" | "no"
+    needs: [str],     // semicolon-split capability tokens
+    inputs: [str],    // semicolon-split input specs
+    outputs: [str],   // semicolon-split output specs
+    deps: [str],      // semicolon-split dependency target names
+    cmd: str,         // raw shell command from CSV
+    summary: str,
+    domain: str,      // fragment basename without `.csv`
+}
+
+/// RFC-4180 single-line CSV parser supporting quoted fields and `""` escapes.
+fn rbe_parse_csv_line(line: str) -> [str] {
+    let cs = line.chars();
+    let n = cs.len();
+    let out: [str] = [];
+    let cur: [str] = [];
+    let in_q = false;
+    let i = 0;
+
+    while i < n {
+        let ch = cs[i];
+        if in_q {
+            if ch == "\"" {
+                if i + 1 < n && cs[i + 1] == "\"" {
+                    cur.push("\"");
+                    i += 2;
+                    continue;
+                }
+                in_q = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == "\"" && cur.len() == 0 {
+            in_q = true;
+        } else if ch == "," {
+            out.push(cur.join(""));
+            cur = [];
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    out.push(cur.join(""));
+    out
+}
+
+fn split_semi(raw: str) -> [str] {
+    let out: [str] = [];
+    for part in raw.split(";") {
+        let s = part.trim();
+        if s != "" {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn basename_no_ext(path: str, ext: str) -> str {
+    let norm = path.replace("\\", "/");
+    let parts = norm.split("/");
+    let base = parts[parts.len() - 1];
+    if ext != "" && base.ends_with(ext) {
+        base.slice(0, base.len() - ext.len())
+    } else {
+        base
+    }
+}
+
+/// Parse one CSV fragment's text into `TargetRow` records.
+fn parse_targets_csv_text(text: str, domain: str) -> [TargetRow]! @scans {
+    let lines = text.lines();
+    if lines.len() == 0 {
+        raise t"targets fragment '{domain}.csv' is empty";
+    }
+    let hdr = lines[0].trim();
+    if hdr != TARGETS_CSV_HEADER {
+        raise t"targets fragment '{domain}.csv' has bad header: {hdr}";
+    }
+    let out: [TargetRow] = [];
+    for i in 1..lines.len() {
+        let raw = lines[i];
+        if raw.trim() == "" { continue; }
+        let cols = rbe_parse_csv_line(raw);
+        if cols.len() != TARGETS_CSV_COLS {
+            raise t"targets fragment '{domain}.csv' line {i + 1}: expected {TARGETS_CSV_COLS} cols, got {cols.len()}";
+        }
+        let name = cols[0].trim();
+        if name == "" {
+            raise t"targets fragment '{domain}.csv' line {i + 1}: empty target name";
+        }
+        out.push(TargetRow {
+            name,
+            kind = cols[1].trim(),
+            purity = cols[2].trim(),
+            cwd = cols[3].trim(),
+            lock = cols[4].trim(),
+            needs = split_semi(cols[5]),
+            inputs = split_semi(cols[6]),
+            outputs = split_semi(cols[7]),
+            deps = split_semi(cols[8]),
+            cmd = cols[9].trim(),
+            summary = cols[10].trim(),
+            domain,
+        });
+    }
+    out
+}
+
+/// Load all split `tools/memex-cli/targets/*.csv` fragments in deterministic order.
+fn load_target_rows(targets_dir: str) -> [TargetRow]! {
+    if !fs::is_dir(targets_dir) {
+        raise t"targets directory not found: {targets_dir}";
+    }
+    let walked = fs::walk(targets_dir)?;
+    let csv_files: [str] = [];
+    for p in walked {
+        if p.ends_with(".csv") && fs::is_file(p) {
+            csv_files.push(p);
+        }
+    }
+    csv_files = csv_files.sorted();
+    if csv_files.len() == 0 {
+        raise t"no .csv target fragments found under {targets_dir}";
+    }
+
+    let out: [TargetRow] = [];
+    let seen: {bool} = dict::new();
+    for path in csv_files {
+        let domain = basename_no_ext(path, ".csv");
+        let text = fs::read(path)?;
+        let rows = parse_targets_csv_text(text, domain)?;
+        for r in rows {
+            if r.name in seen {
+                raise t"duplicate target name '{r.name}' in {domain}.csv";
+            }
+            seen[r.name] = true;
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Classify a `build_targets` row into one of the five RBE action classes:
+/// `chrome-e2e`, `wasm`, `web-bundle`, `rust-crate`, or `lina`.
+fn classify_target_class(row: TargetRow) -> str @scans {
+    if row.needs.contains("chrome") ||
+       row.name.starts_with("e2e-") ||
+       row.name.ends_with("-try") ||
+       row.name.ends_with("-browser") {
+        return "chrome-e2e";
+    }
+    let has_wasm_out = row.outputs.any(|o| o.starts_with("wasm-pkg:"));
+    if row.needs.contains("wasm") ||
+       has_wasm_out ||
+       row.name.ends_with("-wasm") ||
+       row.name.starts_with("wasm") ||
+       row.name == "devwasm" ||
+       row.name == "web-wasm" {
+        return "wasm";
+    }
+    let has_tsgen_out = row.outputs.any(|o| o.starts_with("tsgen-outputs:"));
+    if has_tsgen_out ||
+       row.name == "web-bundle" ||
+       row.name == "tsgen-eject" ||
+       row.name == "dev-ready" ||
+       (row.cwd == "web" && row.needs.contains("node")) {
+        return "web-bundle";
+    }
+    let has_crate_in = row.inputs.any(|i|
+        i.starts_with("crate:") || i.starts_with("crate-rs:") || i.starts_with("crate-test:")
+    );
+    if row.needs.contains("rust") ||
+       has_crate_in ||
+       row.cmd.starts_with("cargo ") {
+        return "rust-crate";
+    }
+    "lina"
+}
+
+fn has_need_ci(needs: [str], needle: str) -> bool {
+    let lo = needle.to_lower();
+    needs.any(|n| n.to_lower() == lo)
+}
+
+fn inputs_contain(inputs: [str], needle: str) -> bool {
+    let lo = needle.to_lower();
+    inputs.any(|s| s.to_lower().contains(lo))
+}
+
+/// Determine required platform affinity from `["macos-arm64", "linux-x64", "windows-x64"]`.
+///
+/// - `host/mac`, `host/ipad`, Metal, Xcode, and launchd targets pin to `macos-arm64`.
+/// - Windows/MSVC/Win32 targets pin to `windows-x64`.
+/// - Linux-only targets pin to `linux-x64`.
+/// - Cross-platform targets are eligible across all three healthy platforms.
+fn platform_affinity(row: TargetRow) -> [str] @scans {
+    let cmd_lo = row.cmd.to_lower();
+    let name_lo = row.name.to_lower();
+
+    let is_macos =
+        has_need_ci(row.needs, "mac-window") ||
+        has_need_ci(row.needs, "macos") ||
+        has_need_ci(row.needs, "metal") ||
+        has_need_ci(row.needs, "xcode") ||
+        inputs_contain(row.inputs, "host/mac") ||
+        inputs_contain(row.inputs, "host/ipad") ||
+        inputs_contain(row.inputs, "metal/") ||
+        name_lo == "mac-test" ||
+        name_lo == "mac-window" ||
+        name_lo == "mac-installer" ||
+        name_lo.starts_with("ipad-") ||
+        cmd_lo.contains("memex-mac") ||
+        cmd_lo.contains("tools/memex-mac/") ||
+        cmd_lo.contains("tools/memex-ipad/");
+
+    if is_macos {
+        return [PLAT_MACOS];
+    }
+
+    let is_windows =
+        has_need_ci(row.needs, "windows") ||
+        has_need_ci(row.needs, "win32") ||
+        has_need_ci(row.needs, "msvc") ||
+        has_need_ci(row.needs, "powershell") ||
+        inputs_contain(row.inputs, "host/windows") ||
+        name_lo.starts_with("win-") ||
+        name_lo.starts_with("windows-") ||
+        name_lo.ends_with("-windows") ||
+        name_lo.ends_with("-win");
+
+    if is_windows {
+        return [PLAT_WINDOWS];
+    }
+
+    let is_linux =
+        has_need_ci(row.needs, "linux") ||
+        has_need_ci(row.needs, "linux-only") ||
+        name_lo.starts_with("linux-") ||
+        name_lo.ends_with("-linux");
+
+    if is_linux {
+        return [PLAT_LINUX];
+    }
+
+    ALL_PLATFORMS
+}
+
+/// Normalize OS platform names so `macos` matches `macos-arm64`, etc.
+fn platform_matches(runner_plat: str, target_plat: str) -> bool {
+    let rp = runner_plat.to_lower();
+    let tp = target_plat.to_lower();
+    if rp == tp { return true; }
+    if tp == PLAT_MACOS && (rp == "macos" || rp == "darwin" || rp == "darwin-arm64") { return true; }
+    if tp == PLAT_LINUX && (rp == "linux" || rp == "linux-amd64" || rp == "linux-x86_64") { return true; }
+    if tp == PLAT_WINDOWS && (rp == "windows" || rp == "win32" || rp == "win-x64" || rp == "windows-x86_64") { return true; }
+    false
+}
+
+/// Select the best healthy runner matching `platform`, skipping `unhealthy_ids`.
+/// Prefers exact platform match, then highest `slots`, then lexicographical `id`.
+fn select_healthy_runner(runners: [RunnerCfg], platform: str, unhealthy_ids: [str]) -> RunnerCfg? {
+    let best: RunnerCfg? = null;
+    let best_exact = false;
+    for r in runners {
+        if unhealthy_ids.contains(r.id) { continue; }
+        if !platform_matches(r.platform, platform) { continue; }
+        let exact = r.platform.to_lower() == platform.to_lower();
+        let take = false;
+        match best {
+            null => {
+                take = true;
+            },
+            cur? => {
+                if exact && !best_exact {
+                    take = true;
+                } else if exact == best_exact {
+                    if r.slots > cur.slots {
+                        take = true;
+                    } else if r.slots == cur.slots && r.id < cur.id {
+                        take = true;
+                    }
+                }
+            },
+        }
+        if take {
+            best = r;
+            best_exact = exact;
+        }
+    }
+    best
+}
+
+fn push_unique(xs: [str], val: str) {
+    let n = rbe_norm_path(val);
+    if n != "" && !xs.contains(n) {
+        xs.push(n);
+    }
+}
+
+/// Resolve repo-relative workspace Cargo manifest/lock files for a crate path.
+fn cargo_workspace_files_for(crate_dir: str) -> [str] {
+    let norm = rbe_norm_path(crate_dir);
+    let out: [str] = [];
+    if norm.starts_with("host/") {
+        out.push("host/Cargo.toml");
+        out.push("host/Cargo.lock");
+    } else if norm.starts_with("lina/") {
+        out.push("lina/Cargo.toml");
+        out.push("lina/Cargo.lock");
+    }
+    if norm != "" {
+        out.push(f"{norm}/Cargo.toml");
+    }
+    out
+}
+
+/// Compute hermetic input set for a target row purely from a known path list
+/// (offline-testable without scanning the workspace filesystem).
+fn resolve_hermetic_inputs_from_set(row: TargetRow, known_paths: [str]) -> [str] @scans {
+    let known: {bool} = dict::new();
+    for p in known_paths {
+        known[rbe_norm_path(p)] = true;
+    }
+    let out: [str] = [];
+    let cls = classify_target_class(row);
+    let has_known = known_paths.len() > 0;
+
+    let add_if_known = |p: str| {
+        let norm = rbe_norm_path(p);
+        if norm == "" { return; }
+        if !has_known || (norm in known) {
+            push_unique(out, norm);
+        }
+    };
+
+    let add_dir_from_known = |dir: str, rs_only: bool, include_tests: bool| {
+        let norm = rbe_norm_path(dir);
+        if norm == "" { return; }
+        if !has_known {
+            push_unique(out, norm);
+            return;
+        }
+        let prefix = norm + "/";
+        for kp in known_paths {
+            let np = rbe_norm_path(kp);
+            if !np.starts_with(prefix) { continue; }
+            let rest = np.slice(prefix.len(), np.len());
+            if rest.starts_with("target/") || rest.contains("/target/") || rest.starts_with("node_modules/") {
+                continue;
+            }
+            if !include_tests && (rest.starts_with("tests/") || rest.starts_with("benches/")) {
+                continue;
+            }
+            if rs_only {
+                if np.ends_with(".rs") || np.ends_with("Cargo.toml") || np.ends_with("Cargo.lock") || np.ends_with("build.rs") {
+                    push_unique(out, np);
+                }
+            } else {
+                push_unique(out, np);
+            }
+        }
+    };
+
+    for spec in row.inputs {
+        if spec.starts_with("file:") {
+            push_unique(out, spec.slice(5, spec.len()));
+        } else if spec.starts_with("ts:") {
+            push_unique(out, spec.slice(3, spec.len()));
+        } else if spec.starts_with("page:") {
+            let p = spec.slice(5, spec.len());
+            if p.starts_with("host/web/") {
+                push_unique(out, p);
+            } else {
+                push_unique(out, "host/web/" + p);
+            }
+        } else if spec.starts_with("dir:") {
+            add_dir_from_known(spec.slice(4, spec.len()), false, true);
+        } else if spec.starts_with("crate-rs:") {
+            let cdir = rbe_norm_path(spec.slice(9, spec.len()));
+            for cf in cargo_workspace_files_for(cdir) { add_if_known(cf); }
+            add_dir_from_known(cdir, true, false);
+        } else if spec.starts_with("crate-test:") {
+            let cdir = rbe_norm_path(spec.slice(11, spec.len()));
+            for cf in cargo_workspace_files_for(cdir) { add_if_known(cf); }
+            add_dir_from_known(cdir, true, true);
+        } else if spec.starts_with("crate:") {
+            let cdir = rbe_norm_path(spec.slice(6, spec.len()));
+            for cf in cargo_workspace_files_for(cdir) { add_if_known(cf); }
+            add_dir_from_known(cdir, false, true);
+        } else {
+            push_unique(out, spec);
+        }
+    }
+
+    // Ensure Rust/WASM targets always carry workspace Cargo.toml + Cargo.lock.
+    if cls == "rust-crate" || cls == "wasm" {
+        if row.cmd.contains("lina/Cargo.toml") {
+            add_if_known("lina/Cargo.toml");
+            add_if_known("lina/Cargo.lock");
+        } else {
+            add_if_known("host/Cargo.toml");
+            add_if_known("host/Cargo.lock");
+        }
+    }
+
+    // Ensure web-bundle / chrome-e2e targets carry core web build config inputs.
+    if cls == "web-bundle" || cls == "chrome-e2e" {
+        add_if_known("host/web/package.json");
+        add_if_known("host/web/package-lock.json");
+        add_if_known("host/web/vite.config.ts");
+        add_if_known("host/web/svelte.config.js");
+    }
+
+    out.sorted()
+}
+
+/// Collect repo-relative files under a directory on disk (skipping heavy build dirs).
+fn walk_repo_dir_files(root_dir: str, rel_dir: str, rs_only: bool, include_tests: bool) -> [str] @scans {
+    let abs = rbe_join(root_dir, rel_dir);
+    if !fs::is_dir(abs) { return []; }
+    let root_norm = rbe_norm_path(root_dir);
+    let prefix = if root_norm.ends_with("/") { root_norm } else { root_norm + "/" };
+    let out: [str] = [];
+    for p in fs::walk(abs) absolve |_| [] {
+        if !fs::is_file(p) { continue; }
+        let np = rbe_norm_path(p);
+        let rel = if np.starts_with(prefix) { np.slice(prefix.len(), np.len()) } else { np };
+        if rel.contains("/target/") || rel.contains("/node_modules/") || rel.contains("/.git/") || rel.contains("/pkg/") {
+            continue;
+        }
+        if !include_tests && (rel.contains("/tests/") || rel.contains("/benches/")) {
+            continue;
+        }
+        if rs_only {
+            if rel.ends_with(".rs") || rel.ends_with("Cargo.toml") || rel.ends_with("Cargo.lock") || rel.ends_with("build.rs") {
+                out.push(rel);
+            }
+        } else {
+            out.push(rel);
+        }
+    }
+    out.sorted()
+}
+
+/// Resolve hermetic inputs for a target row against a real workspace on disk.
+fn resolve_hermetic_inputs_disk(row: TargetRow, root_dir: str) -> [str] @scans {
+    let out: [str] = [];
+    let cls = classify_target_class(row);
+    let add_if_exists = |rel: str| {
+        let n = rbe_norm_path(rel);
+        if n != "" && fs::is_file(rbe_join(root_dir, n)) {
+            push_unique(out, n);
+        }
+    };
+
+    for spec in row.inputs {
+        if spec.starts_with("file:") {
+            let rel = rbe_norm_path(spec.slice(5, spec.len()));
+            push_unique(out, rel);
+        } else if spec.starts_with("ts:") {
+            let rel = rbe_norm_path(spec.slice(3, spec.len()));
+            push_unique(out, rel);
+        } else if spec.starts_with("page:") {
+            let p = spec.slice(5, spec.len());
+            let rel = if p.starts_with("host/web/") { p } else { "host/web/" + p };
+            push_unique(out, rel);
+        } else if spec.starts_with("dir:") {
+            for f in walk_repo_dir_files(root_dir, spec.slice(4, spec.len()), false, true) {
+                push_unique(out, f);
+            }
+        } else if spec.starts_with("crate-rs:") {
+            let cdir = rbe_norm_path(spec.slice(9, spec.len()));
+            for cf in cargo_workspace_files_for(cdir) { add_if_exists(cf); }
+            for f in walk_repo_dir_files(root_dir, cdir, true, false) { push_unique(out, f); }
+        } else if spec.starts_with("crate-test:") {
+            let cdir = rbe_norm_path(spec.slice(11, spec.len()));
+            for cf in cargo_workspace_files_for(cdir) { add_if_exists(cf); }
+            for f in walk_repo_dir_files(root_dir, cdir, true, true) { push_unique(out, f); }
+        } else if spec.starts_with("crate:") {
+            let cdir = rbe_norm_path(spec.slice(6, spec.len()));
+            for cf in cargo_workspace_files_for(cdir) { add_if_exists(cf); }
+            for f in walk_repo_dir_files(root_dir, cdir, false, true) { push_unique(out, f); }
+        } else {
+            push_unique(out, spec);
+        }
+    }
+
+    if cls == "rust-crate" || cls == "wasm" {
+        if row.cmd.contains("lina/Cargo.toml") {
+            add_if_exists("lina/Cargo.toml");
+            add_if_exists("lina/Cargo.lock");
+        } else {
+            add_if_exists("host/Cargo.toml");
+            add_if_exists("host/Cargo.lock");
+        }
+    }
+    if cls == "web-bundle" || cls == "chrome-e2e" {
+        add_if_exists("host/web/package.json");
+        add_if_exists("host/web/package-lock.json");
+        add_if_exists("host/web/vite.config.ts");
+        add_if_exists("host/web/svelte.config.js");
+    }
+    out.sorted()
+}
+
+/// Strip `file:`, `dir:`, `wasm-pkg:`, and `tsgen-outputs:` prefixes from output specs.
+fn parse_target_outputs(outputs: [str]) -> [str] {
+    let out: [str] = [];
+    for spec in outputs {
+        let rel = if spec.starts_with("file:") {
+            spec.slice(5, spec.len())
+        } else if spec.starts_with("dir:") {
+            spec.slice(4, spec.len())
+        } else if spec.starts_with("wasm-pkg:") {
+            spec.slice(9, spec.len())
+        } else if spec.starts_with("tsgen-outputs:") {
+            spec.slice(14, spec.len())
+        } else {
+            spec
+        };
+        push_unique(out, rel);
+    }
+    out.sorted()
+}
+
+fn cwd_dir_for(cwd: str) -> str {
+    if cwd == "web" { return "host/web"; }
+    if cwd == "spec" { return "spec"; }
+    if cwd == "vannevar" { return "vannevar"; }
+    if cwd == "site" { return "site"; }
+    "."
+}
+
+fn quote_pos(s: str) -> str {
+    "'" + s.replace("'", "'\\''") + "'"
+}
+
+/// Verify a generated command never bypasses `tools/build-lock`.
+fn assert_no_lock_bypass(cmd: str) -> bool! {
+    if cmd.contains("--no-lock") {
+        raise t"refusing command containing forbidden '--no-lock' flag: {cmd}";
+    }
+    true
+}
+
+/// Build the RBE execution command for a `build_targets` row, honoring
+/// `tools/build-lock` etiquette (never emitting `--no-lock`).
+fn build_target_cmd(row: TargetRow) -> str! {
+    let _ = assert_no_lock_bypass(row.cmd)?;
+    let subdir = cwd_dir_for(row.cwd);
+    let inner = if subdir == "." {
+        row.cmd
+    } else {
+        f"cd {quote_pos(subdir)} && {row.cmd}"
+    };
+    let final_cmd = if row.lock == "yes" && !row.cmd.contains("build-lock") {
+        if subdir == "." {
+            f"tools/build-lock {row.cmd}"
+        } else {
+            f"tools/build-lock sh -c {quote_pos(inner)}"
+        }
+    } else {
+        inner
+    };
+    let _ = assert_no_lock_bypass(final_cmd)?;
+    final_cmd
+}
+
+/// Convert one `TargetRow` into an RBE `Target`.
+fn target_row_to_node(row: TargetRow, inputs: [str]) -> Target! {
+    let cls = classify_target_class(row);
+    let plats = platform_affinity(row);
+    let cmd = build_target_cmd(row)?;
+    let outs = parse_target_outputs(row.outputs);
+    let env: {str} = dict::new();
+    env["RBE_TARGET_CLASS"] = cls;
+    env["RBE_TARGET_DOMAIN"] = row.domain;
+    if row.lock == "yes" {
+        env["RBE_BUILD_LOCK"] = "1";
+    }
+    Target {
+        id = row.name,
+        kind = cls,
+        inputs,
+        deps = row.deps.sorted(),
+        platforms = plats,
+        env_keys = ["CARGO_BUILD_JOBS", "RUSTFLAGS", "LIT_BRAND"],
+        action = ActionSpec {
+            kind = "cmd",
+            entry = "",
+            args = [],
+            cmd,
+            env,
+            outputs = outs,
+        },
+    }
+}
+
+/// Close a selected target-name set under transitive `deps`.
+fn close_target_deps(rows: [TargetRow], seeds: [str]) -> {bool} {
+    let by_name: {TargetRow} = dict::new();
+    for r in rows { by_name[r.name] = r; }
+    let keep: {bool} = dict::new();
+    let queue: [str] = [];
+    for s in seeds {
+        if s in by_name && !(s in keep) {
+            keep[s] = true;
+            queue.push(s);
+        }
+    }
+    let idx = 0;
+    while idx < queue.len() {
+        let cur = queue[idx];
+        idx += 1;
+        match by_name.get(cur) {
+            null => {},
+            row? => {
+                for d in row.deps {
+                    if d in by_name && !(d in keep) {
+                        keep[d] = true;
+                        queue.push(d);
+                    }
+                }
+            },
+        }
+    }
+    keep
+}
+
+/// Build an RBE `Graph` from `TargetRow` records with optional name/class filters
+/// and automatic transitive `deps` closure.
+/// If `root_dir != ""`, resolves hermetic inputs on disk; otherwise resolves from `known_paths`.
+fn targets_to_graph(
+    rows: [TargetRow],
+    graph_name: str,
+    filter_names: [str],
+    filter_class: str,
+    known_paths: [str],
+    root_dir: str,
+) -> Graph! {
+    let seeds: [str] = [];
+    for r in rows {
+        let name_ok = filter_names.len() == 0 || filter_names.contains(r.name);
+        let cls_ok = filter_class == "" || classify_target_class(r) == filter_class;
+        if name_ok && cls_ok {
+            seeds.push(r.name);
+        }
+    }
+    let keep = close_target_deps(rows, seeds);
+
+    let targets: [Target] = [];
+    let by_id: {Target} = dict::new();
+    for r in rows {
+        if !(r.name in keep) { continue; }
+        let inputs = if root_dir != "" {
+            resolve_hermetic_inputs_disk(r, root_dir)
+        } else {
+            resolve_hermetic_inputs_from_set(r, known_paths)
+        };
+        let node = target_row_to_node(r, inputs)?;
+        targets.push(node);
+        by_id[node.id] = node;
+    }
+    Graph { name = graph_name, targets, by_id }
+}
+
+// ── Inline self-checks ────────────────────────────────────────────────────
+
+check rbe_parse_csv_line("a,\"b,c\",d") == ["a", "b,c", "d"]
+check rbe_parse_csv_line("a,\"b\"\"q\"\"\",d") == ["a", "b\"q\"", "d"]
+check platform_matches("macos", PLAT_MACOS) && platform_matches("linux", PLAT_LINUX) && platform_matches("windows", PLAT_WINDOWS)
+check !platform_matches("linux", PLAT_MACOS)
+check {
+    let bad = TargetRow {
+        name = "bad", kind = "build", purity = "pure", cwd = "root", lock = "yes",
+        needs = ["rust"], inputs = ["crate:host/store"], outputs = [], deps = [],
+        cmd = "cargo build --no-lock -p literate-store", summary = "s", domain = "host-rust",
+    };
+    let ok = true;
+    let _ = build_target_cmd(bad) absolve |_| { ok = false; "" };
+    !ok
+}

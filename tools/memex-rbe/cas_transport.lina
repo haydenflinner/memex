@@ -1,0 +1,727 @@
+/// tools/memex-rbe/cas_transport.lina — Pluggable CAS blob transport and
+/// shared `dice_cluster` Action Cache single-flight leases.
+///
+/// Provides three coordinated primitives:
+///   1. Local `host/store` `BlobDir`-compatible sharded store layout
+///      (`<store>/blobs/<hh>/<sha256>`) with read-time SHA-256 verification.
+///   2. `iroh-cas` QUIC blob ticket transport with automatic clean fallback
+///      to SSH delta transfer when no `iroh` endpoint/ticket is configured.
+///   3. Shared `tools/lib/dice_cluster.lina` Action Cache single-flight leases
+///      (acquire, heartbeat, expiry, stale-PID reclaim) with monotonic fencing
+///      tokens and atomic disk persistence under `<cache>/leases/<sha>.json`.
+
+// r[impl rbe.cas-verify]
+// r[impl rbe.ac-lease]
+use "./cas";
+use "./cutoff";
+use "../lib/dice_cluster";
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::time;
+
+const LEASE_SCHEMA = "memex-rbe-lease-v1";
+const DEFAULT_LEASE_TTL_MS = 15000;
+
+// ── 1. Local `host/store` BlobDir layout (<store>/blobs/<hh>/<sha256>) ───
+
+fn is_hex_char(ch: str) -> bool {
+    (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f")
+}
+
+/// Validate a canonical 64-char lowercase SHA-256 digest (rejects traversal).
+fn is_valid_sha256(digest: str) -> bool {
+    if digest.len() != 64 { return false; }
+    for ch in digest.chars() {
+        if !is_hex_char(ch) { return false; }
+    }
+    true
+}
+
+/// Compute sharded `host/store` blob path `<store>/blobs/<hh>/<sha256>`.
+/// Refuses any digest that is not a valid 64-char lowercase SHA-256 hex string.
+fn store_blob_path(store_dir: str, digest: str) -> str! {
+    if !is_valid_sha256(digest) {
+        raise t"invalid SHA-256 blob digest: {digest}";
+    }
+    let root = rbe_norm_path(store_dir);
+    let prefix = digest.slice(0, 2);
+    f"{root}/blobs/{prefix}/{digest}"
+}
+
+/// Store raw bytes atomically at `<store>/blobs/<hh>/<sha256>`.
+/// Returns `(digest, byte_len)`. Re-writes if an existing file fails SHA-256.
+fn store_blob_put_bytes(store_dir: str, data: bytes::Bytes) -> (str, int)! {
+    let digest = crypto::sha256_bytes(data);
+    let dest = store_blob_path(store_dir, digest)?;
+    if fs::is_file(dest) {
+        let ok = true;
+        let existing = fs::read_bytes(dest) absolve |_| { ok = false; bytes::zeros(0) };
+        if ok && crypto::sha256_bytes(existing) == digest {
+            return (digest, data.len());
+        }
+    }
+    let _ = write_atomic_bytes(dest, data)?;
+    (digest, data.len())
+}
+
+/// Store a file from disk into `<store>/blobs/<hh>/<sha256>`.
+fn store_blob_put_file(store_dir: str, abs_path: str) -> (str, int)! {
+    let data = fs::read_bytes(abs_path)?;
+    store_blob_put_bytes(store_dir, data)
+}
+
+/// Read raw bytes from `<store>/blobs/<hh>/<sha256>` with mandatory
+/// read-time SHA-256 verification. Rejects missing or corrupted blobs.
+fn store_blob_get_bytes(store_dir: str, digest: str) -> bytes::Bytes! {
+    let path = store_blob_path(store_dir, digest)?;
+    if !fs::is_file(path) {
+        raise t"missing CAS blob: {digest}";
+    }
+    let data = fs::read_bytes(path)?;
+    let actual = crypto::sha256_bytes(data);
+    if actual != digest {
+        raise t"CAS blob SHA-256 mismatch for {digest}: got {actual}";
+    }
+    data
+}
+
+/// Return true iff the blob exists in `<store>/blobs/<hh>/<sha256>` AND passes
+/// read-time SHA-256 verification.
+fn store_blob_has(store_dir: str, digest: str) -> bool @scans {
+    let ok = true;
+    let _ = store_blob_get_bytes(store_dir, digest) absolve |_| {
+        ok = false;
+        bytes::zeros(0)
+    };
+    ok
+}
+
+/// Verify all blobs stored under `<store>/blobs`. Returns `(valid_count, corrupt_digests)`.
+fn store_blob_verify_all(store_dir: str) -> (int, [str]) {
+    let blobs_root = f"{rbe_norm_path(store_dir)}/blobs";
+    if !fs::is_dir(blobs_root) {
+        return (0, []);
+    }
+    let valid = 0;
+    let corrupt: [str] = [];
+    let walked = (fs::walk(blobs_root) absolve |_| []).sorted();
+    for p in walked {
+        if !fs::is_file(p) { continue; }
+        let parts = p.replace("\\", "/").split("/");
+        let digest = parts[parts.len() - 1];
+        if !is_valid_sha256(digest) { continue; }
+        if store_blob_has(store_dir, digest) {
+            valid += 1;
+        } else {
+            corrupt.push(digest);
+        }
+    }
+    (valid, corrupt)
+}
+
+/// Compute sorted unique digests missing (or corrupt) in `store_dir`.
+fn compute_missing_digests(store_dir: str, needed: [str]) -> [str] {
+    let seen: {bool} = dict::new();
+    let missing: [str] = [];
+    for d in needed {
+        if d in seen { continue; }
+        seen[d] = true;
+        if !store_blob_has(store_dir, d) {
+            missing.push(d);
+        }
+    }
+    missing.sorted()
+}
+
+// ── 2. `iroh-cas` QUIC blob ticket transport + SSH delta fallback ────────
+
+struct CasTransportCfg {
+    mode: str,           // "auto" | "iroh-cas" | "ssh-delta" | "local-store"
+    store_dir: str,      // local `<store>` root
+    iroh_endpoint: str,  // QUIC endpoint ID or addr (empty if unconfigured)
+    iroh_ticket: str,    // iroh blob ticket (empty if unconfigured)
+    ssh_host: str,       // SSH destination for delta fallback
+    ssh_store_dir: str,  // remote `<store>` path on SSH host
+    dry_run: bool,
+}
+
+struct TransportDecision {
+    selected: str,       // "iroh-cas" | "ssh-delta" | "local-store"
+    fallback_used: bool,
+    reason: str,
+    digests: [str],
+    command: str,
+}
+
+fn qt_sh(s: str) -> str {
+    "'" + s.replace("'", "'\\''") + "'"
+}
+
+/// Parse minimal metadata from an `iroh-cas` blob ticket without leaking full secret material.
+/// Accepts JSON tickets (`{"k":"blob","h":"...","a":"..."}`), `iroh-blob://...`, or `blob...`.
+fn parse_iroh_ticket(ticket: str) -> (bool, str, str) {
+    let t = ticket.trim();
+    if t == "" {
+        return (false, "", "empty iroh ticket");
+    }
+    if t.starts_with("{") && t.ends_with("}") {
+        let ok = true;
+        let v = parse::from_json(t) absolve |_| { ok = false; Value::Null };
+        if !ok {
+            return (false, "", "malformed JSON iroh ticket");
+        }
+        let kind = v.get("k").str_or("");
+        let ep = v.get("h").str_or("");
+        if kind != "blob" && kind != "host" {
+            return (false, "", f"unsupported ticket kind: {kind}");
+        }
+        if ep == "" {
+            return (false, "", "JSON ticket missing endpoint field 'h'");
+        }
+        return (true, ep, "");
+    }
+    if t.starts_with("iroh-blob://") && t.len() > 12 {
+        return (true, t.slice(12, t.len()), "");
+    }
+    if t.starts_with("blob") && t.len() >= 12 {
+        return (true, "", "");
+    }
+    (false, "", "unrecognized iroh blob ticket format")
+}
+
+/// Return a redacted fingerprint of a ticket safe for logs and command plans.
+fn redact_ticket(ticket: str) -> str {
+    if ticket.trim() == "" { return ""; }
+    let dg = crypto::sha256(ticket).slice(0, 12);
+    f"ticket-sha256:{dg}"
+}
+
+/// Decide the concrete CAS blob transport for `action` ("push" or "pull").
+///
+/// - Uses `iroh-cas` QUIC blob ticket transport when both endpoint and valid
+///   ticket are configured.
+/// - Automatically falls back cleanly to SSH delta transfer when `iroh-cas`
+///   is unconfigured (or ticket is invalid) and `ssh_host` is configured.
+/// - Falls back to `local-store` when no remote endpoint is configured.
+fn resolve_blob_transport(cfg: CasTransportCfg, action: str, digests: [str]) -> TransportDecision {
+    let sorted_d = digests.sorted();
+    let mode = cfg.mode.trim().to_lower();
+    if mode == "" { mode = "auto"; }
+
+    if mode == "local-store" {
+        return TransportDecision {
+            selected = "local-store",
+            fallback_used = false,
+            reason = "configured local-store BlobDir transport",
+            digests = sorted_d,
+            command = f"local-store {action} {qt_sh(cfg.store_dir)} count={sorted_d.len()}",
+        };
+    }
+
+    if mode == "iroh-cas" || mode == "auto" {
+        let has_ep = cfg.iroh_endpoint.trim() != "";
+        let (t_ok, t_ep, t_err) = parse_iroh_ticket(cfg.iroh_ticket);
+        if has_ep && t_ok {
+            let ep_hint = if t_ep != "" { t_ep } else { cfg.iroh_endpoint.trim() };
+            let tag = redact_ticket(cfg.iroh_ticket);
+            let cmd = f"iroh-cas {action} --store {qt_sh(cfg.store_dir)} --endpoint {qt_sh(ep_hint)} --ticket-ref {tag} --digests {sorted_d.join(",")}";
+            return TransportDecision {
+                selected = "iroh-cas",
+                fallback_used = false,
+                reason = "QUIC blob ticket transport configured",
+                digests = sorted_d,
+                command = cmd,
+            };
+        }
+        let why = if !has_ep && !t_ok {
+            "iroh endpoint and ticket not configured"
+        } else if !has_ep {
+            "iroh endpoint not configured"
+        } else {
+            f"iroh ticket unavailable ({t_err})"
+        };
+        if cfg.ssh_host.trim() != "" {
+            let remote_dir = if cfg.ssh_store_dir.trim() != "" { cfg.ssh_store_dir.trim() } else { ".memex-rbe-store" };
+            let cmd = f"ssh -o BatchMode=yes {qt_sh(cfg.ssh_host.trim())} delta-{action} --store {qt_sh(remote_dir)} --digests {sorted_d.join(",")}";
+            return TransportDecision {
+                selected = "ssh-delta",
+                fallback_used = true,
+                reason = f"{why}; falling back to ssh delta transfer",
+                digests = sorted_d,
+                command = cmd,
+            };
+        }
+        return TransportDecision {
+            selected = "local-store",
+            fallback_used = true,
+            reason = f"{why} and no ssh_host configured; falling back to local-store",
+            digests = sorted_d,
+            command = f"local-store {action} {qt_sh(cfg.store_dir)} count={sorted_d.len()}",
+        };
+    }
+
+    if mode == "ssh-delta" {
+        if cfg.ssh_host.trim() == "" {
+            return TransportDecision {
+                selected = "local-store",
+                fallback_used = true,
+                reason = "ssh-delta requested with empty ssh_host; falling back to local-store",
+                digests = sorted_d,
+                command = f"local-store {action} {qt_sh(cfg.store_dir)} count={sorted_d.len()}",
+            };
+        }
+        let remote_dir = if cfg.ssh_store_dir.trim() != "" { cfg.ssh_store_dir.trim() } else { ".memex-rbe-store" };
+        let cmd = f"ssh -o BatchMode=yes {qt_sh(cfg.ssh_host.trim())} delta-{action} --store {qt_sh(remote_dir)} --digests {sorted_d.join(",")}";
+        return TransportDecision {
+            selected = "ssh-delta",
+            fallback_used = false,
+            reason = "configured ssh-delta transfer",
+            digests = sorted_d,
+            command = cmd,
+        };
+    }
+
+    TransportDecision {
+        selected = "local-store",
+        fallback_used = true,
+        reason = f"unknown transport mode '{cfg.mode}'; falling back to local-store",
+        digests = sorted_d,
+        command = f"local-store {action} {qt_sh(cfg.store_dir)} count={sorted_d.len()}",
+    }
+}
+
+/// Build a POSIX delta probe script that prints only digests missing on the remote `<store>/blobs/<hh>/<sha256>`.
+fn build_ssh_delta_probe_script(remote_store_dir: str, digests: [str]) -> str {
+    let lines: [str] = ["set -u", f"STORE={qt_sh(remote_store_dir)}"];
+    for d in digests.sorted() {
+        if !is_valid_sha256(d) { continue; }
+        let pfx = d.slice(0, 2);
+        lines.push(f"if [ ! -f \"$STORE/blobs/{pfx}/{d}\" ]; then echo {d}; fi");
+    }
+    lines.join("\n") + "\n"
+}
+
+// ── 3. Shared `dice_cluster` Action Cache single-flight leases ───────────
+
+/// One single-flight Action Cache lease keyed by `(action_digest, platform)`.
+struct AcLease {
+    schema: str,
+    key: str,
+    action_digest: str,
+    platform: str,
+    holder_id: str,
+    pid: int,
+    acquired_ms: int,
+    heartbeat_ms: int,
+    expires_ms: int,
+    ttl_ms: int,
+    state: str,          // "leased" | "released" | "expired" | "reclaimed"
+    fencing_token: int,
+}
+
+/// Result of attempting to acquire or renew a single-flight lease.
+struct LeaseOutcome {
+    granted: bool,
+    attached: bool,
+    reclaimed: bool,
+    reason: str,
+    lease: AcLease,
+    cluster: Cluster,
+}
+
+fn ac_lease_key(action_digest: str, platform: str) -> str {
+    f"{action_digest}@{platform}"
+}
+
+fn ac_lease_path(cache_dir: str, action_digest: str, platform: str) -> str {
+    let slug = crypto::sha256(ac_lease_key(action_digest, platform));
+    f"{rbe_norm_path(cache_dir)}/leases/{slug}.json"
+}
+
+fn lease_to_json(l: AcLease) -> Value {
+    let d: {Value} = dict::new();
+    d["schema"] = Value::String(l.schema);
+    d["key"] = Value::String(l.key);
+    d["action_digest"] = Value::String(l.action_digest);
+    d["platform"] = Value::String(l.platform);
+    d["holder_id"] = Value::String(l.holder_id);
+    d["pid"] = Value::Number(l.pid.to_float());
+    d["acquired_ms"] = Value::Number(l.acquired_ms.to_float());
+    d["heartbeat_ms"] = Value::Number(l.heartbeat_ms.to_float());
+    d["expires_ms"] = Value::Number(l.expires_ms.to_float());
+    d["ttl_ms"] = Value::Number(l.ttl_ms.to_float());
+    d["state"] = Value::String(l.state);
+    d["fencing_token"] = Value::Number(l.fencing_token.to_float());
+    Value::Object(d)
+}
+
+fn lease_from_json(v: Value) -> AcLease? {
+    if v.get("schema").str_or("") != LEASE_SCHEMA { return null; }
+    AcLease {
+        schema = LEASE_SCHEMA,
+        key = v.get("key").str_or(""),
+        action_digest = v.get("action_digest").str_or(""),
+        platform = v.get("platform").str_or(""),
+        holder_id = v.get("holder_id").str_or(""),
+        pid = v.get("pid").int_or(0),
+        acquired_ms = v.get("acquired_ms").int_or(0),
+        heartbeat_ms = v.get("heartbeat_ms").int_or(0),
+        expires_ms = v.get("expires_ms").int_or(0),
+        ttl_ms = v.get("ttl_ms").int_or(DEFAULT_LEASE_TTL_MS),
+        state = v.get("state").str_or("released"),
+        fencing_token = v.get("fencing_token").int_or(0),
+    }
+}
+
+fn ac_lease_load(cache_dir: str, action_digest: str, platform: str) -> AcLease? {
+    let p = ac_lease_path(cache_dir, action_digest, platform);
+    if !fs::is_file(p) { return null; }
+    let ok = true;
+    let raw = fs::read(p) absolve |_| { ok = false; "" };
+    if !ok { return null; }
+    let v = parse::from_json(raw) absolve |_| { ok = false; Value::Null };
+    if !ok { return null; }
+    lease_from_json(v)
+}
+
+fn ac_lease_save(cache_dir: str, lease: AcLease) -> bool! {
+    let p = ac_lease_path(cache_dir, lease.action_digest, lease.platform);
+    let text = parse::to_json(lease_to_json(lease))?;
+    write_atomic_str(p, text + "\n")
+}
+
+/// Check whether an OS PID is currently alive (best-effort POSIX `kill -0`).
+fn pid_is_alive_os(pid: int) -> bool {
+    if pid <= 0 { return false; }
+    let out = process::run("sh", ["-c", f"kill -0 {pid} 2>/dev/null && echo ALIVE || echo DEAD"]) absolve |_| "DEAD";
+    out.trim() == "ALIVE"
+}
+
+/// Step a `dice_cluster` instance to mirror a lease admission / single-flight attach.
+fn cluster_mirror_lease(
+    st_in: Cluster,
+    key: str,
+    holder_id: str,
+    platform: str,
+    now_ms: int,
+    attached: bool,
+) -> Cluster {
+    let st = st_in;
+    let (s0, _) = step(st, Event::Tick { now = now_ms });
+    st = s0;
+    let tkt = join_ticket(st.secret, st.id, holder_id, now_ms + 60000);
+    let (s1, _) = step(st, Event::Join {
+        node = holder_id,
+        caps = [platform, "rbe"],
+        slots = 4,
+        ticket = tkt,
+    });
+    st = s1;
+    let (s2, _) = step(st, Event::Declare {
+        key,
+        cmd = f"rbe:{key}",
+        deps = [],
+        needs = [platform, "rbe"],
+        class = "background",
+    });
+    st = s2;
+    let (s3, _) = step(st, Event::Want { waiter = holder_id, key });
+    st = s3;
+    if attached {
+        // Explicit keepalive tick keeps shared cluster state synced.
+        let (s4, _) = step(st, Event::Heartbeat { node = holder_id, now = now_ms, foreground = false });
+        st = s4;
+    }
+    st
+}
+
+/// Pure single-flight acquire decision using `dice_cluster` semantics.
+///
+/// - When no active lease exists (or the previous lease was released), grants
+///   a fresh lease with `fencing_token = prev_token + 1`.
+/// - When an active lease exists and is neither expired nor backed by a dead PID,
+///   returns `granted = false, attached = true` so concurrent callers never
+///   duplicate identical `(action_digest, platform)` runs.
+/// - When an active lease is expired (`now_ms >= expires_ms`) or its owner PID
+///   is dead (`!holder_pid_alive`), reclaims it immediately with a bumped
+///   monotonic `fencing_token`.
+fn decide_ac_lease_acquire(
+    existing: AcLease?,
+    cluster_in: Cluster,
+    action_digest: str,
+    platform: str,
+    holder_id: str,
+    pid: int,
+    now_ms: int,
+    ttl_ms: int,
+    holder_pid_alive: bool,
+) -> LeaseOutcome {
+    let key = ac_lease_key(action_digest, platform);
+    let eff_ttl = if ttl_ms > 0 { ttl_ms } else { DEFAULT_LEASE_TTL_MS };
+
+    match existing {
+        null => {
+            let l = AcLease {
+                schema = LEASE_SCHEMA,
+                key,
+                action_digest,
+                platform,
+                holder_id,
+                pid,
+                acquired_ms = now_ms,
+                heartbeat_ms = now_ms,
+                expires_ms = now_ms + eff_ttl,
+                ttl_ms = eff_ttl,
+                state = "leased",
+                fencing_token = 1,
+            };
+            let st = cluster_mirror_lease(cluster_in, key, holder_id, platform, now_ms, false);
+            return LeaseOutcome {
+                granted = true, attached = false, reclaimed = false,
+                reason = "acquired fresh single-flight lease",
+                lease = l, cluster = st,
+            };
+        },
+        prev? => {
+            if prev.state != "leased" {
+                let l = AcLease {
+                    schema = LEASE_SCHEMA,
+                    key,
+                    action_digest,
+                    platform,
+                    holder_id,
+                    pid,
+                    acquired_ms = now_ms,
+                    heartbeat_ms = now_ms,
+                    expires_ms = now_ms + eff_ttl,
+                    ttl_ms = eff_ttl,
+                    state = "leased",
+                    fencing_token = prev.fencing_token + 1,
+                };
+                let st = cluster_mirror_lease(cluster_in, key, holder_id, platform, now_ms, false);
+                return LeaseOutcome {
+                    granted = true, attached = false, reclaimed = false,
+                    reason = "acquired lease after prior release",
+                    lease = l, cluster = st,
+                };
+            }
+
+            let is_expired = now_ms >= prev.expires_ms;
+            let is_stale_pid = prev.pid > 0 && !holder_pid_alive;
+            if is_expired || is_stale_pid {
+                let why = if is_stale_pid && is_expired {
+                    "reclaimed expired lease with stale PID"
+                } else if is_stale_pid {
+                    f"reclaimed lease from stale dead PID {prev.pid}"
+                } else {
+                    f"reclaimed expired lease (expired at {prev.expires_ms})"
+                };
+                let l = AcLease {
+                    schema = LEASE_SCHEMA,
+                    key,
+                    action_digest,
+                    platform,
+                    holder_id,
+                    pid,
+                    acquired_ms = now_ms,
+                    heartbeat_ms = now_ms,
+                    expires_ms = now_ms + eff_ttl,
+                    ttl_ms = eff_ttl,
+                    state = "leased",
+                    fencing_token = prev.fencing_token + 1,
+                };
+                let st = cluster_mirror_lease(cluster_in, key, holder_id, platform, now_ms, false);
+                return LeaseOutcome {
+                    granted = true, attached = false, reclaimed = true,
+                    reason = why,
+                    lease = l, cluster = st,
+                };
+            }
+
+            // Live single-flight owner: attach caller instead of duplicating execution!
+            let st = cluster_mirror_lease(cluster_in, key, holder_id, platform, now_ms, true);
+            LeaseOutcome {
+                granted = false, attached = true, reclaimed = false,
+                reason = f"single-flight lease held by '{prev.holder_id}' (pid={prev.pid}, token={prev.fencing_token})",
+                lease = prev, cluster = st,
+            }
+        },
+    }
+}
+
+/// Extend a live lease on heartbeat. Refuses wrong holder, wrong fencing token,
+/// released leases, or expired leases.
+fn decide_ac_lease_heartbeat(
+    existing: AcLease?,
+    holder_id: str,
+    fencing_token: int,
+    now_ms: int,
+    ttl_ms: int,
+) -> (bool, str, AcLease?) {
+    match existing {
+        null => (false, "no active lease found", null),
+        prev? => {
+            if prev.state != "leased" {
+                return (false, f"lease is not active (state={prev.state})", prev);
+            }
+            if prev.holder_id != holder_id || prev.fencing_token != fencing_token {
+                return (false, "heartbeat rejected: holder or fencing token mismatch", prev);
+            }
+            if now_ms >= prev.expires_ms {
+                let exp = AcLease {
+                    schema = prev.schema,
+                    key = prev.key,
+                    action_digest = prev.action_digest,
+                    platform = prev.platform,
+                    holder_id = prev.holder_id,
+                    pid = prev.pid,
+                    acquired_ms = prev.acquired_ms,
+                    heartbeat_ms = prev.heartbeat_ms,
+                    expires_ms = prev.expires_ms,
+                    ttl_ms = prev.ttl_ms,
+                    state = "expired",
+                    fencing_token = prev.fencing_token,
+                };
+                return (false, "heartbeat rejected: lease already expired", exp);
+            }
+            let eff_ttl = if ttl_ms > 0 { ttl_ms } else { prev.ttl_ms };
+            let renewed = AcLease {
+                schema = prev.schema,
+                key = prev.key,
+                action_digest = prev.action_digest,
+                platform = prev.platform,
+                holder_id = prev.holder_id,
+                pid = prev.pid,
+                acquired_ms = prev.acquired_ms,
+                heartbeat_ms = now_ms,
+                expires_ms = now_ms + eff_ttl,
+                ttl_ms = eff_ttl,
+                state = "leased",
+                fencing_token = prev.fencing_token,
+            };
+            (true, "heartbeat extended lease", renewed)
+        },
+    }
+}
+
+/// Release a lease when the caller still holds the matching fencing token.
+fn decide_ac_lease_release(
+    existing: AcLease?,
+    holder_id: str,
+    fencing_token: int,
+) -> (bool, str, AcLease?) {
+    match existing {
+        null => (false, "no lease to release", null),
+        prev? => {
+            if prev.holder_id != holder_id || prev.fencing_token != fencing_token {
+                return (false, "release rejected: holder or fencing token mismatch", prev);
+            }
+            let rel = AcLease {
+                schema = prev.schema,
+                key = prev.key,
+                action_digest = prev.action_digest,
+                platform = prev.platform,
+                holder_id = prev.holder_id,
+                pid = prev.pid,
+                acquired_ms = prev.acquired_ms,
+                heartbeat_ms = prev.heartbeat_ms,
+                expires_ms = prev.expires_ms,
+                ttl_ms = prev.ttl_ms,
+                state = "released",
+                fencing_token = prev.fencing_token,
+            };
+            (true, "lease released", rel)
+        },
+    }
+}
+
+/// Disk-backed single-flight Action Cache lease acquire.
+fn ac_lease_acquire_disk(
+    cache_dir: str,
+    cluster_in: Cluster,
+    action_digest: str,
+    platform: str,
+    holder_id: str,
+    pid: int,
+    now_ms: int,
+    ttl_ms: int,
+) -> LeaseOutcome! {
+    let existing = ac_lease_load(cache_dir, action_digest, platform);
+    let alive = match existing {
+        null => false,
+        prev? => pid_is_alive_os(prev.pid),
+    };
+    let outcome = decide_ac_lease_acquire(
+        existing, cluster_in, action_digest, platform, holder_id, pid, now_ms, ttl_ms, alive,
+    );
+    if outcome.granted {
+        let _ = ac_lease_save(cache_dir, outcome.lease)?;
+    }
+    outcome
+}
+
+/// Disk-backed heartbeat renewal.
+fn ac_lease_heartbeat_disk(
+    cache_dir: str,
+    action_digest: str,
+    platform: str,
+    holder_id: str,
+    fencing_token: int,
+    now_ms: int,
+    ttl_ms: int,
+) -> (bool, str)! {
+    let existing = ac_lease_load(cache_dir, action_digest, platform);
+    let (ok, why, updated) = decide_ac_lease_heartbeat(existing, holder_id, fencing_token, now_ms, ttl_ms);
+    match updated {
+        null => {},
+        l? => {
+            if ok || l.state == "expired" {
+                let _ = ac_lease_save(cache_dir, l)?;
+            }
+        },
+    }
+    (ok, why)
+}
+
+/// Disk-backed release.
+fn ac_lease_release_disk(
+    cache_dir: str,
+    action_digest: str,
+    platform: str,
+    holder_id: str,
+    fencing_token: int,
+) -> (bool, str)! {
+    let existing = ac_lease_load(cache_dir, action_digest, platform);
+    let (ok, why, updated) = decide_ac_lease_release(existing, holder_id, fencing_token);
+    if ok {
+        match updated {
+            null => {},
+            l? => { let _ = ac_lease_save(cache_dir, l)?; },
+        }
+    }
+    (ok, why)
+}
+
+// ── Inline self-checks ────────────────────────────────────────────────────
+
+check is_valid_sha256(crypto::sha256("hello"))
+check !is_valid_sha256("../escape")
+check !is_valid_sha256("ABC123")
+check {
+    let (ok, ep, _) = parse_iroh_ticket("{\"k\":\"blob\",\"h\":\"ep-abc\"}");
+    ok && ep == "ep-abc"
+}
+check {
+    let cfg = CasTransportCfg {
+        mode = "iroh-cas", store_dir = "/tmp/s",
+        iroh_endpoint = "", iroh_ticket = "",
+        ssh_host = "runner@example", ssh_store_dir = "/srv/store",
+        dry_run = true,
+    };
+    let dec = resolve_blob_transport(cfg, "pull", [crypto::sha256("a")]);
+    dec.selected == "ssh-delta" && dec.fallback_used
+}

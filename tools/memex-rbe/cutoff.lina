@@ -6,11 +6,17 @@
 /// are stripped before hashing, so formatting or comment-only edits preserve
 /// the semantic digest and produce zero downstream invalidations.
 ///
-/// Optional Capillary bridge: when a host `lina` binary supports
-/// `check --stats --files`, callers can layer structural/type-level digests on
-/// top of this fast cross-platform token canonicalizer.
+/// Optional Capillary bridge: when `--capillary` is enabled with an external
+/// query JSON produced from `QueryDb::codegen_key` (`lina check --stats --files --json`),
+/// `fingerprint_source_capillary` uses the item-level interface/codegen_key
+/// digest instead of raw tokens, and falls back cleanly to token cutoff when
+/// the query JSON is absent or does not cover a file.
 
+// r[impl rbe.capillary-cutoff]
 use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
 
 /// Result of fingerprinting one input file.
 struct FileFingerprint {
@@ -19,6 +25,37 @@ struct FileFingerprint {
     semantic_sha256: str,
     mode: str,
     bytes: int,
+}
+
+/// One exported or private item signature record from Capillary query JSON
+/// or the built-in pure-Lina item signature extractor.
+struct CapillaryItem {
+    file: str,
+    name: str,
+    signature: str,
+    codegen_key: str,
+    exported: bool,
+}
+
+/// Loaded Capillary `QueryDb::codegen_key` / interface-signature index.
+struct CapillaryIndex {
+    available: bool,
+    source_path: str,
+    by_file: {str},
+    codegen_keys: {str},
+    items_by_file: {[CapillaryItem]},
+    fallback_reason: str,
+}
+
+fn empty_capillary_index(reason: str) -> CapillaryIndex {
+    CapillaryIndex {
+        available = false,
+        source_path = "",
+        by_file = dict::new(),
+        codegen_keys = dict::new(),
+        items_by_file = dict::new(),
+        fallback_reason = reason,
+    }
 }
 
 fn is_ws(ch: str) -> bool {
@@ -373,6 +410,308 @@ fn candidate_use_paths(from_file: str, spec: str) -> [str] @scans {
         return [raw];
     }
     [raw + ".lina", raw + ".memex"]
+}
+
+// ── Capillary AST / `codegen_key` Level-1 cutoff ─────────────────────────
+
+/// Extract canonical item-level signatures from Lina source tokens.
+/// Keeps `use`, `const`, `type`, `struct`, `enum`, and `fn` headers verbatim
+/// while skipping `{ ... }` function bodies so private-body, comment, and
+/// whitespace edits preserve the exported interface digest.
+fn lina_extract_item_signatures(src: str) -> [str] {
+    let toks = lina_canonical_tokens(src);
+    let n = toks.len();
+    let sigs: [str] = [];
+    let i = 0;
+
+    while i < n {
+        let tok = toks[i];
+        // Skip optional visibility / attribute prefix tokens.
+        let is_priv = false;
+        if tok == "priv" || tok == "private" {
+            is_priv = true;
+            i += 1;
+            if i >= n { break; }
+            tok = toks[i];
+        } else if tok == "pub" {
+            i += 1;
+            if i >= n { break; }
+            tok = toks[i];
+        }
+
+        if tok == "fn" {
+            let hdr: [str] = ["fn"];
+            i += 1;
+            // Collect signature tokens up to opening body `{` or `;`.
+            while i < n && toks[i] != "{" && toks[i] != ";" {
+                hdr.push(toks[i]);
+                i += 1;
+            }
+            if !is_priv {
+                sigs.push(hdr.join("\0"));
+            }
+            // Skip balanced function body `{ ... }`.
+            if i < n && toks[i] == "{" {
+                let depth = 1;
+                i += 1;
+                while i < n && depth > 0 {
+                    if toks[i] == "{" {
+                        depth += 1;
+                    } else if toks[i] == "}" {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+            } else if i < n && toks[i] == ";" {
+                i += 1;
+            }
+            continue;
+        }
+
+        if tok == "struct" || tok == "enum" || tok == "interface" || tok == "trait" || tok == "pact" {
+            let decl: [str] = [tok];
+            i += 1;
+            while i < n && toks[i] != "{" && toks[i] != ";" {
+                decl.push(toks[i]);
+                i += 1;
+            }
+            if i < n && toks[i] == "{" {
+                let depth = 1;
+                decl.push("{");
+                i += 1;
+                while i < n && depth > 0 {
+                    let t = toks[i];
+                    decl.push(t);
+                    if t == "{" {
+                        depth += 1;
+                    } else if t == "}" {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+            } else if i < n && toks[i] == ";" {
+                i += 1;
+            }
+            if !is_priv {
+                sigs.push(decl.join("\0"));
+            }
+            continue;
+        }
+
+        if tok == "const" || tok == "type" || tok == "use" {
+            let stmt: [str] = [tok];
+            i += 1;
+            while i < n && toks[i] != ";" {
+                stmt.push(toks[i]);
+                i += 1;
+            }
+            if i < n && toks[i] == ";" { i += 1; }
+            if !is_priv {
+                sigs.push(stmt.join("\0"));
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+    sigs.sorted()
+}
+
+/// Compute a pure-Lina item-level interface digest (canonical AST signatures).
+/// For `.memex`, hashes sorted signatures extracted from all `lina` code cards
+/// plus normalized `data` cards.
+fn compute_interface_digest(path: str, raw: str) -> str {
+    if path.ends_with(".memex") {
+        let (lina_cards, data_cards) = extract_memex_cards(raw);
+        let sig_parts: [str] = [];
+        for card in lina_cards {
+            for s in lina_extract_item_signatures(card) {
+                sig_parts.push(s);
+            }
+        }
+        let data_parts: [str] = [];
+        for dc in data_cards {
+            let clean_rows: [str] = [];
+            for row in dc.lines() {
+                let r = row.trim();
+                if r != "" { clean_rows.push(r); }
+            }
+            data_parts.push(clean_rows.join("\n"));
+        }
+        return crypto::sha256(
+            "capillary-memex-iface-v1\nSIGS\n" +
+            sig_parts.sorted().join("\n") +
+            "\nDATA\n" +
+            data_parts.join("\n---\n")
+        );
+    }
+    let sigs = lina_extract_item_signatures(raw);
+    crypto::sha256("capillary-iface-v1\n" + sigs.join("\n"))
+}
+
+/// Compute a canonical per-file digest from exported `CapillaryItem` records.
+fn digest_capillary_items(items: [CapillaryItem]) -> str {
+    let lines: [str] = [];
+    for it in items {
+        if !it.exported { continue; }
+        lines.push(f"{it.name}\0{it.signature}\0{it.codegen_key}");
+    }
+    crypto::sha256("capillary-query-v1\n" + lines.sorted().join("\n"))
+}
+
+fn parse_capillary_item(default_file: str, v: Value) -> CapillaryItem @scans {
+    let f = rbe_norm_path(v.get("file").str_or(default_file));
+    let name = v.get("name").str_or("");
+    let sig = v.get("sig").str_or(v.get("signature").str_or(""));
+    let ck = v.get("codegen_key").str_or("");
+    let exported = v.get("exported").bool_or(true);
+    CapillaryItem { file = f, name, signature = sig, codegen_key = ck, exported }
+}
+
+/// Parse external Capillary query JSON (from `QueryDb::codegen_keys` /
+/// `lina check --stats --files --json`).
+///
+/// Supports three equivalent shapes:
+///   1. `{ "files": { "<path>": { "interface_digest": "...", "codegen_keys": {...}, "items": [...] } } }`
+///   2. `{ "items": [ { "file": "...", "name": "...", "sig": "...", "codegen_key": "...", "exported": true } ] }`
+///   3. `{ "codegen_keys": { "<name>": "<hex>" } }` (folded into global key map)
+fn parse_capillary_query_json(text: str, source_path: str) -> CapillaryIndex! {
+    let v = parse::from_json(text)?;
+    let by_file: {str} = dict::new();
+    let codegen_keys: {str} = dict::new();
+    let items_by_file: {[CapillaryItem]} = dict::new();
+
+    // Top-level codegen_keys map (e.g. from `QueryDb::codegen_keys(tier)`).
+    match v.get("codegen_keys").as_dict() {
+        null => {},
+        ckm? => {
+            for k in ckm.keys().sorted() {
+                codegen_keys[k] = ckm[k]!.str_or("");
+            }
+        },
+    }
+
+    // Per-file records: files -> { path: { interface_digest, codegen_key, codegen_keys, items } }
+    match v.get("files").as_dict() {
+        null => {},
+        fm? => {
+            for raw_path in fm.keys().sorted() {
+                let norm = rbe_norm_path(raw_path);
+                let fv = fm[raw_path]!;
+                let file_items: [CapillaryItem] = [];
+                match fv.get("items").as_array() {
+                    null => {},
+                    arr? => {
+                        for iv in arr {
+                            let it = parse_capillary_item(norm, iv);
+                            file_items.push(it);
+                            if it.name != "" && it.codegen_key != "" {
+                                codegen_keys[f"{norm}::{it.name}"] = it.codegen_key;
+                            }
+                        }
+                    },
+                }
+                let file_cks: [str] = [];
+                match fv.get("codegen_keys").as_dict() {
+                    null => {},
+                    fcm? => {
+                        for k in fcm.keys().sorted() {
+                            let ck = fcm[k]!.str_or("");
+                            codegen_keys[f"{norm}::{k}"] = ck;
+                            file_cks.push(f"{k}={ck}");
+                        }
+                    },
+                }
+                if file_items.len() > 0 {
+                    items_by_file[norm] = file_items;
+                }
+                let explicit = fv.get("interface_digest").str_or(fv.get("codegen_key").str_or(""));
+                if explicit != "" {
+                    by_file[norm] = crypto::sha256(f"capillary-query-v1\nexplicit={explicit}");
+                } else if file_items.len() > 0 {
+                    by_file[norm] = digest_capillary_items(file_items);
+                } else if file_cks.len() > 0 {
+                    by_file[norm] = crypto::sha256("capillary-codegen-keys-v1\n" + file_cks.join("\n"));
+                }
+            }
+        },
+    }
+
+    // Flat top-level `items` array grouped by `item.file`.
+    match v.get("items").as_array() {
+        null => {},
+        arr? => {
+            for iv in arr {
+                let it = parse_capillary_item("", iv);
+                if it.file == "" { continue; }
+                let existing = items_by_file[it.file] ?? [];
+                existing.push(it);
+                items_by_file[it.file] = existing;
+                if it.name != "" && it.codegen_key != "" {
+                    codegen_keys[f"{it.file}::{it.name}"] = it.codegen_key;
+                }
+            }
+            for norm in items_by_file.keys().sorted() {
+                if !(norm in by_file) {
+                    by_file[norm] = digest_capillary_items(items_by_file[norm]!);
+                }
+            }
+        },
+    }
+
+    let has_data = by_file.keys().len() > 0 || codegen_keys.keys().len() > 0;
+    CapillaryIndex {
+        available = has_data,
+        source_path,
+        by_file,
+        codegen_keys,
+        items_by_file,
+        fallback_reason = if has_data { "" } else { "query JSON contained no files or codegen_keys" },
+    }
+}
+
+/// Load external Capillary query JSON from disk, falling back cleanly (never
+/// failing) when `path` is empty, missing, unreadable, or malformed.
+fn load_capillary_query_json(path: str) -> CapillaryIndex {
+    if path.trim() == "" {
+        return empty_capillary_index("no --query-json configured; falling back to token cutoff");
+    }
+    if !fs::is_file(path) {
+        return empty_capillary_index(f"query JSON not found at '{path}'; falling back to token cutoff");
+    }
+    let ok = true;
+    let raw = fs::read(path) absolve |_| {
+        ok = false;
+        ""
+    };
+    if !ok {
+        return empty_capillary_index(f"failed to read query JSON '{path}'; falling back to token cutoff");
+    }
+    let parsed = parse_capillary_query_json(raw, path) absolve |e| {
+        empty_capillary_index(f"invalid query JSON '{path}' ({e}); falling back to token cutoff")
+    };
+    parsed
+}
+
+/// Fingerprint one source file with opt-in Capillary Level-1 semantic cutoff.
+///
+/// - When `query_index` is available and has an entry for `path`, uses the
+///   canonical `QueryDb::codegen_key` / exported-signature digest
+///   (`mode = "capillary-query"`).
+/// - When `query_index` is absent or lacks an entry for `path`, falls back
+///   cleanly to the existing token / `.memex`-card cutoff (`fingerprint_source`).
+fn fingerprint_source_capillary(path: str, raw: str, query_index: CapillaryIndex) -> FileFingerprint {
+    let norm = rbe_norm_path(path);
+    if query_index.available && (norm in query_index.by_file) {
+        return FileFingerprint {
+            path = norm,
+            raw_sha256 = crypto::sha256(raw),
+            semantic_sha256 = query_index.by_file[norm]!,
+            mode = "capillary-query",
+            bytes = raw.len(),
+        };
+    }
+    fingerprint_source(path, raw)
 }
 
 // ── Inline self-checks ────────────────────────────────────────────────────

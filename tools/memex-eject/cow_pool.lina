@@ -1,0 +1,472 @@
+/// tools/memex-eject/cow_pool.lina — Lease-managed 2–4 slot Copy-on-Write
+/// build pool eliminating standing 77-worktree disk sprawl (zero FUSE).
+///
+/// Clone strategy:
+///   - macOS (`Darwin`): `cp -cR` (APFS clonefile)
+///   - Linux (`Linux`):  `cp --reflink=auto -R`
+///   - fallback:         `cp -R`
+///
+/// Layout:
+///   <pool>/pool.json                         pool config (slot_count, mode)
+///   <pool>/slots/slot-<n>/workspace          ephemeral POSIX checkout
+///   <pool>/slots/slot-<n>/warm-target        preserved warm Cargo target dir
+///   <pool>/slots/slot-<n>/lease.json         active PID/TTL lease lockfile
+
+use "./overlay";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::time;
+
+const POOL_SCHEMA = "memex-cow-pool-v1";
+const LEASE_SCHEMA = "memex-cow-lease-v1";
+const MIN_SLOTS = 2;
+const MAX_SLOTS = 4;
+const DEFAULT_TTL_MS = 1800000; // 30 minutes
+
+const CLONE_APFS = "apfs-clone";
+const CLONE_REFLINK = "linux-reflink";
+const CLONE_COPY = "portable-copy";
+
+struct PoolConfig {
+    schema: str,
+    slot_count: int,
+    clone_mode: str,
+    created_ms: int,
+}
+
+struct SlotLease {
+    schema: str,
+    slot_id: int,
+    holder: str,
+    item_id: str,
+    owner_pid: int,
+    acquired_ms: int,
+    expires_ms: int,
+}
+
+struct SlotStatus {
+    slot_id: int,
+    state: str,           // "free" | "leased" | "stale-pid" | "expired"
+    holder: str,
+    item_id: str,
+    owner_pid: int,
+    workspace_dir: str,
+    warm_target_dir: str,
+    warm_target_exists: bool,
+}
+
+struct AcquireResult {
+    ok: bool,
+    slot_id: int,
+    workspace_dir: str,
+    warm_target_dir: str,
+    reaped_stale: int,
+    reason: str,
+}
+
+struct ResetResult {
+    ok: bool,
+    slot_id: int,
+    clone_mode: str,
+    command: str,
+    warm_target_preserved: bool,
+    dry_run: bool,
+    reason: str,
+}
+
+// ── Paths & Platform Detection ────────────────────────────────────────────
+
+fn pool_cfg_path(pool_root: str) -> str {
+    f"{pool_root}/pool.json"
+}
+
+fn slot_dir(pool_root: str, slot_id: int) -> str {
+    f"{pool_root}/slots/slot-{slot_id}"
+}
+
+fn slot_workspace_dir(pool_root: str, slot_id: int) -> str {
+    f"{slot_dir(pool_root, slot_id)}/workspace"
+}
+
+fn slot_warm_target_dir(pool_root: str, slot_id: int) -> str {
+    f"{slot_dir(pool_root, slot_id)}/warm-target"
+}
+
+fn slot_lease_path(pool_root: str, slot_id: int) -> str {
+    f"{slot_dir(pool_root, slot_id)}/lease.json"
+}
+
+fn slot_lock_mkdir_path(pool_root: str, slot_id: int) -> str {
+    f"{slot_dir(pool_root, slot_id)}/.acquire.lock"
+}
+
+fn detect_clone_mode_for_os(uname_s: str) -> str {
+    let os = uname_s.trim().to_lower();
+    if os.contains("darwin") { return CLONE_APFS; }
+    if os.contains("linux") { return CLONE_REFLINK; }
+    CLONE_COPY
+}
+
+fn detect_clone_mode() -> str {
+    let res = process::output("uname", ["-s"]) absolve |_| process::Output { code = 1, stdout = "", stderr = "" };
+    if res.code != 0 { return CLONE_COPY; }
+    detect_clone_mode_for_os(res.stdout)
+}
+
+fn clone_args(mode: str, src: str, dst: str) -> [str] {
+    if mode == CLONE_APFS {
+        return ["-cR", src, dst];
+    }
+    if mode == CLONE_REFLINK {
+        return ["--reflink=auto", "-R", src, dst];
+    }
+    ["-R", src, dst]
+}
+
+fn clone_cmd_preview(mode: str, src: str, dst: str) -> str {
+    "cp " + clone_args(mode, src, dst).join(" ")
+}
+
+/// Clone `src` directory into `dst` (which must not already exist) using the
+/// selected CoW mode, falling back to portable `cp -R` if CoW is unsupported.
+fn clone_dir(src: str, dst: str, mode: str, dry_run: bool) -> (bool, str, str) {
+    let cmd = clone_cmd_preview(mode, src, dst);
+    if dry_run {
+        return (true, mode, cmd);
+    }
+    let res = process::output("cp", clone_args(mode, src, dst)) absolve |why| process::Output { code = -1, stdout = "", stderr = f"{why}" };
+    if res.code == 0 {
+        return (true, mode, cmd);
+    }
+    // Clean fallback if filesystem does not support clonefile/reflink.
+    if mode != CLONE_COPY {
+        let _ = process::run("rm", ["-rf", dst]) absolve |_| "";
+        let fb_cmd = clone_cmd_preview(CLONE_COPY, src, dst);
+        let fb = process::output("cp", clone_args(CLONE_COPY, src, dst)) absolve |why| process::Output { code = -1, stdout = "", stderr = f"{why}" };
+        if fb.code == 0 {
+            return (true, CLONE_COPY, fb_cmd);
+        }
+        return (false, CLONE_COPY, fb.stderr);
+    }
+    (false, mode, res.stderr)
+}
+
+// ── PID Liveness ──────────────────────────────────────────────────────────
+
+fn is_pid_alive(pid: int) -> bool {
+    if pid <= 0 { return false; }
+    let res = process::output("kill", ["-0", f"{pid}"]) absolve |_| process::Output { code = 1, stdout = "", stderr = "" };
+    res.code == 0
+}
+
+// ── Pool Config & Lease Serialization ─────────────────────────────────────
+
+// r[impl eject.cow-pool]
+fn pool_init(pool_root: str, slot_count: int, dry_run: bool) -> PoolConfig! {
+    if slot_count < MIN_SLOTS || slot_count > MAX_SLOTS {
+        raise t"CoW build pool slot_count must be {MIN_SLOTS}..{MAX_SLOTS}, got {slot_count}";
+    }
+    let mode = detect_clone_mode();
+    let cfg = PoolConfig {
+        schema = POOL_SCHEMA,
+        slot_count,
+        clone_mode = mode,
+        created_ms = time::now_ms(),
+    };
+    if dry_run {
+        return cfg;
+    }
+    fs::make_dir(pool_root)?;
+    for i in 0..slot_count {
+        fs::make_dir(slot_workspace_dir(pool_root, i))?;
+        fs::make_dir(slot_warm_target_dir(pool_root, i))?;
+    }
+    let d: {Value} = dict::new();
+    d["schema"] = Value::String(cfg.schema);
+    d["slot_count"] = Value::Number(cfg.slot_count.to_float());
+    d["clone_mode"] = Value::String(cfg.clone_mode);
+    d["created_ms"] = Value::Number(cfg.created_ms.to_float());
+    let text = parse::to_json(Value::Object(d))?;
+    let _ = write_atomic_str(pool_cfg_path(pool_root), text + "\n")?;
+    cfg
+}
+
+fn pool_load_config(pool_root: str) -> PoolConfig! {
+    let text = fs::read(pool_cfg_path(pool_root))?;
+    let v = parse::from_json(text)?;
+    if v.get("schema").str_or("") != POOL_SCHEMA {
+        raise t"invalid pool config schema";
+    }
+    let count = v.get("slot_count").int_or(0);
+    if count < MIN_SLOTS || count > MAX_SLOTS {
+        raise t"invalid pool slot_count: {count}";
+    }
+    PoolConfig {
+        schema = POOL_SCHEMA,
+        slot_count = count,
+        clone_mode = v.get("clone_mode").str_or(CLONE_COPY),
+        created_ms = v.get("created_ms").int_or(0),
+    }
+}
+
+fn lease_to_json(l: SlotLease) -> Value {
+    let d: {Value} = dict::new();
+    d["schema"] = Value::String(LEASE_SCHEMA);
+    d["slot_id"] = Value::Number(l.slot_id.to_float());
+    d["holder"] = Value::String(l.holder);
+    d["item_id"] = Value::String(l.item_id);
+    d["owner_pid"] = Value::Number(l.owner_pid.to_float());
+    d["acquired_ms"] = Value::Number(l.acquired_ms.to_float());
+    d["expires_ms"] = Value::Number(l.expires_ms.to_float());
+    Value::Object(d)
+}
+
+fn lease_load(pool_root: str, slot_id: int) -> SlotLease? {
+    let p = slot_lease_path(pool_root, slot_id);
+    if !fs::is_file(p) { return null; }
+    let ok = true;
+    let text = fs::read(p) absolve |_| { ok = false; "" };
+    if !ok { return null; }
+    let v = parse::from_json(text) absolve |_| { ok = false; Value::Null };
+    if !ok || v.get("schema").str_or("") != LEASE_SCHEMA { return null; }
+    SlotLease {
+        schema = LEASE_SCHEMA,
+        slot_id = v.get("slot_id").int_or(slot_id),
+        holder = v.get("holder").str_or(""),
+        item_id = v.get("item_id").str_or(""),
+        owner_pid = v.get("owner_pid").int_or(-1),
+        acquired_ms = v.get("acquired_ms").int_or(0),
+        expires_ms = v.get("expires_ms").int_or(0),
+    }
+}
+
+fn classify_lease_state(lease: SlotLease?, now_ms: int) -> str {
+    match lease {
+        null => "free",
+        l? => {
+            if l.expires_ms > 0 && now_ms >= l.expires_ms {
+                return "expired";
+            }
+            if !is_pid_alive(l.owner_pid) {
+                return "stale-pid";
+            }
+            "leased"
+        },
+    }
+}
+
+/// Inspect status of all slots in the CoW build pool.
+fn pool_status(pool_root: str, now_ms: int) -> [SlotStatus]! {
+    let cfg = pool_load_config(pool_root)?;
+    let out: [SlotStatus] = [];
+    for i in 0..cfg.slot_count {
+        let lease = lease_load(pool_root, i);
+        let st = classify_lease_state(lease, now_ms);
+        let holder = match lease { null => "", l? => l.holder };
+        let item_id = match lease { null => "", l? => l.item_id };
+        let owner_pid = match lease { null => 0, l? => l.owner_pid };
+        let wt = slot_warm_target_dir(pool_root, i);
+        out.push(SlotStatus {
+            slot_id = i,
+            state = st,
+            holder,
+            item_id,
+            owner_pid,
+            workspace_dir = slot_workspace_dir(pool_root, i),
+            warm_target_dir = wt,
+            warm_target_exists = fs::is_dir(wt),
+        });
+    }
+    out
+}
+
+/// Reap leases belonging to dead PIDs or past their expiration timestamp.
+fn pool_reap_stale(pool_root: str, now_ms: int) -> [int]! {
+    let statuses = pool_status(pool_root, now_ms)?;
+    let reaped: [int] = [];
+    for s in statuses {
+        if s.state == "stale-pid" || s.state == "expired" {
+            let _ = process::run("rm", ["-f", slot_lease_path(pool_root, s.slot_id)]) absolve |_| "";
+            let _ = process::run("rm", ["-rf", slot_lock_mkdir_path(pool_root, s.slot_id)]) absolve |_| "";
+            reaped.push(s.slot_id);
+        }
+    }
+    reaped
+}
+
+fn try_mkdir_lock(path: str) -> bool {
+    let res = process::output("mkdir", [path]) absolve |_| process::Output { code = 1, stdout = "", stderr = "" };
+    res.code == 0
+}
+
+/// Atomically acquire the first available slot (reaping dead/expired leases first).
+fn pool_acquire(
+    pool_root: str,
+    holder: str,
+    item_id: str,
+    owner_pid: int,
+    ttl_ms: int,
+    now_ms: int,
+    dry_run: bool,
+) -> AcquireResult! {
+    let cfg = pool_load_config(pool_root)?;
+    let reaped = if dry_run { [] } else { pool_reap_stale(pool_root, now_ms)? };
+    let statuses = pool_status(pool_root, now_ms)?;
+    for s in statuses {
+        if s.state == "free" || (dry_run && (s.state == "stale-pid" || s.state == "expired")) {
+            if dry_run {
+                return AcquireResult {
+                    ok = true,
+                    slot_id = s.slot_id,
+                    workspace_dir = s.workspace_dir,
+                    warm_target_dir = s.warm_target_dir,
+                    reaped_stale = reaped.len(),
+                    reason = "dry-run acquire",
+                };
+            }
+            let lock_dir = slot_lock_mkdir_path(pool_root, s.slot_id);
+            if !try_mkdir_lock(lock_dir) {
+                continue;
+            }
+            // Re-check lease inside lock to prevent races.
+            let current = lease_load(pool_root, s.slot_id);
+            if classify_lease_state(current, now_ms) != "free" {
+                let _ = process::run("rm", ["-rf", lock_dir]) absolve |_| "";
+                continue;
+            }
+            let lease = SlotLease {
+                schema = LEASE_SCHEMA,
+                slot_id = s.slot_id,
+                holder,
+                item_id,
+                owner_pid,
+                acquired_ms = now_ms,
+                expires_ms = now_ms + (if ttl_ms > 0 { ttl_ms } else { DEFAULT_TTL_MS }),
+            };
+            let text = parse::to_json(lease_to_json(lease))?;
+            let _ = write_atomic_str(slot_lease_path(pool_root, s.slot_id), text + "\n")?;
+            let _ = process::run("rm", ["-rf", lock_dir]) absolve |_| "";
+            return AcquireResult {
+                ok = true,
+                slot_id = s.slot_id,
+                workspace_dir = s.workspace_dir,
+                warm_target_dir = s.warm_target_dir,
+                reaped_stale = reaped.len(),
+                reason = "acquired",
+            };
+        }
+    }
+    AcquireResult {
+        ok = false,
+        slot_id = -1,
+        workspace_dir = "",
+        warm_target_dir = "",
+        reaped_stale = reaped.len(),
+        reason = f"all {cfg.slot_count} pool slots busy",
+    }
+}
+
+/// Release a slot lease. Rejects release if held by a different holder/PID.
+fn pool_release(pool_root: str, slot_id: int, holder: str, owner_pid: int) -> (bool, str)! {
+    let lease = lease_load(pool_root, slot_id);
+    match lease {
+        null => (false, f"slot {slot_id} is not leased"),
+        l? => {
+            if l.holder != holder || l.owner_pid != owner_pid {
+                return (false, f"slot {slot_id} owned by {l.holder} (pid {l.owner_pid}), not {holder} (pid {owner_pid})");
+            }
+            let _ = process::run("rm", ["-f", slot_lease_path(pool_root, slot_id)])?;
+            (true, f"released slot {slot_id}")
+        },
+    }
+}
+
+/// Reset a slot's workspace from `seed_dir` using CoW cloning while preserving
+/// `<slot>/warm-target` untouched. Refuses to reset an actively leased slot.
+fn pool_reset_slot(
+    pool_root: str,
+    slot_id: int,
+    seed_dir: str,
+    now_ms: int,
+    dry_run: bool,
+) -> ResetResult! {
+    let cfg = pool_load_config(pool_root)?;
+    if slot_id < 0 || slot_id >= cfg.slot_count {
+        raise t"slot_id {slot_id} out of range 0..{cfg.slot_count - 1}";
+    }
+    let state = classify_lease_state(lease_load(pool_root, slot_id), now_ms);
+    if state == "leased" {
+        return ResetResult {
+            ok = false,
+            slot_id,
+            clone_mode = cfg.clone_mode,
+            command = "",
+            warm_target_preserved = true,
+            dry_run,
+            reason = f"refused to reset actively leased slot {slot_id}",
+        };
+    }
+    if !fs::is_dir(seed_dir) {
+        return ResetResult {
+            ok = false,
+            slot_id,
+            clone_mode = cfg.clone_mode,
+            command = "",
+            warm_target_preserved = true,
+            dry_run,
+            reason = f"seed_dir does not exist: {seed_dir}",
+        };
+    }
+    let ws = slot_workspace_dir(pool_root, slot_id);
+    let wt = slot_warm_target_dir(pool_root, slot_id);
+    let wt_existed = fs::is_dir(wt);
+    let preview = clone_cmd_preview(cfg.clone_mode, seed_dir, ws);
+    if dry_run {
+        return ResetResult {
+            ok = true,
+            slot_id,
+            clone_mode = cfg.clone_mode,
+            command = preview,
+            warm_target_preserved = wt_existed,
+            dry_run = true,
+            reason = "dry-run reset",
+        };
+    }
+    let _ = process::run("rm", ["-rf", ws])?;
+    let (ok, actual_mode, detail) = clone_dir(seed_dir, ws, cfg.clone_mode, false);
+    if !ok {
+        return ResetResult {
+            ok = false,
+            slot_id,
+            clone_mode = actual_mode,
+            command = detail,
+            warm_target_preserved = fs::is_dir(wt),
+            dry_run = false,
+            reason = f"clone failed: {detail}",
+        };
+    }
+    // Guarantee warm-target directory still exists untouched.
+    if !fs::is_dir(wt) {
+        fs::make_dir(wt)?;
+    }
+    ResetResult {
+        ok = true,
+        slot_id,
+        clone_mode = actual_mode,
+        command = detail,
+        warm_target_preserved = fs::is_dir(wt),
+        dry_run = false,
+        reason = "reset complete",
+    }
+}
+
+// ── Inline Pure Checks ────────────────────────────────────────────────────
+
+check detect_clone_mode_for_os("Darwin") == CLONE_APFS
+check detect_clone_mode_for_os("Linux") == CLONE_REFLINK
+check detect_clone_mode_for_os("FreeBSD") == CLONE_COPY
+check clone_args(CLONE_APFS, "src", "dst") == ["-cR", "src", "dst"]
+check clone_args(CLONE_REFLINK, "src", "dst") == ["--reflink=auto", "-R", "src", "dst"]
+check clone_args(CLONE_COPY, "src", "dst") == ["-R", "src", "dst"]

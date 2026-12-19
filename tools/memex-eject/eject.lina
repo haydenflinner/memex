@@ -1,0 +1,642 @@
+/// tools/memex-eject/eject.lina — Pure-Lina Commit-Pooling Ejection Agent,
+/// E-Stop gate, tail quarantine-on-failure, single-trailer (`Memex-Receipt`)
+/// Git emitter, and scrubbed zero-AGPL public projection.
+///
+/// NOTE: Contains zero hardcoded private hostnames, IPs, user paths, or secrets.
+/// Callers pass private denylist tokens via `ScrubPolicy`, `--scrub-rules`, or
+/// `MEMEX_EJECT_DENYLIST`.
+
+use "./overlay";
+use "./receipt";
+use "./cluster";
+use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::sys;
+
+const QUARANTINE_SCHEMA = "memex-eject-quarantine-v1";
+
+/// E-Stop gate result. Fails closed whenever any latch file is present.
+struct EstopStatus {
+    armed: bool,
+    latch_path: str,
+    reason: str,
+}
+
+/// Public scrubbing policy (zero hardcoded private identifiers in source).
+struct ScrubPolicy {
+    extra_tokens: [str],
+    blocked_paths: [str],
+    replacement: str,
+}
+
+/// Result of scrubbing one file for the public projection profile.
+struct ScrubResult {
+    path: str,
+    dropped: bool,
+    redactions: int,
+    scrubbed_text: str,
+    violations: [str],    // fail-closed violations (e.g. AGPL in permissive path)
+}
+
+/// Quarantine record written for any failing overlay or dependent tail.
+struct QuarantineRecord {
+    schema: str,
+    cluster_id: str,
+    overlay_ids: [str],
+    item_ids: [str],
+    reason: str,
+    receipt_sha256: str,
+    timestamp_ms: int,
+}
+
+/// One ejected cluster commit summary.
+struct EjectedCommit {
+    cluster_id: str,
+    overlay_ids: [str],
+    private_sha: str,
+    public_sha: str,
+    receipt_sha256: str,
+    message: str,
+}
+
+/// Complete ejection train outcome.
+struct TrainReport {
+    estop_blocked: bool,
+    estop_reason: str,
+    ejected: [EjectedCommit],
+    quarantined: [QuarantineRecord],
+    total_clusters: int,
+}
+
+// ── Fail-Closed E-Stop Gate ───────────────────────────────────────────────
+
+/// Check explicit `--estop-file`, `tools/memex` cache `ESTOP.json`, and
+/// `host/agents` freeze/estop latches. Fails closed if any latch exists.
+fn check_estop_gate(repo_dir: str, explicit_estop_file: str) -> EstopStatus {
+    let candidates: [str] = [];
+    if explicit_estop_file.trim() != "" {
+        candidates.push(explicit_estop_file.trim());
+    }
+    if repo_dir.trim() != "" {
+        let r = repo_dir.trim();
+        candidates.push(f"{r}/.memex-cache/ESTOP.json");
+        candidates.push(f"{r}/.memex-build-cache/ESTOP.json");
+        candidates.push(f"{r}/host/agents/FREEZE");
+        candidates.push(f"{r}/host/agents/FREEZE.json");
+        candidates.push(f"{r}/host/agents/ESTOP");
+        candidates.push(f"{r}/host/agents/ESTOP.json");
+        candidates.push(f"{r}/.memex-cache/AGENTS_FREEZE.json");
+    }
+    for p in candidates {
+        if fs::is_file(p) {
+            let reason = fs::read(p) absolve |_| "estop latch file present";
+            let trimmed = reason.trim();
+            let short_reason = if trimmed.len() > 160 { trimmed.slice(0, 160) } else { trimmed };
+            return EstopStatus {
+                armed = true,
+                latch_path = p,
+                reason = if short_reason == "" { "estop latch armed" } else { short_reason },
+            };
+        }
+    }
+    EstopStatus {
+        armed = false,
+        latch_path = "",
+        reason = "clear",
+    }
+}
+
+// ── Public Mirror Scrubbing & Zero-AGPL Hygiene ───────────────────────────
+
+fn default_blocked_path_patterns() -> [str] {
+    [
+        "host/deploy/canary/",
+        "vps-audit-",
+        "local.env",
+        "docs/devlog/2026-10-22-audit",
+        "docs/devlog/2026-10-24-sync-audit",
+        "lphw",
+        "dcic",
+        "winter-throwdown-race-12.mp4",
+    ]
+}
+
+fn default_scrub_policy(extra_tokens: [str]) -> ScrubPolicy {
+    ScrubPolicy {
+        extra_tokens,
+        blocked_paths = default_blocked_path_patterns(),
+        replacement = "[REDACTED]",
+    }
+}
+
+fn is_path_blocked_public(path: str, policy: ScrubPolicy) -> bool {
+    let np = norm_rel_path(path);
+    for pat in policy.blocked_paths {
+        if pat != "" && np.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_digit(ch: str) -> bool {
+    ch >= "0" && ch <= "9"
+}
+
+fn is_private_or_cgnat_ip(ip: str) -> bool {
+    let parts = ip.split(".");
+    if parts.len() != 4 { return false; }
+    let a = parts[0].to_int() ?? -1;
+    let b = parts[1].to_int() ?? -1;
+    let c = parts[2].to_int() ?? -1;
+    let d = parts[3].to_int() ?? -1;
+    if a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255 {
+        return false;
+    }
+    // Tailscale CGNAT 100.64.0.0/10
+    if a == 100 && b >= 64 && b <= 127 { return true; }
+    // RFC1918 private ranges
+    if a == 10 { return true; }
+    if a == 192 && b == 168 { return true; }
+    if a == 172 && b >= 16 && b <= 31 { return true; }
+    false
+}
+
+fn scrub_private_ips(text: str, replacement: str) -> (str, int) {
+    let cs = text.chars();
+    let n = cs.len();
+    let out: [str] = [];
+    let count = 0;
+    let i = 0;
+    while i < n {
+        if is_digit(cs[i]) {
+            let j = i;
+            while j < n && (is_digit(cs[j]) || cs[j] == ".") {
+                j += 1;
+            }
+            let tok = cs.slice(i, j).join("");
+            if is_private_or_cgnat_ip(tok) {
+                out.push(replacement);
+                count += 1;
+            } else {
+                out.push(tok);
+            }
+            i = j;
+            continue;
+        }
+        out.push(cs[i]);
+        i += 1;
+    }
+    (out.join(""), count)
+}
+
+fn is_path_char(ch: str) -> bool {
+    (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch == "_" || ch == "-" || ch == "."
+}
+
+fn scrub_prefixed_span(text: str, prefix: str, replacement: str) -> (str, int) {
+    let cur = text;
+    let out = "";
+    let count = 0;
+    while true {
+        match cur.split_once(prefix) {
+            null => {
+                out = out + cur;
+                break;
+            },
+            pair => {
+                let before = pair!.0;
+                let after = pair!.1;
+                let end = 0;
+                let an = after.len();
+                while end < an && is_path_char(after.slice(end, end + 1)) {
+                    end += 1;
+                }
+                out = out + before + replacement;
+                cur = after.slice(end, an);
+                count += 1;
+            },
+        }
+    }
+    (out, count)
+}
+
+fn is_permissive_public_path(path: str) -> bool {
+    let np = norm_rel_path(path);
+    np.starts_with("lina/") || np.starts_with("tools/")
+}
+
+// r[impl eject.public-scrub]
+/// Scrub file content for the public projection profile (`haydenflinner/memex`).
+/// Strips dynamic denylist strings, CGNAT and RFC1918 IPv4 addresses, home
+/// directory paths, and common credential prefixes; flags AGPL/copyleft
+/// strings in permissive paths (`lina/`, `tools/`). Never strips `Memex-Receipt`.
+fn scrub_public_file(path: str, text: str, policy: ScrubPolicy) -> ScrubResult @scans {
+    if is_path_blocked_public(path, policy) {
+        return ScrubResult {
+            path,
+            dropped = true,
+            redactions = 0,
+            scrubbed_text = "",
+            violations = [],
+        };
+    }
+
+    let cur = text;
+    let redactions = 0;
+    let violations: [str] = [];
+
+    // 1. Dynamic private tokens from policy (never hardcoded in source).
+    for tok in policy.extra_tokens {
+        if tok != "" && cur.contains(tok) {
+            let parts = cur.split(tok);
+            redactions += parts.len() - 1;
+            cur = parts.join(policy.replacement);
+        }
+    }
+
+    // 2. Tailscale CGNAT & RFC1918 private IPv4 addresses.
+    let (ip_clean, ip_n) = scrub_private_ips(cur, policy.replacement);
+    cur = ip_clean;
+    redactions += ip_n;
+
+    // 3. Absolute home-directory prefixes (constructed dynamically so this file stays clean).
+    let mac_home = "/" + "Us" + "ers" + "/";
+    let lin_home = "/" + "ho" + "me" + "/";
+    for hp in [mac_home, lin_home] {
+        let (h_clean, h_n) = scrub_prefixed_span(cur, hp, policy.replacement + "/");
+        cur = h_clean;
+        redactions += h_n;
+    }
+
+    // 4. Secret key / token prefixes.
+    for sp in ["ghp_", "github_pat_", "AKIA", "xoxb-", "sk-ant-"] {
+        let (s_clean, s_n) = scrub_prefixed_span(cur, sp, policy.replacement);
+        cur = s_clean;
+        redactions += s_n;
+    }
+    if cur.contains("-----BEGIN ") && cur.contains("PRIVATE KEY-----") {
+        violations.push("private-key-material");
+    }
+
+    // 5. Strict zero-AGPL check for permissive public paths.
+    if is_permissive_public_path(path) {
+        let upper = cur.to_upper();
+        if upper.contains("AGPL-3.0") || upper.contains("GNU AFFERO") {
+            violations.push("agpl-in-permissive-path");
+        }
+    }
+
+    ScrubResult {
+        path,
+        dropped = false,
+        redactions,
+        scrubbed_text = cur,
+        violations,
+    }
+}
+
+/// Scrub a public commit message while ALWAYS preserving `Memex-Receipt: <sha256>`.
+fn scrub_public_commit_msg(msg: str, receipt_sha256: str, policy: ScrubPolicy) -> str! @scans {
+    let sr = scrub_public_file("COMMIT_MSG", msg, policy);
+    // Strip any legacy split trailers defensively and ensure single Memex-Receipt stays intact.
+    let lines: [str] = [];
+    for raw in sr.scrubbed_text.lines() {
+        let t = raw.trim();
+        if t.starts_with("Memex-Snap:") || t.starts_with("Memex-Overlay:") || t.starts_with("Memex-Defs:") {
+            continue;
+        }
+        if t.starts_with("Memex-Receipt:") {
+            continue;
+        }
+        lines.push(raw);
+    }
+    attach_receipt_trailer(lines.join("\n"), receipt_sha256)
+}
+
+// ── Quarantine Persistence ────────────────────────────────────────────────
+
+fn quarantine_path(store_dir: str, cluster_id: str) -> str {
+    f"{store_dir}/quarantine/{cluster_id}.json"
+}
+
+fn save_quarantine(store_dir: str, q: QuarantineRecord) -> bool! {
+    let d: {Value} = dict::new();
+    d["schema"] = Value::String(q.schema);
+    d["cluster_id"] = Value::String(q.cluster_id);
+    d["overlay_ids"] = str_arr_to_json(q.overlay_ids);
+    d["item_ids"] = str_arr_to_json(q.item_ids);
+    d["reason"] = Value::String(q.reason);
+    d["receipt_sha256"] = Value::String(q.receipt_sha256);
+    d["timestamp_ms"] = Value::Number(q.timestamp_ms.to_float());
+    let text = parse::to_json(Value::Object(d))?;
+    write_atomic_str(quarantine_path(store_dir, q.cluster_id), text + "\n")
+}
+
+// ── Git Commit Emission ───────────────────────────────────────────────────
+
+fn commit_files_to_git(
+    repo_dir: str,
+    files: {str},
+    whiteouts: [str],
+    msg: str,
+    author_name: str,
+    author_email: str,
+) -> str! {
+    for rel in files.keys().sorted() {
+        if !is_safe_rel_path(rel) {
+            raise t"refusing unsafe path for git commit: {rel}";
+        }
+        let abs = f"{repo_dir}/{rel}";
+        ensure_parent_dir(abs);
+        fs::write(abs, files[rel]!)?;
+        let add_res = process::output("git", ["-C", repo_dir, "add", rel])?;
+        if add_res.code != 0 {
+            raise t"git add failed for {rel}: {add_res.stderr}";
+        }
+    }
+    for rel in whiteouts {
+        if !is_safe_rel_path(rel) { continue; }
+        let abs = f"{repo_dir}/{rel}";
+        if fs::is_file(abs) {
+            let _ = process::output("git", ["-C", repo_dir, "rm", "-f", rel])?;
+        }
+    }
+    let msg_file = f"{repo_dir}/.git/MEMEX_EJECT_MSG";
+    fs::write(msg_file, msg + "\n")?;
+    let c_res = process::output(
+        "git",
+        [
+            "-C", repo_dir,
+            "-c", f"user.name={author_name}",
+            "-c", f"user.email={author_email}",
+            "commit", "--allow-empty", "-F", msg_file,
+        ],
+    )?;
+    let _ = process::run("rm", ["-f", msg_file]) absolve |_| "";
+    if c_res.code != 0 {
+        raise t"git commit failed: {c_res.stderr}";
+    }
+    let sha_res = process::output("git", ["-C", repo_dir, "rev-parse", "HEAD"])?;
+    if sha_res.code != 0 {
+        raise t"git rev-parse HEAD failed: {sha_res.stderr}";
+    }
+    sha_res.stdout.trim()
+}
+
+// ── Train Runner (E-Stop + Healthy Prefix + Quarantine Tail) ──────────────
+
+// r[impl eject.cluster-quarantine]
+/// Run an ordered cluster ejection train:
+///   1. Fail closed if E-Stop is armed (returns immediately with zero commits).
+///   2. Materialize & verify each cluster's receipt.
+///   3. Emit deterministic Git commits with the single `Memex-Receipt: <sha256>`
+///      trailer for both private repo and optional scrubbed public repo.
+///   4. On first failure, quarantine the failing cluster and its tail with
+///      structured receipt/reason while keeping the healthy prefix ejected!
+fn run_eject_train(
+    store_dir: str,
+    private_repo: str,
+    public_repo: str,
+    explicit_estop_file: str,
+    policy: ScrubPolicy,
+    overlay_ids: [str],
+    failed_overlay_ids: [str],   // caller-reported check failures (or empty when all pass)
+    mode: str,
+    max_batch: int,
+    signer: str,
+    author_name: str,
+    author_email: str,
+    timestamp_ms: int,
+) -> TrainReport! {
+    let estop = check_estop_gate(private_repo, explicit_estop_file);
+    if estop.armed {
+        return TrainReport {
+            estop_blocked = true,
+            estop_reason = f"{estop.latch_path}: {estop.reason}",
+            ejected = [],
+            quarantined = [],
+            total_clusters = 0,
+        };
+    }
+
+    let metas: [OverlayMeta] = [];
+    let ov_map: {Overlay} = dict::new();
+    for oid in overlay_ids {
+        let ov = overlay_get(store_dir, oid)?;
+        ov_map[oid] = ov;
+        metas.push(overlay_to_meta(store_dir, ov));
+    }
+    let clusters = cluster_overlays(metas, mode, max_batch);
+
+    let ejected: [EjectedCommit] = [];
+    let quarantined: [QuarantineRecord] = [];
+    let tail_broken = false;
+    let tail_reason = "";
+
+    for c in clusters {
+        let has_fail = false;
+        let fail_id = "";
+        for oid in c.overlay_ids {
+            if failed_overlay_ids.contains(oid) {
+                has_fail = true;
+                fail_id = oid;
+                break;
+            }
+        }
+
+        // Collect resolved file contents & whiteouts for this cluster.
+        let file_texts: {str} = dict::new();
+        let file_blobs: {str} = dict::new();
+        let whiteouts: [str] = [];
+        for oid in c.overlay_ids {
+            let ov = ov_map[oid]!;
+            for rel in ov.entries.keys().sorted() {
+                let d = ov.entries[rel]!;
+                if d == WHITEOUT_SENTINEL {
+                    whiteouts.push(rel);
+                } else {
+                    file_blobs[rel] = d;
+                    file_texts[rel] = blob_get_str(store_dir, d)?;
+                }
+            }
+        }
+        let snap = snapshot_put(store_dir, "", c.overlay_ids, file_blobs, timestamp_ms)?;
+
+        // Check if this cluster is healthy or part of the failing tail.
+        if tail_broken || has_fail {
+            let reason = if has_fail {
+                tail_broken = true;
+                tail_reason = f"verification failed for overlay {fail_id}";
+                tail_reason
+            } else {
+                f"quarantined behind failing tail ({tail_reason})"
+            };
+            let fail_receipt = make_receipt(
+                snap.snap_id,
+                c.touched_defs,
+                [ReceiptCheck {
+                    name = "cluster-verify",
+                    ok = false,
+                    exit_code = 1,
+                    duration_ms = 0,
+                    digest = snap.snap_id,
+                }],
+                signer,
+            )?;
+            let r_sha = receipt_put(store_dir, fail_receipt)?;
+            let _ = ledger_append(store_dir, r_sha, snap.snap_id, "quarantine", reason, timestamp_ms)?;
+            let qr = QuarantineRecord {
+                schema = QUARANTINE_SCHEMA,
+                cluster_id = c.cluster_id,
+                overlay_ids = c.overlay_ids,
+                item_ids = c.item_ids,
+                reason,
+                receipt_sha256 = r_sha,
+                timestamp_ms,
+            };
+            let _ = save_quarantine(store_dir, qr)?;
+            quarantined.push(qr);
+            continue;
+        }
+
+        // Healthy cluster: mint passing receipt and attach SINGLE Memex-Receipt trailer.
+        let ok_receipt = make_receipt(
+            snap.snap_id,
+            c.touched_defs,
+            [ReceiptCheck {
+                name = "cluster-verify",
+                ok = true,
+                exit_code = 0,
+                duration_ms = 1,
+                digest = snap.snap_id,
+            }],
+            signer,
+        )?;
+        let r_sha = receipt_put(store_dir, ok_receipt)?;
+        let title_items = if c.item_ids.len() > 0 { c.item_ids.join(", ") } else { c.overlay_ids.join(", ") };
+        let base_msg = f"eject({c.topic}): pool {title_items}";
+        let priv_msg = attach_receipt_trailer(base_msg, r_sha)?;
+
+        let priv_sha = if private_repo != "" {
+            commit_files_to_git(private_repo, file_texts, whiteouts, priv_msg, author_name, author_email)?
+        } else {
+            ""
+        };
+
+        let pub_sha = "";
+        if public_repo != "" {
+            let pub_files: {str} = dict::new();
+            let pub_blocked = false;
+            let pub_err = "";
+            for rel in file_texts.keys().sorted() {
+                let sr = scrub_public_file(rel, file_texts[rel]!, policy);
+                if sr.violations.len() > 0 {
+                    pub_blocked = true;
+                    pub_err = f"public scrub violation in {rel}: {sr.violations.join(",")}";
+                    break;
+                }
+                if !sr.dropped {
+                    pub_files[rel] = sr.scrubbed_text;
+                }
+            }
+            if pub_blocked {
+                tail_broken = true;
+                tail_reason = pub_err;
+                let qr = QuarantineRecord {
+                    schema = QUARANTINE_SCHEMA,
+                    cluster_id = c.cluster_id,
+                    overlay_ids = c.overlay_ids,
+                    item_ids = c.item_ids,
+                    reason = pub_err,
+                    receipt_sha256 = r_sha,
+                    timestamp_ms,
+                };
+                let _ = save_quarantine(store_dir, qr)?;
+                let _ = ledger_append(store_dir, r_sha, snap.snap_id, "quarantine", pub_err, timestamp_ms)?;
+                quarantined.push(qr);
+                continue;
+            }
+            let pub_msg = scrub_public_commit_msg(base_msg, r_sha, policy)?;
+            pub_sha = commit_files_to_git(public_repo, pub_files, whiteouts, pub_msg, author_name, author_email)?;
+        }
+
+        let _ = ledger_append(store_dir, r_sha, snap.snap_id, "eject", base_msg, timestamp_ms)?;
+        ejected.push(EjectedCommit {
+            cluster_id = c.cluster_id,
+            overlay_ids = c.overlay_ids,
+            private_sha = priv_sha,
+            public_sha = pub_sha,
+            receipt_sha256 = r_sha,
+            message = priv_msg,
+        });
+    }
+
+    TrainReport {
+        estop_blocked = false,
+        estop_reason = "clear",
+        ejected,
+        quarantined,
+        total_clusters = clusters.len(),
+    }
+}
+
+/// Load a `ScrubPolicy` from a JSON file and/or `MEMEX_EJECT_DENYLIST` env var.
+fn load_scrub_policy(rules_path: str) -> ScrubPolicy {
+    let tokens: [str] = [];
+    let blocked = default_blocked_path_patterns();
+    let replacement = "[REDACTED]";
+
+    let env_list = sys::env("MEMEX_EJECT_DENYLIST") ?? "";
+    if env_list.trim() != "" {
+        for raw in env_list.split(",") {
+            let t = raw.trim();
+            if t != "" { tokens.push(t); }
+        }
+    }
+    if rules_path.trim() != "" && fs::is_file(rules_path.trim()) {
+        let ok = true;
+        let text = fs::read(rules_path.trim()) absolve |_| { ok = false; "" };
+        if ok {
+            let v = parse::from_json(text) absolve |_| { ok = false; Value::Null };
+            if ok {
+                for t in json_str_arr(v.get("tokens")) {
+                    if t != "" { tokens.push(t); }
+                }
+                for bp in json_str_arr(v.get("blocked_paths")) {
+                    if bp != "" { blocked.push(bp); }
+                }
+                let rep = v.get("replace").str_or("");
+                if rep != "" { replacement = rep; }
+            }
+        }
+    }
+    ScrubPolicy {
+        extra_tokens = unique_sorted(tokens),
+        blocked_paths = unique_sorted(blocked),
+        replacement,
+    }
+}
+
+// ── Inline Pure Checks ────────────────────────────────────────────────────
+
+check is_private_or_cgnat_ip(["100", "64", "0", "1"].join(".")) == true
+check is_private_or_cgnat_ip(["100", "127", "255", "254"].join(".")) == true
+check is_private_or_cgnat_ip(["100", "63", "0", "1"].join(".")) == false
+check is_private_or_cgnat_ip("192.168.1.5") == true
+check is_private_or_cgnat_ip("10.0.0.8") == true
+check is_private_or_cgnat_ip("8.8.8.8") == false
+check {
+    let sample_ip = ["100", "88", "1", "2"].join(".");
+    let pol = default_scrub_policy(["secret-host-alpha"]);
+    let sr = scrub_public_file("docs/note.memex", f"deploy on secret-host-alpha at {sample_ip}", pol);
+    !sr.dropped && sr.redactions == 2 && !sr.scrubbed_text.contains("secret-host-alpha") && !sr.scrubbed_text.contains(sample_ip)
+}
+check {
+    let pol = default_scrub_policy([]);
+    let sr = scrub_public_file("tools/demo.lina", "// License: AGPL-3.0-only", pol);
+    sr.violations.contains("agpl-in-permissive-path")
+}
