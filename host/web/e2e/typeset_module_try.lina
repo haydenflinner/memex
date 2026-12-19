@@ -1,0 +1,228 @@
+/// ⚡/typeset-module: prose typesets from the standalone typeset module,
+/// so a page's first paragraph does not wait for the full literate-wasm
+/// module. The full module's wasm (host/wasm/pkg, not pkg-lite) is blocked
+/// at the network for the whole run; a prose card must still bake, and the
+/// typeset client must report that its own worker did it.
+///
+///   LIT_BASE=http://127.0.0.1:5173/ ../../tools/build-lock tools/lina run host/web/e2e/typeset_module_try.lina
+///
+/// Needs host/typeset-wasm/pkg (`npm run wasm:typeset`).
+// r[verify app.prose.typeset-module]
+use "drive";
+use "jsval_nz";
+use std::parse;
+use std::parse::Value;
+use std::regex;
+use std::sys;
+use std::time;
+
+/// What the block saw: the first module hash (the boot, lite module) and
+/// every full-module request it failed.
+struct Block {
+    lite: str,
+    blocked: [str],
+}
+
+impl Block {
+    /// js `JSON.stringify(st)`.
+    fn json(self) -> str {
+        let o = cdp_obj();
+        o["lite"] = if self.lite == "" { Value::Null } else { vstr(self.lite) };
+        o["blocked"] = Value::Array(self.blocked.map(|u| vstr(u)));
+        parse::to_json(Value::Object(o)) absolve |_| "?"
+    }
+
+    /// Answers every paused request queued so far (js: the
+    /// `Fetch.requestPaused` listener). The first hash seen passes, every
+    /// other one fails.
+    fn serve(self, d: Drive) @scans {
+        for ev in cdp_take_events(d.cdp) {
+            if ev.get("method").str_or("") == "Fetch.requestPaused" {
+                let params = ev.get("params");
+                let request_id = params.get("requestId").str_or("");
+                let url = params.get("request").get("url").str_or("");
+                let m = regex::captures("literate_wasm_bg-([^./]+)", url) absolve |_none| [];
+                let hash = if m.len() > 1 { m[1] } else { "" };
+                if self.lite == "" { self.lite = hash; }
+                let p = cdp_obj();
+                p["requestId"] = vstr(request_id);
+                if hash == self.lite {
+                    cdp_post(d.cdp, "Fetch.continueRequest", p) absolve |_| 0;
+                } else {
+                    self.blocked.push(url);
+                    p["errorReason"] = vstr("BlockedByClient");
+                    cdp_post(d.cdp, "Fetch.failRequest", p) absolve |_| 0;
+                }
+            }
+        }
+    }
+
+    /// `d.waitFor(expr)` that answers paused requests between polls (the
+    /// js listener answered them at once, while any wait ran). With
+    /// `fail_fast`, an uncaught exception that stood for 2 s aborts it (js
+    /// `boot`'s failFast).
+    fn wait(self, d: Drive, expr: str, timeout_ms: int, label: str, fail_fast: bool) -> Value! @scans {
+        let t0 = time::now_ms();
+        let exc_start = d.cdp.exceptions.len();
+        let probe = "(async () => { const v = await (" + expr + "); return v ? { ok: true, v } : { ok: false, v }; })()";
+        loop {
+            self.serve(d);
+            let r = d.eval_js_timeout(probe, 1000) absolve |_slow| Value::Null;
+            if r.get("ok").bool_or(false) { return r.get("v"); }
+            if fail_fast && d.cdp.exceptions.len() > exc_start && time::now_ms() - d.cdp.exception_at[exc_start] >= 2000 {
+                let first = d.cdp.exceptions[exc_start].split("\n").slice(0, 8).join("\n");
+                raise t"waitFor aborted ({label}): uncaught JS exception during boot:\n{first}";
+            }
+            if time::now_ms() - t0 >= timeout_ms {
+                raise t"waitFor timed out after {timeout_ms}ms: {label} — last value {js_of(r.get("v"))}";
+            }
+            cdp_pump(d.cdp, 50);
+        }
+    }
+
+    /// `d.boot(url)` with the block answering.
+    fn boot(self, d: Drive, url: str) -> ()! {
+        let target = url;
+        let paint = sys::env("LIT_PAINT") ?? "";
+        if paint != "" && !target.contains("paint=") {
+            target = target + (if target.contains("?") { "&" } else { "?" }) + "paint=" + paint;
+        }
+        d.open(target)?;
+        self.wait(d, "!!(window.__lit && __lit.cards !== undefined)", 240000, "app booted (__lit.cards)", true)?;
+        return;
+    }
+
+    /// `d.openPage(name)` with the block answering.
+    fn open_page(self, d: Drive, name: str) -> ()! {
+        self.serve(d);
+        d.eval_js("__lit.openPage(" + js_str(name) + ")")?;
+        let n = js_str(name);
+        let js = "(() => { const p = window.__lit?.doc?.name?.(); if (!(p === " + n + " || p?.endsWith('/' + " + n + "))) return false;"
+            + " if (!__lit.showCode) return true;"
+            + " return (__lit.cards ?? []).filter((c) => c.kind !== 'eye' && c.kind !== 'paper' && !c.hidden)"
+            + ".every((c) => document.querySelector('.card[data-card-id=\"' + c.id + '\"]')); })()";
+        self.wait(d, js, 30000, f"page {name} open, cards mounted", false)?;
+        return;
+    }
+
+    /// `sleep(ms)` that keeps answering.
+    fn sleep(self, d: Drive, ms: int) @scans {
+        let t0 = time::now_ms();
+        while time::now_ms() - t0 < ms {
+            self.serve(d);
+            cdp_pump(d.cdp, 50);
+        }
+        self.serve(d);
+    }
+
+    /// `eval` with the block answering first.
+    fn eval(self, d: Drive, expr: str) -> Value! {
+        self.serve(d);
+        let v = d.eval_js(expr)?;
+        self.serve(d);
+        v
+    }
+}
+
+/// Fail every request for the full literate-wasm module. In bundled dev it
+/// is `/assets/literate_wasm_bg-<hash>.wasm(.gz)`, the same prefix as the
+/// boot (lite) module with another hash. The lite module loads first at
+/// boot, so the first hash seen passes and every other one fails. The
+/// service worker is bypassed so these requests reach the interception.
+fn block_full_module(drv: Drive) -> Block! {
+    // Network.* events pile up between answers; keep them all so no paused
+    // request is dropped off the queue.
+    drv.cdp.events_cap = 1000000;
+    drv.send("Network.enable", cdp_obj())?;
+    let by = cdp_obj();
+    by["bypass"] = vbool(true);
+    drv.send("Network.setBypassServiceWorker", by)?;
+    let pat = cdp_obj();
+    pat["urlPattern"] = vstr("*literate_wasm_bg-*");
+    let fe = cdp_obj();
+    fe["patterns"] = Value::Array([Value::Object(pat)]);
+    drv.send("Fetch.enable", fe)?;
+    Block { lite: "", blocked: [] }
+}
+
+fn add_prose(text: str) -> str {
+    "(() => { const id = __lit.doc.addCard(120, 900, 420, 'prose', " + js_str(text) + ");"
+        + " __lit.doc.dirty(); __lit.syncCards(); __lit.kick(); return id; })()"
+}
+
+/// The id as JavaScript's `${id}` text.
+fn id_text(d: Drive, id: Value) -> str { js_apply_str(d, "(id) => String(id)", [id]) }
+
+fn main_run(d: Drive, t: Checks, base: str) -> ()! {
+    let st = block_full_module(d)?;
+    st.boot(d, base)?;
+    st.open_page(d, "zz-typeset-module")?;
+
+    let id = id_text(d, st.eval(d, add_prose("= Heading\n\nSome *bold* prose and $x^2 + 1$."))?);
+    st.wait(d, "!!__lit.proseBmp[\"" + id + "\"]", 60000, "prose bake landed", false)?;
+    let bake = st.eval(d, "(() => { const b = __lit.proseBmp[\"" + id + "\"]; return { svg: !!(b && b.svg), err: b && b.error }; })()")?;
+    t.expect("the prose card baked with the full module blocked", js_apply_ok(d, "(bake) => bake.svg && !bake.err", [bake]), js_of(bake));
+
+    let tc = st.eval(d, "(async () => { const m = await __lit.mod('typesetclient'); return { down: m.typesetClient.down }; })()")?;
+    t.expect("the standalone typeset worker baked it (not marked down)", js_apply_ok(d, "(tc) => tc.down === false", [tc]), js_of(tc));
+
+    st.serve(d);
+    t.expect("the boot (lite) module passed the block", st.lite != "", st.json());
+    print(f"  (full-module requests failed: {st.blocked.len()})");
+    return;
+}
+
+// Control: the same page with the typeset client switched off, so bakes go
+// to the eval worker as they did before ⚡/typeset-module. With the full
+// module blocked, the card must NOT bake: that shows the bake above came
+// from the standalone module. (Blocking the typeset module's URL does not
+// work as a control: Network.setBlockedURLs covers the page, and the
+// typeset worker fetches its own module.)
+fn control_run(d2: Drive, t: Checks, base: str) -> ()! {
+    let st2 = block_full_module(d2)?;
+    st2.boot(d2, base)?;
+    st2.open_page(d2, "zz-typeset-module-control")?;
+    st2.eval(d2, "(async () => { (await __lit.mod('typesetclient')).typesetClient.down = true; })()")?;
+    let id2 = id_text(d2, st2.eval(d2, add_prose("Control prose."))?);
+    st2.sleep(d2, 20000);
+    let b2 = st2.eval(d2, "(() => { const b = __lit.proseBmp[\"" + id2 + "\"]; return !!(b && b.svg && !b.error); })()")?;
+    t.expect("control: typeset worker off and the full module blocked, the card does not bake", js_of(b2) == "false", js_apply_str(d2, "(b) => String(b)", [b2]));
+    t.expect("control: the eval worker did ask for the full module, and it failed", st2.blocked.len() > 0, st2.json());
+    return;
+}
+
+// Fallback: the typeset client off (`?typeset=eval`) and nothing blocked.
+// Prose must still bake, in the eval worker, as it did before the split.
+// r[verify app.prose.typeset-module.fallback]
+fn fallback_run(d3: Drive, t: Checks, base: str) -> ()! {
+    d3.boot(base + "?typeset=eval", false, 240000)?;
+    d3.open_page("zz-typeset-module-fallback", 30000)?;
+    let id3 = id_text(d3, d3.eval_js(add_prose("Fallback prose, $a^2 + b^2$."))?);
+    d3.wait_for("!!__lit.proseBmp[\"" + id3 + "\"]", 120000, "fallback bake landed")?;
+    let b3 = d3.eval_js("(async () => { const b = __lit.proseBmp[\"" + id3 + "\"]; const m = await __lit.mod('typesetclient');"
+        + " return { svg: !!(b && b.svg), err: b && b.error, down: m.typesetClient.down }; })()")?;
+    t.expect("fallback: with the typeset worker off, the eval worker bakes the card", js_apply_ok(d3, "(b3) => b3.svg && !b3.err && b3.down === true", [b3]), js_of(b3));
+    return;
+}
+
+fn main() {
+    let t = Checks::new();
+    let base = e2e_base() absolve |e| { print(f"typeset_module_try: {e}"); sys::exit(2); };
+
+    let d = Drive::launch(DriveOpts::default()) absolve |e| { print(f"typeset_module_try: browser launch failed: {e}"); sys::exit(1); };
+    main_run(d, t, base) absolve |e| { t.expect("run", false, f"{e}"); };
+    d.close();
+
+    let d2 = Drive::launch(DriveOpts::default()) absolve |e| { print(f"typeset_module_try: browser launch failed: {e}"); sys::exit(1); };
+    control_run(d2, t, base) absolve |e| { t.expect("control run", false, f"{e}"); };
+    d2.close();
+
+    let d3 = Drive::launch(DriveOpts::default()) absolve |e| { print(f"typeset_module_try: browser launch failed: {e}"); sys::exit(1); };
+    fallback_run(d3, t, base) absolve |e| { t.expect("fallback run", false, f"{e}"); };
+    d3.close();
+
+    print(if t.ok { "typeset module: all ok" } else { "typeset module: FAILED" });
+    sys::exit(if t.ok { 0 } else { 1 });
+}
+
+main();

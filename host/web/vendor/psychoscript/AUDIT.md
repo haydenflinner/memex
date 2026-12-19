@@ -195,7 +195,7 @@ directory. Run the hanging probes one at a time with a kill timer.
 ## Residual risk
 
 - A card that allocates fast inside one call (L2, L3) can use a lot of
-  memory before the deadline. In `e2e/jscard_safety_try.js` the L2 probe
+  memory before the deadline. In `e2e/jscard_safety_try.lina` the L2 probe
   (`a[4294967294] = 1; a.fill(0)`) ran until the 2 s deadline
   terminated its worker, and the page stayed up. Chromium gives a worker
   its own heap, so a heap failure ends the worker, not the page; we did

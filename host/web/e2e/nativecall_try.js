@@ -17,7 +17,7 @@ const MEDIA_ARGS = [
     '--autoplay-policy=no-user-gesture-required',
     '--mute-audio',
     // Separate browser profiles otherwise see only mDNS-obfuscated
-    // host candidates they cannot resolve (rtc_try.js documents this).
+    // host candidates they cannot resolve (rtc_try.lina documents this).
     '--force-webrtc-ip-handling-policy=default',
 ];
 const [A, B] = await net.browsers(2, { args: MEDIA_ARGS });

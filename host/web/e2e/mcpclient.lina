@@ -1,0 +1,284 @@
+/// host/web/e2e/mcpclient.lina — a minimal MCP stdio client for the
+/// agent-bridge suites, which replaced the retired JavaScript client.
+///
+/// It spawns the Rust bridge `literate-agent-mcp` (host/agent-mcp) on a
+/// port, speaks JSON-RPC over the child's stdin and stdout, and keeps every
+/// notification the bridge sends (`resources/updated` ...) for a test to
+/// read. No Node.js process runs on the test side:
+///
+///     use "mcpclient";
+///
+///     let mcp = mcp_bridge(0)?;          // 0: a free port
+///     d.boot(base + f"?agent={mcp.port}", false, 240000)?;
+///     let st = mcp.call("memex_status", "{}")?;
+///     mcp.kill();
+///
+/// The bridge binary is built for this checkout first, so it is current
+/// (`cargo build -p literate-agent-mcp`, the path cargo reports).
+/// `LIT_AGENT_MCP_BIN` names a known-current binary instead.
+
+use "../../../tools/lib/bridge" as bridge;
+use std::Path;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+
+/// The bridge binary: `LIT_AGENT_MCP_BIN`, else the executable a cargo
+/// build of `literate-agent-mcp` in `host/` reports.
+fn mcp_bridge_bin() -> str! {
+    let pinned = sys::env("LIT_AGENT_MCP_BIN") ?? "";
+    if pinned != "" { return pinned; }
+    let host = Path::here().parent()!.parent()!;
+    let out = process::run("cargo", ["build", "--quiet", "--message-format=json-render-diagnostics", "-p", "literate-agent-mcp"], null,
+        SpawnOpts::new().cwd(host).stdin("ignore").stderr("inherit"))?;
+    let bin = "";
+    for line in out.split("\n") {
+        if !line.starts_with("{") { continue; }
+        let m = parse::from_json(line) absolve |_| Value::Null;
+        if m.get("reason").str_or("") == "compiler-artifact" && m.get("target").get("name").str_or("") == "literate-agent-mcp" {
+            let exe = m.get("executable").str_or("");
+            if exe != "" { bin = exe; }
+        }
+    }
+    if bin == "" { raise t"cargo built no literate-agent-mcp executable"; }
+    bin
+}
+
+/// One running bridge and its JSON-RPC session.
+struct Mcp {
+    proc: Child,
+    /// The port the bridge bound (from its `[agent-mcp] :N bound` line).
+    port: int,
+    next_id: int,
+    /// Answers by request id, as JSON text keys.
+    replies: {Value},
+    /// Every notification the bridge sent, oldest first.
+    notes: [Value],
+    /// The bridge's stderr so far.
+    err: str,
+    exited: bool,
+}
+
+/// Spawns the bridge on `port` (0 for a free one) and waits up to 60 s for
+/// it to bind. It raises when this instance became a stdio proxy to another
+/// checkout's bridge on a fixed port: that bridge would answer for a
+/// different app. The suites drive a throwaway profile, so the bridge serves
+/// without keycards (`--dev-no-auth`).
+fn mcp_bridge(port: int) -> Mcp! {
+    let bin = mcp_bridge_bin()?;
+    let child = process::spawn(bin, ["--port", f"{port}", "--dev-no-auth"], SpawnOpts::new().stdin("pipe").stdout("pipe").stderr("pipe"))?;
+    let m = Mcp { proc: child, port: 0, next_id: 0, replies: {:}, notes: [], err: "", exited: false };
+    let deadline = time::now_ms() + 60000;
+    while m.port == 0 {
+        if time::now_ms() >= deadline {
+            m.kill();
+            raise t"agent bridge did not bind in 60000 ms:\n{m.err}";
+        }
+        m.pump(100);
+        if m.port != 0 { break; }
+        if m.err.contains("already served") {
+            m.kill();
+            raise t"agent bridge port {port} is held by another bridge:\n{m.err}";
+        }
+        if m.exited { raise t"agent bridge exited before it bound:\n{m.err}"; }
+    }
+    m
+}
+
+impl Mcp {
+    /// Reads whatever the bridge says in the next `ms` milliseconds:
+    /// answers go to `replies`, notifications to `notes`, stderr is echoed.
+    fn pump(self, ms: int) @scans {
+        for ev in process::poll_events([self.proc], ms) {
+            match ev {
+                ProcEvent::Stdout { id: _, line } => {
+                    if line.trim() == "" { continue; }
+                    let msg = parse::from_json(line) absolve |_| Value::Null;
+                    let id = msg.get("id");
+                    if id != Value::Null {
+                        self.replies[parse::to_json(id) absolve |_| "?"] = msg;
+                    } else if msg.get("method").str_or("") != "" {
+                        self.notes.push(msg);
+                    }
+                },
+                ProcEvent::Stderr { id: _, line } => {
+                    sys::eprint(line);
+                    self.err = self.err + line + "\n";
+                    if self.port == 0 {
+                        let c = regex::captures("\\[agent-mcp\\] :(\\d+) bound", self.err) absolve |_| [];
+                        if c.len() >= 2 { self.port = c[1].to_int() ?? 0; }
+                    }
+                },
+                ProcEvent::Exited { id: _, code: _, signal: _ } => { self.exited = true; },
+                _ => {},
+            }
+        }
+    }
+
+    /// One JSON-RPC request; `params_json` is a JSON object ("" for none). Returns the
+    /// whole answer (`{ result }` or `{ error }`); raises after `ms`.
+    fn rpc(self, method: str, params_json: str, ms: int) -> Value! @scans {
+        let n = self.send(method, params_json)?;
+        self.await_reply(n, method, ms)
+    }
+
+    /// Writes one JSON-RPC request and returns its id without waiting, so
+    /// a suite can act in the browser (answer a prompt, say) before the
+    /// answer comes. `await_reply` reads the answer.
+    fn send(self, method: str, params_json: str) -> int! {
+        self.next_id += 1;
+        let n = self.next_id;
+        // "" sends no params at all, as the js did for `rpc(method)`
+        let params = if params_json == "" { "" } else { ",\"params\":" + params_json };
+        self.proc.write_stdin("{\"jsonrpc\":\"2.0\",\"id\":" + f"{n}" + ",\"method\":" + parse::to_json(Value::String(method))? + params + "}\n")?;
+        n
+    }
+
+    /// The answer to request `n` (from `send`); raises after `ms`.
+    fn await_reply(self, n: int, method: str, ms: int) -> Value! @scans {
+        let key = parse::to_json(Value::Number(n.to_float())) absolve |_| "?";
+        let alt = f"{n}";
+        let deadline = time::now_ms() + ms;
+        loop {
+            for k in [alt, key] {
+                if self.replies[k] != null {
+                    let r = self.replies[k]!;
+                    self.replies.remove(k);
+                    return r;
+                }
+            }
+            if self.exited { raise t"{method}: the agent bridge exited:\n{self.err}"; }
+            if time::now_ms() >= deadline { raise t"{method} timed out"; }
+            self.pump(50);
+        }
+    }
+
+    /// A tool call: its JSON result (`{ error }` when it failed), or, for an
+    /// image result, `{ content, meta }` with the text part parsed as `meta`.
+    fn call(self, name: str, args_json: str) -> Value! @scans {
+        self.call_within(name, args_json, 60000)
+    }
+
+    fn call_within(self, name: str, args_json: str, ms: int) -> Value! @scans {
+        let n = self.call_start(name, args_json)?;
+        self.call_finish(n, name, ms)
+    }
+
+    /// Sends a tool call and returns its request id without waiting.
+    fn call_start(self, name: str, args_json: str) -> int! {
+        self.send("tools/call", "{\"name\":" + parse::to_json(Value::String(name))? + ",\"arguments\":" + args_json + "}")
+    }
+
+    /// The result of the tool call `n` (from `call_start`), shaped as `call` shapes it.
+    fn call_finish(self, n: int, name: str, ms: int) -> Value! @scans {
+        let r = self.await_reply(n, "tools/call " + name, ms)?;
+        let err = r.get("error");
+        if err != Value::Null {
+            return parse::from_json("{\"error\":" + parse::to_json(err.get("message"))? + "}")?;
+        }
+        let c = r.get("result").get("content").as_array() ?? [];
+        if c.any(|x| x.get("type").str_or("") == "image") {
+            let texts = c.filter(|x| x.get("type").str_or("") == "text");
+            let meta_text = if texts.len() > 0 { texts[0].get("text").str_or("{}") } else { "{}" };
+            return parse::from_json("{\"content\":" + parse::to_json(Value::Array(c))? + ",\"meta\":" + meta_text + "}")?;
+        }
+        if c.len() == 0 { raise t"{name}: an empty tool result"; }
+        parse::from_json(c[0].get("text").str_or(""))
+    }
+
+    /// Waits until a notification that `pred` holds for arrives (js `note`).
+    fn wait_note(self, pred: (Value) -> bool, ms: int) -> Value! @scans {
+        let t0 = time::now_ms();
+        loop {
+            for n in self.notes {
+                if pred(n) { return n; }
+            }
+            if time::now_ms() - t0 > ms { raise t"no matching notification"; }
+            self.pump(100);
+        }
+    }
+
+    /// Stops the bridge. Never raises.
+    fn kill(self) {
+        self.proc.kill() absolve |_gone| {};
+    }
+}
+
+/// The js agent suites' `results`: one `ok name` or `FAIL name — detail`
+/// line per check, printed together at the end.
+struct ResultLines { all: [str] }
+
+impl ResultLines {
+    fn new() -> ResultLines { ResultLines { all: [] } }
+
+    fn ok(self, name: str, cond: bool, detail: str) {
+        self.all.push(if cond { f"ok {name}" } else { f"FAIL {name} — {detail}" });
+    }
+
+    fn failed(self) -> bool { self.all.any(|l| l.starts_with("FAIL")) }
+
+    /// Prints every line, then exits 1 when one failed, else prints
+    /// `all green` and exits 0.
+    fn finish(self) {
+        for line in self.all { print(line); }
+        if self.failed() { sys::exit(1); }
+        print("all green");
+        sys::exit(0);
+    }
+}
+
+/// `v` as JSON text, at most `n` characters ("?" when it does not encode).
+fn mcp_js(v: Value, n: int) -> str {
+    let s = parse::to_json(v) absolve |_| "?";
+    s.slice(0, s.len().min(n))
+}
+
+/// Runs `cmd args…` in `cwd` ("" for here) and returns what it printed on
+/// stdout once it exits 0 (js `execFileSync` with a `timeout`). Its stderr
+/// is echoed. It raises when it exits otherwise or outlives `ms` (then it
+/// is killed). The agent suites use it for helper tools that talk to the
+/// bridge (`tools/memex-herald`, `tools/witness.lina`).
+fn run_within(cmd: str, args: [str], cwd: str, ms: int) -> str! @scans {
+    let opts = SpawnOpts::new().stdin("ignore").stdout("pipe").stderr("pipe");
+    let child = process::spawn(cmd, args, if cwd == "" { opts } else { opts.cwd(cwd) })?;
+    let out: [str] = [];
+    let exit_code = -1;
+    let done = false;
+    let deadline = time::now_ms() + ms;
+    while !done {
+        let left = deadline - time::now_ms();
+        if left <= 0 {
+            child.kill() absolve |_gone| {};
+            raise t"{cmd} timed out after {ms} ms";
+        }
+        for ev in process::poll_events([child], left.min(1000)) {
+            match ev {
+                ProcEvent::Stdout { id: _, line } => { out.push(line); },
+                ProcEvent::Stderr { id: _, line } => { sys::eprint(line); },
+                ProcEvent::Exited { id: _, code, signal: _ } => {
+                    exit_code = code ?? -1;
+                    done = true;
+                },
+                _ => {},
+            }
+        }
+    }
+    if exit_code != 0 { raise t"{cmd} exited {exit_code}"; }
+    out.join("\n")
+}
+
+/// One op on the bridge's own HTTP endpoint (`POST /agent/issue`), as a
+/// CLI writer sends it: `ms` is the op's own time limit. Returns the op's
+/// `result`; raises `op: error` when it fails.
+fn mcp_issue(port: int, op: str, args_json: str, ms: int) -> Value! {
+    let (_st, resp) = bridge::issue_within(port, "{\"op\":" + parse::to_json(Value::String(op))? + ",\"args\":" + args_json + f",\"ms\":{ms}}}", ms + 10000)?;
+    let j = parse::from_json(resp)?;
+    if j.get("ok") != Value::Bool(true) { raise t"{op}: {j.get("error").str_or("")}"; }
+    j.get("result")
+}

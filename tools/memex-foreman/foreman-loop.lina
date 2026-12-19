@@ -1,0 +1,526 @@
+/// tools/memex-foreman/foreman-loop.lina — the bridge between the foreman
+/// page and the foreman (`tools/memex foreman-loop`).
+///
+/// It watches the `foreman` page on the local thin bridge. A card that does
+/// not begin with ◆ (foreman speech) or ⟡ (loop telemetry) is the person's
+/// voice. A message is mailed only after QUIET seconds with no change,
+/// because a person who types makes a stream, not a series of messages.
+///
+/// The loop is a durable action (spec chapter "Durable action"):
+///
+/// - Intent first. When the loop hears a change, it appends a `heard` record
+///   with the text to the intent log (`intents.jsonl`) before it marks the
+///   card's hash as known. Before it mails, it appends a `mail` record with
+///   the key, the subject and the body.
+/// - Keys from identity. A mail's key is a UUIDv5 of the (card, text hash,
+///   heard seq) triples it carries. Orca takes it as `--retry-request`, so a
+///   resend of the same mail replays the first result. The status card's
+///   `insert_once` key is the page name and a generation number, never the
+///   clock.
+/// - Recovery reads commitments. At start the loop folds the intent log:
+///   every `mail` with no `mailed` is sent again with its key, and every
+///   `heard` that no mail covers goes back into the queue.
+///
+/// State files, all in FOREMAN_HOME (default ~/.nina/foreman):
+///   intents.jsonl  the intent log, append-only, the source of truth
+///   state.json     a cache: the watch cursor and the known card hashes
+///   journal.jsonl  the old loop's telemetry; read once to migrate
+///
+///   foreman-loop.lina           run forever
+///   foreman-loop.lina status    print what the intent log commits the loop to
+///
+/// Replaces `tools/foreman-loop/foreman_loop.py`; the log and state formats
+/// are unchanged, so either loop takes over the other's files.
+
+use "./foreman-core" as fc;
+use "../lib/pyjson" as pj;
+use std::http;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+use std::fs;
+
+// § clock and crash points
+
+/// The local wall clock as `HH:MM:SS`, as `time.strftime("%H:%M:%S")`.
+fn clock_hms() -> str {
+    (process::run("date", ["+%H:%M:%S"]) absolve |_| { "??:??:??" }).trim()
+}
+
+fn crash(c: fc::Cfg, point: str) {
+    if c.crash_at == point {
+        print(f"foreman-loop: test crash at {point}");
+        sys::exit(137);
+    }
+}
+
+// § the bridge and Orca
+
+struct Conn { c: fc::Cfg, tok: str }
+
+fn http_call(cn: Conn, path: str, body: pj::J?, timeout_ms: int) -> pj::J! @scans {
+    let url = f"http://127.0.0.1:{cn.c.port}{path}";
+    let headers = [f"x-nina-bridge-token: {cn.tok}"];
+    let (status, text) = if body == null {
+        http::get(url, headers, timeout_ms)?
+    } else {
+        http::post(url, pj::dumps(body!, false, true), headers + ["content-type: application/json"], timeout_ms)?
+    };
+    if status < 200 || status >= 300 { raise f"HTTP Error {status}"; }
+    pj::parse(text)?
+}
+
+fn issue(cn: Conn, op: str, args: pj::J) -> pj::J! @scans {
+    http_call(cn, "/agent/issue", pj::jobj([pj::kv("op", pj::jstr(op)), pj::kv("args", args)]), 10000)?
+}
+
+fn ok(r: pj::J) -> bool {
+    if pj::truthy(pj::get(r, "ok") ?? pj::jnull()) { return true; }
+    let res = pj::get(r, "result") ?? pj::jnull();
+    pj::is_obj(res) && pj::truthy(pj::get(res, "ok") ?? pj::jnull())
+}
+
+fn result(r: pj::J) -> pj::J {
+    let res = pj::get(r, "result") ?? r;
+    if pj::is_obj(res) { res } else { pj::jobj([]) }
+}
+
+/// The first truthy value of `a`, `b`: Python's `a or b`.
+fn either(a: pj::J?, b: pj::J?) -> pj::J? {
+    if a != null && pj::truthy(a!) { return a; }
+    b
+}
+
+/// The page's cards, id to text, in page order; `null` when refused.
+fn read_cards(cn: Conn) -> {str}?! @scans {
+    let r = issue(cn, "readpage", pj::jobj([pj::kv("page", pj::jstr(cn.c.page))]))?;
+    if !ok(r) { return null; }
+    let res = result(r);
+    let inner = pj::get(res, "result") ?? pj::jobj([]);
+    let cards = either(pj::get(res, "cards"), pj::get(inner, "cards")) ?? pj::jarr([]);
+    let out: {str} = {:};
+    for c in pj::items(cards) {
+        let cid = either(pj::get(c, "id"), pj::get(c, "card"));
+        let text = either(pj::get(c, "text"), pj::get(c, "md"));
+        if cid != null && pj::truthy(cid!) {
+            out[pj::as_str(cid!) ?? ""] = if text == null { "" } else { pj::as_str(text!) ?? "" };
+        }
+    }
+    out
+}
+
+/// The outcome of one Orca send: a message id, or an error.
+struct Sent { mid: str?, err: str? }
+
+fn first_nonempty(a: str, b: str) -> str { if a != "" { a } else { b } }
+
+/// One Orca send with the intent's key. A timeout or a missing receipt is
+/// not an outcome: the intent stays open and is sent again with the same key.
+fn send_mail(c: fc::Cfg, rec: pj::J) -> Sent @scans {
+    let args = ["orchestration", "send", "--to", c.target, "--subject", pj::str_at(rec, "subject") ?? "",
+                "--body", pj::str_at(rec, "body") ?? "", "--retry-request", pj::str_at(rec, "key") ?? "", "--json"];
+    let spawn_err = "";
+    let spawned: Child = process::spawn(c.orca, args, SpawnOpts::new().stdout("pipe").stderr("pipe")) absolve |e| {
+        spawn_err = f"{e}";
+        Child { id = -1 }
+    };
+    if spawn_err != "" { return Sent { mid = null, err = f"orca: {spawn_err}" }; }
+    let child = spawned;
+    let out: [str] = [];
+    let errs: [str] = [];
+    let code: int? = null;
+    let exited = false;
+    let deadline = fc::now_s() + 60.0;
+    while !exited {
+        if fc::now_s() > deadline {
+            child.kill("SIGKILL") absolve |_| {};
+            return Sent { mid = null, err = "orca: timed out after 60 seconds" };
+        }
+        for ev in process::poll_events([child], 200) {
+            match ev {
+                ProcEvent::Stdout { id: _id, line } => out.push(line),
+                ProcEvent::Stderr { id: _id, line } => errs.push(line),
+                ProcEvent::Exited { id: _id, code: cd, signal: _sig } => {
+                    code = cd ?? -1;
+                    exited = true;
+                },
+                _ => {},
+            }
+        }
+    }
+    for ev in process::poll_events([child], 0) {
+        match ev {
+            ProcEvent::Stdout { id: _id, line } => out.push(line),
+            ProcEvent::Stderr { id: _id, line } => errs.push(line),
+            _ => {},
+        }
+    }
+    let rc = code ?? -1;
+    let receipt = pj::parse(first_nonempty(out.join("\n"), errs.join("\n"))) absolve |_| { pj::jnull() };
+    if !pj::is_obj(receipt) { return Sent { mid = null, err = f"orca exit {rc}, no JSON receipt" }; }
+    let said_no = pj::get(receipt, "ok") == pj::jbool(false);
+    if rc != 0 || said_no {
+        let err = pj::get(receipt, "error") ?? pj::jnull();
+        let codev = if pj::is_obj(err) { pj::get(err, "code") ?? pj::jnull() } else { err };
+        let name = if pj::truthy(codev) { pj::as_str(codev) ?? pj::dumps(codev, false, false) } else { "send_failed" };
+        return Sent { mid = null, err = f"orca {name}" };
+    }
+    let res = either(pj::get(receipt, "result"), pj::jobj([])) ?? pj::jobj([]);
+    let msg = either(pj::get(res, "message"), pj::jobj([])) ?? pj::jobj([]);
+    let relay = either(pj::get(res, "relay"), pj::jobj([])) ?? pj::jobj([]);
+    let mid = either(either(pj::get(res, "messageId"), pj::get(msg, "id")), pj::get(relay, "messageId"));
+    if mid == null || !pj::truthy(mid!) { return Sent { mid = null, err = "orca accepted no identifiable message" }; }
+    Sent { mid = pj::as_str(mid!) ?? pj::dumps(mid!, false, false), err = null }
+}
+
+// § state cache
+
+/// `state.json`: the watch cursor, the known card hashes, the last
+/// heartbeat. `raw` keeps any other key the file held (the old loop's
+/// `status_card`) so a save writes it back.
+struct State { raw: pj::J, after: int, cards: {str}, last_hb: float, saved: str }
+
+fn load_state(c: fc::Cfg) -> State {
+    let text = fs::read(fc::state_path(c)) absolve |_| { "{}" };
+    let raw = pj::parse(text) absolve |_| { pj::jobj([]) };
+    if !pj::is_obj(raw) { raw = pj::jobj([]); }
+    let cards: {str} = {:};
+    for p in pj::members(pj::get(raw, "cards") ?? pj::jobj([])) { cards[p.k] = pj::as_str(p.v) ?? ""; }
+    State {
+        raw,
+        after = pj::int_at(raw, "after") ?? 0,
+        cards,
+        last_hb = pj::num_at(raw, "last_hb") ?? 0.0,
+        saved = "",
+    }
+}
+
+fn last_hb_j(v: float) -> pj::J { if v == v.floor() && v.abs() < 1.0e15 { pj::jint(v.to_int()) } else { pj::jnum(v) } }
+
+/// Writes the cache through a temp file and a rename, so a crash leaves
+/// the old file or the new one. An unchanged cache is not rewritten.
+fn save_state(c: fc::Cfg, st: State) @scans {
+    let cards = pj::jobj(st.cards.keys().map(|k| pj::kv(k, pj::jstr(st.cards[k] ?? ""))));
+    let j = pj::with(pj::with(pj::with(st.raw, "after", pj::jint(st.after)), "cards", cards), "last_hb", last_hb_j(st.last_hb));
+    let text = pj::dumps(j, false, true);
+    if text == st.saved { return; }
+    let path = fc::state_path(c);
+    let tmp = path + ".tmp";
+    let wrote = true;
+    fs::write(tmp, text) absolve |_| { wrote = false; };
+    if !wrote { return; }
+    let moved = process::run("mv", ["-f", tmp, path]) absolve |_| { "FAILED" };
+    if moved == "FAILED" { return; }
+    st.raw = j;
+    st.saved = text;
+}
+
+// § the loop
+
+/// A heard card waiting for QUIET seconds of silence.
+struct Pend { text: str, t: float, seq: int }
+
+struct Loop {
+    c: fc::Cfg,
+    log: fc::IntentLog,
+    st: State,
+    pending: {Pend},
+    open_mail: [pj::J],
+    status_card: str?,
+    gen: int,
+    next_retry: float,
+    migrated: bool,
+}
+
+fn new_loop(c: fc::Cfg) -> Loop {
+    fs::make_dir(c.home) absolve |_exists| {};
+    let log = fc::open_log(fc::intents_path(c));
+    let st = load_state(c);
+    let f = fc::fold(log.records);
+    // The log wins over the cache: a hash heard but not yet saved in
+    // state.json is still known, so it is not heard twice.
+    for (card, h) in f.known { st.cards[card] = h; }
+    let pending: {Pend} = {:};
+    for (card, r) in f.pending {
+        pending[card] = Pend { text = pj::str_at(r, "text") ?? "", t = pj::num_at(r, "t") ?? 0.0, seq = pj::int_at(r, "seq") ?? 0 };
+    }
+    Loop {
+        c, log, st, pending,
+        open_mail = f.open_mail,
+        status_card = f.status,
+        gen = f.gen,
+        next_retry = 0.0,
+        migrated = log.records.any(|r| pj::str_at(r, "k") == "migrated"),
+    }
+}
+
+fn is_telemetry(text: str) -> bool { text.starts_with("◆") || text.starts_with("⟡") }
+
+// r[impl durable.intent.first]
+/// Intent first: the heard record is durable before the hash is known.
+fn hear(lp: Loop, cid: str, text: str) @scans {
+    let h = fc::text_hash(text);
+    let rec = fc::append(lp.log, "heard", [pj::kv("card", pj::jstr(cid)), pj::kv("hash", pj::jstr(h)), pj::kv("text", pj::jstr(text))]);
+    crash(lp.c, "after-heard");
+    lp.st.cards[cid] = h;
+    lp.pending[cid] = Pend { text, t = fc::now_s(), seq = pj::int_at(rec, "seq") ?? 0 };
+}
+
+/// Adopts the old loop's state once: its status card, and any card it
+/// heard and lost before mailing.
+fn migrate(lp: Loop, cards: {str}) {
+    if lp.migrated { return; }
+    let legacy = pj::str_at(lp.st.raw, "status_card");
+    if lp.status_card == null && legacy != null && legacy! != "" {
+        lp.status_card = legacy;
+        fc::append(lp.log, "status", [pj::kv("key", pj::jstr("legacy")), pj::kv("id", pj::jstr(legacy!))]);
+    }
+    let lost = fc::old_journal_pending(fc::old_journal_path(lp.c));
+    for prefix in lost {
+        for (cid, text) in cards {
+            if cid.starts_with(prefix) && text.trim() != "" && !(cid in lp.pending) && !is_telemetry(text) {
+                hear(lp, cid, text);
+            }
+        }
+    }
+    fc::append(lp.log, "migrated", [pj::kv("lost", pj::jstrs(lost))]);
+    lp.migrated = true;
+}
+
+fn scan(lp: Loop, cards: {str}) @scans {
+    for (cid, text) in cards {
+        let h = fc::text_hash(text);
+        if is_telemetry(text) {
+            lp.st.cards[cid] = h;
+            continue;
+        }
+        if lp.st.cards[cid] != h {
+            if text.trim() != "" {
+                hear(lp, cid, text);
+            } else {
+                lp.st.cards[cid] = h;
+            }
+        }
+    }
+}
+
+// r[impl durable.recover.order]
+// r[impl durable.intent.outcome]
+/// Turns quiet speech into one mail intent, then sends open mails oldest
+/// first. A new mail waits while an older one is open.
+fn flush(lp: Loop, now: float) -> str? @scans {
+    let ready: [(int, str, str)] = [];
+    for (cid, p) in lp.pending {
+        if now - p.t >= lp.c.quiet { ready.push((p.seq, cid, p.text)); }
+    }
+    ready = ready.sorted();
+    if ready.len() > 0 && lp.open_mail.len() == 0 {
+        let parts = ready.map(|r| fc::Part { card = r.1, hash = fc::text_hash(r.2), seq = r.0 });
+        let body = f"[via the foreman page, heard {clock_hms()}]\n\n" + ready.map(|r| r.2).join("\n\n---\n\n");
+        let rec = fc::append(lp.log, "mail", [
+            pj::kv("key", pj::jstr(fc::mail_key(parts))),
+            pj::kv("parts", pj::jarr(parts.map(|p| fc::part_j(p)))),
+            pj::kv("subject", pj::jstr(fc::SUBJECT)),
+            pj::kv("body", pj::jstr(body)),
+        ]);
+        for r in ready { lp.pending.remove(r.1); }
+        lp.open_mail.push(rec);
+        lp.next_retry = 0.0;
+    }
+    let sent: str? = null;
+    while lp.open_mail.len() > 0 && now >= lp.next_retry {
+        let rec = lp.open_mail[0];
+        crash(lp.c, "before-mail");
+        let res = send_mail(lp.c, rec);
+        crash(lp.c, "after-mail");
+        let key = pj::str_at(rec, "key") ?? "";
+        if res.mid != null {
+            fc::append(lp.log, "mailed", [pj::kv("key", pj::jstr(key)), pj::kv("message_id", pj::jstr(res.mid!))]);
+            lp.open_mail = lp.open_mail[1..];
+            sent = f"mailed ok {clock_hms()}";
+        } else {
+            let err = res.err ?? "send_failed";
+            fc::append(lp.log, "mail-failed", [pj::kv("key", pj::jstr(key)), pj::kv("error", pj::jstr(err))]);
+            lp.next_retry = now + lp.c.retry;
+            sent = f"mail FAILED ({err}); retry in {lp.c.retry.to_int()} s";
+            break;
+        }
+    }
+    sent
+}
+
+/// Rewrites the one telemetry card. Its insert_once key is the page and a
+/// generation, so a restart finds the same card. A card that a person
+/// deleted is retired and the next generation replaces it.
+fn update_status(lp: Loop, cn: Conn, note: str) -> bool @scans {
+    let text = f"⟡ loop status: heartbeat {clock_hms()}\n\n{note}\n\nintent log: {lp.log.seq} records";
+    for _ in 0..2 {
+        if lp.status_card != null {
+            let card = lp.status_card!;
+            let r = issue(cn, "write", pj::jobj([pj::kv("page", pj::jstr(lp.c.page)), pj::kv("card", pj::jstr(card)), pj::kv("text", pj::jstr(text))])) absolve |_| { pj::jnull() };
+            if pj::is_null(r) { return false; }
+            if ok(r) { return true; }
+            // A refusal that is not "gone" keeps the card.
+            if !pj::dumps(r, false, true).contains("no card") { return false; }
+            fc::append(lp.log, "status-retired", [pj::kv("id", pj::jstr(card))]);
+            lp.status_card = null;
+            lp.gen += 1;
+        }
+        let key = fc::status_key(lp.c.page, lp.gen);
+        let r = issue(cn, "insert_once", pj::jobj([
+            pj::kv("idempotency_key", pj::jstr(key)), pj::kv("page", pj::jstr(lp.c.page)),
+            pj::kv("kind", pj::jstr("md")), pj::kv("text", pj::jstr(text)),
+        ])) absolve |_| { pj::jnull() };
+        if pj::is_null(r) { return false; }
+        let cidv = pj::get(result(r), "id");
+        if cidv == null || !pj::truthy(cidv!) { return false; }
+        let cid = pj::as_str(cidv!) ?? "";
+        fc::append(lp.log, "status", [pj::kv("key", pj::jstr(key)), pj::kv("id", pj::jstr(cid))]);
+        lp.status_card = cid;
+        if !pj::truthy(pj::get(result(r), "replayed") ?? pj::jnull()) { return true; }
+    }
+    false
+}
+
+/// The events of a watch answer, in any of the shapes the bridge has used.
+fn watch_events(ev: pj::J) -> [pj::J] {
+    if pj::is_arr(ev) { return pj::items(ev); }
+    let events = pj::get(ev, "events") ?? (pj::get(ev, "result") ?? pj::jarr([]));
+    if pj::is_obj(events) { events = pj::get(events, "events") ?? pj::jarr([]); }
+    pj::items(events)
+}
+
+/// The variables a switch-over must give the next loop: Orca keeps its
+/// `--retry-request` receipts per caller, so the next loop needs the same
+/// Orca identity. Written to `env.json` at start, mode 600; `switchover.lina`
+/// reads it, because macOS does not show another process's environment.
+fn write_identity(c: fc::Cfg) {
+    let vars: [pj::KV] = [];
+    let all = sys::envs();
+    for k in all.keys().sorted() {
+        if k.starts_with("ORCA_") || k.starts_with("FOREMAN_") || k == "PWD" || k == "PATH" {
+            vars.push(pj::kv(k, pj::jstr(all[k] ?? "")));
+        }
+    }
+    let path = c.home + "/env.json";
+    let text = pj::dumps_indent(pj::jobj([pj::kv("pid", pj::jint(sys::pid())), pj::kv("env", pj::jobj(vars))]), 1) + "\n";
+    fs::write(path, text) absolve |e| { print(f"foreman-loop: cannot write {path}: {e}"); };
+    process::run("chmod", ["600", path]) absolve |_gone| { "" };
+}
+
+fn run(lp: Loop) @scans {
+    let tok = (fs::read(lp.c.token_file) absolve |e| {
+        print(f"foreman-loop: cannot read the bridge token: {e}");
+        sys::exit(1);
+        ""
+    }).trim();
+    let cn = Conn { c = lp.c, tok };
+    write_identity(lp.c);
+    let st = lp.st;
+    if st.after == 0 {
+        let init = http_call(cn, "/agent/watch?after=0&ms=500", null, 10000) absolve |e| {
+            print(f"cursor init failed: {e}");
+            pj::jnull()
+        };
+        if !pj::is_null(init) {
+            let cur = if pj::is_obj(init) { pj::int_at(init, "cursor") ?? 0 } else { 0 };
+            let evs = if pj::is_obj(init) { pj::items(pj::get(init, "events") ?? pj::jarr([])) } else { [] };
+            let top = cur;
+            for e in evs { top = top.max(pj::int_at(e, "n") ?? 0); }
+            st.after = top;
+            if lp.log.records.len() == 0 {
+                // A first run seeds the known cards, so the page's existing
+                // content is not mailed as new speech.
+                let seed = read_cards(cn) absolve |_| { null };
+                if seed != null {
+                    for (cid, text) in seed! {
+                        if !(cid in st.cards) { st.cards[cid] = fc::text_hash(text); }
+                    }
+                }
+            }
+            save_state(lp.c, st);
+            print(f"foreman-loop: first run, cursor initialised to {st.after}");
+        }
+    }
+    fc::append(lp.log, "start", [pj::kv("cursor", pj::jint(st.after)), pj::kv("open_mail", pj::jint(lp.open_mail.len())), pj::kv("pending", pj::jint(lp.pending.len()))]);
+    print(f"foreman-loop: watching {lp.c.page} on :{lp.c.port}, cursor {st.after}, recovered {lp.open_mail.len()} open mail(s) and {lp.pending.len()} pending card(s)");
+    // Changes made while the loop was down are heard now.
+    let cards = read_cards(cn) absolve |e| {
+        print(f"readpage error: {e}");
+        null
+    };
+    if cards != null {
+        migrate(lp, cards!);
+        scan(lp, cards!);
+        save_state(lp.c, st);
+    }
+    let wait_s = lp.c.watch_ms.to_float() / 1000.0 + 10.0;
+    while true {
+        let ev = http_call(cn, f"/agent/watch?after={st.after}&ms={lp.c.watch_ms}", null, (wait_s * 1000.0).to_int()) absolve |e| {
+            print(f"watch error: {e}");
+            pj::jnull()
+        };
+        let failed = pj::is_null(ev);
+        let touched = false;
+        let maxn = st.after;
+        for e in watch_events(ev) {
+            maxn = maxn.max(pj::int_at(e, "n") ?? 0);
+            let txt = pj::dumps(e, false, true);
+            if txt.contains(lp.c.roster) || txt.contains(lp.c.local) { touched = true; }
+        }
+        let now = fc::now_s();
+        if touched {
+            let fresh = read_cards(cn) absolve |e| {
+                print(f"readpage error: {e}");
+                null
+            };
+            if fresh != null { scan(lp, fresh!); }
+        }
+        // The cursor moves only after the heard records are durable.
+        if maxn > st.after { st.after = maxn; }
+        save_state(lp.c, st);
+        let note = flush(lp, now);
+        if note != null {
+            update_status(lp, cn, note!);
+        } else if now - st.last_hb >= lp.c.heartbeat {
+            st.last_hb = now;
+            let extra = if lp.pending.len() > 0 { f" · composing ({lp.pending.len()})" } else { "" };
+            if lp.open_mail.len() > 0 { extra = extra + f" · {lp.open_mail.len()} mail(s) waiting"; }
+            update_status(lp, cn, f"listening{extra}");
+            save_state(lp.c, st);
+        }
+        if failed { time::sleep_ms(3000); }
+        time::sleep_ms((lp.c.tick * 1000.0).to_int());
+    }
+}
+
+/// `status`: what the intent log commits the loop to, as JSON.
+fn print_status(c: fc::Cfg) {
+    let f = fc::fold(fc::open_log(fc::intents_path(c)).records);
+    let status = if f.status == null { pj::jnull() } else { pj::jstr(f.status!) };
+    print(pj::dumps_indent(pj::jobj([
+        pj::kv("open_mail", pj::jstrs(f.open_mail.map(|r| pj::str_at(r, "key") ?? ""))),
+        pj::kv("pending", pj::jstrs(f.pending.keys().sorted())),
+        pj::kv("status_card", status),
+        pj::kv("status_gen", pj::jint(f.gen)),
+    ]), 1));
+}
+
+fn main() {
+    let args = sys::args();
+    let c = fc::load_cfg();
+    if args.len() > 0 && args[0] == "status" {
+        print_status(c);
+        return;
+    }
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        print("usage: foreman-loop.lina [status]   (settings come from FOREMAN_* variables)");
+        return;
+    }
+    run(new_loop(c));
+}
+
+main();

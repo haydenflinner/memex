@@ -1,0 +1,628 @@
+// Large-file transfer measurement, end to end: two browser profiles of
+// one person, a real dev keeper, incompressible files, byte hashes and
+// process memory. This is a measurement harness, not a pass/fail UI test.
+//
+//   tools/lina run host/web/e2e/bigfile_try.lina -- --sizes=100 [--out=FILE] [--timeout=240000]
+//
+// The memory sampler reads the process trees every 500 ms while the
+// harness waits on the page (a long wait or eval runs as a page job the
+// harness polls), and at each phase boundary.
+// r[verify blob.parts]
+
+use "drive";
+use "livenet";
+use "jsval";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+use std::sys;
+use std::time;
+
+/// `--name=value` from the command line, else `dflt`.
+fn arg(argv: [str], name: str, dflt: str) -> str {
+    let pre = f"--{name}=";
+    for a in argv {
+        if a.starts_with(pre) { return a.slice(pre.len(), a.len()); }
+    }
+    dflt
+}
+
+check arg(["--sizes=10,20", "--out=a=b"], "out", "x") == "a=b"
+check arg([], "sizes", "100") == "100"
+
+/// `n` rounded to `places` decimals (js `+n.toFixed(places)`).
+fn fixed(n: float, places: int) -> float {
+    let scale = 10.0.pow(places.to_float());
+    (n * scale).round() / scale
+}
+
+check fixed(12.345, 2) == 12.35
+check fixed(3.0, 1) == 3.0
+
+fn obj() -> {Value} { cdp_obj() }
+
+/// The system temp folder, without a trailing slash (js `os.tmpdir()`).
+fn tmp_dir() -> str {
+    let t = sys::env("TMPDIR") ?? "/tmp";
+    if t.len() > 1 && t.ends_with("/") { t.slice(0, t.len() - 1) } else { t }
+}
+
+// ── files ───────────────────────────────────────────────────────────
+
+/// SHA-256 of the file at `path` as hex, streamed by the system tool so a
+/// large file never sits in this process.
+fn file_sha256(path: str) -> str! {
+    let out = process::run("sha256sum", [path], null, null) absolve |_none| "";
+    if out == "" { out = process::run("shasum", ["-a", "256", path], null, null)?; }
+    let hex = out.trim().split(" ")[0];
+    if !(regex::is_match("^[0-9a-f]{64}$", hex) absolve |_bad| false) { raise t"no sha256 for {path}: {out}"; }
+    return hex;
+}
+
+/// Writes `mib` MiB of incompressible bytes to `path`; returns its size
+/// and SHA-256.
+fn make_noise(path: str, mib: int) -> Value! {
+    process::run("dd", ["if=/dev/urandom", f"of={path}", "bs=1048576", f"count={mib}"], null, null)?;
+    let o = obj();
+    o["bytes"] = vnum(mib * 1024 * 1024);
+    o["sha256"] = vstr(file_sha256(path)?);
+    return Value::Object(o);
+}
+
+// ── process memory ──────────────────────────────────────────────────
+
+/// `ps` rows as `[pid, ppid, rss KiB]`.
+fn ps_rows() -> [[int]] {
+    let out = process::run("ps", ["-axo", "pid=,ppid=,rss="], null, null) absolve |_none| "";
+    let rows: [[int]] = [];
+    for l in out.trim().split("\n") {
+        let cols = (regex::split("\\s+", l.trim()) absolve |_bad| []).map(|c| c.to_int() ?? -1);
+        if cols.len() >= 3 { rows.push(cols); }
+    }
+    rows
+}
+
+/// `pid` and every process under it.
+fn tree_pids(pid: int, rows: [[int]]) -> [int] {
+    let out: [int] = [];
+    if !rows.any(|r| r[0] == pid) { return out; }
+    let todo = [pid];
+    while todo.len() > 0 {
+        let p = todo.pop()!;
+        out.push(p);
+        for r in rows { if r[1] == p && r[0] != p { todo.push(r[0]); } }
+    }
+    out
+}
+
+check tree_pids(1, [[1, 0, 5], [2, 1, 5], [3, 2, 5], [4, 9, 5]]).sorted() == [1, 2, 3]
+check tree_pids(7, [[1, 0, 5]]).len() == 0
+
+/// Summed RSS of the process tree under `pid`.
+fn rss_tree(pid: int) -> Value {
+    let rows = ps_rows();
+    let pids = tree_pids(pid, rows);
+    let total = 0;
+    for r in rows { if pids.contains(r[0]) { total += r[2] * 1024; } }
+    let o = obj();
+    o["bytes"] = vnum(total);
+    o["procs"] = vnum(pids.len());
+    Value::Object(o)
+}
+
+/// macOS physical footprint of a process tree. RSS summed over a browser
+/// tree double-counts shared framework pages; footprint is the kernel's
+/// honest per-process dirty/swapped accounting. Kept alongside RSS because
+/// footprint itself is expensive and is sampled only at phase boundaries.
+fn footprint_tree(pid: int, n: int) -> Value {
+    let pids = tree_pids(pid, ps_rows());
+    let o = obj();
+    if pids.len() == 0 {
+        o["bytes"] = vnum(0);
+        o["procs"] = vnum(0);
+        return Value::Object(o);
+    }
+    let out = f"{tmp_dir()}/bigfile-foot-{sys::pid()}-{n}.json";
+    let args = ["-j", out, "-f", "bytes"];
+    for p in pids { args.push(f"{p}"); }
+    let ok = true;
+    process::run("footprint", args, null, null) absolve |_none| { ok = false; "" };
+    let j = if ok { parse::from_json(fs::read(out) absolve |_none| "") absolve |_bad| Value::Null } else { Value::Null };
+    fs::remove(out) absolve |_gone| {};
+    let procs = j.get("processes").as_array();
+    if procs == null {
+        o["bytes"] = Value::Null;
+        o["procs"] = vnum(pids.len());
+        return Value::Object(o);
+    }
+    let total = 0.0;
+    for p in procs! { total += p.get("footprint").float_or(0.0); }
+    o["bytes"] = Value::Number(total);
+    o["procs"] = vnum(procs!.len());
+    Value::Object(o)
+}
+
+/// RSS of the named process trees every 500 ms while on, and each one's
+/// peak.
+struct Sampler {
+    names: [str],
+    pids: [int],
+    rows: [Value],
+    peak: {Value},
+    on: bool,
+    last: int,
+}
+
+impl Sampler {
+    fn new(names: [str], pids: [int]) -> Sampler {
+        let s = Sampler { names, pids, rows: [], peak: obj(), on: true, last: 0 };
+        s.tick();
+        s
+    }
+
+    fn tick(self) {
+        if !self.on { return; }
+        self.last = time::now_ms();
+        let row = obj();
+        row["at"] = vnum(self.last);
+        for i in 0..self.names.len() {
+            if self.pids[i] <= 0 { continue; }
+            let m = rss_tree(self.pids[i]);
+            row[self.names[i]] = m;
+            let was = if self.peak.contains_key(self.names[i]) { self.peak[self.names[i]]!.float_or(0.0) } else { 0.0 };
+            let now = m.get("bytes").float_or(0.0);
+            self.peak[self.names[i]] = Value::Number(if now > was { now } else { was });
+        }
+        self.rows.push(Value::Object(row));
+    }
+
+    /// A tick when 500 ms passed since the last.
+    fn due(self) { if time::now_ms() - self.last >= 500 { self.tick(); } }
+
+    fn add(self, name: str, pid: int) {
+        self.names.push(name);
+        self.pids.push(pid);
+        self.tick();
+    }
+
+    fn snapshot(self) -> Value {
+        let o = obj();
+        o["rows"] = Value::Array(self.rows);
+        o["peak"] = Value::Object(self.peak);
+        Value::Object(o)
+    }
+
+    fn stop(self) -> Value {
+        if self.on {
+            self.tick();
+            self.on = false;
+        }
+        self.snapshot()
+    }
+}
+
+/// Browser-internal memory at one instant. RSS is the honest outer
+/// measurement; this separates the JS heap, the wasm linear memories the
+/// app exposes, and its budgeted payload caches. `wasmHeaps` is the app's
+/// own e2e hook; wasm memory never shrinks, which is itself evidence.
+fn browser_probe(d: Drive) -> Value {
+    let err = "";
+    let v = d.eval_js_timeout("""(async () => ({
+            jsUsed: globalThis.performance?.memory?.usedJSHeapSize ?? null,
+            jsTotal: globalThis.performance?.memory?.totalJSHeapSize ?? null,
+            jsLimit: globalThis.performance?.memory?.jsHeapSizeLimit ?? null,
+            wasm: await __lit.wasmHeaps(),
+            residency: __lit.residency(),
+        }))()""", 15000) absolve |e| { err = f"{e}"; Value::Null };
+    if err == "" { return v; }
+    let o = obj();
+    o["error"] = vstr(err);
+    Value::Object(o)
+}
+
+/// Memory of A (when not null), B (when not null) and the keeper.
+struct Probe {
+    foot_n: int,
+}
+
+impl Probe {
+    fn point(self, a: Drive?, b: Drive?, keeper_pid: int) -> Value {
+        let rss = obj();
+        let foot = obj();
+        let probe = obj();
+        rss["A"] = Value::Null;
+        rss["B"] = Value::Null;
+        foot["A"] = Value::Null;
+        foot["B"] = Value::Null;
+        probe["A"] = Value::Null;
+        probe["B"] = Value::Null;
+        if a != null {
+            probe["A"] = browser_probe(a!);
+            rss["A"] = rss_tree(a!.cdp.pid);
+            self.foot_n += 1;
+            foot["A"] = footprint_tree(a!.cdp.pid, self.foot_n);
+        }
+        if b != null {
+            probe["B"] = browser_probe(b!);
+            rss["B"] = rss_tree(b!.cdp.pid);
+            self.foot_n += 1;
+            foot["B"] = footprint_tree(b!.cdp.pid, self.foot_n);
+        }
+        rss["keeper"] = rss_tree(keeper_pid);
+        self.foot_n += 1;
+        foot["keeper"] = footprint_tree(keeper_pid, self.foot_n);
+        let o = obj();
+        o["rss"] = Value::Object(rss);
+        o["footprint"] = Value::Object(foot);
+        o["probe"] = Value::Object(probe);
+        Value::Object(o)
+    }
+}
+
+// ── waiting while sampling ──────────────────────────────────────────
+
+/// Waits until `expr` is truthy and returns its value, sampling memory
+/// between reads (js `waitFor`).
+fn wait_ticking(d: Drive, mon: Sampler, expr: str, timeout_ms: int, label: str) -> Value! @scans {
+    let t0 = time::now_ms();
+    let probe = "(async () => { const v = await (" + expr + "); return v ? { ok: true, v } : { ok: false, v }; })()";
+    let last = Value::Null;
+    loop {
+        let left = timeout_ms - (time::now_ms() - t0);
+        let r = d.eval_js_timeout(probe, if left < 1000 { 1000 } else if left > 30000 { 30000 } else { left }) absolve |_busy| Value::Null;
+        if r.get("ok").bool_or(false) { return r.get("v"); }
+        if r.as_dict() != null { last = r.get("v"); }
+        mon.due();
+        if time::now_ms() - t0 >= timeout_ms {
+            raise t"waitFor timed out after {timeout_ms}ms: {label} — last value {head(json_of(last), 200)}";
+        }
+        d.sleep(250);
+    }
+}
+
+/// Runs the promise `expr` as a page job and polls it, sampling memory,
+/// until it settles; returns its value or raises its error.
+fn eval_ticking(d: Drive, mon: Sampler, expr: str, timeout_ms: int) -> Value! @scans {
+    d.eval_js("(() => { const job = window.__bigfileJob = { done: false }; Promise.resolve().then(() => (" + expr + ")).then((v) => { job.v = v; job.done = true; }, (e) => { job.err = String(e?.message ?? e); job.done = true; }); return 0; })()")?;
+    let t0 = time::now_ms();
+    loop {
+        let job = d.eval_js_timeout("window.__bigfileJob", 30000) absolve |_busy| Value::Null;
+        if job.get("done").bool_or(false) {
+            let err = job.get("err").str_or("");
+            if err != "" { raise t"{err}"; }
+            return job.get("v");
+        }
+        mon.due();
+        if time::now_ms() - t0 >= timeout_ms { raise t"page job timed out after {timeout_ms}ms"; }
+        d.sleep(250);
+    }
+}
+
+/// The streamed body at `url` read in the page, hashed with the bundled
+/// noble SHA-256: byte count, chunk count, largest chunk and digest.
+fn stream_hash_js(url: str) -> str {
+    """(async () => {
+        const mod = await import('/e2e-fixtures/noble-sha256-bundle.mjs');
+        const h = mod.sha256.create();
+        const r = await fetch(""" + js_str(url) + """);
+        if (!r.ok && r.status !== 206) throw new Error('stream fetch status ' + r.status);
+        const rd = r.body.getReader();
+        let n = 0, chunks = 0, largest = 0;
+        for (;;) {
+            const q = await rd.read();
+            if (q.done) break;
+            n += q.value.byteLength; chunks++; largest = Math.max(largest, q.value.byteLength);
+            h.update(q.value);
+            if ((chunks & 31) === 0) await new Promise((res) => setTimeout(res, 0));
+        }
+        return { bytes: n, chunks, largest, sha256: [...h.digest()].map((x) => x.toString(16).padStart(2, '0')).join('') };
+    })()"""
+}
+
+// ── the run ─────────────────────────────────────────────────────────
+
+/// One run's state, written to the results file after each phase.
+struct Run {
+    out_path: str,
+    timeout_ms: int,
+    rec: {Value},
+    started: bool,
+    fatal: str,
+    mon: Sampler,
+    probe: Probe,
+    browsers: [Drive],
+    a: Drive?,
+    b: Drive?,
+}
+
+impl Run {
+    fn phase(self, p: str) { self.rec["phase"] = vstr(p); }
+
+    fn results(self) -> Value { Value::Array(if self.started { [Value::Object(self.rec)] } else { [] }) }
+
+    fn write(self, peak_only: bool) {
+        let o = obj();
+        o["results"] = self.results();
+        if peak_only {
+            o["peak"] = self.mon.snapshot().get("peak");
+        } else {
+            o["fatal"] = if self.fatal != "" { vstr(self.fatal) } else { Value::Null };
+            o["memory"] = self.mon.stop();
+        }
+        fs::write(self.out_path, parse::to_json(Value::Object(o)) absolve |_bad| "{}") absolve |e| print(f"cannot write {self.out_path}: {e}");
+    }
+
+    fn booted(self, url: str, label: str) -> Drive! {
+        let d = Drive::launch(DriveOpts::default())?;
+        self.browsers.push(d);
+        d.boot(url, false, 120000)?;
+        wait_ticking(d, self.mon, "__lit.network().connected", 120000, f"{label} host linked")?;
+        return d;
+    }
+}
+
+fn transfer(r: Run, n: Net, url: str, mib: int, file: str) -> ()! @scans {
+    let rec = r.rec;
+    let size = mib * 1024 * 1024;
+    let keeper_pid = n.keeper.proc.pid();
+    let a = r.a!;
+    r.phase("open-page-A");
+    let page = rec["page"]!.str_or("");
+    a.eval_js_timeout(f"__lit.openPage({js_str(page)})", 120000)?;
+    a.wait_for_page(page, 30000)?;
+    rec["memoryBefore"] = r.probe.point(a, null, keeper_pid);
+    r.phase("attach-input");
+    let t0 = time::now_ms();
+    // The picker input exists only inside the photo panel (the toolbar
+    // camera button opens it); there is no bare input in the editing
+    // chrome. Open the real affordance, then drive the real file input
+    // through CDP. Both buttons get a real pointer press, so a covered
+    // button fails here. The photo tool sits in the tools pop: open it
+    // the way a reader does, then press photo.
+    a.wait_for_el_vis("button[title^=\"tools — the active tool\"]", 30000)?;
+    a.click("button[title^=\"tools — the active tool\"]")?;
+    a.wait_for_el_vis("button[title^=\"photo\"]", 10000)?;
+    a.click("button[title^=\"photo\"]")?;
+    let input_sel = ".campanel input[type=file][accept=\"image/*,video/*\"]";
+    a.wait_for_el(input_sel, 10000)?;
+    r.phase("store-media");
+    let root = (a.send("DOM.getDocument", obj())?).get("root").get("nodeId");
+    let q = obj();
+    q["nodeId"] = root;
+    q["selector"] = vstr(input_sel);
+    let node = (a.send("DOM.querySelector", q)?).get("nodeId");
+    if node.int_or(0) == 0 { raise t"photo/video input not found"; }
+    let f = obj();
+    f["nodeId"] = node;
+    f["files"] = Value::Array([vstr(file)]);
+    a.send("DOM.setFileInputFiles", f)?;
+    let file_name = file.split("/")[file.split("/").len() - 1];
+    let card_cond = "__lit.doc.cards().find((c) => c.kind === 'video' && c.text.startsWith(" + js_str(file_name) + " + '\\n'))?.text";
+    let text = (wait_ticking(a, r.mon, card_cond, if r.timeout_ms < 90000 { r.timeout_ms } else { 90000 }, "video card stored")?).str_or("");
+    rec["attachMs"] = vnum(time::now_ms() - t0);
+    rec["cardTextBytes"] = vnum(text.len());
+    let m = regex::captures("video\\s+(\\S+)\\s+stream:([0-9a-f]{64})", text) absolve |_none| [];
+    if m.len() < 3 { raise t"not a streamed video payload: {head(text, 160)}"; }
+    rec["mime"] = vstr(m[1]);
+    rec["streamManifest"] = vstr(m[2]);
+    let manifest = m[2];
+    if m[1] != "video/mp4" { raise t"file input MIME was {m[1]}, not video/mp4"; }
+    let parts_line = "";
+    for l in text.split("\n") { if parts_line == "" && l.starts_with("parts ") { parts_line = l; } }
+    rec["partRefs"] = vnum((regex::find_all("blob:", parts_line) absolve |_none| []).len());
+    rec["expectedPartRefs"] = vnum((size + 1024 * 1024 - 1) ~/ (1024 * 1024) + 1);
+
+    r.phase("upload-host");
+    wait_ticking(a, r.mon, "!!__lit.network().rosterOf(__lit.doc.id)", 60000, "page roster on A")?;
+    let roster = a.eval_js("__lit.network().rosterOf(__lit.doc.id)")?;
+    // The parts line names the manifest first, but a small manifest
+    // rides inside the page document rather than as a separate keeper
+    // blob. Wait on the data parts; the download itself proves the
+    // manifest arrived.
+    let blob_hashes = (regex::find_all("blob:[0-9a-f]{64}", parts_line) absolve |_none| [])
+        .map(|h| h.slice(5, h.len())).filter(|h| h != manifest);
+    let up0 = time::now_ms();
+    eval_ticking(a, r.mon, "__lit.network().flush()", r.timeout_ms) absolve |e| { rec["flushError"] = vstr(f"{e}"); Value::Null };
+    // Background pushes often start before flush() runs, so flush's own
+    // return is not the measurement. The upload is done when the keeper
+    // has acked every blob the card names.
+    wait_ticking(a, r.mon, """(async () => {
+                const hub = __lit.network().hub;
+                for (const h of """ + json_of(Value::Array(blob_hashes.map(|h| vstr(h)))) + """) if (!(await hub.blobHeld(h, """ + json_of(roster) + """))) return false;
+                return true;
+            })()""", r.timeout_ms, "every stream part acked by the host")?;
+    let upload_ms = time::now_ms() - up0;
+    rec["uploadMs"] = vnum(upload_ms);
+    rec["hostSinceInputMs"] = vnum(time::now_ms() - t0);
+    rec["uploadMiBs"] = Value::Number(fixed(size.to_float() / 1024.0 / 1024.0 / (upload_ms.to_float() / 1000.0), 2));
+    rec["memoryAfterUpload"] = r.probe.point(a, null, keeper_pid);
+
+    // The ticket lives ten minutes; mint it after the upload so a slow
+    // send does not spend the pairing window.
+    let pair = a.eval_js_timeout("__lit.network().pairTicket()", 120000)?;
+    if !truthy(pair) { raise t"no pair ticket"; }
+
+    r.phase("close-A-before-B");
+    a.close();
+    r.a = null;
+    rec["uploaderClosed"] = vbool(true);
+
+    r.phase("boot-and-pair-B");
+    let b = r.booted(url, "B-download")?;
+    r.b = b;
+    r.mon.add("B", b.cdp.pid);
+    b.eval_js_timeout(f"__lit.network().openTicket({json_of(pair)})", 120000)?;
+    wait_ticking(b, r.mon, f"__lit.network().person === {json_of(rec["person"]!)}", 90000, "paired device")?;
+
+    r.phase("sync-page-to-B");
+    wait_ticking(b, r.mon, f"__lit.pages.some((p) => p.name === {js_str(page)})", r.timeout_ms, "page on B shelf")?;
+    r.phase("open-and-download-B");
+    let down0 = time::now_ms();
+    b.eval_js_timeout(f"__lit.openPage({js_str(page)})", 120000)?;
+    b.wait_for_page(page, 60000)?;
+    wait_ticking(b, r.mon, f"__lit.doc.cards().some((c) => c.kind === 'video' && c.text.includes('stream:{manifest}'))", r.timeout_ms, "stream card on B")?;
+    let stream_url = (b.eval_js_timeout("""(async () => {
+                const { dataUrl } = await __lit.mod('media');
+                for (let i = 0; i < 100; i++) {
+                    const u = dataUrl('video/mp4', 'stream:""" + manifest + """', 'video');
+                    if (u) return u;
+                    await new Promise((r) => setTimeout(r, 100));
+                }
+                return null;
+            })()""", 20000)?).str_or("");
+    if stream_url == "" { raise t"B never got a service-worker stream URL"; }
+    rec["streamUrl"] = vstr(stream_url);
+    let got = eval_ticking(b, r.mon, stream_hash_js(stream_url), r.timeout_ms + 30000)?;
+    let down_ms = time::now_ms() - down0;
+    rec["downloadMs"] = vnum(down_ms);
+    rec["downloadMiBs"] = Value::Number(fixed(size.to_float() / 1024.0 / 1024.0 / (down_ms.to_float() / 1000.0), 2));
+    rec["received"] = got;
+    let sha_match = got.get("sha256").str_or("") == rec["srcSha256"]!.str_or("");
+    let bytes_match = got.get("bytes").int_or(-1) == size;
+    rec["sha256Match"] = vbool(sha_match);
+    rec["bytesMatch"] = vbool(bytes_match);
+    rec["memoryAfterDownload"] = r.probe.point(null, b, keeper_pid);
+    r.phase("done");
+    rec["ok"] = vbool(sha_match && bytes_match);
+    return;
+}
+
+/// What failed, in the harness's words: the kind, then the phase.
+fn failure_mode(err: str, phase: str) -> str {
+    let kind = if regex::is_match("(?i)timed out|timeout", err) absolve |_bad| false { "timeout" }
+        else if regex::is_match("not a function|undefined", err) absolve |_bad| false { "binding/boot failure" }
+        else { "exception" };
+    f"{kind} during {if phase != "" { phase } else { "unknown" }}"
+}
+
+check failure_mode("waitFor timed out after 5ms", "upload-host") == "timeout during upload-host"
+check failure_mode("x is not a function", "") == "binding/boot failure during unknown"
+
+fn alive(d: Drive?) -> Value {
+    let o = obj();
+    o["alive"] = vbool(d != null && d!.cdp.pid > 0 && process::pid_alive(d!.cdp.pid));
+    Value::Object(o)
+}
+
+/// Records the failure of the transfer in `r.rec`.
+fn record_failure(r: Run, n: Net, err: str) {
+    let rec = r.rec;
+    rec["error"] = vstr(err);
+    rec["failureMode"] = vstr(failure_mode(err, rec["phase"]!.str_or("")));
+    if r.a != null && process::pid_alive(r.a!.cdp.pid) {
+        rec["debugA"] = r.a!.eval_js_timeout("({ debug: __lit.network().debug(), want: __lit.net?.() })", 10000) absolve |e| {
+            let o = obj();
+            o["error"] = vstr(f"{e}");
+            Value::Object(o)
+        };
+    }
+    n.keeper.drain();
+    let log = n.keeper.log.join("\n");
+    rec["keeperLogTail"] = vstr(if log.len() > 3000 { log.slice(log.len() - 3000, log.len()) } else { log });
+    let lines = if r.a != null { r.a!.console_lines() } else { [] };
+    rec["consoleA"] = sweep_tail(lines, 40);
+    let st = obj();
+    st["A"] = alive(r.a);
+    st["B"] = alive(r.b);
+    let k = obj();
+    k["alive"] = vbool(n.keeper.proc.try_wait() == null);
+    st["keeper"] = Value::Object(k);
+    rec["browserState"] = Value::Object(st);
+}
+
+/// The last `n` lines as a JSON array.
+fn sweep_tail(xs: [str], n: int) -> Value {
+    let from = if xs.len() > n { xs.len() - n } else { 0 };
+    Value::Array(xs.slice(from, xs.len()).map(|s| vstr(s)))
+}
+
+fn run(r: Run, sizes: [int]) -> ()! @scans {
+    if sizes.len() != 1 { raise t"this probe runs one size per invocation: browsers are closed between upload and download to keep the machine honest"; }
+    let n = start_net()?;
+    let url = n.url + "&demo";
+    let keeper_pid = n.keeper.proc.pid();
+    let failed = "";
+    run_net(r, n, url, sizes[0], keeper_pid) absolve |e| { failed = f"{e}"; };
+    for d in r.browsers { d.close(); }
+    n.stop();
+    if failed != "" { raise t"{failed}"; }
+    return;
+}
+
+fn run_net(r: Run, n: Net, url: str, mib: int, keeper_pid: int) -> ()! @scans {
+    // Store-and-forward on purpose: A uploads and closes before B boots.
+    // That halves the harness's memory footprint and proves the keeper
+    // path by itself; it does not test simultaneous live peers
+    // (documented separately).
+    r.mon = Sampler::new(["keeper"], [keeper_pid]);
+    let a = r.booted(url, "A-upload")?;
+    r.a = a;
+    r.mon.add("A", a.cdp.pid);
+    if !truthy(a.eval_js("__lit.network().sealed")?) { raise t"host does not speak sealed blobs"; }
+    a.eval_js_timeout("__lit.network().create('bigfileprobe')", 120000)?;
+    let person = a.eval_js("__lit.network().person")?;
+
+    let size = mib * 1024 * 1024;
+    let file = f"{tmp_dir()}/bigfile-noise-{mib}mb.mp4";
+    let src = make_noise(file, mib)?;
+    let page = f"bigfile-{mib}mb-{time::now_ms()}";
+    let rec = r.rec;
+    rec["mib"] = vnum(mib);
+    rec["bytes"] = vnum(size);
+    rec["srcSha256"] = src.get("sha256");
+    rec["page"] = vstr(page);
+    rec["person"] = person;
+    rec["ok"] = vbool(false);
+    rec["mode"] = vstr("streamed-video-card");
+    r.started = true;
+    r.write(true);
+    transfer(r, n, url, mib, file) absolve |e| { record_failure(r, n, f"{e}"); };
+    fs::remove(file) absolve |_gone| {};
+    r.write(true);
+    return;
+}
+
+fn main() {
+    let argv = sys::args();
+    let sizes = arg(argv, "sizes", "100").split(",").map(|s| s.to_int() ?? 0).filter(|n| n > 0);
+    let out_path = arg(argv, "out", f"{tmp_dir()}/bigfileprobe-results.json");
+    let timeout_ms = arg(argv, "timeout", "240000").to_int() ?? 240000;
+    let web = livenet_root() + "/host/web";
+    let noble_src = web + "/node_modules/@noble/hashes/esm/sha256.js";
+    let noble_bundle = web + "/public/e2e-fixtures/noble-sha256-bundle.mjs";
+    process::run(web + "/node_modules/.bin/rolldown", [noble_src, "--format", "esm", "--file", noble_bundle], null, null) absolve |e| {
+        print(f"FAIL fatal cannot bundle the noble sha256 fixture: {e}");
+        sys::exit(1);
+    };
+    let r = Run {
+        out_path,
+        timeout_ms,
+        rec: obj(),
+        started: false,
+        fatal: "",
+        mon: Sampler::new([], []),
+        probe: Probe { foot_n: 0 },
+        browsers: [],
+        a: null,
+        b: null,
+    };
+    run(r, sizes) absolve |e| { r.fatal = f"{e}"; };
+    r.write(false);
+    let rec = r.rec;
+    if r.started {
+        let g = |k: str| if rec.contains_key(k) { js_string(rec[k]!) } else { "-" };
+        let ok = rec["ok"]!.bool_or(false);
+        let sha = if rec.contains_key("sha256Match") && rec["sha256Match"]!.bool_or(false) { "match" } else { "MISMATCH" };
+        let mode = if rec.contains_key("failureMode") { rec["failureMode"]!.str_or("") } else { "none" };
+        print(f"{if ok { "ok" } else { "FAIL" }} {g("mib")} MiB attach={g("attachMs")}ms upload={g("uploadMs")}ms ({g("uploadMiBs")} MiB/s) download={g("downloadMs")}ms ({g("downloadMiBs")} MiB/s) sha={sha} mode={mode}");
+        if rec.contains_key("error") { print(rec["error"]!.str_or("").split("\n").slice(0, 5).join("\n")); }
+    }
+    for d in r.browsers { for e in d.cdp.console_errors { print(f"console.error: {e}"); } }
+    if r.fatal != "" { print(f"FAIL fatal {r.fatal}"); }
+    let bad = r.fatal != "" || (r.started && !rec["ok"]!.bool_or(false));
+    sys::exit(if bad { 1 } else { 0 });
+}
+
+main();

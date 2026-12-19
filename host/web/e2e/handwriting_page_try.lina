@@ -1,0 +1,273 @@
+/// Whole-page handwriting OCR through the real agent bridge: a foilboard
+/// sketch and its dimension labels are written inline as real pen input,
+/// then `memex_see read_ink` reads the page with no handwriting card and the
+/// agent recovers the five dimensions from positioned text.
+///
+///     tools/lina run host/web/e2e/handwriting_page_try.lina
+///
+// r[verify app.agent-ink-ocr]
+
+use "drive";
+use "inkstrokes";
+use "mcpclient";
+use "vitekit";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::regex;
+use std::sys;
+use std::time;
+
+struct Fails { n: int }
+
+impl Fails {
+    fn check(self, name: str, cond: bool, detail: str) {
+        print(f"{if cond { "ok  " } else { "FAIL" }} {name}{if cond { "" } else { " — " + detail }}");
+        if !cond { self.n += 1; }
+    }
+}
+
+fn clip(v: Value) -> str { mcp_js(v, 500) }
+
+
+fn focus_plane(d: Drive, x: float, y: float, z: float, ms: int) -> ()! {
+    d.eval_js(f"(async()=>{{ const [ax,ay]=__lit.pan,az=__lit.zoom; __lit.setView(ax,ay,{z}); __lit.centerOn({x},{y}); const [bx,by]=__lit.pan; __lit.setView(ax,ay,az); const t0=performance.now(); await new Promise(res=>{{const step=n=>{{const k=Math.min(1,(n-t0)/{ms}),e=1-Math.pow(1-k,3);__lit.setView(ax+(bx-ax)*e,ay+(by-ay)*e,az+({z}-az)*e);k<1?requestAnimationFrame(step):res()}};requestAnimationFrame(step)}}) }})()")?;
+    return;
+}
+
+fn ensure_edit(d: Drive) -> ()! {
+    if d.eval_str("__lit.mode")? == "edit" { return; }
+    let btn = "document.querySelector('.editmode')";
+    if d.truthy(btn)? { d.click_query(btn)?; } else { d.press("Tab")?; }
+    d.wait_for("__lit.mode === 'edit'", 8000, "edit mode for page ink")?;
+    d.elapse(250);
+    return;
+}
+
+fn pen(d: Drive, size: float) -> ()! {
+    d.eval_js(f"__lit.tool = \"draw\"; __lit.pen.set({{ brush: 'Ink Pen', size: {size} }}); 1")?;
+    return;
+}
+
+fn numbers_in(s: str) -> [float] {
+    let out: [float] = [];
+    for m in regex::find_all("[0-9]+(?:\\.[0-9]+)?", s) absolve |_| [] { out.push(m.to_float() ?? 0.0); }
+    out
+}
+
+fn squash(s: str) -> str { regex::replace_all("[^A-Z0-9]+", s.to_upper(), "") absolve |_| s.to_upper() }
+
+fn stroke_count(d: Drive) -> int! @scans { d.eval_int("__lit.doc.strokes().length") }
+
+/// Draws `strokes` (plane units) with a fresh plane map.
+fn draw(d: Drive, strokes: [[[float]]], o: HumanInk) -> ()! @scans {
+    let map = ink_plane_map(d)?;
+    perform_human_strokes(d, strokes, |p| map.at(p), o)?;
+    return;
+}
+
+fn bbox(r: Value) -> [float] { (r.get("bbox").as_array() ?? []).map(|v| v.as_float() ?? 0.0) }
+
+/// The cluster nearest (x, y), when it is within 180 plane units.
+fn near_row(rows: [Value], x: float, y: float) -> Value @scans {
+    let best = Value::Null;
+    let bd = 1.0e300;
+    for r in rows {
+        let b = bbox(r);
+        if b.len() < 4 { continue; }
+        let cx = (b[0] + b[2]) / 2.0;
+        let cy = (b[1] + b[3]) / 2.0;
+        let dist = (cx - x).hypot(cy - y);
+        if dist < bd {
+            bd = dist;
+            best = r;
+        }
+    }
+    if bd < 180.0 { best } else { Value::Null }
+}
+
+fn secs(ms: int) -> float { (ms.to_float() / 100.0).round() / 10.0 }
+
+fn num_text(v: float) -> str { if v == v.floor() { f"{v.to_int()}" } else { f"{v}" } }
+
+fn run(f: Fails, d: Drive, mcp: Mcp, base: str) -> ()! {
+    mcp.rpc("initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"hwr-page-e2e\",\"version\":\"0\"}}", 60000)?;
+    d.boot(f"{base}?agent={mcp.port}", false, 240000)?;
+    d.wait_for("__lit && __lit.doc", 90000, "app up")?;
+    let status = mcp.call("memex_status", "{}")?;
+    f.check("the agent bridge attaches", status.get("connected") == Value::Bool(true), clip(status));
+
+    let page = f"hwr-page-{time::now_ms() rem 1000000}";
+    let nav = mcp.call("memex_nav", "{\"op\":\"goto\",\"name\":" + js_str(page) + ",\"create\":true}")?;
+    f.check("a fresh foil page opens", nav.get("error") == Value::Null, clip(nav));
+    d.eval_js("(()=>{ for (const c of __lit.doc.cards()) __lit.doc.deleteCard(c.id); __lit.doc.dirty(); __lit.syncCards(); return 1 })()")?;
+    // `__lit` appears before the wasm view matrices do. Until then p2s
+    // answers [0,0], and even trusted pen input lands as a useless smudge
+    // at the canvas origin (the first draft of this proof hit exactly that).
+    d.wait_for("(()=>{const a=__lit.p2s(0,0),b=__lit.p2s(100,100); return Math.hypot(b[0]-a[0],b[1]-a[1]) > 1})()", 30000, "plane projection ready")?;
+    ensure_edit(d)?;
+    focus_plane(d, 650.0, 430.0, 0.95, 650)?;
+
+    // Start the 300 MB model fetch while the pen choreography runs. The
+    // read itself still goes through read_ink; preloading only keeps this
+    // proof inside the machine-wide e2e time budget.
+    d.eval_js("(() => { window.__hwrPreload = __lit.mod('hwr').then((m) => m.hwrStart()); return 1; })()")?;
+
+    // The sketch: real trusted pen input, humanized pressure/tilt/timing.
+    let r = InkRng::new();
+    pen(d, 0.01)?;
+    print(f"ink input state {d.eval_str("JSON.stringify({mode:__lit.mode,tool:__lit.tool,pan:__lit.pan,zoom:__lit.zoom,strokes:__lit.doc.strokes().length})")?}");
+    for part in ["plan", "profile", "wing", "dimensions"] {
+        let o = HumanInk::new();
+        o.seed = 100 + part.len();
+        o.speed = 620.0;
+        o.wander = 0.42;
+        o.tremor = 0.07;
+        o.pause_ms = 55.0;
+        draw(d, foil_strokes(r, part), o)?;
+        print(f"  after {part}: {stroke_count(d)?} strokes");
+    }
+    let drawn = stroke_count(d)?;
+    f.check("the foilboard drawing lands as ink", drawn > 25, f"{drawn}");
+
+    // Inline labels, not cards. Two large lines are the size the foil demo
+    // found SmolVLM reads honestly. The long pen-up gaps make each label a
+    // separate writing burst, the same signal a reader uses on a real page.
+    let labels: [(str, str, float, float)] = [
+        ("board", "BOARD\n152 CM", 500.0, 260.0),
+        ("wing", "WING\n950 CM2", 820.0, 170.0),
+        ("span", "SPAN\n98 CM", 1000.0, 330.0),
+        ("load", "LOAD\n85 KG", 620.0, 480.0),
+        ("mast", "MAST\n75 CM", 620.0, 610.0),
+    ];
+    pen(d, 0.014)?;
+    d.elapse(1550);
+    for (_key, text, x, y) in labels {
+        let o = HumanInk::new();
+        o.seed = 500 + x.to_int() + y.to_int();
+        o.sample_step = 2.6;
+        o.speed = 430.0;
+        o.wander = 0.2;
+        o.tremor = 0.04;
+        o.pressure = 0.43;
+        o.tilt_wander = 4.0;
+        o.pause_ms = 65.0;
+        draw(d, hand_text(r, text, x, y, 3.0), o)?;
+        d.elapse(1550);
+    }
+    let strokes = stroke_count(d)?;
+    // 39 drawing strokes plus 58 glyph strokes are sent; the browser can
+    // drop a few tiny arrowhead strokes at the edge of its input pipeline.
+    // Ninety landed strokes means the drawing and every label mass are
+    // present, while a broad input failure still stops here.
+    f.check("the drawing and label ink mass is on the page", strokes >= 90, f"{strokes}");
+    let cards = mcp.call("memex_read", "{}")?;
+    let card_list = cards.get("cards").as_array();
+    let kinds = if card_list == null { cards } else { Value::Array((card_list ?? []).map(|c| c.get("kind"))) };
+    f.check("no handwriting card is involved", card_list != null && !(card_list ?? []).any(|c| c.get("kind").str_or("") == "handwriting"), clip(kinds));
+
+    // r[verify app.agent-ink-ocr.settled]
+    // The first read is also the race proof: wait until the model is
+    // actively generating, then put one more real pen stroke on the page.
+    // The op must refuse rather than hand the agent
+    // text gathered from a different ink state. The OCR cache then makes
+    // the proving read below cheap even though the first read refused.
+    let race_t = time::now_ms();
+    let read_args = "{\"op\":\"read_ink\",\"page\":" + js_str(page) + ",\"limit\":8}";
+    let racing = mcp.call_start("memex_see", read_args)?;
+    d.wait_for("__lit.mod('hwr').then((m) => m.hwr.active > 0)", 120000, "handwriting model occupied")?;
+    let race_map = ink_plane_map(d)?;
+    let rp = race_map.at([1160.0, 680.0]);
+    d.pen_stroke([[rp[0], rp[1]], [rp[0] + 22.0, rp[1] + 8.0]], 8, 25)?;
+    let raced = mcp.call_finish(racing, "memex_see", 300000)?;
+    print(f"  racing read settled in {secs(time::now_ms() - race_t)}s");
+    let raced_err = raced.get("error");
+    let raced_text = if raced_err != Value::Null { raced_err.str_or(mcp_js(raced_err, 100000)) } else { mcp_js(raced, 100000) };
+    f.check("a read refuses ink moving under the model", raced_text.contains("ink changed while reading"), clip(raced));
+
+    print("reading the whole page through memex_see read_ink…");
+    let read_t = time::now_ms();
+    let read = mcp.call_within("memex_see", read_args, 300000)?;
+    print(f"  proving read answered in {secs(time::now_ms() - read_t)}s: reads={mcp_js(read.get("reads"), 50)} cached={mcp_js(read.get("cached"), 50)} device={read.get("device").str_or(mcp_js(read.get("device"), 50))}");
+    f.check("read_ink answers", read.get("error") == Value::Null && read.get("ok") == Value::Bool(true), clip(read));
+    let rows = read.get("clusters").as_array() ?? [];
+    let shown = rows.map(|row| {
+        let b = bbox(row);
+        let at = if b.len() >= 2 { f"[{b[0].round().to_int()},{b[1].round().to_int()}]" } else { "[?]" };
+        f"{at} {mcp_js(row.get("text"), 100000)}"
+    });
+    print(f"  clusters: {shown.join(" | ")}");
+    f.check("the page yields at least the five label clusters", rows.len() >= 5, f"{rows.len()}");
+
+    let spots: [(str, float, float, float, str)] = [
+        ("board", 595.0, 308.0, 152.0, "BO"),
+        ("wing", 935.0, 218.0, 950.0, "WIN"),
+        ("span", 1080.0, 378.0, 98.0, "SP"),
+        ("load", 700.0, 528.0, 85.0, "LO"),
+        ("mast", 700.0, 658.0, 75.0, "MA"),
+    ];
+    let dims: {str: str} = {:};
+    for (key, x, y, want, fragment) in spots {
+        let row = near_row(rows, x, y);
+        let text = row.get("text").str_or("");
+        let nums = if row == Value::Null { [] } else { numbers_in(text) };
+        dims[key] = if row != Value::Null && nums.contains(want) { num_text(want) } else if nums.len() > 0 { num_text(nums[0]) } else { "undefined" };
+        f.check(f"{key} OCR names its label", row != Value::Null && squash(text).contains(fragment), if row != Value::Null { text } else { "no row" });
+    }
+    f.check("the agent derives board length", (dims["board"] ?? "") == "152", dims["board"] ?? "undefined");
+    f.check("the agent derives wing area", (dims["wing"] ?? "") == "950", dims["wing"] ?? "undefined");
+    f.check("the agent derives span", (dims["span"] ?? "") == "98", dims["span"] ?? "undefined");
+    f.check("the agent derives load", (dims["load"] ?? "") == "85", dims["load"] ?? "undefined");
+    f.check("the agent derives mast length", (dims["mast"] ?? "") == "75", dims["mast"] ?? "undefined");
+    f.check("the receipt keeps positions and stroke ids",
+        rows.all(|row| row.get("bbox").as_array() != null && (row.get("ids").as_array() ?? []).len() > 0),
+        clip(if rows.len() > 0 { rows[0] } else { Value::Null }));
+
+    // A scoped read is part of the primitive: the board label's rect reads
+    // that label and does not make the agent pay for the rest of the page.
+    let scoped = mcp.call_within("memex_see", "{\"op\":\"read_ink\",\"page\":" + js_str(page) + ",\"view\":{\"x0\":470,\"y0\":230,\"x1\":730,\"y1\":380}}", 120000)?;
+    let scoped_rows = scoped.get("clusters").as_array() ?? [];
+    let scoped_text = scoped_rows.map(|row| row.get("text").str_or("")).join(" ");
+    f.check("a view rect scopes the read", scoped.get("error") == Value::Null && scoped_rows.len() >= 1 && squash(scoped_text).contains("BO"), clip(scoped));
+    return;
+}
+
+fn main() {
+    let f = Fails { n: 0 };
+    let port = (sys::env("LIT_HWR_PORT") ?? "5818").to_int() ?? 5818;
+    let home = sys::env("HOME") ?? "/tmp";
+    let profile = sys::env("LIT_HWR_PROFILE") ?? f"{home}/.cache/literate-hwr-e2e-profile";
+    fs::make_dir(profile) absolve |_there| {};
+    let vite = suite_vite(port, {:}) absolve |e| {
+        print(f"FAIL the app: {e}");
+        sys::exit(1);
+    };
+    // Under the production CSP (LIT_CSP=1) `connect-src` allows loopback HTTP
+    // on one port only (7347 today), and the page dials the bridge over HTTP.
+    // A CSP run puts the bridge there: LIT_HWR_MCP_PORT=7347.
+    let mcp = mcp_bridge((sys::env("LIT_HWR_MCP_PORT") ?? "0").to_int() ?? 0) absolve |e| {
+        print(f"FAIL the bridge: {e}");
+        vite.stop();
+        sys::exit(1);
+    };
+    let opts = DriveOpts::default();
+    opts.headless = true;
+    opts.profile = profile;
+    opts.args = ["--window-size=1600,1100", "--enable-unsafe-webgpu"];
+    let d = Drive::launch(opts) absolve |e| {
+        print(f"FAIL browser launch: {e}");
+        mcp.kill();
+        vite.stop();
+        sys::exit(1);
+    };
+    run(f, d, mcp, vite.base) absolve |e| {
+        let msg = f"{e}";
+        f.check("run", false, msg.slice(0, msg.len().min(800)));
+    };
+    mcp.kill();
+    d.close();
+    vite.stop();
+    sys::exit(if f.n > 0 { 1 } else { 0 });
+}
+
+main();

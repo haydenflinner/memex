@@ -9,7 +9,7 @@
 //     verification routes answer with the same AT-URIs.
 //   A unlists it: the document record is gone.
 //   A disconnects: every record the app wrote is gone. (The members'
-//   copy is e2e/atproto_copy_try.js: one script must fit one hold of
+//   copy is e2e/atproto_copy_try.lina: one script must fit one hold of
 //   the build lock.)
 //
 // The local atproto network comes from `e2e/atproto_net.mjs` (it needs

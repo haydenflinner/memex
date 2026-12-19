@@ -1,4 +1,4 @@
-// A CoreMIDI loopback endpoint pair for midiports_try.js. The virtual
+// A CoreMIDI loopback endpoint pair for midiports_try.lina. The virtual
 // destination is a real MIDI output as far as Chrome knows; bytes it
 // receives are re-injected through the virtual source, a real MIDI input.
 // The process exists only for the test run.

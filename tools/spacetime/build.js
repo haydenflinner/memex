@@ -10,7 +10,7 @@
 //   ~/.nina/foreman/{journal,intents}.jsonl  the foreman loop's own logs
 //   ~/.nina/spacetime/raw/orca.json      collect-orca.lina's snapshot of Orca
 //   vannevar/public/chronoportals/chrono.js  the Chronoportals solver
-//   tools/spacetime/foreman_spacetime.py the foreman crash harness (--foreman)
+//   tools/memex-foreman/foreman-spacetime.lina the foreman crash harness (--foreman)
 //
 // Writes tools/spacetime/corpus/*.trace.jsonl, corpus/measures.json and
 // tools/spacetime/viewer/dist/ (index.html + traces.json, and spacetime.html
@@ -74,7 +74,7 @@ if (!args.includes('--viewer')) {
     writeFileSync(join(CORPUS, 'evalworld-park.levels.json'), JSON.stringify({ levels: park.levels, skipped: park.skipped }, null, 1) + '\n');
     write(placeTrace(park.place, { trace: 'evalworld-park', title: 'Eval world park: hello world and the eval-world page\'s checks, one row each', laps: 1, source: { place: 'tools/spacetime/corpus/evalworld-park.place', page: 'host/web/evalworld/eval-world.lina', hello: HELLO } }));
     if (args.includes('--foreman')) {
-        execFileSync('python3', ['-B', join(HERE, 'foreman_spacetime.py'), '--out', join(CORPUS, 'foreman-crash-histories.trace.jsonl')], { stdio: 'inherit' });
+        execFileSync(join(REPO, 'tools/lina'), ['run', join(REPO, 'tools/memex-foreman/foreman-spacetime.lina'), '--', '--out', join(CORPUS, 'foreman-crash-histories.trace.jsonl')], { stdio: 'inherit' });
     }
 }
 

@@ -2,26 +2,28 @@
 
 This page is the clipboard pipeline. It holds the source of two programs.
 `clipwatch` is a Swift binary that watches the macOS pasteboard. `clipd`
-is a Python daemon that writes what `clipwatch` sees into a Nina page and
+is a Lina daemon that writes what `clipwatch` sees into a Nina page and
 keeps that page inside a storage budget. Nothing else is the source. The
 binary and the script are projections of this text.
 
-To project the page, run `tangle.py`. It takes every Swift or Python block
-whose first line names a file (`// file: clipwatch.swift`, `# file: clipd.py`)
-and joins the blocks for each file in page order. A block with no file line
-is only an illustration. Then `swiftc` compiles the Swift file:
+To project the page, run `tools/memex clipboard-tangle`. It takes every Swift
+or Lina block whose first line names a file (`// file: clipwatch.swift`,
+`// file: clipd.lina`) and joins the blocks for each file in page order. A
+block with no file line is only an illustration. Then `swiftc` compiles the
+Swift file:
 
 ```sh
-python3 host/quick/clipboard/tangle.py host/quick/clipboard/clipboard.memex out/
+tools/memex clipboard-tangle host/quick/clipboard/clipboard.memex out/
 swiftc -O -o out/clipwatch out/clipwatch.swift
-out/clipwatch | python3 out/clipd.py
+tools/lina run out/clipd.lina -- watch out/clipwatch
 ```
 
-`build.sh` runs these steps. `tangle.py --thin PORT PAGE OUT` projects the
-same files from a live Nina page instead of the checked-in file, so the copy
-of this page in Nina is a source too. `prove.py` checks that both
-projections are byte-identical and that the binary behaves as this page
-says.
+`tools/memex clipboard-tangle --build out/` runs the projection and `swiftc`
+steps together. `tools/memex clipboard-tangle --thin PORT PAGE OUT` projects
+the same files from a live Nina page instead of the checked-in file, so the
+copy of this page in Nina is a source too. `tools/memex clipboard-prove`
+checks that both projections are byte-identical and that the binary behaves
+as this page says.
 
 == The one rule that never bends
 
@@ -72,7 +74,7 @@ With the raw hash it can see when the same bytes are already on another
 Nina page. Python has no BLAKE3 in its standard library, so `clipwatch`
 computes it. This is the plain single-thread form of the algorithm: 1 KiB
 chunks, a stack of chaining values, and a root compression.
-`clipwatch b3 FILE` prints the hash, and `prove.py` checks it against the
+`clipwatch b3 FILE` prints the hash, and `tools/memex-clipboard/prove.lina` checks it against the
 hash the thin itself returns from `putblob`.
 
 ```swift
@@ -384,114 +386,199 @@ third. So 10 MiB is the hard ceiling, and a rules page cannot raise the cap
 past it. A clip over the cap becomes a card that names the file and its
 size and says it was not stored. A folder is never stored either.
 
-```python
-# file: clipd.py
-#!/usr/bin/env python3
-"""clipd — reads clipwatch JSON lines on stdin, writes clips into a Nina
-page, and keeps that page inside the budget its rules page sets.
+```lina
+// file: clipd.lina
+/// clipd — reads clipwatch JSON lines on stdin (or spawns clipwatch via
+/// `watch`), writes clips into a Nina page, and keeps that page inside the
+/// budget its rules page sets.
+///
+/// Projected from host/quick/clipboard/clipboard.memex. Edit the page.
+///
+///     clipwatch | tools/lina run clipd.lina           # piped mode
+///     tools/lina run clipd.lina -- watch ./clipwatch  # live streaming mode
+///     tools/lina run clipd.lina -- sweep [--dry-run]  # one retention pass (JSON)
+///     tools/lina run clipd.lina -- seed-rules         # make the rules page
 
-Projected from host/quick/clipboard/clipboard.lit. Edit the page.
+use std::archive;
+use std::bytes;
+use std::bytes::Bytes;
+use std::crypto;
+use std::fs;
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
 
-    clipwatch | clipd.py            # the daemon
-    clipd.py sweep [--dry-run]      # one retention pass, report as JSON
-    clipd.py seed-rules             # make the rules page if it is missing
-"""
-import base64
-import fnmatch
-import gzip
-import json
-import os
-import re
-import sys
-import time
-import urllib.request
+const KIB: int = 1024;
+const MIB: int = 1048576;
+const GIB: int = 1073741824;
+const HARD_CAP: int = 10 * MIB;
+const DEFAULT_ITEM_CAP: int = 8 * MIB;
+const DEFAULT_BUDGET: int = 1 * GIB;
+const FENCE: str = "```";
 
-PORT = os.environ.get("CLIP_PORT", "4464")
-PAGE = os.environ.get("CLIP_PAGE", "clipboard")
-RULES_PAGE = os.environ.get("CLIP_RULES_PAGE", PAGE + " rules")
-KiB, MiB, GiB = 1 << 10, 1 << 20, 1 << 30
-HARD_CAP = 10 * MiB
-DEFAULT_ITEM_CAP = 8 * MiB
-DEFAULT_BUDGET = 1 * GiB
-FENCE = "`" * 3
-COMPRESSED_EXT = {
+const COMPRESSED_EXT: [str] = [
     ".gz", ".tgz", ".zip", ".bz2", ".xz", ".zst", ".7z", ".rar", ".dmg",
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".avif",
     ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac",
     ".docx", ".xlsx", ".pptx", ".key", ".pages", ".numbers", ".epub", ".jar", ".apk", ".whl",
+];
+
+fn env_port() -> str { sys::env("CLIP_PORT") ?? "4464" }
+fn env_page() -> str { sys::env("CLIP_PAGE") ?? "clipboard" }
+fn env_rules_page() -> str { sys::env("CLIP_RULES_PAGE") ?? (env_page() + " rules") }
+
+fn expand_home(p: str) -> str {
+    if p == "~" || p.starts_with("~/") {
+        let home = sys::env("HOME") ?? "";
+        if home != "" {
+            return if p == "~" { home } else { home + p.slice_from(1) };
+        }
+    }
+    p
 }
-MIME = {
-    ".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv", ".json": "application/json",
-    ".html": "text/html", ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".zip": "application/zip",
-    ".mp4": "video/mp4", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+
+fn mime_for_ext(ext: str) -> str {
+    if ext == ".txt" { "text/plain" }
+    else if ext == ".md" { "text/markdown" }
+    else if ext == ".csv" { "text/csv" }
+    else if ext == ".json" { "application/json" }
+    else if ext == ".html" { "text/html" }
+    else if ext == ".pdf" { "application/pdf" }
+    else if ext == ".png" { "image/png" }
+    else if ext == ".jpg" || ext == ".jpeg" { "image/jpeg" }
+    else if ext == ".gif" { "image/gif" }
+    else if ext == ".webp" { "image/webp" }
+    else if ext == ".zip" { "application/zip" }
+    else if ext == ".mp4" { "video/mp4" }
+    else if ext == ".mov" { "video/quicktime" }
+    else if ext == ".mp3" { "audio/mpeg" }
+    else if ext == ".wav" { "audio/wav" }
+    else { "application/octet-stream" }
 }
 
+fn file_ext(name: str) -> str {
+    let slash_parts = name.split("/");
+    let base = slash_parts[slash_parts.len() - 1];
+    let dot_parts = base.split(".");
+    if dot_parts.len() <= 1 { return ""; }
+    let first = dot_parts[0];
+    if first == "" && dot_parts.len() == 2 { return ""; }
+    "." + dot_parts[dot_parts.len() - 1].to_lower()
+}
 
-class Bridge:
-    """The thin's agent bridge."""
+struct ClipBridge {
+    issue_fn: (str, Value) -> Value!,
+    cards_fn: (str) -> [Value]!,
+}
 
-    def __init__(self, port=PORT):
-        self.port = port
-        with open(os.path.expanduser(f"~/.nina/bridge/{port}.token")) as f:
-            self.tok = f.read().strip()
+fn http_bridge(port: str) -> ClipBridge! {
+    let raw_tok = fs::read(expand_home(f"~/.nina/bridge/{port}.token"))?;
+    let tok = raw_tok.trim();
+    let issue_fn = |op: str, args: Value| -> Value! {
+        let req: {Value} = dict::new();
+        req["op"] = Value::String(op);
+        req["args"] = args;
+        let body = parse::to_json(Value::Object(req))?;
+        let (status, resp) = http::post(
+            f"http://127.0.0.1:{port}/agent/issue",
+            body,
+            [f"x-nina-bridge-token: {tok}", "content-type: application/json"],
+            60000,
+        )?;
+        if status < 200 || status >= 300 {
+            raise t"{op}: HTTP {status}: {resp}";
+        }
+        let out = parse::from_json(resp)?;
+        if out.get("ok") != Value::Bool(true) {
+            raise t"{op}: {out.get("error").str_or("error")}";
+        }
+        out.get("result")
+    };
+    let cards_fn = |page: str| -> [Value]! {
+        let out: [Value] = [];
+        let after = "";
+        loop {
+            let a: {Value} = dict::new();
+            a["page"] = Value::String(page);
+            a["limit"] = Value::Number(200.0);
+            if after != "" { a["after"] = Value::String(after); }
+            let r = issue_fn("read", Value::Object(a))?;
+            let batch = r.get("cards").as_array() ?? [];
+            for c in batch { out.push(c); }
+            if r.get("more") != Value::Bool(true) || batch.len() == 0 { return out; }
+            let last_id = batch[batch.len() - 1].get("id").str_or("");
+            after = if last_id.len() >= 8 { last_id.slice(0, 8) } else { last_id };
+        }
+    };
+    ClipBridge { issue_fn, cards_fn }
+}
 
-    def issue(self, op, args):
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}/agent/issue",
-            data=json.dumps({"op": op, "args": args}).encode(), method="POST")
-        req.add_header("x-nina-bridge-token", self.tok)
-        req.add_header("content-type", "application/json")
-        with urllib.request.urlopen(req, timeout=60) as r:
-            out = json.loads(r.read())
-        if not out.get("ok"):
-            raise RuntimeError(f"{op}: {out.get('error')}")
-        return out["result"]
+fn human(n: int) -> str {
+    if n >= GIB { return f"{(n.to_float() / GIB.to_float()).format(1)} GiB"; }
+    if n >= MIB { return f"{(n.to_float() / MIB.to_float()).format(1)} MiB"; }
+    if n >= KIB { return f"{(n.to_float() / KIB.to_float()).format(1)} KiB"; }
+    f"{n} B"
+}
 
-    def cards(self, page):
-        out, after = [], None
-        while True:
-            args = {"page": page, "limit": 200}
-            if after:
-                args["after"] = after
-            r = self.issue("read", args)
-            out += r["cards"]
-            if not r.get("more") or not r["cards"]:
-                return out
-            after = r["cards"][-1]["id"][:8]
+fn pad2(n: int) -> str {
+    if n < 10 { f"0{n}" } else { f"{n}" }
+}
 
+fn utc_hhmmss(sec: int) -> str {
+    let day = ((sec mod 86400) + 86400) mod 86400;
+    let h = day div 3600;
+    let m = (day mod 3600) div 60;
+    let s = day mod 60;
+    f"{pad2(h)}:{pad2(m)}:{pad2(s)}"
+}
 
-def human(n):
-    for unit, size in (("GiB", GiB), ("MiB", MiB), ("KiB", KiB)):
-        if n >= size:
-            return f"{n / size:.1f} {unit}"
-    return f"{n} B"
+fn hhmmss(ts: float) -> str {
+    let sec = ts.to_int();
+    let args = if sys::os() == "macos" {
+        ["-r", f"{sec}", "+%H:%M:%S"]
+    } else {
+        ["-d", f"@{sec}", "+%H:%M:%S"]
+    };
+    let out = process::output("date", args) absolve |_| process::Output { code = 1, stdout = "", stderr = "" };
+    let trimmed = out.stdout.trim();
+    if out.code == 0 && trimmed.len() == 8 { trimmed } else { utc_hhmmss(sec) }
+}
 
+/// The second secret test. Any concealed or transient marker in the
+/// type list makes the clip concealed, whatever kind the watcher said.
+fn is_concealed(ev: Value) -> bool {
+    if ev.get("kind").str_or("") == "concealed" { return true; }
+    for t in ev.get("types").as_array() ?? [] {
+        let low = t.str_or("").to_lower();
+        if low.contains("concealed") || low.contains("transient")
+            || low == "org.nspasteboard.autogeneratedtype"
+            || low == "com.agilebits.onepassword" {
+            return true;
+        }
+    }
+    false
+}
 
-def hhmmss(ts):
-    return time.strftime("%H:%M:%S", time.localtime(ts))
-
-
-def is_concealed(ev):
-    """The second secret test. Any concealed or transient marker in the
-    type list makes the clip concealed, whatever kind the watcher said."""
-    if ev.get("kind") == "concealed":
-        return True
-    return any("concealed" in t.lower() or "transient" in t.lower()
-               or t.lower() in ("org.nspasteboard.autogeneratedtype", "com.agilebits.onepassword")
-               for t in ev.get("types", []))
-
-
-def pack(name, raw):
-    """(stored name, mime, stored bytes) for a file's raw bytes."""
-    ext = os.path.splitext(name)[1].lower()
-    mime = MIME.get(ext, "application/octet-stream")
-    if ext in COMPRESSED_EXT:
-        return name, mime, raw
-    z = gzip.compress(raw, compresslevel=6, mtime=0)
-    if len(z) <= len(raw) * 0.9:
-        return name + ".gz", "application/gzip", z
-    return name, mime, raw
+/// `(stored name, mime, stored bytes)` for a file's raw bytes.
+fn pack_file(name: str, raw: Bytes) -> (str, str, Bytes) {
+    let ext = file_ext(name);
+    let mime = mime_for_ext(ext);
+    if COMPRESSED_EXT.contains(ext) {
+        return (name, mime, raw);
+    }
+    let gz_ok = true;
+    let z = archive::gzip_compress(raw, 6) absolve |_| { gz_ok = false; raw };
+    if gz_ok && z.len().to_float() <= raw.len().to_float() * 0.9 {
+        return (name + ".gz", "application/gzip", z);
+    }
+    (name, mime, raw)
+}
 ```
 
 == Rules on a page
@@ -542,137 +629,277 @@ clipboard copy at the next capture or sweep. The card stays and says where
 the data went. This only sees pages that the clipboard's own person holds.
 A paste into a page of another person is invisible to it.
 
-```python
-# file: clipd.py
+```lina
+// file: clipd.lina
 
-SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|KiB|MiB|GiB)?$", re.I)
-UNITS = {"b": 1, "kb": 10**3, "mb": 10**6, "gb": 10**9, "kib": KiB, "mib": MiB, "gib": GiB}
-AGE_RE = re.compile(r"^(\d+)\s*([smhdw])$")
-AGE = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
-MATCHERS = {"kind", "app", "ext", "name", "path", "size", "older", "card", "into-nina"}
-VERBS = ("pin", "skip", "shed")
+const MATCHERS: [str] = ["kind", "app", "ext", "name", "path", "size", "older", "card", "into-nina"];
+const VERBS: [str] = ["pin", "skip", "shed"];
 
+fn size_unit(u: str) -> int {
+    let low = u.to_lower();
+    if low == "" || low == "b" { 1 }
+    else if low == "kb" { 1000 }
+    else if low == "mb" { 1000000 }
+    else if low == "gb" { 1000000000 }
+    else if low == "kib" { KIB }
+    else if low == "mib" { MIB }
+    else if low == "gib" { GIB }
+    else { 0 }
+}
 
-def parse_size(s):
-    m = SIZE_RE.match(s.strip())
-    if not m:
-        raise ValueError(f"not a size: {s!r}")
-    return int(float(m.group(1)) * UNITS[(m.group(2) or "b").lower()])
+fn age_unit(u: str) -> int {
+    if u == "s" { 1 }
+    else if u == "m" { 60 }
+    else if u == "h" { 3600 }
+    else if u == "d" { 86400 }
+    else if u == "w" { 7 * 86400 }
+    else { 0 }
+}
 
+fn parse_size(s: str) -> int! {
+    let t = s.trim();
+    let caps = regex::captures("^(?i)(\\d+(?:\\.\\d+)?)\\s*(B|KB|MB|GB|KiB|MiB|GiB)?$", t) absolve |_| [];
+    if caps.len() < 2 { raise t"not a size: '{s}'"; }
+    let num = caps[1].to_float() ?? -1.0;
+    if num < 0.0 { raise t"not a size: '{s}'"; }
+    let u = if caps.len() >= 3 { caps[2] } else { "" };
+    let mult = size_unit(u);
+    if mult == 0 { raise t"not a size: '{s}'"; }
+    (num * mult.to_float()).to_int()
+}
 
-class Rule:
-    def __init__(self, verb, matchers, src):
-        self.verb, self.matchers, self.src = verb, matchers, src
+/// POSIX fnmatch-style glob matching supporting `*`, `?`, and `[...]`.
+fn glob_match(text: str, pat: str) -> bool {
+    let tc = text.chars();
+    let pc = pat.chars();
+    let ti = 0;
+    let pi = 0;
+    let star_pi = -1;
+    let star_ti = 0;
+    while ti < tc.len() {
+        if pi < pc.len() && pc[pi] == "*" {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if pi < pc.len() && (pc[pi] == "?" || pc[pi] == tc[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if star_pi >= 0 {
+            pi = star_pi + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pc.len() && pc[pi] == "*" { pi += 1; }
+    pi == pc.len()
+}
 
-    def matches(self, clip, held, now):
-        for key, val in self.matchers:
-            if key == "kind" and clip.get("kind") not in val:
-                return False
-            if key == "app" and not any(fnmatch.fnmatch(clip.get("app", ""), g) for g in val):
-                return False
-            if key == "ext":
-                ext = os.path.splitext(clip.get("name", ""))[1].lower()
-                if ext not in {("" if v.startswith(".") else ".") + v.lower() for v in val}:
-                    return False
-            if key == "name" and not any(fnmatch.fnmatch(clip.get("name", ""), g) for g in val):
-                return False
-            if key == "path" and not any(fnmatch.fnmatch(clip.get("path", ""), os.path.expanduser(g)) for g in val):
-                return False
-            if key == "size":
-                op, n = val
-                raw = clip.get("raw", 0)
-                if (op == ">" and not raw > n) or (op == "<" and not raw < n):
-                    return False
-            if key == "older" and not now - clip.get("ts", now) > val:
-                return False
-            if key == "card" and not any(clip.get("id", "").startswith(p) for p in val):
-                return False
-            if key == "into-nina" and not (clip.get("b3") in held or clip.get("token_hash") in held):
-                return False
-        return True
+struct Clip {
+    id: str,
+    kind: str,
+    token: str,
+    token_hash: str,
+    bytes: int,
+    raw: int,
+    b3: str,
+    name: str,
+    app: str,
+    path: str,
+    ts: float,
+}
 
+struct Matcher {
+    key: str,
+    vals: [str],
+    size_op: str,
+    size_n: int,
+    older_secs: int,
+}
 
-class Policy:
-    def __init__(self):
-        self.budget, self.item_cap = DEFAULT_BUDGET, DEFAULT_ITEM_CAP
-        self.rules, self.errors = [], []
+struct Rule {
+    verb: str,
+    matchers: [Matcher],
+    src: str,
+}
 
-    def first(self, verb, clip, held, now):
-        return next((r for r in self.rules if r.verb == verb and r.matches(clip, held, now)), None)
+impl Rule {
+    fn matches(self, clip: Clip, held: [str], now: float) -> bool {
+        for m in self.matchers {
+            if m.key == "kind" && !m.vals.contains(clip.kind) {
+                return false;
+            }
+            if m.key == "app" && !m.vals.any(|g| glob_match(clip.app, g)) {
+                return false;
+            }
+            if m.key == "ext" {
+                let ext = file_ext(clip.name);
+                let ok = m.vals.any(|v| {
+                    let norm = if v.starts_with(".") { v.to_lower() } else { "." + v.to_lower() };
+                    ext == norm
+                });
+                if !ok { return false; }
+            }
+            if m.key == "name" && !m.vals.any(|g| glob_match(clip.name, g)) {
+                return false;
+            }
+            if m.key == "path" && !m.vals.any(|g| glob_match(clip.path, expand_home(g))) {
+                return false;
+            }
+            if m.key == "size" {
+                if m.size_op == ">" && !(clip.raw > m.size_n) { return false; }
+                if m.size_op == "<" && !(clip.raw < m.size_n) { return false; }
+            }
+            if m.key == "older" && !(now - clip.ts > m.older_secs.to_float()) {
+                return false;
+            }
+            if m.key == "card" && !m.vals.any(|p| clip.id.starts_with(p)) {
+                return false;
+            }
+            if m.key == "into-nina" && !(held.contains(clip.b3) || held.contains(clip.token_hash)) {
+                return false;
+            }
+        }
+        true
+    }
+}
 
-    def wants_held(self):
-        return any(k == "into-nina" for r in self.rules for k, _ in r.matchers)
+struct Policy {
+    budget: int,
+    item_cap: int,
+    rules: [Rule],
+    errors: [str],
+}
 
+impl Policy {
+    fn new() -> Policy {
+        Policy { budget = DEFAULT_BUDGET, item_cap = DEFAULT_ITEM_CAP, rules = [], errors = [] }
+    }
 
-def rule_lines(texts):
-    """The lines inside `rules` fences, in page order."""
-    for text in texts:
-        inside = False
-        for line in text.split("\n"):
-            s = line.strip()
-            if s.startswith(FENCE):
-                inside = (not inside) and s[3:].strip() == "rules"
-                continue
-            if inside:
-                yield line
+    fn first(self, verb: str, clip: Clip, held: [str], now: float) -> Rule? {
+        for r in self.rules {
+            if r.verb == verb && r.matches(clip, held, now) {
+                return r;
+            }
+        }
+        null
+    }
 
+    fn wants_held(self) -> bool {
+        for r in self.rules {
+            for m in r.matchers {
+                if m.key == "into-nina" { return true; }
+            }
+        }
+        false
+    }
+}
 
-def parse_matchers(words):
-    out, i = [], 0
-    while i < len(words):
-        key = words[i]
-        if key not in MATCHERS:
-            raise ValueError(f"unknown matcher {key!r}")
-        i += 1
-        if key == "into-nina":
-            out.append((key, True))
-            continue
-        vals = []
-        while i < len(words) and words[i] not in MATCHERS:
-            vals.append(words[i])
-            i += 1
-        if not vals:
-            raise ValueError(f"{key} needs a value")
-        if key == "size":
-            joined = "".join(vals)
-            if joined[:1] not in "<>":
-                raise ValueError("size needs > or <")
-            out.append((key, (joined[0], parse_size(joined[1:]))))
-        elif key == "older":
-            m = AGE_RE.match("".join(vals))
-            if not m:
-                raise ValueError(f"not an age: {' '.join(vals)!r}")
-            out.append((key, int(m.group(1)) * AGE[m.group(2)]))
-        else:
-            out.append((key, vals))
-    return out
+/// The lines inside `rules` fences, in page order.
+fn rule_lines(texts: [str]) -> [str] {
+    let out: [str] = [];
+    for text in texts {
+        let inside = false;
+        for line in text.split("\n") {
+            let s = line.trim();
+            if s.starts_with(FENCE) {
+                inside = !inside && s.slice_from(3).trim() == "rules";
+                continue;
+            }
+            if inside { out.push(line); }
+        }
+    }
+    out
+}
 
+fn split_ws(s: str) -> [str] {
+    let out: [str] = [];
+    for w in s.sed("\\s+", " ").trim().split(" ") {
+        if w != "" { out.push(w); }
+    }
+    out
+}
 
-def parse_rules(texts):
-    p = Policy()
-    for raw in rule_lines(texts):
-        line = re.sub(r"(^|\s)#.*$", "", raw).strip()
-        if not line:
-            continue
-        words = line.split()
-        try:
-            if words[0] == "budget":
-                p.budget = parse_size(" ".join(words[1:]))
-            elif words[0] == "item-cap":
-                n = parse_size(" ".join(words[1:]))
-                if n > HARD_CAP:
-                    p.errors.append(f"{line}: over the 10 MiB ceiling, using 10 MiB")
-                    n = HARD_CAP
-                p.item_cap = n
-            elif words[0] in VERBS:
-                if len(words) < 2:
-                    raise ValueError(f"{words[0]} needs a matcher")
-                p.rules.append(Rule(words[0], parse_matchers(words[1:]), line))
-            else:
-                raise ValueError(f"unknown rule {words[0]!r}")
-        except ValueError as e:
-            p.errors.append(f"{line}: {e}")
-    return p
+fn parse_matchers(words: [str]) -> [Matcher]! {
+    let out: [Matcher] = [];
+    let i = 0;
+    while i < words.len() {
+        let key = words[i];
+        if !MATCHERS.contains(key) {
+            raise t"unknown matcher '{key}'";
+        }
+        i += 1;
+        if key == "into-nina" {
+            out.push(Matcher { key, vals = [], size_op = "", size_n = 0, older_secs = 0 });
+            continue;
+        }
+        let vals: [str] = [];
+        while i < words.len() && !MATCHERS.contains(words[i]) {
+            vals.push(words[i]);
+            i += 1;
+        }
+        if vals.len() == 0 {
+            raise t"{key} needs a value";
+        }
+        if key == "size" {
+            let joined = vals.join("");
+            let op = if joined.len() > 0 { joined.slice(0, 1) } else { "" };
+            if op != "<" && op != ">" {
+                raise t"size needs > or <";
+            }
+            let n = parse_size(joined.slice_from(1))?;
+            out.push(Matcher { key, vals = [], size_op = op, size_n = n, older_secs = 0 });
+        } else if key == "older" {
+            let joined = vals.join("");
+            let caps = regex::captures("^(\\d+)\\s*([smhdw])$", joined) absolve |_| [];
+            if caps.len() < 3 {
+                raise t"not an age: '{vals.join(" ")}'";
+            }
+            let qty = caps[1].to_int() ?? 0;
+            let secs = qty * age_unit(caps[2]);
+            out.push(Matcher { key, vals = [], size_op = "", size_n = 0, older_secs = secs });
+        } else {
+            out.push(Matcher { key, vals, size_op = "", size_n = 0, older_secs = 0 });
+        }
+    }
+    out
+}
+
+fn parse_rules(texts: [str]) -> Policy {
+    let p = Policy::new();
+    for raw in rule_lines(texts) {
+        let line = raw.sed("(^|\\s)#.*$", "").trim();
+        if line == "" { continue; }
+        let words = split_ws(line);
+        if words.len() == 0 { continue; }
+        let verb = words[0];
+        let rest = words.slice(1, words.len());
+        let apply = || -> ()! {
+            if verb == "budget" {
+                p.budget = parse_size(rest.join(" "))?;
+            } else if verb == "item-cap" {
+                let n = parse_size(rest.join(" "))?;
+                if n > HARD_CAP {
+                    p.errors.push(f"{line}: over the 10 MiB ceiling, using 10 MiB");
+                    n = HARD_CAP;
+                }
+                p.item_cap = n;
+            } else if VERBS.contains(verb) {
+                if rest.len() == 0 { raise t"{verb} needs a matcher"; }
+                let ms = parse_matchers(rest)?;
+                p.rules.push(Rule { verb, matchers = ms, src = line });
+            } else {
+                raise t"unknown rule '{verb}'";
+            }
+            return;
+        };
+        apply() absolve |e| {
+            p.errors.push(f"{line}: {e}");
+        };
+    }
+    p
+}
 ```
 
 == Shedding
@@ -708,68 +935,170 @@ not every byte the disk or the keeper has seen.
 
 `plan` is a pure function, and the tests drive it with synthetic clips.
 
-```python
-# file: clipd.py
+```lina
+// file: clipd.lina
 
-def clip_of(card):
-    """A data clip from its card, or None for any other card."""
-    p = card.get("props") or {}
-    tok = p.get("clip-token", "")
-    if not tok.startswith("blob:"):
-        return None
-    def num(k):
-        try:
-            return int(p.get(k, "0"))
-        except ValueError:
-            return 0
-    try:
-        ts = float(p.get("clip-ts", "0"))
-    except ValueError:
-        ts = 0.0
-    return {"id": card["id"], "kind": p.get("clip-kind", ""), "token": tok,
-            "token_hash": tok[len("blob:"):], "bytes": num("clip-bytes"),
-            "raw": num("clip-raw-bytes"), "b3": p.get("clip-b3", ""),
-            "name": p.get("clip-name", ""), "app": p.get("clip-app", ""),
-            "path": p.get("clip-path", ""), "ts": ts}
+/// A data clip from its card, or `null` for any other card.
+fn clip_of(card: Value) -> Clip? {
+    let p = card.get("props");
+    if p.as_dict() == null { return null; }
+    let tok = p.get("clip-token").str_or("");
+    if !tok.starts_with("blob:") { return null; }
+    let c_bytes = p.get("clip-bytes").str_or("0").to_int() ?? 0;
+    let c_raw = p.get("clip-raw-bytes").str_or("0").to_int() ?? 0;
+    let c_ts = p.get("clip-ts").str_or("0").to_float() ?? 0.0;
+    Clip {
+        id = card.get("id").str_or(""),
+        kind = p.get("clip-kind").str_or(""),
+        token = tok,
+        token_hash = tok.slice_from(5),
+        bytes = c_bytes,
+        raw = c_raw,
+        b3 = p.get("clip-b3").str_or(""),
+        name = p.get("clip-name").str_or(""),
+        app = p.get("clip-app").str_or(""),
+        path = p.get("clip-path").str_or(""),
+        ts = c_ts,
+    }
+}
 
+struct Action {
+    verb: str,
+    reason: str,
+    clips: [Clip],
+}
 
-def plan(clips, policy, held=frozenset(), now=None):
-    """(actions, report). An action is {verb, reason, clips}: verb `drop`
-    for a skip rule, `shed` for the budget."""
-    now = time.time() if now is None else now
-    groups = {}
-    for c in clips:
-        groups.setdefault(c["token"], []).append(c)
-    actions, keep = [], []
-    for tok, cs in groups.items():
-        rule = next((policy.first("skip", c, held, now) for c in cs
-                     if policy.first("skip", c, held, now)), None)
-        if rule:
-            actions.append({"verb": "drop", "reason": f"rule `{rule.src}`", "clips": cs})
-        else:
-            keep.append(cs)
-    size = lambda cs: max(c["bytes"] for c in cs)
-    used = sum(size(cs) for cs in keep)
-    before = used + sum(size(a["clips"]) for a in actions)
-    pinned = [cs for cs in keep if any(policy.first("pin", c, held, now) for c in cs)]
-    free = [cs for cs in keep if not any(policy.first("pin", c, held, now) for c in cs)]
-    free.sort(key=lambda cs: (not any(policy.first("shed", c, held, now) for c in cs),
-                              -size(cs), min(c["ts"] for c in cs)))
-    shed = []
-    while used > policy.budget and free:
-        cs = free.pop(0)
-        used -= size(cs)
-        first = any(policy.first("shed", c, held, now) for c in cs)
-        why = "a shed rule, over budget" if first else "largest unpinned, over budget"
-        actions.append({"verb": "shed", "reason": f"{why} ({human(policy.budget)})", "clips": cs})
-        shed.append(cs)
-    report = {"budget": policy.budget, "before": before, "after": used,
-              "groups": len(keep) - len(shed), "pinned": len(pinned),
-              "pinned_bytes": sum(size(cs) for cs in pinned),
-              "over_budget_pinned": used > policy.budget,
-              "dropped": sum(1 for a in actions if a["verb"] == "drop"), "shed": len(shed),
-              "errors": policy.errors}
-    return actions, report
+struct SweepReport {
+    budget: int,
+    before: int,
+    after: int,
+    groups: int,
+    pinned: int,
+    pinned_bytes: int,
+    over_budget_pinned: bool,
+    dropped: int,
+    shed: int,
+    errors: [str],
+    actions: [Action],
+}
+
+fn group_size(cs: [Clip]) -> int {
+    let m = 0;
+    for c in cs { if c.bytes > m { m = c.bytes; } }
+    m
+}
+
+fn group_min_ts(cs: [Clip]) -> float {
+    if cs.len() == 0 { return 0.0; }
+    let m = cs[0].ts;
+    for c in cs { if c.ts < m { m = c.ts; } }
+    m
+}
+
+fn group_matches_verb(cs: [Clip], pol: Policy, verb: str, held: [str], now: float) -> Rule? {
+    for c in cs {
+        let r = pol.first(verb, c, held, now);
+        if r != null { return r; }
+    }
+    null
+}
+
+/// `(actions, report)`. An action has verb `drop` for a skip rule or `shed` for the budget.
+fn plan(clips: [Clip], pol: Policy, held: [str], now: float) -> ([Action], SweepReport) {
+    let tok_order: [str] = [];
+    let groups: {[Clip]} = dict::new();
+    for c in clips {
+        if !tok_order.contains(c.token) {
+            tok_order.push(c.token);
+            groups[c.token] = [];
+        }
+        let arr = groups[c.token]!;
+        arr.push(c);
+        groups[c.token] = arr;
+    }
+    let actions: [Action] = [];
+    let keep: [[Clip]] = [];
+    for tok in tok_order {
+        let cs = groups[tok]!;
+        let r = group_matches_verb(cs, pol, "skip", held, now);
+        if r != null {
+            actions.push(Action { verb = "drop", reason = f"rule `{r!.src}`", clips = cs });
+        } else {
+            keep.push(cs);
+        }
+    }
+    let used = 0;
+    for cs in keep { used += group_size(cs); }
+    let before = used;
+    for a in actions { before += group_size(a.clips); }
+
+    let pinned: [[Clip]] = [];
+    let free: [[Clip]] = [];
+    for cs in keep {
+        if group_matches_verb(cs, pol, "pin", held, now) != null {
+            pinned.push(cs);
+        } else {
+            free.push(cs);
+        }
+    }
+
+    // Insertion sort `free` by (not shed_rule, -size, min_ts).
+    for i in 1..free.len() {
+        let cur = free[i];
+        let cur_shed = group_matches_verb(cur, pol, "shed", held, now) != null;
+        let cur_sz = group_size(cur);
+        let cur_ts = group_min_ts(cur);
+        let j = i;
+        while j > 0 {
+            let prev = free[j - 1];
+            let prev_shed = group_matches_verb(prev, pol, "shed", held, now) != null;
+            let prev_sz = group_size(prev);
+            let prev_ts = group_min_ts(prev);
+            let cur_before = if cur_shed != prev_shed { cur_shed }
+                else if cur_sz != prev_sz { cur_sz > prev_sz }
+                else { cur_ts < prev_ts };
+            if cur_before {
+                free[j] = free[j - 1];
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        free[j] = cur;
+    }
+
+    let shed_count = 0;
+    let idx = 0;
+    while used > pol.budget && idx < free.len() {
+        let cs = free[idx];
+        idx += 1;
+        used -= group_size(cs);
+        let first = group_matches_verb(cs, pol, "shed", held, now) != null;
+        let why = if first { "a shed rule, over budget" } else { "largest unpinned, over budget" };
+        actions.push(Action { verb = "shed", reason = f"{why} ({human(pol.budget)})", clips = cs });
+        shed_count += 1;
+    }
+
+    let pinned_bytes = 0;
+    for cs in pinned { pinned_bytes += group_size(cs); }
+    let dropped = 0;
+    for a in actions { if a.verb == "drop" { dropped += 1; } }
+
+    let report = SweepReport {
+        budget = pol.budget,
+        before,
+        after = used,
+        groups = keep.len() - shed_count,
+        pinned = pinned.len(),
+        pinned_bytes,
+        over_budget_pinned = used > pol.budget,
+        dropped,
+        shed = shed_count,
+        errors = pol.errors,
+        actions,
+    };
+    (actions, report)
+}
 ```
 
 == The daemon
@@ -786,264 +1115,527 @@ the sweep shed, and any rule lines it could not read.
 read only when a rule uses `into-nina`, because it means reading every
 held page.
 
-```python
-# file: clipd.py
+```lina
+// file: clipd.lina
 
-SEED = f"""**clipboard rules**
+const SEED: str = "**clipboard rules**\n\n"
+    + "The clipboard daemon reads the `rules` blocks on this page before each\n"
+    + "capture and each sweep. One rule per line. `#` starts a comment. The\n"
+    + "clipboard page source (host/quick/clipboard/clipboard.memex) explains every\n"
+    + "word.\n\n"
+    + FENCE + "rules\n"
+    + "budget 1GiB          # all clip data together\n"
+    + "item-cap 8MiB        # one clip; 10 MiB is the ceiling\n\n"
+    + "# never keep backups of files passing through the clipboard on their way into Nina\n"
+    + "skip into-nina\n\n"
+    + "# pin kind image app com.figma.*\n"
+    + "# skip app com.apple.keychainaccess\n"
+    + "# shed ext .dmg .iso .zip\n"
+    + FENCE + "\n";
 
-The clipboard daemon reads the `rules` blocks on this page before each
-capture and each sweep. One rule per line. `#` starts a comment. The
-clipboard page source (host/quick/clipboard/clipboard.memex) explains every
-word.
+fn now_secs() -> float { time::now_ms().to_float() / 1000.0 }
 
-{FENCE}rules
-budget 1GiB          # all clip data together
-item-cap 8MiB        # one clip; 10 MiB is the ceiling
+fn report_to_json(rep: SweepReport) -> Value {
+    let d: {Value} = dict::new();
+    d["budget"] = Value::Number(rep.budget.to_float());
+    d["before"] = Value::Number(rep.before.to_float());
+    d["after"] = Value::Number(rep.after.to_float());
+    d["groups"] = Value::Number(rep.groups.to_float());
+    d["pinned"] = Value::Number(rep.pinned.to_float());
+    d["pinned_bytes"] = Value::Number(rep.pinned_bytes.to_float());
+    d["over_budget_pinned"] = Value::Bool(rep.over_budget_pinned);
+    d["dropped"] = Value::Number(rep.dropped.to_float());
+    d["shed"] = Value::Number(rep.shed.to_float());
+    let errs: [Value] = [];
+    for e in rep.errors { errs.push(Value::String(e)); }
+    d["errors"] = Value::Array(errs);
+    let acts: [Value] = [];
+    for a in rep.actions {
+        let ad: {Value} = dict::new();
+        ad["verb"] = Value::String(a.verb);
+        ad["reason"] = Value::String(a.reason);
+        let cids: [Value] = [];
+        for c in a.clips { cids.push(Value::String(c.id)); }
+        ad["cards"] = Value::Array(cids);
+        ad["bytes"] = Value::Number(group_size(a.clips).to_float());
+        acts.push(Value::Object(ad));
+    }
+    d["actions"] = Value::Array(acts);
+    Value::Object(d)
+}
 
-# never keep backups of files passing through the clipboard on their way into Nina
-skip into-nina
+fn extract_blob_hashes(text: str) -> [str] {
+    let out: [str] = [];
+    let matches = regex::find_all("blob:[0-9a-f]{64}", text) absolve |_| [];
+    for m in matches {
+        let h = m.slice_from(5);
+        if !out.contains(h) { out.push(h); }
+    }
+    out
+}
 
-# pin kind image app com.figma.*
-# skip app com.apple.keychainaccess
-# shed ext .dmg .iso .zip
-{FENCE}
-"""
+struct Daemon {
+    b: ClipBridge,
+    page: str,
+    rules_page: str,
+    n: int,
+    used: int,
+    policy: Policy,
+    policy_at: float,
+    held: [str],
+    held_at: float,
+    swept_at: float,
+}
 
+impl Daemon {
+    fn new(b: ClipBridge) -> Daemon {
+        Daemon {
+            b,
+            page = env_page(),
+            rules_page = env_rules_page(),
+            n = 0,
+            used = 0,
+            policy = Policy::new(),
+            policy_at = 0.0,
+            held = [],
+            held_at = 0.0,
+            swept_at = 0.0,
+        }
+    }
 
-class Daemon:
-    def __init__(self, bridge):
-        self.b = bridge
-        self.n = 0
-        self.used = 0
-        self.policy, self.policy_at = Policy(), 0.0
-        self.held, self.held_at = frozenset(), 0.0
-        self.swept_at = 0.0
+    fn issue(self, op: str, args: {Value}) -> Value! {
+        let f = self.b.issue_fn;
+        f(op, Value::Object(args))
+    }
 
-    # rules and the held set, cached
-    def rules(self):
-        if time.time() - self.policy_at > 10:
-            try:
-                self.policy = parse_rules(c["text"] for c in self.b.cards(RULES_PAGE))
-            except Exception as e:  # no rules page yet: defaults
-                self.policy = Policy()
-                self.policy.errors.append(f"rules page {RULES_PAGE!r}: {e}")
-            self.policy_at = time.time()
-        return self.policy
+    fn cards(self, page: str) -> [Value]! {
+        let f = self.b.cards_fn;
+        f(page)
+    }
 
-    def held_hashes(self):
-        if not self.rules().wants_held():
-            return frozenset()
-        if time.time() - self.held_at > 30:
-            out = set()
-            for pg in self.b.issue("pages", {}).get("pages", []):
-                if pg["name"] in (PAGE, RULES_PAGE):
-                    continue
-                try:
-                    for c in self.b.cards(pg["name"]):
-                        out.update(re.findall(r"blob:([0-9a-f]{64})", c.get("text", "")))
-                except Exception:
-                    pass
-            self.held, self.held_at = frozenset(out), time.time()
-        return self.held
+    fn rules(self) -> Policy {
+        let now = now_secs();
+        if now - self.policy_at > 10.0 {
+            let err = "";
+            let cs = self.cards(self.rules_page) absolve |e| { err = f"{e}"; [] };
+            if err != "" {
+                let p = Policy::new();
+                p.errors.push(f"rules page '{self.rules_page}': {err}");
+                self.policy = p;
+            } else {
+                let texts: [str] = [];
+                for c in cs { texts.push(c.get("text").str_or("")); }
+                self.policy = parse_rules(texts);
+            }
+            self.policy_at = now;
+        }
+        self.policy
+    }
 
-    # cards
-    def insert(self, ts, kind, text, props=None):
-        key = f"clip-{int(ts * 10)}-{self.n}"
-        self.n += 1
-        r = self.b.issue("insert_once", {"idempotency_key": key, "page": PAGE, "kind": kind, "text": text})
-        for k, v in (props or {}).items():
-            self.b.issue("prop", {"page": PAGE, "card": r["id"], "key": k, "value": str(v)})
-        return r["id"]
+    fn held_hashes(self) -> [str] {
+        if !self.rules().wants_held() { return []; }
+        let now = now_secs();
+        if now - self.held_at > 30.0 {
+            let out: [str] = [];
+            let pages_res = self.issue("pages", dict::new()) absolve |_| Value::Null;
+            for pg in pages_res.get("pages").as_array() ?? [] {
+                let nm = pg.get("name").str_or("");
+                if nm == "" || nm == self.page || nm == self.rules_page { continue; }
+                let cs = self.cards(nm) absolve |_| [];
+                for c in cs {
+                    for h in extract_blob_hashes(c.get("text").str_or("")) {
+                        if !out.contains(h) { out.push(h); }
+                    }
+                }
+            }
+            self.held = out;
+            self.held_at = now;
+        }
+        self.held
+    }
 
-    def note(self, ev, what):
-        self.insert(ev.get("ts", time.time()), "md", f"`{hhmmss(ev.get('ts', time.time()))}` *({what})*")
+    fn insert(self, ts: float, kind: str, text: str, props: {str}) -> str! {
+        let key = f"clip-{(ts * 10.0).to_int()}-{self.n}";
+        self.n += 1;
+        let a: {Value} = dict::new();
+        a["idempotency_key"] = Value::String(key);
+        a["page"] = Value::String(self.page);
+        a["kind"] = Value::String(kind);
+        a["text"] = Value::String(text);
+        let r = self.issue("insert_once", a)?;
+        let cid = r.get("id").str_or("");
+        for k in props.keys() {
+            let pa: {Value} = dict::new();
+            pa["page"] = Value::String(self.page);
+            pa["card"] = Value::String(cid);
+            pa["key"] = Value::String(k);
+            pa["value"] = Value::String(props[k]!);
+            self.issue("prop", pa)?;
+        }
+        cid
+    }
 
-    def store(self, ev, kind, name, mime, data, raw_len, b3, path=""):
-        """putblob + the data card. Falls back to a note on any refusal."""
-        ts = ev.get("ts", time.time())
-        try:
-            tok = self.b.issue("putblob", {"page": PAGE, "data": base64.b64encode(data).decode()})["token"]
-        except Exception as e:
-            return self.note(ev, f"{kind} {name} {human(raw_len)} — not stored: {e}")
-        label = f"clip {hhmmss(ts)} · {human(raw_len)}" + (f" · {ev['app']}" if ev.get("app") else "")
-        text = f"{label}\nimage {mime} {tok}\n" if kind == "image" else f"{name}\nfile {mime} {tok}\n"
-        self.insert(ts, kind, text, {
-            "clip-kind": kind, "clip-token": tok, "clip-bytes": len(data), "clip-raw-bytes": raw_len,
-            "clip-b3": b3 or tok[len("blob:"):], "clip-name": name, "clip-app": ev.get("app", ""),
-            "clip-path": path, "clip-ts": f"{ts:.3f}"})
-        self.used += len(data)
-        if self.used > self.rules().budget:
-            self.sweep()
+    fn note(self, ev: Value, what: str) -> ()! {
+        let ts = ev.get("ts").float_or(now_secs());
+        self.insert(ts, "md", f"`{hhmmss(ts)}` *({what})*", dict::new())?;
+        return;
+    }
 
-    def gate(self, ev, kind, name, raw_len, b3, path=""):
-        """None when the clip may be stored, else the reason it may not."""
-        pol = self.rules()
-        clip = {"kind": kind, "name": name, "raw": raw_len, "b3": b3, "app": ev.get("app", ""),
-                "path": path, "ts": ev.get("ts", time.time())}
-        rule = pol.first("skip", clip, self.held_hashes(), time.time())
-        if rule:
-            return f"not stored: rule `{rule.src}`"
-        if raw_len > pol.item_cap * 4:   # cannot compress under the cap; do not even read it
-            return f"over the {human(pol.item_cap)} item cap, not stored"
-        return None
+    fn store(self, ev: Value, kind: str, name: str, mime: str, data: Bytes, raw_len: int, b3: str, path: str) -> ()! {
+        let ts = ev.get("ts").float_or(now_secs());
+        let pa: {Value} = dict::new();
+        pa["page"] = Value::String(self.page);
+        pa["data"] = Value::String(data.to_base64());
+        let put_err = "";
+        let res = self.issue("putblob", pa) absolve |e| { put_err = f"{e}"; Value::Null };
+        if put_err != "" {
+            self.note(ev, f"{kind} {name} {human(raw_len)} — not stored: {put_err}")?;
+            return;
+        }
+        let tok = res.get("token").str_or("");
+        let app = ev.get("app").str_or("");
+        let label = f"clip {hhmmss(ts)} · {human(raw_len)}" + (if app != "" { f" · {app}" } else { "" });
+        let text = if kind == "image" {
+            f"{label}\nimage {mime} {tok}\n"
+        } else {
+            f"{name}\nfile {mime} {tok}\n"
+        };
+        let props: {str} = dict::new();
+        props["clip-kind"] = kind;
+        props["clip-token"] = tok;
+        props["clip-bytes"] = f"{data.len()}";
+        props["clip-raw-bytes"] = f"{raw_len}";
+        props["clip-b3"] = if b3 != "" { b3 } else if tok.starts_with("blob:") { tok.slice_from(5) } else { "" };
+        props["clip-name"] = name;
+        props["clip-app"] = app;
+        props["clip-path"] = path;
+        props["clip-ts"] = ts.format(3);
+        self.insert(ts, kind, text, props)?;
+        self.used += data.len();
+        if self.used > self.rules().budget {
+            self.sweep(false)?;
+        }
+        return;
+    }
 
-    # events
-    def handle(self, ev):
-        ts = ev.get("ts", time.time())
-        if is_concealed(ev):
-            if ev.get("spool"):           # never read, only removed
-                try:
-                    os.unlink(ev["spool"])
-                except OSError:
-                    pass
-            return self.insert(ts, "md", f"`{hhmmss(ts)}` *(concealed clip — password manager, content never recorded)*")
-        kind = ev.get("kind")
-        if kind == "text":
-            text = ev.get("text", "")
-            if not text.strip():
-                return
-            body = f"`{hhmmss(ts)}`\n\n{FENCE}\n{text}\n{FENCE}"
-            if ev.get("truncated"):
-                body += f"\n\n*(truncated — {ev.get('chars')} chars total)*"
-            return self.insert(ts, "md", body)
-        if kind == "image":
-            return self.image(ev)
-        if kind == "files":
-            for f in ev.get("files", []):
-                self.file(ev, f)
-            return
-        types = ", ".join(ev.get("types", [])[:4])
-        return self.insert(ts, "md", f"`{hhmmss(ts)}` *(non-text clip: {types})*")
+    fn gate(self, ev: Value, kind: str, name: str, raw_len: int, b3: str, path: str) -> str? {
+        let pol = self.rules();
+        let ts = ev.get("ts").float_or(now_secs());
+        let clip = Clip {
+            id = "",
+            kind,
+            token = "",
+            token_hash = "",
+            bytes = raw_len,
+            raw = raw_len,
+            b3,
+            name,
+            app = ev.get("app").str_or(""),
+            path,
+            ts,
+        };
+        let r = pol.first("skip", clip, self.held_hashes(), now_secs());
+        if r != null { return f"not stored: rule `{r!.src}`"; }
+        if raw_len > pol.item_cap * 4 {
+            return f"over the {human(pol.item_cap)} item cap, not stored";
+        }
+        null
+    }
 
-    def image(self, ev):
-        spool, mime, n = ev.get("spool"), ev.get("mime", "image/png"), ev.get("bytes", 0)
-        try:
-            why = self.gate(ev, "image", f"clip.{mime.split('/')[-1]}", n, ev.get("b3", ""))
-            if why is None and not spool:
-                why = "too large to spool, not stored"
-            if why is None and n > self.rules().item_cap:
-                why = f"over the {human(self.rules().item_cap)} item cap, not stored"
-            if why:
-                return self.note(ev, f"image {human(n)} — {why}")
-            with open(spool, "rb") as f:
-                data = f.read()
-            self.store(ev, "image", f"clip.{mime.split('/')[-1]}", mime, data, len(data), ev.get("b3", ""))
-        finally:
-            if spool:
-                try:
-                    os.unlink(spool)
-                except OSError:
-                    pass
+    fn handle(self, ev: Value) -> ()! {
+        let ts = ev.get("ts").float_or(now_secs());
+        if is_concealed(ev) {
+            let spool = ev.get("spool").str_or("");
+            if spool != "" {
+                fs::remove(spool) absolve |_| {};
+            }
+            self.insert(ts, "md", f"`{hhmmss(ts)}` *(concealed clip — password manager, content never recorded)*", dict::new())?;
+            return;
+        }
+        let kind = ev.get("kind").str_or("");
+        if kind == "text" {
+            let text = ev.get("text").str_or("");
+            if text.trim() == "" { return; }
+            let body = f"`{hhmmss(ts)}`\n\n{FENCE}\n{text}\n{FENCE}";
+            if ev.get("truncated") == Value::Bool(true) {
+                let chars = ev.get("chars").int_or(0);
+                body = body + f"\n\n*(truncated — {chars} chars total)*";
+            }
+            self.insert(ts, "md", body, dict::new())?;
+            return;
+        }
+        if kind == "image" {
+            self.handle_image(ev)?;
+            return;
+        }
+        if kind == "files" {
+            for f in ev.get("files").as_array() ?? [] {
+                self.handle_file(ev, f)?;
+            }
+            return;
+        }
+        let types: [str] = [];
+        for t in ev.get("types").as_array() ?? [] {
+            if types.len() < 4 { types.push(t.str_or("")); }
+        }
+        self.insert(ts, "md", f"`{hhmmss(ts)}` *(non-text clip: {types.join(", ")})*", dict::new())?;
+        return;
+    }
 
-    def file(self, ev, f):
-        name, n, path = f.get("name", "file"), f.get("bytes", 0), f.get("path", "")
-        if f.get("dir"):
-            return self.note(ev, f"folder {name} — folders are not stored")
-        why = self.gate(ev, "file", name, n, f.get("b3", ""), path)
-        if why:
-            return self.note(ev, f"file {name} {human(n)} — {why}")
-        try:
-            with open(path, "rb") as fh:
-                raw = fh.read(self.rules().item_cap * 4 + 1)
-        except OSError as e:
-            return self.note(ev, f"file {name} — not readable: {e.strerror}")
-        stored_name, mime, data = pack(name, raw)
-        if len(data) > self.rules().item_cap:
-            return self.note(ev, f"file {name} {human(len(raw))} — over the {human(self.rules().item_cap)} item cap, not stored")
-        self.store(ev, "file", stored_name, mime, data, len(raw), f.get("b3", ""), path)
+    fn handle_image(self, ev: Value) -> ()! {
+        let spool = ev.get("spool").str_or("");
+        let mime = ev.get("mime").str_or("image/png");
+        let n = ev.get("bytes").int_or(0);
+        let b3 = ev.get("b3").str_or("");
+        let mime_parts = mime.split("/");
+        let ext = mime_parts[mime_parts.len() - 1];
+        let img_name = f"clip.{ext}";
+        let run = || -> ()! {
+            let why = self.gate(ev, "image", img_name, n, b3, "") ?? "";
+            if why == "" && spool == "" {
+                why = "too large to spool, not stored";
+            }
+            if why == "" && n > self.rules().item_cap {
+                why = f"over the {human(self.rules().item_cap)} item cap, not stored";
+            }
+            if why != "" {
+                self.note(ev, f"image {human(n)} — {why}")?;
+                return;
+            }
+            let data = fs::read_bytes(spool)?;
+            self.store(ev, "image", img_name, mime, data, data.len(), b3, "")?;
+            return;
+        };
+        let err = "";
+        run() absolve |e| { err = f"{e}"; };
+        if spool != "" { fs::remove(spool) absolve |_| {}; }
+        if err != "" { raise t"{err}"; }
+        return;
+    }
 
-    # retention
-    def sweep(self, dry=False):
-        pol = self.rules()
-        cards = self.b.cards(PAGE)
-        clips = [c for c in (clip_of(x) for x in cards) if c]
-        actions, report = plan(clips, pol, self.held_hashes())
-        report["actions"] = [{"verb": a["verb"], "reason": a["reason"],
-                              "cards": [c["id"] for c in a["clips"]],
-                              "bytes": max(c["bytes"] for c in a["clips"])} for a in actions]
-        if not dry:
-            for a in actions:
-                for c in a["clips"]:
-                    self.tombstone(c, a)
-            self.used = report["after"]
-            self.status(report)
-        self.swept_at = time.time()
-        return report
+    fn handle_file(self, ev: Value, f: Value) -> ()! {
+        let name = f.get("name").str_or("file");
+        let n = f.get("bytes").int_or(0);
+        let path = f.get("path").str_or("");
+        let b3 = f.get("b3").str_or("");
+        if f.get("dir") == Value::Bool(true) {
+            self.note(ev, f"folder {name} — folders are not stored")?;
+            return;
+        }
+        let why = self.gate(ev, "file", name, n, b3, path);
+        if why != null {
+            self.note(ev, f"file {name} {human(n)} — {why!}")?;
+            return;
+        }
+        let max_read = self.rules().item_cap * 4 + 1;
+        let read_err = "";
+        let raw = fs::read_range(path, 0, max_read) absolve |e| { read_err = f"{e}"; bytes::zeros(0) };
+        if read_err != "" {
+            self.note(ev, f"file {name} — not readable: {read_err}")?;
+            return;
+        }
+        let (stored_name, mime, data) = pack_file(name, raw);
+        if data.len() > self.rules().item_cap {
+            self.note(ev, f"file {name} {human(raw.len())} — over the {human(self.rules().item_cap)} item cap, not stored")?;
+            return;
+        }
+        self.store(ev, "file", stored_name, mime, data, raw.len(), b3, path)?;
+        return;
+    }
 
-    def tombstone(self, c, a):
-        what = "dropped" if a["verb"] == "drop" else "shed"
-        text = (f"`{hhmmss(c['ts'])}` *({c['kind']} {c['name']} {human(c['raw'])} — "
-                f"data {what} by retention: {a['reason']})*")
-        r = self.b.issue("insert", {"page": PAGE, "kind": "md", "text": text, "after": c["id"]})
-        # No hash on the tombstone: any 64-digit hash left in the page keeps its blob.
-        for k, v in (("clip-kind", c["kind"]), ("clip-name", c["name"]),
-                     ("clip-raw-bytes", c["raw"]), ("clip-retired", what)):
-            self.b.issue("prop", {"page": PAGE, "card": r["id"], "key": k, "value": str(v)})
-        self.b.issue("delete", {"page": PAGE, "card": c["id"]})
+    fn sweep(self, dry: bool) -> SweepReport! {
+        let pol = self.rules();
+        let cs = self.cards(self.page)?;
+        let clips: [Clip] = [];
+        for x in cs {
+            let c = clip_of(x);
+            if c != null { clips.push(c!); }
+        }
+        let (actions, rep) = plan(clips, pol, self.held_hashes(), now_secs());
+        if !dry {
+            for a in actions {
+                for c in a.clips {
+                    self.tombstone(c, a)?;
+                }
+            }
+            self.used = rep.after;
+            self.write_status(rep)?;
+        }
+        self.swept_at = now_secs();
+        rep
+    }
 
-    def status(self, rep):
-        lines = [f"**retention status** — swept {hhmmss(time.time())}", "",
-                 f"holding {human(rep['after'])} of {human(rep['budget'])} in {rep['groups']} clips "
-                 f"({rep['pinned']} pinned, {human(rep['pinned_bytes'])})"]
-        if rep["over_budget_pinned"]:
-            lines.append("over budget, and every clip left is pinned: nothing more to shed")
-        for a in rep.get("actions", []):
-            lines.append(f"- {a['verb']} {human(a['bytes'])}: {a['reason']}")
-        for e in rep["errors"]:
-            lines.append(f"- rule error: {e}")
-        text = "\n".join(lines)
-        try:
-            cards = self.b.cards(RULES_PAGE)
-        except Exception:
-            return
-        mine = [c for c in cards if (c.get("props") or {}).get("clip-role") == "status"]
-        if mine:
-            self.b.issue("write", {"page": RULES_PAGE, "card": mine[0]["id"], "text": text})
-        else:
-            r = self.b.issue("insert", {"page": RULES_PAGE, "kind": "md", "text": text})
-            self.b.issue("prop", {"page": RULES_PAGE, "card": r["id"], "key": "clip-role", "value": "status"})
+    fn tombstone(self, c: Clip, a: Action) -> ()! {
+        let what = if a.verb == "drop" { "dropped" } else { "shed" };
+        let text = f"`{hhmmss(c.ts)}` *({c.kind} {c.name} {human(c.raw)} — data {what} by retention: {a.reason})*";
+        let ins: {Value} = dict::new();
+        ins["page"] = Value::String(self.page);
+        ins["kind"] = Value::String("md");
+        ins["text"] = Value::String(text);
+        ins["after"] = Value::String(c.id);
+        let r = self.issue("insert", ins)?;
+        let tid = r.get("id").str_or("");
+        // No hash on the tombstone: any 64-digit hash left in the page keeps its blob.
+        let pairs = [
+            ("clip-kind", c.kind),
+            ("clip-name", c.name),
+            ("clip-raw-bytes", f"{c.raw}"),
+            ("clip-retired", what),
+        ];
+        for (k, v) in pairs {
+            let pa: {Value} = dict::new();
+            pa["page"] = Value::String(self.page);
+            pa["card"] = Value::String(tid);
+            pa["key"] = Value::String(k);
+            pa["value"] = Value::String(v);
+            self.issue("prop", pa)?;
+        }
+        let del: {Value} = dict::new();
+        del["page"] = Value::String(self.page);
+        del["card"] = Value::String(c.id);
+        self.issue("delete", del)?;
+        return;
+    }
 
-    def seed_rules(self):
-        try:
-            self.b.cards(RULES_PAGE)
-            return f"{RULES_PAGE!r} exists, left as it is"
-        except Exception:
-            pass
-        self.b.issue("create", {"name": RULES_PAGE})
-        self.b.issue("insert", {"page": RULES_PAGE, "kind": "md", "text": SEED})
-        return f"made {RULES_PAGE!r}"
+    fn write_status(self, rep: SweepReport) -> ()! {
+        let lines = [
+            f"**retention status** — swept {hhmmss(now_secs())}",
+            "",
+            f"holding {human(rep.after)} of {human(rep.budget)} in {rep.groups} clips ({rep.pinned} pinned, {human(rep.pinned_bytes)})",
+        ];
+        if rep.over_budget_pinned {
+            lines.push("over budget, and every clip left is pinned: nothing more to shed");
+        }
+        for a in rep.actions {
+            lines.push(f"- {a.verb} {human(group_size(a.clips))}: {a.reason}");
+        }
+        for e in rep.errors {
+            lines.push(f"- rule error: {e}");
+        }
+        let text = lines.join("\n");
+        let err = "";
+        let cs = self.cards(self.rules_page) absolve |e| { err = f"{e}"; [] };
+        if err != "" { return; }
+        let mine_id = "";
+        for c in cs {
+            if c.get("props").get("clip-role").str_or("") == "status" {
+                mine_id = c.get("id").str_or("");
+                break;
+            }
+        }
+        if mine_id != "" {
+            let wa: {Value} = dict::new();
+            wa["page"] = Value::String(self.rules_page);
+            wa["card"] = Value::String(mine_id);
+            wa["text"] = Value::String(text);
+            self.issue("write", wa)?;
+        } else {
+            let ia: {Value} = dict::new();
+            ia["page"] = Value::String(self.rules_page);
+            ia["kind"] = Value::String("md");
+            ia["text"] = Value::String(text);
+            let r = self.issue("insert", ia)?;
+            let pa: {Value} = dict::new();
+            pa["page"] = Value::String(self.rules_page);
+            pa["card"] = Value::String(r.get("id").str_or(""));
+            pa["key"] = Value::String("clip-role");
+            pa["value"] = Value::String("status");
+            self.issue("prop", pa)?;
+        }
+        return;
+    }
 
-    def run(self, stream):
-        try:
-            self.sweep()
-        except Exception as e:
-            print(f"clipd: first sweep failed: {e}", file=sys.stderr, flush=True)
-        for line in stream:
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            try:
-                self.handle(ev)
-                if time.time() - self.swept_at > 600:
-                    self.sweep()
-            except Exception as e:
-                print(f"clipd: {ev.get('kind')} clip failed: {e}", file=sys.stderr, flush=True)
+    fn seed_rules(self) -> str! {
+        let exists = true;
+        self.cards(self.rules_page) absolve |_| { exists = false; [] };
+        if exists { return f"'{self.rules_page}' exists, left as it is"; }
+        let ca: {Value} = dict::new();
+        ca["name"] = Value::String(self.rules_page);
+        self.issue("create", ca)?;
+        let ia: {Value} = dict::new();
+        ia["page"] = Value::String(self.rules_page);
+        ia["kind"] = Value::String("md");
+        ia["text"] = Value::String(SEED);
+        self.issue("insert", ia)?;
+        f"made '{self.rules_page}'"
+    }
 
+    fn process_line(self, line: str) {
+        let trimmed = line.trim();
+        if trimmed == "" { return; }
+        let parse_err = "";
+        let ev = parse::from_json(trimmed) absolve |e| { parse_err = f"{e}"; Value::Null };
+        if parse_err != "" { return; }
+        self.handle(ev) absolve |e| {
+            let k = ev.get("kind").str_or("?");
+            sys::eprint(f"clipd: {k} clip failed: {e}");
+        };
+        if now_secs() - self.swept_at > 600.0 {
+            self.sweep(false) absolve |e| {
+                sys::eprint(f"clipd: periodic sweep failed: {e}");
+                SweepReport { budget = 0, before = 0, after = 0, groups = 0, pinned = 0, pinned_bytes = 0, over_budget_pinned = false, dropped = 0, shed = 0, errors = [], actions = [] }
+            };
+        }
+    }
 
-def main(argv):
-    d = Daemon(Bridge())
-    if argv[1:2] == ["sweep"]:
-        print(json.dumps(d.sweep(dry="--dry-run" in argv), indent=1))
-    elif argv[1:2] == ["seed-rules"]:
-        print(d.seed_rules())
-    else:
-        d.run(sys.stdin)
-    return 0
+    fn first_sweep(self) {
+        self.sweep(false) absolve |e| {
+            sys::eprint(f"clipd: first sweep failed: {e}");
+            SweepReport { budget = 0, before = 0, after = 0, groups = 0, pinned = 0, pinned_bytes = 0, over_budget_pinned = false, dropped = 0, shed = 0, errors = [], actions = [] }
+        };
+    }
 
+    fn run_lines(self, input: str) {
+        self.first_sweep();
+        for line in input.split("\n") {
+            self.process_line(line);
+        }
+    }
 
-if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    fn run_watch(self, watch_bin: str) -> ()! {
+        self.first_sweep();
+        let ch = process::spawn(watch_bin, [], SpawnOpts::new().stdin("ignore").stdout("pipe").stderr("inherit"))?;
+        loop {
+            for ev in process::poll_events([ch], 500) {
+                match ev {
+                    ProcEvent::Stdout { id: _, line } => { self.process_line(line); }
+                    ProcEvent::Exited { id: _, code: _, signal: _ } => { return; }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn clipd_main() {
+    let argv = sys::args();
+    let run = || -> ()! {
+        let b = http_bridge(env_port())?;
+        let d = Daemon::new(b);
+        if argv.len() >= 1 && argv[0] == "sweep" {
+            let dry = argv.contains("--dry-run");
+            let rep = d.sweep(dry)?;
+            print(parse::to_json(report_to_json(rep))?);
+        } else if argv.len() >= 1 && argv[0] == "seed-rules" {
+            print(d.seed_rules()?);
+        } else if argv.len() >= 1 && argv[0] == "watch" {
+            let bin = if argv.len() >= 2 { argv[1] } else { "./clipwatch" };
+            d.run_watch(bin)?;
+        } else {
+            let text = sys::stdin()?;
+            d.run_lines(text);
+        }
+        return;
+    };
+    run() absolve |e| {
+        sys::eprint(f"clipd: {e}");
+        sys::exit(1);
+    };
+}
+
+if (sys::env("CLIPD_LIB_ONLY") ?? "") != "1" {
+    clipd_main();
+}
 ```
 
 == Where the clipboard page goes
@@ -1081,10 +1673,10 @@ v1 ran as `sh -c './clipwatch | python3 clipboard-loop.py'` in
 at 20:03. These are its steps:
 
 ```sh
-host/quick/clipboard/build.sh ~/.nina/clipboard/v2      # tangle + swiftc
-CLIP_PORT=4464 python3 ~/.nina/clipboard/v2/clipd.py seed-rules
-pkill -f 'clipboard-loop.py'; pkill -x clipwatch         # stop v1
-cd ~/.nina/clipboard/v2 && nohup sh -c 'CLIP_PORT=4464 ./clipwatch | CLIP_PORT=4464 python3 clipd.py' >> clipd.log 2>&1 &
+tools/memex clipboard-tangle --build ~/.nina/clipboard/v2        # tangle + swiftc
+CLIP_PORT=4464 tools/lina run ~/.nina/clipboard/v2/clipd.lina -- seed-rules
+pkill -f 'clipboard-loop.py'; pkill -x clipwatch                 # stop v1
+cd ~/.nina/clipboard/v2 && nohup sh -c 'CLIP_PORT=4464 tools/lina run clipd.lina -- watch ./clipwatch' >> clipd.log 2>&1 &
 ```
 
 v2 writes to the same `clipboard` page. Old v1 cards have no `clip-token`

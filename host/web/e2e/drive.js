@@ -981,7 +981,7 @@ export class Driver {
         // but `.` is 46 — forward-delete — and `-` is 45 (insert): those
         // keydowns edit instead of typing. For punctuation prefer
         // `Input.insertText` (one call per character keeps the timing of
-        // real typing); see editor_assist_try.js.
+        // real typing); see editor_assist_try.lina.
         const d = defs[key] ?? { windowsVirtualKeyCode: key.charCodeAt(0), key, text: key };
         // A key with no `text` makes no char input, but keyDown still
         // carries its editing action (Backspace, arrows); keyUp is keyUp.

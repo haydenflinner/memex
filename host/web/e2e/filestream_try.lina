@@ -1,0 +1,999 @@
+/// filestream_try.lina — big files, end to end (docs/medium.md "Big
+/// files"): a real keeper, a dev relay, two people. Alice puts a file on a
+/// page she shares with Bob; Bob downloads it.
+///
+///   1. A random file through the host. Alice picks the file, the host
+///      takes every part, and Bob presses `download`: the browser saves
+///      the file, and its bytes equal the source's.
+///   2. A file past 4 GiB (default 4.3 GiB, so every offset crosses
+///      2^32). Alice drops it on the page. Bob reads the whole stream
+///      and windows of it by Range; both equal the source. The browsers'
+///      memory stays far under the file's size on both sides.
+///   3. A host with no room. The keeper refuses the parts (`quota`), the
+///      card says so, the page still reaches Bob, and Bob's download
+///      comes from Alice's device over the live link, byte for byte.
+///   4. A reader who was away. Bob closes his browser, Alice writes a
+///      card and sends a file, Bob comes back to the page he left open:
+///      the card and the file reach him and his card says "on the host".
+///
+/// The big file is sparse by default: blocks of random bytes at the
+/// start, across 2^31 and 2^32, and at the end, zeros between. The whole
+/// 4.3 GiB travels the reader's path, but the equal zero parts are one
+/// blob on the host, so the run needs about 100 MB of disk. `--dense`
+/// fills the file with random bytes: the host then stores all of it, and
+/// `--save` also writes Bob's copy to the disk (budget three times the
+/// size).
+///
+///     tools/build-lock tools/lina run host/web/e2e/filestream_try.lina -- [--size 4.3G] [--dense] [--save] [--only 1,2,3,4]
+///
+/// The 4.3 GiB case runs as two jobs, because one job may hold the build
+/// lock for five minutes: `--only 2 --phase send --state DIR` ends when
+/// the host holds the file, and `--only 2 --phase read --state DIR` starts
+/// the same host again with Bob alone (Alice's browser is gone) and reads
+/// it back. A send that runs out of time stops, and `--phase send-more`
+/// carries it on in a new browser session: Alice drops the file again and
+/// only the parts the host lacks go. `--seg i/n` reads one byte range a
+/// job. `tools/filestream-4g.lina [--dense]` runs the whole sequence.
+///
+/// The files on the disk are made and read with `dd`, `head`, `od` and a
+/// sha256 tool (`sha256sum`, else `shasum -a 256`); the host's store is
+/// read with `sqlite3`; memory with `ps`. A browser's memory is sampled
+/// every 500 ms by this script run again as `--watch-rss`, so a long read
+/// in the page does not stop the sampling.
+///
+/// Needs the keeper and relay debug builds and current wasm packages.
+// r[verify medium.file-stream]
+
+use "livenet";
+use "sent";
+use "vitekit";
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::net;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+
+const PART: int = 4194304
+const MIB: int = 1048576
+/// One job may hold the build lock for 300 s. A send that is not done by
+/// this point stops cleanly; `--phase send-more` carries it on.
+const BUDGET_MS: int = 215000
+
+// ---- arguments ------------------------------------------------------------
+
+fn arg(args: [str], name: str, dflt: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == name { return if i + 1 < args.len() { args[i + 1] } else { dflt }; }
+    }
+    dflt
+}
+
+fn size_of(s: str) -> int {
+    let m = regex::captures("(?i)^([0-9.]+)\\s*([KMGT]?)", s) absolve |_| [];
+    if m.len() < 3 { return 0; }
+    let k = match m[2].to_upper() { "K" => 1, "M" => 2, "G" => 3, "T" => 4, _ => 0 };
+    ((m[1].to_float() ?? 0.0) * 1024.0.pow(k.to_float())).floor().to_int()
+}
+
+/// `x` with `digits` decimals (JS `toFixed`).
+fn fixed(x: float, digits: int) -> str {
+    let scale = 1;
+    for _ in 0..digits { scale = scale * 10; }
+    let r = (x * scale.to_float()).round().to_int();
+    if digits == 0 { return f"{r}"; }
+    let a = r.abs();
+    let fs = f"{a mod scale}";
+    while fs.len() < digits { fs = "0" + fs; }
+    (if r < 0 { "-" } else { "" }) + f"{a ~/ scale}." + fs
+}
+
+fn secs_since(t: int) -> str {
+    fixed((time::now_ms() - t).to_float() / 1000.0, 1)
+}
+
+fn json_of(v: Value) -> str {
+    parse::to_json(v) absolve |_| "?"
+}
+
+fn matches(re: str, s: str) -> bool {
+    regex::is_match(re, s) absolve |_| false
+}
+
+fn sq(s: str) -> str { "'" + s.split("'").join("'\\''") + "'" }
+
+/// `sh -c cmd`, its output, or "" when it fails.
+fn sh(cmd: str) -> str {
+    process::run("sh", ["-c", cmd], null, SpawnOpts::new().stdin("ignore").stderr("ignore")) absolve |_failed| ""
+}
+
+/// The suite's tally; a check prints `ok NAME` or `FAIL NAME — DETAIL`.
+struct Results { failed: bool }
+
+impl Results {
+    fn ok(self, name: str, cond: bool, detail: str) {
+        if cond { print(f"ok {name}"); } else { print(f"FAIL {name} — {detail}"); }
+        if !cond { self.failed = true; }
+    }
+}
+
+fn note(s: str) {
+    print(f"   {s}");
+}
+
+// ---- files on the disk ----------------------------------------------------
+
+/// The sha256 tool on this machine: `sha256sum` (Linux) or `shasum -a 256` (macOS).
+fn sha_tool() -> str {
+    if sh("command -v sha256sum").trim() != "" { "sha256sum" } else { "shasum -a 256" }
+}
+
+/// `len` random bytes written at `at` in the file at `path`, the rest of
+/// the file kept. The first piece reaches a 4 KiB edge one byte a block;
+/// the rest goes 4 KiB a block.
+fn write_random(path: str, at: int, len: int) @scans {
+    let head = (4096 - at.wrap(4096)).wrap(4096).min(len);
+    if head > 0 {
+        sh(f"head -c {head} /dev/urandom | dd of={sq(path)} bs=1 seek={at} conv=notrunc 2>/dev/null");
+    }
+    let rest = len - head;
+    if rest > 0 {
+        sh(f"head -c {rest} /dev/urandom | dd of={sq(path)} bs=4096 seek={(at + head) ~/ 4096} conv=notrunc 2>/dev/null");
+    }
+}
+
+/// A file of `size` bytes. Dense: random all through. Sparse: random
+/// blocks where offsets are most likely to go wrong, holes elsewhere.
+fn make_file(path: str, size: int, dense: bool) -> [[int]] {
+    sh(f"dd if=/dev/zero of={sq(path)} bs=1 count=0 seek={size} 2>/dev/null");
+    let blocks: [[int]] = [];
+    if dense {
+        let at = 0;
+        while at < size {
+            blocks.push([at, (8 * MIB).min(size - at)]);
+            at += 8 * MIB;
+        }
+        sh(f"head -c {size} /dev/urandom | dd of={sq(path)} bs=4096 conv=notrunc 2>/dev/null");
+    } else {
+        // not a multiple of a part: blocks straddle part edges
+        let b = 3 * MIB + 4321;
+        for at in [0, (1 << 31) - MIB, (1 << 32) - MIB, size ~/ 2 + 12345, size - b] {
+            if at >= 0 && at + b <= size { blocks.push([at, b]); }
+        }
+        for blk in blocks { write_random(path, blk[0], blk[1]); }
+    }
+    blocks
+}
+
+/// Bytes from a hex string.
+fn hex_bytes(h: str) -> [int] {
+    let digits = "0123456789abcdef";
+    let cs = h.to_lower().chars();
+    let val = |c: str| {
+        let v = 0;
+        for k in 0..16 {
+            if digits.slice(k, k + 1) == c { v = k; }
+        }
+        v
+    };
+    let out: [int] = [];
+    let i = 0;
+    while i + 1 < cs.len() {
+        out.push(val(cs[i]) * 16 + val(cs[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+/// A file's digest: sha256 over the sha256 of each 4 MiB window. The
+/// page computes the same from the stream (WebCrypto has no running
+/// digest, and a window is as much as either side holds).
+struct Tree { digest: str, total: int }
+
+fn tree_digest(path: str) -> Tree {
+    let total = fs::size(path) absolve |_| 0;
+    let windows = (total + PART - 1) ~/ PART;
+    let lines = sh(f"i=0; while [ $i -lt {windows} ]; do dd if={sq(path)} bs={PART} skip=$i count=1 2>/dev/null | {sha_tool()}; i=$((i+1)); done");
+    let all: [int] = [];
+    for l in lines.split("\n") {
+        if l.trim().len() >= 64 { all = all + hex_bytes(l.trim().slice(0, 64)); }
+    }
+    Tree { digest: crypto::sha256_bytes(bytes::from_list(all) absolve |_| bytes::zeros(0)), total }
+}
+
+fn tree_json(t: Tree) -> str {
+    f"{{\"digest\":\"{t.digest}\",\"total\":{t.total}}}"
+}
+
+fn sha256_file(path: str) -> str {
+    let out = sh(f"{sha_tool()} < {sq(path)}").trim();
+    if out.len() >= 64 { out.slice(0, 64) } else { out }
+}
+
+/// `len` bytes at `at` of a file, as hex.
+fn read_at_hex(path: str, at: int, len: int) -> str {
+    sh(f"dd if={sq(path)} bs=1 skip={at} count={len} 2>/dev/null | od -An -v -tx1 | tr -d ' \\n'").trim()
+}
+
+/// The names in a folder ([] when it is not there).
+fn names_in(dir: str) -> [str] {
+    (fs::list_dir(dir) absolve |_none| []).map(|p| p.split("/")[p.split("/").len() - 1])
+}
+
+fn saved_whole(dir: str, saved: str, size: int) -> bool {
+    fs::exists(saved) && (fs::size(saved) absolve |_| -1) == size && !names_in(dir).any(|f| f.ends_with(".crdownload"))
+}
+
+// ---- memory ---------------------------------------------------------------
+
+/// Resident memory of a process and every process under it, in MiB.
+fn tree_rss(pid: int) -> int {
+    let out = process::run("ps", ["-axo", "pid=,ppid=,rss="], null, SpawnOpts::new().stdin("ignore")) absolve |_| "";
+    let kids: {str: [int]} = dict::new();
+    let rss: {str: int} = dict::new();
+    for l in out.trim().split("\n") {
+        let f = l.trim().split(" ").filter(|x| x != "");
+        if f.len() < 3 { continue; }
+        let p = f[0].to_int() ?? 0;
+        let pp = f[1].to_int() ?? 0;
+        rss[f"{p}"] = f[2].to_int() ?? 0;
+        let ks = kids.get(f"{pp}") ?? [];
+        ks.push(p);
+        kids[f"{pp}"] = ks;
+    }
+    let sum = 0;
+    let todo = [pid];
+    while todo.len() > 0 {
+        let p = todo.pop()!;
+        sum += rss.get(f"{p}") ?? 0;
+        for k in kids.get(f"{p}") ?? [] { todo.push(k); }
+    }
+    (sum.to_float() / 1024.0).round().to_int()
+}
+
+/// A browser's memory, sampled every 500 ms by a child process until
+/// stopped; `peak` is the most seen.
+struct Memory { base: int, peak: int, file: str, child: Child? }
+
+impl Memory {
+    fn stop(self) {
+        if self.child != null {
+            self.child!.kill() absolve |_gone| {};
+            self.child = null;
+            let seen = (fs::read(self.file) absolve |_| "").trim().to_int() ?? 0;
+            self.peak = self.peak.max(seen);
+        }
+    }
+    fn grew(self) -> int { self.peak - self.base }
+}
+
+fn watch_memory(b: Browser, work: str) -> Memory {
+    let pid = b.d.cdp.pid;
+    let base = tree_rss(pid);
+    let file = f"{work}/rss-{b.label}-{time::now_ms()}";
+    let lina = sys::env("LINA_BIN") ?? (livenet_root() + "/tools/lina");
+    let me = (Path::here() / "filestream_try.lina").to_string();
+    let c = process::spawn(lina, ["run", me, "--", "--watch-rss", f"{pid}", file, f"{sys::pid()}"], SpawnOpts::new().stdin("ignore").stdout("ignore").stderr("ignore")) absolve |_no_sampler| process::Child { id = -1 };
+    let child: Child? = if c.id == -1 { null } else { c };
+    Memory { base, peak: base, file, child }
+}
+
+/// The sampler: write the peak of `pid`'s tree to `file` every 500 ms
+/// until `owner` is gone.
+fn watch_rss(pid: int, file: str, owner: int) {
+    let peak = 0;
+    while process::pid_alive(owner) {
+        peak = peak.max(tree_rss(pid));
+        fs::write(file, f"{peak}") absolve |_retry| {};
+        time::sleep_ms(500);
+    }
+}
+
+// ---- the browsers ---------------------------------------------------------
+
+struct Browser { d: Drive, label: str }
+
+/// What a run started: browsers, services, and the folder it works in.
+struct Run {
+    t: Results,
+    work: str,
+    base: str,
+    browsers: [Browser],
+    services: [Service],
+}
+
+impl Run {
+    fn launch(self, profile: str, label: str) -> Browser! {
+        let opts = DriveOpts::default();
+        opts.profile = profile;
+        let b = Browser { d: Drive::launch(opts)?, label };
+        self.browsers.push(b);
+        b
+    }
+
+    /// Closes `b` and forgets it.
+    fn close(self, b: Browser) {
+        b.d.close();
+        self.browsers = self.browsers.filter(|x| x.label != b.label);
+    }
+}
+
+fn net_js(expr: str) -> str { "__lit.network()" + expr }
+
+/// The file card's state on a browser: the phase its frame shows.
+fn card_state(name: str) -> str {
+    f"(() => {{
+    const c = __lit.cards.find((c) => c.kind === 'file' && c.text.split('\\n')[0] === {js_str(name)});
+    if (!c) return null;
+    const el = document.querySelector('[data-card-id=\"' + c.id + '\"] .filestream');
+    return {{ id: c.id, phase: el?.dataset.phase ?? null, line: el?.querySelector('.filestate')?.textContent.trim() ?? '', dl: el?.querySelector('a.filedl')?.href ?? null, text: c.text.length }};
+}})()"
+}
+
+/// `expr`, read every `interval_ms`, until it is truthy or `timeout_ms`
+/// pass (js `poll(expr, Boolean, { timeout, interval })`).
+fn poll_every(d: Drive, expr: str, timeout_ms: int, interval_ms: int) -> bool {
+    let t0 = time::now_ms();
+    loop {
+        let v = d.eval_js_timeout("(async () => !!(await (" + expr + ")))()", 30000) absolve |_| Value::Bool(false);
+        if v == Value::Bool(true) { return true; }
+        if time::now_ms() - t0 >= timeout_ms { return false; }
+        d.elapse(interval_ms);
+    }
+}
+
+/// `poll_every` that raises on a time-out (js `waitFor` with an interval).
+fn wait_every(d: Drive, expr: str, timeout_ms: int, interval_ms: int, label: str) -> ()! {
+    if !poll_every(d, expr, timeout_ms, interval_ms) { raise t"waitFor timed out after {timeout_ms}ms: {label}"; }
+    return;
+}
+
+/// Hand a file to the "put a file on the page" picker: what choosing it
+/// in the browser's file dialog does.
+fn pick_file(b: Browser, path: str) -> ()! {
+    let p = cdp_obj();
+    p["depth"] = vnum(0);
+    let root = b.d.send("DOM.getDocument", p)?;
+    let q = cdp_obj();
+    q["nodeId"] = root.get("root").get("nodeId");
+    q["selector"] = vstr("input.anyfile");
+    let node = (b.d.send("DOM.querySelector", q)?).get("nodeId");
+    if node.int_or(0) == 0 { raise t"no any-file input on the page"; }
+    let f = cdp_obj();
+    f["nodeId"] = node;
+    f["files"] = Value::Array([vstr(path)]);
+    b.d.send("DOM.setFileInputFiles", f)?;
+    return;
+}
+
+/// Drop a file from the desktop onto blank paper.
+fn drop_file(b: Browser, path: str) -> ()! {
+    let at = (b.d.eval_js("__lit.blankXY()")?).as_array() ?? [];
+    if at.len() < 2 { raise t"no blank paper to drop on"; }
+    for kind in ["dragEnter", "dragOver", "drop"] {
+        let data = cdp_obj();
+        data["items"] = Value::Array([]);
+        data["files"] = Value::Array([vstr(path)]);
+        data["dragOperationsMask"] = vnum(1);
+        let p = cdp_obj();
+        p["type"] = vstr(kind);
+        p["x"] = at[0];
+        p["y"] = at[1];
+        p["data"] = Value::Object(data);
+        send_drag(b, p)?;
+    }
+    return;
+}
+
+/// One drag event; the drop sends three in a row.
+fn send_drag(b: Browser, p: {Value}) -> ()! @scans {
+    b.d.send("Input.dispatchDragEvent", p)?;
+    return;
+}
+
+/// Read the whole stream at `url` in the page and digest it the way
+/// `tree_digest` does. Holds one window at a time.
+fn stream_digest(url: str) -> str {
+    f"(async () => {{
+    const PART = {PART};
+    const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+    const r = await fetch({js_str(url)});
+    if (!r.ok) return JSON.stringify({{ status: r.status, error: await r.text() }});
+    const reader = r.body.getReader();
+    const digests = [];
+    let win = new Uint8Array(PART), inWin = 0, total = 0;
+    for (;;) {{
+        const {{ done, value }} = await reader.read();
+        if (done) break;
+        let at = 0;
+        while (at < value.length) {{
+            const n = Math.min(PART - inWin, value.length - at);
+            win.set(value.subarray(at, at + n), inWin);
+            inWin += n; at += n;
+            if (inWin === PART) {{ digests.push(new Uint8Array(await crypto.subtle.digest('SHA-256', win))); inWin = 0; }}
+        }}
+        total += value.length;
+    }}
+    if (inWin) digests.push(new Uint8Array(await crypto.subtle.digest('SHA-256', win.subarray(0, inWin))));
+    const all = new Uint8Array(digests.length * 32);
+    digests.forEach((d, i) => all.set(d, i * 32));
+    return JSON.stringify({{ status: r.status, total, len: r.headers.get('content-length'), etag: r.headers.get('etag'), cd: r.headers.get('content-disposition'), digest: hex(await crypto.subtle.digest('SHA-256', all)) }});
+}})()"
+}
+
+/// Read bytes `from`-`to` of the stream and digest each 4 MiB window.
+/// `hex` is the windows' sha256s end to end: the ranges of one file,
+/// joined in order and hashed, give `tree_digest`.
+fn seg_digests(url: str, from: int, to: int) -> str {
+    f"(async () => {{
+    const PART = {PART};
+    const r = await fetch({js_str(url)}, {{ headers: {{ Range: 'bytes={from}-{to}' }} }});
+    if (!r.ok) return JSON.stringify({{ status: r.status, error: await r.text() }});
+    const reader = r.body.getReader();
+    let hex = '';
+    const add = async (b) => {{ hex += [...new Uint8Array(await crypto.subtle.digest('SHA-256', b))].map((x) => x.toString(16).padStart(2, '0')).join(''); }};
+    let win = new Uint8Array(PART), inWin = 0, total = 0;
+    for (;;) {{
+        const {{ done, value }} = await reader.read();
+        if (done) break;
+        let at = 0;
+        while (at < value.length) {{
+            const n = Math.min(PART - inWin, value.length - at);
+            win.set(value.subarray(at, at + n), inWin);
+            inWin += n; at += n;
+            if (inWin === PART) {{ await add(win); inWin = 0; }}
+        }}
+        total += value.length;
+    }}
+    if (inWin) await add(win.subarray(0, inWin));
+    return JSON.stringify({{ status: r.status, total, cr: r.headers.get('content-range'), etag: r.headers.get('etag'), cd: r.headers.get('content-disposition'), hex }});
+}})()"
+}
+
+fn range_hex(url: str, at: int, len: int) -> str {
+    f"(async () => {{
+    const r = await fetch({js_str(url)}, {{ headers: {{ Range: 'bytes={at}-{at + len - 1}' }} }});
+    const b = new Uint8Array(await r.arrayBuffer());
+    return JSON.stringify({{ status: r.status, cr: r.headers.get('content-range'), hex: [...b].map((x) => x.toString(16).padStart(2, '0')).join('') }});
+}})()"
+}
+
+/// A page expression that answers JSON text, parsed.
+fn eval_text_json(d: Drive, expr: str, ms: int) -> Value! @scans {
+    let v = d.eval_js_timeout(expr, ms)?;
+    parse::from_json(v.str_or("null"))
+}
+
+/// `expr` in the page, its failure named by the step it belongs to.
+fn step(d: Drive, what: str, expr: str, ms: int) -> Value! {
+    let err = "";
+    let v = d.eval_js_timeout(expr, ms) absolve |e| { err = f"{e}"; Value::Null };
+    if err != "" { raise t"{what}: {err}"; }
+    v
+}
+
+// ---- the host -------------------------------------------------------------
+
+/// The host for a run. With `keep` (a folder), the relay's port, the
+/// keeper's store and so its id stay the same across two runs.
+struct Host { keeper: Service, url: str }
+
+fn host(run: Run, extra: [str], keep: str) -> Host! {
+    let relay_args = ["--bind", "127.0.0.1"];
+    if keep != "" {
+        fs::make_dir(keep) absolve |_exists| {};
+        let f = keep + "/relay-port";
+        let port = if fs::exists(f) { (fs::read(f)?).trim().to_int() ?? 0 } else { net::free_port()? };
+        fs::write(f, f"{port}")?;
+        // A job that was stopped from outside never ran its cleanup: its
+        // keeper still serves this store under the same id, and its relay
+        // still holds the port. A browser that reached the old keeper saw
+        // none of the newer writes. Stop both before starting again.
+        process::run("pkill", ["-f", f"literate-keeper --dir {keep}/keeper"], null, SpawnOpts::new().stdin("ignore")) absolve |_none| "";
+        let pids = process::run("lsof", ["-ti", f"tcp:{port}"], null, SpawnOpts::new().stdin("ignore")) absolve |_none| "";
+        for p in pids.split("\n").filter(|x| x.trim() != "") {
+            process::kill_pid(p.trim().to_int() ?? 0, "SIGKILL") absolve |_gone| false;
+        }
+        time::sleep_ms(500);
+        relay_args = relay_args + ["--port", f"{port}"];
+    }
+    let relay = start_service("relay", relay_args, 600000)?;
+    run.services.push(relay);
+    let kargs = ["--relay", relay.field("url"), "--name", "keeper", "--timeout", "30000"];
+    if keep != "" { kargs = kargs + ["--dir", keep + "/keeper"]; }
+    for e in extra { kargs = kargs + ["--extra", e]; }
+    let keeper = start_service("keeper", kargs, 120000)?;
+    run.services.push(keeper);
+    Host { keeper, url: run.base + "?relay=" + relay.field("url") + "&library=" + keeper.field("id") + "&home" }
+}
+
+/// Opens the page `id` on `b` until it is the page shown (every 3 s).
+fn open_mirror(b: Browser, id: str) -> ()! {
+    let m = js_str(id);
+    wait_every(b.d, f"(async () => {{ if (__lit.doc?.id === {m}) return true; await __lit.openPageId({m}); return false; }})()", 60000, 3000, "bob opens the shared page")
+}
+
+/// Two people on one host: Alice with a page shared to Bob.
+struct People { a: Browser, b: Browser, keeper: Service, page: str, mirror: str, url: str }
+
+fn two_people(run: Run, tag: str, extra: [str], keep: str) -> People! {
+    let h = host(run, extra, keep)?;
+    let a = run.launch(if keep != "" { keep + "/alice" } else { "" }, f"alice{tag}")?;
+    let b = run.launch(if keep != "" { keep + "/bob" } else { "" }, f"bob{tag}")?;
+    for x in [a, b] { x.d.boot(h.url, false, 240000)?; }
+    for x in [a, b] { x.d.wait_for(net_js(".connected"), 120000, f"{x.label} linked")?; }
+    step(a.d, "alice becomes a person", net_js(f".create('alice{tag}')"), 120000)?;
+    if step(a.d, "alice claims her handle", net_js(f".claim('alice{tag}')"), 120000)? != Value::Null { raise t"alice could not claim her handle"; }
+    if step(b.d, "bob claims his handle", net_js(f".claim('bob{tag}')"), 120000)? != Value::Null { raise t"bob could not claim his handle"; }
+    let page = f"files{tag}";
+    a.d.open_page(page, 30000)?;
+    a.d.eval_js("__lit.doc.addCard(40, 40, 400, 'markdown', 'files for bob'); __lit.syncCards()")?;
+    let local = a.d.eval_str("__lit.doc.id")?;
+    a.d.wait_for("!!" + net_js(f".rosterOf({js_str(local)})"), 60000, "the page gets a roster")?;
+    step(a.d, "alice shares the page with bob", net_js(f".share('@bob{tag}', 'write')"), 120000)?;
+    // Bob's copy of a page someone shared is a mirror (`library-…`); a
+    // page opened by name would be a new page of his own.
+    let shared = f"__lit.pages.find((p) => p.name === {js_str(page)} && p.id.startsWith('library-'))";
+    accept_sent(b.d, page, "", 90000)?;
+    b.d.wait_for("!!" + shared, 90000, "the share reaches bob's shelf")?;
+    let mirror = b.d.eval_str(shared + ".id")?;
+    open_mirror(b, mirror)?;
+    b.d.wait_for("__lit.cards.some((c) => c.text === 'files for bob')", 90000, "bob reads the shared page")?;
+    People { a, b, keeper: h.keeper, page, mirror, url: h.url }
+}
+
+/// The host's blob rows and their bytes.
+fn keeper_blobs(keeper: Service) -> [int] {
+    let out = process::run("sqlite3", [keeper.field("dir") + "/keeper.db", "SELECT count(*), coalesce(sum(length(bytes)), 0) FROM vfs_blobs"], null, SpawnOpts::new().stdin("ignore")) absolve |_| "0|0";
+    out.trim().split("|").map(|n| n.to_int() ?? 0)
+}
+
+/// The `host all` mark on alice's file card.
+const HOST_ALL: str = "/^host all$/m.test(__lit.cards.find((c) => c.kind === 'file')?.text ?? '')"
+
+/// Alice's push of the page's log, 'ok' or why not.
+fn flush(b: Browser, ms: int) -> str! {
+    (b.d.eval_js_timeout("(async () => { try { await " + net_js(".flush()") + "; return 'ok'; } catch (e) { return String(e?.message ?? e); } })()", ms)?).str_or("")
+}
+
+// ---- the cases ------------------------------------------------------------
+
+// r[verify medium.file-stream.send]
+// r[verify medium.file-stream.save]
+fn case_1(run: Run) -> ()! {
+    let t = run.t;
+    print("— 1. a random file through the host");
+    let p = two_people(run, "1", [], "")?;
+    let a = p.a;
+    let b = p.b;
+    let name = "holiday photos.tar";
+    let src = f"{run.work}/{name}";
+    let size = 37 * MIB + 12345;
+    make_file(src, size, true);
+    let want = sha256_file(src);
+    pick_file(a, src)?;
+    a.d.wait_for("!!" + card_state(name), 120000, "the file card appears on alice")?;
+    a.d.wait_for(card_state(name) + "?.phase === 'held'", 300000, "the host holds every part")?;
+    let ca = a.d.eval_json(card_state(name))?;
+    t.ok("alice: the card says the file is on the host", matches("^37\\.0 MB — on the host$", ca.get("line").str_or("")), ca.get("line").str_or(""));
+    let kb = keeper_blobs(p.keeper);
+    t.ok("the host holds the parts, sealed", kb[0] >= 10 && kb[1] >= size, f"{kb[0]} blobs, {kb[1]} bytes");
+
+    b.d.wait_for("!!" + card_state(name), 120000, "the file card reaches bob")?;
+    b.d.wait_for(card_state(name) + "?.phase === 'held' && !!" + card_state(name) + "?.dl", 120000, "bob's card offers the download")?;
+    let cb = b.d.eval_json(card_state(name))?;
+    t.ok("bob: the card says the size and that the host has it", matches("^37\\.0 MB — on the host$", cb.get("line").str_or("")), cb.get("line").str_or(""));
+    // how many of this file's parts bob's own storage holds
+    let parts_kept = f"(async () => {{
+            const {{ vfsGcIo }} = await __lit.mod('page');
+            const c = __lit.cards.find((c) => c.kind === 'file' && c.text.startsWith({js_str(name)}));
+            const named = [.../^parts (.*)$/m.exec(c.text)[1].matchAll(/blob:([0-9a-f]{{64}})/g)].map((m) => m[1]).slice(1);
+            const have = new Set(await vfsGcIo.blobs());
+            return named.filter((h) => have.has(h)).length;
+        }})()";
+    let dl = cb.get("dl").str_or("");
+    let tr = time::now_ms();
+    let read = eval_text_json(b.d, stream_digest(dl), 120000)?;
+    note(f"bob read the stream in {secs_since(tr)} s");
+    t.ok("the stream reads whole in the page", read.get("status").int_or(0) == 200 && read.get("total").int_or(-1) == size && read.get("digest").str_or("") == tree_digest(src).digest, json_of(read));
+    let dl_dir = f"{run.work}/bob-downloads";
+    let behave = cdp_obj();
+    behave["behavior"] = vstr("allow");
+    behave["downloadPath"] = vstr(dl_dir);
+    behave["eventsEnabled"] = vbool(true);
+    b.d.send("Browser.setDownloadBehavior", behave)?;
+    b.d.click(f"[data-card-id=\"{cb.get("id").str_or("")}\"] a.filedl")?;
+    let saved = f"{dl_dir}/{name}";
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < 90000 {
+        if saved_whole(dl_dir, saved, size) { break; }
+        time::sleep_ms(250);
+    }
+    note(f"saved in {secs_since(t0)} s");
+    let listing = if fs::exists(dl_dir) {
+        let rows = names_in(dl_dir).map(|f| f"{f} ({fs::size(dl_dir + "/" + f) absolve |_| 0} bytes)").join(", ");
+        if rows == "" { "an empty folder" } else { rows }
+    } else { "nothing saved" };
+    t.ok("pressing download saves the file under its name", fs::exists(saved) && (fs::size(saved) absolve |_| -1) == size, f"wanted {size} bytes; {listing}");
+    t.ok("bob's file equals alice's, byte for byte", fs::exists(saved) && sha256_file(saved) == want, "");
+    let kept = (b.d.eval_js(parts_kept)?).int_or(-1);
+    t.ok("two reads of the file left none of its parts in bob's browser storage", kept == 0, f"{kept} parts stored");
+    run.close(a);
+    run.close(b);
+    return;
+}
+
+/// The options of the big case.
+struct Big { size: int, dense: bool, save: bool, phase: str, seg: str, state: str, t0: int }
+
+fn gib(n: int) -> str { fixed(n.to_float() / (1 << 30).to_float(), 2) }
+
+/// Who and what the big case starts with, by phase.
+struct Start { a: Browser?, b: Browser?, keeper: Service, blocks: [Value], want_digest: str }
+
+/// Alice again in a new browser session: her tab no longer has the file,
+/// so she drops it again and the send carries on from the parts the host acked.
+fn resume_send(run: Run, o: Big, state_file: str) -> Start! {
+    let st = parse::from_json(fs::read(state_file)?)?;
+    let h = host(run, [], o.state)?;
+    let x = run.launch(o.state + "/alice", "alice2")?;
+    x.d.boot(h.url, false, 240000)?;
+    x.d.wait_for(net_js(".connected"), 120000, "alice linked again")?;
+    x.d.open_page(st.get("page").str_or(""), 30000)?;
+    let before = keeper_blobs(h.keeper)[1];
+    note(f"the host holds {fixed(before.to_float() / MIB.to_float(), 0)} MiB before this job");
+    Start { a: x, b: null, keeper: h.keeper, blocks: st.get("blocks").as_array() ?? [], want_digest: st.get("want").get("digest").str_or("") }
+}
+
+/// The same host again, and Bob alone: the sender is gone.
+fn resume_read(run: Run, o: Big, state_file: str) -> Start! {
+    let st = parse::from_json(fs::read(state_file)?)?;
+    let h = host(run, [], o.state)?;
+    let x = run.launch(o.state + "/bob", "bob2")?;
+    x.d.boot(h.url, false, 240000)?;
+    x.d.wait_for(net_js(".connected"), 120000, "bob linked again")?;
+    open_mirror(x, st.get("mirror").str_or(""))?;
+    Start { a: null, b: x, keeper: h.keeper, blocks: st.get("blocks").as_array() ?? [], want_digest: st.get("want").get("digest").str_or("") }
+}
+
+/// Two people, the big file made and digested, and the state kept.
+fn first_send(run: Run, o: Big, src: str, state_file: str) -> Start! {
+    let p = two_people(run, "2", [], o.state)?;
+    let made = make_file(src, o.size, o.dense);
+    let t0 = time::now_ms();
+    let want = tree_digest(src);
+    note(f"source digest in {secs_since(t0)} s");
+    if state_file != "" {
+        let blocks_json = "[" + made.map(|blk| f"[{blk[0]},{blk[1]}]").join(",") + "]";
+        fs::write(state_file, f"{{\"blocks\":{blocks_json},\"want\":{tree_json(want)},\"mirror\":{js_str(p.mirror)},\"page\":{js_str(p.page)},\"sent\":false}}")?;
+    }
+    let blocks = made.map(|blk| Value::Array([Value::Number(blk[0].to_float()), Value::Number(blk[1].to_float())]));
+    Start { a: p.a, b: p.b, keeper: p.keeper, blocks, want_digest: want.digest }
+}
+
+fn case_2(run: Run, o: Big) -> ()! {
+    let t = run.t;
+    print(f"— 2. a {gib(o.size)} GiB file" + if o.dense { " (dense)" } else { " (sparse)" });
+    let name = "grh-build.tar";
+    let src = if o.state != "" { f"{o.state}/{name}" } else { f"{run.work}/{name}" };
+    let state_file = if o.state != "" { o.state + "/state.json" } else { "" };
+    let s = if o.phase == "send-more" { resume_send(run, o, state_file)? } else if o.phase == "read" { resume_read(run, o, state_file)? } else { first_send(run, o, src, state_file)? };
+    let a = s.a;
+    let b = s.b;
+    let keeper = s.keeper;
+    let blocks = s.blocks;
+    let want_digest = s.want_digest;
+    let sent_all = true;
+    if o.phase != "read" {
+        let x = a!;
+        let mem_a = watch_memory(x, run.work);
+        let t1 = time::now_ms();
+        drop_file(x, src)?;
+        wait_every(x.d, "!!" + card_state(name), 900000, 500, "the file card appears on alice")?;
+        note(f"read and hashed in {secs_since(t1)} s");
+        let parts = (o.size + PART - 1) ~/ PART;
+        let a0 = x.d.eval_json(card_state(name))?;
+        let chars = a0.get("text").int_or(0);
+        t.ok("the card names the manifest and every part", chars > parts * 70, f"{chars} chars for {parts} parts");
+        let left = if o.state != "" { 5000.max(BUDGET_MS - (time::now_ms() - o.t0)) } else if o.dense { 3600000 } else { 900000 };
+        let held_now = poll_every(x.d, card_state(name) + "?.phase === 'held'", left, 500);
+        mem_a.stop();
+        sent_all = held_now;
+        if !sent_all {
+            if o.state == "" { raise t"the host did not hold every part in time"; }
+            // a tab the memory killer took gives no answer; the host's
+            // own count below is what the next job goes by
+            let now = x.d.eval_js_timeout(card_state(name), 10000) absolve |_| Value::Null;
+            let line = if now == Value::Null { "the tab gave no answer" } else { now.get("line").str_or("") };
+            note(f"this job's time is up: {line}. The host holds {fixed(keeper_blobs(keeper)[1].to_float() / MIB.to_float(), 0)} MiB; the next job carries on");
+        } else {
+            note(f"on the host in {secs_since(t1)} s");
+            // the card's `host all` mark must reach the host before alice's
+            // browser closes: the read job has only the host to learn it from
+            x.d.wait_for(HOST_ALL, 30000, "the card says the host holds it all")?;
+            let pushed = flush(x, 120000)?;
+            t.ok("alice's push of the mark reaches the host", pushed == "ok", pushed);
+            if state_file != "" {
+                let st = fs::read(state_file)?;
+                fs::write(state_file, st.replace("\"sent\":false", "\"sent\":true"))?;
+            }
+            // the whole browser (every process), against what it held before
+            // the file: a file read whole would add its own size
+            t.ok(f"alice's browser grew by under 1 GiB for a {fixed(o.size.to_float() / (1 << 30).to_float(), 1)} GiB file", mem_a.grew() < 1024, f"{mem_a.base} MiB before, {mem_a.peak} MiB at peak");
+            note(f"alice's browser: {mem_a.base} MiB before, {mem_a.peak} MiB at peak");
+            let kb = keeper_blobs(keeper);
+            note(f"the host holds {kb[0]} blobs, {fixed(kb[1].to_float() / MIB.to_float(), 0)} MiB");
+            if o.dense { t.ok("the host holds the whole file", kb[1] >= o.size, f"{kb[1]} bytes"); }
+        }
+    }
+    let seg_at = if o.seg != "" { o.seg.split("/").map(|n| n.to_int() ?? 0) } else { [] };
+    let last_read = seg_at.len() < 2 || seg_at[0] == seg_at[1] - 1;
+    if o.phase != "send" && o.phase != "send-more" && sent_all {
+        let y = b!;
+        // The download link is what the reader needs. The `host all` mark
+        // is checked on its own below: a reader who was away while the
+        // sender finished may not have it.
+        let offered = poll_every(y.d, "!!" + card_state(name) + "?.dl", 120000, 50);
+        poll_every(y.d, card_state(name) + "?.phase === 'held'", if o.phase == "read" { 45000 } else { 120000 }, 50);
+        if !offered {
+            let seen = y.d.eval_str("JSON.stringify({ card: " + card_state(name) + ", hostAll: " + HOST_ALL + ", sw: !!navigator.serviceWorker?.controller, connected: __lit.network().connected })") absolve |e| f"{e}";
+            raise t"bob's card does not offer the download: {seen}";
+        }
+        let cb = y.d.eval_json(card_state(name))?;
+        let line = cb.get("line").str_or("");
+        let dl = cb.get("dl").str_or("");
+        let label = if o.size >= (1 << 30) { f"{fixed(o.size.to_float() / (1 << 30).to_float(), 1)} GB" } else { f"{fixed(o.size.to_float() / (1 << 20).to_float(), 1)} MB" };
+        t.ok("bob: the card says the size", line.starts_with(label), line);
+        t.ok("bob: the card says the host holds the file", cb.get("phase").str_or("") == "held", line);
+        let mem_b = watch_memory(y, run.work);
+        let t2 = time::now_ms();
+        if seg_at.len() >= 2 {
+            // one byte range of the stream, cut at part edges
+            let si = seg_at[0];
+            let sn = seg_at[1];
+            let w = (o.size + PART - 1) ~/ PART;
+            let from = ((w * si) ~/ sn) * PART;
+            let to = (((w * (si + 1)) ~/ sn) * PART).min(o.size) - 1;
+            let seg = eval_text_json(y.d, seg_digests(dl, from, to), 280000)?;
+            mem_b.stop();
+            let secs = (time::now_ms() - t2).to_float() / 1000.0;
+            note(f"bob read bytes {from}-{to} in {fixed(secs, 1)} s ({fixed((to - from + 1).to_float() / MIB.to_float() / secs, 0)} MiB/s)");
+            let seg_hex = seg.get("hex").str_or("");
+            let no_hex = f"{{\"status\":{json_of(seg.get("status"))},\"total\":{json_of(seg.get("total"))},\"cr\":{json_of(seg.get("cr"))},\"etag\":{json_of(seg.get("etag"))},\"cd\":{json_of(seg.get("cd"))}}}";
+            t.ok(f"range {si + 1} of {sn} is whole", seg.get("status").int_or(0) == 206 && seg.get("total").int_or(-1) == to - from + 1 && seg.get("cr").str_or("") == f"bytes {from}-{to}/{o.size}", no_hex);
+            fs::write(f"{o.state}/seg-{si}.hex", seg_hex)?;
+            if last_read {
+                let all: [int] = [];
+                for k in 0..sn { all = all + hex_bytes(fs::read(f"{o.state}/seg-{k}.hex")?); }
+                let digest = crypto::sha256_bytes(bytes::from_list(all) absolve |_| bytes::zeros(0));
+                t.ok(f"bob's bytes equal alice's, all {sn} ranges together", digest == want_digest, f"{digest} vs {want_digest}");
+                let cd = seg.get("cd").str_or("");
+                let etag = seg.get("etag").str_or("");
+                t.ok("the download carries the name and a tag to carry on from", matches("filename\\*=UTF-8''grh-build\\.tar", cd) && matches("^\"[0-9a-f]{64}\"$", etag), f"{json_of(seg.get("cd"))} {json_of(seg.get("etag"))}");
+            }
+        } else {
+            let got = eval_text_json(y.d, stream_digest(dl), 3600000)?;
+            mem_b.stop();
+            let secs = (time::now_ms() - t2).to_float() / 1000.0;
+            note(f"bob read the stream in {fixed(secs, 1)} s ({fixed(o.size.to_float() / MIB.to_float() / secs, 0)} MiB/s)");
+            t.ok("the stream is the whole file", got.get("status").int_or(0) == 200 && got.get("total").int_or(-1) == o.size && (got.get("len").str_or("").to_int() ?? -1) == o.size, json_of(got));
+            t.ok("bob's bytes equal alice's", got.get("digest").str_or("") == want_digest, f"{got.get("digest").str_or("")} vs {want_digest}");
+            let cd = got.get("cd").str_or("");
+            let etag = got.get("etag").str_or("");
+            t.ok("the download carries the name and a tag to carry on from", matches("filename\\*=UTF-8''grh-build\\.tar", cd) && matches("^\"[0-9a-f]{64}\"$", etag), f"{json_of(got.get("cd"))} {json_of(got.get("etag"))}");
+        }
+        t.ok("bob's browser grew by under 1 GiB", mem_b.grew() < 1024, f"{mem_b.base} MiB before, {mem_b.peak} MiB at peak");
+        note(f"bob's browser: {mem_b.base} MiB before, {mem_b.peak} MiB at peak");
+        if last_read {
+            // windows by Range: the start, each side of 2^31 and 2^32, a
+            // random block's edge, the last bytes
+            let spots = [0, (1 << 31) - 9, (1 << 32) - 9, (1 << 32) + PART - 5, o.size - 64].filter(|at| at >= 0 && at + 64 <= o.size);
+            for blk in blocks.slice(0, blocks.len().min(5)) {
+                let at = (blk.as_array() ?? [Value::Number(0.0)])[0].int_or(0);
+                if at > 32 { spots.push(at - 32); }
+            }
+            let ranges_ok = true;
+            let detail = "";
+            for at in spots {
+                let r = eval_text_json(y.d, range_hex(dl, at, 64), 300000)?;
+                let same = r.get("status").int_or(0) == 206 && r.get("cr").str_or("") == f"bytes {at}-{at + 63}/{o.size}" && r.get("hex").str_or("") == read_at_hex(src, at, 64);
+                if !same {
+                    ranges_ok = false;
+                    detail = f"at {at}: {json_of(r.get("status"))} {r.get("cr").str_or("null")}";
+                }
+            }
+            t.ok(f"{spots.len()} windows read by Range equal the source, past 2^32 too", ranges_ok, detail);
+            if o.save {
+                let dl_dir = f"{run.work}/bob-big";
+                let behave = cdp_obj();
+                behave["behavior"] = vstr("allow");
+                behave["downloadPath"] = vstr(dl_dir);
+                behave["eventsEnabled"] = vbool(true);
+                y.d.send("Browser.setDownloadBehavior", behave)?;
+                y.d.click(f"[data-card-id=\"{cb.get("id").str_or("")}\"] a.filedl")?;
+                let saved = f"{dl_dir}/{name}";
+                let t3 = time::now_ms();
+                while time::now_ms() - t3 < 3600000 {
+                    if saved_whole(dl_dir, saved, o.size) { break; }
+                    time::sleep_ms(1000);
+                }
+                t.ok("pressing download saves the whole file", fs::exists(saved) && (fs::size(saved) absolve |_| -1) == o.size, "");
+                t.ok("the saved file equals the source", fs::exists(saved) && tree_digest(saved).digest == want_digest, "");
+                note(f"saved in {secs_since(t3)} s");
+                sh(f"rm -rf {sq(dl_dir)}");
+            }
+            sh(f"rm -f {sq(src)}");
+        }
+    }
+    if a != null { run.close(a!); }
+    if b != null { run.close(b!); }
+    return;
+}
+
+// Bob closes his browser with the shared page open. Alice writes a
+// card and sends a file. Bob comes back: the app shows the page from
+// his saved copy, and what was written since must reach it. It did
+// not: the page a session starts on was never subscribed to its log.
+// r[verify sync.shown-follows]
+// r[verify medium.file-stream.send]
+fn case_4(run: Run) -> ()! {
+    let t = run.t;
+    print("— 4. a reader who was away while the sender finished");
+    let keep = f"{run.work}/away";
+    let p = two_people(run, "4", [], keep)?;
+    let a = p.a;
+    let roster = a.d.eval_str(net_js(".rosterOf(__lit.doc.id)"))?;
+    // what the host's log holds for this page: rows and the last seq
+    let db = p.keeper.field("dir") + "/keeper.db";
+    let logged = || (process::run("sqlite3", [db, f"SELECT count(*) || ' rows, last seq ' || coalesce(max(seq), -1) FROM sealed_log WHERE key = '{roster}'"], null, SpawnOpts::new().stdin("ignore")) absolve |e| f"{e}").trim();
+    let log_before = logged();
+    run.close(p.b);
+    let name = "while-away.bin";
+    let src = f"{run.work}/{name}";
+    make_file(src, 9 * MIB + 99, true);
+    a.d.eval_js("__lit.doc.addCard(40, 400, 400, 'markdown', 'written while bob was away'); __lit.doc.dirty(); __lit.syncCards()")?;
+    pick_file(a, src)?;
+    a.d.wait_for(card_state(name) + "?.phase === 'held'", 120000, "the host holds every part")?;
+    a.d.wait_for(HOST_ALL, 30000, "alice's card says the host holds it all")?;
+    let pushed = flush(a, 60000)?;
+    t.ok("alice's push reports success", pushed == "ok", pushed);
+    let log_after = logged();
+    t.ok("alice's edits are in the host's log", log_after != log_before, f"{log_before} before, {log_after} after");
+    note(f"the host's log for the page: {log_before} before bob left, {log_after} after alice's edits");
+    let b2 = run.launch(keep + "/bob", "bob-back")?;
+    b2.d.boot(p.url, false, 240000)?;
+    b2.d.wait_for(net_js(".connected"), 120000, "bob linked again")?;
+    open_mirror(b2, p.mirror)?;
+    let plain = poll_every(b2.d, "__lit.cards.some((c) => c.text === 'written while bob was away')", 60000, 50);
+    t.ok("a card written while bob was away reaches him", plain, "");
+    let got = poll_every(b2.d, "!!" + card_state(name), 60000, 50);
+    t.ok("the file card reaches him", got, "");
+    let held = poll_every(b2.d, card_state(name) + "?.phase === 'held'", 45000, 50);
+    let line = if got { (b2.d.eval_json(card_state(name))?).get("line").str_or("") } else { "no card" };
+    t.ok("his card says the host holds the file", held, line);
+    run.close(a);
+    run.close(b2);
+    return;
+}
+
+// r[verify medium.file-stream.full]
+fn case_3(run: Run) -> ()! {
+    let t = run.t;
+    print("— 3. a host with no room");
+    let p = two_people(run, "3", ["--blob-cap", "12M"], "")?;
+    let a = p.a;
+    let b = p.b;
+    let name = "too big for the host.bin";
+    let src = f"{run.work}/{name}";
+    let size = 29 * MIB + 777;
+    make_file(src, size, true);
+    let want = tree_digest(src);
+    pick_file(a, src)?;
+    a.d.wait_for(card_state(name) + "?.phase === 'here'", 300000, "the host refuses, the card says so")?;
+    let ca = a.d.eval_json(card_state(name))?;
+    let la = ca.get("line").str_or("");
+    t.ok("alice: the card says why and what to do", matches("on this device only \\(your storage on the host is full: .* of 12 MB used\\); keep this tab open", la), la);
+    let stored = keeper_blobs(p.keeper)[1];
+    t.ok("the host took no more than its cap", stored.to_float() <= 12.0 * MIB.to_float() * 1.1, f"{stored} bytes");
+    b.d.wait_for("!!" + card_state(name) + "?.dl", 120000, "the card still reaches bob")?;
+    let cb = b.d.eval_json(card_state(name))?;
+    let lb = cb.get("line").str_or("");
+    t.ok("bob: the card says the file comes from the sender", matches("sent from the sender's device while their tab is open", lb), lb);
+    let got = eval_text_json(b.d, stream_digest(cb.get("dl").str_or("")), 900000)?;
+    t.ok("bob gets the whole file from alice directly", got.get("status").int_or(0) == 200 && got.get("total").int_or(-1) == size && got.get("digest").str_or("") == want.digest, json_of(got));
+    let stats = a.d.eval_json(net_js(".wantStats ?? null")) absolve |_| Value::Null;
+    if stats != Value::Null { note(f"alice served {json_of(stats.get("served"))} parts to live asks"); }
+    run.close(a);
+    run.close(b);
+    return;
+}
+
+/// Stops one service; the end stops them all, newest first.
+fn stop_service(s: Service) @scans {
+    s.stop();
+}
+
+fn main() {
+    let args = sys::args();
+    if args.len() >= 4 && args[0] == "--watch-rss" {
+        watch_rss(args[1].to_int() ?? 0, args[2], args[3].to_int() ?? 0);
+        return;
+    }
+    let big = Big {
+        size: size_of(arg(args, "--size", "4.3G")),
+        dense: args.contains("--dense"),
+        save: args.contains("--save"),
+        phase: arg(args, "--phase", "both"),
+        // `--seg i/n` (read phase): read only the i-th of n byte ranges, so a
+        // slow read fits several jobs. The last one checks all of them together.
+        seg: arg(args, "--seg", ""),
+        state: arg(args, "--state", ""),
+        t0: time::now_ms(),
+    };
+    let only = arg(args, "--only", "1,2,3,4").split(",");
+    if big.phase != "both" && big.state == "" {
+        print("FAIL --phase needs --state DIR");
+        sys::exit(1);
+    }
+    // a first send starts from nothing: what an earlier, stopped try left
+    // (half-made people, a keeper's store) would not match a new start
+    if big.phase == "send" && big.state != "" { sh(f"rm -rf {sq(big.state)}"); }
+
+    let t = Results { failed: false };
+    let work = fs::mkdtemp("lit-bigfile-") absolve |e| {
+        print(f"FAIL no work folder: {e}");
+        sys::exit(1);
+    };
+    // A browser's identity lives under its origin, so the two phases of the
+    // big case must see the app at one address: the port is kept beside the
+    // state.
+    let vite_port = 0;
+    if big.state != "" {
+        fs::make_dir(big.state) absolve |_exists| {};
+        let f = big.state + "/vite-port";
+        vite_port = if fs::exists(f) { (fs::read(f) absolve |_| "0").trim().to_int() ?? 0 } else { net::free_port() absolve |_| 0 };
+        fs::write(f, f"{vite_port}") absolve |e| { print(f"FAIL {e}"); sys::exit(1); };
+    }
+    let vite = suite_vite(vite_port, dict::new()) absolve |e| {
+        print(f"FAIL the app: {e}");
+        sh(f"rm -rf {sq(work)}");
+        sys::exit(1);
+    };
+    let run = Run { t, work, base: vite.base, browsers: [], services: [] };
+
+    let err = "";
+    if only.contains("1") { case_1(run) absolve |e| { err = f"{e}"; }; }
+    if err == "" && only.contains("2") { case_2(run, big) absolve |e| { err = f"{e}"; }; }
+    if err == "" && only.contains("4") { case_4(run) absolve |e| { err = f"{e}"; }; }
+    if err == "" && only.contains("3") { case_3(run) absolve |e| { err = f"{e}"; }; }
+    if err != "" {
+        print(f"FAIL {err}");
+        t.failed = true;
+        // what each browser saw, for the next person to read
+        for b in run.browsers {
+            let seen = b.d.eval_str("JSON.stringify({ page: __lit.doc?.name?.(), cards: __lit.cards.map((c) => c.kind + ':' + c.text.slice(0, 60)), pages: __lit.pages.map((p) => p.name).slice(0, 12), status: __lit.status })") absolve |x| f"no answer: {x}";
+            note(f"{b.label}: {seen}");
+            let errs = b.d.cdp.console_errors;
+            for e in errs.slice(if errs.len() > 6 { errs.len() - 6 } else { 0 }, errs.len()) { note(f"{b.label} console: {e.slice(0, e.len().min(300))}"); }
+        }
+    }
+    for b in run.browsers { b.d.close(); }
+    let services = run.services;
+    let i = services.len();
+    while i > 0 {
+        i -= 1;
+        stop_service(services[i]);
+    }
+    vite.stop();
+    sh(f"rm -rf {sq(work)}");
+    print(if t.failed { "FAIL filestream" } else { "PASS filestream" });
+    sys::exit(if t.failed { 1 } else { 0 });
+}
+
+main();

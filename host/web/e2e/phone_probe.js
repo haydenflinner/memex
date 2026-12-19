@@ -1,6 +1,6 @@
 // The phone measurement probe: what a phone reader's column looks like,
 // read from the DOM of an open page under iPhone emulation (390x844,
-// touch). `tools/phone-audit.lina` and `corpus_invariants_try.js` both
+// touch). `tools/phone-audit.lina` and `corpus_invariants_try.lina` both
 // evaluate it, so the audit and the corpus sweep measure the same way.
 // It returns a JSON string:
 //

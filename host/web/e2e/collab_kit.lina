@@ -1,0 +1,456 @@
+/// Shared setup for the collab_* suites (the Lina twin of collab_kit.js):
+/// a dev relay, a keeper that keeps its state in a folder of ours (so it
+/// can stop and come back under the same id), vite, and 2-4 browsers that
+/// are persons on one shared page.
+///
+///     let net = start_collab({:})?;
+///     let ps = net.people(["alice", "bob", "carol"])?;
+///     net.share(ps[0], [ps[1], ps[2]], "cs-room")?;   // all on the page, live
+///     converged(ps, "label", 60000)?;                 // same cards everywhere
+///     net.restart_keeper(0)?;                         // same id, same state
+///     net.stop();
+
+use "drive";
+use "vitekit";
+use "livenet";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::ProcEvent;
+use std::sys;
+use std::time;
+
+fn cjs(v: Value) -> str { parse::to_json(v) absolve |_| "?" }
+
+/// `__lit.network()` followed by `expr` (js `N`).
+fn nw(expr: str) -> str { f"__lit.network(){expr}" }
+
+/// Runs in each page before the app: it keeps every WebSocket and
+/// RTCPeerConnection the page opens, so that a cut can close them.
+/// CDP's offline mode stops new connections but leaves an open socket
+/// working, and the relay link is one: without this a "cut" person
+/// still sent and received every edit.
+const TRACK_LINKS: str = "(() => {
+    const live = new Set();
+    const keep = (Base) => class extends Base {
+        constructor(...a) { super(...a); live.add(this); }
+    };
+    if (window.WebSocket) window.WebSocket = keep(window.WebSocket);
+    if (window.RTCPeerConnection) window.RTCPeerConnection = keep(window.RTCPeerConnection);
+    // vite's own socket stays: its reconnect reloads the page
+    const app = (s) => !(s instanceof WebSocket && new URL(s.url).host === location.host);
+    window.__collabOpen = () => [...live].filter((s) => app(s) && (s instanceof WebSocket ? s.readyState === 1 : s.connectionState === 'connected')).length;
+    window.__collabCut = () => {
+        let n = 0;
+        for (const s of live) {
+            if (!app(s)) continue;
+            if (s instanceof WebSocket ? s.readyState <= 1 : s.connectionState !== 'closed') n++;
+            try { s.close(); } catch {}
+            live.delete(s);
+        }
+        return n;
+    };
+})()";
+
+/// One browser and the person it is (js `d.label`).
+struct Person { d: Drive, label: str }
+
+/// Cut `d` off the network for real, or bring it back: CDP offline mode
+/// for the tab and its worker, and every open link of the page closed.
+/// Returns how many links were open when the cut began: offline mode
+/// can end a link before the close below sees it.
+fn cut(d: Drive, off: bool) -> int! @scans {
+    if !off {
+        d.set_offline(false)?;
+        return 0;
+    }
+    let open = d.eval_int("window.__collabOpen ? window.__collabOpen() : -1")?;
+    d.set_offline(true)?;
+    let closed = d.eval_int("window.__collabCut ? window.__collabCut() : -1")?;
+    open.max(closed)
+}
+
+/// A keeper (`literate-keeper`) whose state lives in `dir`, with `env`.
+fn collab_keeper(relay_url: str, dir: str, env: {str: str}) -> Service! {
+    start_script_env(livenet_root() + "/host/web/e2e/relay.lina", "keeper",
+        ["--relay", relay_url, "--name", "keeper", "--timeout", "30000", "--dir", dir], env, 120000)
+}
+
+/// The relay, the keeper, vite and the browsers launched on them.
+struct Collab {
+    relay: Service,
+    keeper: Service,
+    keeper_dir: str,
+    keeper_env: {str: str},
+    vite: SuiteVite,
+    base: str,
+    url: str,
+    launched: [Drive],
+    /// Keeper log needles to count (`watch_keeper`), and the counts so far:
+    /// the kept log is only the last 400 lines, and KEEPER_TRACE is loud.
+    watch: [str],
+    hits: {str: int},
+}
+
+fn start_collab(keeper_env: {str: str}) -> Collab! {
+    let relay = start_relay()?;
+    let err = "";
+    let keeper_dir = fs::mkdtemp("lit-keeper-collab-") absolve |e| { err = f"{e}"; "" };
+    let env: {str: str} = { "KEEPER_TRACE": "1" };
+    for k in keeper_env.keys() { env[k] = keeper_env[k] ?? ""; }
+    let keeper = relay;
+    if err == "" { keeper = collab_keeper(relay.field("url"), keeper_dir, env) absolve |e| { err = f"{e}"; relay }; }
+    let vite = SuiteVite { base: "", pid: -1 };
+    if err == "" { vite = suite_vite(0, {:}) absolve |e| { err = f"{e}"; SuiteVite { base: "", pid: -1 } }; }
+    if err != "" {
+        // never leave a relay or keeper behind a setup that failed
+        if keeper.field("id") != "" { keeper.stop(); }
+        relay.stop();
+        if keeper_dir != "" { fs::remove_dir(keeper_dir) absolve |_gone| {}; }
+        raise t"{err}";
+    }
+    let url = f"{vite.base}?relay={relay.field("url")}&library={keeper.field("id")}&home";
+    Collab { relay, keeper, keeper_dir, keeper_env: env, vite, base: vite.base, url, launched: [], watch: [], hits: {:} }
+}
+
+impl Collab {
+    /// Count keeper log lines that hold `needle` from now on.
+    fn watch_keeper(self, needle: str) {
+        self.watch.push(needle);
+        self.hits[needle] = 0;
+    }
+
+    /// Reads what the keeper printed since the last call into its log,
+    /// counting the watched needles. Never raises.
+    fn pump(self) @scans {
+        for ev in process::poll_events([self.keeper.proc], 0) {
+            let line = match ev {
+                ProcEvent::Stdout { id: _, line } => line,
+                ProcEvent::Stderr { id: _, line } => line,
+                _ => "",
+            };
+            if line == "" { continue; }
+            for w in self.watch {
+                if line.contains(w) { self.hits[w] = (self.hits[w] ?? 0) + 1; }
+            }
+            self.keeper.log.push(line);
+        }
+        while self.keeper.log.len() > 400 { self.keeper.log.remove(0); }
+    }
+
+    /// Watched keeper lines holding `needle` so far.
+    fn keeper_hits(self, needle: str) -> int @scans {
+        self.pump();
+        self.hits[needle] ?? 0
+    }
+
+    /// The keeper's recent log (the last 400 lines).
+    fn keeper_log(self) -> str @scans {
+        self.pump();
+        self.keeper.log.join("\n")
+    }
+
+    /// The relay's recent log.
+    fn relay_log(self) -> str @scans {
+        self.relay.drain();
+        self.relay.log.join("\n")
+    }
+
+    /// One browser per name, booted, linked to the host and made a
+    /// person who holds the handle `name`.
+    fn people(self, names: [str]) -> [Person]! {
+        let out: [Person] = [];
+        for name in names {
+            let opts = DriveOpts::default();
+            opts.args = ["--window-size=1200,900"];
+            let d = Drive::launch(opts)?;
+            self.launched.push(d);
+            out.push(Person { d, label: name });
+        }
+        for p in out { p.d.send("Page.addScriptToEvaluateOnNewDocument", { "source": vstr(TRACK_LINKS) })?; }
+        for p in out { p.d.boot(self.url, false, 240000)?; }
+        for p in out { p.d.wait_for(nw(".connected"), 120000, f"{p.label} linked to the host")?; }
+        for p in out {
+            p.d.eval_js(nw(f".create({js_str(p.label)})"))?;
+            let err = p.d.eval_js(nw(f".claim({js_str(p.label)})"))?;
+            if err != Value::Null && err != Value::Bool(false) && err != vstr("") { raise t"claim {p.label}: {cjs(err)}"; }
+        }
+        out
+    }
+
+    /// Stop the keeper process and start it again from its own state
+    /// folder. Raises when it comes back under another id.
+    fn restart_keeper(self, down_ms: int) -> ()! {
+        let id = self.keeper.field("id");
+        self.pump();
+        self.keeper.stop();
+        if down_ms > 0 { time::sleep_ms(down_ms); }
+        self.keeper = collab_keeper(self.relay.field("url"), self.keeper_dir, self.keeper_env)?;
+        let back = self.keeper.field("id");
+        if back != id { raise t"keeper came back as {back}, was {id}"; }
+        return;
+    }
+
+    /// Closes every browser, then stops vite, the keeper and the relay.
+    /// Never raises.
+    fn stop(self) {
+        for d in self.launched { d.close(); }
+        self.vite.stop();
+        self.keeper.stop();
+        self.relay.stop();
+        fs::remove_dir(self.keeper_dir) absolve |_gone| {};
+    }
+}
+
+/// `owner` opens page `name`, shares it by write link, and each of
+/// `others` opens the link. Returns `[roster, link]` once everyone is
+/// on it with write access.
+fn share(owner: Person, others: [Person], name: str) -> [str]! {
+    share_prep(owner, others, name, |_d: Drive| -> ()! { return; })
+}
+
+/// `share` with `prep(owner)` run before the share.
+fn share_prep(owner: Person, others: [Person], name: str, prep: (Drive) -> ()!) -> [str]! {
+    owner.d.open_page(name, 30000)?;
+    prep(owner.d)?;
+    let local = owner.d.eval_str("__lit.doc.id")?;
+    owner.d.wait_for("!!" + nw(f".rosterOf({js_str(local)})"), 60000, f"{name} gets a roster")?;
+    let roster = owner.d.eval_str(nw(f".rosterOf({js_str(local)})"))?;
+    let link = owner.d.eval_str(nw(".link('write')"))?;
+    for p in others { join_page(p, link, roster, name)?; }
+    // the live links come up (as live_pair waits for them)
+    owner.d.wait_for(f"__lit.net().peers >= {others.len()}", 90000, f"{owner.label} linked to {others.len()}")?;
+    for p in others { p.d.wait_for("__lit.net().peers >= 1", 90000, f"{p.label} linked")?; }
+    [roster, link]
+}
+
+/// `p` opens the write `link` and waits until it is on the page of
+/// `roster` with write access (js `net.join`).
+fn join_page(p: Person, link: str, roster: str, name: str) -> ()! @scans {
+    p.d.eval_js(nw(f".openTicket({js_str(link)})"))?;
+    // a page whose owner holds a handle shows as `owner/name`
+    // on the page = the open doc belongs to the shared roster
+    let on = f"(() => \{ const id = __lit.doc?.id; return !!id && {nw(f".role({js_str(roster)})")} === 'write' && {nw(".rosterOf(id)")} === {js_str(roster)}; \})()";
+    let err = "";
+    p.d.wait_for(on, 60000, f"{p.label} on {name}") absolve |e| { err = f"{e}"; Value::Null };
+    if err != "" {
+        let seen = p.d.eval_str(f"JSON.stringify(\{ role: {nw(f".role({js_str(roster)})")} ?? null, page: __lit.doc?.name?.() ?? null, doc: __lit.doc?.id ?? null, docRoster: __lit.doc ? {nw(".rosterOf(__lit.doc.id)")} ?? null : null, want: {js_str(roster)}, status: __lit.status ?? null \})") absolve |_| "?";
+        raise t"{err} — {seen}";
+    }
+    return;
+}
+
+/// What a person sees of the page: every card's id, kind, text and box,
+/// sorted by id, plus the layer order, as one JSON string ("null" before
+/// a doc opens). Two browsers agree when these strings are equal.
+fn fingerprint(d: Drive) -> str! @scans {
+    let v = d.eval_js("(() => { const doc = __lit.doc; if (!doc) return null;"
+        + " const cards = doc.cards().map((c) => [c.id, c.kind, c.text, Math.round(c.x), Math.round(c.y), Math.round(c.w)]).sort((a, b) => (a[0] < b[0] ? -1 : 1));"
+        + " return JSON.stringify({ cards, layers: doc.layerOrder ? doc.layerOrder() : [] }); })()")?;
+    match v {
+        Value::String(s) => s,
+        _ => "",
+    }
+}
+
+/// Name each card, and the layer list, where the browsers disagree,
+/// with each browser's value, so a failed wait shows what diverged.
+fn state_diff(labels: [str], prints: [str]) -> str {
+    let parsed = prints.map(|f| parse::from_json(f) absolve |_| Value::Null);
+    if parsed.any(|p| p.as_dict() == null) {
+        let rows: [str] = [];
+        for i in 0..prints.len() { rows.push(f"{labels[i]}: {prints[i].slice(0, prints[i].len().min(400))}"); }
+        return rows.join("\n    ");
+    }
+    let by_id: [{str: Value}] = [];
+    let ids: [str] = [];
+    for p in parsed {
+        let m: {str: Value} = {:};
+        for c in p.get("cards").as_array() ?? [] {
+            let cs = c.as_array() ?? [];
+            if cs.len() == 0 { continue; }
+            let id = cs[0].as_str() ?? "";
+            m[id] = Value::Array(cs.slice(1, cs.len()));
+            if !ids.contains(id) { ids.push(id); }
+        }
+        by_id.push(m);
+    }
+    ids = ids.sorted();
+    let out: [str] = [];
+    for id in ids {
+        let vs = by_id.map(|m| cjs(m.get(id) ?? Value::Null));
+        if vs.all(|v| v == vs[0]) { continue; }
+        let parts: [str] = [];
+        for i in 0..vs.len() { parts.push(f"{labels[i]}={vs[i].slice(0, vs[i].len().min(160))}"); }
+        out.push(f"card {id.slice(0, id.len().min(8))}: " + parts.join(" | "));
+    }
+    let ls = parsed.map(|p| cjs(p.get("layers")));
+    if !ls.all(|v| v == ls[0]) {
+        let parts: [str] = [];
+        for i in 0..ls.len() { parts.push(f"{labels[i]}={ls[i]}"); }
+        out.push("layers: " + parts.join(" | "));
+    }
+    if out.len() > 0 { out.join("\n    ") } else { "no card differs (the wait ended between reads)" }
+}
+
+const LINKS_JS: str = "(async () => { const dev = await __lit.agentOp('self', { op: 'device' }).catch(() => null); const sy = await __lit.agentOp('self', { op: 'sync' }).catch((e) => ({ error: String(e) })); const mine = (sy?.sync ?? []).filter((r) => r.local === __lit.doc?.id); return JSON.stringify({ sync: mine, peers: __lit.net?.().peers ?? null, connected: __lit.network().connected, doc: __lit.doc?.id ?? null, vv: (() => { try { return JSON.parse(__lit.doc?.page?.vvJson?.() ?? 'null'); } catch { return null; } })(), nonces: (() => { try { const ks = Object.keys(localStorage); const vv = JSON.parse(__lit.doc?.page?.vvJson?.() ?? '{}'); return { device: ks.filter((k) => k.endsWith('lit:device')).map((k) => k + '=' + localStorage.getItem(k)), peers: Object.fromEntries(Object.keys(vv).map((p) => [p, ks.filter((k) => k.endsWith('lit:peern:' + p)).map((k) => localStorage.getItem(k)).join(';') || null])) }; } catch (e) { return String(e); } })(), outbox: dev?.outbox?.pages ?? [] }); })()";
+
+/// Each tab's last link events (wire.lina traceWire): up, settled,
+/// tx>/tx< around each stream send, rx per frame, closed, drop.
+const TRACE_JS: str = "JSON.stringify((globalThis.__wireTrace ?? []).slice(-60).map(([at, ev, link, seq, what]) => (at % 1e6) + ' ' + seq + ' ' + link + ' ' + ev + ' ' + what))";
+
+/// Wait until every browser in `ps` shows the same page. Returns the
+/// shared fingerprint, or raises naming who disagrees.
+fn converged(ps: [Person], label: str, timeout_ms: int) -> str! @scans {
+    let t0 = time::now_ms();
+    let last: [str] = [];
+    while time::now_ms() - t0 < timeout_ms {
+        last = ps.map(|p| fingerprint(p.d) absolve |e| f"error: {e}");
+        if last[0] != "" && last.all(|f| f == last[0]) { return last[0]; }
+        time::sleep_ms(250);
+    }
+    let rows: [str] = [];
+    for p in ps {
+        let links = p.d.eval_str(LINKS_JS) absolve |_| "?";
+        let row = f"{p.label} {links}";
+        let tagged = p.d.console_lines();
+        if tagged.len() > 0 {
+            let tail = tagged.slice(if tagged.len() > 25 { tagged.len() - 25 } else { 0 }, tagged.len());
+            row = row + "\n      " + tail.map(|l| l.slice(0, l.len().min(240))).join("\n      ");
+        }
+        let tr = parse::from_json(p.d.eval_str(TRACE_JS) absolve |_| "[]") absolve |_| Value::Array([]);
+        let traces = (tr.as_array() ?? []).map(|x| x.as_str() ?? "");
+        if traces.len() > 0 { row = row + "\n      wire: " + traces.join("\n      wire: "); }
+        rows.push(row);
+    }
+    let diff = rows.join("\n    ") + "\n    " + state_diff(ps.map(|p| p.label), last);
+    raise t"{label}: no convergence after {timeout_ms} ms\n    {diff}";
+}
+
+fn card_text(d: Drive, id: str) -> Value! @scans {
+    d.eval_js(f"__lit.doc.cards().find((c) => c.id === {js_str(id)})?.text ?? null")
+}
+
+// The doc's own write API, the one the app's tools call: add, splice,
+// move, delete. Each marks the doc dirty so it saves and syncs.
+
+fn op_add(d: Drive, x: int, y: int, kind: str, text: str) -> str! @scans {
+    d.eval_str(f"(() => \{ const id = __lit.doc.addCard({x}, {y}, 360, {js_str(kind)}, {js_str(text)}); __lit.doc.dirty(); __lit.syncCards(); return id; \})()")
+}
+
+/// Splice `text` into card `id` at `at` (negative counts from the end:
+/// -1 is the end), deleting `del` characters.
+fn op_splice(d: Drive, id: str, at: int, del: int, text: str) -> Value! @scans {
+    let at_js = if at < 0 { f"n + {at + 1}" } else { f"{at}" };
+    d.eval_js(f"(() => \{ const c = __lit.doc.cards().find((c) => c.id === {js_str(id)}); if (!c) return false; const n = c.text.length;"
+        + f" const i = Math.min({at_js}, n); __lit.doc.spliceCard({js_str(id)}, Math.max(0, i), Math.min({del}, n - Math.max(0, i)), {js_str(text)});"
+        + " __lit.doc.dirty(); __lit.syncCards(); return true; })()")
+}
+
+/// Rewrite card `id` whole with the JavaScript function `fn_js` of its text.
+fn op_rewrite(d: Drive, id: str, fn_js: str) -> Value! @scans {
+    d.eval_js(f"(() => \{ const c = __lit.doc.cards().find((c) => c.id === {js_str(id)}); if (!c) return false; const next = ({fn_js})(c.text);"
+        + f" __lit.doc.spliceCard({js_str(id)}, 0, c.text.length, next); __lit.doc.dirty(); __lit.syncCards(); return next; \})()")
+}
+
+fn op_move(d: Drive, id: str, x: int, y: int) -> Value! @scans {
+    d.eval_js(f"(() => \{ const c = __lit.doc.cards().find((c) => c.id === {js_str(id)}); if (!c) return false; __lit.doc.setCardRect({js_str(id)}, {x}, {y}, c.w, c.h); __lit.doc.dirty(); __lit.syncCards(); return true; \})()")
+}
+
+fn op_del(d: Drive, id: str) -> Value! @scans {
+    d.eval_js(f"(() => \{ if (!__lit.doc.cards().some((c) => c.id === {js_str(id)})) return false; __lit.doc.deleteCard({js_str(id)}); __lit.doc.dirty(); __lit.syncCards(); return true; \})()")
+}
+
+fn op_layer(d: Drive, id: str) -> Value! @scans {
+    d.eval_js(f"(() => \{ __lit.doc.addLayer({js_str(id)}, {js_str(id)}); __lit.doc.dirty(); return true; \})()")
+}
+
+fn op_order(d: Drive, ids: [str]) -> Value! @scans {
+    d.eval_js(f"(() => \{ __lit.doc.setLayerOrder({cjs(Value::Array(ids.map(|x| vstr(x))))}); __lit.doc.dirty(); return true; \})()")
+}
+
+const U32: int = 4294967296;
+
+/// js `Math.imul(a, b) >>> 0` for a, b in [0, 2^32), without overflow.
+fn imul32(a: int, b: int) -> int {
+    let lo = a mod 65536;
+    let hi = a ~/ 65536;
+    (((hi * b) mod U32) * 65536 + lo * b) mod U32
+}
+
+/// js `t | 1` for t in [0, 2^32).
+fn or1(t: int) -> int { if t mod 2 == 0 { t + 1 } else { t } }
+
+/// js `t | 61` for t in [0, 2^32): 61 is 0b111101, so only bit 1 of `t`
+/// survives in the low six bits.
+fn or61(t: int) -> int { t - t mod 64 + 61 + ((t ~/ 2) mod 2) * 2 }
+
+/// A small seeded PRNG (mulberry32): the chaos suite replays exactly
+/// from its seed.
+struct Rng { a: int }
+
+impl Rng {
+    fn new(seed: int) -> Rng { Rng { a: seed mod U32 } }
+
+    /// The next value in [0, 1).
+    fn next(self) -> float {
+        self.a = (self.a + 1831565813) mod U32;
+        let t = self.a;
+        t = imul32(t ⊻ (t ~/ 32768), or1(t));
+        t = t ⊻ ((t + imul32(t ⊻ (t ~/ 128), or61(t))) mod U32);
+        (t ⊻ (t ~/ 16384)).to_float() / 4294967296.0
+    }
+}
+
+/// The person `p` is, as the app shows it: person id, handle, presence
+/// name, as one JSON string. Used to check that nobody's identity drifts.
+/// Waits (60 s at most; a loaded machine is slow) for the session to load
+/// the person: right after a boot, online or not, it reads the device
+/// store a moment later.
+fn identity(p: Person) -> str! @scans {
+    p.d.wait_for("!!" + nw(".me") + "?.person", 60000, f"{p.label} person loads") absolve |_| Value::Null;
+    p.d.eval_str(f"(() => \{ const me = {nw(".me")} ?? null; return JSON.stringify(\{ person: me?.person ?? null, handle: (me?.handles ?? [])[0] ?? null, name: __lit.presence?.().self?.name ?? null \}); \})()")
+}
+
+/// Focus card `id`'s editor with the caret at the end, then type `text`
+/// with real key input (`Input.insertText`, `chunk` characters at a time).
+fn type_into(d: Drive, id: str, text: str, chunk: int) -> ()! {
+    if !d.truthy(f"!!__lit.cmView({js_str(id)})")? { d.click_query(f"document.querySelector('.card[data-card-id={js_str(id)}]')")?; }
+    d.wait_for(f"!!__lit.cmView({js_str(id)})", 15000, f"editor of {id}")?;
+    // a second card's editor does not take focus from a press yet (see
+    // lessons/todo.memex); focus it, then hold the caret at the end
+    let at_end = f"(() => \{ const v = __lit.cmView({js_str(id)}); if (!v) return false; if (!v.hasFocus) v.focus(); if (v.state.selection.main.head !== v.state.doc.length) \{ v.dispatch(\{ selection: \{ anchor: v.state.doc.length \} \}); return false; \} return true; \})()";
+    d.wait_for(at_end, 10000, f"caret at the end of {id}")?;
+    d.frames(3)?;
+    d.wait_for(at_end, 10000, f"caret still at the end of {id}")?;
+    let i = 0;
+    while i < text.len() {
+        d.send("Input.insertText", { "text": vstr(text.slice(i, (i + chunk).min(text.len()))) })?;
+        i += chunk;
+    }
+    return;
+}
+
+/// Retitle the open page through the header field with real keys, then
+/// commit with Enter.
+fn type_title(d: Drive, text: str) -> ()! {
+    d.wait_for_el_vis(".db-title", 15000)?;
+    d.click(".db-title")?;
+    d.press("End")?;
+    let len = d.eval_int("document.querySelector('.db-title').value.length")?;
+    for _ in 0..len { d.press("Backspace")?; }
+    d.type_keys(text, 80)?;
+    d.press("Enter")?;
+    return;
+}
+
+/// `sub` occurs in `s` as a subsequence (concurrent typing at one spot
+/// may interleave two people's characters, never drop or repeat them).
+fn subsequence(sub: str, s: str) -> bool {
+    let i = 0;
+    for ch in s.chars() {
+        if i < sub.len() && ch == sub.slice(i, i + 1) { i += 1; }
+    }
+    i == sub.len()
+}

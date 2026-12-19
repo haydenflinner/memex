@@ -1,7 +1,7 @@
 // node test/jsprogram.test.ts. A `js` card as a PsychoScript program
 // (src/jsprogram.ts): the host-function surface a card gets, and
 // nothing more. The worker and the main-thread deadline are the e2e's
-// (e2e/jscard_try.js, e2e/jscard_safety_try.js).
+// (e2e/jscard_try.js, e2e/jscard_safety_try.lina).
 // r[verify app.jscard.confined]
 import { MAX_CROSS_BYTES, MAX_NOTE_TEXT, MAX_WRITE_OPS, REQUESTS_PER_SECOND, overCrossLimit, prepareCard, startCard, type CardHost } from '../src/jsprogram.ts';
 import { installSetImmediate } from '../src/psyshim.ts';

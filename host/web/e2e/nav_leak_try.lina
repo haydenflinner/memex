@@ -1,0 +1,358 @@
+/// nav_leak_try.lina: leaving a page releases what it started.
+///
+///     tools/lina run host/web/e2e/nav_leak_try.lina [-- --laps 2 --pages a,b,c --table --settle 1500 --phone --heap --verbose]
+///
+/// One tab visits a fixed list of pages, `--laps` times around. After each
+/// visit it takes a census through `e2e/probes/resprobe.js`, the JS heap after
+/// a forced GC, the wasm heaps, the main thread's busy share and the browser's
+/// resident memory. `--heap` ends with a heap snapshot through `heapcount.lina`.
+///
+/// r[verify app.nav.teardown]
+
+use "drive";
+use "heapcount";
+use "jsval_nz";
+use std::Path;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::sys;
+use std::time;
+
+const COLS: [str] = [
+    "openMs", "busy", "heapMB", "liteMB", "darklyMB", "evalMB", "gameMB",
+    "rssMB", "rendMB", "gpuMB", "workers", "rafPerFrame", "intervals", "timeouts",
+    "gl", "glDetached", "audio", "audioRunning", "listeners", "jsListeners",
+    "nodes", "documents", "ws", "blobs", "gameOn", "canvases", "domNodes",
+];
+
+fn flag_val(args: [str], k: str, def: str) -> str {
+    let i = 0;
+    while i + 1 < args.len() {
+        if args[i] == k { return args[i + 1]; }
+        i = i + 1;
+    }
+    def
+}
+
+fn has_flag(args: [str], k: str) -> bool {
+    args.any(|a| a == k)
+}
+
+fn parse_int_or(s: str, def: int) -> int {
+    let v = parse::from_json(s) absolve |_e| Value::Null;
+    v.int_or(def)
+}
+
+fn pad_end(s: str, w: int) -> str {
+    let need = w - s.chars().len();
+    if need <= 0 { s } else { s + " ".repeat(need) }
+}
+
+fn pad_start(s: str, w: int) -> str {
+    let need = w - s.chars().len();
+    if need <= 0 { s } else { " ".repeat(need) + s }
+}
+
+fn repo_root() -> str {
+    let p = Path::here();
+    for _ in 0..8 {
+        if fs::is_file(p.to_string() + "/tools/lina") { return p.to_string(); }
+        p = p.parent() ?? p;
+    }
+    Path::here().to_string()
+}
+
+struct RssStats {
+    rss_mb: int,
+    rend_mb: int,
+    gpu_mb: int,
+}
+
+/// Resident memory of the browser process tree (total, renderer, GPU), in MB.
+fn browser_rss_stats(root_pid: int) -> RssStats @scans {
+    if root_pid <= 0 { return RssStats { rss_mb: -1, rend_mb: -1, gpu_mb: -1 }; }
+    let ps = process::run("ps", ["-eo", "pid,ppid,rss,command"], null, null) absolve |_e| "";
+    if ps == "" { return RssStats { rss_mb: -1, rend_mb: -1, gpu_mb: -1 }; }
+    let lines = ps.trim().split("\n");
+    let pids: [int] = [];
+    let ppids: [int] = [];
+    let rsss: [int] = [];
+    let cmds: [str] = [];
+    let idx = 1;
+    while idx < lines.len() {
+        let parts = lines[idx].trim().split(" ").filter(|p| p != "");
+        if parts.len() >= 4 {
+            pids.push(parse_int_or(parts[0], -1));
+            ppids.push(parse_int_or(parts[1], -1));
+            rsss.push(parse_int_or(parts[2], 0));
+            cmds.push(parts.slice(3, parts.len()).join(" "));
+        }
+        idx = idx + 1;
+    }
+    let mine: {bool} = {:};
+    mine[f"{root_pid}"] = true;
+    let grew = true;
+    while grew {
+        grew = false;
+        let i = 0;
+        while i < pids.len() {
+            let pk = f"{pids[i]}";
+            let ppk = f"{ppids[i]}";
+            if (ppk in mine) && !(pk in mine) {
+                mine[pk] = true;
+                grew = true;
+            }
+            i = i + 1;
+        }
+    }
+    let total_kb = 0;
+    let rend_kb = 0;
+    let gpu_kb = 0;
+    let i = 0;
+    while i < pids.len() {
+        if f"{pids[i]}" in mine {
+            let r = rsss[i];
+            total_kb = total_kb + r;
+            let c = cmds[i];
+            if c.contains("--type=renderer") { rend_kb = rend_kb + r; }
+            else if c.contains("--type=gpu-process") { gpu_kb = gpu_kb + r; }
+        }
+        i = i + 1;
+    }
+    RssStats {
+        rss_mb: ((total_kb.to_float() / 1024.0) + 0.5).to_int(),
+        rend_mb: ((rend_kb.to_float() / 1024.0) + 0.5).to_int(),
+        gpu_mb: ((gpu_kb.to_float() / 1024.0) + 0.5).to_int(),
+    }
+}
+
+fn task_seconds(d: Drive) -> float @scans {
+    let m = d.send("Performance.getMetrics", cdp_obj()) absolve |_e| Value::Null;
+    let metrics = m.get("metrics").as_array() ?? [];
+    for item in metrics {
+        if item.get("name").str_or("") == "TaskDuration" {
+            return item.get("value").float_or(0.0);
+        }
+    }
+    0.0
+}
+
+fn census(d: Drive, name: str, open_ms: int) -> Value! @scans {
+    d.send("HeapProfiler.collectGarbage", cdp_obj()) absolve |_gc| Value::Null;
+    let t0 = task_seconds(d);
+    let w0 = time::now_ms();
+    let res = d.eval_js("(async () => { const s = __res.snap(); s.rafPerFrame = +(await __res.rafRate(1000)).toFixed(2); s.gameOn = !!__lit.game?.on(); s.gameSess = (__lit.game?.auto() ?? []).length; const rr = __lit.game?.rootRect(); s.gameShown = !!(rr && rr.width > 0 && rr.height > 0); try { const h = await __lit.wasmHeaps(); s.liteMB = Math.round(h.literate); s.darklyMB = Math.round(h.darkly); s.evalMB = Math.round(h.eval ?? -1); s.gameMB = Math.round(h.game ?? -1); } catch { s.liteMB = -1; s.darklyMB = -1; } return s; })()")?;
+    let dt_s = (time::now_ms() - w0).to_float() / 1000.0;
+    let busy = if dt_s > 0.0 { ((100.0 * (task_seconds(d) - t0)) / dt_s + 0.5).to_int() } else { 0 };
+    let heap = d.send("Runtime.getHeapUsage", cdp_obj()) absolve |_he| Value::Null;
+    let used = heap.get("usedSize").float_or(0.0);
+    let heap_mb = ((used / 1048576.0) * 10.0 + 0.5).to_int().to_float() / 10.0;
+    let dom = d.send("Memory.getDOMCounters", cdp_obj()) absolve |_de| Value::Null;
+    let rss = browser_rss_stats(d.cdp.pid);
+    let merge_js = "((r, extra) => ({ ...r, ...extra }))(" + js_of(res) + ", " +
+        f"\{ \"name\": {js_str(name)}, \"openMs\": {open_ms}, \"heapMB\": {heap_mb}, \"busy\": {busy}, " +
+        f"\"docs\": {dom.get("documents").int_or(0)}, \"jsListeners\": {dom.get("jsEventListeners").int_or(0)}, " +
+        f"\"documents\": {dom.get("documents").int_or(0)}, \"nodes\": {dom.get("nodes").int_or(0)}, " +
+        f"\"rssMB\": {rss.rss_mb}, \"rendMB\": {rss.rend_mb}, \"gpuMB\": {rss.gpu_mb} \})";
+    d.eval_js(merge_js)
+}
+
+fn visit(d: Drive, name: str, settle: int) -> Value! @scans {
+    let t0 = time::now_ms();
+    d.open_page(name, 45000) absolve |err| {
+        let first = (f"{err}").split("\n")[0];
+        print(f"  (open {name}: {first})");
+    };
+    let open_ms = time::now_ms() - t0;
+    d.sleep(settle);
+    census(d, name, open_ms)
+}
+
+fn probe_tti(d: Drive, probe: str) -> int! @scans {
+    let t0 = time::now_ms();
+    d.open_page(probe, 60000)?;
+    d.wait_for("(() => { const v = __lit.liveVals; return !!(v && (v.size ?? Object.keys(v).length)); })()", 30000, "probe live values") absolve |_e| Value::Null;
+    d.frames(1)?;
+    time::now_ms() - t0
+}
+
+fn format_row(r: Value, label: str) -> str @scans {
+    let cols: [str] = [pad_end(label, 28)];
+    for c in COLS {
+        let v = r.get(c);
+        let cell = match v {
+            Value::Bool(b) => if b { "Y" } else { "-" },
+            Value::Null => "",
+            Value::String(s) => s,
+            Value::Number(_) => js_of(v),
+            _ => js_of(v),
+        };
+        cols.push(pad_start(cell, 7));
+    }
+    cols.join(" ")
+}
+
+fn run(d: Drive, t: Checks, base: str, args: [str]) -> ()! @scans {
+    let laps = parse_int_or(flag_val(args, "--laps", "2"), 2);
+    let settle = parse_int_or(flag_val(args, "--settle", "1500"), 1500);
+    let show_table = has_flag(args, "--table");
+    let verbose = has_flag(args, "--verbose");
+    let do_heap = has_flag(args, "--heap");
+    let phone = has_flag(args, "--phone");
+    let heap_slack = parse_int_or(flag_val(args, "--heap-slack", "40"), 40).to_float();
+    let neutral = "welcome";
+    let probe = flag_val(args, "--probe", "dsa/dsa-sort");
+    let default_pages = "games/pong,games/tetris,carp/carp-kit,games/mimo,games/hypercard,paint/build-your-own-paint,music/piano,make/cad,games/racer3d,evalworld/n2d,learn/how-to-code,guide/nina";
+    let pages = flag_val(args, "--pages", default_pages).split(",");
+
+    let resprobe_src = fs::read(repo_root() + "/host/web/e2e/probes/resprobe.js")?;
+    cdp_on_new_document(d.cdp, resprobe_src)?;
+    d.send("Runtime.enable", cdp_obj())?;
+    d.send("Performance.enable", cdp_obj())?;
+    if phone {
+        d.metrics(390, 844, 2.0, true)?;
+    }
+    d.boot_bundle(base, 240000, 120000)?;
+
+    if show_table {
+        let hdr: [str] = [pad_end("page", 28)];
+        for c in COLS {
+            let short = if c.len() > 7 { c.slice(0, 7) } else { c };
+            hdr.push(pad_start(short, 7));
+        }
+        print(hdr.join(" "));
+    }
+
+    let tti0 = probe_tti(d, probe)?;
+    let base0 = visit(d, neutral, settle)?;
+    if show_table { print(format_row(base0, f"{neutral} (base)")); }
+    if verbose { print(f"    gl {js_of(base0.get("glTypes"))} workers {js_of(base0.get("workerUrls"))}"); }
+
+    let neutral_after: [Value] = [];
+    let lap = 1;
+    while lap <= laps {
+        for p in pages {
+            let r = visit(d, p, settle)?;
+            if show_table { print(format_row(r, p)); }
+            if verbose { print(f"    gl {js_of(r.get("glTypes"))} workers {js_of(r.get("workerUrls"))}"); }
+        }
+        let n = visit(d, neutral, settle)?;
+        if show_table { print(format_row(n, f"{neutral} (lap {lap})")); }
+        if verbose { print(f"    gl {js_of(n.get("glTypes"))} workers {js_of(n.get("workerUrls"))}"); }
+        neutral_after.push(n);
+        lap = lap + 1;
+    }
+    let tti_n = probe_tti(d, probe)?;
+    print(f"probe {probe} TTI: first {tti0} ms, after {laps * (pages.len() + 1)} navs {tti_n} ms");
+
+    // Game teardown claim: start pong, leave it, nothing of it runs.
+    d.open_page("games/pong", 45000)?;
+    d.sleep(settle);
+    d.eval_js("__lit.game.on() || __lit.game.start()")?;
+    d.wait_for("!!__lit.game?.on()", 45000, "pong running") absolve |_e| Value::Null;
+    let on_pong = census(d, "games/pong", 0)?;
+    t.expect("pong runs", on_pong.get("gameOn").bool_or(false), "");
+
+    d.open_page("carp/carp-kit", 45000)?;
+    d.sleep(settle);
+    let off = census(d, "carp/carp-kit", 0)?;
+    let off_on = off.get("gameOn").bool_or(false);
+    let off_sess = off.get("gameSess").int_or(0);
+    let off_shown = off.get("gameShown").bool_or(false);
+    let off_raf = off.get("rafPerFrame").float_or(0.0);
+    let base_raf = base0.get("rafPerFrame").float_or(0.0);
+    t.expect(f"no game session after pong → carp-kit (gameOn={off_on}, sessions={off_sess})", !off_on && off_sess == 0, "");
+    t.expect("no game display on screen after pong → carp-kit", !off_shown, "");
+    t.expect(f"rAF callbacks per frame back to base after leaving pong ({off_raf} vs {base_raf})", off_raf <= base_raf + 0.5, "");
+
+    // Phone emulation: no GPU engine (the DOM path).
+    d.metrics(390, 844, 2.0, true)?;
+    d.boot_bundle(base, 240000, 120000)?;
+    d.open_page("games/pong", 45000)?;
+    d.sleep(settle);
+    d.eval_js("__lit.game.on() || __lit.game.start()")?;
+    d.wait_for("!!__lit.game?.on()", 45000, "pong running (phone)") absolve |_e| Value::Null;
+    let phone_on = d.eval_js("({ on: __lit.game.on(), engine: !!__lit.engine })")?;
+    let pon = phone_on.get("on").bool_or(false);
+    let peng = phone_on.get("engine").bool_or(false);
+    t.expect(f"phone: pong runs with no GPU engine (on={pon}, engine={peng})", pon && !peng, "");
+
+    d.open_page("carp/carp-kit", 45000)?;
+    d.sleep(settle);
+    let phone_off = d.eval_js("(() => { const r = __lit.game.rootRect(); return { on: __lit.game.on(), fs: __lit.game.fs(), shown: !!(r && r.width > 0 && r.height > 0) }; })()")?;
+    let p_off_on = phone_off.get("on").bool_or(false);
+    let p_off_fs = phone_off.get("fs").bool_or(false);
+    let p_off_shown = phone_off.get("shown").bool_or(false);
+    t.expect(f"phone: pong → carp-kit stops the game and its window (on={p_off_on}, fs={p_off_fs}, shown={p_off_shown})", !p_off_on && !p_off_fs && !p_off_shown, "");
+
+    // Census claims: lap 1 against last lap.
+    let first = neutral_after[0];
+    let last = neutral_after[neutral_after.len() - 1];
+    for k in ["workers", "gl", "audio", "ws"] {
+        let fv = first.get(k).float_or(0.0);
+        let lv = last.get(k).float_or(0.0);
+        let bv = base0.get(k).float_or(0.0);
+        t.expect(f"{k}: lap 1 {fv}, lap {laps} {lv} (base {bv})", lv <= fv, "");
+    }
+    let last_ar = last.get("audioRunning").float_or(0.0);
+    let base_ar = base0.get("audioRunning").float_or(0.0);
+    t.expect(f"running AudioContexts back to base ({last_ar} vs {base_ar})", last_ar <= base_ar, "");
+
+    let last_raf = last.get("rafPerFrame").float_or(0.0);
+    t.expect(f"rAF callbacks per frame back to base ({last_raf} vs {base_raf})", last_raf <= base_raf + 0.5, "");
+
+    let last_int = last.get("intervals").float_or(0.0);
+    let base_int = base0.get("intervals").float_or(0.0);
+    t.expect(f"intervals back to base ({last_int} vs {base_int})", last_int <= base_int + 2.0, "");
+
+    let first_lis = first.get("listeners").float_or(0.0);
+    let last_lis = last.get("listeners").float_or(0.0);
+    t.expect(f"window/document listeners stay flat ({first_lis} → {last_lis})", last_lis <= first_lis + 4.0, "");
+
+    let last_gld = last.get("glDetached").int_or(0);
+    t.expect(f"no WebGL context left on a detached canvas ({last_gld})", last_gld == 0, "");
+
+    if laps > 1 {
+        let fh = first.get("heapMB").float_or(0.0);
+        let lh = last.get("heapMB").float_or(0.0);
+        t.expect(f"heap lap 1 {fh} MB → lap {laps} {lh} MB (< {heap_slack} MB growth)", lh - fh < heap_slack, "");
+    }
+
+    print(f"browser RSS: base {base0.get("rssMB").int_or(-1)} MB, lap 1 {first.get("rssMB").int_or(-1)} MB, lap {laps} {last.get("rssMB").int_or(-1)} MB");
+    print(f"workers left on the neutral page: {js_of(last.get("workerUrls"))}");
+    print(f"intervals left: {js_of(last.get("intervalSrc"))}");
+    print(f"gl left: {js_of(last.get("glTypes"))}");
+
+    if do_heap {
+        let h = heap_census(d, ["Doc", "EditorView", "Detached", "SVGUseElement"], 3, 14)?;
+        print(f"heap census: {h.counts}");
+        print(f"dom objects [all, detached]: {h.dom}");
+        for k in h.paths.keys() {
+            for p in h.paths[k] ?? [] {
+                print(f"  {k}: {p}");
+            }
+        }
+    }
+    return;
+}
+
+fn main() {
+    let base = e2e_base() absolve |err| { print(f"FAIL {err}"); sys::exit(1); "" };
+    let d = Drive::launch(DriveOpts::default()) absolve |err| {
+        print(f"FAIL {err}");
+        sys::exit(1);
+        Drive::launch(DriveOpts::bare())!
+    };
+    let t = Checks::new();
+    run(d, t, base, sys::args()) absolve |err| {
+        print(f"FAIL {err}");
+        t.ok = false;
+    };
+    d.close();
+    print(if t.ok { "\nall passed" } else { "\nFAILED" });
+    if !t.ok { sys::exit(1); }
+}
+
+main();

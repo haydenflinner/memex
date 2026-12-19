@@ -1,0 +1,195 @@
+/// tools/memex-foreman/switchover.lina — swap the running foreman loop for
+/// this checkout's Lina loop (`tools/memex foreman-switchover`).
+///
+///   tools/memex foreman-switchover [--dry-run]
+///
+/// Steps:
+/// 1. Find the running loop (`pgrep -f 'foreman-loop\.(py|lina)'`) and its
+///    Orca identity. Orca keeps its `--retry-request` receipts per caller,
+///    so the new loop must run as the same caller. A Lina loop records its
+///    identity in `env.json` at start. For an older loop the tool reads the
+///    environment with `ps -E`; where macOS hides it, the tool uses its own
+///    environment, so run it from the Orca session that runs the loop.
+/// 2. Install the loop as a bundle that keeps its relative imports:
+///    `app/memex-foreman/{foreman-loop,foreman-core}.lina` and
+///    `app/lib/{pyjson,uuid5}.lina` in FOREMAN_HOME. It writes `app.new`,
+///    keeps the previous bundle as `app.prev`, then renames `app.new` into
+///    place. A Python `foreman-loop.py` stays where it is, for rollback.
+/// 3. Stop the old loop with SIGTERM and wait for it to exit.
+/// 4. Start the new loop detached (new session, output appended to
+///    loop.log) and wait for its `start` record in intents.jsonl.
+///
+/// No speech is lost in the gap. On its first start the new loop reads the
+/// old loop's journal.jsonl and mails each `change` that no `mailed`
+/// followed. It also compares every card on the page with the hashes in
+/// state.json, so it hears an edit made while no loop ran.
+///
+/// Rollback: stop the new loop and start `foreman-loop.py` (or `app.prev`)
+/// with the same environment. Both loops read the same intents.jsonl.
+///
+/// Replaces `tools/foreman-loop/switchover.py`.
+
+use "./foreman-core" as fc;
+use "./foreman-harness" as h;
+use "../lib/pyjson" as pj;
+use std::fs;
+use std::process;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+const BUNDLE = [
+    ("memex-foreman/foreman-loop.lina", "tools/memex-foreman/foreman-loop.lina"),
+    ("memex-foreman/foreman-core.lina", "tools/memex-foreman/foreman-core.lina"),
+    ("lib/pyjson.lina", "tools/lib/pyjson.lina"),
+    ("lib/uuid5.lina", "tools/lib/uuid5.lina"),
+];
+
+fn fail(msg: str) {
+    print(msg);
+    sys::exit(1);
+}
+
+/// Running foreman loops, Python or Lina, other than this process.
+fn running() -> [int] {
+    let out = process::run("pgrep", ["-f", "foreman-loop\\.(py|lina)"]) absolve |_none| { "" };
+    let me = sys::pid();
+    let pids: [int] = [];
+    for w in out.split("\n") {
+        let p = w.trim().to_int();
+        if p != null && p! != me { pids.push(p!); }
+    }
+    pids
+}
+
+fn argv_of(pid: int) -> str {
+    (process::run("ps", ["-ww", "-o", "command=", "-p", pid.to_str()]) absolve |_gone| { "" }).trim()
+}
+
+fn is_name(s: str) -> bool {
+    let ok = s.len() > 0;
+    for c in s.chars() {
+        let v = c.ord() ?? 0;
+        let letter = (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || c == "_";
+        let digit = v >= 48 && v <= 57;
+        if !(letter || digit) { ok = false; }
+    }
+    ok
+}
+
+/// `KEY=value` words after the command, joined back where a value held a
+/// space: the environment `ps -E` prints, or `{:}` when it prints none.
+fn parse_ps_env(argv: str, with_env: str) -> {str} {
+    let env: {str} = {:};
+    if !with_env.starts_with(argv) || with_env.len() <= argv.len() { return env; }
+    let last = "";
+    for word in with_env[argv.len()..].trim().split(" ") {
+        let kv = word.split_once("=");
+        if kv != null && is_name(kv!.0) {
+            last = kv!.0;
+            env[last] = kv!.1;
+        } else if last != "" {
+            env[last] = (env[last] ?? "") + " " + word;
+        }
+    }
+    env
+}
+
+check parse_ps_env("python3 loop.py", "python3 loop.py ORCA_AGENT_SESSION_ID=abc PWD=/a b HOME=/u") == { ORCA_AGENT_SESSION_ID: "abc", PWD: "/a b", HOME: "/u" }
+check parse_ps_env("python3 loop.py", "python3 loop.py").len() == 0
+
+/// The environment the new loop runs with, and where it came from.
+fn identity(home: str, pid: int) -> ({str}, str) {
+    let path = home + "/env.json";
+    if fs::exists(path) {
+        let j = pj::parse(fs::read(path) absolve |_gone| { "{}" }) absolve |_bad| { pj::jobj([]) };
+        if pj::int_at(j, "pid") == pid {
+            let env: {str} = {:};
+            for p in pj::members(pj::get(j, "env") ?? pj::jobj([])) { env[p.k] = pj::as_str(p.v) ?? ""; }
+            return (env, "env.json");
+        }
+    }
+    let argv = argv_of(pid);
+    let shown = (process::run("ps", ["-E", "-ww", "-o", "command=", "-p", pid.to_str()]) absolve |_gone| { "" }).trim();
+    let env = parse_ps_env(argv, shown);
+    if env.len() > 0 { return (env, "ps -E"); }
+    (sys::envs(), "this shell (the old loop's environment is hidden)")
+}
+
+fn starts(home: str) -> int @scans {
+    let p = home + "/intents.jsonl";
+    if !fs::exists(p) { return 0; }
+    fc::read_records(fs::read(p) absolve |_gone| { "" }).0.filter(|r| pj::str_at(r, "k") == "start").len()
+}
+
+fn sh_quote(s: str) -> str { "'" + s.replace("'", "'\\''") + "'" }
+
+fn install(root: str, home: str) @scans {
+    let fresh = home + "/app.new";
+    process::run("rm", ["-rf", fresh])!;
+    fs::make_dir(fresh)!;
+    fs::make_dir(fresh + "/memex-foreman")!;
+    fs::make_dir(fresh + "/lib")!;
+    for (dst, src) in BUNDLE {
+        fs::write(fresh + "/" + dst, fs::read(root + "/" + src)!)!;
+    }
+    if fs::exists(home + "/app") {
+        process::run("rm", ["-rf", home + "/app.prev"])!;
+        process::run("mv", [home + "/app", home + "/app.prev"])!;
+        print(f"kept the previous bundle as {home}/app.prev");
+    }
+    process::run("mv", [fresh, home + "/app"])!;
+}
+
+fn main() {
+    let dry = sys::args().contains("--dry-run");
+    let home = fc::expand_home(sys::env("FOREMAN_HOME") ?? "~/.nina/foreman");
+    let pids = running();
+    if pids.len() != 1 { fail(f"want exactly one running foreman loop, found {pids}"); }
+    let pid = pids[0];
+    let (env, source) = identity(home, pid);
+    print(f"old loop pid {pid}: {argv_of(pid)}");
+    let ids: [str] = [];
+    for k in ["ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE"] {
+        if k in env {
+            let v = env[k] ?? "";
+            ids.push(f"{k}={v}");
+        }
+    }
+    let shown_ids = ids.join(" ");
+    print(f"orca identity (from {source}): {shown_ids}");
+    if dry { return; }
+    let root = h::repo_root();
+    let lina = h::lina_bin(root);
+    install(root, home);
+    let before = starts(home);
+    process::kill_pid(pid, "SIGTERM")!;
+    let gone = false;
+    for _ in 0..100 {
+        if !process::pid_alive(pid) {
+            gone = true;
+            break;
+        }
+        time::sleep_ms(50);
+    }
+    if !gone { fail(f"old loop {pid} did not exit on SIGTERM; the new bundle is installed but not started"); }
+    print(f"stopped {pid}");
+    let cwd = env["PWD"] ?? home;
+    if !fs::is_dir(cwd) { cwd = home; }
+    let cmd = "exec " + sh_quote(lina) + " run " + sh_quote(home + "/app/memex-foreman/foreman-loop.lina") + " >> " + sh_quote(home + "/loop.log") + " 2>&1";
+    let child = process::spawn("/bin/sh", ["-c", cmd], SpawnOpts::new().env(env).cwd(cwd).detached(true).stdin("ignore").stdout("ignore").stderr("ignore"))!;
+    let up = false;
+    for _ in 0..200 {
+        if starts(home) > before {
+            up = true;
+            break;
+        }
+        let st = child.try_wait();
+        if st != null { fail(f"new loop exited with {st!.code ?? -1}; see {home}/loop.log"); }
+        time::sleep_ms(50);
+    }
+    if !up { fail("new loop wrote no start record in 10 s; see loop.log"); }
+    print(f"new loop pid {child.pid()} started; intents.jsonl has its start record");
+}
+
+main();

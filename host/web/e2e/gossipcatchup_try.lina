@@ -1,0 +1,356 @@
+/// Peer-assisted sealed-envelope catch-up evidence
+/// (docs/devlog/gossipcatchup-2026-12-03.md): real browsers, a real
+/// keeper, no mocked sync channel.
+///
+/// A writes a multi-chunk, multi-part sealed history. B catches up with gossip
+/// disabled (the keeper-only control). C then catches the same history
+/// while A and B are online as cache peers. The comparison is wall time,
+/// ciphertext bytes the keeper served the joiner, and confirmed peer
+/// ciphertext beside it.
+///
+///     tools/lina run host/web/e2e/gossipcatchup_try.lina
+// r[verify sync.gossip.keeper-authority]
+// r[verify sync.gossip.sealed-cache]
+///
+/// Needs the keeper debug build and current wasm packages, as network_try.
+
+use "drive";
+use "livenet";
+use "vitekit";
+use std::net;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+const LAST_MARKER: str = "catchup-last";
+
+struct Results { all: [str] }
+
+impl Results {
+    fn ok(self, name: str, cond: bool, detail: str) {
+        let line = if cond { f"ok {name}" } else { f"FAIL {name} — {detail}" };
+        self.all.push(line);
+        print(line);
+    }
+}
+
+/// One browser and its name in the log.
+struct Peer { d: Drive, label: str }
+
+fn js(v: Value) -> str { parse::to_json(v) absolve |_| "?" }
+
+fn num(v: Value) -> float { v.as_float() ?? 0.0 }
+
+fn nw(expr: str) -> str { "__lit.network()" + expr }
+
+/// Encoded sealed chunk bytes the keeper has emitted since boot. The
+/// counter lives in the keeper itself (`admin stats`), so re-serves a
+/// rejected or superseded claim still count as keeper egress. The
+/// keeper's own `admin` command asks the running keeper over its socket.
+fn keeper_stats(keeper: Service) -> Value! {
+    let bin = livenet_root() + "/host/target/debug/literate-keeper";
+    let out = process::run(bin, ["admin", "--dir", keeper.field("dir"), "stats"], null, SpawnOpts::new().stdin("ignore").stderr("inherit"))?;
+    parse::from_json(out)
+}
+
+fn connected(p: Peer) -> ()! {
+    p.d.wait_for(nw(".connected"), 120000, f"{p.label} linked")?;
+    return;
+}
+
+fn card_on(p: Peer, text: str, timeout_ms: int) -> ()! {
+    p.d.wait_for(f"__lit.cards.some((c) => c.text && c.text.includes({js_str(text)}))", timeout_ms, f"{p.label}: {text}")?;
+    return;
+}
+
+fn add_big_card(d: Drive, i: int) -> ()! @scans {
+    d.eval_js_timeout(f"__lit.doc.addCard(40, {40000 + i * 120}, 400, 'audio', 'bulk' + String.fromCharCode(10) + 'x'.repeat(800000) + {js_str("-mark-")} + {i})", 120000)?;
+    return;
+}
+
+fn gossip(d: Drive) -> Value! { d.eval_json("__lit.net().gossip") }
+
+fn reset_gossip(d: Drive) -> ()! {
+    d.eval_js("__lit.net().gossipReset()")?;
+    return;
+}
+
+/// rosterMlsAdd consumes one transparency-bound key package for the
+/// invitee. Publish B/C's packages exactly as the MLS roster evidence does;
+/// the UI share wrapper otherwise swallows this failure into status text.
+fn publish_mls_package(d: Drive, name: str) -> ()! {
+    let n = js_str(name);
+    d.eval_js_timeout(f"(async () => \{ const wk = await __lit.mod('webkey'); await wk.ensureWebKey(); await wk.publishWebKey(__lit.channels, __lit.network().hub, {n}); const mls = await __lit.mod('mls'); window.mc = await mls.newMlsClient(__lit.network().person + ':' + {n} + '-browser'); await mls.publishMlsKeyPackage(__lit.network().hub, {n}, window.mc.keyPackage()); \})()", 60000)?;
+    return;
+}
+
+/// Open the roster's deterministic library mirror directly. Share grants
+/// are still real roster ops, but inbox filing is not under test here.
+fn open_shared(d: Drive, keeper_id: str, roster: str) -> ()! {
+    let entry = f"library-{keeper_id.slice(0, 12)}-{roster}";
+    d.eval_js_timeout(f"__lit.openPageId({js_str(entry)})", 180000)?;
+    return;
+}
+
+fn settle_writes(d: Drive) -> Value! @scans {
+    let last = -1.0;
+    let same = 0;
+    for _ in 0..90 {
+        let g = gossip(d)?;
+        let n = num(g.get("keeperBytes"));
+        if n > 0.0 && n == last {
+            same += 1;
+            if same >= 3 { return g; }
+        } else {
+            same = 0;
+        }
+        last = n;
+        time::sleep_ms(700);
+    }
+    raise t"writes never settled at the keeper";
+}
+
+/// A shares the open page with @bob and @carol for writing, and B and C
+/// wait until the roster `roster` gives them the write role.
+fn share_both(a: Drive, bc: [Peer], roster: str, what: str) -> ()! @scans {
+    a.eval_js(nw(".shareDirect('@bob', 'write')"))?;
+    a.eval_js(nw(".shareDirect('@carol', 'write')"))?;
+    for p in bc {
+        p.d.eval_js(f"__lit.network().hub.roster({js_str(roster)})")?;
+        p.d.wait_for(f"__lit.network().hub.role({js_str(roster)}, __lit.network().hub.person) === 'write'", 30000, f"{p.label}: {what} write role")?;
+    }
+    return;
+}
+
+fn claim(r: Results, d: Drive, name: str, label: str) -> ()! {
+    let c = d.eval_js(nw(f".claim({js_str(name)})"))?;
+    r.ok(label, c == Value::Null, js(c));
+    return;
+}
+
+/// Launches browsers A, B and C into `out` (those launched before a failure stay there, to close).
+fn launch_peers(opts: DriveOpts, out: [Peer]) -> ()! {
+    for label in ["A", "B", "C"] { out.push(Peer { d: Drive::launch(opts)?, label }); }
+    return;
+}
+
+fn run(r: Results, peers: [Peer], keeper: Service, url: str) -> ()! {
+    let (pa, pb, pc) = (peers[0], peers[1], peers[2]);
+    let (a, b, c) = (pa.d, pb.d, pc.d);
+    let kid = keeper.field("id");
+    for p in peers { p.d.boot(url, false, 240000)?; }
+    for p in peers { connected(p)?; }
+
+    a.eval_js(nw(".create('alice')"))?;
+    let person = a.eval_js(nw(".person"))?;
+    r.ok("A becomes a person", person != Value::Null && person != Value::String("") && person != Value::Bool(false), "");
+    claim(r, a, "alice", "A claims @alice")?;
+    b.eval_js(nw(".create('bob')"))?;
+    claim(r, b, "bob", "B claims @bob")?;
+    c.eval_js(nw(".create('carol')"))?;
+    claim(r, c, "carol", "C claims @carol")?;
+    for p in peers { p.d.wait_for("__lit.channels && __lit.channels.live", 60000, f"{p.label}: channels")?; }
+    publish_mls_package(b, "bob")?;
+    publish_mls_package(c, "carol")?;
+
+    a.open_page("garden", 30000)?;
+    a.wait_for("!!__lit.doc", 30000, "garden open")?;
+    for g in [0, 4, 8, 12] {
+        for i in g..g + 4 { add_big_card(a, i)?; }
+        a.eval_js_timeout("__lit.syncCards()", 120000)?;
+    }
+    a.eval_js_timeout(f"(() => \{ __lit.doc.addCard(40, 1400, 400, 'code', {js_str(LAST_MARKER)}); __lit.syncCards(); \})()", 120000)?;
+    let seeded = settle_writes(a)?;
+    r.ok("A wrote a multi-chunk sealed history", num(seeded.get("keeperBytes")) > 11000000.0, js(seeded));
+    let before_only = keeper_stats(keeper)?;
+    let garden_a = a.eval_str("__lit.doc.id")?;
+    a.wait_for("!!" + nw(f".rosterOf({js_str(garden_a)})"), 60000, "garden roster")?;
+    let garden = a.eval_str(nw(f".rosterOf({js_str(garden_a)})"))?;
+    for p in peers { p.d.eval_js(f"window.__garden = {js_str(garden)}")?; }
+
+    // Put the three bodies on one tiny warm-up page first. This is not a
+    // gossip shortcut: it only removes one-time live-link setup from the
+    // cold measurement, the multi-peer situation a real collaborating
+    // group is usually in. The garden itself stays unopened on B/C.
+    a.open_page("warmgossip", 30000)?;
+    a.eval_js("(() => { __lit.doc.addCard(40, 40, 400, 'code', 'warm-live'); __lit.syncCards(); })()")?;
+    let warm_local = a.eval_str("__lit.doc.id")?;
+    a.wait_for("!!" + nw(f".rosterOf({js_str(warm_local)})"), 30000, "warm roster")?;
+    let warm_roster = a.eval_str(nw(f".rosterOf({js_str(warm_local)})"))?;
+    publish_mls_package(b, "bob")?;
+    publish_mls_package(c, "carol")?;
+    share_both(a, [pb, pc], warm_roster, "warm")?;
+    open_shared(b, kid, warm_roster)?;
+    open_shared(c, kid, warm_roster)?;
+    card_on(pb, "warm-live", 60000)?;
+    card_on(pc, "warm-live", 60000)?;
+    for p in peers { p.d.wait_for("[...__lit.network().hub.live.values()].filter((lv) => lv.person && lv.link.alive).length >= 2", 30000, f"{p.label}: warm full live mesh")?; }
+    a.open_page("garden", 30000)?;
+
+    publish_mls_package(b, "bob")?;
+    publish_mls_package(c, "carol")?;
+    share_both(a, [pb, pc], garden, "garden")?;
+    let people = Value::Array([a.eval_js(nw(".person"))?, b.eval_js(nw(".person"))?, c.eval_js(nw(".person"))?]);
+    for p in peers { p.d.wait_for(f"{js(people)}.every((p) => !!__lit.network().hub.role({js_str(garden)}, p))", 30000, f"{p.label}: garden roster visible for every peer")?; }
+
+    // Keeper-only control: B deliberately refuses peer assist before it
+    // opens the page. A stays online, so this is not a no-network control.
+    b.eval_js("(() => { __lit.net().gossipOff(true); __lit.net().gossipReset(); })()")?;
+    let t0 = time::now_ms();
+    open_shared(b, kid, garden)?;
+    card_on(pb, LAST_MARKER, 180000)?;
+    let keeper_only_ms = time::now_ms() - t0;
+    let b_g = gossip(b)?;
+    r.ok("keeper-only catch-up converges", true, "");
+    print(f"[measure] keeper-only {keeper_only_ms}ms {js(b_g)}");
+    b.eval_js("__lit.net().gossipOff(false)")?;
+
+    // A and B both hold the confirmed ciphertext now. Reset counters and
+    // measure C's cold catch-up with both cache peers available. Wrap each
+    // serving keyring too: the gossip serving path must move ciphertext
+    // without one decrypt call. (Other envelope traffic would count too;
+    // this scenario writes nothing during the measured catch-up.)
+    for d in [a, b] {
+        d.eval_js("(() => { const h = __lit.network().hub; window.__gossipOpenCalls = 0; const open = h.kr.open.bind(h.kr); h.kr.open = (...args) => { window.__gossipOpenCalls++; return open(...args); }; window.__gossipServeOpenCalls = 0; const serve = h.serveGossipWant.bind(h); h.serveGossipWant = (...args) => { const before = window.__gossipOpenCalls; serve(...args); if (window.__gossipOpenCalls !== before) window.__gossipServeOpenCalls++; }; })()")?;
+    }
+    for p in peers { reset_gossip(p.d)?; }
+    let before_assist = keeper_stats(keeper)?;
+    let t1 = time::now_ms();
+    open_shared(c, kid, garden)?;
+    card_on(pc, LAST_MARKER, 180000)?;
+    let assisted_ms = time::now_ms() - t1;
+    let after_assist = keeper_stats(keeper)?;
+    let egress = |s: Value| num(s.get("sealed_chunk_out_bytes"));
+    let only_keeper_egress = (egress(before_assist) - egress(before_only)).to_int();
+    let assisted_keeper_egress = (egress(after_assist) - egress(before_assist)).to_int();
+    let c_g = gossip(c)?;
+    let a_serve = gossip(a)?;
+    let b_serve = gossip(b)?;
+    r.ok("peer-assisted catch-up converges", true, "");
+    print(f"[measure] peer-assisted {assisted_ms}ms keeperEgress={assisted_keeper_egress}B (control {only_keeper_egress}B) joiner={js(c_g)} A={js(a_serve)} B={js(b_serve)}");
+
+    r.ok("peer ciphertext was confirmed by the keeper", num(c_g.get("confirmedEnvs")) > 0.0, js(c_g));
+    r.ok("the keeper shipped less ciphertext with peer assist", assisted_keeper_egress < only_keeper_egress, f"keeper-only {only_keeper_egress}B vs assisted {assisted_keeper_egress}B (client-accepted {js(b_g.get("keeperBytes"))}/{js(c_g.get("keeperBytes"))})");
+    r.ok("cache peers served ciphertext", num(a_serve.get("servedEnvs")) + num(b_serve.get("servedEnvs")) > 0.0, f"A {js(a_serve.get("servedEnvs"))}, B {js(b_serve.get("servedEnvs"))}");
+    let open_calls = a.eval_int("window.__gossipServeOpenCalls")? + b.eval_int("window.__gossipServeOpenCalls")?;
+    let all_opens = a.eval_int("window.__gossipOpenCalls")? + b.eval_int("window.__gossipOpenCalls")?;
+    r.ok("serving peers never decrypted what they served", open_calls == 0, f"serve-opens {open_calls}, all keyring opens in the window {all_opens}");
+    print(f"[measure] wall-clock comparison: peer-assisted {assisted_ms}ms vs keeper-only {keeper_only_ms}ms (loopback; not a pass/fail gate)");
+
+    let a_cards = a.eval_int("__lit.cards.length")?;
+    let c_cards = c.eval_int("__lit.cards.length")?;
+    r.ok("the converged copies hold the same card count", a_cards == c_cards && a_cards >= 17, f"{a_cards} vs {c_cards}");
+
+    // Negative control on a small page: feed C valid ciphertext in the
+    // wrong order through the real gossip answer path. The keeper hash
+    // must reject it. This direct injection pairs the answer with a real
+    // in-flight request key, so the negative result does not depend on
+    // whether a small keeper serve finishes before live discovery.
+    a.eval_js_timeout("__lit.openPage('smallgossip')", 120000)?;
+    a.wait_for_page("smallgossip", 60000)?;
+    a.eval_js_timeout("(async () => { __lit.doc.addCard(40, 40, 400, 'code', 'neg-zero' + String.fromCharCode(10) + 'x'.repeat(1000)); __lit.doc.dirty(); __lit.syncCards(); await __lit.network().flush() })()", 120000)?;
+    time::sleep_ms(1200);
+    let small_local = a.eval_str("__lit.doc.id")?;
+    a.wait_for("!!" + nw(f".rosterOf({js_str(small_local)})"), 30000, "small roster")?;
+    let small_roster = a.eval_str(nw(f".rosterOf({js_str(small_local)})"))?;
+    let sr = js_str(small_roster);
+    let small_writes = a.eval_js_timeout(f"(async () => \{ const out = []; for (let i = 1; i <= 5; i++) \{ const c0 = __lit.network().hub.gossipCache.get({sr}); if ((c0?.envs.size ?? 0) >= 2) break; __lit.doc.addCard(40, 40 + i * 50, 400, 'code', 'neg-small-' + i); __lit.doc.dirty(); __lit.syncCards(); await __lit.network().flush(); const c = __lit.network().hub.gossipCache.get({sr}); out.push(\{ i, n: c?.envs.size ?? 0, pos: c ? [...c.envs.keys()] : [] \}); \} return JSON.stringify(out); \})()", 120000)?;
+    print(f"[gossip] small-write positions {small_writes.str_or(js(small_writes))}");
+    // Key packages are one-use directory entries: publish a second pair
+    // for the small negative-control share.
+    publish_mls_package(b, "bob")?;
+    publish_mls_package(c, "carol")?;
+    share_both(a, [pb, pc], small_roster, "small")?;
+    open_shared(b, kid, small_roster)?;
+    card_on(pb, "neg-zero", 60000)?;
+    a.eval_js_timeout("(async () => { __lit.doc.addCard(40, 140, 400, 'code', 'neg-last'); __lit.doc.dirty(); __lit.syncCards(); await __lit.network().flush() })()", 120000)?;
+    card_on(pb, "neg-last", 60000)?;
+    // Inject into the roster binding B really mounted: that is the copy
+    // whose ciphertext the control reorders.
+    let small_cache_key = b.eval_str(nw(".rosterOf(__lit.doc.id)"))?;
+    let sk = js_str(small_cache_key);
+    let inj = b.eval_json(f"(() => \{ const h = __lit.network().hub; const c = h.gossipCache.get({sk}); const enc = (u) => \{ let x = ''; for (let i = 0; i < u.length; i += 32768) x += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(x); \}; const envs = c ? [...c.envs.entries()].sort((a, b) => a[0] - b[0]).map(([, e]) => enc(e)) : []; return \{ gen: c?.gen ?? 0, envs, dev: __lit.net().id, caches: [...h.gossipCache.entries()].map(([key, x]) => (\{ key, match: key === {sk}, gen: x.gen, n: x.envs.size, bytes: x.bytes, positions: [...x.envs.keys()].slice(0, 12) \})) \}; \})()")?;
+    let envs = inj.get("envs").as_array() ?? [];
+    r.ok("the negative-control peer cache holds ordered ciphertext", envs.len() >= 2, f"len {envs.len()}, smallRoster {small_roster}, cacheKey {small_cache_key}, caches {js(inj.get("caches"))}");
+    for p in peers { reset_gossip(p.d)?; }
+    // Keep the small page keeper-only in the live mesh: the injected
+    // reordered answer is then the only peer answer C can see.
+    for d in [a, b] { d.eval_js("__lit.net().gossipOff(true)")?; }
+    open_shared(c, kid, small_cache_key)?;
+    let reordered: [Value] = [];
+    if envs.len() >= 2 {
+        reordered.push(envs[1]);
+        reordered.push(envs[0]);
+        for e in envs.slice(2, envs.len()) { reordered.push(e); }
+    }
+    c.eval_js(f"(async () => \{ const h = __lit.network().hub; const page = {sk}; const dev = {js(inj.get("dev"))}; const gen = {js(inj.get("gen"))}; const key = page + '|' + gen + '|0'; h.gossipInflight.set(key, Date.now()); await h.confirmGossipSpan(dev, page, gen, 0, {js(Value::Array(reordered))}); \})()")?;
+    card_on(pc, "neg-last", 60000)?;
+    let neg = gossip(c)?;
+    print(f"[measure] reordered-peer control {js(neg)}");
+    r.ok("a reordering peer was rejected", num(neg.get("rejected")) > 0.0, js(neg));
+    r.ok("no reordered span became authoritative", num(neg.get("confirmedEnvs")) == 0.0 && num(neg.get("adopted")) == 0.0, js(neg));
+    r.ok("the keeper still completed the negative-control catch-up", num(neg.get("keeperBytes")) > 0.0, js(neg));
+    return;
+}
+
+fn main() {
+    let r = Results { all: [] };
+    let relay = start_relay() absolve |e| {
+        print(f"FAIL the relay — {e}");
+        sys::exit(1);
+    };
+    let err = "";
+    let http_port = net::free_port() absolve |e| { err = f"{e}"; 0 };
+    let keeper = if err == "" {
+        start_service("keeper", ["--relay", relay.field("url"), "--name", "keeper", "--timeout", "30000", "--http", f"127.0.0.1:{http_port}"], 120000) absolve |e| { err = f"{e}"; relay }
+    } else { relay };
+    if err != "" {
+        print(f"FAIL the keeper — {err}");
+        relay.stop();
+        sys::exit(1);
+    }
+    print(f"[gossip] relay {relay.field("url")} · keeper {keeper.field("id").slice(0, 12)}");
+    let vite = suite_vite(0, { "LIT_DEV_KEEPER_HTTP": f"http://127.0.0.1:{http_port}" }) absolve |e| {
+        print(f"FAIL the app — {e}");
+        keeper.stop();
+        relay.stop();
+        sys::exit(1);
+    };
+    let url = f"{vite.base}?relay={relay.field("url")}&library={keeper.field("id")}&home";
+    // Catch-up convergence is document state, not GPU paint. The shell
+    // browser and reduced DOM keep three concurrent browsers small enough
+    // for this lane's evidence machine (LITERATE_E2E_SHELL=0 for full Chrome).
+    let opts = DriveOpts::default();
+    opts.shell = true;
+    let peers: [Peer] = [];
+    launch_peers(opts, peers) absolve |e| { err = f"{e}"; };
+    if err == "" {
+        run(r, peers, keeper, url) absolve |e| { err = f"{e}"; };
+    } else {
+        err = f"browser launch: {err}";
+    }
+    if err != "" {
+        r.ok("suite ran to the end", false, err);
+        for p in peers {
+            let s = p.d.eval_str("JSON.stringify({ person: __lit.network().person, page: __lit.doc?.id, cards: __lit.cards.length, gossip: __lit.net().gossip, debug: __lit.network().debug(), status: __lit.status })") absolve |e2| f"dump failed: {e2}";
+            print(f"[{p.label}] {s}");
+            let errs = p.d.cdp.console_errors;
+            for l in errs.slice(if errs.len() > 8 { errs.len() - 8 } else { 0 }, errs.len()) { print(f"[{p.label}] ! {l}"); }
+        }
+        keeper.drain();
+        let log = keeper.log.join("\n");
+        print("[keeper] " + log.slice(if log.len() > 3000 { log.len() - 3000 } else { 0 }, log.len()));
+    }
+    for p in peers { p.d.close(); }
+    vite.stop();
+    keeper.stop();
+    relay.stop();
+    let failed = r.all.filter(|l| l.starts_with("FAIL")).len();
+    print(f"\n{r.all.len() - failed}/{r.all.len()} passed");
+    sys::exit(if failed > 0 { 1 } else { 0 });
+}
+
+main();

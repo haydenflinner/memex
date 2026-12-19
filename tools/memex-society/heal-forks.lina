@@ -1,0 +1,205 @@
+/// tools/memex-society/heal-forks.lina — find pages with stranded operations
+/// and heal them through the page admin (🔗/orphan-relay, spec
+/// sync.fork.detect / sync.fork.relay).
+///
+/// Subsumes `bots/society/heal-forks.sh` and the Python inside it.
+///
+/// 1. Ask every thin body for `self sync`, all at once. A page it reports
+///    with `forked: true` has parked ops that wait on a peer no keeper carried.
+/// 2. For each forked page, ask the other bodies for `orphans {page, peers}`
+///    and take the export from the body that holds the most of those peers.
+/// 3. Seal it on the admin's body: `relay {page, peers}` when the admin
+///    holds the ops itself, else `relay {page, bytes}`.
+/// 4. Ask the forked body for `self sync` again and log the heal in
+///    bots/society/links.jsonl.
+///
+/// A healthy floor prints "no forks". A thin only knows stalls it saw since
+/// it last started, so a fork that predates a restart shows after the next
+/// write on that page parks.
+///
+/// usage: tools/memex society-heal-forks [--dry] [--admin PORT]
+///   BODIES  "port:name ..." to ask (default: the five thins)
+///   --dry   report forks and holders; relay nothing
+///   --admin the admin body's port (default 4413, devon, the market admin)
+/// Exit: 0 healed or nothing to heal, 1 a fork stays, 2 no body could report.
+
+use "../lib/bridge" as bridge;
+use "./society";
+use "./forks";
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+use std::Path;
+
+const USAGE: str = "usage: heal-forks [--dry] [--admin PORT]
+  BODIES  \"port:name ...\" to ask (default: the five thins)
+  --dry   report forks and holders; relay nothing
+  --admin the admin body's port (default 4413, devon, the market admin)";
+
+/// One op on the body at `port`. A body that is down or hydrating comes
+/// back as an Answer with `err` set.
+fn ask(port: int, op: str, args: Value, timeout_ms: int) -> Answer {
+    let body = dumps(obj({"op": vs(op), "args": args}));
+    let err = "";
+    let (status, text) = http::post(bridge::issue_url(port), body, bridge::headers(port), timeout_ms)
+        absolve |e| { err = f"{e}"; (0, "") };
+    if err != "" { return Answer { res = Value::Null, err }; }
+    if status < 200 || status >= 300 { return Answer { res = Value::Null, err = f"HTTPError: HTTP Error {status}" }; }
+    let d = if text.trim() == "" { empty() } else { parse::from_json(text) absolve |e| { err = f"JSONDecodeError: {e}"; Value::Null } };
+    if err != "" { return Answer { res = Value::Null, err }; }
+    answer_of(d)
+}
+
+/// `self sync` walks every page: a thin with a big state file takes ~45 s+
+/// to answer, so it gets 150 s, more than the 40 s op default.
+fn sync(port: int) -> Answer { ask(port, "self", obj({"op": vs("sync")}), 150000) }
+
+/// One sync worker, in a list: a spawn failure leaves the list empty.
+fn start(me: str, port: int) -> [Child]! {
+    [process::spawn(lina_bin(), ["run", me, "--", "--answer", f"{port}"], SpawnOpts::new().stdout("pipe").stderr("ignore"))?]
+}
+
+/// `self sync` on every body at once: one child per body, each running
+/// this tool's `--answer` mode, so the slow syncs overlap.
+fn sync_all(bodies: [Body]) -> [Answer] @scans {
+    let me = Path::here().to_string() + "/heal-forks.lina";
+    let kids: [Child?] = [];
+    let outs: [str] = [];
+    let done: [bool] = [];
+    for b in bodies {
+        let k = start(me, b.port) absolve |_why| [];
+        kids.push(if k.len() == 1 { k[0] } else { null });
+        outs.push("");
+        done.push(k.len() == 0);
+    }
+    let t0 = time::now_ms();
+    while !done.all(|d| d) && time::now_ms() - t0 < 200000 {
+        let i = 0;
+        while i < kids.len() {
+            if !done[i] {
+                for ev in process::poll_events([kids[i]!], 20) {
+                    match ev {
+                        ProcEvent::Stdout { line, .. } => { outs[i] = line; },
+                        ProcEvent::Exited { .. } => { done[i] = true; },
+                        _ => {},
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    // a worker past the deadline counts as a body that did not answer
+    for k in kids { if k != null { k!.kill("SIGKILL") absolve |_why| {}; } }
+    outs.map(|o| {
+        let v = loads(o);
+        if v == Value::Null { Answer { res = Value::Null, err = "no answer from the sync worker" } }
+        else { Answer { res = v.get("res"), err = v.get("err").str_or("") } }
+    })
+}
+
+/// Append one row to bots/society/links.jsonl.
+fn log(row: {Value}) { log_link(link_row(now_iso(), row)); }
+
+fn strs(xs: [str]) -> Value { Value::Array(xs.map(|x| vs(x))) }
+
+fn heal(bodies: [Body], admin: int, dry: bool) -> int @scans {
+    let t0 = now_s();
+    let s = survey(bodies, sync_all(bodies));
+    for x in s.silent { print(f"skip: {x}"); }
+    for x in s.old { print(f"skip: {x} runs a thin with no fork report; redeploy it"); }
+    let checked = bodies.len() - s.silent.len() - s.old.len();
+    if s.forks.len() == 0 {
+        let (line, code) = no_forks(checked, bodies.len(), now_s() - t0);
+        print(line);
+        return code;
+    }
+    let failed = 0;
+    for f in s.forks {
+        let name = name_of(bodies, f.port);
+        print(f"fork: {tag(f, name)}");
+        // the holder: the body whose copy has the most of those peers' ops
+        let best = -1;
+        let best_have = -1;
+        let best_bytes = Value::Null;
+        for b in bodies {
+            if b.port == f.port { continue; }
+            let a = ask(b.port, "orphans", obj({"page": vs(f.roster), "peers": strs(f.peers)}), 60000);
+            if a.err != "" { continue; }
+            let have = held(a.res);
+            if have > best_have && a.res.get("len").int_or(0) > 0 {
+                best = b.port;
+                best_have = have;
+                best_bytes = a.res.get("bytes");
+            }
+        }
+        if best < 0 {
+            print("  no body holds those ops: needs a person with an older copy");
+            log({"body": vs(name), "why": vs("fork-unheld"), "roster": vs(f.roster), "peers": strs(f.peers)});
+            failed += 1;
+            continue;
+        }
+        print(f"  holder: {name_of(bodies, best)} :{best} ({best_have} ops of those peers)");
+        if dry { continue; }
+        let args = if best == admin { obj({"page": vs(f.roster), "peers": strs(f.peers)}) }
+            else { obj({"page": vs(f.roster), "bytes": best_bytes}) };
+        let r = ask(admin, "relay", args, 120000);
+        if r.err != "" {
+            print(f"  relay on :{admin} failed: {r.err}");
+            log({"body": vs(name), "why": vs("fork-relay-failed"), "roster": vs(f.roster), "peers": strs(f.peers),
+                "holder": vs(name_of(bodies, best)), "error": vs(r.err)});
+            failed += 1;
+            continue;
+        }
+        time::sleep_ms(5000);
+        let after = sync(f.port);
+        let still = still_forked(after.res, f.roster);
+        let sent = r.res.get("relayed_bytes").int_or(0);
+        print(f"  relayed {sent} bytes; {if still { "STILL forked" } else { "healed" }}");
+        log({"body": vs(name), "why": vs("fork-heal"), "roster": vs(f.roster), "peers": strs(f.peers),
+            "holder": vs(name_of(bodies, best)), "relayed_bytes": vi(sent), "healed": vb(!still)});
+        if still { failed += 1; }
+    }
+    if failed > 0 { 1 } else { 0 }
+}
+
+fn main(argv: [str]) -> int {
+    // the sync worker: one body's `self sync`, as one JSON line
+    if argv.len() == 2 && argv[0] == "--answer" {
+        let a = sync(argv[1].to_int() ?? 0);
+        print(dumps(obj({"res": a.res, "err": vs(a.err)})));
+        return 0;
+    }
+    let dry = false;
+    let admin = 4413;
+    let i = 0;
+    while i < argv.len() {
+        let a = argv[i];
+        if a == "--dry" {
+            dry = true;
+        } else if a == "--admin" && i + 1 < argv.len() && argv[i + 1].to_int() != null {
+            admin = argv[i + 1].to_int()!;
+            i += 1;
+        } else if a == "-h" || a == "--help" {
+            print(USAGE);
+            return 0;
+        } else {
+            sys::eprint(f"heal-forks: unknown arg '{a}'");
+            return 2;
+        }
+        i += 1;
+    }
+    let bodies = parse_bodies(sys::env("BODIES") ?? DEFAULT_BODIES);
+    if bodies == null || bodies!.len() == 0 {
+        sys::eprint("heal-forks: BODIES must be \"port:name ...\"");
+        return 2;
+    }
+    heal(bodies!, admin, dry)
+}
+
+sys::exit(main(sys::args()));

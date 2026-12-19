@@ -11,21 +11,23 @@
 - A missing Lina feature is a reason to add it to Lina (`lina/crates/library`), not to fall back to JS.
 - Here that means: the Astro site keeps its existing `.mjs`/`.ts` files (they are in the ceiling), but a new check, eject step or build tool for the site is written in Lina and run through `tools/memex`. See the root [AGENTS.md](../AGENTS.md).
 
-Static site built with **Astro** (no framework islands, and two small
+Static site built with **Astro** (no framework islands, and three small
 first-party scripts: `/theme.js`, the theme toggle and the phone menu,
-on every page, and `/foley.js`, the sounds of the LIFE pages, on the
-essay page of a full build only). It deploys to
+on every page; `/foley.js`, the sounds of the LIFE pages, on the
+essay page of a full build only; and the /source search box's own
+bundled script, only on /source, which loads Pagefind's wasm and index
+on the first keystroke, never on page load). It deploys to
 Cloudflare Workers static assets at `vannevar.tech` with `wrangler`.
-The folder, the npm package and the Nina book share the site's name:
+The folder, the npm package and the Memex book share the site's name:
 `vannevar/`, pages `vannevar/<leaf>`, the index `guide/vannevar`.
 
 `site.mjs` holds the two addresses: `SITE` (this site,
-`https://vannevar.tech`) and `APP` (the Nina app,
+`https://vannevar.tech`) and `APP` (the Memex editor,
 `https://app.vannevar.tech/`). The
 eject, the build config and the checks read them from there.
 
 The site states nothing of its own. Its words, tables, stamps and counts
-come from the Nina pages of the `vannevar` book. Edit the book in
+come from the Memex pages of the `vannevar` book. Edit the book in
 Nina, pull, eject, build. Two more pages are games with no route on the
 site: `bench` draws every device signal a page can read, and `mirror`
 is the body-tracking demo (`host::pose()`). The site links to them in
@@ -34,6 +36,8 @@ Nina.
 ## Commands
 
 - `npm run dev`: dev server at `localhost:4321`
+- `npm run source`: `host/web` catalog → `src/data/source.gen.json` (the
+  /source copy's file list; gitignored, rebuilt at every `npm run build`)
 - `npm run eject`: `pages/` → `src/data/book.json` (needs the `typst` CLI)
 - `npm run build`: `astro build` → `dist/`
 - `npm run preview`: serve `dist/`
@@ -155,7 +159,7 @@ commands, evidence and remaining verification.
 ## The loop: Nina page → git → site
 
 ```
-Nina app  ──sync.lina pull──▶  pages/<leaf>/*.txt + env.json   ──eject.lina──▶  src/data/book.json  ──astro──▶  dist/
+Memex app  ──sync.lina pull──▶  pages/<leaf>/*.txt + env.json   ──eject.lina──▶  src/data/book.json  ──astro──▶  dist/
           ◀──sync.lina push──  (and ../host/web/src/assets/vannevar/<leaf>.loro)
 ```
 
@@ -182,7 +186,7 @@ Nina app  ──sync.lina pull──▶  pages/<leaf>/*.txt + env.json   ──e
   server and one headless Chrome on a kept profile, opened with `?demo`
   so that the dev mint does not run. `scripts/loop.sh VERB [leaf…]` runs
   one sync verb leaf by leaf and reloads the tab when it grows past
-  2.5 GB. `scripts/pass.sh` runs a whole pass: it pushes every stale
+  2.5 GB. `scripts/pass.lina` runs a whole pass: it pushes every stale
   leaf, checks every leaf, pulls, then runs `links`, `stale`, eject and
   build (`NEW="manifesto bret-review"` lists the leaves that need `--new`,
   `PULL=stale` pulls only what was stale). Each script's header has its
@@ -242,6 +246,22 @@ Nina app  ──sync.lina pull──▶  pages/<leaf>/*.txt + env.json   ──e
   own cards. The text is out of copyright, so it ships in full. The
   edition's mark pairing is checked in the eject: every `\*` escape must
   consume the next source note segment, mark for mark.
+- `/source` is the static source copy: every `.lina` file the app's source
+  book serves, as a highlighted page `/source/<slug>` with line anchors and
+  import links, folder pages `/source/dir-<slug>`, plain text at
+  `/source/raw/<repo path>.txt`, and a machine index (`files.txt`,
+  `files.json`). `scripts/source-eject.lina` runs the app's own
+  `scanLitSourceFiles` (the one implementation of the allowlist and the
+  secret gate) in `host/web` and writes `src/data/source.gen.json`;
+  `npm run build` runs it first, and the pages fail the build when a file's
+  hash no longer matches the list. Search is Pagefind over the file pages
+  only, run after `astro build` inside `npm run build`. A file page links the
+  editor only for paths in `src/data/deployed-source.json`: after an app
+  deploy, run `npm run deployed` so new files get their editor link. The
+  browser check of app links opens `src/` pages only as a sample of three.
+  linkcheck --deployed checks the rest against the deployed app's source
+  catalog. A link whose page was renamed counts as working when the app
+  opens the page this repo's app resolves the old name to.
 - `src/data/book.json` is committed. `astro build` and `deploy.sh` need
   no Nina and no Typst.
 - The same `.loro` files ship in the app as the `vannevar` book on
@@ -363,9 +383,9 @@ Before and after, from the guestbook band:
 
 The site is black ink on a white field, with one brand colour: Redbud, a
 deep fuchsia with a little purple in it (`oklch(0.48 0.2 340)`, about
-`#9f0f80`). `/theme.js` sets `data-theme` on `<html>` before first paint
-(localStorage `theme`, else the OS). It is a file, not an inline script,
-so `public/_headers` can keep `script-src 'self'`. With no script,
+`#9f0f80`). The bootstrap in `Head.astro` sets `data-theme` before first paint
+(query, saved theme, then OS). If you edit it, run `pagecheck` on the build
+and update its hash in `public/_headers`. With no script,
 `prefers-color-scheme` picks the theme.
 
 Colours are CSS variables on `:root` in `src/styles/global.css`. Use the

@@ -1,0 +1,339 @@
+/// 🎨/gpu-commons-oom: opening the commons must not blow Chrome's GPU
+/// process. The fixture is the 2026-11-23 @devon/commons (1517 strokes,
+/// ink to y≈13700), frozen. The run adopts it with `?open=`, cold-loads
+/// it by its hash route in headless Chrome with WebGPU, and samples the
+/// physical footprint of the browser's --type=gpu-process child every
+/// 250 ms while the ink replays, then while the page pans and zooms.
+///
+/// It checks that:
+/// - the GPU process stays under 1.5 GB while the ink replays;
+/// - it stays under 1.5 GB while the page pans and zooms, and comes back
+///   near where the load settled;
+/// - a second replay (`resync`, the remote-change path) gives every layer
+///   the same pixels (each layer's 36 px thumbnail, hashed);
+/// - the console shows no WebGPU validation error (a destroyed texture
+///   that a later submit still names would show here).
+///
+/// Numbers, headless Chrome 158 on an M3 Max, GPU process footprint:
+///   before (darkly 153b2873, rAF yield every 4 strokes):
+///     replay peak 2608 MB, settled 2100 MB, 1103 MB only after a forced GC
+///   after (darkly destroys retired stroke buffers, replay drains the
+///   queue every 16 MB of stroke buffers):
+///     replay peak ~1210 MB, settled ~650 MB, pan/zoom 640-1060 MB
+///
+/// Exit 2 with a SKIP line when the browser has no WebGPU adapter.
+/// Run heavy browser suites under tools/build-lock (AGENTS.md).
+///
+///     tools/lina run host/web/e2e/gpu_commons_try.lina
+///
+/// The sampler is this file run again as a child
+/// (`-- --sample <chrome pid> <parent pid>`): it prints `t mb` lines
+/// every 250 ms while the browser runs, so the samples go on during a
+/// long eval in the parent. The app is the worktree devnet (`e2e_base`).
+// r[verify ink.replay.memory]
+// r[verify ink.replay.frees]
+// r[verify ink.replay.paced]
+
+use "drive";
+use "jsval";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+
+const LIMIT_MB = 1536;
+const STROKES = 1517;
+const FIXTURE = "test/fixtures/commons-2026-11-23.loro";
+const SERVED = "e2e-fixtures/commons-2026-11-23.loro";
+
+// Counts replayed strokes from the first engine call on, so the run
+// knows when the replay is over.
+const HOOK = """(() => {
+  window.__gc = { ends: 0, lastEnd: 0 };
+  const iv = setInterval(() => {
+    const eng = window.__lit?.engine;
+    const api = eng?.api;
+    if (!api || api.__gcWrapped) return;
+    api.__gcWrapped = true;
+    if (typeof eng.__strokeEnds === 'function') {
+      __gc.ends = eng.__strokeEnds();
+      __gc.lastEnd = typeof eng.__lastStrokeEnd === 'function' ? eng.__lastStrokeEnd() : performance.now();
+    }
+    const end = api.endStroke.bind(api);
+    api.endStroke = (a) => { __gc.ends++; __gc.lastEnd = performance.now(); return end(a); };
+    clearInterval(iv);
+  }, 1);
+})()""";
+
+// Every engine layer's thumbnail, in layer-key order, hashed. darkly
+// fills the 36 px thumbnails a frame after a layer's pixels change.
+const THUMBS = """(async () => {
+  const doc = __lit.doc, api = __lit.engine.api;
+  const keys = [...doc.engineLayers.keys()].sort();
+  const parts = [];
+  let inked = 0;
+  for (const k of keys) {
+    const { bytes } = await api.nodeThumbnail({ node_id: doc.engineLayers.get(k), width: 36, height: 36 });
+    if (bytes.some((b) => b !== 0)) inked++;
+    parts.push(bytes);
+  }
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) { all.set(p, o); o += p.length; }
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', all));
+  return JSON.stringify({ layers: keys.length, inked, hash: [...h.slice(0, 8)].map((b) => b.toString(16).padStart(2, '0')).join('') });
+})()""";
+
+fn re(pat: str, s: str) -> bool { regex::is_match(pat, s) absolve |_bad| false }
+
+/// The GPU process of the Chrome we launched.
+fn gpu_pid(root: int) -> int {
+    let out = process::run("ps", ["-axo", "pid=,ppid=,command="], null, null) absolve |_| "";
+    for l in out.split("\n") {
+        let m = regex::captures("^\\s*(\\d+)\\s+(\\d+)\\s+(.*)$", l) absolve |_| [];
+        if m.len() > 3 && (m[2].to_int() ?? -1) == root && m[3].contains("--type=gpu-process") {
+            return m[1].to_int() ?? 0;
+        }
+    }
+    0
+}
+
+/// Physical footprint in MB: macOS `footprint` counts the Metal
+/// allocations that the resident set misses. Elsewhere, the resident set.
+/// -1 when there is no reading.
+fn gpu_mb(pid: int) -> int {
+    if fs::exists("/usr/bin/footprint") {
+        let out = process::run("/usr/bin/footprint", ["-pid", f"{pid}"], null, null) absolve |_| "";
+        let m = regex::captures("Footprint:\\s*(\\d[\\d,.]*)\\s*(KB|MB|GB)", out) absolve |_| [];
+        if m.len() < 3 { return -1; }
+        let n = m[1].replace(",", "").to_float() ?? -1.0;
+        if n < 0.0 { return -1; }
+        let mb = if m[2] == "GB" { n * 1024.0 } else if m[2] == "KB" { n / 1024.0 } else { n };
+        return (mb + 0.5).floor().to_int();
+    }
+    let out = process::run("ps", ["-o", "rss=", "-p", f"{pid}"], null, null) absolve |_| "";
+    let kb = out.trim().to_float() ?? -1.0;
+    if kb < 0.0 { return -1; }
+    (kb / 1024.0 + 0.5).floor().to_int()
+}
+
+/// The sampler child: a `t mb` line every 250 ms until the parent goes.
+fn sample_loop(root: int, parent: int) {
+    let t0 = time::now_ms();
+    while process::pid_alive(parent) {
+        let pid = gpu_pid(root);
+        let mb = if pid > 0 { gpu_mb(pid) } else { -1 };
+        if mb >= 0 {
+            let t = (time::now_ms() - t0).to_float() / 1000.0;
+            print(f"{t:.3} {mb}");
+        }
+        time::sleep_ms(250);
+    }
+}
+
+struct Sample {
+    t: float,
+    mb: int,
+}
+
+/// The samples so far, read from the sampler child's stdout.
+struct Series {
+    child: Child?,
+    xs: [Sample],
+}
+
+impl Series {
+    fn drain(self) {
+        match self.child {
+            null => {},
+            ch? => {
+                for ev in process::poll_events([ch], 0) {
+                    match ev {
+                        ProcEvent::Stdout { id: _, line } => {
+                            let parts = line.trim().split(" ");
+                            if parts.len() == 2 {
+                                let t = parts[0].to_float() ?? -1.0;
+                                let mb = parts[1].to_int() ?? -1;
+                                if t >= 0.0 && mb >= 0 { self.xs.push(Sample { t, mb }); }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+        }
+    }
+    fn mark(self) -> int { self.drain(); self.xs.len() }
+    fn peak(self, from: int) -> int {
+        self.drain();
+        let p = 0;
+        for i in from..self.xs.len() { p = p.max(self.xs[i].mb); }
+        p
+    }
+    fn last(self) -> int {
+        self.drain();
+        if self.xs.len() > 0 { self.xs[self.xs.len() - 1].mb } else { 0 }
+    }
+    fn stop(self) {
+        self.drain();
+        match self.child {
+            null => {},
+            ch? => { ch.kill("SIGKILL") absolve |_| {}; },
+        }
+        self.child = null;
+    }
+}
+
+struct Fails {
+    n: int,
+}
+
+impl Fails {
+    fn check(self, name: str, ok: bool, detail: str) {
+        if ok { print(f"ok   {name}"); } else { print(f"FAIL {name} — {detail}"); self.n = self.n + 1; }
+    }
+}
+
+/// Starts the sampler child on Chrome's pid.
+fn start_sampler(root: int) -> Child? {
+    if root <= 0 { return null; }
+    let here = Path::here();
+    let lina = sys::env("LINA_BIN") ?? (here.parent()!.parent()!.parent()! / "tools" / "lina").to_string();
+    let me = (here / "gpu_commons_try.lina").to_string();
+    let ch = process::spawn(lina, ["run", me, "--", "--sample", f"{root}", f"{sys::pid()}"],
+        SpawnOpts::new().stdin("ignore").stdout("pipe").stderr("ignore")) absolve |_| process::Child { id = -1 };
+    if ch.id == -1 { return null; }
+    ch
+}
+
+fn wheel(d: Drive, i: int) -> ()! {
+    let zoom = i mod 6 == 5;
+    let p = cdp_obj();
+    p["type"] = vstr("mouseWheel");
+    p["x"] = vnum(700);
+    p["y"] = vnum(450);
+    p["deltaX"] = vnum(if i mod 4 < 2 { 300 } else { -200 });
+    p["deltaY"] = vnum(if zoom { if i mod 12 < 6 { -300 } else { 300 } } else { 400 });
+    p["modifiers"] = vnum(if zoom { 2 } else { 0 });
+    d.send("Input.dispatchMouseEvent", p)?;
+    return;
+}
+
+/// 0 when the run went through, 2 when the browser has no WebGPU.
+fn run(d: Drive, base: str, f: Fails, series: Series) -> int! @scans {
+    d.open(f"{base}?home")?;
+    let gpu = (d.eval_js("navigator.gpu ? navigator.gpu.requestAdapter().then((a) => (a ? 'yes' : 'null')) : 'none'")?).str_or("");
+    if gpu != "yes" {
+        print(f"SKIP — headless WebGPU unavailable (adapter: {gpu})");
+        return 2;
+    }
+    d.wait_for_app(120000)?;
+    d.open(f"{base}?open=/{SERVED}")?;
+    d.wait_for_app(120000)?;
+    let route = (d.wait_for(
+        "(() => { const sh = __lit.shelf; const cur = sh?.current; if (!cur) return false;"
+            + " const n = sh.names?.[cur]; return n && n !== 'welcome' ? n : false; })()",
+        60000, "fixture adopted onto the shelf")?).str_or("");
+    let hook = cdp_obj();
+    hook["source"] = vstr(HOOK);
+    d.send("Page.addScriptToEvaluateOnNewDocument", hook)?;
+    d.open("about:blank")?;
+    d.sleep(1000);
+
+    let t0 = time::now_ms();
+    series.child = start_sampler(d.cdp.pid);
+
+    // Cold load: the hash route mounts the page and replays its ink.
+    d.open(f"{base}#/{route}")?;
+    let replay = d.wait_for(
+        "(() => { const n = __lit?.doc?.strokes?.().length ?? 0; const g = window.__gc;"
+            + " return n > 0 && g && g.ends >= n && performance.now() - g.lastEnd > 1500 ? { n, ends: g.ends } : false; })()",
+        120000, "the commons ink replayed")?;
+    let load_peak = series.peak(0);
+    let settled = series.last();
+    let ends = replay.get("ends").int_or(0);
+    let n = replay.get("n").int_or(0);
+    let secs = (time::now_ms() - t0).to_float() / 1000.0;
+    print(f"replayed {ends} strokes in {secs:.1} s; GPU peak {load_peak} MB, settled {settled} MB");
+    f.check(f"the fixture replays its {STROKES} strokes", n == STROKES, f"{n} strokes");
+    f.check("the GPU process stays under 1.5 GB while the ink replays", load_peak > 0 && load_peak < LIMIT_MB, f"peak {load_peak} MB");
+
+    // Pan and zoom: wheel scrolls, with a ctrl-wheel zoom every sixth.
+    let pan_from = series.mark();
+    for i in 0..24 {
+        wheel(d, i)?;
+        d.sleep(300);
+    }
+    d.sleep(2500);
+    let pan_peak = series.peak(pan_from);
+    let pan_end = series.last();
+    print(f"pan/zoom: GPU peak {pan_peak} MB, end {pan_end} MB");
+    f.check("the GPU process stays under 1.5 GB while the page pans and zooms", pan_peak > 0 && pan_peak < LIMIT_MB, f"peak {pan_peak} MB");
+    f.check("panning and zooming leave the GPU process near where the load settled", pan_end < settled + 512, f"settled {settled} MB, after {pan_end} MB");
+
+    // A second replay through the remote-change path: same pixels.
+    let before = parse::from_json((d.wait_for(
+        f"(async () => {{ const r = JSON.parse(await {THUMBS}); return r.inked > 0 ? JSON.stringify(r) : false; }})()",
+        30000, "layer thumbnails")?).str_or("null"))?;
+    let resync_from = series.mark();
+    d.eval_js_timeout("__lit.doc.resync(__lit.engine).then(() => true)", 120000)?;
+    // The new layers' thumbnails land a frame or two after their
+    // pixels; poll until they match or 20 s pass.
+    let after = Value::Null;
+    for _i in 0..40 {
+        d.sleep(500);
+        after = parse::from_json(d.eval_str(THUMBS)?)?;
+        if after.get("hash").str_or("") == before.get("hash").str_or("") { break; }
+    }
+    d.sleep(1500);
+    let resync_peak = series.peak(resync_from);
+    let bh = before.get("hash").str_or("");
+    let ah = after.get("hash").str_or("");
+    print(f"thumbnails: {before.get("layers").int_or(0)} layers ({before.get("inked").int_or(0)} inked) {bh} -> {ah}; resync GPU peak {resync_peak} MB");
+    f.check("a second replay gives every layer the same pixels", ah == bh && after.get("layers").int_or(-1) == before.get("layers").int_or(-2), f"{bh} vs {ah}");
+
+    let gpu_errors = d.cdp.console_errors.filter(|e| re("(?i)destroyed|GPUValidationError|Validation Error|WebGPU", e));
+    f.check("no WebGPU validation error reaches the console", gpu_errors.len() == 0, gpu_errors.slice(0, gpu_errors.len().min(3)).join(" | "));
+    return 0;
+}
+
+fn main() {
+    let args = sys::args();
+    if args.len() >= 3 && args[0] == "--sample" {
+        sample_loop(args[1].to_int() ?? 0, args[2].to_int() ?? 0);
+        sys::exit(0);
+    }
+    let web = Path::here().parent()!.to_string();
+    let served = web + "/public/" + SERVED;
+    fs::make_dir(web + "/public/e2e-fixtures") absolve |_exists| {};
+    fs::write_bytes(served, fs::read_bytes(web + "/" + FIXTURE) absolve |e| { print(f"gpu_commons_try: {e}"); sys::exit(1); })
+        absolve |e| { print(f"gpu_commons_try: {e}"); sys::exit(1); };
+    let base = e2e_base() absolve |e| { print(f"gpu_commons_try: {e}"); fs::remove(served) absolve |_gone| {}; sys::exit(2); };
+    let f = Fails { n: 0 };
+    let series = Series { child: null, xs: [] };
+    let o = DriveOpts::default();
+    o.args = ["--window-size=1400,900"];
+    let d = Drive::launch(o) absolve |e| { print(f"gpu_commons_try: browser launch failed: {e}"); fs::remove(served) absolve |_gone| {}; sys::exit(1); };
+    let code = run(d, base, f, series) absolve |e| { print(f"{e}"); f.n = f.n + 1; 0 };
+    series.stop();
+    d.close();
+    fs::remove(served) absolve |_gone| {};
+    if series.xs.len() > 0 {
+        let step = (series.xs.len() ~/ 30).max(1);
+        let parts: [str] = [];
+        for i in 0..series.xs.len() {
+            if i mod step == 0 { parts.push(f"{series.xs[i].t:.1}s:{series.xs[i].mb}"); }
+        }
+        print("GPU MB over time: " + parts.join(" "));
+    }
+    if f.n > 0 { code = 1; }
+    sys::exit(code);
+}
+
+main();

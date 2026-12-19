@@ -25,7 +25,7 @@
 #   DSA_RUSTC_WRAPPER  rustc wrapper for cargo, e.g. sccache (default none: see below)
 #   DSA_RETRIES      reruns after a signal-killed cargo/rustc (30; see earlyoom below)
 #   DSA_RETRY_SLEEP  seconds between them (20)
-#   DSA_CARGO        cargo command (cargo; pliron-bench/test_retry.sh fakes one)
+#   DSA_CARGO        cargo command (cargo; pliron-bench/test_retry.lina fakes one)
 #   DSA_PLIRON_FALLBACK  PLIRON_* settings for a second pass (see below; default none)
 #   PLIRON_BACKEND   backend dylib   (<repo>/target/debug/...). The build loads a keyed
 #                    private copy of it (below), so the backend can be rebuilt meanwhile.
@@ -163,8 +163,20 @@ echo "build.sh: $tag -> $pkg (log $log)"
 # times. cargo_secs in BUILDINFO is the sum over attempts.
 : > "$log"
 attempts=0
-# shellcheck source=retry.sh
-. "$H/retry.sh"
+# lost_to_signal LOG MARK RC: did the cargo run that appended to LOG after
+# line MARK, and exited RC, lose a process to a signal? True when cargo
+# itself died of one (RC >= 128) or when a rustc did: cargo then exits 101
+# and reports `(signal: 15, SIGTERM: termination signal)` (or signal 9),
+# which is what the machine's earlyoom sends under memory pressure.
+# One process reads the log: `tail -n +N LOG | grep -q` failed under
+# pipefail when the match came early (grep -q exits, tail dies of SIGPIPE,
+# the pipeline is 141) and the build gave up instead of retrying.
+# pliron-bench/test_retry.lina checks it.
+lost_to_signal() {
+  local log=$1 mark=$2 rc=$3
+  [ "$rc" -ge 128 ] && return 0
+  awk -v m="$mark" 'NR > m && /signal: (9|15)[,)]/ { f = 1 } END { exit !f }' "$log"
+}
 run_cargo() { # run_cargo EXTRA_CARGO_ARGS... ; sets rc
   local n=0 mark
   while :; do

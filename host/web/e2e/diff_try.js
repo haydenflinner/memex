@@ -57,7 +57,7 @@ try {
         true,
     );
     // The whole-document merge: a plain pull on a fork opens the card
-    // review (upstream_pull_try.js), which never interleaves.
+    // review (upstream_pull_try.lina), which never interleaves.
     await driver.eval(`__lit.pullMerge()`, true);
     await driver.waitFor(`__lit.mergeConflicts().length === 1`, { timeout: 10000, label: 'one interleave' });
     // The ⇄ chip opens the merge review (and still centers the card).

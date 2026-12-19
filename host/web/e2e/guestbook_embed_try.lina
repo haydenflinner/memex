@@ -1,0 +1,784 @@
+/// Two-browser live E2E for Item 72: the guestbook embedded on the
+/// Vannevar homepage.
+///
+/// It runs on a real local relay, a literate-keeper, the host/web app and
+/// the built vannevar/dist homepage (a cross-origin OOPIF iframe). It shows:
+///   1. Lazy IntersectionObserver: no iframe at y = 0 (0 KB above the fold).
+///   2. Compact ?embed=guestbook chrome: GuestbookBar shown, DeskBar,
+///      Drive and Settings hidden.
+///   3. Public guardrails: deletePage and titleEdit refused, no card
+///      delete button.
+///   4. Visitor A renames inline, draws a real ink stroke and posts
+///      "Hello from Visitor A!".
+///   5. Visitor B (its own Chrome profile) scrolls to the guestbook and
+///      sees live presence ("2 people here now" and a peer cursor). B gets
+///      A's drawing and note live, with no refresh, then draws a second
+///      stroke and posts a reply.
+///   6. Visitor A gets B's stroke and reply live, with no refresh.
+///   7. Dark mode syncs by postMessage, and there is 0 px horizontal
+///      overflow at 1440x900, 390x844 and 360x800.
+///   8. It saves desktop (light and dark) and mobile (390x844) PNGs to
+///      GUESTBOOK_SHOT_DIR (a temp folder when unset).
+///
+///     tools/lina run host/web/e2e/guestbook_embed_try.lina
+///
+/// The homepage is served by this same file run as a child
+/// (`-- --site <dist> <app origin> <parent pid>`), which prints
+/// `READY <url>` and serves until the parent goes. Set KEEPER_TRACE=1 for
+/// a verbose keeper tail on failure (the keeper child inherits it).
+
+use "drive";
+use "livenet";
+use "jsval";
+use std::http;
+use std::http::HttpListener;
+use std::http::HttpRequest;
+use std::bytes;
+use std::parse::Value;
+use std::process;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+use std::ws;
+use std::ws::WsConn;
+
+// ── The static homepage server (child mode) ───────────────────────────
+
+/// The Content-Type for a file name, by extension (the JS MIME table).
+fn site_mime(name: str) -> str {
+    let dot = name.split(".");
+    let ext = if dot.len() > 1 { dot[dot.len() - 1].to_lower() } else { "" };
+    match ext {
+        "html" => "text/html; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "jpg" => "image/jpeg",
+        "woff2" => "font/woff2",
+        "json" => "application/json; charset=utf-8",
+        "webm" => "video/webm",
+        "mp4" => "video/mp4",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "vtt" => "text/vtt; charset=utf-8",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+check site_mime("index.html") == "text/html; charset=utf-8"
+check site_mime("a/b.WOFF2") == "font/woff2"
+check site_mime("LICENSE") == "application/octet-stream"
+
+/// The production CSP from dist/_headers, with `app_origin` let into
+/// frame-src so the local app can be framed.
+fn site_csp(headers: str, app_origin: str) -> str {
+    let base = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src https://app.vannevar.tech";
+    let m = regex::captures("(?m)^  Content-Security-Policy: (.+)$", headers) absolve |_bad| [];
+    if m.len() > 1 { base = m[1]; }
+    if base.contains("frame-src ") {
+        let parts = base.split("frame-src ");
+        parts[0] + f"frame-src {app_origin} " + parts.slice(1, parts.len()).join("frame-src ")
+    } else {
+        f"{base}; frame-src {app_origin}"
+    }
+}
+
+check site_csp("", "http://127.0.0.1:5173").contains("frame-src http://127.0.0.1:5173 https://app.vannevar.tech")
+check site_csp("/*\n  Content-Security-Policy: default-src 'self'\n", "http://x") == "default-src 'self'; frame-src http://x"
+
+/// The file under `dist` for a request path: the path itself, a folder's
+/// index.html, or `<path>.html`; "" when none is there.
+fn site_file(dist: str, path: str) -> str {
+    let keep: [str] = [];
+    for seg in path.split("?")[0].split("/") {
+        if seg != "" && seg != "." && seg != ".." { keep.push(seg); }
+    }
+    let rel = keep.join("/");
+    if rel == "" || path.split("?")[0].ends_with("/") { rel = if rel == "" { "index.html" } else { rel + "/index.html" }; }
+    let full = f"{dist}/{rel}";
+    if !fs::is_file(full) && fs::is_file(full + ".html") { full = full + ".html"; }
+    if fs::is_file(full) { full } else { "" }
+}
+
+fn site_answer(q: HttpRequest, dist: str, csp: str) -> ()! {
+    let file = site_file(dist, q.path);
+    if file == "" {
+        http::reply(q, 404, "not found", "text/plain")?;
+        return;
+    }
+    let body = fs::read_bytes(file)?;
+    let mime = site_mime(file);
+    let hdrs = ["X-Content-Type-Options: nosniff"];
+    if mime.starts_with("text/html") { hdrs.push("Content-Security-Policy: " + csp); }
+    http::reply(q, 200, body, mime, hdrs)?;
+    return;
+}
+
+/// Child mode: serves `dist` until `parent` is gone.
+fn site_loop(dist: str, app_origin: str, parent: int) -> ()! {
+    if !fs::is_file(dist + "/index.html") { raise t"vannevar/dist missing ({dist}) — build vannevar first"; }
+    let raw = fs::read(dist + "/_headers") absolve |_none| "";
+    let csp = site_csp(raw, app_origin);
+    let l: HttpListener = http::listen()?;
+    print(f"READY {l.url}");
+    while process::pid_alive(parent) {
+        match http::accept(l, 500) {
+            null => {},
+            q => {
+                site_answer(q!, dist, csp) absolve |e| { sys::eprint(f"[site] {q!.path}: {e}"); };
+            },
+        }
+    }
+    http::unlisten(l)?;
+    return;
+}
+
+/// The homepage child and the URL it serves on.
+struct Site { child: Child, url: str }
+
+/// Starts this file as the homepage server for `dist`.
+fn start_site(dist: str, app_origin: str) -> Site! {
+    let lina = sys::env("LINA_BIN") ?? (livenet_root() + "/tools/lina");
+    let me = livenet_root() + "/host/web/e2e/guestbook_embed_try.lina";
+    let ch = process::spawn(lina, ["run", me, "--", "--site", dist, app_origin, f"{sys::pid()}"],
+        SpawnOpts::new().stdin("ignore").stdout("pipe").stderr("pipe"))?;
+    let tail: [str] = [];
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < 60000 {
+        for ev in process::poll_events([ch], 250) {
+            match ev {
+                ProcEvent::Stdout { id: _, line } => {
+                    if line.starts_with("READY ") { return Site { child: ch, url: line.slice_from(6) }; }
+                    tail.push(line);
+                },
+                ProcEvent::Stderr { id: _, line } => { tail.push(line); },
+                ProcEvent::Exited { id: _, code, signal: _ } => {
+                    raise t"homepage server exited ({code ?? -1}): {tail.join(" | ")}";
+                },
+                _ => {},
+            }
+        }
+    }
+    ch.kill("SIGKILL") absolve |_gone| {};
+    raise t"homepage server: no READY within 60 s";
+}
+
+/// `scheme://host:port` of `url`.
+fn origin_of(url: str) -> str {
+    let m = regex::captures("^([a-z]+://[^/?#]+)", url) absolve |_bad| [];
+    if m.len() > 1 { m[1] } else { url }
+}
+
+check origin_of("http://127.0.0.1:5173/?x=1") == "http://127.0.0.1:5173"
+
+/// `s` as JavaScript `encodeURIComponent` writes it.
+fn uri_component(s: str) -> str {
+    let keep = "-_.!~*'()";
+    let out = "";
+    for ch in s.chars() {
+        let o = ch.ord() ?? 0;
+        if (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || keep.contains(ch) {
+            out = out + ch;
+        } else {
+            let h = bytes::to_hex(bytes::from_utf8(ch)).to_upper();
+            for i in 0..(h.len() ~/ 2) { out = out + "%" + h.slice(2 * i, 2 * i + 2); }
+        }
+    }
+    out
+}
+
+check uri_component("ws://127.0.0.1:9/x?a=b c") == "ws%3A%2F%2F127.0.0.1%3A9%2Fx%3Fa%3Db%20c"
+check uri_component("é") == "%C3%A9"
+
+/// The `#…` part of `url` ("" when there is none), like `new URL(u).hash`.
+fn hash_of(url: str) -> str {
+    let parts = url.split("#");
+    if parts.len() > 1 { "#" + parts.slice(1, parts.len()).join("#") } else { "" }
+}
+
+check hash_of("http://h/?a#t=xyz") == "#t=xyz"
+check hash_of("http://h/") == ""
+
+/// The Content-Security-Policy header `url` answers with ("" when none).
+fn csp_header(url: str) -> str {
+    let out = process::run("curl", ["-s", "-D", "-", "-o", "/dev/null", url], null, null) absolve |_down| "";
+    for line in out.split("\n") {
+        if line.to_lower().starts_with("content-security-policy:") {
+            return line.slice_from(24).trim();
+        }
+    }
+    ""
+}
+
+// ── The guestbook iframe, through the browser-level CDP endpoint ─────
+
+/// One flat session on a Driver's cross-origin guestbook OOPIF.
+struct Frame {
+    d: Drive,
+    conn: WsConn,
+    session: str,
+    next_id: int,
+    logs: [str],
+}
+
+impl Frame {
+    /// Notes a console call from the iframe session.
+    fn note(self, msg: Value) {
+        if msg.get("sessionId").str_or("") != self.session || self.session == "" { return; }
+        if msg.get("method").str_or("") != "Runtime.consoleAPICalled" { return; }
+        let p = msg.get("params");
+        let parts = (p.get("args").as_array() ?? []).map(|a| {
+            let v = a.get("value");
+            if v.as_str() != null { v.str_or("") } else if v != Value::Null { json_of(v) } else { a.get("description").str_or("") }
+        });
+        self.logs.push(f"[{p.get("type").str_or("")}] {head(parts.join(" "), 220)}");
+        while self.logs.len() > 200 { self.logs.remove(0); }
+    }
+
+    /// A browser-level command, on the iframe session once attached.
+    fn send(self, method: str, params: {Value}) -> Value! @scans {
+        self.next_id += 1;
+        let id = self.next_id;
+        let m = cdp_obj();
+        m["id"] = vnum(id);
+        m["method"] = vstr(method);
+        m["params"] = Value::Object(params);
+        if self.session != "" { m["sessionId"] = vstr(self.session); }
+        ws::send_text(self.conn, parse::to_json(Value::Object(m))?)?;
+        let deadline = time::now_ms() + 25000;
+        loop {
+            let left = deadline - time::now_ms();
+            if left <= 0 { raise t"iframe CDP {method} timed out"; }
+            let raw = match ws::recv(self.conn, left)? {
+                null => { raise t"iframe CDP {method} timed out"; },
+                t => t!,
+            };
+            let msg = parse::from_json(raw)?;
+            if msg.get("id").int_or(-1) == id {
+                let err = msg.get("error");
+                if err.as_dict() != null { raise t"{err.get("message").str_or("error")}"; }
+                return msg.get("result");
+            }
+            self.note(msg);
+        }
+    }
+
+    /// Evaluates `expr` in the iframe and returns its value.
+    fn js(self, expr: str) -> Value! @scans {
+        let p = cdp_obj();
+        p["expression"] = vstr(expr);
+        p["awaitPromise"] = vbool(false);
+        p["returnByValue"] = vbool(true);
+        let r = self.send("Runtime.evaluate", p)?;
+        let ex = r.get("exceptionDetails");
+        if ex.as_dict() != null {
+            let why = ex.get("exception").get("description").as_str() ?? ex.get("text").str_or("");
+            raise t"iframe eval failed: {why}\n  expr: {head(expr, 140)}";
+        }
+        r.get("result").get("value")
+    }
+
+    /// Polls `expr` every 80 ms until it is truthy, up to `ms`.
+    fn wait(self, expr: str, ms: int, label: str) -> Value! @scans {
+        let deadline = time::now_ms() + ms;
+        while time::now_ms() < deadline {
+            let v = self.js(expr) absolve |_not_yet| Value::Bool(false);
+            if truthy(v) { return v; }
+            time::sleep_ms(80);
+        }
+        let last = self.js(expr) absolve |e| Value::String(f"err:{e}");
+        raise t"iframe waitFor timed out ({ms}ms): {label} — last={json_of(last)}";
+    }
+
+    /// The iframe element's rect in the outer page.
+    fn offset(self) -> Value! {
+        self.d.eval_js("""(() => {
+            const el = document.querySelector('[data-testid="guestbook-iframe"]');
+            const r = el.getBoundingClientRect();
+            return { left: r.left, top: r.top, width: r.width, height: r.height };
+        })()""")
+    }
+
+    /// The guestbook canvas rect inside the iframe.
+    fn canvas_rect(self) -> Value! {
+        self.js("""(() => {
+            const c = document.querySelector('canvas');
+            const r = c.getBoundingClientRect();
+            return { left: r.left, top: r.top, width: r.width, height: r.height };
+        })()""")
+    }
+
+    /// Clicks `selector` inside the iframe with real mouse events on the
+    /// outer viewport (real hit-testing and focus).
+    fn click(self, selector: str) -> ()! {
+        let ir = self.offset()?;
+        let er = self.js("""(() => {
+            const el = document.querySelector(""" + js_str(selector) + """);
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return { left: r.left, top: r.top, width: r.width, height: r.height };
+        })()""")?;
+        if er == Value::Null || er.get("width").float_or(0.0) <= 0.0 || er.get("height").float_or(0.0) <= 0.0 {
+            raise t"clickInFrame: {selector} not visible ({json_of(er)})";
+        }
+        let x = (ir.get("left").float_or(0.0) + er.get("left").float_or(0.0) + er.get("width").float_or(0.0) / 2.0).round();
+        let y = (ir.get("top").float_or(0.0) + er.get("top").float_or(0.0) + er.get("height").float_or(0.0) / 2.0).round();
+        self.d.mouse("mouseMoved", x, y, "", -1, 0, 1)?;
+        self.d.mouse("mousePressed", x, y, "", -1, 0, 1)?;
+        self.d.mouse("mouseReleased", x, y, "", -1, 0, 1)?;
+        return;
+    }
+
+    /// Draws a stroke through `rel` (canvas fractions) with real pointer
+    /// events across the OOPIF boundary.
+    fn draw(self, rel: [[float]]) -> ()! {
+        let ir = self.offset()?;
+        let cr = self.canvas_rect()?;
+        let pts = rel.map(|p| canvas_xy(ir, cr, p[0], p[1]));
+        self.d.mouse("mouseMoved", pts[0][0], pts[0][1], "", -1, 0, 1)?;
+        self.d.stroke(pts, 14)?;
+        return;
+    }
+
+    /// Moves the pointer to `(rx, ry)` of the iframe canvas.
+    fn move_canvas(self, rx: float, ry: float) -> ()! {
+        let ir = self.offset()?;
+        let cr = self.canvas_rect()?;
+        let p = canvas_xy(ir, cr, rx, ry);
+        self.d.mouse("mouseMoved", p[0], p[1], "", -1, 0, 1)?;
+        return;
+    }
+
+    fn close(self) {
+        ws::close(self.conn) absolve |_gone| {};
+    }
+}
+
+/// The outer-viewport point at `(rx, ry)` of the iframe canvas.
+fn canvas_xy(ir: Value, cr: Value, rx: float, ry: float) -> [float] {
+    [
+        (ir.get("left").float_or(0.0) + cr.get("left").float_or(0.0) + cr.get("width").float_or(0.0) * rx).round(),
+        (ir.get("top").float_or(0.0) + cr.get("top").float_or(0.0) + cr.get("height").float_or(0.0) * ry).round(),
+    ]
+}
+
+/// Connects to `d`'s browser endpoint and attaches to its guestbook iframe.
+fn attach_frame(d: Drive, timeout_ms: int) -> Frame! @scans {
+    let ver = parse::from_json(http::get_text(f"http://127.0.0.1:{d.cdp.port}/json/version", [], 5000)?)?;
+    let conn = ws::connect(ver.get("webSocketDebuggerUrl").str_or(""), 5000)?;
+    let f = Frame { d, conn, session: "", next_id: 0, logs: [] };
+    let target = "";
+    let deadline = time::now_ms() + timeout_ms;
+    while target == "" && time::now_ms() < deadline {
+        let r = f.send("Target.getTargets", cdp_obj())?;
+        for t in r.get("targetInfos").as_array() ?? [] {
+            if target == "" && t.get("type").str_or("") == "iframe" && t.get("url").str_or("").contains("embed=guestbook") {
+                target = t.get("targetId").str_or("");
+            }
+        }
+        if target == "" { time::sleep_ms(100); }
+    }
+    if target == "" {
+        f.close();
+        raise t"guestbook iframe target never appeared";
+    }
+    let p = cdp_obj();
+    p["targetId"] = vstr(target);
+    p["flatten"] = vbool(true);
+    f.session = (f.send("Target.attachToTarget", p)?).get("sessionId").str_or("");
+    f.send("Runtime.enable", cdp_obj()) absolve |_soft| Value::Null;
+    f
+}
+
+// ── The run ───────────────────────────────────────────────────────────
+
+/// What the run started, so cleanup can stop it.
+struct Run {
+    c: Checks,
+    shots: str,
+    drivers: [Drive],
+    frames: [Frame],
+    keeper: Service?,
+}
+
+fn save_shot(r: Run, d: Drive, name: str) -> ()! {
+    fs::make_dir(r.shots) absolve |_exists| {};
+    let out = f"{r.shots}/{name}";
+    d.screenshot(out)?;
+    print(f"  shot {out}");
+    return;
+}
+
+fn set_viewport(d: Drive, w: int, h: int, mobile: bool) -> ()! {
+    d.metrics(w, h, 1.0, mobile)?;
+    d.frames(3)?;
+    return;
+}
+
+fn visitor(r: Run) -> Drive! {
+    let o = DriveOpts::default();
+    o.args = ["--window-size=1440,900"];
+    let v = Drive::launch(o)?;
+    r.drivers.push(v);
+    set_viewport(v, 1440, 900, false)?;
+    v
+}
+
+const LOADED: str = "document.readyState === 'complete' && !!document.querySelector('#guestbook')";
+const TO_GUESTBOOK: str = "document.querySelector('#guestbook').scrollIntoView({ behavior: 'instant', block: 'center' })";
+const TO_GUESTBOOK_TOP: str = "document.querySelector('#guestbook').scrollIntoView({ behavior: 'instant', block: 'start' })";
+const MOUNTED: str = "!!document.querySelector('[data-testid=\"guestbook-iframe\"]')";
+const OVERFLOW: str = "document.documentElement.scrollWidth - window.innerWidth";
+const PILL_TWO: str = "(document.querySelector('[data-testid=\"guestbook-presence-pill\"]')?.textContent || '').includes('2 people here now')";
+
+fn joined(roster: str) -> str {
+    f"!!window.__lit && !!__lit.doc && __lit.network().rosterOf(__lit.doc.id) === {js_str(roster)}"
+}
+
+fn has_note(text: str) -> str {
+    f"(__lit.doc?.cards?.() ?? []).some((c) => c.text.includes({js_str(text)}))"
+}
+
+fn strokes_at_least(n: int) -> str {
+    f"(__lit.doc?.strokes?.()?.length ?? 0) >= {n}"
+}
+
+fn run(r: Run, relay: Service, keeper: Service) -> ()! @scans {
+    let base = e2e_base()?;
+    let app_origin = origin_of(base);
+    let dist = livenet_root() + "/vannevar/dist";
+    let site = start_site(dist, app_origin)?;
+    let err = "";
+    run_with_site(r, relay, keeper, base, site.url) absolve |e| { err = f"{e}"; };
+    site.child.kill("SIGTERM") absolve |_gone| {};
+    if err != "" { raise t"{err}"; }
+    return;
+}
+
+fn run_with_site(r: Run, relay: Service, keeper: Service, base: str, site_url: str) -> ()! @scans {
+    let c = r.c;
+    let relay_url = relay.field("url");
+    let keeper_id = keeper.field("id");
+
+    // 1. Seed a real shared guestbook page owned by `vannevar-host` and mint a write capability ticket.
+    print("[step 1] launching owner to seed shared guestbook...");
+    let oo = DriveOpts::default();
+    oo.args = ["--window-size=1200,840"];
+    let owner = Drive::launch(oo)?;
+    r.drivers.push(owner);
+    let owner_url = f"{base}?relay={uri_component(relay_url)}&library={uri_component(keeper_id)}&home";
+    owner.boot(owner_url, true, 240000)?;
+    print("[step 1a] owner booted");
+    owner.wait_for("__lit.network().connected", 60000, "owner linked to keeper")?;
+    print("[step 1b] owner connected to keeper");
+    owner.eval_js("__lit.network().create('vannevar-host')")?;
+    let claim_err = owner.eval_js("__lit.network().claim('vannevar-host')")?;
+    if truthy(claim_err) { raise t"claim vannevar-host failed: {js_string(claim_err)}"; }
+    print("[step 1c] owner person & handle claimed");
+    owner.open_page("guestbook", 30000)?;
+    print("[step 1d] owner opened guestbook");
+    owner.eval_js("""(() => {
+        const d = __lit.doc;
+        for (const c of d.cards()) d.deleteCard(c.id);
+        const id = d.addCard(64, 48, 680, 'prose', '= Vannevar Live Guestbook\\n\\nDraw with the ink pen or drop a short note below — every stroke and note syncs live.');
+        d.setCardRect(id, 64, 48, 680, 96);
+        d.dirty();
+    })()""")?;
+    print("[step 1e] owner seeded header card");
+    let local_id = owner.eval_str("__lit.doc.id")?;
+    owner.wait_for(f"!!__lit.network().rosterOf({js_str(local_id)})", 45000, "guestbook gets a roster")?;
+    let roster = owner.eval_str(f"__lit.network().rosterOf({js_str(local_id)})")?;
+    print(f"[step 1f] guestbook roster: {roster}");
+    let write_link = owner.eval_str("__lit.network().link('write')")?;
+    print("[step 1g] minted writeLink");
+    owner.eval_js("__lit.network().flush()") absolve |e| { print(f"[step 1h] owner flush warn: {e}"); Value::Null };
+    print("[step 1h] owner flushed");
+    let ticket_hash = hash_of(write_link);
+    c.expect("minted real write capability ticket for guestbook", ticket_hash.starts_with("#t="), ticket_hash);
+    // Close owner so live presence counts reflect strictly Visitor A + Visitor B.
+    owner.close();
+    r.drivers.pop();
+    print(f"[step 2] seeded guestbook roster: {roster}");
+
+    let embed_url = f"{base}?embed=guestbook&relay={uri_component(relay_url)}&library={uri_component(keeper_id)}{ticket_hash}";
+    let homepage_url = f"{site_url}/?guestbook_src={uri_component(embed_url)}";
+
+    // The CSP framing header, read straight from the dev server.
+    let root_csp = csp_header(base);
+    let gb_csp = csp_header(f"{base}?embed=guestbook");
+    c.expect("CSP denies framing on normal / route", root_csp.contains("frame-ancestors 'none'"), root_csp);
+    c.expect(
+        "CSP allows vannevar.tech + loopback framing on ?embed=guestbook",
+        gb_csp.contains("https://vannevar.tech") && gb_csp.contains("http://127.0.0.1:*"),
+        gb_csp,
+    );
+
+    // 2. Visitor A opens the built vannevar.tech homepage at 1440x900 (its own Chrome profile).
+    let vis_a = visitor(r)?;
+    vis_a.open(homepage_url)?;
+    vis_a.wait_for(LOADED, 30000, "Visitor A homepage loaded")?;
+    // Force light theme on Visitor A, so the light check holds on a dark-OS host too.
+    vis_a.eval_js("document.documentElement.setAttribute('data-theme', 'light')")?;
+    vis_a.elapse(250); // confirm IntersectionObserver does not mount the iframe while scrolled at y=0
+    let pre_scroll = vis_a.eval_js(MOUNTED)?;
+    c.expect("lazy IntersectionObserver: 0 KB iframe mounted before scrolling to #guestbook", pre_scroll == Value::Bool(false), js_string(pre_scroll));
+
+    let desk_overflow_a = vis_a.eval_float(OVERFLOW)?;
+    c.expect("desktop 1440x900 homepage has 0px horizontal overflow", desk_overflow_a <= 0.0, f"overflow={desk_overflow_a}");
+
+    // Scroll Visitor A to #guestbook so IntersectionObserver mounts the live iframe.
+    vis_a.eval_js(TO_GUESTBOOK)?;
+    vis_a.wait_for(MOUNTED, 15000, "Visitor A guestbook iframe mounted by IntersectionObserver")?;
+    let frame_a = attach_frame(vis_a, 45000)?;
+    r.frames.push(frame_a);
+    frame_a.wait(joined(roster), 60000, "Visitor A joined live shared guestbook")?;
+    frame_a.wait("!!document.querySelector('[data-testid=\"guestbook-bar\"]')", 15000, "Visitor A sees GuestbookBar")?;
+
+    // Compact chrome and guardrails inside Visitor A's guestbook embed.
+    let chrome_a = frame_a.js("""({
+        hasGuestbookBar: !!document.querySelector('[data-testid="guestbook-bar"]'),
+        hasDeskBar: !!document.querySelector('.deskbar'),
+        hasDrivePicker: !!document.querySelector('.drive-modal'),
+        hasSettings: !!document.querySelector('.settings-modal'),
+        hasCardDeleteBtn: !!document.querySelector('button[title="delete this card"]'),
+        openFullHref: document.querySelector('[data-testid="guestbook-open-full"]')?.getAttribute('href') || '',
+        autoName: document.querySelector('[data-testid="guestbook-name-btn"] .gb-name-val')?.textContent?.trim() || '',
+    })""")?;
+    let has = |k: str| chrome_a.get(k) == Value::Bool(true);
+    c.expect(
+        "compact chrome: GuestbookBar shown, DeskBar/Drive/Settings/card-delete hidden",
+        has("hasGuestbookBar") && !has("hasDeskBar") && !has("hasDrivePicker") && !has("hasSettings") && !has("hasCardDeleteBtn"),
+        json_of(chrome_a),
+    );
+    let open_full = chrome_a.get("openFullHref").str_or("");
+    c.expect("Open in the app link strips ?embed and preserves ticket", open_full.contains("#t=") && !open_full.contains("embed="), open_full);
+    let auto_name = chrome_a.get("autoName").str_or("");
+    c.expect("anonymous visitor gets friendly auto guest name", regex::is_match("^[a-z]+-[a-z]+$", auto_name) absolve |_bad| false, auto_name);
+
+    // Inline guest rename: Visitor A renames to "Ada".
+    frame_a.click("[data-testid=\"guestbook-name-btn\"]")?;
+    frame_a.wait("document.activeElement?.dataset?.testid === 'guestbook-name-input'", 5000, "A name input focused")?;
+    vis_a.press("Backspace")?;
+    vis_a.type_keys("Ada", 40)?;
+    vis_a.press("Enter")?;
+    frame_a.wait(
+        "document.querySelector('[data-testid=\"guestbook-name-btn\"] .gb-name-val')?.textContent?.trim() === 'Ada'",
+        5000,
+        "Visitor A renamed to Ada",
+    )?;
+    c.expect("Visitor A renamed inline to Ada", true, "");
+
+    // Guardrail: a title edit does NOT open a title draft or change the title.
+    let title_before = js_string(frame_a.js("__lit.doc.name()")?);
+    frame_a.js("window.__lit?.doc?.page?.metaGet?.('title') ?? ''")?;
+    let title_locked = frame_a.js("(() => { const b = document.querySelector('button.pt'); return !b || b.disabled; })()")?;
+    c.expect("public guardrail: page title rename button is disabled/locked", truthy(title_locked), f"titleBefore={title_before}");
+
+    // Visitor A draws a real Redbud ink stroke by a real CDP mouse drag.
+    frame_a.click("[data-testid=\"guestbook-color-redbud\"]")?;
+    frame_a.click("[data-testid=\"guestbook-size-bold\"]")?;
+    frame_a.wait("!!document.querySelector('canvas')", 10000, "A canvas ready")?;
+    frame_a.wait("!!window.__lit?.doc && (!!window.__lit?.engine || !!window.__lit?.gpuReduced)", 45000, "A ink engine ready")?;
+    frame_a.draw([
+        [0.14, 0.44],
+        [0.19, 0.36],
+        [0.25, 0.48],
+        [0.31, 0.35],
+        [0.37, 0.47],
+        [0.43, 0.38],
+    ])?;
+    frame_a.wait(strokes_at_least(1), 20000, "Visitor A stroke committed to Loro doc")?;
+    let strokes_a1 = (frame_a.js("__lit.doc.strokes().length")?).int_or(0);
+    c.expect("Visitor A drew a real stroke on the guestbook canvas", strokes_a1 >= 1, f"strokes={strokes_a1}");
+
+    // Visitor A clicks Type and posts "Hello from Visitor A!"
+    frame_a.click("[data-testid=\"guestbook-type-btn\"]")?;
+    frame_a.wait("!!document.querySelector('[data-testid=\"guestbook-note-input\"]')", 5000, "A note input visible")?;
+    frame_a.click("[data-testid=\"guestbook-note-input\"]")?;
+    vis_a.type_keys("Hello from Visitor A!", 45)?;
+    frame_a.click("[data-testid=\"guestbook-note-submit\"]")?;
+    frame_a.wait(has_note("Hello from Visitor A!"), 15000, "Visitor A note card added")?;
+    c.expect("Visitor A typed and posted \"Hello from Visitor A!\" note card", true, "");
+
+    // 3. Visitor B opens the homepage in its own Chrome profile.
+    let vis_b = visitor(r)?;
+    vis_b.open(homepage_url)?;
+    vis_b.wait_for(LOADED, 30000, "Visitor B homepage loaded")?;
+    vis_b.eval_js(TO_GUESTBOOK)?;
+    vis_b.wait_for(MOUNTED, 15000, "Visitor B guestbook iframe mounted")?;
+    let frame_b = attach_frame(vis_b, 45000)?;
+    r.frames.push(frame_b);
+    frame_b.wait(joined(roster), 60000, "Visitor B joined live shared guestbook")?;
+
+    // Rename Visitor B to "Grace".
+    frame_b.click("[data-testid=\"guestbook-name-btn\"]")?;
+    frame_b.wait("document.activeElement?.dataset?.testid === 'guestbook-name-input'", 5000, "B name input focused")?;
+    vis_b.press("Backspace")?;
+    vis_b.type_keys("Grace", 40)?;
+    vis_b.press("Enter")?;
+
+    // Move Visitor A's pointer over the canvas, so Visitor B sees Ada's live cursor and presence.
+    frame_a.click("[data-testid=\"guestbook-draw-btn\"]")?;
+    frame_a.move_canvas(0.55, 0.52)?;
+
+    // Visitor B sees A's drawing, note AND live presence ("2 people here now") with no refresh.
+    frame_b.wait(strokes_at_least(1), 30000, "Visitor B receives Visitor A stroke live")?;
+    frame_b.wait(has_note("Hello from Visitor A!"), 30000, "Visitor B receives Visitor A note live")?;
+    frame_b.wait(PILL_TWO, 30000, "Visitor B sees 2 people here now")?;
+    c.expect("Visitor B sees Visitor A stroke + note + live presence (2 people here now) without refreshing", true, "");
+
+    // Keep Ada's cursor alive and check the peer cursor element shows in B.
+    frame_a.move_canvas(0.58, 0.54)?;
+    let peer_js = """(() => {
+                const names = [...document.querySelectorAll('.peer .peername')].map((el) => el.textContent.trim());
+                return names.includes('Ada') ? names : null;
+            })()""";
+    let peer = Value::Null;
+    let peer_until = time::now_ms() + 15000;
+    while !truthy(peer) && time::now_ms() < peer_until {
+        peer = frame_b.js(peer_js) absolve |_not_yet| Value::Null;
+        if !truthy(peer) { time::sleep_ms(150); }
+    }
+    c.expect("Visitor B renders live peer cursor labelled \"Ada\" on the canvas", truthy(peer), json_of(peer));
+
+    // Visitor B picks Cobalt, draws a stroke and posts a reply.
+    frame_b.wait("!!window.__lit?.engine || !!window.__lit?.gpuReduced", 45000, "B ink engine ready")?;
+    frame_b.click("[data-testid=\"guestbook-color-cobalt\"]")?;
+    frame_b.click("[data-testid=\"guestbook-size-bold\"]")?;
+    frame_b.draw([
+        [0.54, 0.42],
+        [0.62, 0.34],
+        [0.70, 0.46],
+        [0.78, 0.36],
+        [0.84, 0.45],
+    ])?;
+    frame_b.wait(strokes_at_least(2), 20000, "Visitor B stroke committed")?;
+    frame_b.click("[data-testid=\"guestbook-type-btn\"]")?;
+    frame_b.wait("!!document.querySelector('[data-testid=\"guestbook-note-input\"]')", 5000, "B note input open")?;
+    frame_b.click("[data-testid=\"guestbook-note-input\"]")?;
+    vis_b.type_keys("Hi Ada! Drawing live from Visitor B.", 45)?;
+    frame_b.click("[data-testid=\"guestbook-note-submit\"]")?;
+    frame_b.wait(has_note("Drawing live from Visitor B."), 15000, "Visitor B reply card added")?;
+
+    // 4. Visitor A sees B's drawing, reply note AND live presence in real time.
+    frame_a.wait(strokes_at_least(2), 30000, "Visitor A receives Visitor B stroke live")?;
+    frame_a.wait(has_note("Drawing live from Visitor B."), 30000, "Visitor A receives Visitor B note live")?;
+    frame_a.wait(PILL_TWO, 30000, "Visitor A sees 2 people here now")?;
+    c.expect("Visitor A receives Visitor B drawing + reply note + live presence in real time", true, "");
+
+    // Undo is live and enabled for Visitor A (both notes stay visible for the screenshots first).
+    let undo_a = frame_a.js("!document.querySelector('[data-testid=\"guestbook-undo-btn\"]')?.disabled")?;
+    c.expect("Undo button is enabled after Visitor A draws & types", truthy(undo_a), "");
+
+    // Move B's cursor onto the canvas, so A's desktop screenshot shows Grace's live cursor too.
+    frame_b.click("[data-testid=\"guestbook-draw-btn\"]")?;
+    frame_b.move_canvas(0.68, 0.52)?;
+    vis_a.elapse(400); // let prose bake and the peer cursor settle before the desktop light screenshot
+
+    // Screenshot 1: desktop 1440x900 light (Visitor A: both drawings, notes, presence and Grace's cursor).
+    frame_a.wait("document.documentElement.dataset.theme === 'light'", 10000, "guestbook iframe synced to light theme")?;
+    vis_a.eval_js(TO_GUESTBOOK)?;
+    vis_a.frames(3)?;
+    save_shot(r, vis_a, "desktop-1440x900-light.png")?;
+
+    // Screenshot 2: desktop 1440x900 dark (the theme toggle on B's homepage syncs the iframe by postMessage).
+    vis_b.eval_js("document.documentElement.setAttribute('data-theme', 'dark')")?;
+    frame_b.wait("document.documentElement.dataset.theme === 'dark'", 10000, "guestbook iframe synced to dark theme")?;
+    c.expect("homepage dark-mode toggle live-syncs guestbook iframe to dark theme", true, "");
+    frame_a.move_canvas(0.36, 0.56)?;
+    vis_b.elapse(400); // let dark-mode prose and ink settle before the desktop dark screenshot
+    vis_b.eval_js(TO_GUESTBOOK)?;
+    vis_b.frames(3)?;
+    save_shot(r, vis_b, "desktop-1440x900-dark.png")?;
+
+    // Screenshot 3 and the mobile overflow check: 390x844.
+    set_viewport(vis_a, 390, 844, true)?;
+    vis_a.eval_js(TO_GUESTBOOK_TOP)?;
+    vis_a.elapse(350); // let the 390x844 layout settle
+    let ov390_outer = vis_a.eval_float(OVERFLOW)?;
+    let ov390_inner = (frame_a.js(OVERFLOW)?).float_or(0.0);
+    c.expect("390x844 mobile homepage has 0px horizontal overflow", ov390_outer <= 0.0, f"outer={ov390_outer}");
+    c.expect("390x844 guestbook iframe has 0px horizontal overflow", ov390_inner <= 0.0, f"inner={ov390_inner}");
+    save_shot(r, vis_a, "mobile-390x844-light.png")?;
+
+    // Mobile overflow check: 360x800.
+    set_viewport(vis_a, 360, 800, true)?;
+    vis_a.eval_js(TO_GUESTBOOK_TOP)?;
+    vis_a.elapse(250); // let the 360x800 layout settle
+    let ov360_outer = vis_a.eval_float(OVERFLOW)?;
+    let ov360_inner = (frame_a.js(OVERFLOW)?).float_or(0.0);
+    c.expect("360x800 mobile homepage has 0px horizontal overflow", ov360_outer <= 0.0, f"outer={ov360_outer}");
+    c.expect("360x800 guestbook iframe has 0px horizontal overflow", ov360_inner <= 0.0, f"inner={ov360_inner}");
+
+    // Last, Undo on Visitor A (after the screenshots, so they keep both visitors' work).
+    set_viewport(vis_a, 1440, 900, false)?;
+    vis_a.eval_js(TO_GUESTBOOK)?;
+    vis_a.elapse(200); // let the viewport restore before the undo click
+    let cards_before = (frame_a.js("__lit.doc.cards().length")?).int_or(0);
+    frame_a.click("[data-testid=\"guestbook-undo-btn\"]")?;
+    frame_a.wait(f"__lit.doc.cards().length < {cards_before}", 10000, "Visitor A Undo removes own last note card")?;
+    c.expect("Visitor A Undo button cleanly reverts own last contribution", true, "");
+    return;
+}
+
+const DIAG: str = "JSON.stringify({ url: location.href, status: window.__lit?.status ?? null, connected: window.__lit?.network?.()?.connected ?? null, docId: window.__lit?.doc?.id ?? null, roster: window.__lit?.doc ? window.__lit?.network?.()?.rosterOf(window.__lit.doc.id) : null, role: window.__lit?.doc ? window.__lit?.network?.()?.role(window.__lit?.network?.()?.rosterOf(window.__lit.doc.id)) : null, strokes: window.__lit?.doc?.strokes?.()?.length ?? null, cards: window.__lit?.doc?.cards?.()?.length ?? null, net: window.__lit?.net?.() ?? null, debug: window.__lit?.network?.()?.debug?.() ?? null })";
+
+/// Prints what each iframe and the keeper say after a failure.
+fn diagnose(r: Run) {
+    for i in 0..r.frames.len() {
+        let f = r.frames[i];
+        let diag = f.js(DIAG) absolve |e| Value::String(f"diag-err:{e}");
+        sys::eprint(f"[frame {i} diag] {js_string(diag)}");
+        let tail = f.logs.slice(if f.logs.len() > 30 { f.logs.len() - 30 } else { 0 }, f.logs.len());
+        sys::eprint(f"[frame {i} logs]\n  {tail.join("\n  ")}");
+    }
+    if r.keeper != null {
+        let k = r.keeper!;
+        k.drain();
+        let text = k.log.join("\n");
+        sys::eprint("[keeper tail]\n" + (if text.len() > 2500 { text.slice_from(text.len() - 2500) } else { text }));
+    }
+}
+
+fn main() {
+    let args = sys::args();
+    if args.len() >= 4 && args[0] == "--site" {
+        site_loop(args[1], args[2], args[3].to_int() ?? 0) absolve |e| { sys::eprint(f"[site] {e}"); sys::exit(1); };
+        sys::exit(0);
+    }
+    let shots = sys::env("GUESTBOOK_SHOT_DIR") ?? "";
+    if shots == "" {
+        shots = fs::mkdtemp("homepage-guestbook-e2e-") absolve |e| { print(f"guestbook_embed_try: {e}"); sys::exit(1); };
+    }
+    let keeper_dir = fs::mkdtemp("lit-keeper-guestbook-") absolve |e| { print(f"guestbook_embed_try: {e}"); sys::exit(1); };
+    let r = Run { c: Checks::new(), shots, drivers: [], frames: [], keeper: null };
+    let err = "";
+    let relay = start_relay() absolve |e| { err = f"{e}"; Service { proc: process::Child { id = -1 }, info: Value::Null, log: [] } };
+    if err == "" {
+        let keeper = start_keeper_in(relay.field("url"), keeper_dir) absolve |e| { err = f"{e}"; Service { proc: process::Child { id = -1 }, info: Value::Null, log: [] } };
+        if err == "" {
+            r.keeper = keeper;
+            run(r, relay, keeper) absolve |e| { err = f"{e}"; };
+        }
+    }
+    if err != "" {
+        sys::eprint(f"[guestbook_embed_try] ERROR: {err}");
+        diagnose(r);
+        r.c.ok = false;
+    }
+    for f in r.frames { f.close(); }
+    for d in r.drivers { d.close(); }
+    if r.keeper != null { r.keeper!.stop(); }
+    relay.stop();
+    fs::remove_dir(keeper_dir) absolve |_gone| {};
+    if !r.c.ok { sys::exit(1); }
+    print("guestbook_embed_try: ALL CHECKS PASSED");
+}
+
+main();

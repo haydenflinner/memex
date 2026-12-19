@@ -6,7 +6,7 @@
 // --ref is a screenshot of the OpenBridge Conning PSV demo. The script crops
 // it to the app (everything that is not the recorder's near-black frame).
 // The screenshot is NOT in the repo: its redistribution status is unknown.
-// --nina is the conning scene's canvas as e2e/conning_try.js saves it: the
+// --nina is the conning scene's canvas as e2e/conning_try.lina saves it: the
 // picture on a transparent margin, 2 canvas px per scene px.
 //
 // Both pictures are brought to one pixel grid before any measure: the Nina

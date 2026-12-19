@@ -1,0 +1,327 @@
+/// ⚡/typeset-module, measurement: how long a cold reader waits for the
+/// first typeset prose on a text page, with the standalone typeset module
+/// and with the old path (`?typeset=eval`: bakes wait for the full module).
+/// Fresh profile per run, HTTP cache off, service worker bypassed, phone
+/// viewport. The network is throttled for the page and for every worker
+/// (page-level throttling does not reach a dedicated worker, and the
+/// workers fetch the wasm). Each run boots `?demo` (no dev bundle mint,
+/// no front door, so nothing past the boot module is fetched), adds one
+/// prose card to a blank page, and times the card to its first SVG bake.
+/// Every .wasm transfer is printed.
+///
+///   LIT_BASE=http://127.0.0.1:5173/ ../../tools/build-lock tools/lina run host/web/e2e/typeset_coldload_try.lina -- [lessons/x.memex] [mbps] [module,eval] [runs]
+///
+/// One mode per lock hold if a run is slow (the lock stops a job at 5 min).
+///
+/// Prints one line per run and the medians. A measurement, not a pass/fail
+/// test (typeset_module_try.lina is the test).
+///
+/// The network watch is a second CDP socket on the same page: every event
+/// on it keeps its `sessionId`, so worker transfers stay apart from the
+/// page's, and the suite answers paused workers between its own polls.
+use "drive";
+use "jsval_nz";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::regex;
+use std::sys;
+use std::time;
+use std::ws;
+use std::ws::WsConn;
+
+/// The page's own clock: a script that runs before the app polls every
+/// 10 ms and stamps `performance.now()` when the app has booted and when
+/// the first prose bake lands after the open (`__armed`). CDP polling
+/// from outside is too coarse.
+const STAMP = "(() => {\n"
+    + "    const t = setInterval(() => {\n"
+    + "        const L = window.__lit;\n"
+    + "        if (L && L.cards !== undefined && window.__tBoot === undefined) window.__tBoot = performance.now();\n"
+    + "        if (window.__armed && L && Object.values(L.proseBmp ?? {}).some((b) => b && b.svg)) {\n"
+    + "            window.__tProse = performance.now();\n"
+    + "            clearInterval(t);\n"
+    + "        }\n"
+    + "    }, 10);\n"
+    + "})();";
+
+/// One .wasm transfer: wire bytes (in hundredths of a MB) and when it ran.
+struct Wasm {
+    file: str,
+    cents: int,
+    start: int,
+    end: int,
+    worker: bool,
+}
+
+/// The watch socket and what it saw (js: the `d.ws` message listener).
+struct Watch {
+    conn: WsConn,
+    next_id: int,
+    t_nav: int,
+    net: {Value},
+    workers: [str],
+    urls: {str},
+    starts: {int},
+    wasm: [Wasm],
+}
+
+fn last_name(u: str) -> str {
+    let parts = u.split("/");
+    parts[parts.len() - 1].split("?")[0]
+}
+
+impl Watch {
+    fn post(self, method: str, params: {Value}, session: str) -> int! {
+        self.next_id += 1;
+        let m = cdp_obj();
+        m["id"] = vnum(self.next_id);
+        m["method"] = vstr(method);
+        m["params"] = Value::Object(params);
+        if session != "" { m["sessionId"] = vstr(session); }
+        ws::send_text(self.conn, parse::to_json(Value::Object(m))?)?;
+        self.next_id
+    }
+
+    fn handle(self, msg: Value) {
+        let method = msg.get("method").str_or("");
+        let params = msg.get("params");
+        let session = msg.get("sessionId").str_or("");
+        let key = session + ":" + params.get("requestId").str_or("undefined");
+        if method == "Network.requestWillBeSent" {
+            self.urls[key] = params.get("request").get("url").str_or("");
+            self.starts[key] = time::now_ms() - self.t_nav;
+        }
+        if method == "Network.loadingFinished" {
+            let u = self.urls.get(key) ?? "";
+            if regex::is_match("\\.wasm", u) absolve |_| false {
+                let len = params.get("encodedDataLength").float_or(0.0);
+                self.wasm.push(Wasm { file: last_name(u), cents: (len / 1.0e4).round().to_int(),
+                    start: self.starts.get(key) ?? 0, end: time::now_ms() - self.t_nav, worker: session != "" });
+            }
+        }
+        if method != "Target.attachedToTarget" { return; }
+        let sid = params.get("sessionId").str_or("");
+        self.workers.push(last_name(params.get("targetInfo").get("url").str_or("")));
+        // In order on the worker's session: Chrome runs them in turn.
+        self.post("Network.enable", cdp_obj(), sid) absolve |_| 0;
+        self.post("Network.emulateNetworkConditions", self.net, sid) absolve |_| 0;
+        self.post("Runtime.runIfWaitingForDebugger", cdp_obj(), sid) absolve |_| 0;
+    }
+
+    /// Handles what arrives in the next `ms` (0: what is buffered now).
+    fn pump(self, ms: int) @scans {
+        let deadline = time::now_ms() + ms;
+        loop {
+            let left = deadline - time::now_ms();
+            if left <= 0 { left = 1; }
+            let text = ws::recv(self.conn, left) absolve |_| null;
+            match text {
+                null => { return; },
+                t => {
+                    let msg = parse::from_json(t!) absolve |_| Value::Null;
+                    if msg.get("method").str_or("") != "" { self.handle(msg); }
+                }
+            }
+        }
+    }
+
+    /// Sends `method` and waits for its answer, handling events meanwhile.
+    fn call(self, method: str, params: {Value}) -> Value! @scans {
+        let id = self.post(method, params, "")?;
+        let deadline = time::now_ms() + 30000;
+        loop {
+            let left = deadline - time::now_ms();
+            if left <= 0 { raise t"CDP {method} timed out"; }
+            match ws::recv(self.conn, left)? {
+                null => { raise t"CDP {method} timed out"; },
+                text => {
+                    let msg = parse::from_json(text!)?;
+                    if msg.get("id").int_or(-1) == id {
+                        let err = msg.get("error");
+                        if err.as_dict() != null { raise t"CDP {method}: {err.get("message").str_or("error")}"; }
+                        return msg.get("result");
+                    }
+                    if msg.get("method").str_or("") != "" { self.handle(msg); }
+                },
+            }
+        }
+    }
+
+    /// `d.waitFor(expr)` that keeps the watch answered between polls (every
+    /// `interval_ms`). With `fail_fast`, an uncaught exception that stood
+    /// for 2 s aborts it (js `waitForApp`).
+    fn wait(self, d: Drive, expr: str, timeout_ms: int, label: str, interval_ms: int, fail_fast: bool) -> Value! @scans {
+        let t0 = time::now_ms();
+        let exc_start = d.cdp.exceptions.len();
+        let probe = "(async () => { const v = await (" + expr + "); return v ? { ok: true, v } : { ok: false, v }; })()";
+        loop {
+            self.pump(0);
+            let left = timeout_ms - (time::now_ms() - t0);
+            let budget = if left < 1000 { 1000 } else if left > 30000 { 30000 } else { left };
+            let r = d.eval_js_timeout(probe, budget) absolve |_slow| Value::Null;
+            if r.get("ok").bool_or(false) { return r.get("v"); }
+            if fail_fast && d.cdp.exceptions.len() > exc_start && time::now_ms() - d.cdp.exception_at[exc_start] >= 2000 {
+                let first = d.cdp.exceptions[exc_start].split("\n").slice(0, 8).join("\n");
+                raise t"waitFor aborted ({label}): uncaught JS exception during boot:\n{first}";
+            }
+            if time::now_ms() - t0 >= timeout_ms {
+                raise t"waitFor timed out after {timeout_ms}ms: {label} — last value {js_of(r.get("v"))}";
+            }
+            self.pump(interval_ms);
+        }
+    }
+}
+
+/// One run's numbers.
+struct Run {
+    boot: Value,
+    prose: Value,
+    down: Value,
+    nprose: Value,
+    workers: str,
+    wasm: [Wasm],
+    before: [str],
+    t_card: int,
+}
+
+fn unique(xs: [str]) -> [str] @scans {
+    let out: [str] = [];
+    for x in xs { if !out.contains(x) { out.push(x); } }
+    out
+}
+
+fn measure(d: Drive, w: Watch, base: str, mode: str, prose: str) -> Run! {
+    // Workers fetch the wasm modules, and page-level throttling does not
+    // reach them: attach to each worker as it starts (paused), throttle
+    // it the same, then let it run.
+    let at = cdp_obj();
+    at["autoAttach"] = vbool(true);
+    at["waitForDebuggerOnStart"] = vbool(true);
+    at["flatten"] = vbool(true);
+    w.call("Target.setAutoAttach", at)?;
+    w.call("Network.enable", cdp_obj())?;
+    let by = cdp_obj();
+    by["bypass"] = vbool(true);
+    w.call("Network.setBypassServiceWorker", by)?;
+    let cache = cdp_obj();
+    cache["cacheDisabled"] = vbool(true);
+    w.call("Network.setCacheDisabled", cache)?;
+    // a phone: 390 x 844 CSS px at 3x, touch, mobile layout (the column)
+    let dm = cdp_obj();
+    dm["width"] = vnum(390);
+    dm["height"] = vnum(844);
+    dm["deviceScaleFactor"] = vnum(3);
+    dm["mobile"] = vbool(true);
+    d.send("Emulation.setDeviceMetricsOverride", dm)?;
+    let te = cdp_obj();
+    te["enabled"] = vbool(true);
+    d.send("Emulation.setTouchEmulationEnabled", te)?;
+    w.call("Network.emulateNetworkConditions", w.net)?;
+    let src = cdp_obj();
+    src["source"] = vstr(STAMP);
+    d.send("Page.addScriptToEvaluateOnNewDocument", src)?;
+    let q = mode == "eval";
+    w.t_nav = time::now_ms();
+    // `?demo` boots without the dev bundle mint and without the
+    // front door, so no wasm beyond the boot module is fetched. Then a
+    // blank page gets one prose card, the preface of Memex at Work: the
+    // time is from adding the card to its first SVG bake, and it pays
+    // for whichever module bakes prose (the typesetter alone, or the
+    // full module before ⚡/typeset-module). Boot is the same either way.
+    d.open(base + "?demo" + (if q { "&typeset=eval" } else { "" }))?;
+    w.wait(d, "!!(window.__lit && __lit.cards !== undefined)", 240000, "app booted (__lit.cards)", 50, true)?;
+    let name = f"zz-coldload-{mode}";
+    w.pump(0);
+    d.eval_js("__lit.openPage(" + js_str(name) + ")")?;
+    let n = js_str(name);
+    let page_js = "(() => { const p = window.__lit?.doc?.name?.(); if (!(p === " + n + " || p?.endsWith('/' + " + n + "))) return false;"
+        + " if (!__lit.showCode) return true;"
+        + " return (__lit.cards ?? []).filter((c) => c.kind !== 'eye' && c.kind !== 'paper' && !c.hidden)"
+        + ".every((c) => document.querySelector('.card[data-card-id=\"' + c.id + '\"]')); })()";
+    w.wait(d, page_js, 30000, f"page {name} open, cards mounted", 50, false)?;
+    w.pump(0);
+    let before = w.wasm.map(|x| x.file);
+    let t_card = time::now_ms() - w.t_nav;
+    d.eval_js("(() => {\n window.__armed = true;\n window.__tOpen = performance.now();\n"
+        + " __lit.doc.addCard(120, 200, 520, 'prose', " + js_str(prose) + ");\n"
+        + " __lit.doc.dirty();\n __lit.syncCards();\n __lit.kick();\n return 0;\n})()")?;
+    w.wait(d, "window.__tProse !== undefined", 240000, "first prose bake", 100, false)?;
+    let info = d.eval_js("(async () => { const m = await __lit.mod('typesetclient'); return { boot: Math.round(window.__tBoot), prose: Math.round(window.__tProse - window.__tOpen), down: m.typesetClient.down, nprose: __lit.cards.filter((c) => c.kind === 'prose').length }; })()")?;
+    w.pump(500);
+    Run { boot: info.get("boot"), prose: info.get("prose"), down: info.get("down"), nprose: info.get("nprose"),
+        workers: unique(w.workers).join(" "), wasm: w.wasm, before, t_card }
+}
+
+fn once(base: str, mode: str, prose: str, mbps: float) -> Run! {
+    let d = Drive::launch(DriveOpts::default())?;
+    let err = "";
+    let r = Run { boot: Value::Null, prose: Value::Null, down: Value::Null, nprose: Value::Null, workers: "", wasm: [], before: [], t_card: 0 };
+    let page_ws = cdp_page_ws_url(d.cdp.port);
+    let conn = ws::connect(page_ws, 5000) absolve |e| { err = f"watch socket {page_ws}: {e}"; d.cdp.conn };
+    if err == "" {
+        let net = cdp_obj();
+        net["offline"] = vbool(false);
+        net["latency"] = vnum(40);
+        net["downloadThroughput"] = Value::Number(mbps * 1.0e6 / 8.0);
+        net["uploadThroughput"] = Value::Number(mbps * 1.0e6 / 8.0);
+        let urls: {str} = dict::new();
+        let starts: {int} = dict::new();
+        let w = Watch { conn, next_id: 0, t_nav: 0, net, workers: [], urls, starts, wasm: [] };
+        r = measure(d, w, base, mode, prose) absolve |e| { err = f"{e}"; r };
+        ws::close(conn) absolve |_| {};
+    }
+    d.close();
+    if err != "" { raise t"{err}"; }
+    r
+}
+
+/// JS `+(x / 100).toFixed(2)` printed: no trailing zeros.
+fn mb_text(cents: int) -> str {
+    let whole = cents ~/ 100;
+    let frac = cents mod 100;
+    if frac == 0 { return f"{whole}"; }
+    if frac mod 10 == 0 { return f"{whole}.{frac ~/ 10}"; }
+    if frac < 10 { f"{whole}.0{frac}" } else { f"{whole}.{frac}" }
+}
+
+fn med(xs: [Value]) -> str {
+    let ns = xs.map(|x| x.float_or(0.0)).sorted();
+    js_of(Value::Number(ns[ns.len() ~/ 2]))
+}
+
+fn main() {
+    let args = sys::args();
+    // The prose: a real chapter opening (Memex at Work's preface), or the
+    // `.memex` file named by the first argument.
+    let lit = if args.len() > 0 { args[0] } else { "lessons/work/00-preface.memex" };
+    let prose = fs::read((Path::here() / ".." / lit).to_string()) absolve |e| { print(f"typeset_coldload_try: {lit}: {e}"); sys::exit(1); };
+    let page = lit;
+    let mbps = if args.len() > 1 { args[1].to_float() ?? 40.0 } else { 40.0 };
+    let modes = (if args.len() > 2 { args[2] } else { "module,eval" }).split(",");
+    let runs = if args.len() > 3 { args[3].to_int() ?? 1 } else { 1 };
+    let base = e2e_base() absolve |e| { print(f"typeset_coldload_try: {e}"); sys::exit(2); };
+
+    let res: {[Run]} = dict::new();
+    for m in modes { res[m] = []; }
+    for i in 0..runs {
+        for mode in modes {
+            let r = once(base, mode, prose, mbps) absolve |e| { print(f"typeset_coldload_try: {e}"); sys::exit(1); };
+            (res[mode]!).push(r);
+            print(f"  {mode.pad_end(6, " ")} run {i + 1}: boot {js_of(r.boot)} ms, card to first SVG bake {js_of(r.prose)} ms  (typeset worker down: {js_of(r.down)}; prose cards {js_of(r.nprose)}; workers {r.workers})");
+            let fetched = r.before.join(" ");
+            print(f"      fetched before the card: {if fetched == "" { "nothing" } else { fetched }}");
+            for x in r.wasm {
+                if x.cents > 100 {
+                    print(f"      {if x.worker { "worker" } else { "page  " }} {x.file} {mb_text(x.cents)} MB, fetch {x.start - r.t_card} .. {x.end - r.t_card} ms from the card");
+                }
+            }
+        }
+    }
+    for mode in modes {
+        let rs = res[mode] ?? [];
+        print(f"median {mode.pad_end(6, " ")}: boot {med(rs.map(|r| r.boot))} ms, card to first SVG bake {med(rs.map(|r| r.prose))} ms  ({page}, {js_of(Value::Number(mbps))} Mbps)");
+    }
+}
+
+main();

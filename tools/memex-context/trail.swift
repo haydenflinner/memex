@@ -5,7 +5,7 @@
 //         .build/trail --frame shot.png [--vlm URL]   # distil one stand-in frame, print a record
 //         .build/trail --metadata-only --quiet --journal ~/.nina/trail   # the deployed recorder
 //
-// --metadata-only is the deployed mode (tools/hayden-time/install.sh). It never reads a
+// --metadata-only is the deployed mode (tools/hayden-time/install.lina). It never reads a
 // window title, never captures a frame and never stores clipboard text: a clip record
 // keeps the length, the types and a 16-hex sha256 (the join key to the clipboard page).
 // It refuses --vlm. --quiet stops the stdout copy of each record.

@@ -1,0 +1,456 @@
+/// tools/memex-society/deploy-thin.lina — the one way a thin body gets new
+/// code (🧊/frozen-bodies).
+///
+/// Subsumes `bots/society/deploy_thin.py` and `deploy-thin.sh`.
+///
+/// A thin body runs a frozen copy, `bots/society/bin/literate-thin-<sha>`.
+/// Nothing restarts it except this tool, and this tool restarts a body
+/// only when its resident has no open beat (with `--quiet` or `--wait`).
+///
+/// usage (from anywhere; paths are resolved against the repo root):
+///   tools/memex society-deploy-thin args <name|all>
+///         record each running body's argument line in bots/society/<name>/body.args
+///   tools/memex society-deploy-thin build [--dirty-ok | --clean]
+///         build literate-thin through tools/build-lock and freeze it as
+///         bin/literate-thin-<sha>; print the path. A tree whose edits reach
+///         the thin builds from the pristine deploy worktree (../deploy-desk at
+///         origin/master) instead; --clean always does
+///   tools/memex society-deploy-thin roll <name|all> [--bin PATH] [--quiet | --wait]
+///         [--max-wait S] [--why deploy|crash|hung|network] [--by WHO] [--dry-run]
+///         [--urgent "<reason>"]  (deploy rolls: at most one an hour)
+///         restart bodies one at a time on the newest frozen binary (or --bin)
+///   tools/memex society-deploy-thin status
+///         each body: pid, binary, uptime, open beat, health
+///   tools/memex society-deploy-thin prune
+///         drop frozen binaries past the newest two commit-named ones, never a
+///         build a body runs nor a hand build; `build` prunes after it freezes
+///
+/// The quiet gate is opt-in (Hayden, 2026-11-20): a resident mid-beat
+/// rides a restart fine, so by default `roll` proceeds and records the
+/// resident's beat in the links row. With `--quiet` it refuses a body
+/// whose resident has an open beat in its time ledger and a heartbeat
+/// younger than 45 minutes (the watchdog's own staleness line); with
+/// `--wait` it polls every 30s until the beat ends. An open beat with an
+/// older heartbeat is a dead session's leftover, never a block.
+///
+/// Every restart appends one row to bots/society/links.jsonl:
+///   {t, body, why, lived_s, by, build, from}
+
+use "./society";
+use "./deploy";
+use std::fs;
+use std::parse::Value;
+use std::process;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+const USAGE: str = "usage: deploy-thin args <name|all> | build [--dirty-ok|--clean] | roll <name|all> [--bin PATH] [--quiet|--wait] [--max-wait S] [--why deploy|crash|hung|network] [--by WHO] [--dry-run] [--urgent \"<reason>\"] | status | prune";
+
+/// The thin bodies and their ports (FLOOR §1). The browser bodies
+/// (moose :4411, georgie :4412) are not thins; `deploy-web` rolls them.
+const THIN_BODIES: [str] = ["devon", "devon-2", "fable", "foreman", "steward", "thumb"];
+fn port_of_body(name: str) -> int {
+    ({"devon": 4413, "devon-2": 4414, "fable": 4415, "foreman": 4416, "steward": 4418, "thumb": 4419}[name]) ?? 0
+}
+
+/// Paths whose edits change the thin binary: the crate and its direct
+/// path deps (host/thin/Cargo.toml), plus the lock file.
+const THIN_SRC: [str] = ["host/thin", "host/keeper", "host/seal", "host/seal-wasm", "host/page",
+    "host/eval", "host/typeset", "host/Cargo.lock", "host/Cargo.toml"];
+
+/// The live build plus one to roll back to.
+const KEEP_BINS: int = 2;
+
+fn die(msg: str) {
+    sys::eprint(msg);
+    sys::exit(1);
+}
+
+fn repo() -> str { repo_root() }
+fn bin_dir() -> str { soc_dir() + "/bin" }
+fn rel(path: str) -> str {
+    let r = repo() + "/";
+    if path.starts_with(r) { path.slice(r.len(), path.len()) } else { path }
+}
+
+fn names(arg: str) -> [str] {
+    if arg == "all" { return THIN_BODIES; }
+    if !THIN_BODIES.contains(arg) {
+        die(f"deploy-thin: unknown body {py_repr(arg)}; thins are {THIN_BODIES.join(", ")}");
+    }
+    [arg]
+}
+
+fn args_path(name: str) -> str { soc_dir() + "/" + name + "/body.args" }
+
+/// The argument line after the binary; exits when body.args is missing.
+fn read_args(name: str) -> [str] {
+    let p = args_path(name);
+    if !fs::exists(p) {
+        die(f"deploy-thin: {rel(p)} is missing; run `deploy-thin args {name}` while the body is up");
+    }
+    args_lines(fs::read(p) absolve |_| "")
+}
+
+fn cmd_args(target: str) {
+    for name in names(target) {
+        let port = port_of_body(name);
+        let pid = listener(port);
+        if pid == null {
+            print(f"{name}: no process listens on :{port}; body.args left as it was");
+            continue;
+        }
+        let argv = proc_argv(pid!) ?? [];
+        let cwd = proc_cwd(pid!);
+        if cwd != null && (fs::realpath(cwd!) absolve |_| cwd!) != repo() {
+            print(f"{name}: pid {pid!} runs in {cwd!}, not {repo()}; relative paths would break. skipped");
+            continue;
+        }
+        let at = -1;
+        for i in 0..argv.len() { if at < 0 && argv[i] == "--port" { at = i; } }
+        if at < 0 || at + 1 >= argv.len() || argv[at + 1] != f"{port}" {
+            print(f"{name}: pid {pid!} on :{port} has no matching --port; skipped");
+            continue;
+        }
+        let head = f"# captured {now_iso()} from pid {pid!} running {argv[0]}; cwd is the repo root";
+        fs::write(args_path(name), ([head] + argv.slice(1, argv.len())).join("\n") + "\n") absolve |_why| {};
+        print(f"{name}: {argv.len() - 1} args -> {rel(args_path(name))}");
+    }
+}
+
+fn git(dir: str, args: [str]) -> str { sh("git", ["-C", dir] + args).trim() }
+
+fn head_sha(dir: str) -> str { git(dir, ["rev-parse", "--short=8", "HEAD"]) }
+
+/// A worktree nobody edits, reset to origin/master before each build, so a
+/// resident's half-done host/eval or lina edits never block a roll
+/// (caretaker improvement bcc21668). Made once by `tools/agent-worktree deploy`.
+fn deploy_tree() -> str { dirname(repo()) + "/deploy-desk" }
+
+fn pristine_tree() -> (str, str) {
+    let d = deploy_tree();
+    if !fs::exists(d + "/.git") {
+        die(f"deploy-thin: no pristine tree at {d}; run `tools/agent-worktree deploy` once");
+    }
+    let steps = [
+        ["fetch", "-q", "origin", "master"],
+        ["checkout", "-q", "--detach", "origin/master"],
+        ["reset", "-q", "--hard", "origin/master"],
+        ["clean", "-q", "-fd", "--", "host", "lina"],
+    ];
+    for cmd in steps {
+        let o = process::output("git", ["-C", d] + cmd) absolve |e| process::Output { code: -1, stdout: "", stderr: f"{e}" };
+        if o.code != 0 { die(f"deploy-thin: git {cmd.join(" ")} failed in {d}: {o.stderr.trim()}"); }
+    }
+    // submodules to the pins this commit records
+    let s = process::output("./setup-worktree.sh", [], null, SpawnOpts::new().cwd(d))
+        absolve |e| process::Output { code: -1, stdout: "", stderr: f"{e}" };
+    if s.code != 0 { die(f"deploy-thin: setup-worktree.sh failed in {d}"); }
+    (d, head_sha(d))
+}
+
+fn cmd_build(dirty_ok: bool, clean: bool) {
+    let r = repo();
+    let dirty = sh("git", ["-C", r, "status", "--porcelain", "--"] + THIN_SRC).trim();
+    let tree = r;
+    let sha = head_sha(r);
+    if clean || (dirty != "" && !dirty_ok) {
+        if dirty != "" && !clean {
+            print(f"deploy-thin: uncommitted edits reach the thin binary here; building origin/master in the pristine tree {basename(deploy_tree())} instead (--dirty-ok freezes this tree as -dirty)");
+        }
+        let (t, s) = pristine_tree();
+        tree = t;
+        sha = s;
+        dirty = "";
+    }
+    let tag = sha + (if dirty != "" { "-dirty" } else { "" });
+    let out = bin_dir() + "/literate-thin-" + tag;
+    if fs::exists(out) && dirty == "" {
+        print(rel(out));
+        return;
+    }
+    let tries = 0;
+    let code = 0;
+    while true {
+        code = process::run_attached(r + "/tools/build-lock", ["cargo", "build", "-p", "literate-thin"],
+            SpawnOpts::new().cwd(tree + "/host")) absolve |_e| -1;
+        // 124 = the 5-minute hold stopped the build; cargo keeps its
+        // progress, so a fresh hold continues where it stopped.
+        if code != 124 || tries >= 6 { break; }
+        tries += 1;
+        print(f"deploy-thin: build stopped at the hold limit; cargo keeps its progress, continuing under a new hold ({tries}/6)");
+    }
+    if code != 0 { die(f"deploy-thin: build failed ({code}); nothing frozen"); }
+    mkdirs(bin_dir());
+    let tmp = out + ".tmp";
+    freeze(tree + "/host/target/debug/literate-thin", tmp) absolve |e| die(f"deploy-thin: {e}; nothing frozen");
+    sh("chmod", ["755", tmp]);
+    sh("mv", ["-f", tmp, out]);
+    print(rel(out));
+    cmd_prune();
+}
+
+fn freeze(from: str, to: str) -> ()! {
+    fs::write_bytes(to, fs::read_bytes(from)?)?;
+    return;
+}
+
+/// Every frozen commit-named binary with its commit time.
+fn commit_bins() -> [Frozen] {
+    let out: [Frozen] = [];
+    for f in fs::list_dir(bin_dir()) absolve |_| [] {
+        let name = basename(f);
+        let sha = commit_of(name);
+        if sha == "" { continue; }
+        let ct = git(repo(), ["log", "-1", "--format=%ct", sha]);
+        if ct != "" { out.push(Frozen { path = bin_dir() + "/" + name, ct = ct.to_int() ?? 0 }); }
+    }
+    newest_first(out)
+}
+
+/// The frozen binary of the newest commit. A hand-dropped build
+/// (`literate-thin-ack-11200841`, `-dirty`) is never the default: it
+/// carries code no commit names. Roll one only with --bin.
+fn newest_bin() -> str {
+    let best = commit_bins();
+    if best.len() == 0 {
+        die("deploy-thin: no frozen binary named for a commit in bots/society/bin; run `deploy-thin build`");
+    }
+    best[0].path
+}
+
+fn real(path: str) -> str { fs::realpath(path) absolve |_| path }
+
+/// Drop frozen binaries past the newest KEEP_BINS commit-named ones, never
+/// a binary a body is running nor a hand build (only an explicit rm drops those).
+fn cmd_prune() {
+    let running: [str] = [];
+    for name in THIN_BODIES {
+        let pid = listener(port_of_body(name));
+        if pid == null { continue; }
+        let argv = proc_argv(pid!) ?? [];
+        if argv.len() > 0 && argv[0] != "" {
+            let p = if argv[0].starts_with("/") { argv[0] } else { repo() + "/" + argv[0] };
+            running.push(real(p));
+        }
+    }
+    let bins = commit_bins().map(|b| Frozen { path = real(b.path), ct = b.ct });
+    let gone = prune_plan(bins, running, KEEP_BINS);
+    for p in gone {
+        print(f"prune {basename(p)}");
+        fs::remove(p) absolve |_why| {};
+    }
+    print(f"kept {bins.len() - gone.len()}, dropped {gone.len()}");
+}
+
+fn roll_one(name: str, binary: str, why: str, by: str, dry: bool, explicit: bool, beat: str) -> bool {
+    let port = port_of_body(name);
+    let args = read_args(name);
+    let pid = listener(port);
+    let old: str? = match pid { null => null, p => (proc_argv(p!) ?? [""])[0] };
+    let lived: int? = match pid { null => null, p => lived_s(p!) };
+    if old != null && basename(old!) == basename(binary) {
+        print(f"{name}: already on {basename(binary)}; not restarted");
+        return true;
+    }
+    if old != null && !is_commit_build(old!) && !explicit {
+        print(f"{name}: runs a hand build ({basename(old!)}) whose code no commit names; a default roll to {basename(binary)} could drop it. Commit that work and build, or pass --bin.");
+        return true;
+    }
+    let verb = if dry { "would roll" } else { "rolling" };
+    let old_name = match old { null => "None", o => basename(o!) };
+    print(f"{name}: {verb} pid {py_int(pid)} ({old_name}, up {py_int(lived)}s) -> {basename(binary)}");
+    if dry { return true; }
+    if pid != null {
+        term_and_wait(pid!, 60);
+        if alive(pid!) {
+            process::kill_pid(pid!, "SIGKILL") absolve |_| false;
+            time::sleep_ms(1000);
+        }
+    }
+    // Someone else may restart the body while we wait (a hand deploy did,
+    // 2026-11-20 13:41Z). Then the port is held by their process, ours
+    // cannot bind and dies, and the health of THEIR body would read as our
+    // success. Refuse instead of starting a second body.
+    let other: int? = null;
+    for _ in 0..20 {
+        other = listener(port);
+        if other == null { break; }
+        time::sleep_ms(250);
+    }
+    if other != null {
+        let oname = basename((proc_argv(other!) ?? ["?"])[0]);
+        print(f"{name}: :{port} is held by pid {other!} ({oname}), not the body we stopped; someone else restarted it. Not starting a second body.");
+        log_link(obj({"t": vs(now_iso()), "body": vs(name), "why": vs("collision"), "by": vs(by),
+            "note": vs(f"deploy-thin found :{port} taken by pid {other!} {oname}; did nothing")}));
+        return false;
+    }
+    let r = rel(binary);
+    let log = soc_dir() + "/" + name + "/thin.log";
+    append(log, f"--- {now_iso()} deploy-thin: start {r}\n");
+    let started = start_body([r] + args, log);
+    if started == null {
+        print(f"{name}: could not start {r}; stopping the roll here. rollback: deploy-thin roll {name} --bin {old ?? "None"}");
+        return false;
+    }
+    let child = started!;
+    let t0 = time::now_ms();
+    let h = Value::Null;
+    while time::now_ms() - t0 < 120000 {
+        time::sleep_ms(1000);
+        let st = child.try_wait();
+        if st != null {
+            h = obj({"error": vs(f"exited {py_int(st!.code)}; see {name}/thin.log")});
+            break;
+        }
+        h = http_json(f"http://127.0.0.1:{port}/agent/health", null, 5000);
+        // health names the answering pid: only our own child counts
+        if truthy(h.get("connected")) && h.get("pid").int_or(-1) == child.pid() { break; }
+    }
+    let up = truthy(h.get("connected")) && h.get("pid").int_or(-1) == child.pid();
+    let connected_s: float? = if up { round1((time::now_ms() - t0).to_float() / 1000.0) } else { null };
+    // A body is back when it is its own person again and holds its handle:
+    // right after a restart `self status` answers handles:[] for ~20s until
+    // the keeper re-grants the claim. 900s covers a body replaying a 33MB
+    // state (devon's 2026-11-20 roll spent ~9min hydrating).
+    let handle_s: float? = null;
+    let status = Value::Null;
+    while up && time::now_ms() - t0 < 900000 {
+        status = issue(port, "self", obj({"op": vs("status")}), "", 30000);
+        let res = status.get("result");
+        let handles = (res.get("handles").as_array() ?? []).map(|x| x.str_or(""));
+        if truthy(res.get("own")) && handles.contains(f"@{name}") {
+            handle_s = round1((time::now_ms() - t0).to_float() / 1000.0);
+            break;
+        }
+        time::sleep_ms(2000);
+    }
+    let from = match old { null => Value::Null, o => vs(basename(o!).replace("literate-thin-", "")) };
+    log_link(obj({"t": vs(now_iso()), "body": vs(name), "why": vs(why), "lived_s": vio(lived), "by": vs(by),
+        "build": vs(basename(binary).replace("literate-thin-", "")), "from": from,
+        "connected_s": vfo(connected_s), "handle_s": vfo(handle_s), "beat": vs(beat)}));
+    if !up {
+        print(f"{name}: not connected after 120s ({dumps(h)}); stopping the roll here. rollback: deploy-thin roll {name} --bin {old ?? "None"}");
+        return false;
+    }
+    if handle_s == null {
+        print(f"{name}: connected in {connected_s!}s but no own:true with @{name} after 900s ({dumps(status)}); stopping the roll here");
+        return false;
+    }
+    print(f"{name}: connected in {connected_s!}s, own:true with @{name} at {handle_s!}s");
+    true
+}
+
+/// Start a body detached, its output to `log`; null when it cannot start.
+fn start_body(argv: [str], log: str) -> process::Child? { start_detached(argv, repo(), log)? }
+
+/// A refusal when a deploy roll would break the hour, else null.
+fn deploy_hold(target: str) -> str? {
+    // first start: nothing running to interrupt
+    if !names(target).any(|n| listener(port_of_body(n)) != null) { return null; }
+    hold_message(last_deploy_roll(), "deploy-thin", true)
+}
+
+fn cmd_roll(target: str, bin_arg: str?, quiet: bool, wait: bool, max_wait: int, why: str, by: str, dry: bool) {
+    let explicit = bin_arg != null;
+    let binary = match bin_arg { null => newest_bin(), b => real(if b!.starts_with("/") { b! } else { (fs::cwd() absolve |_| repo()) + "/" + b! }) };
+    if !fs::exists(binary) { die(f"deploy-thin: {binary} does not exist"); }
+    for name in names(target) { read_args(name); }   // fail before touching anyone
+    // One roll at a time across the floor: two rollers on one body is how a
+    // body ends up started twice. The kernel drops the lock when this
+    // process dies, so it cannot go stale.
+    mkdirs(bin_dir());
+    let lock_path = bin_dir() + "/.deploy.lock";
+    let lock = fs::try_lock_exclusive(lock_path);
+    if lock == null {
+        let holder = (fs::read(lock_path) absolve |_| "").trim();
+        let who = if holder == "" { "unknown holder" } else { holder };
+        if !dry { die(f"deploy-thin: another roll is running ({who})"); }
+        print(f"(dry run; a real roll would wait for: {who})");
+    }
+    if !dry {
+        fs::write(lock_path, f"pid {sys::pid()} by {by} since {now_iso()}\n") absolve |_why| {};
+    }
+    for name in names(target) {
+        let t0 = time::now_ms();
+        let (busy, why_busy) = beat_state(name);
+        // The gate is opt-in (Hayden, 2026-11-20): a resident mid-beat rides
+        // a restart fine; the drops that hurt are unplanned ones.
+        while busy && (quiet || wait) {
+            if !wait {
+                print(f"{name}: waits — {why_busy}. Re-run with --wait to roll when it ends.");
+                sys::exit(3);
+            }
+            if time::now_ms() - t0 > max_wait * 1000 {
+                print(f"{name}: still busy after {max_wait}s — {why_busy}. Stopped.");
+                sys::exit(3);
+            }
+            print(f"{name}: waiting — {why_busy}");
+            time::sleep_ms(30000);
+            let (b2, w2) = beat_state(name);
+            busy = b2;
+            why_busy = w2;
+        }
+        if why_busy != "no open beat" {
+            let tail = if quiet || wait { "" } else { " (no --quiet: the gate is opt-in)" };
+            print(f"{name}: {why_busy}; rolling{tail}");
+        }
+        if !roll_one(name, binary, why, by, dry, explicit, why_busy) { sys::exit(1); }
+    }
+}
+
+fn cmd_status() {
+    for name in THIN_BODIES {
+        let port = port_of_body(name);
+        let pid = listener(port);
+        let argv: [str]? = match pid { null => null, p => proc_argv(p!) };
+        let (_busy, why) = beat_state(name);
+        let h = health(port);
+        let binn = match argv { null => "-", a => basename(a![0]) };
+        let up = match pid { null => "-", p => py_int(lived_s(p!)) };
+        let has_args = if fs::exists(args_path(name)) { "yes" } else { "NO" };
+        let conn = if is_null(h.get("connected")) { "None" } else { py_str(h.get("connected")) };
+        print(f"{name:8} :{port} pid {py_int(pid)} {binn} up {up}s connected:{conn} body.args:{has_args} — {why}");
+    }
+}
+
+fn main(argv: [str]) -> int {
+    if argv.len() == 0 { die(USAGE); }
+    let verb = argv[0];
+    let a = argv_of(argv.slice(1, argv.len()));
+    if verb == "args" && a.rest.len() > 0 {
+        cmd_args(a.rest[0]);
+    } else if verb == "build" {
+        let dirty_ok = a.flag("--dirty-ok");
+        cmd_build(dirty_ok, a.flag("--clean"));
+    } else if verb == "roll" {
+        let bin_arg = a.opt("--bin", null);
+        let max_wait = (a.opt("--max-wait", "7200")!).to_int() ?? 7200;
+        let why = a.opt("--why", "deploy")!;
+        let by = a.opt("--by", sys::env("DEPLOY_BY") ?? "deploy-thin")!;
+        let urgent = a.opt("--urgent", null);
+        let quiet = a.flag("--quiet");
+        let wait = a.flag("--wait");
+        let dry = a.flag("--dry-run");
+        if a.rest.len() != 1 { die(USAGE); }
+        if why == "deploy" && urgent == null {
+            let held = deploy_hold(a.rest[0]);
+            if held != null { die(held!); }
+        }
+        if urgent != null {
+            let u = urgent!;
+            by = f"{by} (urgent: {u.slice(0, if u.len() < 120 { u.len() } else { 120 })})";
+        }
+        cmd_roll(a.rest[0], bin_arg, quiet, wait, max_wait, why, by, dry);
+    } else if verb == "status" {
+        cmd_status();
+    } else if verb == "prune" {
+        cmd_prune();
+    } else {
+        die(USAGE);
+    }
+    0
+}
+
+sys::exit(main(sys::args()));

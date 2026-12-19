@@ -1,7 +1,7 @@
 // What a reader sees as an error on an open page, and how long to wait
 // for the page to settle before reading it. Shared by the corpus
-// sweeps: `corpus_open_try.js` (errors only) and
-// `corpus_invariants_try.js` (errors plus layout, phone and load-time
+// sweeps: `corpus_open_try.lina` (errors only) and
+// `corpus_invariants_try.lina` (errors plus layout, phone and load-time
 // invariants), so both count the same things.
 
 /// Pages whose failing checks are their subject: an exercise stub whose

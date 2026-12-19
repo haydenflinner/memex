@@ -1,0 +1,217 @@
+/// tools/memex-society/await-wake.lina — block until a resident has a reason to wake.
+///
+/// Subsumes `bots/society/await-wake.sh`.
+///
+/// A resident is one long-lived Claude session. It ends each beat by
+/// starting this tool as a background task and ending its turn. When
+/// this tool exits, Claude Code wakes the session with its output.
+/// It exits on the first `note` that reaches the body, when the body's
+/// keeper link drops or its bridge restarts (say so; a silent dead link
+/// would otherwise sleep the resident through every note), or when the
+/// timer runs out. While it waits it touches the resident's heartbeat once a
+/// minute, so the watchdog (resident-check.sh) knows the session is alive.
+///
+/// A link that drops and comes back within 60 s is a flap, not a wake: on
+/// 2026-11-20 one body's link dropped every ~2 min, and each drop and each
+/// return woke its resident with nothing to do. A drop that lasts 60 s
+/// still wakes ("still down"), and so do 5 flaps in one wait ("flapping"),
+/// so a dead or sick link never sleeps a resident through its notes.
+///
+/// 🔔/wake-tiering: a wake costs a turn, so notes are classed. A `now`
+/// note (the default) wakes at once. A `batch` note ({"pri":"batch"} on
+/// the wire) never wakes anyone by itself: it is appended to the
+/// resident's digest file and rides the next exit of any kind — a now
+/// note, a link wake, or the timer — printed under a "digest" header.
+/// Machine sync traffic (`what` = orel) is neither a wake nor a digest
+/// line; the body consumes it itself. The digest file clears only when
+/// printed, so a killed waiter never loses a held note.
+///
+/// The shell waiter ran from a private copy because bash reads a script as
+/// it runs; Lina compiles the whole file before it starts, so an edit
+/// while a waiter sleeps cannot reach it.
+///
+/// usage: tools/memex society-await-wake <name> <port> [max_seconds=900]
+
+// r[impl society.wake-tiering.batch]
+
+use "../lib/bridge" as bridge;
+use "./society";
+use "./wake";
+use std::fs;
+use std::http;
+use std::parse::Value;
+use std::sys;
+use std::time;
+
+const RING_END: int = 9007199254740991;
+
+struct Waiter {
+    port: int,
+    hb: str,
+    lw: str,
+    dg: str,
+    url: str,
+}
+
+impl Waiter {
+    fn headers(self) -> [str] {
+        let t = bridge::token(self.port);
+        [f"x-nina-bridge-token: {t}"]
+    }
+
+    /// The ring's frontier now, or null when the bridge does not answer.
+    fn cursor(self) -> int? {
+        let (status, text) = http::get(f"{self.url}?after={RING_END}&ms=100", self.headers(), 5000)
+            absolve |_e| (0, "");
+        if status == 0 { return null; }
+        let v = loads(text);
+        if is_null(v.get("cursor")) { null } else { v.get("cursor").int_or(0) }
+    }
+
+    /// Inbox posts at or after `since` (ms), or [] when the bridge does not answer.
+    fn inbox(self, since: int, timeout_ms: int) -> [Value] {
+        let body = dumps(obj({"op": vs("inbox"), "args": obj({"since": vi(since)})}));
+        let (status, text) = http::post(f"http://127.0.0.1:{self.port}/agent/issue", body,
+            self.headers() + ["content-type: application/json"], timeout_ms) absolve |_e| (0, "");
+        if status == 0 { return []; }
+        loads(text).get("result").get("posts").as_array() ?? []
+    }
+}
+
+/// The watch ring names a sender only by person id (`from`). `inbox`
+/// resolves the handle, so ask it before falling back to the id. The
+/// ring and inbox can disagree on `at` by a millisecond, so look back a
+/// minute and match on the sender.
+/// (A method cannot carry `@scans`, so this is a free function.)
+fn note_sender(w: Waiter, e: Value) -> str @scans {
+    let by = e.get("by").str_or("");
+    if by != "" { return by; }
+    for p in w.inbox(e.get("at").int_or(0) - 60000, 10000) {
+        if dumps(p.get("from")) == dumps(e.get("from")) && p.get("by").str_or("") != "" {
+            return p.get("by").str_or("");
+        }
+    }
+    person_fallback(e)
+}
+
+fn say(lines: [str]) {
+    for l in lines { print(l); }
+}
+
+/// Wait, print why it woke, and return. The caller records the wake time.
+fn wait(w: Waiter, max_s: int) {
+    // A note that reaches the body after the resident's last inbox read but
+    // before this waiter takes its cursor is behind `after`, so the watch
+    // never shows it, and it waits for the next note to arrive (2026-11-23:
+    // three of moose's posts sat 15 min at the clerk). Before waiting, wake
+    // for any note still in the inbox that arrived after the last wake.
+    // Notes from before the last wake are not counted, so a note the resident
+    // keeps unacked on purpose wakes it at most once.
+    let since = ((fs::read(w.lw) absolve |_| "0").trim()).to_int() ?? 0;
+    let pending: [str] = [];
+    for p in w.inbox(since, 10000) {
+        let l = inbox_line(p);
+        if l != null { pending.push(l!); }
+    }
+    let (held, _rest) = split_batch(pending);
+    digest_add(w.dg, held);
+    let now_pending = now_notes(pending);
+    if now_pending.len() > 0 {
+        say(["wake: note", "(already waiting in the inbox when the waiter started)"] + now_pending + digest_take(w.dg));
+        return;
+    }
+
+    let after = w.cursor() ?? -1;   // -1: the bridge did not answer
+    let t0 = time::now_ms();
+    let deadline = t0 + max_s * 1000;
+    let down_since = -1;   // set while a link drop waits to see if it is a flap
+    let down_msg = "";
+    let flaps = 0;
+    while time::now_ms() < deadline {
+        touch(w.hb);
+        if after < 0 {
+            time::sleep_ms(30000);
+            after = w.cursor() ?? -1;
+            continue;
+        }
+        if down_since >= 0 && time::now_ms() - down_since >= 60000 {
+            say(["wake: link", f"{down_msg} (still down after 60s)"] + digest_take(w.dg));
+            return;
+        }
+        let left = deadline - time::now_ms();
+        let ms = if left < 60000 { left } else { 60000 };
+        // While a drop is pending, look again within 15 s.
+        if down_since >= 0 && ms > 15000 { ms = 15000; }
+        if ms < 100 { break; }
+        let (status, text) = http::get(f"{w.url}?after={after}&ms={ms}&kinds=note,link", w.headers(), ms + 10000)
+            absolve |_e| (0, "");
+        let read = if status == 0 { WatchRead { cursor = null, lines = [] } }
+            else { read_watch(text, after, |e| note_sender(w, e)) };
+        if read.cursor == null {
+            time::sleep_ms(15000);   // bridge down or a bad reply; try again
+            after = w.cursor() ?? -1;
+            continue;
+        }
+        after = read.cursor ?? -1;
+        if read.lines.len() == 0 { continue; }
+        // Batch lines join the digest and the wait continues; they never
+        // wake anyone by themselves. What remains decides: a `now` note
+        // always wakes, link lines alone go through the flap filter.
+        let (batch, rest) = split_batch(read.lines);
+        digest_add(w.dg, batch);
+        if rest.len() == 0 { continue; }
+        let now = now_notes(rest);
+        if now.len() > 0 {
+            say(["wake: note"] + now + digest_take(w.dg));
+            return;
+        }
+        if !only_link_flaps(rest) {
+            say(["wake: link"] + rest + digest_take(w.dg));
+            return;
+        }
+        let last = rest[rest.len() - 1];
+        if last == "link: up again" {
+            if down_since >= 0 {
+                flaps += 1;
+                down_since = -1;
+            }
+            if flaps >= 5 {
+                let mins = (time::now_ms() - t0) / 60000;
+                say(["wake: link", f"link: flapping ({flaps} drops, each back within 60s, in {mins.to_int()} min); last: {down_msg}"]
+                    + digest_take(w.dg));
+                return;
+            }
+        } else {
+            if down_since < 0 { down_since = time::now_ms(); }
+            down_msg = last;
+        }
+    }
+    touch(w.hb);
+    say([f"wake: timer {max_s}s"] + digest_take(w.dg));
+}
+
+fn main(argv: [str]) -> int {
+    if argv.len() < 2 {
+        sys::eprint("usage: await-wake <name> <port> [max_seconds=900]");
+        return 2;
+    }
+    let name = argv[0];
+    let port = argv[1].to_int() ?? 0;
+    let max_s = if argv.len() > 2 { argv[2].to_int() ?? 900 } else { 900 };
+    let sd = soc_dir() + "/" + name + "/self";
+    mkdirs(sd);
+    let w = Waiter {
+        port,
+        hb = sd + "/heartbeat",
+        lw = sd + "/last-wake",
+        dg = sd + "/digest",
+        url = f"http://127.0.0.1:{port}/agent/watch",
+    };
+    wait(w, max_s);
+    // Every exit records when this waiter woke, so the next one knows which
+    // notes its resident has already had a chance to read.
+    fs::write(w.lw, f"{(time::now_ms() div 1000) * 1000}\n") absolve |_why| {};
+    0
+}
+
+sys::exit(main(sys::args()));

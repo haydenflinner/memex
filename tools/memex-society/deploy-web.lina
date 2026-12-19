@@ -1,0 +1,462 @@
+/// tools/memex-society/deploy-web.lina — a frozen web bundle for the browser
+/// bodies (🧊/frozen-bodies piece 3).
+///
+/// Subsumes `bots/society/deploy_web.py` and `deploy-web.sh`.
+///
+/// The browser bodies (moose :4411, georgie :4412) loaded the app from the
+/// vite dev server, so every `host/web` edit, config change or vite restart
+/// reloaded them mid-beat. Now each loads a `vite build` frozen in
+/// `bots/society/web-<sha>/`. A built bundle has no HMR client, so nothing
+/// the dev server does reaches the tab until someone rolls a new bundle.
+///
+/// Same origin, on purpose. A body's person keys and held pages live in
+/// the storage of `http://localhost:5173`. A bundle served on another port
+/// is another origin, and the body wakes with no identity (moose did, on
+/// :5174, 2026-11-20 15:24Z). So the dev server serves the bundle itself:
+/// its `frozen-bodies` middleware (host/web/vite.config.ts) answers `/` and
+/// `/assets/*` from the bundle named by a `lit_frozen` cookie, which
+/// `?frozen=web-<sha>` sets and `?frozen=off` clears. The cookie lives in
+/// the body's Chrome profile, so a watchdog relaunch stays frozen.
+///
+/// usage:
+///   tools/memex society-deploy-web build [--at REV]
+///         vite build of HEAD (or REV), from a clean tree, into
+///         bots/society/web-<sha>/. Pick REV when HEAD's JS needs a wasm
+///         binding the built pkg does not have yet
+///   tools/memex society-deploy-web roll <moose|georgie|all> [--bundle web-<sha>] [--dry-run] [--by WHO] [--urgent "<reason>"]
+///         restart the body's Chrome on the bundle (default: the newest), one
+///         body at a time; wait for its bridge and for own:true with its
+///         handle; log to links.jsonl
+///   tools/memex society-deploy-web unfreeze <moose|georgie|all>
+///         put the body back on the live dev app
+///   tools/memex society-deploy-web status
+///         bundles, and each body's tab and bridge
+///   tools/memex society-deploy-web prune [--keep N]
+///         delete bundles no body uses, keeping the newest N (default 2) for
+///         a rollback; each bundle is ~300MB
+///
+/// The bundle is a development-mode build (NODE_ENV=development): a
+/// production build pins the agent bridge to :4311 (agent.ts), and the
+/// bodies dial :4411/:4412. It is built with LIT_CSP=0, because the
+/// production CSP's connect-src lists neither the body's bridge nor the
+/// plain-http devnet relay.
+
+use "./society";
+use "./deploy";
+use "./onechrome";
+use std::fs;
+use std::parse::Value;
+use std::process;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+const USAGE: str = "usage: deploy-web build [--at REV] | roll <moose|georgie|all> [--bundle web-<sha>] [--dry-run] [--by WHO] [--urgent \"<reason>\"] | unfreeze <moose|georgie|all> | status | prune [--keep N]";
+
+const APP: str = "http://localhost:5173";
+const WEB_BODIES: [str] = ["moose", "georgie"];
+fn body_port(name: str) -> int { if name == "moose" { 4411 } else { 4412 } }
+
+/// Edits under these change the bundle.
+const WEB_SRC: [str] = ["host/web/src", "host/web/index.html", "host/web/vite.config.ts", "host/web/package.json", "host/web/public"];
+
+/// Build artifacts git does not track, which the build reads: the wasm
+/// packages and node_modules. They are linked into the build tree as they
+/// are in the checkout (build them fresh first).
+const ARTIFACTS: [str] = ["host/web/node_modules", "host/wasm/pkg", "host/wasm/pkg-lite", "host/net/pkg",
+    "host/seal-wasm/pkg", "host/typeset-wasm/pkg", "host/nu/pkg", "host/py/pkg", "host/cppwasm/pkg",
+    "host/racer/pkg", "host/voice/pkg"];
+
+const CHROME_FLAGS: [str] = ["--no-first-run", "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"];
+
+fn die(msg: str) {
+    sys::eprint(msg);
+    sys::exit(1);
+}
+
+fn build_tree_dir() -> str { soc_dir() + "/.webbuild" }
+
+fn run_code(cmd: str, args: [str]) -> (int, str) {
+    let o = process::output(cmd, args) absolve |e| process::Output { code: -1, stdout: "", stderr: f"{e}" };
+    (o.code, o.stderr.trim())
+}
+
+/// A clean checkout of `sha` to build from: the working tree holds other
+/// agents' uncommitted edits, and a frozen bundle must be a commit.
+/// Submodules and build artifacts are symlinks to the checkout's own.
+fn build_tree(sha: str) -> str {
+    let repo = repo_root();
+    let bt = build_tree_dir();
+    let (code, err) = if fs::exists(bt + "/.git") {
+        run_code("git", ["-C", bt, "checkout", "-q", "--detach", "-f", sha])
+    } else {
+        sh("git", ["-C", repo, "worktree", "prune"]);
+        run_code("git", ["-C", repo, "worktree", "add", "-q", "--detach", "-f", bt, sha])
+    };
+    if code != 0 { die(f"deploy-web: could not check out {sha} in {bt}: {err}"); }
+    let subs: [str] = [];
+    for l in sh("git", ["-C", repo, "submodule", "status"]).split("\n") {
+        let f = l.trim().split(" ").filter(|w| w != "");
+        if f.len() >= 2 { subs.push(f[1]); }
+    }
+    for r in subs + ARTIFACTS {
+        let src = repo + "/" + r;
+        let dst = bt + "/" + r;
+        if !fs::exists(src) || is_link(dst) { continue; }
+        if fs::is_dir(dst) {
+            if (fs::list_dir(dst) absolve |_| []).len() > 0 { continue; }   // a real directory with content
+            fs::remove_dir(dst) absolve |_why| {};
+        }
+        mkdirs(dirname(dst));
+        sh("ln", ["-s", src, dst]);
+    }
+    bt
+}
+
+fn is_link(path: str) -> bool { run_code("test", ["-L", path]).0 == 0 }
+
+fn cmd_build(rev: str) {
+    let repo = repo_root();
+    let sha = sh("git", ["-C", repo, "rev-parse", "--short=8", rev]).trim();
+    if sha == "" { die(f"deploy-web: {rev} is not a revision"); }
+    let dirty = sh("git", ["-C", repo, "status", "--porcelain", "--"] + WEB_SRC).trim();
+    if dirty != "" {
+        print(f"deploy-web: the checkout has uncommitted web edits; they are NOT in the bundle (it builds {sha} from a clean tree):\n{dirty}");
+    }
+    let out = soc_dir() + "/web-" + sha;
+    let tree = build_tree(sha);
+    // NODE_ENV=development: the bodies keep the dev-mode app they had under
+    // the dev server. A production build pins the agent bridge to :4311.
+    let env: {str} = dict::new();
+    for (k, v) in sys::envs() { env[k] = v; }
+    env["LIT_CSP"] = "0";
+    env["NODE_ENV"] = "development";
+    let code = 0;
+    for attempt in 0..3 {
+        code = process::run_attached(repo + "/tools/build-lock", ["npx", "vite", "build", "--outDir", out, "--emptyOutDir"],
+            SpawnOpts::new().cwd(tree + "/host/web").env(env)) absolve |_e| -1;
+        // 124 = the 5-minute hold stopped the build; vite keeps no progress,
+        // but a marginal run fits a fresh hold.
+        if code != 124 { break; }
+        print(f"deploy-web: build stopped at the hold limit, retrying ({attempt + 1}/3)");
+    }
+    if code != 0 || !fs::exists(out + "/index.html") {
+        die(f"deploy-web: build failed ({code}); {basename(out)} is not usable");
+    }
+    let r = repo + "/";
+    print(if out.starts_with(r) { out.slice(r.len(), out.len()) } else { out });
+}
+
+/// Built bundles, oldest first by mtime.
+fn bundles() -> [str] {
+    let found: [(str, int)] = [];
+    for f in fs::list_dir(soc_dir()) absolve |_| [] {
+        let n = basename(f);
+        let d = soc_dir() + "/" + n;
+        if n.starts_with("web-") && fs::is_dir(d) && fs::exists(d + "/index.html") {
+            found.push((n, mtime_ms(d) ?? 0));
+        }
+    }
+    found.sorted_by(|p| p.1).map(|p| p.0)
+}
+
+/// (pid, argv) of the body's main Chrome process (its own profile dir).
+/// The Chrome path holds spaces, so it reads back as the word `CHROME`.
+fn chrome_main(name: str) -> (int, [str]) {
+    let prof = f"--user-data-dir={soc_dir()}/{name}/chrome";
+    for line in sh("ps", ["-axo", "pid=,command="]).split("\n") {
+        let t = line.trim();
+        let sp = t.split(" ");
+        let cmd = t.slice(sp[0].len(), t.len()).trim();
+        if cmd.contains(prof) && !cmd.contains("--type=") && cmd.starts_with(CHROME) {
+            return (sp[0].to_int() ?? 0, shlex_split("CHROME" + cmd.slice(CHROME.len(), cmd.len())));
+        }
+    }
+    (0, [])
+}
+
+/// Write the bundle a onechrome body pins on every relaunch.
+fn pin_marker(name: str, frozen: str) {
+    let m = marker(name);
+    if is_null(m) { return; }
+    fs::write(soc_dir() + "/" + name + "/onechrome", py_dumps(with(m, "frozen", vs(frozen))) + "\n") absolve |_why| {};
+}
+
+/// pid of the shared Chrome's browser process, or 0.
+fn shared_main(profile: str) -> int {
+    for line in sh("ps", ["-axo", "pid=,command="]).split("\n") {
+        if line.contains(profile) && !line.contains("--type=") && line.contains(CHROME) {
+            return line.trim().split(" ")[0].to_int() ?? 0;
+        }
+    }
+    0
+}
+
+/// The tab URL a marked body opens on its marker's pin.
+fn marked_url(name: str) -> str {
+    let m = marker(name);
+    let url = f"http://{m.get("host").str_or("")}/?agent={body_port(name)}&desk";
+    let f = m.get("frozen").str_or("");
+    if f != "" { url + f"&frozen={f}" } else { url }
+}
+
+/// Is the body's bridge answering as itself (own:true with its handle)?
+fn is_self(name: str, st: Value) -> bool {
+    let handles = (st.get("handles").as_array() ?? []).map(|x| x.str_or(""));
+    truthy(st.get("own")) && handles.contains(f"@{name}")
+}
+
+/// Wait until the body answers own:true with its handle. A fresh tab answers
+/// person:null until its stored identity loads, so ask again for a while.
+fn verify_self(name: str, timeout_s: int) -> (Value, bool) {
+    let t0 = time::now_ms();
+    let st = empty();
+    while time::now_ms() - t0 < timeout_s * 1000 {
+        st = issue(body_port(name), "self", obj({"op": vs("status")}), "", 60000).get("result");
+        if is_self(name, st) { return (st, true); }
+        time::sleep_ms(3000);
+    }
+    (st, false)
+}
+
+/// Wait for a fresh bridge session; returns the last health.
+fn wait_connected(name: str, before: Value, timeout_s: int) -> Value {
+    let t0 = time::now_ms();
+    let h = empty();
+    while time::now_ms() - t0 < timeout_s * 1000 {
+        time::sleep_ms(2000);
+        h = health(body_port(name));
+        if truthy(h.get("connected")) && dumps(h.get("session")) != dumps(before) { break; }
+    }
+    h
+}
+
+fn etime(pid: int) -> Value {
+    if pid == 0 { Value::Null } else { vs(sh("ps", ["-o", "etime=", "-p", f"{pid}"]).trim()) }
+}
+
+fn launch_chrome(argv: [str]) -> ()! {
+    start_detached([CHROME] + argv, soc_dir(), null)?;
+    return;
+}
+
+fn deploy_row(name: str, ok: bool, by: str, build: str, lived: Value, t0: int, h: Value, st: Value, url: str) -> Value {
+    obj({"t": vs(now_iso()), "body": vs(name), "why": vs(if ok { "deploy" } else { "deploy-failed" }), "by": vs(by),
+        "build": vs(build), "chrome_lived": lived, "connected_s": vf(round1((time::now_ms() - t0).to_float() / 1000.0)),
+        "session": h.get("session"), "own": st.get("own"), "url": vs(url)})
+}
+
+fn report_roll(name: str, ok: bool, h: Value, st: Value, t0: int, shared: bool) {
+    let secs = ((time::now_ms() - t0).to_float() / 1000.0);
+    if ok {
+        print(f"{name}: itself again (own:true, @{name}), session {py_str(h.get("session"))} in {secs:.0}s");
+    } else {
+        let what = if shared { "NOT itself after shared restart" } else { "NOT itself after restart" };
+        print(f"{name}: {what}: health {dumps(h)}, self {dumps(st)}");
+    }
+}
+
+/// Restart the one shared Chrome; every marked body's tab reopens on its
+/// marker's pin. The bodies share one process, so a roll of any one of
+/// them restarts all of them.
+fn restart_shared(by: str, build: str) -> bool {
+    let marked = WEB_BODIES.filter(|n| !is_null(marker(n)));
+    if marked.len() == 0 { return true; }
+    let profile = marker(marked[0]).get("profile").str_or("");
+    let pid = shared_main(profile);
+    let before: {Value} = dict::new();
+    for n in marked { before[n] = health(body_port(n)).get("session"); }
+    let lived = etime(pid);
+    if pid != 0 { term_and_wait(pid, 80); }
+    let urls = marked.map(|n| marked_url(n));
+    launch_chrome([f"--user-data-dir={profile}"] + CHROME_FLAGS + urls) absolve |e| sys::eprint(f"deploy-web: {e}");
+    let t0 = time::now_ms();
+    let all_ok = true;
+    for i in 0..marked.len() {
+        let n = marked[i];
+        let b = before[n] ?? Value::Null;
+        let h = wait_connected(n, b, 180);
+        let st = empty();
+        let ok = false;
+        if truthy(h.get("connected")) && dumps(h.get("session")) != dumps(b) {
+            let (s2, ok2) = verify_self(n, 150);
+            st = s2;
+            ok = ok2;
+        }
+        log_link(deploy_row(n, ok, by, build, lived, t0, h, st, urls[i]));
+        report_roll(n, ok, h, st, t0, true);
+        all_ok = all_ok && ok;
+    }
+    all_ok
+}
+
+/// Restart the body's own-profile Chrome on `url`; true when the body is itself again.
+fn restart_tab(name: str, url: str, by: str, build: str) -> bool {
+    let port = body_port(name);
+    let (pid, argv) = chrome_main(name);
+    let kept = argv.slice(if argv.len() > 0 { 1 } else { 0 }, argv.len()).filter(|a| !a.starts_with("http"));
+    let flags = if kept.len() > 0 { kept } else { [f"--user-data-dir={soc_dir()}/{name}/chrome"] + CHROME_FLAGS };
+    let before = health(port).get("session");
+    let lived = etime(pid);
+    if pid != 0 { term_and_wait(pid, 80); }
+    launch_chrome(flags + [url]) absolve |e| sys::eprint(f"deploy-web: {e}");
+    let t0 = time::now_ms();
+    let h = wait_connected(name, before, 180);
+    let st = empty();
+    let ok = false;
+    if truthy(h.get("connected")) && dumps(h.get("session")) != dumps(before) {
+        let (s2, ok2) = verify_self(name, 150);
+        st = s2;
+        ok = ok2;
+    }
+    log_link(deploy_row(name, ok, by, build, lived, t0, h, st, url));
+    report_roll(name, ok, h, st, t0, false);
+    ok
+}
+
+fn targets(target: str) -> [str] {
+    let names = if target == "all" { WEB_BODIES } else { [target] };
+    for n in names {
+        if !WEB_BODIES.contains(n) { die(f"deploy-web: unknown browser body {py_repr(n)}"); }
+    }
+    names
+}
+
+fn cmd_roll(target: str, bundle_arg: str?, dry: bool, by: str) {
+    let all = bundles();
+    let bundle = match bundle_arg {
+        null => if all.len() > 0 { all[all.len() - 1] } else { "" },
+        b => basename(b!),
+    };
+    if bundle == "" { die("deploy-web: no bundle; run `deploy-web build`"); }
+    if !fs::exists(soc_dir() + "/" + bundle + "/index.html") { die(f"deploy-web: no bundle {bundle}"); }
+    let names = targets(target);
+    let shared = names.filter(|n| !is_null(marker(n)));
+    for name in shared {
+        // 🧊/one-chrome: the pin lives in the marker, not the cookie — a
+        // watchdog relaunch re-reads it. Roll = repin, then one shared restart.
+        print(f"{name}: {if dry { "would repin" } else { "repinning" }} marker to {bundle}");
+        if !dry { pin_marker(name, bundle); }
+    }
+    if shared.len() > 0 {
+        print(f"{shared.join("+")}: {if dry { "would restart" } else { "restarting" }} the shared Chrome");
+        if !dry && !restart_shared(by, bundle) { sys::exit(1); }
+    }
+    for name in names.filter(|n| !shared.contains(n)) {
+        let url = f"{APP}/?agent={body_port(name)}&desk&frozen={bundle}";
+        print(f"{name}: {if dry { "would restart" } else { "restarting" }} Chrome on {url}");
+        if dry { continue; }
+        if !restart_tab(name, url, by, bundle) {
+            print(f"{name}: putting it back on the live dev app");
+            restart_tab(name, f"{APP}/?agent={body_port(name)}&desk&frozen=off", by, "dev");
+            sys::exit(1);
+        }
+    }
+}
+
+fn cmd_unfreeze(target: str, by: str) {
+    let names = targets(target);
+    let shared = names.filter(|n| !is_null(marker(n)));
+    // "off", not null: the marker feeds `&frozen=` into the relaunch URL,
+    // and the cookie needs the explicit clear, not an absent param.
+    for name in shared { pin_marker(name, "off"); }
+    if shared.len() > 0 { restart_shared(by, "dev"); }
+    for name in names.filter(|n| !shared.contains(n)) {
+        restart_tab(name, f"{APP}/?agent={body_port(name)}&desk&frozen=off", by, "dev");
+    }
+}
+
+/// Bundles some body runs or pins.
+fn in_use() -> [str] {
+    let used: [str] = [];
+    for name in WEB_BODIES {
+        let (_pid, argv) = chrome_main(name);
+        for a in argv {
+            let f = frozen_in(a);
+            if f != null { used.push(f!); }
+        }
+        let m = marker(name);
+        let pinned = m.get("frozen").str_or("");
+        if pinned != "" { used.push(pinned); }
+        // marked bodies' tabs ride the shared Chrome: its argv pins too
+        if !is_null(m) {
+            let pid = shared_main(m.get("profile").str_or(""));
+            if pid != 0 {
+                for a in shlex_split(sh("ps", ["-p", f"{pid}", "-o", "command="]).trim()) {
+                    let f = frozen_in(a);
+                    if f != null { used.push(f!); }
+                }
+            }
+        }
+    }
+    used
+}
+
+fn cmd_prune(keep: int) {
+    let all = bundles();
+    let used = in_use();
+    let newest = if keep > 0 && all.len() > 0 { all.slice(if all.len() > keep { all.len() - keep } else { 0 }, all.len()) } else { [] };
+    let gone = 0;
+    for d in all {
+        if used.contains(d) || newest.contains(d) {
+            print(f"keep {d}" + (if used.contains(d) { " (in use)" } else { " (newest)" }));
+            continue;
+        }
+        sh("rm", ["-rf", soc_dir() + "/" + d]);
+        gone += 1;
+        print(f"deleted {d}");
+    }
+    print(f"{gone} bundle(s) deleted");
+}
+
+fn cmd_status() {
+    let b = bundles();
+    print("bundles: " + (if b.len() > 0 { b.join(", ") } else { "none" }));
+    for name in WEB_BODIES {
+        let port = body_port(name);
+        let (pid, argv) = chrome_main(name);
+        let urls = argv.filter(|a| a.starts_with("http"));
+        let url = if urls.len() > 0 { urls[0] } else { "-" };
+        let h = health(port);
+        let pid_s = if pid == 0 { "None" } else { f"{pid}" };
+        let conn = if is_null(h.get("connected")) { "None" } else { py_str(h.get("connected")) };
+        print(f"{name:8} :{port} chrome {pid_s} launched on {url} connected:{conn} session {py_str(h.get("session"))}");
+    }
+}
+
+fn main(argv: [str]) -> int {
+    if argv.len() == 0 { die(USAGE); }
+    let verb = argv[0];
+    let a = argv_of(argv.slice(1, argv.len()));
+    let by = a.opt("--by", sys::env("DEPLOY_BY") ?? "deploy-web")!;
+    let bundle = a.opt("--bundle", null);
+    let dry = a.flag("--dry-run");
+    if verb == "build" {
+        cmd_build(a.opt("--at", "HEAD")!);
+    } else if verb == "roll" && a.rest.len() > 0 {
+        // One deploy roll an hour across thins and browser bodies
+        // (Hayden, 2026-11-21); see deploy.lina's DEPLOY_GAP_S.
+        let urgent = a.opt("--urgent", null);
+        if urgent == null && !dry {
+            let held = hold_message(last_deploy_roll(), "deploy-web", false);
+            if held != null { die(held!); }
+        }
+        if urgent != null {
+            let u = urgent!;
+            by = f"{by} (urgent: {u.slice(0, if u.len() < 120 { u.len() } else { 120 })})";
+        }
+        cmd_roll(a.rest[0], bundle, dry, by);
+    } else if verb == "unfreeze" && a.rest.len() > 0 {
+        cmd_unfreeze(a.rest[0], by);
+    } else if verb == "status" {
+        cmd_status();
+    } else if verb == "prune" {
+        cmd_prune((a.opt("--keep", "2")!).to_int() ?? 2);
+    } else {
+        die(USAGE);
+    }
+    0
+}
+
+sys::exit(main(sys::args()));

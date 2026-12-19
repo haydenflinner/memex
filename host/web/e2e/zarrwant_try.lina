@@ -1,0 +1,228 @@
+/// zarr-want e2e. A zarr card's pulled bytes serve a live peer through
+/// the `want` frame, and sharded-array range reads name fragments in
+/// the card manifest, all in real browsers. r[verify blob.want]
+/// r[verify zarr.range]
+///
+///   A pulls a sharding_indexed v3 array off a fixture origin. The
+///   index rides a suffix Range, cells ride offset Ranges, and the card
+///   carries `zarr /sh/c/0/0@off+len blob:<hash> <size> <total>` lines.
+///   B joins the page over the live link; the card's `data blob:`
+///   payload is pointer media (>4KB), so B's store misses it, its
+///   `liveWant` asks the page's peers, and A's blobFor answers. B's
+///   `getblob` to the keeper never fires.
+///
+/// Needs the keeper debug build and current wasm packages; run:
+///   tools/lina run host/web/e2e/zarrwant_try.lina              (two headed windows)
+///   HEADLESS=1 tools/lina run host/web/e2e/zarrwant_try.lina   (headless)
+///
+/// The fixture origin is this script again (`-- fixture`), a child
+/// process that answers while the suite waits on the browsers. It prints
+/// `READY {"url": …}` and then one `HIT <kind> <url>` line per request.
+use "livenet";
+use "jsval_nz";
+use std::bytes;
+use std::bytes::Bytes;
+use std::http;
+use std::http::HttpRequest;
+use std::parse;
+use std::parse::Value;
+use std::sys;
+
+// ── fixture origin: a sharded v3 array over a Range-capable server ──
+// One shard covers a 640x1024 f32 array (8 inner [80,1024] chunks + a
+// u64 index at the end). The ~7MB rows JSON tops the 4KB pointer line
+// AND the 4MiB proactive liveBlob push, so B can only get the payload
+// by asking its live peer with `want`.
+const META = "{\"zarr_format\":3,\"node_type\":\"array\",\"shape\":[640,1024],\"data_type\":\"float32\","
+    + "\"chunk_grid\":{\"name\":\"regular\",\"configuration\":{\"chunk_shape\":[640,1024]}},"
+    + "\"chunk_key_encoding\":{\"name\":\"default\",\"configuration\":{\"separator\":\"/\"}},"
+    + "\"fill_value\":0,"
+    + "\"codecs\":[{\"name\":\"sharding_indexed\",\"configuration\":{\"chunk_shape\":[80,1024],"
+    + "\"codecs\":[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}}],"
+    + "\"index_codecs\":[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}}],"
+    + "\"index_location\":\"end\"}}],"
+    + "\"attributes\":{}}";
+
+const CORS = [
+    "Access-Control-Allow-Origin: *",
+    "Access-Control-Expose-Headers: content-range",
+    "Access-Control-Allow-Methods: GET, OPTIONS",
+    "Access-Control-Allow-Headers: range",
+];
+
+/// The shard: cell `ci` row `r` column `j` holds `(80 * ci + r) * 1024 + j + 1`,
+/// so the 8 cells in order are the f32 values 1..655360. Then the index:
+/// 8 × (u64 offset, u64 length). 2621440 + 128 = 2621568 bytes.
+fn shard() -> Bytes! {
+    let parts: [Bytes] = [];
+    for k in 0..(8 * 80 * 1024) { parts.push(bytes::f32_le((k + 1).to_float())); }
+    for i in 0..8 {
+        parts.push(bytes::u64_le(i * 327680));
+        parts.push(bytes::u64_le(327680));
+    }
+    bytes::join(parts)
+}
+
+/// `bytes=S-E`, `bytes=S-` or `bytes=-N` as `[s, e]` for a body of `n`
+/// bytes (js `/^bytes=(\d*)-(\d*)$/` with one side present); null otherwise.
+fn range_of(h: str, n: int) -> [int]? {
+    if !h.starts_with("bytes=") { return null; }
+    let spec = h.slice_from(6);
+    let sides = spec.split("-");
+    if sides.len() != 2 { return null; }
+    let a = sides[0];
+    let b = sides[1];
+    if a == "" && b == "" { return null; }
+    for side in [a, b] {
+        for ch in side.chars() {
+            let o = ch.ord() ?? 0;
+            if o < 48 || o > 57 { return null; }
+        }
+    }
+    let s = if a == "" { let back = n - (b.to_int() ?? 0); if back < 0 { 0 } else { back } } else { a.to_int() ?? 0 };
+    let e = if b == "" || a == "" { n - 1 } else { let hi = b.to_int() ?? 0; if hi < n - 1 { hi } else { n - 1 } };
+    [s, e]
+}
+
+fn answer(q: HttpRequest, meta: Bytes, sh: Bytes) -> ()! {
+    let url = if q.query == "" { q.path } else { q.path + "?" + q.query };
+    let range = q.headers.get("range") ?? "";
+    let kind = if q.method == "OPTIONS" { "o" } else if range != "" { "r:" + range } else { "w" };
+    print(f"HIT {kind} {url}");
+    // Suffix byte-ranges trip a CORS preflight on Chrome, a zarr host
+    // without an OPTIONS answer makes every range pull fail silently.
+    if q.method == "OPTIONS" {
+        http::reply(q, 204, "", "text/plain", CORS)?;
+        return;
+    }
+    if q.path != "/sh/zarr.json" && q.path != "/sh/c/0/0" {
+        http::reply(q, 404, "", "text/plain")?;
+        return;
+    }
+    // Each branch sends its own buffer: a `Bytes` local assigned on two
+    // paths reads back as a bad value in the VM today (see the wave report).
+    if q.path == "/sh/zarr.json" { send_buf(q, meta, range)?; } else { send_buf(q, sh, range)?; }
+    return;
+}
+
+/// Answers with `buf`, or the part a `Range` header asks for (206).
+fn send_buf(q: HttpRequest, buf: Bytes, range: str) -> ()! {
+    match range_of(range, buf.len()) {
+        null => {},
+        se => {
+            let s = se![0];
+            let e = se![1];
+            http::reply(q, 206, bytes::slice(buf, s, e + 1), "application/octet-stream", CORS + [f"Content-Range: bytes {s}-{e}/{buf.len()}"])?;
+            return;
+        },
+    }
+    http::reply(q, 200, buf, "application/octet-stream", CORS)?;
+    return;
+}
+
+/// The child: serves the fixture until it is stopped.
+fn fixture() -> ()! {
+    let meta = bytes::from_utf8(META);
+    let sh = shard()?;
+    let l = http::listen(0, "127.0.0.1")?;
+    let ready = cdp_obj();
+    ready["url"] = vstr(l.url);
+    print("READY " + js_of(Value::Object(ready)));
+    loop {
+        match http::accept(l, 500) {
+            null => {},
+            q => { answer(q!, meta, sh) absolve |e| { sys::eprint(f"[fixture] {q!.method} {q!.path}: {e}"); }; },
+        }
+    }
+}
+
+/// What `expr` evaluates to in `d`, as JSON (the error text when it throws).
+fn show(d: Drive, expr: str) -> str {
+    let v = d.eval_js(expr) absolve |x| Value::String(f"{x}");
+    js_of(v)
+}
+
+fn tail(s: str, n: int) -> str { if s.len() > n { s.slice_from(s.len() - n) } else { s } }
+
+fn hits_of(origin: Service) -> [str] {
+    origin.drain();
+    origin.log.filter(|l| l.starts_with("HIT ")).map(|l| l.slice_from(4))
+}
+
+fn run(net: Net, origin: Service, a: Drive, b: Drive, t: Checks) -> ()! {
+    let base_url = origin.field("url");
+    live_pair(net, a, b, "sharr", 120000)?; // persons, write link, live link
+
+    // A plants the zarr card and pulls (own page → the private fixture
+    // is reachable on the card's user refetch).
+    a.eval_js("(() => { const id = __lit.doc.addCard(200, 200, 760, 'data', 'sharr\\nzarr-url " + base_url + " /sh :,:\\n'); __lit.doc.dirty(); __lit.syncCards(); return id; })()")?;
+    a.eval_js("__lit.refetchData(__lit.doc.cards().find((c) => c.kind === 'data').id)")?;
+    let pulled = a.holds("/data blob:[0-9a-f]{64}/.test(__lit.doc.cards().find((c) => c.kind === 'data')?.text ?? '')", 60000);
+    if !pulled {
+        print(f"A status: {a.eval_str("__lit.status") absolve |x| f"{x}"}");
+        print(f"A card: {a.eval_str("__lit.doc.cards().find((c) => c.kind === 'data')?.text") absolve |x| f"{x}"}");
+        let errs = a.cdp.console_errors;
+        print(f"A console: {js_of(Value::Array(errs.slice(if errs.len() > 10 { errs.len() - 10 } else { 0 }, errs.len()).map(|x| Value::String(x))))}");
+        print(f"origin hits: {hits_of(origin).join(",")}");
+    }
+    let atext = a.eval_str("__lit.doc.cards().find((c) => c.kind === 'data').text")?;
+    let at = Value::String(atext);
+    t.expect("manifest names the index fragment", js_apply_ok(a, "(t) => /zarr \\/sh\\/c\\/0\\/0@\\d+\\+\\d+ blob:[0-9a-f]{64} \\d+ 2621568/.test(t)", [at]), tail(atext, 600));
+    t.expect("manifest names cell fragments", js_apply_ok(a, "(t) => (t.match(/zarr \\/sh\\/c\\/0\\/0@\\d+\\+\\d+ blob:/g) ?? []).length >= 9", [at]), tail(atext, 600));
+    let hits = hits_of(origin);
+    let only_ranges = true;
+    for h in hits {
+        if h.ends_with(" /sh/c/0/0") && !(h.starts_with("r:") || h.starts_with("o ")) { only_ranges = false; }
+    }
+    t.expect("A only range-read the shard", only_ranges, hits.join(","));
+
+    // B: the card syncs; its >4KB `data blob:` payload is a pointer
+    // blob, so B's store misses → liveWant → A's blobFor answers.
+    b.wait_for("__lit.doc.cards().some((c) => c.kind === 'data' && /data blob:[0-9a-f]{64}/.test(c.text))", 90000, "the card reaches B")?;
+    let bw0 = b.eval_js("__lit.net().wants")?;
+    let bgot = b.holds("__lit.net().wants.got >= 1", 45000);
+    if !bgot {
+        print(f"B wants: {show(b, "__lit.net().wants")} peers: {show(b, "__lit.net().peers")} liveRx: {show(b, "__lit.net().liveRx")}");
+        print(f"B roster: {show(b, "__lit.network().rosterOf(__lit.doc.id)")}");
+        print(f"B view: {show(b, "__lit.network().view(__lit.doc.id)")}");
+        print(f"A wants: {show(a, "__lit.net().wants")}");
+        print(f"B card: {show(b, "(__lit.doc.cards().find((c) => c.kind === 'data')?.text)?.slice(-200)")}");
+        let errs = b.cdp.console_errors;
+        print(f"B console: {js_of(Value::Array(errs.slice(if errs.len() > 10 { errs.len() - 10 } else { 0 }, errs.len()).map(|x| Value::String(x))))}");
+        print(f"B dataPayload: {show(b, "(async () => (await __lit.mod('datakit')).dataPayload(__lit.doc.cards().find((c) => c.kind === 'data').text))().then((p) => p?.slice(0, 100))")}");
+    }
+    let bw = b.eval_js("__lit.net().wants")?;
+    t.expect("B asked a live peer for the payload", bw.get("asked").float_or(0.0) >= 1.0 && bw.get("got").float_or(0.0) >= 1.0, js_of(bw));
+    t.expect("B never getblobbed the keeper", js_apply_ok(b, "(bw, bw0) => bw.hostGets === bw0.hostGets", [bw, bw0]), f"{js_of(bw0)} → {js_of(bw)}");
+    let aw = a.eval_js("__lit.net().wants")?;
+    t.expect("A served the want from its stores", aw.get("served").float_or(0.0) >= 1.0, js_of(aw));
+
+    // And the rows actually arrived: last row's last column is 655360.
+    // The ~7MB payload is read and tested in the page.
+    let seen = b.eval_js("(async () => { const payload = await (await __lit.mod('datakit')).dataPayload(__lit.doc.cards().find((c) => c.kind === 'data').text);"
+        + " const rows = JSON.parse(payload || '[]');"
+        + " return { ok: rows.length === 640 && rows[639]?.['1023'] === 655360, tail: payload.slice(-120) }; })()")?;
+    t.expect("B sees the pulled table", seen.get("ok").bool_or(false), seen.get("tail").str_or(""));
+    return;
+}
+
+fn main() {
+    let args = sys::args();
+    if args.len() > 0 && args[0] == "fixture" {
+        fixture() absolve |e| { sys::eprint(f"fixture: {e}"); sys::exit(1); };
+        sys::exit(0);
+    }
+    let t = Checks::new();
+    let origin = start_script(Path::here().to_string() + "/zarrwant_try.lina", "fixture", [], 60000) absolve |e| { print(f"FAIL fixture origin: {e}"); sys::exit(1); };
+    let net = start_net() absolve |e| { print(f"FAIL {e}"); origin.stop(); sys::exit(1); };
+    let opts = DriveOpts::default();
+    opts.headless = (sys::env("HEADLESS") ?? "") != "";
+    let pair = net.browsers(2, opts) absolve |e| { print(f"FAIL browser launch: {e}"); net.stop(); origin.stop(); sys::exit(1); };
+    run(net, origin, pair[0], pair[1], t) absolve |e| { t.expect("suite ran to the end", false, f"{e}"); };
+    net.stop();
+    origin.stop();
+    print(if t.ok { "PASS zarrwant" } else { "FAIL zarrwant" });
+    sys::exit(if t.ok { 0 } else { 1 });
+}
+
+main();
