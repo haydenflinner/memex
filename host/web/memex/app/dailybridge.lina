@@ -1,0 +1,487 @@
+/// Lazy host bridge for `parts/daily-note` (`dailynote` face).
+///
+/// Loaded on demand via `js_import("./dailybridge")` from `app/rendertree.lina`
+/// so eager bundle size stays unchanged and `bundlemanifest.lina` stays untouched.
+/// Mirrors active-day notes to real Loro `daily/YYYY-MM-DD` CRDT pages and
+/// executes `memex.host.v1` `panel.daily_pin` / `panel.daily_open_full` RPCs.
+
+const app: JsAny @ts(import, "./state/app.svelte") = null;
+
+fn faceViewer() -> str @ts(import, "./rendertree") { "" }
+fn faceLocalOf(_cardId: str) -> JsAny @ts(import, "./rendertree") { null }
+fn faceLocalKeep(_writes: [JsAny]) -> bool @ts(import, "./rendertree") { false }
+
+fn pad2Date(n: float) -> str @ts(private) {
+    let s = str_of(Math.floor(n));
+    return (if (s.chars().len() < 2) { "0" + s } else { s });
+}
+
+fn localDateIso(offsetDays: float = 0.0) -> str {
+    let ms = Date::now() + (offsetDays * 86400000.0);
+    let d = Date::new(ms);
+    return str_of(d.getFullYear()) + "-" + pad2Date((d.getMonth() + 1)) + "-" + pad2Date(d.getDate());
+}
+
+fn extractUncheckedLines(body: str) -> [str] @ts(private) {
+    let out: [str] = [];
+    for raw in body.split("\n") {
+        let t = raw.trim();
+        if t.starts_with("- [ ] ") {
+            out.push(t);
+        } else if t.starts_with("* [ ] ") {
+            out.push("- [ ] " + t.slice_from(6).trim());
+        } else if t.starts_with("[ ] ") {
+            out.push("- [ ] " + t.slice_from(4).trim());
+        }
+    }
+    return out;
+}
+
+fn expandDailyTpl(tpl: str, dateStr: str, carried: [str]) -> str @ts(private) {
+    let tasks = carried.join("\n");
+    return tpl.replace("{{date}}", dateStr).replace("{{tasks}}", tasks);
+}
+
+const lastSyncedDailyBodies: JsAny @ts(private) = dict::new();
+const lastHandledHostSeq: JsAny @ts(private) = dict::new();
+const mountedDailyCards: JsAny @ts(private) = js_new_typed("Set", "string");
+
+async fn loadDailyDeps() -> JsAny {
+    let __a = (await Promise.all([
+        js_import("./bakes"),
+        js_import("../page"),
+        js_import("./state/desk.svelte"),
+        js_import("./state/net.svelte"),
+        js_import("./pages"),
+        js_import("./kindfaces"),
+        js_import("../windowbridge.gen.ts"),
+    ]));
+    return {
+        bakes: js_at(__a, 0),
+        page: js_at(__a, 1),
+        desk: js_at(__a, 2).desk,
+        net: js_at(__a, 3).net,
+        pages: js_at(__a, 4),
+        kindfaces: js_at(__a, 5),
+        wb: js_at(__a, 6),
+    };
+}
+
+fn findDailyDocId(deps: JsAny, pagePath: str) -> str? @ts(private) {
+    let id = deps.bakes.pageIdFor(pagePath);
+    if id {
+        return id;
+    }
+    let found = deps.desk.pageList.find(|p: JsAny| (p.name == pagePath));
+    return (found?.id ?? null);
+}
+
+fn readDailyDocBody(doc: JsAny) -> str {
+    if (not doc) {
+        return "";
+    }
+    let parts: [str] = [];
+    for c in (doc.cards() ?? []) {
+        let t = str_of(c.text ?? "");
+        if t.trim() != "" {
+            parts.push(t);
+        }
+    }
+    return parts.join("\n\n");
+}
+
+async fn writeDailyDocBody(doc: JsAny, body: str) -> bool {
+    if (not doc) {
+        return false;
+    }
+    let cards = (doc.cards() ?? []);
+    if cards.len() > 0 {
+        let first = js_at(cards, 0);
+        let old = str_of(first.text ?? "");
+        if old == body {
+            return false;
+        }
+        doc.spliceCard(first.id, 0, old.utf16_len(), body);
+        first.text = body;
+    } else {
+        doc.addCard(40, 40, 900, "prose", body);
+    }
+    doc.dirty();
+    doc.flush();
+    return true;
+}
+
+/// Opens (or optionally creates) a real Loro CRDT `daily/YYYY-MM-DD` page doc.
+async fn ensureDailyDoc(deps: JsAny, pagePath: str, seedBody: str, createIfMissing: bool) -> JsAny? {
+    let existingId = findDailyDocId(deps, pagePath);
+    if existingId {
+        let opened = (if (existingId == app.doc?.id) { app.doc } else { (await deps.page.Doc.open(existingId).catch(|| null)) });
+        if opened {
+            return opened;
+        }
+    }
+    if (not createIfMissing) {
+        return null;
+    }
+    let id = (existingId ?? crypto.randomUUID());
+    let doc = (await deps.page.Doc.create(id));
+    doc.page.replaceSource("");
+    doc.setName(pagePath);
+    doc.addCard(40, 40, 900, "prose", seedBody);
+    doc.dirty();
+    doc.flush();
+    (await deps.page.Doc.drain());
+    if (not deps.desk.shelf.order.contains(id)) {
+        deps.desk.shelf.order.push(id);
+    }
+    deps.desk.shelf.names[id] = pagePath;
+    (await deps.page.saveShelf(deps.desk.shelf).catch(|| {}));
+    (await deps.net.session?.ensureRoster(id).catch(|| ""));
+    (await deps.page.fileHome(id, pagePath).catch(|| {}));
+    deps.pages.refreshPages();
+    return doc;
+}
+
+/// Shared CRDT append helper used by both Daily Note and Clipboard History.
+async fn appendLineToDailyDoc(pagePath: str, line: str, tpl: str, dateStr: str) -> JsAny {
+    let trimmed = line.trim();
+    if (trimmed == "") {
+        return { ok: false, error: "empty_line", page: pagePath };
+    }
+    let deps = (await loadDailyDeps());
+    let existingDoc = (await ensureDailyDoc(deps, pagePath, "", false));
+    if existingDoc {
+        let oldBody = readDailyDocBody(existingDoc);
+        let lines = oldBody.split("\n");
+        let nextBody = (if (lines.contains(trimmed)) {
+            oldBody
+        } else if (oldBody.trim() == "") {
+            trimmed
+        } else {
+            oldBody + "\n" + trimmed
+        });
+        let _ = (await writeDailyDocBody(existingDoc, nextBody));
+        (await deps.page.Doc.drain());
+        lastSyncedDailyBodies[pagePath] = nextBody;
+        return { ok: true, page: pagePath, body: nextBody };
+    }
+    let seed = expandDailyTpl(tpl, dateStr, []);
+    let nextBody = (if (seed.trim() == "") { trimmed } else { seed + "\n" + trimmed });
+    let created = (await ensureDailyDoc(deps, pagePath, nextBody, true));
+    lastSyncedDailyBodies[pagePath] = nextBody;
+    return { ok: (created != null), page: pagePath, body: nextBody };
+}
+
+fn liveDailyCard(card: JsAny) -> JsAny @ts(private) {
+    if (not app.doc) {
+        return card;
+    }
+    let cid = str_of(card?.id ?? "");
+    let found = (app.doc.cards() ?? []).find(|c: JsAny| (str_of(c.id ?? "") == cid));
+    return (found ?? card);
+}
+
+fn readDailyCardTuple(card: JsAny) -> JsAny? @ts(private) {
+    let live = liveDailyCard(card);
+    let raw = str_of(js_at(live.props ?? dict::new(), "ui.DailyDesk") ?? "");
+    if (raw == "") {
+        return null;
+    }
+    let parsed: JsAny = null;
+    ({
+        parsed = json_parse(raw);
+    }) absolve |_err| {
+        return null;
+    }
+    return parsed;
+}
+
+fn writeDailyCardProp(card: JsAny, tuple: JsAny) -> () @ts(private) {
+    if (not app.doc) {
+        return;
+    }
+    let serialized = json_stringify(tuple);
+    app.doc.setCardProp(card.id, "ui.DailyDesk", serialized);
+    if (not card.props) {
+        card.props = dict::new();
+    }
+    card.props["ui.DailyDesk"] = serialized;
+    app.doc.dirty();
+    app.doc.flush();
+}
+
+fn defaultDailyLocalObj() -> JsAny @ts(private) {
+    return {
+        viewer_id: faceViewer(),
+        local_folds: [],
+        draft: "",
+        show_source: false,
+        show_template: false,
+        host_connected: false,
+        host_bridge: "browser",
+        open_full_target: "",
+        last_status: "",
+        local_seq: 0,
+        pending_host_op: "",
+        pending_host_arg: "",
+        pending_host_seq: 0,
+    };
+}
+
+fn writeDailyLocalPatch(card: JsAny, patch: JsAny) -> bool @ts(private) {
+    let cur = js_at(faceLocalOf(card.id), "ui.DailyDesk");
+    let obj: JsAny = defaultDailyLocalObj();
+    if cur {
+        ({
+            let parsed = json_parse(str_of(cur));
+            if parsed {
+                for (k, v) in obj_entries(parsed) {
+                    obj[k] = v;
+                }
+            }
+        }) absolve |_err| {
+            obj = defaultDailyLocalObj();
+        }
+    }
+    let changed = (not cur);
+    for (k, v) in obj_entries(patch) {
+        if (js_at(obj, k) != v) {
+            obj[k] = v;
+            changed = true;
+        }
+    }
+    if changed {
+        return faceLocalKeep([{ card: card.id, key: "ui.DailyDesk", value: json_stringify(obj) }]);
+    }
+    return false;
+}
+
+fn upsertDailyPageEntry(pages: [JsAny], dateStr: str, pagePath: str, body: str, carriedFrom: str) -> [JsAny] @ts(private) {
+    let out: [JsAny] = [];
+    let replaced = false;
+    for p in pages {
+        if (p.date == dateStr) {
+            out.push({ date: dateStr, page_path: pagePath, body: body, carried_from: carriedFrom });
+            replaced = true;
+        } else {
+            out.push(p);
+        }
+    }
+    if (not replaced) {
+        out.push({ date: dateStr, page_path: pagePath, body: body, carried_from: carriedFrom });
+    }
+    return out;
+}
+
+async fn syncDailyNoteHost(card: JsAny, onMount: bool) -> () {
+    let deps = (await loadDailyDeps());
+    let mountKey = str_of(app.doc?.id ?? "") + ":" + str_of(card?.id ?? "");
+    if onMount {
+        if mountedDailyCards.has(mountKey) {
+            return;
+        }
+        mountedDailyCards.add(mountKey);
+    }
+    let bridgeKind = str_of(deps.wb.detectHostBridge());
+    let hostConnected = ((bridgeKind == "webkit") or (bridgeKind == "mock") or (bridgeKind == "android"));
+    let tuple = readDailyCardTuple(card);
+    if (not tuple) {
+        let today = localDateIso(0.0);
+        let yesterday = localDateIso(-1.0);
+        let defaultTpl = "# Daily Note · {{date}}\n## Focus\n### Tasks\n{{tasks}}\n### Notes";
+        let tplDoc = (await ensureDailyDoc(deps, "daily/template", "", false));
+        let tplBody = (if tplDoc { readDailyDocBody(tplDoc) } else { "" });
+        let useTpl = (if (tplBody.trim() != "") { tplBody } else { defaultTpl });
+        let tplSource = (if (tplBody.trim() != "") { "daily/template" } else { "default" });
+        let yDoc = (await ensureDailyDoc(deps, "daily/" + yesterday, "", false));
+        let yBody = (if yDoc { readDailyDocBody(yDoc) } else { "" });
+        let carried = (if (yBody != "") { extractUncheckedLines(yBody) } else { [] });
+        let tPath = "daily/" + today;
+        let tDoc = (await ensureDailyDoc(deps, tPath, "", false));
+        let tBody = (if tDoc { readDailyDocBody(tDoc) } else { expandDailyTpl(useTpl, today, carried) });
+        if (not tDoc) {
+            let _ = (await ensureDailyDoc(deps, tPath, tBody, true));
+        }
+        lastSyncedDailyBodies[tPath] = tBody;
+        let pages: [JsAny] = [];
+        if yDoc {
+            pages.push({ date: yesterday, page_path: "daily/" + yesterday, body: yBody, carried_from: "" });
+        }
+        pages.push({ date: today, page_path: tPath, body: tBody, carried_from: (if carried.len() > 0 { yesterday } else { "" }) });
+        let seededModel = {
+            store: {
+                today: today,
+                active_date: today,
+                viewer_id: faceViewer(),
+                template: useTpl,
+                carry_forward: true,
+                pinned: false,
+                hotkey: "Option+Shift+D",
+                show_source: false,
+                show_template: false,
+                draft: "",
+                pages: pages,
+                local_folds: [],
+                user_seq: 0,
+                local_seq: 0,
+                host_connected: hostConnected,
+                host_bridge: bridgeKind,
+                persistence_mode: "crdt",
+                template_source: tplSource,
+                pending_host_op: "",
+                pending_host_arg: "",
+                pending_host_seq: 0,
+                open_full_target: "",
+                last_status: "Synced to " + tPath + " (" + bridgeKind + ").",
+            },
+        };
+        writeDailyCardProp(card, [str_of(card.text ?? "Daily Note"), seededModel]);
+        (await deps.page.Doc.drain());
+        let _ = writeDailyLocalPatch(card, {
+            viewer_id: faceViewer(),
+            host_connected: hostConnected,
+            host_bridge: bridgeKind,
+            last_status: "Synced to " + tPath + " (" + bridgeKind + ").",
+        });
+        deps.kindfaces.redrawKindFaces();
+        return;
+    }
+
+    let model = js_at(tuple, 1);
+    let store = model?.store;
+    if (not store) {
+        return;
+    }
+    let rawLocal = js_at(faceLocalOf(card.id), "ui.DailyDesk");
+    let loc: JsAny = dict::new();
+    if rawLocal {
+        ({
+            loc = json_parse(str_of(rawLocal));
+        }) absolve |_err| {
+            loc = dict::new();
+        }
+    }
+
+    if onMount {
+        let today = localDateIso(0.0);
+        let activeDate = (if (str_of(store.active_date ?? "") != "") { str_of(store.active_date) } else { today });
+        let tPath = "daily/" + activeDate;
+        let tDoc = (await ensureDailyDoc(deps, tPath, "", false));
+        let curPages: [JsAny] = (store.pages ?? []);
+        let changedProp = false;
+        if tDoc {
+            let docBody = readDailyDocBody(tDoc);
+            let existingEntry = curPages.find(|p: JsAny| (p.date == activeDate));
+            if ((not existingEntry) or (str_of(existingEntry.body ?? "") != docBody)) {
+                curPages = upsertDailyPageEntry(curPages, activeDate, tPath, docBody, str_of(existingEntry?.carried_from ?? ""));
+                store.pages = curPages;
+                changedProp = true;
+            }
+            lastSyncedDailyBodies[tPath] = docBody;
+        }
+        store.today = today;
+        store.active_date = activeDate;
+        store.persistence_mode = "crdt";
+        store.host_connected = hostConnected;
+        store.host_bridge = bridgeKind;
+        if changedProp {
+            writeDailyCardProp(card, tuple);
+            (await deps.page.Doc.drain());
+        }
+        let status = (if hostConnected {
+            "Connected via " + bridgeKind + " · synced to " + tPath
+        } else {
+            "Browser mode · CRDT synced to " + tPath + " (desktop pin requires Memex.app)"
+        });
+        let _ = writeDailyLocalPatch(card, {
+            viewer_id: faceViewer(),
+            host_connected: hostConnected,
+            host_bridge: bridgeKind,
+            last_status: status,
+        });
+        deps.kindfaces.redrawKindFaces();
+        return;
+    }
+
+    // 1. Mirror any real active-page CRDT mutation to the `daily/YYYY-MM-DD` Doc.
+    let activeDate = str_of(store.active_date ?? "");
+    if (activeDate != "") {
+        let pagePath = "daily/" + activeDate;
+        let entry = (store.pages ?? []).find(|p: JsAny| (p.date == activeDate));
+        if entry {
+            let nextBody = str_of(entry.body ?? "");
+            if (js_at(lastSyncedDailyBodies, pagePath) != nextBody) {
+                let doc = (await ensureDailyDoc(deps, pagePath, nextBody, true));
+                if doc {
+                    let _ = (await writeDailyDocBody(doc, nextBody));
+                    app.doc?.flush();
+                    (await deps.page.Doc.drain());
+                    lastSyncedDailyBodies[pagePath] = nextBody;
+                }
+            }
+        }
+    }
+
+    // 2. Execute any queued `memex.host.v1` action once per `pending_host_seq`.
+    let op = str_of(loc.pending_host_op ?? "");
+    let arg = str_of(loc.pending_host_arg ?? "");
+    let seq = num_of(loc.pending_host_seq ?? 0);
+    let handledSeq = num_of(js_at(lastHandledHostSeq, card.id) ?? 0);
+    if ((op != "") and (seq > handledSeq)) {
+        lastHandledHostSeq[card.id] = seq;
+        if (op == "panel.daily_pin") {
+            let wantPin = (arg == "true");
+            let reply = (await deps.wb.hostBridgeCall("panel.daily_pin", { pinned: wantPin }));
+            if (reply?.ok == true) {
+                let realPin = (reply.pinned == true);
+                store.pinned = realPin;
+                store.host_connected = true;
+                store.host_bridge = bridgeKind;
+                writeDailyCardProp(card, tuple);
+                let _ = writeDailyLocalPatch(card, {
+                    host_connected: true,
+                    host_bridge: bridgeKind,
+                    pending_host_op: "",
+                    pending_host_arg: "",
+                    last_status: (if realPin { "Pinned on top (NSFloatingWindowLevel)." } else { "Unpinned (NSNormalWindowLevel)." }),
+                });
+            } else {
+                store.pinned = false;
+                writeDailyCardProp(card, tuple);
+                let _ = writeDailyLocalPatch(card, {
+                    host_connected: false,
+                    host_bridge: bridgeKind,
+                    pending_host_op: "",
+                    pending_host_arg: "",
+                    last_status: "Always-on-top pinning requires Memex.app (macOS); unavailable in browser.",
+                });
+            }
+            deps.kindfaces.redrawKindFaces();
+        } else if (op == "panel.daily_open_full") {
+            let target = (if (arg != "") { arg } else { "daily/" + localDateIso(0.0) });
+            if hostConnected {
+                let reply = (await deps.wb.hostBridgeCall("panel.daily_open_full", { page: target }));
+                let okMsg = (if (reply?.ok == true) {
+                    "Opened " + target + " in Full Memex."
+                } else {
+                    "Open in Full Memex failed: " + str_of(reply?.error ?? reply?.code ?? "unknown")
+                });
+                let _ = writeDailyLocalPatch(card, {
+                    open_full_target: target,
+                    pending_host_op: "",
+                    pending_host_arg: "",
+                    last_status: okMsg,
+                });
+                deps.kindfaces.redrawKindFaces();
+            } else {
+                let _ = writeDailyLocalPatch(card, {
+                    open_full_target: target,
+                    pending_host_op: "",
+                    pending_host_arg: "",
+                    last_status: "Browser mode: opening " + target + " in current tab.",
+                });
+                (await deps.pages.openPageNamed(target));
+            }
+        }
+    }
+}

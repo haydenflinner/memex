@@ -335,6 +335,25 @@ struct ClipA11yActionResult {
     state: ClipHistoryState,
 }
 
+/// Viewer-local state kept off the shared CRDT (`memex:facelocal:*`).
+struct ClipLocal {
+    query: str,
+    filter_kind: str,
+    selected_id: str,
+    active_tab: str,
+    status_line: str,
+    last_copy_mode: str,
+    feed_status: str,
+    feed_source: str,
+    last_poll_ms: int,
+    last_change_count: int,
+    pending_daily_page: str,
+    pending_daily_line: str,
+    pending_daily_seq: int,
+    pending_poll_seq: int,
+    local_seq: int,
+}
+
 struct ClipHistoryState {
     items: [ClipItem],
     redactions: [RedactionLogEntry],
@@ -348,7 +367,16 @@ struct ClipHistoryState {
     daily_as_todo: bool,
     status_line: str,
     last_copy_mode: str,
+    feed_status: str,   // "live" | "disconnected" | "error"
+    feed_source: str,   // "none" | "clipd" | "memex.host.v1" | "clipboard-page"
+    last_poll_ms: int,
+    last_change_count: int,
+    pending_daily_page: str,
+    pending_daily_line: str,
+    pending_daily_seq: int,
+    pending_poll_seq: int,
     user_seq: int,
+    local_seq: int,
     last_input_ms: int,
     now_ms: int,
     next_seq: int,
@@ -1444,7 +1472,350 @@ fn append_clip_to_daily_note(st: ClipHistoryState, clip_id: str, as_todo: bool) 
     (next_st, ok_res)
 }
 
-// ================================================================ 6. State Mutations & Default Seed
+// ================================================================ 5b. Live clipd / NSPasteboard Feed Ingestion
+
+fn clip_find_char_at(cs: [str], start: int, target: str) -> int {
+    let i = start;
+    while i < cs.len() {
+        if (cs.get(i) ?? "") == target {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn clip_starts_at(cs: [str], start: int, pat: [str]) -> bool @scans {
+    if start + pat.len() > cs.len() {
+        return false;
+    }
+    let i = 0;
+    while i < pat.len() {
+        if (cs.get(start + i) ?? "") != (pat.get(i) ?? "") {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn clip_find_json_key_pos(line: str, key: str) -> int {
+    let needle = "\"" + key + "\"";
+    let cs = line.chars();
+    let pat = needle.chars();
+    let i = 0;
+    while i + pat.len() < cs.len() {
+        if clip_starts_at(cs, i, pat) {
+            let j = i + pat.len();
+            while j < cs.len() and clip_is_ws(cs.get(j) ?? "") {
+                j = j + 1;
+            }
+            if (cs.get(j) ?? "") == ":" {
+                j = j + 1;
+                while j < cs.len() and clip_is_ws(cs.get(j) ?? "") {
+                    j = j + 1;
+                }
+                return j;
+            }
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn clip_read_json_string(cs: [str], start: int) -> (str, int) @scans {
+    if (cs.get(start) ?? "") != "\"" {
+        return ("", start);
+    }
+    let out: [str] = [];
+    let i = start + 1;
+    while i < cs.len() {
+        let ch = cs.get(i) ?? "";
+        if ch == "\\" and i + 1 < cs.len() {
+            let esc = cs.get(i + 1) ?? "";
+            if esc == "n" { out.push("\n"); }
+            else if esc == "r" { out.push("\r"); }
+            else if esc == "t" { out.push("\t"); }
+            else if esc == "\"" { out.push("\""); }
+            else if esc == "\\" { out.push("\\"); }
+            else if esc == "/" { out.push("/"); }
+            else { out.push(esc); }
+            i = i + 2;
+            continue;
+        }
+        if ch == "\"" {
+            return (out.join(""), i + 1);
+        }
+        out.push(ch);
+        i = i + 1;
+    }
+    (out.join(""), cs.len())
+}
+
+fn clip_json_str(line: str, key: str) -> str {
+    let pos = clip_find_json_key_pos(line, key);
+    if pos < 0 { return ""; }
+    let cs = line.chars();
+    if (cs.get(pos) ?? "") != "\"" { return ""; }
+    clip_read_json_string(cs, pos).0
+}
+
+fn clip_json_int(line: str, key: str, fallback: int) -> int {
+    let pos = clip_find_json_key_pos(line, key);
+    if pos < 0 { return fallback; }
+    let cs = line.chars();
+    let i = pos;
+    let neg = false;
+    if (cs.get(i) ?? "") == "-" {
+        neg = true;
+        i = i + 1;
+    }
+    let acc = 0;
+    let saw = false;
+    while i < cs.len() {
+        let code = clip_code_of(cs.get(i) ?? "");
+        if not clip_is_digit(code) { break; }
+        acc = acc * 10 + (code - 48);
+        saw = true;
+        i = i + 1;
+    }
+    if not saw { return fallback; }
+    if neg { 0 - acc } else { acc }
+}
+
+fn clip_json_bool(line: str, key: str) -> bool {
+    let pos = clip_find_json_key_pos(line, key);
+    if pos < 0 { return false; }
+    let cs = line.chars();
+    clip_starts_at(cs, pos, ["t", "r", "u", "e"])
+}
+
+fn clip_json_str_array(line: str, key: str) -> [str] {
+    let pos = clip_find_json_key_pos(line, key);
+    if pos < 0 { return []; }
+    let cs = line.chars();
+    if (cs.get(pos) ?? "") != "[" { return []; }
+    let out: [str] = [];
+    let i = pos + 1;
+    while i < cs.len() {
+        while i < cs.len() and (clip_is_ws(cs.get(i) ?? "") or (cs.get(i) ?? "") == ",") {
+            i = i + 1;
+        }
+        let ch = cs.get(i) ?? "";
+        if ch == "]" { break; }
+        if ch == "\"" {
+            let pair = clip_read_json_string(cs, i);
+            out.push(pair.0);
+            i = pair.1;
+        } else {
+            i = i + 1;
+        }
+    }
+    out
+}
+
+/// Parses one live `clipd` / `clipwatch` JSONL line or `memex.host.v1` `clipboard.read` reply.
+fn parse_clipd_event_json(line: str, seq: int) -> ClipIngestInput? {
+    let trimmed = line.trim();
+    if trimmed == "" or not trimmed.starts_with("{") {
+        return null;
+    }
+    let kind_raw = clip_json_str(trimmed, "kind");
+    let concealed = clip_json_bool(trimmed, "concealed") or kind_raw == "concealed";
+    let types = clip_json_str_array(trimmed, "types");
+    if concealed and not clip_str_has(types, "org.nspasteboard.ConcealedType") {
+        types.push("org.nspasteboard.ConcealedType");
+    }
+    let text = clip_json_str(trimmed, "text");
+    let app = clip_json_str(trimmed, "app");
+    if app == "" {
+        app = clip_json_str(trimmed, "source_app");
+    }
+    if app == "" {
+        app = "unknown.app";
+    }
+    let ts_secs = clip_json_int(trimmed, "ts", 0);
+    let ocr = clip_json_str(trimmed, "ocr");
+    let mime = clip_json_str(trimmed, "mime");
+    let bytes = clip_json_int(trimmed, "bytes", 0);
+    let width = clip_json_int(trimmed, "width", 0);
+    let height = clip_json_int(trimmed, "height", 0);
+    if not concealed and kind_raw == "empty" {
+        return null;
+    }
+    let kind: str = if concealed {
+        "text"
+    } else if kind_raw == "image" {
+        "image"
+    } else if kind_raw == "code" {
+        "code"
+    } else if kind_raw == "files" {
+        "text"
+    } else if text.contains("fn ") or text.contains("struct ") or text.contains("const ") {
+        "code"
+    } else {
+        "text"
+    };
+    if not concealed and kind != "image" and text.trim() == "" {
+        return null;
+    }
+    let img: ClipImageMeta? = if kind == "image" and not concealed {
+        ClipImageMeta {
+            width = if width > 0 { width } else { 0 },
+            height = if height > 0 { height } else { 0 },
+            mime = if mime != "" { mime } else { "image/png" },
+            bytes = if bytes > 0 { bytes } else { 0 },
+            thumb_label = if width > 0 and height > 0 { f"{mime} {width}x{height}" } else { "Image clip" },
+            thumb_tone = "accent",
+            ocr_text = ocr,
+            ocr_confidence = 0,
+            has_image_blob = false,
+        }
+    } else {
+        null
+    };
+    let title = if concealed {
+        "Concealed pasteboard clip"
+    } else if kind == "image" {
+        if ocr.trim() != "" { clip_truncate_chars(clip_first_line(ocr), 48) } else { "Image clip" }
+    } else {
+        clip_truncate_chars(clip_first_line(text), 48)
+    };
+    ClipIngestInput {
+        id = f"clip-{seq}",
+        kind,
+        title,
+        text = if concealed { "" } else { text },
+        source_app = app,
+        ts_secs,
+        pasteboard_types = types,
+        tags = if concealed { ["concealed"] } else { ["live"] },
+        image = img,
+    }
+}
+
+/// Sets explicit live vs disconnected feed status on the clipboard workspace.
+fn clip_set_feed_status(st: ClipHistoryState, status: str, source: str, detail: str) -> ClipHistoryState {
+    ClipHistoryState {
+        feed_status = status,
+        feed_source = source,
+        status_line = detail,
+        ..st
+    }
+}
+
+/// Ingests one real `clipd` or `memex.host.v1` JSON line through the secret scrubber before storage.
+fn ingest_clipd_feed_line(st: ClipHistoryState, line: str, source: str) -> ClipHistoryState @scans {
+    let cc = clip_json_int(line, "change_count", -1);
+    if cc >= 0 and cc == st.last_change_count and st.items.len() > 0 {
+        return clip_set_feed_status(st, "live", source, st.status_line);
+    }
+    let parsed = parse_clipd_event_json(line, st.next_seq);
+    if parsed == null {
+        return st;
+    }
+    let raw = parsed!;
+    let next = clip_state_ingest(st, raw);
+    let next_cc = if cc >= 0 { cc } else { st.last_change_count };
+    ClipHistoryState {
+        feed_status = "live",
+        feed_source = source,
+        last_change_count = next_cc,
+        ..next
+    }
+}
+
+/// Ingests a batch of real `clipd` JSONL lines and marks the feed live.
+fn ingest_clipd_feed_jsonl(st: ClipHistoryState, jsonl: str, source: str) -> ClipHistoryState {
+    let cur = st;
+    let saw_any = false;
+    for raw_line in jsonl.split("\n") {
+        let trimmed = raw_line.trim();
+        if trimmed == "" { continue; }
+        let before_seq = cur.next_seq;
+        cur = ingest_clipd_feed_line(cur, trimmed, source);
+        if cur.next_seq > before_seq {
+            saw_any = true;
+        }
+    }
+    if saw_any {
+        cur
+    } else {
+        clip_set_feed_status(cur, "live", source, f"Connected to {source} — no new pasteboard items yet.")
+    }
+}
+
+/// Queues a real CRDT append into today's `daily/YYYY-MM-DD` page (hard-refuses scrubbed secrets).
+fn clip_queue_daily_append(st: ClipHistoryState, clip_id: str, as_todo: bool) -> (ClipHistoryState, ClipDailyAppendResult) {
+    let pair = append_clip_to_daily_note(st, clip_id, as_todo);
+    let next = pair.0;
+    let res = pair.1;
+    if not res.ok {
+        return (next, res);
+    }
+    let target_page = if st.daily_date.trim() != "" {
+        "daily/" + st.daily_date.trim()
+    } else {
+        ""
+    };
+    let queued = ClipHistoryState {
+        pending_daily_page = target_page,
+        pending_daily_line = res.line,
+        pending_daily_seq = st.pending_daily_seq + 1,
+        status_line = if target_page != "" {
+            f"Queued append to synced {target_page}: {clip_truncate_chars(res.line, 64)}"
+        } else {
+            "Daily Note date unavailable — waiting for host sync."
+        },
+        ..next
+    };
+    (queued, res)
+}
+
+/// Extracts strictly viewer-local state kept off the shared CRDT (`memex:facelocal:*`).
+fn clip_local_of(st: ClipHistoryState) -> ClipLocal {
+    ClipLocal {
+        query = st.query,
+        filter_kind = st.filter_kind,
+        selected_id = st.selected_id,
+        active_tab = st.active_tab,
+        status_line = st.status_line,
+        last_copy_mode = st.last_copy_mode,
+        feed_status = st.feed_status,
+        feed_source = st.feed_source,
+        last_poll_ms = st.last_poll_ms,
+        last_change_count = st.last_change_count,
+        pending_daily_page = st.pending_daily_page,
+        pending_daily_line = st.pending_daily_line,
+        pending_daily_seq = st.pending_daily_seq,
+        pending_poll_seq = st.pending_poll_seq,
+        local_seq = st.local_seq,
+    }
+}
+
+/// Reattaches viewer-local state without mutating shared clips, redactions, or scrubber rules.
+fn clip_with_local(st: ClipHistoryState, mine: ClipLocal) -> ClipHistoryState {
+    ClipHistoryState {
+        query = mine.query,
+        filter_kind = mine.filter_kind,
+        selected_id = mine.selected_id,
+        active_tab = mine.active_tab,
+        status_line = mine.status_line,
+        last_copy_mode = mine.last_copy_mode,
+        feed_status = mine.feed_status,
+        feed_source = mine.feed_source,
+        last_poll_ms = mine.last_poll_ms,
+        last_change_count = mine.last_change_count,
+        pending_daily_page = mine.pending_daily_page,
+        pending_daily_line = mine.pending_daily_line,
+        pending_daily_seq = mine.pending_daily_seq,
+        pending_poll_seq = mine.pending_poll_seq,
+        local_seq = mine.local_seq,
+        ..st
+    }
+}
+
+// ================================================================ 6. State Mutations & Clean Empty State
 
 fn clip_find_item(st: ClipHistoryState, clip_id: str) -> ClipItem? {
     for it in st.items {
@@ -1552,153 +1923,32 @@ fn clip_state_ingest(st: ClipHistoryState, raw: ClipIngestInput) -> ClipHistoryS
 }
 
 fn default_clip_state() -> ClipHistoryState {
-    let items: [ClipItem] = [
-        ClipItem {
-            id = "clip-1",
-            kind = "text",
-            title = "Déjà vu release checklist",
-            text = "Déjà vu release checklist: verify zero-build offline checks, run ratchet suite, and review 390x844 phone clearance.",
-            source_app = "com.apple.Notes",
-            ts_secs = 1797673800,
-            pinned = true,
-            tags = ["release", "notes"],
-            persisted = true,
-            sync_allowed = true,
-            scrub_rule_id = "",
-            scrub_reason = "",
-            image = null,
-        },
-        ClipItem {
-            id = "clip-2",
-            kind = "image",
-            title = "Architecture diagram screenshot",
-            text = "",
-            source_app = "com.apple.Preview",
-            ts_secs = 1797673500,
-            pinned = false,
-            tags = ["diagram", "ocr"],
-            persisted = true,
-            sync_allowed = true,
-            scrub_rule_id = "",
-            scrub_reason = "",
-            image = ClipImageMeta {
-                width = 1440,
-                height = 900,
-                mime = "image/png",
-                bytes = 184320,
-                thumb_label = "PNG 1440x900 · Architecture Flow",
-                thumb_tone = "accent",
-                ocr_text = "Memex Quick -> Concealed UTI Guard -> Trigram Index -> Daily Note append",
-                ocr_confidence = 97,
-                has_image_blob = true,
-            },
-        },
-        ClipItem {
-            id = "clip-3",
-            kind = "code",
-            title = "trigram-kit shortlist helper",
-            text = "fn shortlist(ix: TermIndex, q: Query) -> [int] {\n    if q.needle == \"\" { return [] }\n    ix.heads.get(slot(q.needle)) ?? []\n}",
-            source_app = "com.microsoft.VSCode",
-            ts_secs = 1797673200,
-            pinned = false,
-            tags = ["lina", "search"],
-            persisted = true,
-            sync_allowed = true,
-            scrub_rule_id = "",
-            scrub_reason = "",
-            image = null,
-        },
-        ClipItem {
-            id = "clip-4",
-            kind = "image",
-            title = "Receipt photo scan",
-            text = "",
-            source_app = "com.apple.screencaptureui",
-            ts_secs = 1797672900,
-            pinned = false,
-            tags = ["receipt", "ocr"],
-            persisted = true,
-            sync_allowed = true,
-            scrub_rule_id = "",
-            scrub_reason = "",
-            image = ClipImageMeta {
-                width = 1170,
-                height = 2532,
-                mime = "image/png",
-                bytes = 412672,
-                thumb_label = "PNG 1170x2532 · Invoice Scan",
-                thumb_tone = "warm",
-                ocr_text = "Harbor Bookshop · Total $42.50 · Invoice INV-2048 · Paid with debit",
-                ocr_confidence = 94,
-                has_image_blob = true,
-            },
-        },
-        ClipItem {
-            id = "clip-5",
-            kind = "scrubbed",
-            title = "Redacted clip",
-            text = "",
-            source_app = "com.agilebits.onepassword7",
-            ts_secs = 1797672600,
-            pinned = false,
-            tags = ["redacted"],
-            persisted = false,
-            sync_allowed = false,
-            scrub_rule_id = "uti-concealed",
-            scrub_reason = "concealed pasteboard marker (org.nspasteboard.concealedtype)",
-            image = null,
-        },
-        ClipItem {
-            id = "clip-6",
-            kind = "scrubbed",
-            title = "Redacted clip",
-            text = "",
-            source_app = "com.apple.Terminal",
-            ts_secs = 1797672300,
-            pinned = false,
-            tags = ["redacted"],
-            persisted = false,
-            sync_allowed = false,
-            scrub_rule_id = "pat-pem",
-            scrub_reason = "PEM private-key block detected",
-            image = null,
-        },
-    ];
-    let reds: [RedactionLogEntry] = [
-        RedactionLogEntry {
-            id = "red-clip-5",
-            ts_secs = 1797672600,
-            source_app = "com.agilebits.onepassword7",
-            kind = "text",
-            rule_id = "uti-concealed",
-            reason = "concealed pasteboard marker (org.nspasteboard.concealedtype)",
-        },
-        RedactionLogEntry {
-            id = "red-clip-6",
-            ts_secs = 1797672300,
-            source_app = "com.apple.Terminal",
-            kind = "text",
-            rule_id = "pat-pem",
-            reason = "PEM private-key block detected",
-        },
-    ];
     ClipHistoryState {
-        items,
-        redactions = reds,
+        items = [],
+        redactions = [],
         scrub_cfg = default_scrub_config(),
         query = "",
         filter_kind = "all",
-        selected_id = "clip-1",
+        selected_id = "",
         active_tab = "preview",
-        daily_date = "2026-12-19",
-        daily_note_md = "## Daily Note · 2026-12-19\n- [ ] Review clipboard scrubber rules before sync\n",
+        daily_date = "",
+        daily_note_md = "",
         daily_as_todo = true,
-        status_line = "Ready. 4 stored clips, 2 redacted (never persisted or synced).",
+        status_line = "Disconnected — waiting for clipd or Memex.app NSPasteboard feed. No clips recorded yet.",
         last_copy_mode = "",
+        feed_status = "disconnected",
+        feed_source = "none",
+        last_poll_ms = 0,
+        last_change_count = -1,
+        pending_daily_page = "",
+        pending_daily_line = "",
+        pending_daily_seq = 0,
+        pending_poll_seq = 0,
         user_seq = 0,
+        local_seq = 0,
         last_input_ms = 0,
         now_ms = 10000,
-        next_seq = 7,
+        next_seq = 1,
     }
 }
 
@@ -1978,6 +2228,180 @@ fn apply_clip_a11y_action(st: ClipHistoryState, act: ClipA11yAction) -> ClipA11y
 
 // ================================================================ 8. Inline Unit Checks
 
+fn clip_test_state() -> ClipHistoryState {
+    let items: [ClipItem] = [
+        ClipItem {
+            id = "clip-1",
+            kind = "text",
+            title = "Déjà vu release checklist",
+            text = "Déjà vu release checklist: verify offline checks and review phone clearance.",
+            source_app = "com.apple.Notes",
+            ts_secs = 1797673800,
+            pinned = true,
+            tags = ["release", "notes"],
+            persisted = true,
+            sync_allowed = true,
+            scrub_rule_id = "",
+            scrub_reason = "",
+            image = null,
+        },
+        ClipItem {
+            id = "clip-2",
+            kind = "image",
+            title = "Architecture diagram screenshot",
+            text = "",
+            source_app = "com.apple.Preview",
+            ts_secs = 1797673500,
+            pinned = false,
+            tags = ["diagram", "ocr"],
+            persisted = true,
+            sync_allowed = true,
+            scrub_rule_id = "",
+            scrub_reason = "",
+            image = ClipImageMeta {
+                width = 1440,
+                height = 900,
+                mime = "image/png",
+                bytes = 184320,
+                thumb_label = "PNG 1440x900 · Architecture Flow",
+                thumb_tone = "accent",
+                ocr_text = "Memex Quick -> Concealed UTI Guard -> Trigram Index -> Daily Note append",
+                ocr_confidence = 97,
+                has_image_blob = true,
+            },
+        },
+        ClipItem {
+            id = "clip-3",
+            kind = "code",
+            title = "trigram-kit shortlist helper",
+            text = "fn shortlist(ix: TermIndex, q: Query) -> [int] {\n    if q.needle == \"\" { return [] }\n    ix.heads.get(slot(q.needle)) ?? []\n}",
+            source_app = "com.microsoft.VSCode",
+            ts_secs = 1797673200,
+            pinned = false,
+            tags = ["lina", "search"],
+            persisted = true,
+            sync_allowed = true,
+            scrub_rule_id = "",
+            scrub_reason = "",
+            image = null,
+        },
+        ClipItem {
+            id = "clip-4",
+            kind = "image",
+            title = "Receipt photo scan",
+            text = "",
+            source_app = "com.apple.screencaptureui",
+            ts_secs = 1797672900,
+            pinned = false,
+            tags = ["receipt", "ocr"],
+            persisted = true,
+            sync_allowed = true,
+            scrub_rule_id = "",
+            scrub_reason = "",
+            image = ClipImageMeta {
+                width = 1170,
+                height = 2532,
+                mime = "image/png",
+                bytes = 412672,
+                thumb_label = "PNG 1170x2532 · Invoice Scan",
+                thumb_tone = "warm",
+                ocr_text = "Harbor Bookshop · Total $42.50 · Invoice INV-2048 · Paid with debit",
+                ocr_confidence = 94,
+                has_image_blob = true,
+            },
+        },
+        ClipItem {
+            id = "clip-5",
+            kind = "scrubbed",
+            title = "Redacted clip",
+            text = "",
+            source_app = "com.agilebits.onepassword7",
+            ts_secs = 1797672600,
+            pinned = false,
+            tags = ["redacted"],
+            persisted = false,
+            sync_allowed = false,
+            scrub_rule_id = "uti-concealed",
+            scrub_reason = "concealed pasteboard marker (org.nspasteboard.concealedtype)",
+            image = null,
+        },
+        ClipItem {
+            id = "clip-6",
+            kind = "scrubbed",
+            title = "Redacted clip",
+            text = "",
+            source_app = "com.apple.Terminal",
+            ts_secs = 1797672300,
+            pinned = false,
+            tags = ["redacted"],
+            persisted = false,
+            sync_allowed = false,
+            scrub_rule_id = "pat-pem",
+            scrub_reason = "PEM private-key block detected",
+            image = null,
+        },
+    ];
+    let reds: [RedactionLogEntry] = [
+        RedactionLogEntry {
+            id = "red-clip-5",
+            ts_secs = 1797672600,
+            source_app = "com.agilebits.onepassword7",
+            kind = "text",
+            rule_id = "uti-concealed",
+            reason = "concealed pasteboard marker (org.nspasteboard.concealedtype)",
+        },
+        RedactionLogEntry {
+            id = "red-clip-6",
+            ts_secs = 1797672300,
+            source_app = "com.apple.Terminal",
+            kind = "text",
+            rule_id = "pat-pem",
+            reason = "PEM private-key block detected",
+        },
+    ];
+    ClipHistoryState {
+        items,
+        redactions = reds,
+        selected_id = "clip-1",
+        daily_date = "2026-12-19",
+        daily_note_md = "## Daily Note · 2026-12-19\n- [ ] Review clipboard scrubber rules before sync\n",
+        feed_status = "live",
+        feed_source = "clipd",
+        next_seq = 7,
+        ..default_clip_state()
+    }
+}
+
+// 0. Production default state starts cleanly disconnected with zero fake sample clips
+check {
+    let st = default_clip_state();
+    st.items.len() == 0
+        and st.redactions.len() == 0
+        and st.feed_status == "disconnected"
+        and st.feed_source == "none"
+}
+
+// 0b. Live clipd JSONL feed ingestion parses real events, scrubs secrets, and queues daily append
+check {
+    let base = ClipHistoryState { daily_date = "2026-12-19", ..default_clip_state() };
+    let syn_pw = ["pw", "-", "never", "-", "stored"].join("");
+    let ok_line = "{\"ts\":1797674010,\"kind\":\"text\",\"app\":\"com.apple.Notes\",\"types\":[\"public.utf8-plain-text\"],\"text\":\"Follow up on design notes\"}";
+    let bad_line = "{\"ts\":1797674011,\"kind\":\"concealed\",\"app\":\"com.agilebits.onepassword7\",\"types\":[\"org.nspasteboard.ConcealedType\"],\"text\":\"" + syn_pw + "\"}";
+    let st1 = ingest_clipd_feed_jsonl(base, ok_line + "\n" + bad_line, "clipd");
+    let queued = clip_queue_daily_append(st1, "clip-1", true);
+    let refused = clip_queue_daily_append(queued.0, "clip-2", true);
+    st1.feed_status == "live"
+        and st1.items.len() == 2
+        and st1.redactions.len() == 1
+        and st1.items[0].text == ""
+        and not st1.items[0].persisted
+        and queued.1.ok
+        and queued.0.pending_daily_page == "daily/2026-12-19"
+        and queued.0.pending_daily_line.contains("Follow up on design notes")
+        and not refused.1.ok
+        and refused.1.error == "scrubbed_secret_refused"
+}
+
 // 1. macOS concealed / transient / auto-generated / 1Password pasteboard markers
 // r[verify clipboard.scrubber]
 check {
@@ -2087,7 +2511,7 @@ check {
 // 5. Trigram search: exact, accent-folded, OCR text, source app, fuzzy typo, and kind filter
 // r[verify clipboard.search]
 check {
-    let st = default_clip_state();
+    let st = clip_test_state();
     let r_deja = clip_search(st.items, "deja", "all");
     let r_ocr = clip_search(st.items, "inv-2048", "image");
     let r_app = clip_search(st.items, "vscode", "all");
@@ -2103,7 +2527,7 @@ check {
 // 6. Image OCR copy vs copy image & scrubbed copy refusal
 // r[verify clipboard.ocr-preview]
 check {
-    let st = default_clip_state();
+    let st = clip_test_state();
     let img_it = clip_find_item(st, "clip-2")!;
     let scrub_it = clip_find_item(st, "clip-5")!;
     let cp_txt = clip_copy_text(img_it);
@@ -2119,7 +2543,7 @@ check {
 // 7. One-keystroke Append to Today Daily Note (never appends scrubbed secrets)
 // r[verify clipboard.daily-append]
 check {
-    let st = default_clip_state();
+    let st = clip_test_state();
     let p_ok = append_clip_to_daily_note(st, "clip-2", true);
     let p_note = append_clip_to_daily_note(p_ok.0, "clip-1", false);
     let p_refused = append_clip_to_daily_note(p_note.0, "clip-5", true);
@@ -2134,7 +2558,7 @@ check {
 
 // 8. Pin, delete, scrubber toggle, and entropy threshold clamp
 check {
-    let st = default_clip_state();
+    let st = clip_test_state();
     let st1 = clip_toggle_pin(st, "clip-3");
     let st2 = clip_toggle_scrub_rule(st1, "entropy-shannon");
     let st3 = clip_set_entropy_threshold(st2, 1.5);
@@ -2148,7 +2572,7 @@ check {
 // 9. a11y-kit semantic tree & if_user_seq anti-fight guard
 // r[verify clipboard.a11y]
 check {
-    let st = default_clip_state();
+    let st = clip_test_state();
     let tree = build_clip_a11y_tree(st);
     let lines = clip_a11y_lines(tree);
     let st_human = clip_user_note(st, "pointer");

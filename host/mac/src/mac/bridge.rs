@@ -73,6 +73,18 @@ fn sync_daily_native_panel(request: &Value, reply: &Value) {
             let pinned = reply.get("pinned").and_then(Value::as_bool).unwrap_or(true);
             panel::set_slot_pinned(crate::quick_panel::DAILY_PANEL_SLOT_ID, pinned);
         }
+        "panel.daily_open_full" => {
+            if let Some(page) = reply
+                .get("page")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                let url = crate::url::page_url(&base, page);
+                let title = crate::title_for(Some(page));
+                let _ = super::show(&url, true, &title, (1., 1., 1.));
+            }
+        }
         _ => {}
     }
 }
