@@ -409,14 +409,14 @@ CFG
             python3 - "$out" <<'PY'
 import os, re, sys
 root = sys.argv[1]
-# `app` and `quick` are the only members that reach the private gpui-kit
+# `app` is the only remaining member that reaches the private gpui-kit
 # submodule (rust-handwriting/oar-ocr likewise hang off `app`), and none of
-# the wasm crates need them — drop them from members.
+# the wasm crates need it — drop it from members.
 # The rayon shims are [patch.crates-io] targets, not real members: crane's
 # buildDepsOnly stubs every workspace member's lib.rs to a dummy, which
 # left vendored crates (openmls on native) compiling against an empty
 # `rayon`. Excluding them keeps their real sources in the build.
-drop_members = {"app", "quick", "host/app", "host/quick",
+drop_members = {"app", "host/app",
                 "rayon-shim", "rayon-core-shim",
                 "host/rayon-shim", "host/rayon-core-shim"}
 def rewrite_members(line):
@@ -851,10 +851,10 @@ PY
             doCheck = false;
           });
 
-          # hostComposedSrc intentionally drops host/app and host/quick from
-          # workspace members, so the root Cargo.lock still carries their
-          # entries; pass --offline (matching hostNativeTestArtifacts and
-          # literate-keeper) instead of crane's default --locked.
+          # hostComposedSrc intentionally drops host/app from workspace
+          # members, so the root Cargo.lock still carries its entry; pass
+          # --offline (matching hostNativeTestArtifacts and literate-keeper)
+          # instead of crane's default --locked.
           mkHostCrateTest = pkg: extraTestArgs: craneLib.cargoTest (hostNativeArgs // {
             pname = "${pkg}-test";
             version = "0.1.0";

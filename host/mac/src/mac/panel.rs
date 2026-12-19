@@ -1,0 +1,247 @@
+//! Native floating `NSPanel` host for the unified `"Memex"` Option-Space
+//! quick-view window and sibling panel slots (such as floating Daily Notes).
+//!
+//! Uses only AppKit and WebKit selectors via `objc2` with zero GPUI and zero
+//! extra Cargo crates.
+
+use super::*;
+use crate::host_bridge::{WindowBounds, WindowHome};
+use crate::quick_panel::{
+    QUICK_PANEL_AUTOSAVE, QUICK_PANEL_TITLE, ScreenFrame, clamp_bounds_to_screen,
+};
+use std::collections::HashMap;
+
+// r[impl host.mac.quick-panel]
+// NSWindowStyleMask: titled | closable | resizable | utilityWindow.
+// Deliberately omits nonactivatingPanel so dictation apps find the focused text field.
+const QUICK_PANEL_STYLE: usize = 1 | 2 | 8 | (1 << 4);
+// NSWindowCollectionBehavior: canJoinAllSpaces | fullScreenAuxiliary | transient.
+const QUICK_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 8) | (1 << 3);
+// NSFloatingWindowLevel.
+const FLOATING_WINDOW_LEVEL: isize = 3;
+
+struct PanelSlotHandle {
+    panel: *mut AnyObject,
+    web: *mut AnyObject,
+    _delegate: *mut AnyObject,
+}
+
+thread_local! {
+    static PANELS: RefCell<HashMap<String, PanelSlotHandle>> = RefCell::new(HashMap::new());
+}
+
+unsafe fn current_screen_frame() -> ScreenFrame {
+    unsafe {
+        let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen];
+        if screen.is_null() {
+            return ScreenFrame::default_desktop();
+        }
+        let rect: Rect = msg_send![screen, visibleFrame];
+        ScreenFrame {
+            x: rect.origin.x,
+            y: rect.origin.y,
+            w: rect.size.w,
+            h: rect.size.h,
+        }
+    }
+}
+
+/// Read the active main display visible frame in AppKit points.
+#[allow(dead_code)]
+pub fn visible_screen_frame() -> ScreenFrame {
+    unsafe { current_screen_frame() }
+}
+
+unsafe fn apply_frame(panel: *mut AnyObject, bounds: &WindowBounds) {
+    let rect = Rect {
+        origin: Point {
+            x: bounds.x,
+            y: bounds.y,
+        },
+        size: Size {
+            w: bounds.w,
+            h: bounds.h,
+        },
+    };
+    unsafe {
+        let _: () = msg_send![panel, setFrame: rect, display: true];
+    }
+}
+
+unsafe fn activate_for_dictation() {
+    unsafe {
+        let application = app();
+        let _: () = msg_send![application, activateIgnoringOtherApps: true];
+        let activate_sel = sel!(activate);
+        if responds(application, activate_sel) {
+            let _: () = msg_send![application, activate];
+        }
+    }
+}
+
+unsafe fn make_panel(
+    url: &str,
+    title: &str,
+    autosave_name: &str,
+    bounds: &WindowBounds,
+    ground: (f64, f64, f64),
+) -> Result<PanelSlotHandle, String> {
+    unsafe {
+        let frame = Rect {
+            origin: Point {
+                x: bounds.x,
+                y: bounds.y,
+            },
+            size: Size {
+                w: bounds.w,
+                h: bounds.h,
+            },
+        };
+        let panel: *mut AnyObject = msg_send![class!(NSPanel), alloc];
+        let panel: *mut AnyObject = msg_send![panel,
+            initWithContentRect: frame,
+            styleMask: QUICK_PANEL_STYLE,
+            backing: BUFFERED,
+            defer: false];
+        if panel.is_null() {
+            return Err("AppKit refused to make the Memex quick panel".into());
+        }
+        let _: () = msg_send![panel, setReleasedWhenClosed: false];
+        let _: () = msg_send![panel, setTitle: ns_string(title)];
+        let _: () = msg_send![panel, setFloatingPanel: true];
+        let _: () = msg_send![panel, setLevel: FLOATING_WINDOW_LEVEL];
+        let _: () = msg_send![panel, setCollectionBehavior: QUICK_COLLECTION_BEHAVIOR];
+        let _: () = msg_send![panel, setHidesOnDeactivate: false];
+        let _: () = msg_send![panel, setContentMinSize: Size { w: 360.0, h: 240.0 }];
+        let (r, g, b) = ground;
+        let bg: *mut AnyObject = msg_send![class!(NSColor),
+            colorWithSRGBRed: r, green: g, blue: b, alpha: 1.0f64];
+        let _: () = msg_send![panel, setBackgroundColor: bg];
+        let _: bool = msg_send![panel, setFrameAutosaveName: ns_string(autosave_name)];
+
+        let config: *mut AnyObject = msg_send![class!(WKWebViewConfiguration), new];
+        let delegate: *mut AnyObject = msg_send![delegate_class(), new];
+        bridge::attach(config, delegate, url);
+        if ephemeral() {
+            let store: *mut AnyObject =
+                msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
+            let _: () = msg_send![config, setWebsiteDataStore: store];
+        }
+        let prefs: *mut AnyObject = msg_send![config, preferences];
+        let _: () =
+            msg_send![prefs, setValue: ns_bool(true), forKey: ns_string("developerExtrasEnabled")];
+
+        let web: *mut AnyObject = msg_send![class!(WKWebView), alloc];
+        let web: *mut AnyObject = msg_send![web, initWithFrame: frame, configuration: config];
+        if web.is_null() {
+            return Err("WebKit refused to make the Memex quick web view".into());
+        }
+        let _: () = msg_send![web, setAutoresizingMask: FILL];
+        let _: () = msg_send![web, setValue: ns_bool(false), forKey: ns_string("drawsBackground")];
+        if responds(web, sel!(setUnderPageBackgroundColor:)) {
+            let _: () = msg_send![web, setUnderPageBackgroundColor: bg];
+        }
+        if responds(web, sel!(setInspectable:)) {
+            let _: () = msg_send![web, setInspectable: true];
+        }
+        let _: () = msg_send![web, setNavigationDelegate: delegate];
+        let _: () = msg_send![panel, setContentView: web];
+        load(web, url)?;
+        Ok(PanelSlotHandle {
+            panel,
+            web,
+            _delegate: delegate,
+        })
+    }
+}
+
+/// Summon or create a floating `NSPanel` slot, clamped to the visible screen.
+pub fn summon_slot(
+    slot_id: &str,
+    url: &str,
+    title: &str,
+    autosave_name: &str,
+    home: &WindowHome,
+    ground: (f64, f64, f64),
+) -> Result<WindowBounds, String> {
+    let screen = unsafe { current_screen_frame() };
+    let desired = home.bounds.clone().unwrap_or(WindowBounds {
+        x: screen.x + (screen.w - 720.0).max(0.0) * 0.5,
+        y: screen.y + (screen.h - 480.0).max(0.0) * 0.5,
+        w: 720.0,
+        h: 480.0,
+    });
+    let bounds = clamp_bounds_to_screen(&desired, &screen);
+
+    PANELS.with(|slots| {
+        let mut map = slots.borrow_mut();
+        if let Some(handle) = map.get(slot_id) {
+            unsafe {
+                let _: () = msg_send![handle.panel, setTitle: ns_string(title)];
+                apply_frame(handle.panel, &bounds);
+                let _: () = msg_send![handle.panel, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+                activate_for_dictation();
+            }
+            return Ok(bounds);
+        }
+        let handle = unsafe { make_panel(url, title, autosave_name, &bounds, ground)? };
+        unsafe {
+            let _: () = msg_send![handle.panel, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+            activate_for_dictation();
+        }
+        map.insert(slot_id.to_string(), handle);
+        Ok(bounds)
+    })
+}
+
+/// Summon the unified Option-Space `"Memex"` quick-view floating `NSPanel`.
+pub fn summon_quick(
+    url: &str,
+    home: &WindowHome,
+    ground: (f64, f64, f64),
+) -> Result<WindowBounds, String> {
+    summon_slot(
+        crate::quick_panel::QUICK_PANEL_WINDOW_ID,
+        url,
+        QUICK_PANEL_TITLE,
+        QUICK_PANEL_AUTOSAVE,
+        home,
+        ground,
+    )
+}
+
+/// Hide a floating `NSPanel` slot without destroying its web session.
+pub fn hide_slot(slot_id: &str) {
+    PANELS.with(|slots| {
+        if let Some(handle) = slots.borrow().get(slot_id) {
+            unsafe {
+                let _: () = msg_send![handle.panel, orderOut: std::ptr::null_mut::<AnyObject>()];
+            }
+        }
+    });
+}
+
+/// Hide the unified `"Memex"` quick-view panel.
+pub fn hide_quick() {
+    hide_slot(crate::quick_panel::QUICK_PANEL_WINDOW_ID);
+}
+
+/// Return whether the specified `NSPanel` slot is currently visible.
+pub fn is_slot_visible(slot_id: &str) -> bool {
+    PANELS.with(|slots| {
+        slots.borrow().get(slot_id).is_some_and(|handle| unsafe {
+            let visible: bool = msg_send![handle.panel, isVisible];
+            visible
+        })
+    })
+}
+
+/// Reload or navigate an existing panel slot's `WKWebView` without recreating it.
+pub fn navigate_slot(slot_id: &str, url: &str) -> Result<(), String> {
+    PANELS.with(|slots| {
+        if let Some(handle) = slots.borrow().get(slot_id) {
+            unsafe { load(handle.web, url)? };
+        }
+        Ok(())
+    })
+}
