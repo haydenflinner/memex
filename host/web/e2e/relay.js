@@ -23,9 +23,9 @@ export const relayBin =
 export const keeperBin = join(root, 'host/target/debug/literate-keeper');
 
 function spawnSupervised(subArgs, env = {}, cleanup = () => {}) {
-    const proc = spawn(mimasBin, ['run', relayScript, '--', ...subArgs], {
+    const proc = spawn(mimasBin, ['run', relayScript, '--', ...subArgs, '--owner-pid', String(process.pid)], {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, ...env },
+        env: { ...process.env, LIT_OWNER_PID: String(process.pid), ...env },
     });
     let out = '';
     const ready = new Promise((res, rej) => {
