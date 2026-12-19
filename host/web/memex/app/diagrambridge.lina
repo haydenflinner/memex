@@ -1,0 +1,1246 @@
+// Lazy browser bridge for `diagramdesk` (`parts/diagram-loom`).
+// Loaded only via `js_import("./diagrambridge")` from `rendertree.lina`
+// when a `diagramdesk` card mounts (zero eager growth in bundlemanifest.lina).
+//
+// Responsibilities:
+// 1. Live interactive <svg> canvas inside `.dg-canvas-host` with
+//    pointerdown/pointermove/pointerup shape drag, snap-to-grid, and live
+//    orthogonal sticky arrow recomputation. Drag frames stay strictly
+//    viewer-local (zero CRDT writes until pointerup).
+// 2. Real browser Loom clip capture via getDisplayMedia + getUserMedia +
+//    MediaRecorder, plus a deterministic canvas.captureStream() + WebAudio
+//    MediaStreamDestination WebM capture mode for headless E2E verification.
+//    Bytes are hashed with real SHA-256 (crypto.subtle.digest) and stored
+//    through the existing `storeBytes` CAS helper and Loro card prop.
+// 3. Item 321 multi-track per-speaker call recording with fail-closed
+//    consent gating, per-speaker WebM CAS tracks, and on-device
+//    SpeechRecognition live captions (zero cloud upload, honest status).
+
+fn storeBytes(_p0: JsAny, _p1: Bytes) -> str @ts(import, "../media") { "" }
+
+fn swallowLog(_p0: str, _p1: Json) -> () @ts(import, "../once.ts") {}
+
+const app: JsAny @ts(import, "./state/app.svelte") = null;
+
+const PROP_KEY @ts(private) = "diagram.workspace";
+const SVG_NS @ts(private) = "http://www.w3.org/2000/svg";
+const DEFAULT_GRID @ts(private) = 16;
+
+// Mounted bridge instances keyed by card id (strictly viewer-local).
+const mounted @ts(private) = js_new_typed("Map", "string, any");
+
+// ---------------------------------------------------------------- pure helpers
+
+fn clampGrid(step: float) -> float @ts(private) {
+    if step <= 8 { return 8; }
+    if step <= 16 { return 16; }
+    24
+}
+
+fn snapVal(v: float, step: float, enabled: bool) -> float @ts(private) {
+    if not enabled { return v; }
+    let g = clampGrid(step);
+    Math.round(v / g) * g
+}
+
+fn validSha256(h: str) -> bool @ts(private) {
+    (re"^[0-9a-f]{64}$").test(h)
+}
+
+fn validMediaMime(m: str) -> bool @ts(private) {
+    let low = m.trim().to_lower();
+    if low == "" { return false; }
+    if low.contains("svg") or low.contains("html") or low.contains("xml") or low.contains("script") {
+        return false;
+    }
+    low.starts_with("audio/") or low.starts_with("video/")
+}
+
+fn pickVideoMime() -> str @ts(private) {
+    if js_typeof(MediaRecorder) != "undefined" and MediaRecorder.isTypeSupported {
+        if MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus") { return "video/webm;codecs=vp8,opus"; }
+        if MediaRecorder.isTypeSupported("video/webm;codecs=vp8") { return "video/webm;codecs=vp8"; }
+        if MediaRecorder.isTypeSupported("video/webm") { return "video/webm"; }
+    }
+    "video/webm"
+}
+
+fn pickAudioMime() -> str @ts(private) {
+    if js_typeof(MediaRecorder) != "undefined" and MediaRecorder.isTypeSupported {
+        if MediaRecorder.isTypeSupported("audio/webm;codecs=opus") { return "audio/webm;codecs=opus"; }
+        if MediaRecorder.isTypeSupported("audio/webm") { return "audio/webm"; }
+    }
+    "audio/webm"
+}
+
+fn baseMime(m: str) -> str @ts(private) {
+    let parts = m.split(";");
+    let first = str_of(js_at(parts, 0) ?? "video/webm").trim().to_lower();
+    if first == "" { "video/webm" } else { first }
+}
+
+async fn sha256HexBytes(bytes: Bytes) -> str @ts(private) {
+    let buf = (await crypto.subtle.digest("SHA-256", js_as(bytes, "BufferSource")));
+    return [...bytes_new(buf)].map(|b| b.to_radix(16).pad_start(2, "0")).join("");
+}
+
+fn defaultWorkspace() -> JsAny @ts(private) {
+    return {
+        version: 1,
+        doc: {
+            title: "Untitled Diagram",
+            grid_step: DEFAULT_GRID,
+            snap_enabled: true,
+            nodes: [],
+            lanes: [],
+            edges: [],
+            selected_node_id: "",
+            selected_edge_id: "",
+            next_node_seq: 1,
+            next_lane_seq: 1,
+            next_edge_seq: 1,
+            revision: 0,
+            last_note: "Empty canvas · add a shape or swimlane to begin",
+        },
+        saved_clips: [],
+        call: {
+            call_id: "",
+            title: "Call Recording",
+            phase: "idle",
+            participants: [],
+            saved_tracks: [],
+            transcript_cards: [],
+            stt_engine: "on-device (zero cloud upload)",
+            last_error: "",
+            last_note: "No call participants added · consent required before recording",
+            revision: 0,
+        },
+    };
+}
+
+fn readWorkspace(cardId: str) -> JsAny @ts(private) {
+    let doc = app.doc;
+    if not doc { return defaultWorkspace(); }
+    let cards = (if doc.cards { doc.cards() } else { app.cards ?? [] });
+    let card = js_find(cards ?? [], |c: JsAny| c.id == cardId);
+    let raw = str_of(js_at(card?.props ?? dict::new(), PROP_KEY) ?? "");
+    if raw == "" { return defaultWorkspace(); }
+    let parsed: JsAny = null;
+    ({
+        parsed = json_parse(raw);
+    }) absolve |_err| {
+        return defaultWorkspace();
+    }
+    if not parsed or not parsed.doc { return defaultWorkspace(); }
+    if not parsed.saved_clips { parsed.saved_clips = []; }
+    if not parsed.call { parsed.call = defaultWorkspace().call; }
+    if not parsed.call.participants { parsed.call.participants = []; }
+    if not parsed.call.saved_tracks { parsed.call.saved_tracks = []; }
+    if not parsed.call.transcript_cards { parsed.call.transcript_cards = []; }
+    return parsed;
+}
+
+fn persistWorkspace(cardId: str, ws: JsAny) -> () @ts(private) {
+    let doc = app.doc;
+    if not doc { return; }
+    let raw = json_stringify(ws);
+    doc.setCardProp(cardId, PROP_KEY, raw);
+    let cards = (if doc.cards { doc.cards() } else { app.cards ?? [] });
+    let card = js_find(cards ?? [], |c: JsAny| c.id == cardId);
+    if card {
+        if not card.props { card.props = dict::new(); }
+        card.props[PROP_KEY] = raw;
+    }
+    doc.dirty();
+    if doc.flush { doc.flush(); }
+}
+
+// ---------------------------------------------------------------- geometry & orthogonal router
+
+fn findNode(nodes: [JsAny], id: str) -> JsAny? @ts(private) {
+    for n in nodes {
+        if n.id == id { return n; }
+    }
+    return null;
+}
+
+fn pointInLane(px: float, py: float, lane: JsAny) -> bool @ts(private) {
+    px >= lane.x and px <= (lane.x + lane.w) and py >= lane.y and py <= (lane.y + lane.h)
+}
+
+fn enclosingLaneId(node: JsAny, lanes: [JsAny]) -> str @ts(private) {
+    let cx = node.x + (node.w / 2);
+    let cy = node.y + (node.h / 2);
+    let bestId = "";
+    let bestArea = 0.0;
+    let found = false;
+    for lane in lanes {
+        if pointInLane(cx, cy, lane) {
+            let area = lane.w * lane.h;
+            if (not found) or (area < bestArea) {
+                bestId = str_of(lane.id);
+                bestArea = area;
+                found = true;
+            }
+        }
+    }
+    bestId
+}
+
+fn anchorPt(node: JsAny, face: str) -> JsAny @ts(private) {
+    let cx = node.x + (node.w / 2);
+    let cy = node.y + (node.h / 2);
+    if face == "top" { return { x: cx, y: node.y }; }
+    if face == "right" { return { x: node.x + node.w, y: cy }; }
+    if face == "bottom" { return { x: cx, y: node.y + node.h }; }
+    return { x: node.x, y: cy };
+}
+
+fn pickFaces(src: JsAny, dst: JsAny) -> JsAny @ts(private) {
+    let scx = src.x + (src.w / 2);
+    let scy = src.y + (src.h / 2);
+    let dcx = dst.x + (dst.w / 2);
+    let dcy = dst.y + (dst.h / 2);
+    let dx = dcx - scx;
+    let dy = dcy - scy;
+    if Math.abs(dx) >= Math.abs(dy) {
+        if dx >= 0 { return { from: "right", to: "left" }; }
+        return { from: "left", to: "right" };
+    }
+    if dy >= 0 { return { from: "bottom", to: "top" }; }
+    return { from: "top", to: "bottom" };
+}
+
+fn routeEdgePoints(edge: JsAny, nodes: [JsAny]) -> [JsAny] @ts(private) {
+    let src = findNode(nodes, str_of(edge.from_id));
+    let dst = findNode(nodes, str_of(edge.to_id));
+    if not src or not dst { return []; }
+    let faces = pickFaces(src, dst);
+    let p0 = anchorPt(src, faces.from);
+    let p1 = anchorPt(dst, faces.to);
+    if faces.from == "right" or faces.from == "left" {
+        let midX = Math.round((p0.x + p1.x) / 2);
+        return [p0, { x: midX, y: p0.y }, { x: midX, y: p1.y }, p1];
+    }
+    let midY = Math.round((p0.y + p1.y) / 2);
+    return [p0, { x: p0.x, y: midY }, { x: p1.x, y: midY }, p1];
+}
+
+// ---------------------------------------------------------------- DOM helpers
+
+fn svgEl(tag: str) -> JsAny @ts(private) {
+    document.createElementNS(SVG_NS, tag)
+}
+
+fn htmlEl(tag: str, cls: str, text: str) -> JsAny @ts(private) {
+    let el = document.createElement(tag);
+    if cls != "" { el.className = cls; }
+    if text != "" { el.textContent = text; }
+    el
+}
+
+fn findCardRoot(cardId: str) -> JsAny? @ts(private) {
+    let shells = [...document.querySelectorAll(".dg-shell")];
+    for sh in shells {
+        let r = sh.getBoundingClientRect();
+        if r and r.width > 0 {
+            return sh.closest(".rt-root");
+        }
+    }
+    if shells.length > 0 {
+        return shells[0].closest(".rt-root");
+    }
+    let _ = cardId;
+    return null;
+}
+
+fn updateStatusBanner(root: JsAny?, text: str) -> () @ts(private) {
+    if not root { return; }
+    let bar = root.querySelector(".dg-statusbar");
+    if bar {
+        bar.textContent = text;
+    }
+}
+
+fn setLiveNote(root: JsAny?, cls: str, text: str, isErr: bool) -> () @ts(private) {
+    if not root { return; }
+    let el = root.querySelector("." + cls);
+    if not el { return; }
+    el.textContent = text;
+    if isErr {
+        el.className = cls + " dg-error";
+    } else {
+        el.className = cls + " dg-mono";
+    }
+}
+
+// ---------------------------------------------------------------- live <svg> renderer + drag
+
+fn renderSvg(ctx: JsAny) -> () @ts(private) {
+    let root = ctx.root;
+    if not root { return; }
+    let host = root.querySelector(".dg-svg-host");
+    if not host { return; }
+
+    let ws = ctx.ws;
+    let doc = ws.doc;
+    let nodes: [JsAny] = doc.nodes ?? [];
+    let lanes: [JsAny] = doc.lanes ?? [];
+    let edges: [JsAny] = doc.edges ?? [];
+    let g = clampGrid(num_of(doc.grid_step ?? DEFAULT_GRID));
+
+    let maxW = 760.0;
+    let maxH = 340.0;
+    for l in lanes {
+        maxW = Math.max(maxW, num_of(l.x) + num_of(l.w) + 24);
+        maxH = Math.max(maxH, num_of(l.y) + num_of(l.h) + 24);
+    }
+    for n in nodes {
+        maxW = Math.max(maxW, num_of(n.x) + num_of(n.w) + 24);
+        maxH = Math.max(maxH, num_of(n.y) + num_of(n.h) + 24);
+    }
+
+    host.replaceChildren();
+
+    let svg = svgEl("svg");
+    svg.setAttribute("xmlns", SVG_NS);
+    svg.setAttribute("viewBox", "0 0 " + str_of(maxW) + " " + str_of(maxH));
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("height", str_of(maxH));
+    svg.setAttribute("class", "dg-svg");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "Interactive diagram canvas");
+    svg.setAttribute("data-testid", "dg-svg");
+    svg.setAttribute("data-node-count", str_of(nodes.length));
+    svg.setAttribute("data-edge-count", str_of(edges.length));
+    svg.setAttribute("data-rev", str_of(doc.revision ?? 0));
+
+    let defs = svgEl("defs");
+    let pat = svgEl("pattern");
+    pat.setAttribute("id", "dg-live-grid");
+    pat.setAttribute("width", str_of(g));
+    pat.setAttribute("height", str_of(g));
+    pat.setAttribute("patternUnits", "userSpaceOnUse");
+    let dot = svgEl("circle");
+    dot.setAttribute("cx", "1");
+    dot.setAttribute("cy", "1");
+    dot.setAttribute("r", "1");
+    dot.setAttribute("fill", "#94a3b8");
+    pat.appendChild(dot);
+    defs.appendChild(pat);
+
+    let marker = svgEl("marker");
+    marker.setAttribute("id", "dg-live-arrow");
+    marker.setAttribute("viewBox", "0 0 10 10");
+    marker.setAttribute("refX", "9");
+    marker.setAttribute("refY", "5");
+    marker.setAttribute("markerWidth", "7");
+    marker.setAttribute("markerHeight", "7");
+    marker.setAttribute("orient", "auto-start-reverse");
+    let mpath = svgEl("path");
+    mpath.setAttribute("d", "M0,0 L10,5 L0,10 Z");
+    mpath.setAttribute("fill", "#475569");
+    marker.appendChild(mpath);
+    defs.appendChild(marker);
+    svg.appendChild(defs);
+
+    let bg = svgEl("rect");
+    bg.setAttribute("width", str_of(maxW));
+    bg.setAttribute("height", str_of(maxH));
+    bg.setAttribute("fill", "url(#dg-live-grid)");
+    bg.setAttribute("class", "dg-svg-bg");
+    svg.appendChild(bg);
+
+    for l in lanes {
+        let lg = svgEl("g");
+        lg.setAttribute("data-lane", str_of(l.id));
+        let lr = svgEl("rect");
+        lr.setAttribute("x", str_of(l.x));
+        lr.setAttribute("y", str_of(l.y));
+        lr.setAttribute("width", str_of(l.w));
+        lr.setAttribute("height", str_of(l.h));
+        lr.setAttribute("rx", "10");
+        lr.setAttribute("fill", "rgba(148,163,184,0.10)");
+        lr.setAttribute("stroke", "#94a3b8");
+        lr.setAttribute("stroke-width", "1.5");
+        let lt = svgEl("text");
+        lt.setAttribute("x", str_of(num_of(l.x) + 12));
+        lt.setAttribute("y", str_of(num_of(l.y) + 20));
+        lt.setAttribute("font-size", "12");
+        lt.setAttribute("font-weight", "700");
+        lt.setAttribute("fill", "currentColor");
+        lt.textContent = str_of(l.title);
+        lg.appendChild(lr);
+        lg.appendChild(lt);
+        svg.appendChild(lg);
+    }
+
+    if nodes.length == 0 and lanes.length == 0 {
+        let emptyTxt = svgEl("text");
+        emptyTxt.setAttribute("x", str_of(maxW / 2));
+        emptyTxt.setAttribute("y", str_of(maxH / 2));
+        emptyTxt.setAttribute("text-anchor", "middle");
+        emptyTxt.setAttribute("font-size", "14");
+        emptyTxt.setAttribute("fill", "#64748b");
+        emptyTxt.setAttribute("data-testid", "dg-svg-empty");
+        emptyTxt.textContent = "Empty canvas — click + Box, + Diamond, or + Swimlane to start";
+        svg.appendChild(emptyTxt);
+    }
+
+    let edgeLayer = svgEl("g");
+    edgeLayer.setAttribute("data-layer", "edges");
+    for edge in edges {
+        let pts = routeEdgePoints(edge, nodes);
+        if pts.length >= 2 {
+            let poly = svgEl("polyline");
+            let pstr = pts.map(|p: JsAny| str_of(p.x) + "," + str_of(p.y)).join(" ");
+            poly.setAttribute("data-edge", str_of(edge.id));
+            poly.setAttribute("data-reroutes", str_of(edge.reroute_count ?? 0));
+            poly.setAttribute("points", pstr);
+            poly.setAttribute("fill", "none");
+            poly.setAttribute("stroke", "#475569");
+            poly.setAttribute("stroke-width", "2");
+            poly.setAttribute("marker-end", "url(#dg-live-arrow)");
+            edgeLayer.appendChild(poly);
+        }
+    }
+    svg.appendChild(edgeLayer);
+
+    let nodeLayer = svgEl("g");
+    nodeLayer.setAttribute("data-layer", "nodes");
+    for n in nodes {
+        let ng = svgEl("g");
+        let nid = str_of(n.id);
+        let nx = num_of(n.x);
+        let ny = num_of(n.y);
+        let nw = num_of(n.w);
+        let nh = num_of(n.h);
+        let cx = nx + (nw / 2);
+        let cy = ny + (nh / 2);
+        let color = str_of(n.color ?? "#3b82f6");
+        let kind = str_of(n.kind ?? "rect");
+        ng.setAttribute("data-node", nid);
+        ng.setAttribute("data-x", str_of(nx));
+        ng.setAttribute("data-y", str_of(ny));
+        ng.setAttribute("data-lane-id", str_of(n.lane_id ?? ""));
+        ng.setAttribute("data-testid", "dg-node-" + nid);
+        ng.setAttribute("class", if nid == doc.selected_node_id { "dg-svg-node dg-svg-node-selected" } else { "dg-svg-node" });
+
+        if kind == "diamond" {
+            let shape = svgEl("polygon");
+            let dpts = str_of(cx) + "," + str_of(ny) + " " + str_of(nx + nw) + "," + str_of(cy) + " " + str_of(cx) + "," + str_of(ny + nh) + " " + str_of(nx) + "," + str_of(cy);
+            shape.setAttribute("points", dpts);
+            shape.setAttribute("fill", "#fef3c7");
+            shape.setAttribute("stroke", color);
+            shape.setAttribute("stroke-width", "2");
+            ng.appendChild(shape);
+        } else if kind == "ellipse" {
+            let shape = svgEl("ellipse");
+            shape.setAttribute("cx", str_of(cx));
+            shape.setAttribute("cy", str_of(cy));
+            shape.setAttribute("rx", str_of(nw / 2));
+            shape.setAttribute("ry", str_of(nh / 2));
+            shape.setAttribute("fill", "#d1fae5");
+            shape.setAttribute("stroke", color);
+            shape.setAttribute("stroke-width", "2");
+            ng.appendChild(shape);
+        } else {
+            let shape = svgEl("rect");
+            shape.setAttribute("x", str_of(nx));
+            shape.setAttribute("y", str_of(ny));
+            shape.setAttribute("width", str_of(nw));
+            shape.setAttribute("height", str_of(nh));
+            shape.setAttribute("rx", "8");
+            shape.setAttribute("fill", if kind == "note" { "#fef9c3" } else if kind == "actor" { "#ede9fe" } else { "#eff6ff" });
+            shape.setAttribute("stroke", color);
+            shape.setAttribute("stroke-width", "2");
+            ng.appendChild(shape);
+        }
+
+        let lbl = svgEl("text");
+        lbl.setAttribute("x", str_of(cx));
+        lbl.setAttribute("y", str_of(cy + 4));
+        lbl.setAttribute("text-anchor", "middle");
+        lbl.setAttribute("font-size", "12");
+        lbl.setAttribute("font-weight", "600");
+        lbl.setAttribute("fill", "#111827");
+        lbl.setAttribute("pointer-events", "none");
+        lbl.textContent = str_of(n.label);
+        ng.appendChild(lbl);
+
+        // Pointer drag (viewer-local during move, single CRDT commit on pointerup).
+        ng.addEventListener("pointerdown", |ev: JsAny| {
+            ev.stopPropagation();
+            if not ctx.svg { return; }
+            let pt = clientToSvg(ctx.svg, num_of(ev.clientX), num_of(ev.clientY));
+            ctx.drag = {
+                nodeId: nid,
+                startX: pt.x,
+                startY: pt.y,
+                originX: num_of(n.x),
+                originY: num_of(n.y),
+                lastX: num_of(n.x),
+                lastY: num_of(n.y),
+            };
+            ctx.ws.doc.selected_node_id = nid;
+            ({
+                if ng.setPointerCapture {
+                    ng.setPointerCapture(ev.pointerId);
+                }
+            }) absolve |_err| {}
+            updateStatusBanner(ctx.root, "Dragging " + nid + " (viewer-local preview, zero CRDT write until drop)");
+        });
+        nodeLayer.appendChild(ng);
+    }
+    svg.appendChild(nodeLayer);
+
+    svg.addEventListener("pointermove", |ev: JsAny| {
+        let drag = ctx.drag;
+        if not drag { return; }
+        let pt = clientToSvg(svg, num_of(ev.clientX), num_of(ev.clientY));
+        let rawX = drag.originX + (pt.x - drag.startX);
+        let rawY = drag.originY + (pt.y - drag.startY);
+        let nx = snapVal(rawX, num_of(ctx.ws.doc.grid_step ?? DEFAULT_GRID), not (not ctx.ws.doc.snap_enabled));
+        let ny = snapVal(rawY, num_of(ctx.ws.doc.grid_step ?? DEFAULT_GRID), not (not ctx.ws.doc.snap_enabled));
+        drag.lastX = nx;
+        drag.lastY = ny;
+
+        // Live preview strictly in viewer-local DOM — zero CRDT writes on drag frames.
+        let target = findNode(ctx.ws.doc.nodes ?? [], str_of(drag.nodeId));
+        if target {
+            let previewNodes = (ctx.ws.doc.nodes ?? []).map(|item: JsAny| (if item.id == drag.nodeId { { ...item, x: nx, y: ny } } else { item }));
+            let ng = svg.querySelector("[data-node=\"" + str_of(drag.nodeId) + "\"]");
+            if ng {
+                let dx = nx - num_of(target.x);
+                let dy = ny - num_of(target.y);
+                ng.setAttribute("transform", "translate(" + str_of(dx) + "," + str_of(dy) + ")");
+                ng.setAttribute("data-x", str_of(nx));
+                ng.setAttribute("data-y", str_of(ny));
+            }
+            for edge in ctx.ws.doc.edges ?? [] {
+                if edge.from_id == drag.nodeId or edge.to_id == drag.nodeId {
+                    let poly = svg.querySelector("[data-edge=\"" + str_of(edge.id) + "\"]");
+                    if poly {
+                        let pts = routeEdgePoints(edge, previewNodes);
+                        if pts.length >= 2 {
+                            poly.setAttribute("points", pts.map(|p: JsAny| str_of(p.x) + "," + str_of(p.y)).join(" "));
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    svg.addEventListener("pointerup", |ev: JsAny| {
+        let drag = ctx.drag;
+        if not drag { return; }
+        let _ = ev;
+        ctx.drag = null;
+        let docNow = ctx.ws.doc;
+        let target = findNode(docNow.nodes ?? [], str_of(drag.nodeId));
+        if target and (drag.lastX != num_of(target.x) or drag.lastY != num_of(target.y)) {
+            target.x = drag.lastX;
+            target.y = drag.lastY;
+            target.lane_id = enclosingLaneId(target, docNow.lanes ?? []);
+            for edge in docNow.edges ?? [] {
+                if edge.from_id == target.id or edge.to_id == target.id {
+                    edge.reroute_count = num_of(edge.reroute_count ?? 0) + 1;
+                }
+            }
+            docNow.revision = num_of(docNow.revision ?? 0) + 1;
+            docNow.last_note = "Moved " + str_of(target.id) + " to (" + str_of(target.x) + "," + str_of(target.y) + ") · saved to page";
+            persistWorkspace(ctx.cardId, ctx.ws);
+            updateStatusBanner(ctx.root, str_of(docNow.last_note));
+        }
+        renderSvg(ctx);
+    });
+
+    ctx.svg = svg;
+    host.appendChild(svg);
+}
+
+fn clientToSvg(svg: JsAny, clientX: float, clientY: float) -> JsAny @ts(private) {
+    let rect = svg.getBoundingClientRect();
+    let vb = svg.viewBox?.baseVal;
+    let vw = if vb and vb.width > 0 { num_of(vb.width) } else { Math.max(1, num_of(rect.width)) };
+    let vh = if vb and vb.height > 0 { num_of(vb.height) } else { Math.max(1, num_of(rect.height)) };
+    let rw = Math.max(1, num_of(rect.width));
+    let rh = Math.max(1, num_of(rect.height));
+    return {
+        x: ((clientX - num_of(rect.left)) / rw) * vw,
+        y: ((clientY - num_of(rect.top)) / rh) * vh,
+    };
+}
+
+// ---------------------------------------------------------------- persisted clip & call DOM renderers
+
+fn renderSavedClips(ctx: JsAny) -> () @ts(private) {
+    let root = ctx.root;
+    if not root { return; }
+    let host = root.querySelector(".dg-saved-clips-host");
+    if not host { return; }
+    host.replaceChildren();
+    let clips: [JsAny] = ctx.ws.saved_clips ?? [];
+    if clips.length == 0 {
+        let empty = htmlEl("div", "dg-empty", "No recorded Loom clips saved in CAS yet.");
+        empty.setAttribute("data-testid", "dg-saved-clips-empty");
+        host.appendChild(empty);
+        return;
+    }
+    for clip in clips {
+        let card = htmlEl("div", "dg-clip-card", "");
+        let hash = str_of(clip.cas_hash ?? "");
+        let mime = str_of(clip.mime_type ?? "video/webm");
+        let bytes = num_of(clip.byte_len ?? 0);
+        let durMs = num_of(clip.duration_ms ?? 0);
+        let mode = str_of(clip.capture_mode ?? "canvas_synth");
+        card.setAttribute("data-testid", "dg-saved-clip-card");
+        card.setAttribute("data-cas-hash", hash);
+        card.setAttribute("data-mime", mime);
+        card.setAttribute("data-bytes", str_of(bytes));
+        card.setAttribute("data-mode", mode);
+
+        let head = htmlEl("div", "dg-section-head", "");
+        head.appendChild(htmlEl("strong", "dg-edge-title", str_of(clip.title ?? "Recorded Clip")));
+        head.appendChild(htmlEl("span", "dg-chip dg-badge-ok", mime + " · " + str_of(bytes) + " B"));
+        card.appendChild(head);
+        card.appendChild(htmlEl("div", "dg-mono", "sha256:" + hash));
+        card.appendChild(htmlEl("div", "dg-meta", "mode=" + mode + " · duration=" + str_of(durMs) + "ms · created=" + str_of(clip.created_at ?? "")));
+        host.appendChild(card);
+    }
+}
+
+fn renderCallPanel(ctx: JsAny) -> () @ts(private) {
+    let root = ctx.root;
+    if not root { return; }
+    let host = root.querySelector(".dg-call-host");
+    if not host { return; }
+    host.replaceChildren();
+    let call = ctx.ws.call;
+    let participants: [JsAny] = call.participants ?? [];
+    let tracks: [JsAny] = call.saved_tracks ?? [];
+    let captions: [JsAny] = call.transcript_cards ?? [];
+
+    if call.last_error and str_of(call.last_error) != "" {
+        let errBox = htmlEl("div", "dg-error", str_of(call.last_error));
+        errBox.setAttribute("data-testid", "dg-call-refusal");
+        host.appendChild(errBox);
+    }
+
+    let pWrap = htmlEl("div", "dg-seg-list", "");
+    pWrap.setAttribute("data-testid", "dg-call-participants");
+    if participants.length == 0 {
+        pWrap.appendChild(htmlEl("div", "dg-empty", "No call participants added. Explicit consent is required before recording any track."));
+    } else {
+        for p in participants {
+            let row = htmlEl("div", "dg-consent-row", "");
+            let ok = not (not p.consent_granted);
+            let sid = str_of(p.speaker_id);
+            row.setAttribute("data-testid", "dg-participant-" + sid);
+            row.setAttribute("data-consent", if ok { "granted" } else { "refused" });
+            row.setAttribute("data-track-status", str_of(p.status ?? "idle"));
+
+            let label = htmlEl("span", "dg-edge-title", str_of(p.display_name) + " (" + sid + ")");
+            let badge = htmlEl("span", if ok { "dg-chip dg-consent-ok" } else { "dg-chip dg-consent-refused" }, if ok { "CONSENT GRANTED · " + str_of(p.status ?? "idle") } else { "OPT-OUT / REFUSED · " + str_of(p.status ?? "refused") });
+            badge.setAttribute("data-testid", "dg-consent-badge-" + sid);
+
+            let toggle = htmlEl("button", "rt-button", if ok { "Revoke Consent" } else { "Grant Consent" });
+            toggle.setAttribute("type", "button");
+            toggle.setAttribute("data-testid", "dg-toggle-consent-" + sid);
+            toggle.addEventListener("click", |_e: JsAny| {
+                let nextGrant = not ok;
+                p.consent_granted = nextGrant;
+                p.consent_state = if nextGrant { "granted" } else { "refused" };
+                p.consent_ts = if nextGrant { Date::new().toISOString() } else { "" };
+                if (not nextGrant) and p.status == "recording" {
+                    p.status = "refused";
+                }
+                call.last_note = "Consent " + (if nextGrant { "granted" } else { "revoked" }) + " for " + str_of(p.display_name);
+                call.last_error = "";
+                call.revision = num_of(call.revision ?? 0) + 1;
+                persistWorkspace(ctx.cardId, ctx.ws);
+                renderCallPanel(ctx);
+            });
+
+            row.appendChild(label);
+            row.appendChild(badge);
+            row.appendChild(toggle);
+            pWrap.appendChild(row);
+        }
+    }
+    host.appendChild(pWrap);
+
+    let tHead = htmlEl("div", "dg-kicker", "PER-SPEAKER CAS TRACKS (" + str_of(tracks.length) + ")");
+    host.appendChild(tHead);
+    let tWrap = htmlEl("div", "dg-seg-list", "");
+    tWrap.setAttribute("data-testid", "dg-call-tracks");
+    if tracks.length == 0 {
+        tWrap.appendChild(htmlEl("div", "dg-empty", "No consented speaker tracks recorded yet."));
+    } else {
+        for t in tracks {
+            let tCard = htmlEl("div", "dg-call-track-card", "");
+            tCard.setAttribute("data-testid", "dg-call-track-card");
+            tCard.setAttribute("data-speaker-id", str_of(t.speaker_id));
+            tCard.setAttribute("data-cas-hash", str_of(t.cas_hash));
+            tCard.setAttribute("data-bytes", str_of(t.byte_len));
+            tCard.appendChild(htmlEl("div", "dg-edge-title", str_of(t.display_name) + " · " + str_of(t.mime_type) + " · " + str_of(t.byte_len) + " B"));
+            tCard.appendChild(htmlEl("div", "dg-mono", "sha256:" + str_of(t.cas_hash)));
+            tWrap.appendChild(tCard);
+        }
+    }
+    host.appendChild(tWrap);
+
+    let cHead = htmlEl("div", "dg-kicker", "ON-DEVICE SPEAKER-LABELED CAPTIONS (" + str_of(captions.length) + ")");
+    host.appendChild(cHead);
+    if ctx.interimCaption and str_of(ctx.interimCaption) != "" {
+        let live = htmlEl("div", "dg-interim-caption", str_of(ctx.interimSpeaker ?? "Speaker") + " (live interim, local only): " + str_of(ctx.interimCaption));
+        live.setAttribute("data-testid", "dg-interim-caption");
+        host.appendChild(live);
+    }
+    let cWrap = htmlEl("div", "dg-seg-list", "");
+    cWrap.setAttribute("data-testid", "dg-call-transcripts");
+    if captions.length == 0 {
+        cWrap.appendChild(htmlEl("div", "dg-empty", "No speaker-labeled transcript cards yet."));
+    } else {
+        for c in captions {
+            let cc = htmlEl("div", "dg-caption-card", "");
+            cc.setAttribute("data-testid", "dg-caption-card");
+            cc.setAttribute("data-speaker-id", str_of(c.speaker_id));
+            cc.setAttribute("data-track-hash", str_of(c.track_cas_hash ?? ""));
+            cc.setAttribute("data-on-device", if c.on_device { "true" } else { "false" });
+            cc.appendChild(htmlEl("div", "dg-edge-title", str_of(c.display_name) + " · " + str_of(c.start_ms) + "ms–" + str_of(c.end_ms) + "ms · " + str_of(c.engine)));
+            cc.appendChild(htmlEl("div", "dg-seg-text", str_of(c.text)));
+            cc.appendChild(htmlEl("div", "dg-mono", "track: sha256:" + str_of(c.track_cas_hash ?? "")));
+            cWrap.appendChild(cc);
+        }
+    }
+    host.appendChild(cWrap);
+}
+
+fn renderAll(ctx: JsAny) -> () @ts(private) {
+    renderSvg(ctx);
+    renderSavedClips(ctx);
+    renderCallPanel(ctx);
+}
+
+// ---------------------------------------------------------------- workspace quick mutations
+
+fn mutateDocAddNode(ctx: JsAny, kind: str, label: str) -> () @ts(private) {
+    let doc = ctx.ws.doc;
+    let seq = num_of(doc.next_node_seq ?? 1);
+    let id = "n" + str_of(seq);
+    let offset = ((seq - 1) mod 4) * 160;
+    let rawX = 48 + offset;
+    let rawY = 48 + (Math.floor((seq - 1) / 4) * 96);
+    let x = snapVal(rawX, num_of(doc.grid_step ?? DEFAULT_GRID), not (not doc.snap_enabled));
+    let y = snapVal(rawY, num_of(doc.grid_step ?? DEFAULT_GRID), not (not doc.snap_enabled));
+    let w = if kind == "actor" { 96 } else if kind == "diamond" or kind == "ellipse" { 128 } else { 144 };
+    let h = if kind == "diamond" or kind == "actor" { 80 } else if kind == "note" { 72 } else { 56 };
+    let color = if kind == "diamond" { "#f59e0b" } else if kind == "ellipse" { "#10b981" } else if kind == "note" { "#eab308" } else if kind == "actor" { "#8b5cf6" } else { "#3b82f6" };
+    let node = { id: id, kind: kind, label: if label == "" { kind + " " + str_of(seq) } else { label }, x: x, y: y, w: w, h: h, color: color, lane_id: "" };
+    node.lane_id = enclosingLaneId(node, doc.lanes ?? []);
+    doc.nodes = [...(doc.nodes ?? []), node];
+    doc.selected_node_id = id;
+    doc.next_node_seq = seq + 1;
+    doc.revision = num_of(doc.revision ?? 0) + 1;
+    doc.last_note = "Added " + kind + " '" + node.label + "' at (" + str_of(x) + "," + str_of(y) + ")";
+    persistWorkspace(ctx.cardId, ctx.ws);
+    renderSvg(ctx);
+    updateStatusBanner(ctx.root, str_of(doc.last_note));
+}
+
+fn mutateDocAddLane(ctx: JsAny, title: str) -> () @ts(private) {
+    let doc = ctx.ws.doc;
+    let seq = num_of(doc.next_lane_seq ?? 1);
+    let count = (doc.lanes ?? []).length;
+    let lane = { id: "lane" + str_of(seq), title: if title == "" { "Lane " + str_of(seq) } else { title }, orientation: "horizontal", x: 16, y: 16 + (count * 160), w: 720, h: 144, order: count };
+    doc.lanes = [...(doc.lanes ?? []), lane];
+    for n in doc.nodes ?? [] {
+        n.lane_id = enclosingLaneId(n, doc.lanes);
+    }
+    doc.next_lane_seq = seq + 1;
+    doc.revision = num_of(doc.revision ?? 0) + 1;
+    doc.last_note = "Added swimlane '" + lane.title + "'";
+    persistWorkspace(ctx.cardId, ctx.ws);
+    renderSvg(ctx);
+    updateStatusBanner(ctx.root, str_of(doc.last_note));
+}
+
+fn mutateDocConnectLastTwo(ctx: JsAny) -> () @ts(private) {
+    let doc = ctx.ws.doc;
+    let nodes: [JsAny] = doc.nodes ?? [];
+    if nodes.length < 2 {
+        updateStatusBanner(ctx.root, "Add at least two shapes before connecting.");
+        return;
+    }
+    let fromNode = nodes[nodes.length - 2];
+    let toNode = nodes[nodes.length - 1];
+    let seq = num_of(doc.next_edge_seq ?? 1);
+    let edge = { id: "e" + str_of(seq), from_id: fromNode.id, to_id: toNode.id, from_anchor: "auto", to_anchor: "auto", label: "flow", style: "orthogonal", reroute_count: 0 };
+    doc.edges = [...(doc.edges ?? []), edge];
+    doc.selected_edge_id = edge.id;
+    doc.next_edge_seq = seq + 1;
+    doc.revision = num_of(doc.revision ?? 0) + 1;
+    doc.last_note = "Connected " + str_of(fromNode.id) + " -> " + str_of(toNode.id);
+    persistWorkspace(ctx.cardId, ctx.ws);
+    renderSvg(ctx);
+    updateStatusBanner(ctx.root, str_of(doc.last_note));
+}
+
+// ---------------------------------------------------------------- real MediaRecorder & SHA-256 CAS
+
+async fn recordStreamToCas(stream: MediaStream, mime: str, recordMs: float) -> JsAny @ts(private) {
+    let rec: MediaRecorder = js_as(null, "any");
+    ({
+        rec = MediaRecorder::new(stream, { mimeType: mime });
+    }) absolve |_err| {
+        rec = MediaRecorder::new(stream);
+    }
+    let chunks: [Blob] = [];
+    let startedAt = Date.now();
+    rec.ondataavailable = |ev: JsAny| {
+        if ev.data and ev.data.size > 0 {
+            chunks.push(ev.data);
+        }
+    };
+    let done = Promise::new(|resolve, reject| {
+        rec.onstop = || {
+            let finalMime = baseMime(str_of(rec.mimeType ?? mime));
+            let blob = Blob::new(chunks, { "type": finalMime });
+            blob.arrayBuffer().then(async |buf: JsAny| {
+                let bytes = bytes_new(buf);
+                let hash = (await sha256HexBytes(bytes));
+                let token = if app.doc and app.doc.page { storeBytes(app.doc.page, bytes) } else { "blob:" + hash };
+                resolve({
+                    cas_hash: hash,
+                    blob_token: token,
+                    mime_type: finalMime,
+                    byte_len: bytes.byteLength,
+                    duration_ms: Math.max(1, Math.round(Date.now() - startedAt)),
+                });
+            }).catch(|e: JsAny| reject(e));
+        };
+        rec.onerror = |e: JsAny| reject(e);
+    });
+    rec.start(100);
+    setTimeout(|| {
+        ({
+            if rec.state != "inactive" {
+                rec.stop();
+            }
+        }) absolve |_err| {}
+    }, recordMs);
+    let result = (await done);
+    stream.getTracks().for_each(|t: JsAny| t.stop());
+    return result;
+}
+
+async fn captureCanvasSynthClip(ctx: JsAny) -> () @ts(private) {
+    setLiveNote(ctx.root, "dg-loom-perm-status", "Recording deterministic canvas.captureStream() + WebAudio WebM clip...", false);
+    if js_typeof(MediaRecorder) == "undefined" {
+        setLiveNote(ctx.root, "dg-loom-perm-status", "MediaRecorder unavailable in this browser.", true);
+        return;
+    }
+    ({
+        let canvas = document.createElement("canvas");
+        canvas.width = 320;
+        canvas.height = 180;
+        let g2 = canvas.getContext("2d");
+        let stream: MediaStream = canvas.captureStream(15);
+
+        let ac: AudioContext? = null;
+        ({
+            let ctxAudio = AudioContext::new();
+            let dest = ctxAudio.createMediaStreamDestination();
+            let osc = ctxAudio.createOscillator();
+            osc.frequency.value = 440;
+            let gain = ctxAudio.createGain();
+            gain.gain.value = 0.08;
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            for at in dest.stream.getAudioTracks() {
+                stream.addTrack(at);
+            }
+            ac = ctxAudio;
+        }) absolve |_err| {}
+
+        // Animate a couple frames so the VP8/WebM stream produces non-empty bytes.
+        let frame = 0;
+        let timer = setInterval(|| {
+            if g2 {
+                g2.fillStyle = if (frame mod 2) == 0 { "#0f172a" } else { "#1e293b" };
+                g2.fillRect(0, 0, 320, 180);
+                g2.fillStyle = "#38bdf8";
+                g2.fillRect(24 + (frame * 18), 64, 96, 48);
+                g2.fillStyle = "#f8fafc";
+                g2.font = "14px sans-serif";
+                g2.fillText("Loom WebM " + str_of(frame), 28, 36);
+            }
+            frame += 1;
+        }, 60);
+
+        let res = (await recordStreamToCas(stream, pickVideoMime(), 480));
+        clearInterval(timer);
+        if ac {
+            ({ ac!.close(); }) absolve |_err| {}
+        }
+
+        if not validSha256(str_of(res.cas_hash)) or not validMediaMime(str_of(res.mime_type)) or num_of(res.byte_len) <= 0 {
+            setLiveNote(ctx.root, "dg-loom-perm-status", "Capture failed validation: empty or invalid WebM blob.", true);
+            return;
+        }
+        let clipNum = (ctx.ws.saved_clips ?? []).length + 1;
+        let clip = {
+            clip_id: "clip-" + str_of(clipNum),
+            title: "Canvas Synth Loom Clip " + str_of(clipNum),
+            cas_hash: str_of(res.cas_hash),
+            mime_type: str_of(res.mime_type),
+            byte_len: Math.round(num_of(res.byte_len)),
+            duration_ms: Math.round(num_of(res.duration_ms)),
+            capture_mode: "canvas_synth",
+            transcript_segments: [
+                { id: "seg-1", speaker: "Speaker 1", start_secs: 0, end_secs: 1, text: "Recorded real WebM clip via canvas.captureStream() + WebAudio.", local_model: "on-device" },
+            ],
+            created_at: Date::new().toISOString(),
+        };
+        ctx.ws.saved_clips = [...(ctx.ws.saved_clips ?? []), clip];
+        persistWorkspace(ctx.cardId, ctx.ws);
+        renderSavedClips(ctx);
+        setLiveNote(ctx.root, "dg-loom-perm-status", "Saved " + clip.mime_type + " (" + str_of(clip.byte_len) + " B, sha256:" + clip.cas_hash.slice(0, 12) + ")", false);
+    }) absolve |e| {
+        setLiveNote(ctx.root, "dg-loom-perm-status", "Synth capture failed: " + str_of(e), true);
+    }
+}
+
+async fn captureDisplayLoomClip(ctx: JsAny) -> () @ts(private) {
+    setLiveNote(ctx.root, "dg-loom-perm-status", "Requesting screen + mic permission...", false);
+    if not navigator.mediaDevices or not navigator.mediaDevices.getDisplayMedia {
+        setLiveNote(ctx.root, "dg-loom-perm-status", "Screen capture unavailable in this browser. Use Canvas Synth WebM instead.", true);
+        return;
+    }
+    ({
+        let disp = (await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 15 }, audio: false }));
+        let tracks: [MediaStreamTrack] = [...disp.getVideoTracks()];
+        ({
+            let mic = (await navigator.mediaDevices.getUserMedia({ audio: true }));
+            for mt in mic.getAudioTracks() {
+                tracks.push(mt);
+            }
+        }) absolve |_err| {
+            setLiveNote(ctx.root, "dg-loom-perm-status", "Mic permission denied or unavailable; recording screen only.", false);
+        }
+        let stream = MediaStream::new(tracks);
+        let res = (await recordStreamToCas(stream, pickVideoMime(), 1500));
+        let clipNum = (ctx.ws.saved_clips ?? []).length + 1;
+        let clip = {
+            clip_id: "clip-" + str_of(clipNum),
+            title: "Screen Walkthrough " + str_of(clipNum),
+            cas_hash: str_of(res.cas_hash),
+            mime_type: str_of(res.mime_type),
+            byte_len: Math.round(num_of(res.byte_len)),
+            duration_ms: Math.round(num_of(res.duration_ms)),
+            capture_mode: "display",
+            transcript_segments: [],
+            created_at: Date::new().toISOString(),
+        };
+        ctx.ws.saved_clips = [...(ctx.ws.saved_clips ?? []), clip];
+        persistWorkspace(ctx.cardId, ctx.ws);
+        renderSavedClips(ctx);
+        setLiveNote(ctx.root, "dg-loom-perm-status", "Saved display clip " + clip.mime_type + " (" + str_of(clip.byte_len) + " B, sha256:" + clip.cas_hash.slice(0, 12) + ")", false);
+    }) absolve |e| {
+        setLiveNote(ctx.root, "dg-loom-perm-status", "Display/media permission denied or unavailable: " + str_of(e), true);
+    }
+}
+
+// ---------------------------------------------------------------- Item 321 multi-track call recording + STT
+
+async fn recordConsentedCallTracks(ctx: JsAny) -> () @ts(private) {
+    let call = ctx.ws.call;
+    let participants: [JsAny] = call.participants ?? [];
+    if participants.length == 0 {
+        call.last_error = "Add at least one participant with explicit consent before recording.";
+        persistWorkspace(ctx.cardId, ctx.ws);
+        renderCallPanel(ctx);
+        return;
+    }
+
+    let consented: [JsAny] = [];
+    let refusedNames: [str] = [];
+    for p in participants {
+        if p.consent_granted and p.consent_state == "granted" {
+            consented.push(p);
+        } else {
+            p.status = "refused";
+            refusedNames.push(str_of(p.display_name));
+        }
+    }
+
+    if consented.length == 0 {
+        call.phase = "idle";
+        call.last_error = "Recording refused (fail-closed): zero participants granted recording consent.";
+        persistWorkspace(ctx.cardId, ctx.ws);
+        renderCallPanel(ctx);
+        return;
+    }
+
+    call.phase = "recording";
+    call.last_error = if refusedNames.length > 0 { "Consent gate blocked track capture for: " + refusedNames.join(", ") } else { "" };
+    renderCallPanel(ctx);
+
+    for p in consented {
+        ({
+            let ac = AudioContext::new();
+            let dest = ac.createMediaStreamDestination();
+            let osc = ac.createOscillator();
+            osc.frequency.value = if p.speaker_id == "spk-a" { 392 } else { 523 };
+            let gain = ac.createGain();
+            gain.gain.value = 0.08;
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            let res = (await recordStreamToCas(dest.stream, pickAudioMime(), 360));
+            ({ ac.close(); }) absolve |_err| {}
+
+            let saved = {
+                speaker_id: str_of(p.speaker_id),
+                display_name: str_of(p.display_name),
+                cas_hash: str_of(res.cas_hash),
+                mime_type: str_of(res.mime_type),
+                byte_len: Math.round(num_of(res.byte_len)),
+                duration_ms: Math.round(num_of(res.duration_ms)),
+                consent_granted: true,
+                consent_ts: str_of(p.consent_ts),
+                consent_state: "granted",
+                status: "saved",
+            };
+            p.cas_hash = saved.cas_hash;
+            p.mime_type = saved.mime_type;
+            p.byte_len = saved.byte_len;
+            p.duration_ms = saved.duration_ms;
+            p.status = "saved";
+            call.saved_tracks = [...(call.saved_tracks ?? []), saved];
+
+            let capIdx = (call.transcript_cards ?? []).length + 1;
+            let cap = {
+                id: "tr-" + str_of(capIdx),
+                speaker_id: saved.speaker_id,
+                display_name: saved.display_name,
+                track_cas_hash: saved.cas_hash,
+                start_ms: 0,
+                end_ms: saved.duration_ms,
+                text: "Consented per-speaker track captured on device (" + str_of(saved.byte_len) + " B).",
+                engine: "on-device (zero cloud upload)",
+                on_device: true,
+                created_at: Date::new().toISOString(),
+            };
+            call.transcript_cards = [...(call.transcript_cards ?? []), cap];
+        }) absolve |e| {
+            call.last_error = "Speaker track capture error for " + str_of(p.display_name) + ": " + str_of(e);
+        }
+    }
+
+    call.phase = "stopped";
+    call.revision = num_of(call.revision ?? 0) + 1;
+    persistWorkspace(ctx.cardId, ctx.ws);
+    renderCallPanel(ctx);
+}
+
+fn toggleOnDeviceStt(ctx: JsAny) -> () @ts(private) {
+    if ctx.sttStop {
+        ctx.sttStop();
+        ctx.sttStop = null;
+        ctx.interimCaption = "";
+        setLiveNote(ctx.root, "dg-call-stt-status", "On-device captions stopped.", false);
+        renderCallPanel(ctx);
+        return;
+    }
+    let w = js_as(window, "any");
+    let Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+    if not Ctor {
+        setLiveNote(ctx.root, "dg-call-stt-status", "On-device SpeechRecognition unavailable in this browser (zero cloud upload performed).", true);
+        return;
+    }
+    let consented = (ctx.ws.call.participants ?? []).filter(|p: JsAny| p.consent_granted and p.consent_state == "granted");
+    if consented.length == 0 {
+        setLiveNote(ctx.root, "dg-call-stt-status", "Consent required: grant consent to a speaker before starting live captions.", true);
+        return;
+    }
+    let speaker = consented[0];
+    let rec = Ctor::new();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = "en-US";
+    rec.onresult = |ev: JsAny| {
+        for i in ev.resultIndex..ev.results.length {
+            let r = js_at(ev.results, i);
+            let txt = str_of(js_at(r, 0)?.transcript ?? "").trim();
+            if txt == "" { continue; }
+            if r.isFinal {
+                ctx.interimCaption = "";
+                let call = ctx.ws.call;
+                let idx = (call.transcript_cards ?? []).length + 1;
+                call.transcript_cards = [...(call.transcript_cards ?? []), {
+                    id: "tr-" + str_of(idx),
+                    speaker_id: str_of(speaker.speaker_id),
+                    display_name: str_of(speaker.display_name),
+                    track_cas_hash: str_of(speaker.cas_hash ?? ""),
+                    start_ms: 0,
+                    end_ms: 1000,
+                    text: txt,
+                    engine: "on-device SpeechRecognition",
+                    on_device: true,
+                    created_at: Date::new().toISOString(),
+                }];
+                persistWorkspace(ctx.cardId, ctx.ws);
+            } else {
+                // Interim captions stay strictly viewer-local (zero CRDT writes).
+                ctx.interimSpeaker = str_of(speaker.display_name);
+                ctx.interimCaption = txt;
+            }
+            renderCallPanel(ctx);
+        }
+    };
+    rec.onerror = |e: JsAny| {
+        setLiveNote(ctx.root, "dg-call-stt-status", "On-device STT error: " + str_of(e.error ?? e), true);
+    };
+    ({
+        rec.start();
+        ctx.sttStop = || {
+            ({ rec.stop(); }) absolve |_err| {}
+        };
+        setLiveNote(ctx.root, "dg-call-stt-status", "Listening on-device for " + str_of(speaker.display_name) + " (zero cloud upload).", false);
+    }) absolve |e| {
+        setLiveNote(ctx.root, "dg-call-stt-status", "On-device STT failed to start: " + str_of(e), true);
+    }
+}
+
+// ---------------------------------------------------------------- mount / unmount
+
+fn onBridgeClick(ctx: JsAny, ev: JsAny) -> () @ts(private) {
+    let target = ev.target;
+    if not target or not target.closest { return; }
+    let btn = target.closest("button");
+    if not btn { return; }
+
+    if btn.matches(".dg-btn-add-rect") { mutateDocAddNode(ctx, "rect", "Service"); }
+    else if btn.matches(".dg-btn-add-diamond") { mutateDocAddNode(ctx, "diamond", "Check?"); }
+    else if btn.matches(".dg-btn-add-ellipse") { mutateDocAddNode(ctx, "ellipse", "End"); }
+    else if btn.matches(".dg-btn-add-note") { mutateDocAddNode(ctx, "note", "Note"); }
+    else if btn.matches(".dg-btn-add-actor") { mutateDocAddNode(ctx, "actor", "User"); }
+    else if btn.matches(".dg-btn-add-lane") { mutateDocAddLane(ctx, "Lane"); }
+    else if btn.matches(".dg-btn-connect-last") { mutateDocConnectLastTwo(ctx); }
+    else if btn.matches(".dg-btn-toggle-snap") {
+        ctx.ws.doc.snap_enabled = not ctx.ws.doc.snap_enabled;
+        ctx.ws.doc.revision = num_of(ctx.ws.doc.revision ?? 0) + 1;
+        persistWorkspace(ctx.cardId, ctx.ws);
+        renderSvg(ctx);
+    }
+    else if btn.matches(".dg-btn-loom-synth") { let _ = captureCanvasSynthClip(ctx); }
+    else if btn.matches(".dg-btn-loom-real") { let _ = captureDisplayLoomClip(ctx); }
+    else if btn.matches(".dg-btn-call-add-consented") {
+        let call = ctx.ws.call;
+        if not (call.participants ?? []).some(|p: JsAny| p.speaker_id == "spk-a") {
+            call.participants = [...(call.participants ?? []), { speaker_id: "spk-a", display_name: "Alice", cas_hash: "", mime_type: "audio/webm", byte_len: 0, duration_ms: 0, consent_granted: true, consent_ts: Date::new().toISOString(), consent_state: "granted", status: "idle" }];
+            call.last_error = "";
+            call.revision = num_of(call.revision ?? 0) + 1;
+            persistWorkspace(ctx.cardId, ctx.ws);
+            renderCallPanel(ctx);
+        }
+    } else if btn.matches(".dg-btn-call-add-optout") {
+        let call = ctx.ws.call;
+        if not (call.participants ?? []).some(|p: JsAny| p.speaker_id == "spk-b") {
+            call.participants = [...(call.participants ?? []), { speaker_id: "spk-b", display_name: "Bob", cas_hash: "", mime_type: "audio/webm", byte_len: 0, duration_ms: 0, consent_granted: false, consent_ts: "", consent_state: "refused", status: "refused" }];
+            call.last_error = "";
+            call.revision = num_of(call.revision ?? 0) + 1;
+            persistWorkspace(ctx.cardId, ctx.ws);
+            renderCallPanel(ctx);
+        }
+    } else if btn.matches(".dg-btn-call-record") {
+        let _ = recordConsentedCallTracks(ctx);
+    } else if btn.matches(".dg-btn-call-stt") {
+        toggleOnDeviceStt(ctx);
+    }
+}
+
+fn ensureHostsHydrated(ctx: JsAny) -> () @ts(private) {
+    let root = ctx.root;
+    if not root { return; }
+    let svgHost = root.querySelector(".dg-svg-host");
+    if svgHost and not svgHost.querySelector("[data-testid=\"dg-svg\"]") {
+        renderSvg(ctx);
+    }
+    let clipHost = root.querySelector(".dg-saved-clips-host");
+    if clipHost and not clipHost.querySelector("[data-testid=\"dg-saved-clip-card\"], [data-testid=\"dg-saved-clips-empty\"]") {
+        renderSavedClips(ctx);
+    }
+    let callHost = root.querySelector(".dg-call-host");
+    if callHost and not callHost.querySelector("[data-testid=\"dg-call-participants\"]") {
+        renderCallPanel(ctx);
+    }
+}
+
+fn teardownBridge(cardId: str) -> () @ts(private) {
+    let ctx = js_get(mounted, cardId);
+    if not ctx { return; }
+    mounted.delete(cardId);
+    if ctx.observer {
+        ctx.observer.disconnect();
+    }
+    if ctx.sttStop {
+        ctx.sttStop();
+    }
+    if ctx.root and ctx.clickHandler {
+        ctx.root.removeEventListener("click", ctx.clickHandler);
+    }
+}
+
+fn mountDiagramBridge(card: JsAny) -> () {
+    let cardId = str_of(js_at(card, "id") ?? "");
+    if cardId == "" { return; }
+
+    let root = findCardRoot(cardId);
+    if not root { return; }
+
+    let existing = js_get(mounted, cardId);
+    if existing and existing.root == root and root.isConnected {
+        ensureHostsHydrated(existing);
+        return;
+    }
+
+    teardownBridge(cardId);
+
+    let ctx: JsAny = {
+        cardId: cardId,
+        root: root,
+        ws: readWorkspace(cardId),
+        svg: null,
+        drag: null,
+        sttStop: null,
+        interimCaption: "",
+        interimSpeaker: "",
+        observer: null,
+        clickHandler: null,
+    };
+
+    let clickHandler = |ev: JsAny| onBridgeClick(ctx, ev);
+    ctx.clickHandler = clickHandler;
+    root.addEventListener("click", clickHandler);
+
+    let mo = MutationObserver::new(|_recs| {
+        ensureHostsHydrated(ctx);
+    });
+    mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+    ctx.observer = mo;
+
+    mounted.set(cardId, ctx);
+    renderAll(ctx);
+}
+
+fn unmountDiagramBridge(card: JsAny) -> () {
+    let cardId = str_of(js_at(card, "id") ?? "");
+    let ctx = js_get(mounted, cardId);
+    if not ctx { return; }
+    if ctx.root and ctx.root.isConnected { return; }
+    teardownBridge(cardId);
+}

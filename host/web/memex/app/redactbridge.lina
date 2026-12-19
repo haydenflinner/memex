@@ -1,0 +1,507 @@
+// Lazy browser bridge for Redacted Books (`parts/redacted-books`).
+// Loaded only via `js_import("./redactbridge")` when a `redactedbooks` card mounts
+// (0 KiB eager bundle growth; `bundlemanifest.lina` and `host/mac/Cargo.toml` untouched).
+//
+// Security invariants:
+//   - OCR and local LLM HTTP calls are restricted strictly to loopback (127.0.0.1 / localhost).
+//   - Device-only AliasVault is sealed via `secrets.lina` `wrapSecret` (PBKDF2-SHA-256 -> AES-256-GCM)
+//     under schema `memex.redact.alias.sealed.v1`; plaintext persistence is refused.
+//   - Loro `Doc` persistence stores ONLY the strictly redacted ledger + SHA-256 audit diff
+//     under card prop `redact.shared.v1` (zero raw OCR text, zero unsealed aliases).
+
+const app: JsAny @ts(import, "./state/app.svelte") = null;
+
+fn swallowLog(_p0: str, _p1: Json) -> () @ts(import, "../once.ts") {}
+
+fn sendMessage(_p0: str, _p1: str, _p2?: JsAny) -> Promise<JsAny?> @ts(import, "./messages") { null }
+
+fn secretStore() -> JsAny @ts(import, "../secrets") { null }
+
+fn wrapSecret(_p0: str, _p1: Bytes, _p2?: float) -> Promise<JsAny> @ts(import, "../secrets") { null }
+
+fn unwrapSecret(_p0: str, _p1: JsAny) -> Promise<Bytes> @ts(import, "../secrets") { null }
+
+fn nativeLlmAvailable() -> bool @ts(import, "../nativellm") { false }
+
+fn nativeLlmGenerate(_p0: JsAny) -> Promise<JsAny> @ts(import, "../nativellm") { null }
+
+const SHARED_PROP_KEY: str = "redact.shared.v1";
+const SHARED_SCHEMA: str = "memex.redact.shared.v1";
+const SEALED_VAULT_SCHEMA: str = "memex.redact.alias.sealed.v1";
+const SEALED_VAULT_PREFIX: str = "redact:alias-vault:";
+const SEALED_VAULT_DEFAULT_ITER: float = 600000.0;
+const SEALED_VAULT_MAX_ITER: float = 6000000.0;
+const DEFAULT_OCR_URL: str = "http://127.0.0.1:4791";
+const VAULT_DUMP_MARKER: str = "VAULT_SECRET_DUMP";
+
+const attachedCards: JsAny @ts(private) = js_new_typed("Set", "string");
+
+const bridgeStatus: JsAny @ts(private) = {
+    ocrStatus: "OCR-DISCONNECTED",
+    ocrEngine: "none",
+    llmStatus: "DETERMINISTIC-ONLY",
+    llmModel: "",
+    sharedPropKey: SHARED_PROP_KEY,
+    sealedVaultSchema: SEALED_VAULT_SCHEMA,
+    cloudEgress: false,
+};
+
+struct OcrProbeReply {
+    ok: bool,
+    status: str,
+    engine: str,
+}
+
+struct OcrExtractReply {
+    ok: bool,
+    status: str,
+    engine: str,
+    text: str,
+    lines: [str],
+    error: str,
+}
+
+struct LocalLlmHintReply {
+    ok: bool,
+    status: str,
+    model: str,
+    rawJson: str,
+    reason: str,
+}
+
+struct SealedVaultBlob {
+    schema: str,
+    v: float,
+    kdf: str,
+    iter: float,
+    salt: str,
+    iv: str,
+    ct: str,
+    entry_count: float,
+    device_only: bool,
+}
+
+/// Strictly permits only localhost/loopback HTTP URLs. Zero cloud egress.
+fn isLoopbackUrl(raw: str) -> bool {
+    let u = raw.trim().to_lower();
+    return u.starts_with("http://127.0.0.1:")
+        or u.starts_with("http://localhost:")
+        or (u == "http://127.0.0.1")
+        or (u == "http://localhost");
+}
+
+fn bytesToBase64(bytes: Bytes) -> str @ts(private) {
+    let bin = "";
+    let i = 0;
+    let total = bytes.len();
+    while (i < total) {
+        bin += str_from_char_code(...bytes.subarray(i, (i + 32768)));
+        i += 32768;
+    }
+    return btoa(bin);
+}
+
+fn isTextDocFile(name: str, mime: str) -> bool @ts(private) {
+    let n = name.trim().to_lower();
+    let m = mime.trim().to_lower();
+    return n.ends_with(".csv")
+        or n.ends_with(".txt")
+        or n.ends_with(".tsv")
+        or m.starts_with("text/");
+}
+
+fn isOcrDocFile(name: str, mime: str) -> bool @ts(private) {
+    let n = name.trim().to_lower();
+    let m = mime.trim().to_lower();
+    return n.ends_with(".pdf")
+        or n.ends_with(".png")
+        or n.ends_with(".jpg")
+        or n.ends_with(".jpeg")
+        or n.ends_with(".webp")
+        or n.ends_with(".heic")
+        or n.ends_with(".tif")
+        or n.ends_with(".tiff")
+        or m.starts_with("image/")
+        or m.contains("pdf");
+}
+
+fn isValidSealedEnvelope(blob: JsAny) -> bool {
+    if (js_is_nullish(blob)) {
+        return false;
+    }
+    let raw = json_stringify(blob);
+    if (raw.contains("\"raw_value\"") or raw.contains("\"norm_key\"") or raw.contains("\"entries\"")) {
+        return false;
+    }
+    let schema = str_of(js_at(blob, "schema") ?? "");
+    let v = num_of(js_at(blob, "v") ?? 0);
+    let kdf = str_of(js_at(blob, "kdf") ?? "");
+    let iter = num_of(js_at(blob, "iter") ?? 0);
+    let salt = str_of(js_at(blob, "salt") ?? "").trim();
+    let iv = str_of(js_at(blob, "iv") ?? "").trim();
+    let ct = str_of(js_at(blob, "ct") ?? "").trim();
+    let dev = js_at(blob, "device_only") == true;
+    return (schema == SEALED_VAULT_SCHEMA)
+        and (v == 1)
+        and (kdf == "PBKDF2-SHA-256")
+        and (iter >= 1)
+        and (iter <= SEALED_VAULT_MAX_ITER)
+        and (salt.chars().len() > 0)
+        and (iv.chars().len() > 0)
+        and (ct.chars().len() > 0)
+        and dev;
+}
+
+/// Probes the local loopback OCR HTTP bridge (`tools/memex-ocr/ocr-bridge.lina`).
+async fn probeLocalOcr(baseUrl: str = DEFAULT_OCR_URL) -> OcrProbeReply {
+    if (not isLoopbackUrl(baseUrl)) {
+        bridgeStatus.ocrStatus = "OCR-DISCONNECTED";
+        bridgeStatus.ocrEngine = "none";
+        return { ok: false, status: "OCR-DISCONNECTED", engine: "none" };
+    }
+    let ac = AbortController::new();
+    let timer = setTimeout(|| ac.abort(), 1200);
+    let reply: OcrProbeReply = { ok: false, status: "OCR-DISCONNECTED", engine: "none" };
+    ({
+        let resp = (await fetch(baseUrl + "/health", { method: "GET", signal: ac.signal }));
+        if (resp.ok) {
+            let data = (await resp.json());
+            let st = str_of(js_at(data, "status") ?? "");
+            let eng = str_of(js_at(data, "engine") ?? "none");
+            if (js_at(data, "ok") == true) {
+                reply = { ok: true, status: "LIVE", engine: eng };
+            } else {
+                reply = { ok: false, status: "OCR-DISCONNECTED", engine: eng };
+            }
+            if (st == "ocr_unavailable") {
+                reply = { ok: false, status: "OCR-DISCONNECTED", engine: "none" };
+            }
+        }
+    }) absolve |_err| {
+        reply = { ok: false, status: "OCR-DISCONNECTED", engine: "none" };
+    };
+    clearTimeout(timer);
+    bridgeStatus.ocrStatus = reply.status;
+    bridgeStatus.ocrEngine = reply.engine;
+    return reply;
+}
+
+/// Sends an image or PDF strictly to the local loopback OCR bridge and returns extracted text.
+async fn ocrFileViaLoopback(file: JsAny, baseUrl: str = DEFAULT_OCR_URL) -> OcrExtractReply {
+    if (not isLoopbackUrl(baseUrl)) {
+        return { ok: false, status: "OCR-DISCONNECTED", engine: "none", text: "", lines: [], error: "refused non-loopback OCR endpoint" };
+    }
+    let name = str_of(js_at(file, "name") ?? "scan.png");
+    let mime = str_of(js_at(file, "type") ?? "");
+    let buf = (await file.arrayBuffer());
+    let dataB64 = bytesToBase64(bytes_new(buf));
+    let ac = AbortController::new();
+    let timer = setTimeout(|| ac.abort(), 30000);
+    let out: OcrExtractReply = { ok: false, status: "OCR-DISCONNECTED", engine: "none", text: "", lines: [], error: "loopback OCR bridge unreachable" };
+    ({
+        let resp = (await fetch(baseUrl + "/ocr", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: json_stringify({ filename: name, mime: mime, data_b64: dataB64 }),
+            signal: ac.signal,
+        }));
+        let body = (await resp.json());
+        if (resp.ok and (js_at(body, "ok") == true)) {
+            let txt = str_of(js_at(body, "text") ?? "");
+            let eng = str_of(js_at(body, "engine") ?? "vision");
+            let lns: [str] = (js_at(body, "lines") ?? []);
+            out = { ok: true, status: "LIVE", engine: eng, text: txt, lines: lns, error: "" };
+        } else {
+            let errText = str_of(js_at(body, "error") ?? "ocr_unavailable");
+            let eng = str_of(js_at(body, "engine") ?? "none");
+            out = { ok: false, status: "OCR-DISCONNECTED", engine: eng, text: "", lines: [], error: errText };
+        }
+    }) absolve |e| {
+        out = { ok: false, status: "OCR-DISCONNECTED", engine: "none", text: "", lines: [], error: str_of(e) };
+    };
+    clearTimeout(timer);
+    bridgeStatus.ocrStatus = out.status;
+    bridgeStatus.ocrEngine = out.engine;
+    return out;
+}
+
+/// Calls on-device `memexLlm` (or optional strict-loopback endpoint) for JSON entity hints.
+/// Never uploads unredacted document text to the cloud. Fails closed to DETERMINISTIC-ONLY.
+async fn fetchLocalLlmHints(docText: str, loopbackLlmUrl: str = "") -> LocalLlmHintReply {
+    let sysPrompt = "Return ONLY a JSON array of sensitive financial/PII entity hints found in the text: [{\"text\":\"exact substring\",\"kind\":\"vendor|person|account|routing|iban|tax_id|card|email|phone|address\",\"confidence\":0-100,\"reason\":\"short\"}]. No prose.";
+    if nativeLlmAvailable() {
+        let reply: LocalLlmHintReply = { ok: false, status: "DETERMINISTIC-ONLY", model: "", rawJson: "", reason: "llm_unavailable" };
+        ({
+            let res = (await nativeLlmGenerate({
+                prompt: docText,
+                system: sysPrompt,
+                tier: "fast",
+                maxTokens: 384,
+            }));
+            if (js_at(res, "ok") == true) {
+                let raw = str_of(js_at(res, "text") ?? "").trim();
+                let mdl = str_of(js_at(res, "model") ?? "memexLlm-local");
+                if (raw.chars().len() > 0) {
+                    reply = { ok: true, status: "LIVE", model: mdl, rawJson: raw, reason: "" };
+                } else {
+                    reply = { ok: false, status: "DETERMINISTIC-ONLY", model: "", rawJson: "", reason: "llm_empty_response" };
+                }
+            } else {
+                reply = { ok: false, status: "DETERMINISTIC-ONLY", model: "", rawJson: "", reason: str_of(js_at(res, "error") ?? "llm_error") };
+            }
+        }) absolve |_err| {
+            reply = { ok: false, status: "DETERMINISTIC-ONLY", model: "", rawJson: "", reason: "llm_error" };
+        };
+        bridgeStatus.llmStatus = reply.status;
+        bridgeStatus.llmModel = reply.model;
+        return reply;
+    }
+    if ((loopbackLlmUrl.trim().chars().len() > 0) and isLoopbackUrl(loopbackLlmUrl)) {
+        let ac = AbortController::new();
+        let timer = setTimeout(|| ac.abort(), 8000);
+        let reply: LocalLlmHintReply = { ok: false, status: "DETERMINISTIC-ONLY", model: "", rawJson: "", reason: "llm_unavailable" };
+        ({
+            let resp = (await fetch(loopbackLlmUrl + "/api/redact-hints", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: json_stringify({ system: sysPrompt, text: docText }),
+                signal: ac.signal,
+            }));
+            if (resp.ok) {
+                let data = (await resp.json());
+                let raw = str_of(js_at(data, "hints_json") ?? json_stringify(data));
+                let mdl = str_of(js_at(data, "model") ?? "loopback-llm");
+                reply = { ok: true, status: "LIVE", model: mdl, rawJson: raw, reason: "" };
+            } else {
+                reply = { ok: false, status: "DETERMINISTIC-ONLY", model: "", rawJson: "", reason: "llm_http_error" };
+            }
+        }) absolve |_err| {
+            reply = { ok: false, status: "DETERMINISTIC-ONLY", model: "", rawJson: "", reason: "llm_unavailable" };
+        };
+        clearTimeout(timer);
+        bridgeStatus.llmStatus = reply.status;
+        bridgeStatus.llmModel = reply.model;
+        return reply;
+    }
+    bridgeStatus.llmStatus = "DETERMINISTIC-ONLY";
+    bridgeStatus.llmModel = "";
+    return { ok: false, status: "DETERMINISTIC-ONLY", model: "", rawJson: "", reason: "llm_unavailable" };
+}
+
+/// Seals device-only `AliasVault` plaintext using `secrets.lina` `wrapSecret`
+/// (PBKDF2-SHA-256 -> AES-256-GCM) before storing in IndexedDB `secretStore`.
+/// Refuses empty passphrases and plaintext vault writes.
+async fn sealAndStoreAliasVault(pageId: str, passphrase: str, plaintextVaultJson: str, entryCount: float, iter: float = SEALED_VAULT_DEFAULT_ITER) -> SealedVaultBlob {
+    if (passphrase.trim().chars().len() < 4) {
+        raise error_new("refused AliasVault seal: passphrase must be at least 4 characters");
+    }
+    if ((iter < 1) or (iter > SEALED_VAULT_MAX_ITER)) {
+        raise error_new("refused AliasVault seal: iteration count out of range");
+    }
+    let bytes = TextEncoder::new().encode(plaintextVaultJson);
+    let wrapped = (await wrapSecret(passphrase, bytes, iter));
+    let env: SealedVaultBlob = {
+        schema: SEALED_VAULT_SCHEMA,
+        v: 1,
+        kdf: "PBKDF2-SHA-256",
+        iter: iter,
+        salt: str_of(js_at(wrapped, "salt") ?? ""),
+        iv: str_of(js_at(wrapped, "iv") ?? ""),
+        ct: str_of(js_at(wrapped, "ct") ?? ""),
+        entry_count: entryCount,
+        device_only: true,
+    };
+    if (not isValidSealedEnvelope(env)) {
+        raise error_new("refused unsealed AliasVault persistence: invalid PBKDF2-SHA-256 envelope");
+    }
+    (await secretStore().set((SEALED_VAULT_PREFIX + pageId), json_stringify(env)));
+    return env;
+}
+
+/// Unseals a previously stored `memex.redact.alias.sealed.v1` blob strictly in memory.
+async fn openStoredAliasVault(pageId: str, passphrase: str) -> str? {
+    let raw = (await secretStore().get((SEALED_VAULT_PREFIX + pageId)));
+    if (not json_is_str(raw)) {
+        return null;
+    }
+    let parsed = json_parse(raw);
+    if (not isValidSealedEnvelope(parsed)) {
+        raise error_new("refused stored AliasVault: missing or invalid sealed envelope");
+    }
+    let plainBytes = (await unwrapSecret(passphrase, {
+        v: 1,
+        kdf: "PBKDF2-SHA-256",
+        iter: num_of(js_at(parsed, "iter") ?? SEALED_VAULT_DEFAULT_ITER),
+        salt: str_of(js_at(parsed, "salt") ?? ""),
+        iv: str_of(js_at(parsed, "iv") ?? ""),
+        ct: str_of(js_at(parsed, "ct") ?? ""),
+    }));
+    return TextDecoder::new().decode(plainBytes);
+}
+
+/// Persists ONLY strictly redacted ledger + SHA-256 audit diff JSON to Loro `Doc`.
+/// Refuses any payload carrying raw alias fields or missing the shared schema tag.
+fn persistSharedLedgerToDoc(cardId: str, sharedLedgerJson: str) -> bool {
+    if (not app.doc) {
+        return false;
+    }
+    if (not sharedLedgerJson.contains(SHARED_SCHEMA)) {
+        return false;
+    }
+    if (sharedLedgerJson.contains("\"raw_value\"")
+        or sharedLedgerJson.contains("\"norm_key\"")
+        or sharedLedgerJson.contains("\"entries\"")
+        or sharedLedgerJson.contains("\"active_file_buffer\"")
+        or sharedLedgerJson.contains(VAULT_DUMP_MARKER))
+    {
+        return false;
+    }
+    app.doc.setCardProp(cardId, SHARED_PROP_KEY, sharedLedgerJson);
+    app.doc.dirty();
+    if app.doc.flush { app.doc.flush(); }
+    return true;
+}
+
+/// Loads persisted strictly redacted ledger JSON from Loro `Doc`.
+fn loadSharedLedgerFromDoc(card: JsAny) -> str {
+    let props = js_at(card, "props");
+    let raw = (if props { js_at(props, SHARED_PROP_KEY) } else { null });
+    return (if json_is_str(raw) { str_of(raw) } else { "" });
+}
+
+fn dispatchCardStatus(cardId: str, field: str, value: str) -> () @ts(private) {
+    let _ = sendMessage("input", cardId, { kind: "input", key: field, value: value }).catch(|e: JsAny| swallowLog("redact:dispatch", e));
+}
+
+async fn ingestOneFile(cardId: str, file: JsAny) -> () @ts(private) {
+    let name = str_of(js_at(file, "name") ?? "document");
+    let mime = str_of(js_at(file, "type") ?? "");
+    let extracted = "";
+    let docKind = (if name.to_lower().ends_with(".csv") { "bank_statement" } else { "invoice" });
+
+    if isTextDocFile(name, mime) {
+        extracted = (await file.text());
+    } else if isOcrDocFile(name, mime) {
+        let ocr = (await ocrFileViaLoopback(file, DEFAULT_OCR_URL));
+        dispatchCardStatus(cardId, "ocr_status", ocr.status);
+        if (not ocr.ok) {
+            dispatchCardStatus(cardId, "bridge_note", ("OCR-DISCONNECTED: " + ocr.error));
+            return;
+        }
+        extracted = ocr.text;
+    } else {
+        dispatchCardStatus(cardId, "bridge_note", ("Unsupported file type: " + name));
+        return;
+    }
+
+    let llm = (await fetchLocalLlmHints(extracted, ""));
+    dispatchCardStatus(cardId, "llm_status", llm.status);
+    if llm.ok {
+        dispatchCardStatus(cardId, "llm_hints_json", llm.rawJson);
+    }
+    dispatchCardStatus(cardId, "ingest_kind", docKind);
+    dispatchCardStatus(cardId, "ingest_title", name);
+    dispatchCardStatus(cardId, "ingest_text", extracted);
+}
+
+fn findCardRoot(cardId: str) -> HTMLElement? @ts(private) {
+    let nodes = [...document.querySelectorAll(".rb-shell")];
+    for n in nodes {
+        let r = n.getBoundingClientRect();
+        if r and r.width > 0 {
+            return js_as(n, "HTMLElement");
+        }
+    }
+    if (nodes.length > 0) {
+        return js_as(nodes[0], "HTMLElement");
+    }
+    if (cardId.chars().len() > 0) {
+        let el = document.querySelector("[data-card-id=\"" + cardId + "\"]");
+        if el {
+            return js_as(el, "HTMLElement");
+        }
+    }
+    return null;
+}
+
+/// Lazily binds file drop, `<input type="file">`, and loopback OCR/LLM probes
+/// onto a mounted `redactedbooks` workbench card.
+fn attachRedactedBooksBridge(card: JsAny) -> () {
+    let cardId = str_of(js_at(card, "id") ?? "");
+    if ((cardId.chars().len() == 0) or attachedCards.has(cardId)) {
+        return;
+    }
+    if (js_typeof(globalThis) != "undefined") {
+        let g = js_as(globalThis, "any");
+        g.__memexRedactBridge = bridgeStatus;
+    }
+    let root = findCardRoot(cardId);
+    if (not root) {
+        return;
+    }
+    attachedCards.add(cardId);
+
+    let fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.multiple = true;
+    fileInput.accept = ".csv,.txt,.tsv,image/*,.pdf";
+    fileInput.style.display = "none";
+    fileInput.addEventListener("change", || {
+        let files = fileInput.files;
+        if (files and (files.length > 0)) {
+            let i = 0;
+            while (i < files.length) {
+                let f = files[i];
+                let _ = ingestOneFile(cardId, f).catch(|e: JsAny| swallowLog("redact:file", e));
+                i += 1;
+            }
+        }
+        fileInput.value = "";
+    });
+    root.appendChild(fileInput);
+
+    root.addEventListener("click", |ev: JsAny| {
+        let target = js_at(ev, "target");
+        if (target and target.closest) {
+            let pickBtn = target.closest("[aria-label=\"Choose File\"], .rb-dropzone");
+            if pickBtn {
+                fileInput.click();
+            }
+        }
+    });
+
+    root.addEventListener("dragover", |ev: JsAny| {
+        ev.preventDefault();
+        root.classList.add("rb-drag-over");
+    });
+
+    root.addEventListener("dragleave", |_ev: JsAny| {
+        root.classList.remove("rb-drag-over");
+    });
+
+    root.addEventListener("drop", |ev: JsAny| {
+        ev.preventDefault();
+        root.classList.remove("rb-drag-over");
+        let dt = js_at(ev, "dataTransfer");
+        let files = (if dt { js_at(dt, "files") } else { null });
+        if files {
+            let picked = [...files];
+            for f in picked {
+                let _ = ingestOneFile(cardId, f).catch(|e: JsAny| swallowLog("redact:drop", e));
+            }
+        }
+    });
+
+    let _ = probeLocalOcr(DEFAULT_OCR_URL).then(|p: OcrProbeReply| {
+        dispatchCardStatus(cardId, "ocr_status", p.status);
+    }).catch(|e: JsAny| swallowLog("redact:probe", e));
+
+    let llmState = (if nativeLlmAvailable() { "LIVE" } else { "DETERMINISTIC-ONLY" });
+    bridgeStatus.llmStatus = llmState;
+    dispatchCardStatus(cardId, "llm_status", llmState);
+
+    let persisted = loadSharedLedgerFromDoc(card);
+    if (persisted.chars().len() > 0) {
+        dispatchCardStatus(cardId, "shared_ledger_json", persisted);
+    }
+}
