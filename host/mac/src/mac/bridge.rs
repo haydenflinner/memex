@@ -1,12 +1,76 @@
 use super::*;
+use crate::llm::{
+    EventSink, LlmManager, is_allowed_origin, is_frame_origin_allowed, memory_pressure,
+};
 use crate::project::Project;
 use serde_json::{Value, json};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::{io, path::PathBuf, ptr::null_mut};
 
 thread_local! {
     static PROJECT: RefCell<Option<Project>> = const { RefCell::new(None) };
     static PENDING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static ORIGIN: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+static LLM_MANAGER: OnceLock<Arc<LlmManager>> = OnceLock::new();
+static LLM_WEBVIEW: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" {
+    #[link_name = "_dispatch_main_q"]
+    static DISPATCH_MAIN_QUEUE: u8;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
+extern "C" fn emit_llm_on_main(ctx: *mut c_void) {
+    let payload = unsafe { Box::from_raw(ctx.cast::<String>()) };
+    let web_addr = LLM_WEBVIEW.load(Ordering::Acquire);
+    if web_addr == 0 {
+        return;
+    }
+    let web = web_addr as *mut AnyObject;
+    let js = format!("window.__memexNativeLlmEvent?.({});", *payload);
+    unsafe {
+        let _: () = msg_send![
+            web,
+            evaluateJavaScript:ns_string(&js),
+            completionHandler:null_mut::<c_void>()
+        ];
+    }
+}
+
+fn llm_event_sink() -> EventSink {
+    Arc::new(|event: Value| {
+        let json_str = Box::new(event.to_string());
+        let raw = Box::into_raw(json_str).cast::<c_void>();
+        unsafe {
+            let queue = (&DISPATCH_MAIN_QUEUE as *const u8).cast::<c_void>();
+            dispatch_async_f(queue, raw, emit_llm_on_main);
+        }
+    })
+}
+
+fn llm_manager() -> Arc<LlmManager> {
+    Arc::clone(LLM_MANAGER.get_or_init(|| {
+        let mgr = Arc::new(LlmManager::default());
+        let mgr_evict = Arc::clone(&mgr);
+        let sink = llm_event_sink();
+        memory_pressure::install(move |level| {
+            mgr_evict.handle_memory_pressure(level, Some(&sink));
+        });
+        mgr
+    }))
+}
+
+pub(super) fn bind_web(web: *mut AnyObject) {
+    LLM_WEBVIEW.store(web as usize, Ordering::Release);
+    let _ = llm_manager();
 }
 
 pub fn select(path: PathBuf) {
@@ -274,7 +338,9 @@ extern "C-unwind" fn receive(
         let host = string(msg_send![origin, host]);
         let port: isize = msg_send![origin, port];
         let key = format!("{scheme}://{host}:{port}");
-        if !main || !ORIGIN.with(|o| *o.borrow() == key) {
+        let allowed =
+            ORIGIN.with(|o| is_frame_origin_allowed(main, &scheme, &host, &o.borrow(), &key));
+        if !allowed {
             ((*block).invoke)(
                 block,
                 null_mut(),
@@ -289,7 +355,14 @@ extern "C-unwind" fn receive(
         } else {
             Value::Null
         };
-        match handle(&request, this) {
+        let name = string(msg_send![msg, name]);
+        // r[impl host.native.llm-origin-gate]
+        let result = if name == "memexLlm" {
+            llm_manager().handle(&request, llm_event_sink())
+        } else {
+            handle(&request, this)
+        };
+        match result {
             Ok(data) => ((*block).invoke)(block, ns_string(&data.to_string()), null_mut()),
             Err(e) => ((*block).invoke)(block, null_mut(), ns_string(&e.to_string())),
         }
@@ -321,9 +394,7 @@ pub(super) unsafe fn attach(config: *mut AnyObject, delegate: *mut AnyObject, ba
         }
         let scheme = string(msg_send![url, scheme]);
         let host = string(msg_send![url, host]);
-        if !(scheme == "https" && host == "app.vannevar.tech")
-            && !(scheme == "http" && matches!(host.as_str(), "localhost" | "127.0.0.1"))
-        {
+        if !is_allowed_origin(&scheme, &host) {
             return;
         }
         let number: *mut AnyObject = msg_send![url, port];
@@ -336,5 +407,8 @@ pub(super) unsafe fn attach(config: *mut AnyObject, delegate: *mut AnyObject, ba
         let controller: *mut AnyObject = msg_send![config, userContentController];
         let world: *mut AnyObject = msg_send![class!(WKContentWorld), pageWorld];
         let _: () = msg_send![controller, addScriptMessageHandlerWithReply:delegate, contentWorld:world, name:ns_string("memexProject")];
+        // r[impl host.native.llm-bridge]
+        let _: () = msg_send![controller, addScriptMessageHandlerWithReply:delegate, contentWorld:world, name:ns_string("memexLlm")];
+        let _ = llm_manager();
     }
 }
