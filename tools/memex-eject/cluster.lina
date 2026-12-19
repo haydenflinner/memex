@@ -1,0 +1,276 @@
+/// tools/memex-eject/cluster.lina — Cluster verified overlays into
+/// micro-batches (5–10 overlays) or nightly sweeps by Plan 9 `ns9` lineage and
+/// Capillary / quoted-`use` dependency closure (reusing `tools/memex-rbe/cutoff`).
+
+use "./overlay";
+use "../memex-rbe/cutoff";
+
+const DEFAULT_MIN_BATCH = 5;
+const DEFAULT_MAX_BATCH = 10;
+
+/// Lightweight descriptor of an overlay candidate participating in clustering.
+struct OverlayMeta {
+    overlay_id: str,
+    item_id: str,
+    topic: str,
+    parent_snap: str,
+    layers: [str],
+    paths: [str],
+    deps_paths: [str],       // resolved quoted-`use` dependency paths
+    touched_defs: [str],
+    requires_host_sha: str,
+    timestamp_ms: int,
+}
+
+/// One ordered ejection cluster (emits one bisectable commit when healthy).
+struct Cluster {
+    cluster_id: str,
+    topic: str,
+    overlay_ids: [str],
+    item_ids: [str],
+    paths: [str],
+    touched_defs: [str],
+    depends_on: [str],       // upstream cluster IDs
+    requires_host_sha: str,
+}
+
+/// Extract quoted `use "..."` dependency candidate paths for all `.lina`/`.memex`
+/// blobs inside an overlay (reusing `tools/memex-rbe/cutoff.lina`).
+fn overlay_dep_paths(store_dir: str, ov: Overlay) -> [str] {
+    let out: [str] = [];
+    for rel in ov.entries.keys().sorted() {
+        let digest = ov.entries[rel]!;
+        if digest == WHITEOUT_SENTINEL { continue; }
+        if !rel.ends_with(".lina") && !rel.ends_with(".memex") { continue; }
+        let ok = true;
+        let src = blob_get_str(store_dir, digest) absolve |_| { ok = false; "" };
+        if !ok { continue; }
+        for spec in extract_use_specs(rel, src) {
+            for cand in candidate_use_paths(rel, spec) {
+                out.push(norm_rel_path(cand));
+            }
+        }
+    }
+    unique_sorted(out)
+}
+
+fn overlay_to_meta(store_dir: str, ov: Overlay) -> OverlayMeta @scans {
+    let paths: [str] = [];
+    for k in ov.entries.keys().sorted() {
+        paths.push(norm_rel_path(k));
+    }
+    OverlayMeta {
+        overlay_id = ov.overlay_id,
+        item_id = ov.item_id,
+        topic = ov.topic,
+        parent_snap = ov.parent_snap,
+        layers = ov.layers,
+        paths = unique_sorted(paths),
+        deps_paths = overlay_dep_paths(store_dir, ov),
+        touched_defs = unique_sorted(ov.touched_defs),
+        requires_host_sha = ov.requires_host_sha,
+        timestamp_ms = ov.timestamp_ms,
+    }
+}
+
+fn lists_overlap(a: [str], b: [str]) -> bool {
+    for x in a {
+        for y in b {
+            if x == y { return true; }
+        }
+    }
+    false
+}
+
+/// True iff two overlays must coalesce because of `ns9` lineage, overlapping
+/// files, overlapping defs, or mutual quoted-`use` dependency closure.
+fn overlays_coupled(a: OverlayMeta, b: OverlayMeta) -> bool @scans {
+    // Causal `ns9` layer reference
+    if a.layers.contains(b.overlay_id) || b.layers.contains(a.overlay_id) {
+        return true;
+    }
+    // Same touched file path
+    if lists_overlap(a.paths, b.paths) {
+        return true;
+    }
+    // Shared Capillary / def identifier
+    if lists_overlap(a.touched_defs, b.touched_defs) {
+        return true;
+    }
+    // Dependency edge via quoted `use` closure
+    if lists_overlap(a.deps_paths, b.paths) || lists_overlap(b.deps_paths, a.paths) {
+        return true;
+    }
+    false
+}
+
+fn sort_metas(metas: [OverlayMeta]) -> [OverlayMeta] {
+    let out: [OverlayMeta] = [];
+    for m in metas { out.push(m); }
+    let n = out.len();
+    for i in 1..n {
+        let cur = out[i];
+        let j = i - 1;
+        while j >= 0 && (out[j].timestamp_ms > cur.timestamp_ms || (out[j].timestamp_ms == cur.timestamp_ms && out[j].overlay_id > cur.overlay_id)) {
+            out[j + 1] = out[j];
+            j -= 1;
+        }
+        out[j + 1] = cur;
+    }
+    out
+}
+
+/// True if overlay `a` directly depends on overlay `b` (i.e. `b` should land first).
+fn overlay_depends_on(a: OverlayMeta, b: OverlayMeta) -> bool {
+    if a.overlay_id == b.overlay_id { return false; }
+    if a.layers.contains(b.overlay_id) { return true; }
+    if lists_overlap(a.deps_paths, b.paths) && !lists_overlap(b.deps_paths, a.paths) {
+        return true;
+    }
+    false
+}
+
+/// Union-find style connected components over coupling predicate.
+fn group_coupled_overlays(metas: [OverlayMeta]) -> [[OverlayMeta]] {
+    let sorted = sort_metas(metas);
+    let n = sorted.len();
+    let visited: [bool] = [];
+    for _ in 0..n { visited.push(false); }
+    let groups: [[OverlayMeta]] = [];
+
+    for i in 0..n {
+        if visited[i] { continue; }
+        let comp: [OverlayMeta] = [];
+        let queue: [int] = [i];
+        visited[i] = true;
+        let qi = 0;
+        while qi < queue.len() {
+            let idx = queue[qi];
+            qi += 1;
+            comp.push(sorted[idx]);
+            for j in 0..n {
+                if !visited[j] && overlays_coupled(sorted[idx], sorted[j]) {
+                    visited[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+        groups.push(sort_metas(comp));
+    }
+    groups
+}
+
+/// Cluster verified overlays for either `"micro"` (capped batch size, default 5..10)
+/// or `"nightly"` (full sweep across all eligible overlays) mode.
+fn cluster_overlays(
+    metas: [OverlayMeta],
+    mode: str,
+    max_batch: int,
+) -> [Cluster] {
+    let limit = if mode == "nightly" {
+        metas.len()
+    } else if max_batch > 0 {
+        max_batch
+    } else {
+        DEFAULT_MAX_BATCH
+    };
+    let capped = if limit > 0 && metas.len() > limit {
+        sort_metas(metas).slice(0, limit)
+    } else {
+        sort_metas(metas)
+    };
+    let groups = group_coupled_overlays(capped);
+    let clusters: [Cluster] = [];
+
+    for gi in 0..groups.len() {
+        let g = groups[gi];
+        let oids: [str] = [];
+        let iids: [str] = [];
+        let paths: [str] = [];
+        let defs: [str] = [];
+        let req_sha = "";
+        let topic = if g.len() > 0 { g[0].topic } else { "general" };
+        for m in g {
+            oids.push(m.overlay_id);
+            if m.item_id != "" { iids.push(m.item_id); }
+            for p in m.paths { paths.push(p); }
+            for d in m.touched_defs { defs.push(d); }
+            if req_sha == "" && m.requires_host_sha != "" {
+                req_sha = m.requires_host_sha;
+            }
+        }
+        let cid = f"cluster-{gi}-{oids[0]}";
+        clusters.push(Cluster {
+            cluster_id = cid,
+            topic,
+            overlay_ids = oids,
+            item_ids = unique_sorted(iids),
+            paths = unique_sorted(paths),
+            touched_defs = unique_sorted(defs),
+            depends_on = [],
+            requires_host_sha = req_sha,
+        });
+    }
+
+    // Annotate inter-cluster dependency edges if an overlay explicitly references
+    // a layer or path from another cluster.
+    let by_ov: {int} = dict::new();
+    for ci in 0..clusters.len() {
+        for oid in clusters[ci].overlay_ids {
+            by_ov[oid] = ci;
+        }
+    }
+    let meta_by_ov: {OverlayMeta} = dict::new();
+    for m in capped {
+        meta_by_ov[m.overlay_id] = m;
+    }
+    let result: [Cluster] = [];
+    for ci in 0..clusters.len() {
+        let c = clusters[ci];
+        let deps: [str] = [];
+        for oid in c.overlay_ids {
+            let m = meta_by_ov[oid]!;
+            for lid in m.layers {
+                if by_ov.get(lid) != null {
+                    let dj = by_ov[lid]!;
+                    if dj != ci {
+                        deps.push(clusters[dj].cluster_id);
+                    }
+                }
+            }
+        }
+        result.push(Cluster {
+            cluster_id = c.cluster_id,
+            topic = c.topic,
+            overlay_ids = c.overlay_ids,
+            item_ids = c.item_ids,
+            paths = c.paths,
+            touched_defs = c.touched_defs,
+            depends_on = unique_sorted(deps),
+            requires_host_sha = c.requires_host_sha,
+        });
+    }
+    result
+}
+
+// ── Inline Pure Checks ────────────────────────────────────────────────────
+
+check {
+    let a = OverlayMeta {
+        overlay_id = "ov1", item_id = "i1", topic = "kit", parent_snap = "s0",
+        layers = [], paths = ["tools/a.lina"], deps_paths = [], touched_defs = ["fn.a"],
+        requires_host_sha = "", timestamp_ms = 1,
+    };
+    let b = OverlayMeta {
+        overlay_id = "ov2", item_id = "i2", topic = "app", parent_snap = "s0",
+        layers = [], paths = ["tools/b.lina"], deps_paths = ["tools/a.lina"], touched_defs = ["fn.b"],
+        requires_host_sha = "", timestamp_ms = 2,
+    };
+    let c = OverlayMeta {
+        overlay_id = "ov3", item_id = "i3", topic = "docs", parent_snap = "s0",
+        layers = [], paths = ["docs/x.memex"], deps_paths = [], touched_defs = ["doc.x"],
+        requires_host_sha = "", timestamp_ms = 3,
+    };
+    let cs = cluster_overlays([a, b, c], "micro", 10);
+    cs.len() == 2 && cs[0].overlay_ids == ["ov1", "ov2"] && cs[1].overlay_ids == ["ov3"]
+}

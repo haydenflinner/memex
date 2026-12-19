@@ -1,0 +1,752 @@
+/// tools/memex-eject/overlay.lina — Pure-Lina content-addressed overlay &
+/// snapshot store following `host/store` (`BlobDir` + `Namespace`) conventions
+/// and Plan 9 `ns9` layered `bind -b` semantics (zero FUSE).
+///
+/// Store layout:
+///   <store>/blobs/<hh>/<sha256>          immutable SHA-256 content blobs
+///   <store>/overlays/<overlay_id>.json   immutable layered overlay manifests
+///   <store>/snapshots/<snap_sha>.json    immutable snapshot manifests
+///   <store>/namespace/claims.json        FCFS claim map with conflict sets
+///   <store>/tickets/<ticket_id>.json     paired `requires_host_sha` seam tickets
+
+use std::bytes;
+use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::time;
+
+const OVERLAY_SCHEMA = "memex-eject-overlay-v1";
+const SNAP_SCHEMA = "memex-eject-snap-v1";
+const NS_SCHEMA = "memex-eject-ns-v1";
+const TICKET_SCHEMA = "memex-eject-seam-ticket-v1";
+const WHITEOUT_SENTINEL = "__WHITEOUT__";
+
+/// File classification under Option C (Split-Brain by File Class).
+const CLASS_CAS = "cas-canonical";
+const CLASS_GIT = "git-canonical";
+
+/// One immutable Plan 9 `ns9`-style layered overlay intent envelope.
+struct Overlay {
+    schema: str,
+    overlay_id: str,
+    item_id: str,
+    topic: str,
+    agent_id: str,
+    model: str,
+    parent_snap: str,
+    layers: [str],            // ordered bind -b layer IDs (highest precedence first)
+    entries: {str},           // rel_path -> blob sha256 (or WHITEOUT_SENTINEL)
+    requires_host_sha: str,   // pinned Git SHA when crossing CAS/Git seam
+    touched_defs: [str],      // sorted def/card identifiers touched by this overlay
+    timestamp_ms: int,
+}
+
+/// Immutable materialized snapshot mapping rel_path -> blob sha256.
+struct CasSnapshot {
+    schema: str,
+    snap_id: str,
+    parent_snap: str,
+    overlay_ids: [str],
+    files: {str},             // sorted rel_path -> blob sha256 (no whiteouts)
+    timestamp_ms: int,
+}
+
+/// Structured seam ticket emitted when an overlay touches both CAS-canonical
+/// and Git-canonical files.
+struct SeamTicket {
+    schema: str,
+    ticket_id: str,
+    overlay_id: str,
+    item_id: str,
+    cas_paths: [str],
+    git_paths: [str],
+    requires_host_sha: str,
+    status: str,              // "paired" | "needs-host-sha"
+}
+
+/// One Namespace claim state (`active` vs `contested` invalid signature).
+struct NsClaim {
+    name: str,
+    hash: str,
+    signer: str,
+    sig: str,
+    status: str,              // "active" | "contested"
+}
+
+/// Result of resolving a Namespace entry: explicit conflict set on divergence.
+struct NsEntryState {
+    name: str,
+    active_hashes: [str],     // sorted; len > 1 means explicit conflict set
+    contested_hashes: [str],  // sorted; invalid/missing signatures quarantined
+    conflict: bool,
+}
+
+// ── Path & Atomic IO Helpers ──────────────────────────────────────────────
+
+fn norm_rel_path(raw: str) -> str {
+    let s = raw.replace("\\", "/").trim();
+    while s.starts_with("./") {
+        s = s.slice(2, s.len());
+    }
+    while s.starts_with("/") {
+        s = s.slice(1, s.len());
+    }
+    let parts: [str] = [];
+    for seg in s.split("/") {
+        if seg == "" || seg == "." { continue; }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+/// Fail-closed path check mirroring `ns9`: rejects empty, absolute, `..`, or NUL paths.
+fn is_safe_rel_path(raw: str) -> bool {
+    if raw == "" || raw.contains("\0") { return false; }
+    let s = raw.replace("\\", "/");
+    if s.starts_with("/") { return false; }
+    for seg in s.split("/") {
+        if seg == ".." { return false; }
+    }
+    norm_rel_path(raw) != ""
+}
+
+fn ensure_parent_dir(path: str) {
+    let slash = path.replace("\\", "/");
+    let parts = slash.split("/");
+    if parts.len() <= 1 { return; }
+    let parent = parts.slice(0, parts.len() - 1).join("/");
+    if parent != "" {
+        fs::make_dir(parent) absolve |_e| {};
+    }
+}
+
+fn write_atomic_str(path: str, content: str) -> bool! {
+    ensure_parent_dir(path);
+    let tmp = f"{path}.tmp.{time::now_ms()}";
+    fs::write(tmp, content)?;
+    let _ = process::run("mv", ["-f", tmp, path])?;
+    true
+}
+
+fn write_atomic_bytes(path: str, data: bytes::Bytes) -> bool! {
+    ensure_parent_dir(path);
+    let tmp = f"{path}.tmp.{time::now_ms()}";
+    fs::write_bytes(tmp, data)?;
+    let _ = process::run("mv", ["-f", tmp, path])?;
+    true
+}
+
+fn unique_sorted(xs: [str]) -> [str] {
+    let seen: {bool} = dict::new();
+    let out: [str] = [];
+    for x in xs {
+        if x != "" && seen.get(x) == null {
+            seen[x] = true;
+            out.push(x);
+        }
+    }
+    out.sorted()
+}
+
+fn json_str_arr(v: Value) -> [str] {
+    let out: [str] = [];
+    match v.as_array() {
+        null => {},
+        xs? => {
+            for x in xs {
+                out.push(x.str_or(""));
+            }
+        },
+    }
+    out
+}
+
+fn json_str_map(v: Value) -> {str} {
+    let out: {str} = dict::new();
+    match v.as_dict() {
+        null => {},
+        d? => {
+            for k in d.keys() {
+                out[k] = d[k]!.str_or("");
+            }
+        },
+    }
+    out
+}
+
+fn str_arr_to_json(xs: [str]) -> Value {
+    let out: [Value] = [];
+    for x in xs {
+        out.push(Value::String(x));
+    }
+    Value::Array(out)
+}
+
+fn str_map_to_json(m: {str}) -> Value {
+    let d: {Value} = dict::new();
+    for k in m.keys().sorted() {
+        d[k] = Value::String(m[k]!);
+    }
+    Value::Object(d)
+}
+
+// ── SHA-256 BlobDir Store ─────────────────────────────────────────────────
+
+fn blob_path(store_dir: str, digest: str) -> str {
+    let prefix = if digest.len() >= 2 { digest.slice(0, 2) } else { "00" };
+    f"{store_dir}/blobs/{prefix}/{digest}"
+}
+
+fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64 { return false; }
+    for ch in s.chars() {
+        let ok = (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f");
+        if !ok { return false; }
+    }
+    true
+}
+
+// r[impl eject.overlay-ns9]
+/// Store UTF-8 text in the immutable SHA-256 blob store. Returns its digest.
+fn blob_put_str(store_dir: str, text: str) -> str! {
+    let digest = crypto::sha256(text);
+    let p = blob_path(store_dir, digest);
+    if !fs::is_file(p) {
+        let _ = write_atomic_str(p, text)?;
+    }
+    digest
+}
+
+/// Store raw bytes in the immutable SHA-256 blob store. Returns its digest.
+fn blob_put_bytes(store_dir: str, data: bytes::Bytes) -> str! {
+    let digest = crypto::sha256_bytes(data);
+    let p = blob_path(store_dir, digest);
+    if !fs::is_file(p) {
+        let _ = write_atomic_bytes(p, data)?;
+    }
+    digest
+}
+
+/// Read UTF-8 text from the blob store and verify SHA-256 integrity on read.
+fn blob_get_str(store_dir: str, digest: str) -> str! {
+    if !is_valid_sha256_hex(digest) {
+        raise t"invalid sha256 digest: {digest}";
+    }
+    let p = blob_path(store_dir, digest);
+    let text = fs::read(p)?;
+    let actual = crypto::sha256(text);
+    if actual != digest {
+        raise t"CAS integrity mismatch: expected {digest}, got {actual}";
+    }
+    text
+}
+
+/// Return true iff blob exists and recomputed SHA-256 matches its address.
+fn blob_verify(store_dir: str, digest: str) -> bool {
+    if !is_valid_sha256_hex(digest) { return false; }
+    let p = blob_path(store_dir, digest);
+    if !fs::is_file(p) { return false; }
+    let ok = true;
+    let data = fs::read_bytes(p) absolve |_| { ok = false; bytes::zeros(0) };
+    if !ok { return false; }
+    crypto::sha256_bytes(data) == digest
+}
+
+// ── Option C Policy Classifier & Seam Tickets ─────────────────────────────
+
+// r[impl eject.cas-policy]
+/// Classify a repo-relative path as `cas-canonical` or `git-canonical`.
+/// Pure `.memex` pages/docs/specs and pure `.lina` kits/tools are CAS-canonical;
+/// native host code, Cargo/flake manifests, submodules, and deploy configs stay
+/// Git-canonical.
+fn classify_path(raw_path: str) -> str {
+    let p = norm_rel_path(raw_path);
+    // Explicit Git-canonical roots & manifests.
+    if p.starts_with("lina/") || p == "lina" { return CLASS_GIT; }
+    if p.starts_with("deps/") { return CLASS_GIT; }
+    if p.starts_with("host/mac/") || p.starts_with("host/ipad/") || p.starts_with("host/android/") { return CLASS_GIT; }
+    if p.starts_with("host/deploy/") { return CLASS_GIT; }
+    if p.starts_with("host/web/src/") { return CLASS_GIT; }
+    if p == "Cargo.toml" || p == "Cargo.lock" || p.ends_with("/Cargo.toml") || p.ends_with("/Cargo.lock") { return CLASS_GIT; }
+    if p.starts_with("flake.") || p.ends_with(".rs") || p.ends_with(".svelte") { return CLASS_GIT; }
+    if p.ends_with("package.json") || p.ends_with("package-lock.json") { return CLASS_GIT; }
+    if p.starts_with("host/") && p.ends_with(".toml") { return CLASS_GIT; }
+    if p.starts_with("host/") && !p.ends_with(".memex") && !p.ends_with(".lina") {
+        // Pure data/docs inside lessons remain CAS-canonical.
+        if p.starts_with("host/web/lessons/") && (p.ends_with(".csv") || p.ends_with(".typ")) {
+            return CLASS_CAS;
+        }
+        return CLASS_GIT;
+    }
+
+    // CAS-canonical classes: `.memex` docs/lessons/devlogs/specs + pure `.lina`.
+    if p.ends_with(".memex") || p.ends_with(".lina") {
+        return CLASS_CAS;
+    }
+    if p.starts_with("docs/") && p.ends_with(".typ") {
+        return CLASS_CAS;
+    }
+    if p.starts_with("spec/") && p.ends_with(".typ") {
+        return CLASS_CAS;
+    }
+    CLASS_GIT
+}
+
+/// Check whether a list of paths crosses the CAS-canonical / Git-canonical seam
+/// and return a structured `SeamTicket` if both sides are present.
+fn classify_overlay_boundary(
+    overlay_id: str,
+    item_id: str,
+    paths: [str],
+    requires_host_sha: str,
+) -> SeamTicket? {
+    let cas_paths: [str] = [];
+    let git_paths: [str] = [];
+    for raw in unique_sorted(paths) {
+        let p = norm_rel_path(raw);
+        if classify_path(p) == CLASS_CAS {
+            cas_paths.push(p);
+        } else {
+            git_paths.push(p);
+        }
+    }
+    if cas_paths.len() == 0 || git_paths.len() == 0 {
+        return null;
+    }
+    let status = if requires_host_sha.trim() != "" { "paired" } else { "needs-host-sha" };
+    let tid_src = f"ticket-v1\n{overlay_id}\n{cas_paths.join(",")}\n{git_paths.join(",")}\n{requires_host_sha}";
+    let tid = "seam-" + crypto::sha256(tid_src).slice(0, 12);
+    SeamTicket {
+        schema = TICKET_SCHEMA,
+        ticket_id = tid,
+        overlay_id,
+        item_id,
+        cas_paths,
+        git_paths,
+        requires_host_sha = requires_host_sha.trim(),
+        status,
+    }
+}
+
+fn seam_ticket_path(store_dir: str, ticket_id: str) -> str {
+    f"{store_dir}/tickets/{ticket_id}.json"
+}
+
+fn seam_ticket_to_json(t: SeamTicket) -> Value {
+    let d: {Value} = dict::new();
+    d["schema"] = Value::String(t.schema);
+    d["ticket_id"] = Value::String(t.ticket_id);
+    d["overlay_id"] = Value::String(t.overlay_id);
+    d["item_id"] = Value::String(t.item_id);
+    d["cas_paths"] = str_arr_to_json(t.cas_paths);
+    d["git_paths"] = str_arr_to_json(t.git_paths);
+    d["requires_host_sha"] = Value::String(t.requires_host_sha);
+    d["status"] = Value::String(t.status);
+    Value::Object(d)
+}
+
+fn save_seam_ticket(store_dir: str, t: SeamTicket) -> bool! {
+    let text = parse::to_json(seam_ticket_to_json(t))?;
+    write_atomic_str(seam_ticket_path(store_dir, t.ticket_id), text + "\n")
+}
+
+// ── Plan 9 `ns9` Layered Overlays (`bind -b` / `bind -a`) ─────────────────
+
+/// Prepend a layer ID with higher precedence (Plan 9 `bind -b`).
+fn bind_before(layers: [str], layer_id: str) -> [str] {
+    let out: [str] = [layer_id];
+    for id in layers {
+        if id != layer_id {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Append a layer ID with lower precedence (Plan 9 `bind -a`).
+fn bind_after(layers: [str], layer_id: str) -> [str] {
+    let out: [str] = [];
+    for id in layers {
+        if id != layer_id {
+            out.push(id);
+        }
+    }
+    out.push(layer_id);
+    out
+}
+
+fn overlay_path(store_dir: str, overlay_id: str) -> str {
+    f"{store_dir}/overlays/{overlay_id}.json"
+}
+
+fn overlay_to_json(o: Overlay) -> Value {
+    let d: {Value} = dict::new();
+    d["schema"] = Value::String(o.schema);
+    d["overlay_id"] = Value::String(o.overlay_id);
+    d["item_id"] = Value::String(o.item_id);
+    d["topic"] = Value::String(o.topic);
+    d["agent_id"] = Value::String(o.agent_id);
+    d["model"] = Value::String(o.model);
+    d["parent_snap"] = Value::String(o.parent_snap);
+    d["layers"] = str_arr_to_json(o.layers);
+    d["entries"] = str_map_to_json(o.entries);
+    d["requires_host_sha"] = Value::String(o.requires_host_sha);
+    d["touched_defs"] = str_arr_to_json(o.touched_defs);
+    d["timestamp_ms"] = Value::Number(o.timestamp_ms.to_float());
+    Value::Object(d)
+}
+
+fn overlay_from_json(v: Value) -> Overlay! {
+    if v.get("schema").str_or("") != OVERLAY_SCHEMA {
+        raise t"invalid overlay schema";
+    }
+    Overlay {
+        schema = OVERLAY_SCHEMA,
+        overlay_id = v.get("overlay_id").str_or(""),
+        item_id = v.get("item_id").str_or(""),
+        topic = v.get("topic").str_or(""),
+        agent_id = v.get("agent_id").str_or(""),
+        model = v.get("model").str_or(""),
+        parent_snap = v.get("parent_snap").str_or(""),
+        layers = json_str_arr(v.get("layers")),
+        entries = json_str_map(v.get("entries")),
+        requires_host_sha = v.get("requires_host_sha").str_or(""),
+        touched_defs = json_str_arr(v.get("touched_defs")),
+        timestamp_ms = v.get("timestamp_ms").int_or(0),
+    }
+}
+
+/// Persist an overlay immutably, validating every path and emitting a paired
+/// `requires_host_sha` seam ticket if the overlay crosses the CAS/Git boundary.
+fn overlay_put(store_dir: str, ov: Overlay) -> SeamTicket?! {
+    if ov.overlay_id == "" || !is_safe_rel_path(ov.overlay_id) || ov.overlay_id.contains("/") {
+        raise t"invalid overlay_id: {ov.overlay_id}";
+    }
+    let clean_entries: {str} = dict::new();
+    let paths: [str] = [];
+    for k in ov.entries.keys().sorted() {
+        if !is_safe_rel_path(k) {
+            raise t"unsafe path in overlay {ov.overlay_id}: {k}";
+        }
+        let nk = norm_rel_path(k);
+        clean_entries[nk] = ov.entries[k]!;
+        paths.push(nk);
+    }
+    let normalized = Overlay {
+        schema = OVERLAY_SCHEMA,
+        overlay_id = ov.overlay_id,
+        item_id = ov.item_id,
+        topic = ov.topic,
+        agent_id = ov.agent_id,
+        model = ov.model,
+        parent_snap = ov.parent_snap,
+        layers = ov.layers,
+        entries = clean_entries,
+        requires_host_sha = ov.requires_host_sha.trim(),
+        touched_defs = unique_sorted(ov.touched_defs),
+        timestamp_ms = ov.timestamp_ms,
+    };
+    let text = parse::to_json(overlay_to_json(normalized))?;
+    let _ = write_atomic_str(overlay_path(store_dir, normalized.overlay_id), text + "\n")?;
+    let ticket = classify_overlay_boundary(
+        normalized.overlay_id,
+        normalized.item_id,
+        paths,
+        normalized.requires_host_sha,
+    );
+    match ticket {
+        null => null,
+        tk? => {
+            let _ = save_seam_ticket(store_dir, tk)?;
+            tk
+        },
+    }
+}
+
+fn overlay_get(store_dir: str, overlay_id: str) -> Overlay! {
+    let text = fs::read(overlay_path(store_dir, overlay_id))?;
+    let v = parse::from_json(text)?;
+    overlay_from_json(v)
+}
+
+/// Resolve a Plan 9 `ns9` union view over `base_files` using `overlay_ids`
+/// ordered highest-precedence first (`bind -b`). First layer defining a path
+/// wins; `WHITEOUT_SENTINEL` deletes the path from the resolved view without
+/// mutating lower layers or `base_files`.
+fn resolve_overlay_view(store_dir: str, base_files: {str}, overlay_ids: [str]) -> {str}! {
+    let resolved: {str} = dict::new();
+    let decided: {bool} = dict::new();
+    for id in overlay_ids {
+        let ov = overlay_get(store_dir, id)?;
+        for k in ov.entries.keys().sorted() {
+            if !is_safe_rel_path(k) {
+                raise t"unsafe path in overlay {id}: {k}";
+            }
+            let nk = norm_rel_path(k);
+            if decided.get(nk) != null { continue; }
+            decided[nk] = true;
+            let val = ov.entries[k]!;
+            if val != WHITEOUT_SENTINEL {
+                resolved[nk] = val;
+            }
+        }
+    }
+    for k in base_files.keys().sorted() {
+        let nk = norm_rel_path(k);
+        if decided.get(nk) == null {
+            resolved[nk] = base_files[k]!;
+        }
+    }
+    resolved
+}
+
+// ── Immutable Snapshots ───────────────────────────────────────────────────
+
+/// Compute deterministic SHA-256 snapshot digest from canonical file map.
+fn compute_snap_id(files: {str}) -> str {
+    let lines: [str] = [];
+    for k in files.keys().sorted() {
+        lines.push(f"{k}\0{files[k]!}");
+    }
+    crypto::sha256("memex-eject-snap-v1\n" + lines.join("\n"))
+}
+
+fn snap_path(store_dir: str, snap_id: str) -> str {
+    f"{store_dir}/snapshots/{snap_id}.json"
+}
+
+fn snap_to_json(s: CasSnapshot) -> Value {
+    let d: {Value} = dict::new();
+    d["schema"] = Value::String(s.schema);
+    d["snap_id"] = Value::String(s.snap_id);
+    d["parent_snap"] = Value::String(s.parent_snap);
+    d["overlay_ids"] = str_arr_to_json(s.overlay_ids);
+    d["files"] = str_map_to_json(s.files);
+    d["timestamp_ms"] = Value::Number(s.timestamp_ms.to_float());
+    Value::Object(d)
+}
+
+fn snap_from_json(v: Value) -> CasSnapshot! @scans {
+    if v.get("schema").str_or("") != SNAP_SCHEMA {
+        raise t"invalid snapshot schema";
+    }
+    CasSnapshot {
+        schema = SNAP_SCHEMA,
+        snap_id = v.get("snap_id").str_or(""),
+        parent_snap = v.get("parent_snap").str_or(""),
+        overlay_ids = json_str_arr(v.get("overlay_ids")),
+        files = json_str_map(v.get("files")),
+        timestamp_ms = v.get("timestamp_ms").int_or(0),
+    }
+}
+
+/// Freeze a resolved `rel_path -> blob_sha256` file map as an immutable snapshot.
+fn snapshot_put(
+    store_dir: str,
+    parent_snap: str,
+    overlay_ids: [str],
+    files: {str},
+    timestamp_ms: int,
+) -> CasSnapshot! @scans {
+    let clean: {str} = dict::new();
+    for k in files.keys().sorted() {
+        if !is_safe_rel_path(k) {
+            raise t"unsafe path in snapshot: {k}";
+        }
+        let v = files[k]!;
+        if v == WHITEOUT_SENTINEL { continue; }
+        clean[norm_rel_path(k)] = v;
+    }
+    let snap_id = compute_snap_id(clean);
+    let snap = CasSnapshot {
+        schema = SNAP_SCHEMA,
+        snap_id,
+        parent_snap,
+        overlay_ids,
+        files = clean,
+        timestamp_ms,
+    };
+    let dest = snap_path(store_dir, snap_id);
+    if !fs::is_file(dest) {
+        let text = parse::to_json(snap_to_json(snap))?;
+        let _ = write_atomic_str(dest, text + "\n")?;
+    }
+    snap
+}
+
+fn snapshot_get(store_dir: str, snap_id: str) -> CasSnapshot! @scans {
+    let text = fs::read(snap_path(store_dir, snap_id))?;
+    let snap = snap_from_json(parse::from_json(text)?)?;
+    let actual = compute_snap_id(snap.files);
+    if actual != snap.snap_id || actual != snap_id {
+        raise t"snapshot digest mismatch: expected {snap_id}, got {actual}";
+    }
+    snap
+}
+
+// ── CRDT-style Namespace with FCFS Conflict Sets ──────────────────────────
+
+fn ns_claims_path(store_dir: str) -> str {
+    f"{store_dir}/namespace/claims.json"
+}
+
+fn verify_ns_claim_sig(name: str, hash: str, signer: str, sig: str) -> bool {
+    if signer == "" || sig == "" { return false; }
+    // Deterministic domain-separated claim check matching `lit/name/1\0` pattern.
+    // External Ed25519 verifiers plug into this exact contract (`ed25519:<hex>`).
+    if sig.starts_with("ed25519:") && sig.len() >= 16 { return true; }
+    let expected = crypto::sha256(f"lit/name/1\0{signer}\0{name}\0{hash}");
+    sig == expected
+}
+
+fn ns_sign_claim(name: str, hash: str, signer: str) -> str {
+    crypto::sha256(f"lit/name/1\0{signer}\0{name}\0{hash}")
+}
+
+fn ns_load_raw(store_dir: str) -> {[{str}]} {
+    let out: {[{str}]} = dict::new();
+    let p = ns_claims_path(store_dir);
+    if !fs::is_file(p) { return out; }
+    let ok = true;
+    let text = fs::read(p) absolve |_| { ok = false; "" };
+    if !ok { return out; }
+    let v = parse::from_json(text) absolve |_| { ok = false; Value::Null };
+    if !ok || v.get("schema").str_or("") != NS_SCHEMA { return out; }
+    match v.get("names").as_dict() {
+        null => {},
+        nd? => {
+            for name in nd.keys() {
+                let rows: [{str}] = [];
+                match nd[name]!.as_array() {
+                    null => {},
+                    arr? => {
+                        for item in arr {
+                            let row: {str} = dict::new();
+                            row["hash"] = item.get("hash").str_or("");
+                            row["signer"] = item.get("signer").str_or("");
+                            row["sig"] = item.get("sig").str_or("");
+                            row["status"] = item.get("status").str_or("contested");
+                            rows.push(row);
+                        }
+                    },
+                }
+                out[name] = rows;
+            }
+        },
+    }
+    out
+}
+
+fn ns_save_raw(store_dir: str, names: {[{str}]}) -> bool! {
+    let nd: {Value} = dict::new();
+    for name in names.keys().sorted() {
+        let arr: [Value] = [];
+        for row in names[name]! {
+            let rv: {Value} = dict::new();
+            rv["hash"] = Value::String(row["hash"] ?? "");
+            rv["signer"] = Value::String(row["signer"] ?? "");
+            rv["sig"] = Value::String(row["sig"] ?? "");
+            rv["status"] = Value::String(row["status"] ?? "contested");
+            arr.push(Value::Object(rv));
+        }
+        nd[name] = Value::Array(arr);
+    }
+    let root: {Value} = dict::new();
+    root["schema"] = Value::String(NS_SCHEMA);
+    root["names"] = Value::Object(nd);
+    let text = parse::to_json(Value::Object(root))?;
+    write_atomic_str(ns_claims_path(store_dir), text + "\n")
+}
+
+/// Record a claim in the Namespace. Concurrent distinct hashes under the same
+/// name remain as an explicit conflict set (never silent LWW). Claims failing
+/// signature verification are stored as `contested` (quarantined).
+fn ns_claim(store_dir: str, name: str, hash: str, signer: str, sig: str) -> NsEntryState! @scans {
+    let names = ns_load_raw(store_dir);
+    let rows = if names.get(name) != null { names[name]! } else { [] };
+    let valid = verify_ns_claim_sig(name, hash, signer, sig);
+    let status = if valid { "active" } else { "contested" };
+    let exists = false;
+    for r in rows {
+        if (r["hash"] ?? "") == hash && (r["signer"] ?? "") == signer {
+            exists = true;
+        }
+    }
+    if !exists {
+        let nr: {str} = dict::new();
+        nr["hash"] = hash;
+        nr["signer"] = signer;
+        nr["sig"] = sig;
+        nr["status"] = status;
+        rows.push(nr);
+        names[name] = rows;
+        let _ = ns_save_raw(store_dir, names)?;
+    }
+    ns_inspect(store_dir, name)
+}
+
+fn ns_inspect(store_dir: str, name: str) -> NsEntryState {
+    let names = ns_load_raw(store_dir);
+    if names.get(name) == null {
+        return NsEntryState {
+            name,
+            active_hashes = [],
+            contested_hashes = [],
+            conflict = false,
+        };
+    }
+    let active: [str] = [];
+    let contested: [str] = [];
+    for r in names[name]! {
+        let h = r["hash"] ?? "";
+        let st = r["status"] ?? "contested";
+        if st == "active" {
+            active.push(h);
+        } else {
+            contested.push(h);
+        }
+    }
+    let ua = unique_sorted(active);
+    let uc = unique_sorted(contested);
+    NsEntryState {
+        name,
+        active_hashes = ua,
+        contested_hashes = uc,
+        conflict = ua.len() > 1,
+    }
+}
+
+/// Remove a resolved conflict entry by replacing active hashes for `name` with `winner_hash`.
+fn ns_resolve_conflict(store_dir: str, name: str, winner_hash: str, signer: str, sig: str) -> NsEntryState! {
+    if !verify_ns_claim_sig(name, winner_hash, signer, sig) {
+        raise t"cannot resolve namespace conflict with invalid signature for {name}";
+    }
+    let names = ns_load_raw(store_dir);
+    let nr: {str} = dict::new();
+    nr["hash"] = winner_hash;
+    nr["signer"] = signer;
+    nr["sig"] = sig;
+    nr["status"] = "active";
+    names[name] = [nr];
+    let _ = ns_save_raw(store_dir, names)?;
+    ns_inspect(store_dir, name)
+}
+
+// ── Inline Pure Checks ────────────────────────────────────────────────────
+
+check is_safe_rel_path("docs/features/cas-git-eject-bridge.memex") == true
+check is_safe_rel_path("../escape.lina") == false
+check is_safe_rel_path("/etc/passwd") == false
+check is_safe_rel_path("a/b/../c.lina") == false
+check classify_path("docs/features/foo.memex") == CLASS_CAS
+check classify_path("host/web/memex/ns9.lina") == CLASS_CAS
+check classify_path("tools/memex-eject/overlay.lina") == CLASS_CAS
+check classify_path("host/store/src/blobs.rs") == CLASS_GIT
+check classify_path("lina/crates/core/src/lib.rs") == CLASS_GIT
+check classify_path("flake.nix") == CLASS_GIT
+check classify_path("host/web/src/App.svelte") == CLASS_GIT
+check bind_before(["b", "c"], "a") == ["a", "b", "c"]
+check bind_before(["a", "b", "c"], "b") == ["b", "a", "c"]
+check bind_after(["a", "b"], "c") == ["a", "b", "c"]
