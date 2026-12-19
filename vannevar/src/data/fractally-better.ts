@@ -1,6 +1,7 @@
 // The 12 facets for the diamond and /foundations, the numbers for the
-// 3.5M-game chess GPU benchmark, and the 1M-entity ECS vs. Rust Bevy
-// benchmark numbers.
+// 3.5M-game chess GPU benchmark, the 1M-entity ECS vs. Rust Bevy
+// benchmark numbers, and the Apple M3 Max Trapping Rain Water benchmark
+// numbers (Lina VM interpreter, C++20, and Shokado Native Metal AIR).
 
 export type ClusterId = 'language' | 'data-speed' | 'studio-sync' | 'proof-class';
 
@@ -498,6 +499,93 @@ export const ECS_LOG_BARS: EcsLogBar[] = [
     ms: 0.0727,
     display: '0.0727 ms',
     eps: '13.75B/s',
+    vsFastest: '1.0×',
+    group: 'lina-hero',
+  },
+];
+
+export interface RainWaterLogBar {
+  mode: string;
+  labelTop: string;
+  labelBottom: string;
+  ms: number;
+  display: string;
+  gbps: string;
+  vsFastest: string;
+  group: 'lina-vm' | 'cpp' | 'cpp-opt' | 'lina-hero';
+}
+
+// r[impl bench.rain-water.homepage]
+// Real Apple M3 Max measurements from tools/rain-bench/run_m3_bench.sh
+// (N=10M and N=100M bars, seed 2654435769, exact u64 checksum agreement).
+export const RAIN_WATER_SPEC = {
+  machine: 'Apple M3 Max (14 CPU cores, 30 GPU cores, 36 GB unified memory, Metal 4)',
+  bars10m: '10,000,000',
+  bars100m: '100,000,000',
+  seed: '2654435769',
+  heightRange: '0..1023 (u32, xorshift32)',
+  warmupRuns: '30 warmup / 30 timed runs (C++20 & Metal AIR); 5/10 at 10M and 0/1 at 100M (Lina VM)',
+  commandDir: 'tools/rain-bench',
+  command: 'N=100000000 WARMUP=30 RUNS=30 LINA_WARMUP=0 LINA_RUNS=1 ./run_m3_bench.sh',
+  linaWords: 'h.running(max).zip(h.running_back(max), min).zip(h, -).sum()',
+  linaGlyphs: 'h.🏃‍➡️(max).🤐(h.🏃(max), min).🤐(h, -).sum()',
+  checksum10m: '5116974418',
+  checksum100m: '51153357956',
+  maxDiff: '0',
+  airPasses: '4 Shokado IR kernels (block 1024, superblock 256)',
+  airBytes: '10,322 B AIR',
+  lowerMs: '5.51 ms',
+  gpu100mMs: '3.23 ms',
+  gpu100mGbps: '123.8 GB/s',
+  wall10mAirMs: '0.653 ms',
+  wall10mAirGbps: '61.2 GB/s',
+  wall10mTwoPtrMs: '5.59 ms',
+  wall10mNumericMs: '7.50 ms',
+  wall10mLinaVmMs: '7,330.5 ms',
+  vsNumericScan: '20.2×',
+  vsTwoPointer: '15.6×',
+  vsNumericScan10m: '11.5×',
+  vsTwoPointer10m: '8.6×',
+};
+
+export const RAIN_WATER_LOG_BARS: RainWaterLogBar[] = [
+  {
+    mode: 'lina_vm',
+    labelTop: 'Lina VM 1-liner',
+    labelBottom: 'interpreter · words/glyphs',
+    ms: 74108.0,
+    display: '74.1 s',
+    gbps: '0.0054 GB/s',
+    vsFastest: '21,651×',
+    group: 'lina-vm',
+  },
+  {
+    mode: 'cpp_numeric_scan',
+    labelTop: 'C++20 <numeric>',
+    labelBottom: 'inclusive_scan · 1T',
+    ms: 69.201,
+    display: '69.20 ms',
+    gbps: '5.78 GB/s',
+    vsFastest: '20.2×',
+    group: 'cpp',
+  },
+  {
+    mode: 'cpp_two_pointer',
+    labelTop: 'C++20 2-pointer',
+    labelBottom: 'O(1) space · 1T',
+    ms: 53.4286,
+    display: '53.43 ms',
+    gbps: '7.49 GB/s',
+    vsFastest: '15.6×',
+    group: 'cpp-opt',
+  },
+  {
+    mode: 'metal_air_4pass',
+    labelTop: 'Lina Metal',
+    labelBottom: 'Native AIR · 4-pass',
+    ms: 3.4228,
+    display: '3.42 ms',
+    gbps: '116.9 GB/s',
     vsFastest: '1.0×',
     group: 'lina-hero',
   },

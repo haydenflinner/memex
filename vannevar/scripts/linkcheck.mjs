@@ -49,8 +49,7 @@ if (process.argv[2] === '--resolve-names') {
     const bundle = await server.ssrLoadModule('/src/bundle.ts');
     const out = { shipped: bundle.bundleSpecs().length, names: {} };
     for (const n of names) out.names[n] = bundle.bundleSpecByName(n)?.name ?? null;
-    process.stdout.write('\n__LINKCHECK_JSON__:' + JSON.stringify(out) + '\n');
-    process.exit(0);
+    process.stdout.write('\n__LINKCHECK_JSON__:' + JSON.stringify(out) + '\n', () => process.exit(0));
 }
 
 const args = process.argv.slice(2);
