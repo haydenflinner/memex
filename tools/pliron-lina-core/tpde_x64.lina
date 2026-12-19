@@ -1,0 +1,478 @@
+/// tools/pliron-lina-core/tpde_x64.lina — Single-pass `-O0` `tpde`-style
+/// x86-64 System V AMD64 machine-code emitter over `IrArena`.
+///
+/// Compiles `IrArena` functions directly into raw x86-64 bytes with:
+///   - Frame-pointer prologue/epilogue (`push rbp; mov rbp, rsp; sub rsp, N`)
+///   - System V AMD64 integer arg registers (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`)
+///     and `rax` return value
+///   - Dedicated stack slots per live SSA value + scratch-staged parallel moves
+///     for cycle-free loop-carried block parameters
+///   - Single-pass `rel32` jump backpatching (`jmp`, `je`)
+///   - Direct relocatable ELF64 `.o` emission via `elf64_emit.lina`
+
+use "../isle-lina/bits_compat" as bits;
+use "./ir_arena";
+use "./mir_codec";
+use "./elf64_emit";
+
+struct Rel32Fixup {
+    patch_offset: int,
+    target_bb: int,
+}
+
+struct CallFixup {
+    patch_offset: int,
+    callee_fi: int,
+    callee_name: str,
+}
+
+pub struct EmittedFunc {
+    name: str,
+    code: [int],
+    frame_bytes: int,
+    fixups_patched: int,
+    relocs: [ElfReloc],
+    call_fixups: [CallFixup],
+}
+
+pub struct EmitArenaResult {
+    ok: bool,
+    text: [int],
+    funcs: [ElfFuncSym],
+    relocs: [ElfReloc],
+    elf_bytes: [int],
+    error: str,
+}
+
+// ── Low-level x86-64 byte emission helpers ──────────────────────────────────
+
+fn slot_disp(slot: int) -> int {
+    -((slot + 1) * 8)
+}
+
+fn patch_u32_le(code: inout [int], offset: int, val: int) {
+    code[offset] = val & 255;
+    code[offset + 1] = bits::ushr64(val, 8) & 255;
+    code[offset + 2] = bits::ushr64(val, 16) & 255;
+    code[offset + 3] = bits::ushr64(val, 24) & 255;
+}
+
+/// `mov rax, [rbp + disp32]`
+fn emit_load_rax(code: inout [int], slot: int) {
+    code.push(0x48);
+    code.push(0x8B);
+    code.push(0x85);
+    push_u32_le(&code, slot_disp(slot));
+}
+
+/// `mov rcx, [rbp + disp32]`
+fn emit_load_rcx(code: inout [int], slot: int) {
+    code.push(0x48);
+    code.push(0x8B);
+    code.push(0x8D);
+    push_u32_le(&code, slot_disp(slot));
+}
+
+/// `mov [rbp + disp32], rax`
+fn emit_store_rax(code: inout [int], slot: int) {
+    code.push(0x48);
+    code.push(0x89);
+    code.push(0x85);
+    push_u32_le(&code, slot_disp(slot));
+}
+
+/// Spill System V AMD64 incoming integer arg `arg_idx` (0..=5) to `[rbp + disp32]`.
+fn emit_spill_sysv_arg(code: inout [int], arg_idx: int, slot: int) {
+    let disp = slot_disp(slot);
+    if arg_idx == 0 {
+        // mov [rbp+d32], rdi
+        code.push(0x48); code.push(0x89); code.push(0xBD);
+    } else if arg_idx == 1 {
+        // mov [rbp+d32], rsi
+        code.push(0x48); code.push(0x89); code.push(0xB5);
+    } else if arg_idx == 2 {
+        // mov [rbp+d32], rdx
+        code.push(0x48); code.push(0x89); code.push(0x95);
+    } else if arg_idx == 3 {
+        // mov [rbp+d32], rcx
+        code.push(0x48); code.push(0x89); code.push(0x8D);
+    } else if arg_idx == 4 {
+        // mov [rbp+d32], r8
+        code.push(0x4C); code.push(0x89); code.push(0x85);
+    } else {
+        // mov [rbp+d32], r9
+        code.push(0x4C); code.push(0x89); code.push(0x8D);
+    }
+    push_u32_le(&code, disp);
+}
+
+/// Load stack slot into System V AMD64 outgoing integer arg register `arg_idx` (0..=5).
+fn emit_load_sysv_arg(code: inout [int], arg_idx: int, slot: int) {
+    let disp = slot_disp(slot);
+    if arg_idx == 0 {
+        // mov rdi, [rbp+d32]
+        code.push(0x48); code.push(0x8B); code.push(0xBD);
+    } else if arg_idx == 1 {
+        // mov rsi, [rbp+d32]
+        code.push(0x48); code.push(0x8B); code.push(0xB5);
+    } else if arg_idx == 2 {
+        // mov rdx, [rbp+d32]
+        code.push(0x48); code.push(0x8B); code.push(0x95);
+    } else if arg_idx == 3 {
+        // mov rcx, [rbp+d32]
+        code.push(0x48); code.push(0x8B); code.push(0x8D);
+    } else if arg_idx == 4 {
+        // mov r8, [rbp+d32]
+        code.push(0x4C); code.push(0x8B); code.push(0x85);
+    } else {
+        // mov r9, [rbp+d32]
+        code.push(0x4C); code.push(0x8B); code.push(0x8D);
+    }
+    push_u32_le(&code, disp);
+}
+
+/// Cycle-free parallel move from `src_vals` into `dst_vals` using scratch slots.
+fn emit_parallel_moves(
+    code: inout [int],
+    src_vals: [int],
+    dst_vals: [int],
+    val_slot: [int],
+    scratch_base: int,
+) {
+    let n = src_vals.len();
+    if n == 0 { return; }
+    // Stage into dedicated scratch slots so cyclic swaps like (a, b) <- (b, a + b) never clobber.
+    for i in 0..n {
+        emit_load_rax(&code, val_slot[src_vals[i]]);
+        emit_store_rax(&code, scratch_base + i);
+    }
+    for i in 0..n {
+        emit_load_rax(&code, scratch_base + i);
+        emit_store_rax(&code, val_slot[dst_vals[i]]);
+    }
+}
+
+/// Compile one `IrArena` function to raw x86-64 machine bytes in a single pass.
+// r[impl pliron.lina.tpde-x64]
+pub fn emit_x64_fn(a: IrArena, fid: FnId) -> EmittedFunc @scans {
+    let fi = fn_idx(fid);
+    let fname = a.fn_name[fi];
+    let blocks = a.fn_blocks[fi];
+    let entry_bb = a.fn_entry[fi];
+
+    // 1. Assign compact per-function stack slots to every value belonging to `fi`
+    //    and compute the max branch-arg count for cycle-free parallel moves.
+    let nv = a.val_ty.len();
+    let val_slot: [int] = [];
+    for _ in 0..nv { val_slot.push(-1); }
+    let next_slot = 0;
+    let max_bargs = 0;
+
+    for bi in blocks {
+        for pv in a.block_params[bi] {
+            if val_slot[pv] < 0 {
+                val_slot[pv] = next_slot;
+                next_slot = next_slot + 1;
+            }
+        }
+        for ii in a.block_insts[bi] {
+            if a.inst_dead[ii] { continue; }
+            let rv = a.inst_result[ii];
+            if rv >= 0 && val_slot[rv] < 0 {
+                val_slot[rv] = next_slot;
+                next_slot = next_slot + 1;
+            }
+            let e0 = a.inst_extra_args[ii].len();
+            if e0 > max_bargs { max_bargs = e0; }
+            let e1 = a.inst_else_args[ii].len();
+            if e1 > max_bargs { max_bargs = e1; }
+        }
+    }
+
+    let scratch_base = next_slot;
+    let total_slots = next_slot + max_bargs;
+    let raw_bytes = total_slots * 8;
+    let rem16 = raw_bytes mod 16;
+    let frame_bytes = if rem16 == 0 { raw_bytes } else { raw_bytes + (16 - rem16) };
+    if frame_bytes < 16 { frame_bytes = 16; }
+
+    let code: [int] = [];
+    let bb_offsets: [int] = [];
+    for _ in 0..a.block_fn.len() { bb_offsets.push(-1); }
+    let fixups: [Rel32Fixup] = [];
+    let call_fixups: [CallFixup] = [];
+
+    // 2. Prologue: `push rbp; mov rbp, rsp; sub rsp, frame_bytes`
+    code.push(0x55);
+    code.push(0x48); code.push(0x89); code.push(0xE5);
+    code.push(0x48); code.push(0x81); code.push(0xEC);
+    push_u32_le(&code, frame_bytes);
+
+    // 3. Spill incoming System V AMD64 arguments into entry block parameters.
+    let entry_params = a.block_params[entry_bb];
+    for pi in 0..entry_params.len() {
+        if pi < 6 {
+            emit_spill_sysv_arg(&code, pi, val_slot[entry_params[pi]]);
+        }
+    }
+
+    // 4. Single-pass block emission (entry block first, then remaining blocks in order).
+    let ordered_blocks: [int] = [entry_bb];
+    for bi in blocks {
+        if bi != entry_bb { ordered_blocks.push(bi); }
+    }
+
+    for bi in ordered_blocks {
+        bb_offsets[bi] = code.len();
+        for ii in a.block_insts[bi] {
+            if a.inst_dead[ii] { continue; }
+            let op = a.inst_op[ii];
+            let rv = a.inst_result[ii];
+            let dst = if rv >= 0 { val_slot[rv] } else { -1 };
+
+            match op {
+                OpKind::Nop => {},
+                OpKind::ConstI64 => {
+                    // movabs rax, imm64
+                    code.push(0x48);
+                    code.push(0xB8);
+                    push_u64_le(&code, a.inst_imm[ii]);
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::AddI64 => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    // add rax, [rbp + disp(arg1)]
+                    code.push(0x48); code.push(0x03); code.push(0x85);
+                    push_u32_le(&code, slot_disp(val_slot[a.inst_arg1[ii]]));
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::SubI64 => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    // sub rax, [rbp + disp(arg1)]
+                    code.push(0x48); code.push(0x2B); code.push(0x85);
+                    push_u32_le(&code, slot_disp(val_slot[a.inst_arg1[ii]]));
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::MulI64 => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    // imul rax, [rbp + disp(arg1)]
+                    code.push(0x48); code.push(0x0F); code.push(0xAF); code.push(0x85);
+                    push_u32_le(&code, slot_disp(val_slot[a.inst_arg1[ii]]));
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::AndI64 => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    // and rax, [rbp + disp(arg1)]
+                    code.push(0x48); code.push(0x23); code.push(0x85);
+                    push_u32_le(&code, slot_disp(val_slot[a.inst_arg1[ii]]));
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::OrI64 => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    // or rax, [rbp + disp(arg1)]
+                    code.push(0x48); code.push(0x0B); code.push(0x85);
+                    push_u32_le(&code, slot_disp(val_slot[a.inst_arg1[ii]]));
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::XorI64 => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    // xor rax, [rbp + disp(arg1)]
+                    code.push(0x48); code.push(0x33); code.push(0x85);
+                    push_u32_le(&code, slot_disp(val_slot[a.inst_arg1[ii]]));
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::ShlI64 => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    emit_load_rcx(&code, val_slot[a.inst_arg1[ii]]);
+                    // shl rax, cl
+                    code.push(0x48); code.push(0xD3); code.push(0xE0);
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::UshrI64 => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    emit_load_rcx(&code, val_slot[a.inst_arg1[ii]]);
+                    // shr rax, cl
+                    code.push(0x48); code.push(0xD3); code.push(0xE8);
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::IcmpEq => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    code.push(0x48); code.push(0x3B); code.push(0x85);
+                    push_u32_le(&code, slot_disp(val_slot[a.inst_arg1[ii]]));
+                    // sete al; movzx rax, al
+                    code.push(0x0F); code.push(0x94); code.push(0xC0);
+                    code.push(0x48); code.push(0x0F); code.push(0xB6); code.push(0xC0);
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::IcmpLt => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    code.push(0x48); code.push(0x3B); code.push(0x85);
+                    push_u32_le(&code, slot_disp(val_slot[a.inst_arg1[ii]]));
+                    // setl al (signed <); movzx rax, al
+                    code.push(0x0F); code.push(0x9C); code.push(0xC0);
+                    code.push(0x48); code.push(0x0F); code.push(0xB6); code.push(0xC0);
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::IcmpUlt => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    code.push(0x48); code.push(0x3B); code.push(0x85);
+                    push_u32_le(&code, slot_disp(val_slot[a.inst_arg1[ii]]));
+                    // setb al (unsigned <); movzx rax, al
+                    code.push(0x0F); code.push(0x92); code.push(0xC0);
+                    code.push(0x48); code.push(0x0F); code.push(0xB6); code.push(0xC0);
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::Select => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    // test rax, rax (sets ZF; subsequent movs preserve ZF)
+                    code.push(0x48); code.push(0x85); code.push(0xC0);
+                    // mov rax, [rbp + disp(false_val)]
+                    emit_load_rax(&code, val_slot[a.inst_arg2[ii]]);
+                    // mov rcx, [rbp + disp(true_val)]
+                    emit_load_rcx(&code, val_slot[a.inst_arg1[ii]]);
+                    // cmovne rax, rcx
+                    code.push(0x48); code.push(0x0F); code.push(0x45); code.push(0xC1);
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::Call => {
+                    let cargs = a.inst_extra_args[ii];
+                    for ci in 0..cargs.len() {
+                        if ci < 6 {
+                            emit_load_sysv_arg(&code, ci, val_slot[cargs[ci]]);
+                        }
+                    }
+                    // call rel32 (patched post-link or via ELF relocation)
+                    code.push(0xE8);
+                    let patch_off = code.len();
+                    push_u32_le(&code, 0);
+                    call_fixups.push(CallFixup {
+                        patch_offset = patch_off,
+                        callee_fi = a.inst_imm[ii],
+                        callee_name = a.inst_callee[ii],
+                    });
+                    emit_store_rax(&code, dst);
+                },
+                OpKind::Br => {
+                    let tgt = a.inst_target0[ii];
+                    emit_parallel_moves(&code, a.inst_extra_args[ii], a.block_params[tgt], val_slot, scratch_base);
+                    // jmp rel32
+                    code.push(0xE9);
+                    let patch_off = code.len();
+                    push_u32_le(&code, 0);
+                    fixups.push(Rel32Fixup { patch_offset = patch_off, target_bb = tgt });
+                },
+                OpKind::CondBr => {
+                    let then_bb = a.inst_target0[ii];
+                    let else_bb = a.inst_target1[ii];
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    // test rax, rax
+                    code.push(0x48); code.push(0x85); code.push(0xC0);
+                    // je else_trampoline (rel32)
+                    code.push(0x0F); code.push(0x84);
+                    let je_patch = code.len();
+                    push_u32_le(&code, 0);
+
+                    // then-edge moves + jmp then_bb
+                    emit_parallel_moves(&code, a.inst_extra_args[ii], a.block_params[then_bb], val_slot, scratch_base);
+                    code.push(0xE9);
+                    let then_patch = code.len();
+                    push_u32_le(&code, 0);
+                    fixups.push(Rel32Fixup { patch_offset = then_patch, target_bb = then_bb });
+
+                    // else-edge trampoline target
+                    let else_tramp = code.len();
+                    patch_u32_le(&code, je_patch, else_tramp - (je_patch + 4));
+                    emit_parallel_moves(&code, a.inst_else_args[ii], a.block_params[else_bb], val_slot, scratch_base);
+                    code.push(0xE9);
+                    let else_patch = code.len();
+                    push_u32_le(&code, 0);
+                    fixups.push(Rel32Fixup { patch_offset = else_patch, target_bb = else_bb });
+                },
+                OpKind::Ret => {
+                    emit_load_rax(&code, val_slot[a.inst_arg0[ii]]);
+                    // mov rsp, rbp; pop rbp; ret
+                    code.push(0x48); code.push(0x89); code.push(0xEC);
+                    code.push(0x5D);
+                    code.push(0xC3);
+                },
+            }
+        }
+    }
+
+    // 5. Backpatch all intra-function `rel32` jump displacements.
+    for fx in fixups {
+        let tgt_off = bb_offsets[fx.target_bb];
+        let rel = tgt_off - (fx.patch_offset + 4);
+        patch_u32_le(&code, fx.patch_offset, rel);
+    }
+
+    EmittedFunc {
+        name = fname,
+        code,
+        frame_bytes,
+        fixups_patched = fixups.len(),
+        relocs = [],
+        call_fixups,
+    }
+}
+
+/// Emit all functions in `arena` into one combined `.text` buffer and valid
+/// relocatable ELF64 `.o` byte array.
+pub fn emit_arena_elf64(a: IrArena) -> EmitArenaResult {
+    let text: [int] = [];
+    let funcs: [ElfFuncSym] = [];
+    let relocs: [ElfReloc] = [];
+    let fn_offsets: [int] = [];
+    let all_calls: [(int, CallFixup)] = [];
+
+    let nf = a.fn_name.len();
+    for fi in 0..nf {
+        // Align each function entry to 16 bytes with NOP (0x90)
+        while (text.len() mod 16) != 0 {
+            text.push(0x90);
+        }
+        let start = text.len();
+        fn_offsets.push(start);
+        let ef = emit_x64_fn(a, mk_fn_id(fi));
+        for b in ef.code {
+            text.push(b & 255);
+        }
+        funcs.push(ElfFuncSym {
+            name = ef.name,
+            offset = start,
+            size = ef.code.len(),
+        });
+        for cf in ef.call_fixups {
+            all_calls.push((start, cf));
+        }
+    }
+
+    // Resolve intra-arena direct calls by patching rel32; emit ELF relocations for external symbols.
+    for item in all_calls {
+        let base = item.0;
+        let cf = item.1;
+        let abs_patch = base + cf.patch_offset;
+        if cf.callee_fi >= 0 && cf.callee_fi < fn_offsets.len() {
+            let tgt = fn_offsets[cf.callee_fi];
+            let rel = tgt - (abs_patch + 4);
+            patch_u32_le(&text, abs_patch, rel);
+        } else {
+            relocs.push(ElfReloc {
+                offset = abs_patch,
+                sym_name = cf.callee_name,
+                reloc_type = R_X86_64_PLT32,
+                addend = -4,
+            });
+        }
+    }
+
+    let elf_bytes = emit_elf64_object(ElfObject { text, funcs, relocs });
+    EmitArenaResult {
+        ok = validate_elf64_header(elf_bytes),
+        text,
+        funcs,
+        relocs,
+        elf_bytes,
+        error = "",
+    }
+}
