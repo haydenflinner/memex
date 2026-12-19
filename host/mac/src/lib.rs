@@ -112,8 +112,8 @@ pub fn choose_base(base: &str) {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    hide_quick, hide_slot, is_slot_visible, navigate_slot, settle_activation, show, summon_quick,
-    summon_slot,
+    hide_daily, hide_quick, hide_slot, is_slot_visible, navigate_slot, set_slot_pinned,
+    settle_activation, show, summon_daily, summon_quick, summon_slot,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -149,6 +149,19 @@ pub fn summon_slot(
 #[cfg(not(target_os = "macos"))]
 pub fn hide_quick() {}
 #[cfg(not(target_os = "macos"))]
+pub fn hide_daily() {}
+#[cfg(not(target_os = "macos"))]
+pub fn summon_daily(
+    _url: &str,
+    _home: &host_bridge::WindowHome,
+    _pinned: bool,
+    _ground: (f64, f64, f64),
+) -> Result<host_bridge::WindowBounds, String> {
+    Err("the Floating Daily Note panel needs macOS AppKit".into())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn set_slot_pinned(_slot_id: &str, _pinned: bool) {}
+#[cfg(not(target_os = "macos"))]
 pub fn hide_slot(_slot_id: &str) {}
 #[cfg(not(target_os = "macos"))]
 pub fn is_slot_visible(_slot_id: &str) -> bool {
@@ -164,7 +177,10 @@ mod mac {
     mod bridge;
     mod panel;
     pub use bridge::select;
-    pub use panel::{hide_quick, hide_slot, is_slot_visible, navigate_slot, summon_quick, summon_slot};
+    pub use panel::{
+        hide_daily, hide_quick, hide_slot, is_slot_visible, navigate_slot, set_slot_pinned,
+        summon_daily, summon_quick, summon_slot,
+    };
     use std::cell::RefCell;
     use std::ffi::CString;
 

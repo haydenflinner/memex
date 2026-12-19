@@ -1,12 +1,15 @@
-//! Open the unified Memex Mac shell (main window and/or floating quick panel).
+//! Open the unified Memex Mac shell (main window and/or floating panels).
 #[cfg(target_os = "macos")]
 fn main() {
     use objc2::{class, msg_send, runtime::AnyObject};
     let mut quick_mode = false;
+    let mut daily_mode = false;
     let mut first_arg: Option<std::path::PathBuf> = None;
     for arg in std::env::args_os().skip(1) {
         if arg == "--quick" {
             quick_mode = true;
+        } else if arg == "--daily-note" {
+            daily_mode = true;
         } else if first_arg.is_none() {
             first_arg = Some(std::path::PathBuf::from(arg));
         }
@@ -32,11 +35,19 @@ fn main() {
     let url = std::env::var("MEMEX_MAC_URL").unwrap_or(url);
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        if quick_mode {
-            let state = memex_mac::quick_panel::QuickPanelState::default();
-            let quick_url = state.quick_url(&url);
-            memex_mac::summon_quick(&quick_url, &state.quick().home, (1., 1., 1.))
-                .expect("open Memex quick panel");
+        if quick_mode || daily_mode {
+            let mut state = memex_mac::quick_panel::QuickPanelState::default();
+            if quick_mode {
+                let quick_url = state.quick_url(&url);
+                memex_mac::summon_quick(&quick_url, &state.quick().home, (1., 1., 1.))
+                    .expect("open Memex quick panel");
+            }
+            if daily_mode {
+                let daily = state.summon_daily(None).clone();
+                let daily_url = state.daily_url(&url);
+                memex_mac::summon_daily(&daily_url, &daily.home, daily.pinned, (1., 1., 1.))
+                    .expect("open Daily Note panel");
+            }
         } else {
             memex_mac::show(&url, false, "Memex", (1., 1., 1.)).expect("open Memex");
         }

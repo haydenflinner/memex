@@ -11,23 +11,244 @@ use serde_json::{Value, json};
 use std::io;
 
 // r[impl host.mac.quick-panel]
+// r[impl daily.mac-panel]
 pub const QUICK_PANEL_TITLE: &str = "Memex";
 pub const QUICK_PANEL_WINDOW_ID: &str = "win-mac-quick";
 pub const QUICK_PANEL_AUTOSAVE: &str = "MemexQuickPanel";
 pub const QUICK_PANEL_PAGE: &str = "memex-quick";
 
 pub const DAILY_PANEL_SLOT_ID: &str = "win-mac-daily";
-pub const DAILY_PANEL_TITLE: &str = "Memex Daily";
-pub const DAILY_PANEL_PAGE: &str = "daily";
+pub const DAILY_PANEL_TITLE: &str = "Daily Note";
+pub const DAILY_PANEL_AUTOSAVE: &str = "MemexDailyPanel";
+pub const DAILY_PANEL_PAGE: &str = "parts/daily-note";
+pub const DAILY_DEFAULT_HOTKEY: &str = "Option+Shift+D";
 
 pub const MIN_QUICK_W: f64 = 360.0;
 pub const MIN_QUICK_H: f64 = 240.0;
 pub const DEFAULT_QUICK_W: f64 = 720.0;
 pub const DEFAULT_QUICK_H: f64 = 480.0;
+pub const DEFAULT_DAILY_W: f64 = 380.0;
+pub const DEFAULT_DAILY_H: f64 = 520.0;
 
-/// macOS virtual key codes for the global summon/hide contract.
+/// macOS virtual key codes for global summon/hide hotkeys.
+pub const KEYCODE_A: u32 = 0;
+pub const KEYCODE_D: u32 = 2;
 pub const KEYCODE_SPACE: u32 = 49;
 pub const KEYCODE_ESCAPE: u32 = 53;
+
+/// AppKit window levels for pinned vs unpinned floating panels.
+pub const NORMAL_WINDOW_LEVEL: isize = 0;
+pub const FLOATING_WINDOW_LEVEL: isize = 3;
+
+/// Compute the AppKit window level for a sticky Daily Note panel.
+pub fn daily_window_level(pinned: bool) -> isize {
+    if pinned {
+        FLOATING_WINDOW_LEVEL
+    } else {
+        NORMAL_WINDOW_LEVEL
+    }
+}
+
+/// Configurable global hotkey binding for floating `NSPanel` slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotkeyBinding {
+    pub key_code: u32,
+    pub option: bool,
+    pub cmd: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub label: String,
+}
+
+impl HotkeyBinding {
+    /// Reserved quick-view summon chord (`Option+Space`).
+    pub fn quick_default() -> Self {
+        Self {
+            key_code: KEYCODE_SPACE,
+            option: true,
+            cmd: false,
+            ctrl: false,
+            shift: false,
+            label: "Option+Space".to_string(),
+        }
+    }
+
+    /// Reserved quick-input chord (`Option+A`) that Daily Note must avoid.
+    pub fn quick_input_reserved() -> Self {
+        Self {
+            key_code: KEYCODE_A,
+            option: true,
+            cmd: false,
+            ctrl: false,
+            shift: false,
+            label: "Option+A".to_string(),
+        }
+    }
+
+    /// Default Floating Daily Note chord (`Option+Shift+D`).
+    pub fn daily_default() -> Self {
+        Self {
+            key_code: KEYCODE_D,
+            option: true,
+            cmd: false,
+            ctrl: false,
+            shift: true,
+            label: DAILY_DEFAULT_HOTKEY.to_string(),
+        }
+    }
+
+    /// Parse a human-readable hotkey like `"Option+Shift+D"` or `"Alt-Shift-N"`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Hotkey must not be empty".to_string());
+        }
+        let mut option = false;
+        let mut cmd = false;
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut key_name: Option<String> = None;
+        for part in trimmed.split(['+', '-']) {
+            let tok = part.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            match tok.to_ascii_lowercase().as_str() {
+                "option" | "opt" | "alt" => option = true,
+                "cmd" | "command" | "meta" | "super" => cmd = true,
+                "ctrl" | "control" => ctrl = true,
+                "shift" => shift = true,
+                other => {
+                    if key_name.is_some() {
+                        return Err(format!("Hotkey must name one key, got extra '{tok}'"));
+                    }
+                    key_name = Some(other.to_string());
+                }
+            }
+        }
+        let key = key_name.ok_or_else(|| "Hotkey is missing a primary key".to_string())?;
+        if !option && !cmd && !ctrl {
+            return Err("Global hotkey must include Option, Cmd, or Ctrl".to_string());
+        }
+        let (key_code, canonical_key) = match key.as_str() {
+            "space" => (KEYCODE_SPACE, "Space"),
+            "escape" | "esc" => (KEYCODE_ESCAPE, "Escape"),
+            "a" => (KEYCODE_A, "A"),
+            "b" => (11, "B"),
+            "c" => (8, "C"),
+            "d" => (KEYCODE_D, "D"),
+            "e" => (14, "E"),
+            "f" => (3, "F"),
+            "g" => (5, "G"),
+            "h" => (4, "H"),
+            "i" => (34, "I"),
+            "j" => (38, "J"),
+            "k" => (40, "K"),
+            "l" => (37, "L"),
+            "m" => (46, "M"),
+            "n" => (45, "N"),
+            "o" => (31, "O"),
+            "p" => (35, "P"),
+            "q" => (12, "Q"),
+            "r" => (15, "R"),
+            "s" => (1, "S"),
+            "t" => (17, "T"),
+            "u" => (32, "U"),
+            "v" => (9, "V"),
+            "w" => (13, "W"),
+            "x" => (7, "X"),
+            "y" => (16, "Y"),
+            "z" => (6, "Z"),
+            other => return Err(format!("Unsupported hotkey key '{other}'")),
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        if ctrl {
+            parts.push("Ctrl");
+        }
+        if option {
+            parts.push("Option");
+        }
+        if shift {
+            parts.push("Shift");
+        }
+        if cmd {
+            parts.push("Cmd");
+        }
+        parts.push(canonical_key);
+        Ok(Self {
+            key_code,
+            option,
+            cmd,
+            ctrl,
+            shift,
+            label: parts.join("+"),
+        })
+    }
+
+    /// True if `self` has the exact same key and modifiers as `other`.
+    pub fn same_chord(&self, other: &Self) -> bool {
+        self.key_code == other.key_code
+            && self.option == other.option
+            && self.cmd == other.cmd
+            && self.ctrl == other.ctrl
+            && self.shift == other.shift
+    }
+
+    /// Reject reserved shortcuts: `Option+Space` (Memex Quick) and `Option+A` (quick-input).
+    pub fn reserved_conflict(&self) -> Option<&'static str> {
+        if self.same_chord(&Self::quick_default()) {
+            Some("Option+Space is reserved for Memex Quick")
+        } else if self.same_chord(&Self::quick_input_reserved()) {
+            Some("Option+A is reserved for Memex quick-input")
+        } else {
+            None
+        }
+    }
+
+    /// True if the incoming key event matches this binding exactly.
+    pub fn matches(
+        &self,
+        key_code: u32,
+        option_held: bool,
+        cmd_held: bool,
+        ctrl_held: bool,
+        shift_held: bool,
+    ) -> bool {
+        self.key_code == key_code
+            && self.option == option_held
+            && self.cmd == cmd_held
+            && self.ctrl == ctrl_held
+            && self.shift == shift_held
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "key_code": self.key_code,
+            "option": self.option,
+            "cmd": self.cmd,
+            "ctrl": self.ctrl,
+            "shift": self.shift,
+            "label": self.label,
+        })
+    }
+}
+
+/// Default durable `WindowHome` for the Floating Daily Note sticky panel.
+pub fn default_daily_home() -> WindowHome {
+    WindowHome {
+        page: DAILY_PANEL_PAGE.to_string(),
+        x: 0.0,
+        y: 0.0,
+        zoom: 1.0,
+        mode: "sticky".to_string(),
+        bounds: Some(WindowBounds {
+            x: 1020.0,
+            y: 80.0,
+            w: DEFAULT_DAILY_W,
+            h: DEFAULT_DAILY_H,
+        }),
+    }
+}
 
 /// Screen geometry in AppKit points (origin at bottom-left of primary display;
 /// secondary displays may carry negative origins).
@@ -155,6 +376,7 @@ pub struct PanelSlotSpec {
     pub title: String,
     pub autosave_name: String,
     pub floating: bool,
+    pub pinned: bool,
     pub all_spaces: bool,
     pub fullscreen_auxiliary: bool,
     pub home: WindowHome,
@@ -181,6 +403,7 @@ impl PanelSlotSpec {
             title: QUICK_PANEL_TITLE.to_string(),
             autosave_name: QUICK_PANEL_AUTOSAVE.to_string(),
             floating: true,
+            pinned: true,
             all_spaces: true,
             fullscreen_auxiliary: true,
             home,
@@ -190,27 +413,15 @@ impl PanelSlotSpec {
         }
     }
 
-    /// Reserve the floating Daily Note sticky window slot without creating an
-    /// extra native shell or coupling it to Quick's composer state.
+    /// Create the floating Daily Note sticky window slot without coupling it
+    /// to Quick's composer state.
     pub fn new_daily_slot(home: Option<WindowHome>, screen: Option<&ScreenFrame>) -> Self {
-        let home = home.unwrap_or(WindowHome {
-            page: DAILY_PANEL_PAGE.to_string(),
-            x: 0.0,
-            y: 0.0,
-            zoom: 1.0,
-            mode: "sticky".to_string(),
-            bounds: Some(WindowBounds {
-                x: 1020.0,
-                y: 80.0,
-                w: 380.0,
-                h: 520.0,
-            }),
-        });
+        let home = home.unwrap_or_else(default_daily_home);
         let raw_bounds = home.bounds.clone().unwrap_or(WindowBounds {
             x: 1020.0,
             y: 80.0,
-            w: 380.0,
-            h: 520.0,
+            w: DEFAULT_DAILY_W,
+            h: DEFAULT_DAILY_H,
         });
         let bounds = screen
             .map(|s| clamp_bounds_to_screen(&raw_bounds, s))
@@ -219,8 +430,9 @@ impl PanelSlotSpec {
             id: DAILY_PANEL_SLOT_ID.to_string(),
             kind: PanelSlotKind::DailyNote,
             title: DAILY_PANEL_TITLE.to_string(),
-            autosave_name: "MemexDailyPanel".to_string(),
+            autosave_name: DAILY_PANEL_AUTOSAVE.to_string(),
             floating: true,
+            pinned: true,
             all_spaces: true,
             fullscreen_auxiliary: true,
             home,
@@ -237,6 +449,8 @@ impl PanelSlotSpec {
             "title": self.title,
             "autosave_name": self.autosave_name,
             "floating": self.floating,
+            "pinned": self.pinned,
+            "window_level": daily_window_level(self.pinned),
             "all_spaces": self.all_spaces,
             "fullscreen_auxiliary": self.fullscreen_auxiliary,
             "home": self.home.to_json(),
@@ -253,6 +467,7 @@ impl PanelSlotSpec {
 pub struct QuickPanelState {
     slots: Vec<PanelSlotSpec>,
     pub escape_registered: bool,
+    pub daily_hotkey: HotkeyBinding,
 }
 
 impl Default for QuickPanelState {
@@ -266,6 +481,7 @@ impl QuickPanelState {
         Self {
             slots: vec![PanelSlotSpec::new_quick(screen)],
             escape_registered: false,
+            daily_hotkey: HotkeyBinding::daily_default(),
         }
     }
 
@@ -394,23 +610,139 @@ impl QuickPanelState {
         crate::url::page_url(base, target)
     }
 
+    /// Ensure the Floating Daily Note slot exists and return a mutable handle.
+    fn ensure_daily_mut(&mut self, screen: Option<&ScreenFrame>) -> &mut PanelSlotSpec {
+        if self.slot(DAILY_PANEL_SLOT_ID).is_none() {
+            self.slots.push(PanelSlotSpec::new_daily_slot(None, screen));
+        }
+        self.slot_mut(DAILY_PANEL_SLOT_ID)
+            .expect("daily panel slot is registered")
+    }
+
+    /// Return the Daily Note slot if registered.
+    pub fn daily(&self) -> Option<&PanelSlotSpec> {
+        self.slot(DAILY_PANEL_SLOT_ID)
+    }
+
+    /// Summon the Floating Daily Note `NSPanel` at its durable `WindowHome`, clamped to `screen`.
+    pub fn summon_daily(&mut self, screen: Option<&ScreenFrame>) -> &PanelSlotSpec {
+        let slot = self.ensure_daily_mut(screen);
+        let target = slot
+            .home
+            .bounds
+            .clone()
+            .unwrap_or_else(|| slot.bounds.clone());
+        slot.bounds = screen
+            .map(|s| clamp_bounds_to_screen(&target, s))
+            .unwrap_or(target);
+        slot.visible = true;
+        slot.focused = true;
+        self.slot(DAILY_PANEL_SLOT_ID).expect("daily slot exists")
+    }
+
+    /// Hide the Floating Daily Note `NSPanel` without destroying its web session.
+    pub fn hide_daily(&mut self) -> &PanelSlotSpec {
+        let slot = self.ensure_daily_mut(None);
+        slot.visible = false;
+        slot.focused = false;
+        self.slot(DAILY_PANEL_SLOT_ID).expect("daily slot exists")
+    }
+
+    /// Toggle the Floating Daily Note `NSPanel` between hidden and summoned.
+    pub fn toggle_daily(&mut self, screen: Option<&ScreenFrame>) -> &PanelSlotSpec {
+        let is_vis = self.daily().is_some_and(|s| s.visible);
+        if is_vis {
+            self.hide_daily()
+        } else {
+            self.summon_daily(screen)
+        }
+    }
+
+    /// Set or toggle always-on-top pin state for the Floating Daily Note panel.
+    pub fn set_daily_pinned(&mut self, pinned: Option<bool>) -> &PanelSlotSpec {
+        let slot = self.ensure_daily_mut(None);
+        let next = pinned.unwrap_or(!slot.pinned);
+        slot.pinned = next;
+        slot.floating = next;
+        self.slot(DAILY_PANEL_SLOT_ID).expect("daily slot exists")
+    }
+
+    /// Persist durable `WindowHome` for the Floating Daily Note panel.
+    pub fn set_daily_home(
+        &mut self,
+        mut home: WindowHome,
+        screen: Option<&ScreenFrame>,
+    ) -> &PanelSlotSpec {
+        if let Some(ref raw) = home.bounds {
+            let clamped = screen
+                .map(|s| clamp_bounds_to_screen(raw, s))
+                .unwrap_or_else(|| raw.clone());
+            home.bounds = Some(clamped.clone());
+            let slot = self.ensure_daily_mut(screen);
+            slot.bounds = clamped;
+        }
+        let slot = self.ensure_daily_mut(screen);
+        slot.home = home;
+        self.slot(DAILY_PANEL_SLOT_ID).expect("daily slot exists")
+    }
+
+    /// Update Floating Daily Note panel bounds, clamped to `screen` when provided.
+    pub fn set_daily_bounds(
+        &mut self,
+        bounds: WindowBounds,
+        screen: Option<&ScreenFrame>,
+    ) -> &PanelSlotSpec {
+        let clamped = screen
+            .map(|s| clamp_bounds_to_screen(&bounds, s))
+            .unwrap_or(bounds);
+        let slot = self.ensure_daily_mut(screen);
+        slot.bounds = clamped.clone();
+        slot.home.bounds = Some(clamped);
+        self.slot(DAILY_PANEL_SLOT_ID).expect("daily slot exists")
+    }
+
+    /// Configure the dedicated hotkey for Floating Daily Note, rejecting
+    /// `Option+Space` (Memex Quick) and `Option+A` (Memex quick-input).
+    pub fn set_daily_hotkey(&mut self, raw: &str) -> Result<HotkeyBinding, String> {
+        let parsed = HotkeyBinding::parse(raw)?;
+        if let Some(reason) = parsed.reserved_conflict() {
+            return Err(reason.to_string());
+        }
+        self.daily_hotkey = parsed.clone();
+        Ok(parsed)
+    }
+
+    /// Build the URL loaded by the Daily Note `WKWebView` so it boots directly
+    /// into the lazy-registered live-reloading `parts/daily-note` page.
+    pub fn daily_url(&self, base: &str) -> String {
+        let page = self
+            .daily()
+            .map(|s| s.home.page.trim())
+            .filter(|p| !p.is_empty())
+            .unwrap_or(DAILY_PANEL_PAGE);
+        crate::url::page_url(base, page)
+    }
+
     pub fn to_json(&self) -> Value {
         let slots: Vec<Value> = self.slots.iter().map(PanelSlotSpec::to_json).collect();
         json!({
             "title": QUICK_PANEL_TITLE,
             "window_id": QUICK_PANEL_WINDOW_ID,
             "escape_registered": self.escape_registered,
+            "daily_hotkey": self.daily_hotkey.to_json(),
             "quick": self.quick().to_json(),
+            "daily": self.daily().map(PanelSlotSpec::to_json),
             "slots": slots,
         })
     }
 }
 
-/// Global and scoped hotkey routing decisions for the unified quick panel.
+/// Global and scoped hotkey routing decisions for unified floating panels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
     Summon,
     Hide,
+    ToggleDaily,
     Ignore,
 }
 
@@ -427,6 +759,31 @@ pub fn route_hotkey(
     if key_code == KEYCODE_SPACE && option_held && !cmd_held && !ctrl_held && !shift_held {
         HotkeyAction::Summon
     } else if key_code == KEYCODE_ESCAPE && panel_visible && !cmd_held && !ctrl_held {
+        HotkeyAction::Hide
+    } else {
+        HotkeyAction::Ignore
+    }
+}
+
+/// Route a pressed key event across Memex Quick (`Option+Space`), scoped
+/// Escape, and the configurable Floating Daily Note hotkey (`Option+Shift+D`).
+/// `Option+A` always returns `Ignore` so it never collides with quick-input.
+pub fn route_hotkey_with_daily(
+    key_code: u32,
+    option_held: bool,
+    cmd_held: bool,
+    ctrl_held: bool,
+    shift_held: bool,
+    quick_visible: bool,
+    daily_hotkey: &HotkeyBinding,
+) -> HotkeyAction {
+    if key_code == KEYCODE_SPACE && option_held && !cmd_held && !ctrl_held && !shift_held {
+        HotkeyAction::Summon
+    } else if key_code == KEYCODE_A && option_held && !cmd_held && !ctrl_held && !shift_held {
+        HotkeyAction::Ignore
+    } else if daily_hotkey.matches(key_code, option_held, cmd_held, ctrl_held, shift_held) {
+        HotkeyAction::ToggleDaily
+    } else if key_code == KEYCODE_ESCAPE && quick_visible && !cmd_held && !ctrl_held {
         HotkeyAction::Hide
     } else {
         HotkeyAction::Ignore
@@ -903,5 +1260,154 @@ mod tests {
         assert_eq!(ocr_recognize("aGVsbG8=").unwrap()["ok"], true);
         assert!(notify_send("   ", "body").is_err());
         assert_eq!(notify_send("Memex", "Saved").unwrap()["ok"], true);
+    }
+
+    // r[verify daily.mac-panel]
+    #[test]
+    fn daily_note_summon_hide_toggle_and_pin_state() {
+        let screen = ScreenFrame::default_desktop();
+        let mut state = QuickPanelState::new(Some(&screen));
+        assert_eq!(
+            state.daily_url("http://localhost:5173/"),
+            "http://localhost:5173/#/parts%2Fdaily-note"
+        );
+
+        let shown = state.summon_daily(Some(&screen)).clone();
+        assert_eq!(shown.id, DAILY_PANEL_SLOT_ID);
+        assert_eq!(shown.kind, PanelSlotKind::DailyNote);
+        assert_eq!(shown.title, "Daily Note");
+        assert!(shown.visible && shown.focused);
+        assert!(shown.pinned && shown.floating);
+        assert!(shown.all_spaces && shown.fullscreen_auxiliary);
+        assert_eq!(daily_window_level(shown.pinned), FLOATING_WINDOW_LEVEL);
+
+        let unpinned = state.set_daily_pinned(None).clone();
+        assert!(!unpinned.pinned && !unpinned.floating);
+        assert_eq!(daily_window_level(unpinned.pinned), NORMAL_WINDOW_LEVEL);
+
+        let repinned = state.set_daily_pinned(Some(true)).clone();
+        assert!(repinned.pinned && repinned.floating);
+        assert_eq!(daily_window_level(repinned.pinned), FLOATING_WINDOW_LEVEL);
+
+        let toggled = state.toggle_daily(Some(&screen)).clone();
+        assert!(!toggled.visible && !toggled.focused);
+        let toggled_back = state.toggle_daily(Some(&screen)).clone();
+        assert!(toggled_back.visible && toggled_back.focused);
+        let hidden = state.hide_daily().clone();
+        assert!(!hidden.visible && !hidden.focused);
+    }
+
+    // r[verify daily.mac-panel]
+    #[test]
+    fn daily_hotkey_rejects_option_space_and_option_a_conflicts() {
+        let mut state = QuickPanelState::new(None);
+        assert_eq!(state.daily_hotkey.label, DAILY_DEFAULT_HOTKEY);
+        assert!(state.set_daily_hotkey("Option+Space").is_err());
+        assert!(state.set_daily_hotkey("Alt-Space").is_err());
+        assert!(state.set_daily_hotkey("Option+A").is_err());
+        assert!(state.set_daily_hotkey("alt+a").is_err());
+        assert!(state.set_daily_hotkey("D").is_err());
+        assert!(state.set_daily_hotkey("").is_err());
+        assert!(state.set_daily_hotkey("Option+UnknownKey").is_err());
+        assert_eq!(state.daily_hotkey.label, DAILY_DEFAULT_HOTKEY);
+
+        assert_eq!(
+            route_hotkey_with_daily(
+                KEYCODE_D,
+                true,
+                false,
+                false,
+                true,
+                false,
+                &state.daily_hotkey
+            ),
+            HotkeyAction::ToggleDaily
+        );
+        assert_eq!(
+            route_hotkey_with_daily(
+                KEYCODE_SPACE,
+                true,
+                false,
+                false,
+                false,
+                false,
+                &state.daily_hotkey
+            ),
+            HotkeyAction::Summon
+        );
+        assert_eq!(
+            route_hotkey_with_daily(
+                KEYCODE_A,
+                true,
+                false,
+                false,
+                false,
+                false,
+                &state.daily_hotkey
+            ),
+            HotkeyAction::Ignore
+        );
+
+        let updated = state.set_daily_hotkey("alt-shift-n").unwrap();
+        assert_eq!(updated.label, "Option+Shift+N");
+        assert_eq!(
+            route_hotkey_with_daily(45, true, false, false, true, false, &state.daily_hotkey),
+            HotkeyAction::ToggleDaily
+        );
+        assert_eq!(
+            route_hotkey_with_daily(
+                KEYCODE_D,
+                true,
+                false,
+                false,
+                true,
+                false,
+                &state.daily_hotkey
+            ),
+            HotkeyAction::Ignore
+        );
+    }
+
+    // r[verify daily.mac-panel]
+    #[test]
+    fn daily_window_home_persists_and_clamps_independently_of_quick() {
+        let screen = ScreenFrame::default_desktop();
+        let mut state = QuickPanelState::new(Some(&screen));
+        let quick_before = state.quick().home.clone();
+        state.set_daily_home(
+            WindowHome {
+                page: "parts/daily-note".to_string(),
+                x: 12.0,
+                y: 34.0,
+                zoom: 1.0,
+                mode: "sticky".to_string(),
+                bounds: Some(WindowBounds {
+                    x: 1900.0,
+                    y: 700.0,
+                    w: 400.0,
+                    h: 560.0,
+                }),
+            },
+            Some(&screen),
+        );
+        let daily = state.summon_daily(Some(&screen)).clone();
+        assert_eq!(daily.bounds.x, 1440.0 - 400.0);
+        assert_eq!(daily.bounds.y, 900.0 - 560.0);
+        assert_eq!(daily.home.mode, "sticky");
+        assert_eq!(state.quick().home, quick_before);
+
+        state.set_daily_bounds(
+            WindowBounds {
+                x: 40.0,
+                y: 50.0,
+                w: 420.0,
+                h: 600.0,
+            },
+            Some(&screen),
+        );
+        assert_eq!(
+            state.daily().unwrap().home.bounds.as_ref().unwrap().w,
+            420.0
+        );
     }
 }

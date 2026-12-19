@@ -202,6 +202,41 @@ pub fn mac_capabilities() -> Vec<CapDesc> {
             available: true,
         },
         CapDesc {
+            name: "panel.daily_summon",
+            scope: "panel",
+            params_schema: r#"{"screen":"WindowBounds?"}"#,
+            description: "Summon the Floating Daily Note sticky panel (win-mac-daily).",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.daily_hide",
+            scope: "panel",
+            params_schema: "{}",
+            description: "Hide the Floating Daily Note panel without dropping its session.",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.daily_toggle",
+            scope: "panel",
+            params_schema: r#"{"screen":"WindowBounds?"}"#,
+            description: "Toggle the Floating Daily Note panel visibility.",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.daily_pin",
+            scope: "panel",
+            params_schema: r#"{"pinned":"bool?"}"#,
+            description: "Set or toggle always-on-top pin state for Floating Daily Note.",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.daily_hotkey",
+            scope: "panel",
+            params_schema: r#"{"shortcut":"str"}"#,
+            description: "Configure Floating Daily Note hotkey (rejects Option+Space and Option+A).",
+            available: true,
+        },
+        CapDesc {
             name: "panel.slot_register",
             scope: "panel",
             params_schema: r#"{"window_id":"str","kind":"str","title":"str","home":"WindowHome?"}"#,
@@ -425,6 +460,7 @@ impl HostBridge {
                 let raw = req.get("home").unwrap_or(req);
                 let next = WindowHome::from_json(raw)
                     .ok_or_else(|| io::Error::other("Invalid WindowHome payload"))?;
+                let target = req.get("target").and_then(Value::as_str);
                 let screen = req
                     .get("screen")
                     .and_then(WindowBounds::from_json)
@@ -440,13 +476,26 @@ impl HostBridge {
                         .as_ref()
                         .map(|s| clamp_bounds_to_screen(b, s))
                         .unwrap_or_else(|| b.clone());
-                    st.bounds = clamped.clone();
                     let mut next_home = next.clone();
                     next_home.bounds = Some(clamped);
                     next_home
                 } else {
                     next.clone()
                 };
+                if target == Some("win-mac-daily") {
+                    let daily = st
+                        .quick
+                        .set_daily_home(applied.clone(), screen.as_ref())
+                        .clone();
+                    return Ok(json!({
+                        "ok": true,
+                        "window_id": daily.id,
+                        "home": daily.home.to_json(),
+                    }));
+                }
+                if let Some(ref clamped) = applied.bounds {
+                    st.bounds = clamped.clone();
+                }
                 st.home = applied.clone();
                 st.quick.set_home(applied.clone(), screen.as_ref());
                 Ok(json!({ "ok": true, "home": applied.to_json() }))
@@ -454,8 +503,17 @@ impl HostBridge {
             "window.bounds" => {
                 let mut st = self.state.lock().expect("host bridge lock");
                 if let Some(b) = req.get("bounds").and_then(WindowBounds::from_json) {
+                    let target = req.get("target").and_then(Value::as_str);
+                    if target == Some("win-mac-daily") {
+                        let daily = st.quick.set_daily_bounds(b, None).clone();
+                        return Ok(json!({
+                            "ok": true,
+                            "window_id": daily.id,
+                            "bounds": daily.bounds.to_json(),
+                        }));
+                    }
                     st.bounds = b.clone();
-                    if req.get("target").and_then(Value::as_str) == Some("win-mac-quick") {
+                    if target == Some("win-mac-quick") {
                         st.quick.set_bounds(b, None);
                     }
                 }
@@ -543,6 +601,102 @@ impl HostBridge {
                 let st = self.state.lock().expect("host bridge lock");
                 Ok(json!({ "ok": true, "quick_panel": st.quick.to_json() }))
             }
+            "panel.daily_summon" => {
+                let screen = req
+                    .get("screen")
+                    .and_then(WindowBounds::from_json)
+                    .map(|s| ScreenFrame {
+                        x: s.x,
+                        y: s.y,
+                        w: s.w,
+                        h: s.h,
+                    });
+                let mut st = self.state.lock().expect("host bridge lock");
+                let daily = st.quick.summon_daily(screen.as_ref()).clone();
+                let shortcut = st.quick.daily_hotkey.label.clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": daily.id,
+                    "title": daily.title,
+                    "shortcut": shortcut,
+                    "pinned": daily.pinned,
+                    "floating": daily.floating,
+                    "all_spaces": daily.all_spaces,
+                    "fullscreen_auxiliary": daily.fullscreen_auxiliary,
+                    "visible": daily.visible,
+                    "focused": daily.focused,
+                    "bounds": daily.bounds.to_json(),
+                    "home": daily.home.to_json(),
+                }))
+            }
+            "panel.daily_hide" => {
+                let mut st = self.state.lock().expect("host bridge lock");
+                let daily = st.quick.hide_daily().clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": daily.id,
+                    "title": daily.title,
+                    "visible": daily.visible,
+                    "focused": daily.focused,
+                    "pinned": daily.pinned,
+                }))
+            }
+            "panel.daily_toggle" => {
+                let screen = req
+                    .get("screen")
+                    .and_then(WindowBounds::from_json)
+                    .map(|s| ScreenFrame {
+                        x: s.x,
+                        y: s.y,
+                        w: s.w,
+                        h: s.h,
+                    });
+                let mut st = self.state.lock().expect("host bridge lock");
+                let daily = st.quick.toggle_daily(screen.as_ref()).clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": daily.id,
+                    "title": daily.title,
+                    "pinned": daily.pinned,
+                    "floating": daily.floating,
+                    "visible": daily.visible,
+                    "focused": daily.focused,
+                    "bounds": daily.bounds.to_json(),
+                    "home": daily.home.to_json(),
+                }))
+            }
+            "panel.daily_pin" => {
+                let pinned = req.get("pinned").and_then(Value::as_bool);
+                let mut st = self.state.lock().expect("host bridge lock");
+                let daily = st.quick.set_daily_pinned(pinned).clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": daily.id,
+                    "pinned": daily.pinned,
+                    "floating": daily.floating,
+                    "window_level": crate::quick_panel::daily_window_level(daily.pinned),
+                }))
+            }
+            "panel.daily_hotkey" => {
+                let shortcut = req
+                    .get("shortcut")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| io::Error::other("Missing shortcut"))?;
+                let mut st = self.state.lock().expect("host bridge lock");
+                match st.quick.set_daily_hotkey(shortcut) {
+                    Ok(binding) => Ok(json!({
+                        "ok": true,
+                        "shortcut": binding.label,
+                        "binding": binding.to_json(),
+                    })),
+                    Err(reason) => Ok(json!({
+                        "ok": false,
+                        "code": "hotkey_conflict",
+                        "error": reason,
+                        "shortcut": st.quick.daily_hotkey.label,
+                    })),
+                }
+            }
             "panel.slot_register" => {
                 let id = req
                     .get("window_id")
@@ -577,6 +731,7 @@ impl HostBridge {
                         title,
                         autosave_name: format!("MemexPanel_{id}"),
                         floating: true,
+                        pinned: true,
                         all_spaces: true,
                         fullscreen_auxiliary: true,
                         home: slot_home,
@@ -656,6 +811,11 @@ impl HostBridge {
                     | "panel.quick_summon"
                     | "panel.quick_hide"
                     | "panel.quick_toggle"
+                    | "panel.daily_summon"
+                    | "panel.daily_hide"
+                    | "panel.daily_toggle"
+                    | "panel.daily_pin"
+                    | "panel.daily_hotkey"
                     | "panel.slot_register"
                     | "panel.slot_list"
                     | "clipboard.read"
@@ -766,6 +926,11 @@ mod tests {
             "panel.quick_summon",
             "panel.quick_hide",
             "panel.quick_toggle",
+            "panel.daily_summon",
+            "panel.daily_hide",
+            "panel.daily_toggle",
+            "panel.daily_pin",
+            "panel.daily_hotkey",
             "panel.slot_register",
             "panel.slot_list",
             "dictation.focus",
@@ -941,6 +1106,66 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(notify["ok"], true);
+    }
+
+    // r[verify daily.mac-panel]
+    #[test]
+    fn daily_note_bridge_ops_pin_hotkey_and_home_work() {
+        let bridge = HostBridge::new();
+        let home_res = bridge
+            .handle(&json!({
+                "op": "window.set_home",
+                "target": "win-mac-daily",
+                "home": {
+                    "page": "parts/daily-note",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "zoom": 1.0,
+                    "mode": "sticky",
+                    "bounds": { "x": 960.0, "y": 100.0, "w": 400.0, "h": 540.0 }
+                }
+            }))
+            .unwrap();
+        assert_eq!(home_res["ok"], true);
+        assert_eq!(home_res["window_id"], "win-mac-daily");
+
+        let shown = bridge
+            .handle(&json!({
+                "op": "panel.daily_summon",
+                "screen": { "x": 0.0, "y": 0.0, "w": 1440.0, "h": 900.0 }
+            }))
+            .unwrap();
+        assert_eq!(shown["ok"], true);
+        assert_eq!(shown["title"], "Daily Note");
+        assert_eq!(shown["shortcut"], "Option+Shift+D");
+        assert_eq!(shown["pinned"], true);
+        assert_eq!(shown["visible"], true);
+        assert_eq!(shown["bounds"]["w"], 400.0);
+
+        let unpinned = bridge.handle(&json!({ "op": "panel.daily_pin" })).unwrap();
+        assert_eq!(unpinned["pinned"], false);
+        assert_eq!(unpinned["window_level"], 0);
+
+        let conflict_space = bridge
+            .handle(&json!({ "op": "panel.daily_hotkey", "shortcut": "Option+Space" }))
+            .unwrap();
+        assert_eq!(conflict_space["ok"], false);
+        assert_eq!(conflict_space["code"], "hotkey_conflict");
+
+        let conflict_a = bridge
+            .handle(&json!({ "op": "panel.daily_hotkey", "shortcut": "Option+A" }))
+            .unwrap();
+        assert_eq!(conflict_a["ok"], false);
+        assert_eq!(conflict_a["code"], "hotkey_conflict");
+
+        let ok_hotkey = bridge
+            .handle(&json!({ "op": "panel.daily_hotkey", "shortcut": "Option+Shift+J" }))
+            .unwrap();
+        assert_eq!(ok_hotkey["ok"], true);
+        assert_eq!(ok_hotkey["shortcut"], "Option+Shift+J");
+
+        let hidden = bridge.handle(&json!({ "op": "panel.daily_hide" })).unwrap();
+        assert_eq!(hidden["visible"], false);
     }
 
     // r[verify host.window.origin-gate]
