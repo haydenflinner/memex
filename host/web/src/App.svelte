@@ -30,7 +30,6 @@
     import { cppUseNames } from './cppwasm';
     import { describeTrigger, triggersOf } from './triggers';
     import DeskBar from './DeskBar.svelte';
-    import GuestbookBar from './GuestbookBar.svelte';
     import SpriteLensOverlay from './SpriteLensOverlay.gen.svelte';
     import { requestEdit } from './app/readmode';
     import DiagLine from './DiagLine.svelte';
@@ -52,6 +51,7 @@
     import { cardDensity } from './app/density';
     import { inspectHtml } from './inspectkit';
     import { estCardHeight } from './cardsize';
+    import { lazyHoldPx } from './chunkplan.gen.ts';
     import { cancelWarm } from './fullglue';
     import { hasModuleUse, includeSites } from './includes';
     import { useTarget, useNames } from './pins';
@@ -68,12 +68,8 @@
     import { ASSISTANT_AGENT_PORT } from './assistantkit';
     import { lfmState, webgpuOk } from './lfmkit';
     import { sam } from './samkit.svelte';
-    import ArrivalsPill from './ArrivalsPill.svelte';
-    import GuestBar from './GuestBar.gen.svelte';
     import AddonBar from './AddonBar.gen.svelte';
-    import CopyBar from './CopyBar.gen.svelte';
     import Plan9Desk from './Plan9Desk.gen.svelte';
-    import UpstreamPullModal from './UpstreamPullModal.svelte';
     import { upstream } from './app/upstream.gen.svelte';
     import { parseDialRoute, type ParsedDialRoute } from './operator0.gen';
     import { openOrCreateUserDialRoutePage, syncActiveDocToDialRoute, type OpenDialRouteDetail } from './app/dialroutepage.gen';
@@ -148,7 +144,6 @@
     import { pick, rowIdAt } from './app/pick';
     import { centerPlane, revealPlane, planeToCss, resize, setViewTurn, recenter } from './app/view';
     import { pttLabel, netPtt, callRecordToggle, netVoiceMode, netCall, netHangup, netToggleMic, netToggleDeaf, voiceTalking, netShareScreen, ownDeskHref, yardHref, homeThumbGate, netPositional, netPeerMute, netToggleCam, setVoiceSensitivity, setMicGain, setPeerVolume, voicePanelToggle, voiceMicTest } from './app/callui';
-    import CallCaptureButton from './CallCaptureButton.gen.svelte';
     import { chatLogs, openChannel, chatSendHere, chatNameOf } from './app/people.svelte';
     import { helpOff, fbToggle, fbSend } from './app/feedback';
     import { libraryTakeOver, connectJoin, connectToggle, connectBeam, beamNfc, connectBeamStop, connectText } from './app/connect';
@@ -392,6 +387,10 @@
 
 <!-- A prose bake's screen-reader twin: headings and paragraphs, the
      words the bake shows (a11y.ts typstBlocks). -->
+<!-- r[impl app.load.lazy-card-hold] A specialist card's component loads on
+     demand. Until it lands, this box holds the height the document stores for
+     the card, so the cards below it do not move. -->
+{#snippet lazyHold(card: { h?: number; kind: string; text: string })}<div class="lazyhold" aria-busy="true" style:height="{lazyHoldPx(card.h ?? 0, estCardHeight(card.kind, card.text))}px"></div>{/snippet}
 {#snippet srText(src: string)}<div class="sronly">{#each typstBlocks(src) as b}{#if b.level}<div role="heading" aria-level={b.level}>{b.text}</div>{:else}<p>{b.text}</p>{/if}{/each}</div>{/snippet}
 <!-- Shell output: nu's ANSI colors as inert styled spans. -->
 
@@ -635,7 +634,7 @@
     {/snippet}
     <!-- Unified calm top bar for both Read and Edit modes across all 4 Desks. -->
     {#if ui.guestbookEmbed}
-        <GuestbookBar />
+        {#await import('./GuestbookBar.svelte') then { default: GuestbookBar }}<GuestbookBar />{/await}
     {:else if !game.gameFullscreen && !deck.present && !ui.drawingFocus}
         <DeskBar />
         {#if deskmode.desk === 'document' && !ui.readMode && !ui.editLocked}
@@ -2325,7 +2324,7 @@
                                 {:else if streamSrc(card.text)}
                                     <!-- r[impl data.stream.card] a streaming card: the rows
                                          stay in the Rust table; the grid draws a window -->
-                                    {#await import('./StreamGrid.svelte') then { default: StreamGrid }}
+                                    {#await import('./StreamGrid.svelte')}{@render lazyHold(card)}{:then { default: StreamGrid }}
                                         <StreamGrid
                                             src={streamSrc(card.text) ?? ''}
                                             name={dataName(card.text)}
@@ -2362,7 +2361,7 @@
                                         : ''}
                                     <!-- long and thin — or short and wide:
                                          lay it on its side, one column per row -->
-                                    {#await import('./DataGrid.svelte') then { default: DataGrid }}
+                                    {#await import('./DataGrid.svelte')}{@render lazyHold(card)}{:then { default: DataGrid }}
                                         <DataGrid
                                             csv={dataCsv(card.text)}
                                             name={card.text.split('\n')[0].trim()}
@@ -2452,7 +2451,7 @@
                         <!-- Ephemeral chat — lines live in `chatLogs`
                              (library traffic, never the doc): synced to
                              subscribers, forgotten on close. -->
-                        {#await import('./ChatCard.svelte') then { default: ChatCard }}
+                        {#await import('./ChatCard.svelte')}{@render lazyHold(card)}{:then { default: ChatCard }}
                             <ChatCard
                                 lines={soc.chatKey ? (chatLogs[soc.chatKey] ?? []) : []}
                                 me={net.session?.person ?? ''}
@@ -2538,7 +2537,7 @@
                              its words are the same editable typeset bake.
                              Editing keeps the balloon and puts the prose
                              editor, in the balloon's comic skin, inside it. -->
-                        {#await import('./ComicCard.svelte') then { default: ComicCard }}
+                        {#await import('./ComicCard.svelte')}{@render lazyHold(card)}{:then { default: ComicCard }}
                             {#if srcView(card)}
                                 <ComicCard card={card} bmp={rt.proseBmp[card.id]} error={rt.proseErr[card.id]} readMode={ui.readMode}>
                                     {@render sourceEditor()}
@@ -3811,13 +3810,15 @@
 {#if deskmode.legacyRail && !ui.readMode && !ui.mobile && !game.gameFullscreen && !deck.present && !(ui.chromeOn && ui.topChrome) && !(ui.lens === 'draw' && ui.topChrome)}
     <QuickdialDock />
 {/if}
-<ArrivalsPill />
+<!-- r[impl app.load.chunks.comms-async] These three draw nothing until their
+     state is set, so the gate lives here and the component loads with it. -->
+{#if soc.arrivals.length}{#await import('./ArrivalsPill.svelte') then { default: ArrivalsPill }}<ArrivalsPill />{/await}{/if}
 <FlightPill />
-<GuestBar />
+{#if acl.guest}{#await import('./GuestBar.gen.svelte') then { default: GuestBar }}<GuestBar />{/await}{/if}
 <AddonBar />
-<CopyBar />
+{#if app.copyOffer !== ''}{#await import('./CopyBar.gen.svelte') then { default: CopyBar }}<CopyBar />{/await}{/if}
 <Plan9Desk from="bar" />
-<UpstreamPullModal />
+{#if upstream.pillShown() || upstream.open}{#await import('./UpstreamPullModal.svelte') then { default: UpstreamPullModal }}<UpstreamPullModal />{/await}{/if}
 {#if acl.joinAsk}
     {#await import('./JoinSheet.svelte') then { default: JoinSheet }}
         <JoinSheet name={acl.joinAsk.name} role={acl.joinAsk.role} terms={acl.joinAsk.terms} byLabel={acl.joinAsk.byLabel} onJoin={joinAccept} onDecline={joinDecline} />
@@ -4547,8 +4548,10 @@
                             you · WebRTC · {av.rtcPhase}
                         </figcaption>
                         <div class="callcontrols">
-                            <CallCaptureButton device="mic" live={m.rtcMicLive} onclick={netToggleMic} />
-                            <CallCaptureButton device="camera" live={m.rtcCameraLive} onclick={netToggleCam} />
+                            {#await import('./CallCaptureButton.gen.svelte') then { default: CallCaptureButton }}
+                                <CallCaptureButton device="mic" live={m.rtcMicLive} onclick={netToggleMic} />
+                                <CallCaptureButton device="camera" live={m.rtcCameraLive} onclick={netToggleCam} />
+                            {/await}
                             <button class="calltgl" title="hang up" onclick={() => void netHangup()}><UiIcon name="hangup" /></button>
                         </div>
                     </figure>
@@ -4617,10 +4620,12 @@
                             {av.mediaKind === 'screen' ? 'your screen' : 'you'}
                         </figcaption>
                         <div class="callcontrols">
-                            <CallCaptureButton device="mic" live={m.mediaMicLive} onclick={netToggleMic} />
-                            {#if av.mediaKind === 'cam'}
-                                <CallCaptureButton device="camera" live={m.mediaVideoLive} onclick={netToggleCam} />
-                            {/if}
+                            {#await import('./CallCaptureButton.gen.svelte') then { default: CallCaptureButton }}
+                                <CallCaptureButton device="mic" live={m.mediaMicLive} onclick={netToggleMic} />
+                                {#if av.mediaKind === 'cam'}
+                                    <CallCaptureButton device="camera" live={m.mediaVideoLive} onclick={netToggleCam} />
+                                {/if}
+                            {/await}
                             <button
                                 class="calltgl voicesetbtn"
                                 aria-expanded={av.voicePanel}
@@ -8016,28 +8021,34 @@
                 <div class="symdim">built in — {#if ide.symMenu.src}<a class="symsrc" href={safeHref(ide.symMenu.src.url)} target="_blank" rel="noopener noreferrer">{ide.symMenu.src.file}:{ide.symMenu.src.line} ↗</a>{:else}no source here{/if}, uses below</div>
             {/if}
             <div class="symactions">
-                {#if ide.symMenu.popOut}
-                    <button onclick={popOutTable}>⇱ pop out as an editable table card</button>
-                {/if}
-                {#if ide.symMenu.name.startsWith('show_')}
-                    <button onclick={() => jumpToShowOut(ide.symMenu!.name)}>→ go to output</button>
-                {/if}
-                {#if rt.liveDraws[ide.symMenu.name]?.length}
-                    <button onclick={() => { toggleVizPin(ide.symMenu!.name); ide.symMenu = null; }}>
-                        {isVizShown(ide.symMenu.name) ? 'hide picture' : '⊞ show picture beside the code'}
-                    </button>
+                {#if ide.symMenu.sourceReveal}
+                    <button onclick={() => navigator.clipboard.writeText(ide.symMenu!.name)}>copy name</button>
+                {:else}
+                    {#if ide.symMenu.popOut}
+                        <button onclick={popOutTable}>⇱ pop out as an editable table card</button>
+                    {/if}
+                    {#if ide.symMenu.name.startsWith('show_')}
+                        <button onclick={() => jumpToShowOut(ide.symMenu!.name)}>→ go to output</button>
+                    {/if}
+                    {#if rt.liveDraws[ide.symMenu.name]?.length}
+                        <button onclick={() => { toggleVizPin(ide.symMenu!.name); ide.symMenu = null; }}>
+                            {isVizShown(ide.symMenu.name) ? 'hide picture' : '⊞ show picture beside the code'}
+                        </button>
+                    {/if}
                 {/if}
                 {#each ide.symMenu.sites.filter((s) => s.isDeclaration).slice(0, 1) as d}
                     <button onclick={() => { symReveal(d); ide.symMenu = null; }}>go to definition</button>
                 {/each}
-                {#if !ide.symMenu.native && !ide.symMenu.foreign}
-                    <button onclick={() => ide.symMenu && (ide.symMenu.renaming = !ide.symMenu.renaming)}>rename…</button>
-                {/if}
-                {#if ide.symMenu.ty === 'bool' && ide.symMenu.sites.some((s) => s.isDeclaration)}
-                    <button onclick={openEnumForm}>bool → enum…</button>
-                {/if}
-                {#if ide.symMenu.kind === 'function' && !ide.symMenu.native && !ide.symMenu.foreign && ide.symMenu.sites.some((s) => s.isDeclaration)}
-                    <button onclick={() => void symLoopToTailRecurse()}>→ tail_recurse</button>
+                {#if !ide.symMenu.sourceReveal}
+                    {#if !ide.symMenu.native && !ide.symMenu.foreign}
+                        <button onclick={() => ide.symMenu && (ide.symMenu.renaming = !ide.symMenu.renaming)}>rename…</button>
+                    {/if}
+                    {#if ide.symMenu.ty === 'bool' && ide.symMenu.sites.some((s) => s.isDeclaration)}
+                        <button onclick={openEnumForm}>bool → enum…</button>
+                    {/if}
+                    {#if ide.symMenu.kind === 'function' && !ide.symMenu.native && !ide.symMenu.foreign && ide.symMenu.sites.some((s) => s.isDeclaration)}
+                        <button onclick={() => void symLoopToTailRecurse()}>→ tail_recurse</button>
+                    {/if}
                 {/if}
             </div>
             {#if ide.symMenu.enumForm}

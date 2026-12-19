@@ -1,5 +1,6 @@
 import * as eventFs from "node:fs";
 import { eventRoute } from "./src/usereventdev.gen.ts";
+import { EAGER_GROUPS, TIER1_GROUPS, TIER2_GROUPS, chunkFor, moduleKey, warmManifest, type BuiltChunk } from './src/chunkplan.gen.ts';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vite';
 import { fileURLToPath } from 'node:url';
@@ -582,24 +583,31 @@ const models404 = {
 // minus models/ ourselves so `vite build` stays ~200 MB. Both bundles
 // need it: the deploy (lit) build serves fonts/ and library.json from the
 // same tree.
-const publicSansModels = (outDir: string, brand: AppBrand, explicitBrand: boolean) => ({
-    name: 'public-sans-models',
-    apply: 'build' as const,
-    closeBundle() {
-        const modelsDir = join(r('public'), 'models');
-        cpSync(r('public'), r(outDir), {
-            recursive: true,
-            filter: (src: string) => !src.startsWith(modelsDir),
-        });
-        if (explicitBrand) {
-            for (const file of brandedPublicFiles) {
-                const path = join(r(outDir), file);
-                writeFileSync(path, brandPublic(file, readFileSync(path, 'utf8'), brand));
+const publicSansModels = (defaultOutDir: string, brand: AppBrand, explicitBrand: boolean) => {
+    let targetOutDir = defaultOutDir;
+    return {
+        name: 'public-sans-models',
+        apply: 'build' as const,
+        configResolved(cfg: { build: { outDir: string } }) {
+            targetOutDir = cfg.build.outDir || defaultOutDir;
+        },
+        closeBundle() {
+            const dest = resolve(r('.'), targetOutDir);
+            const modelsDir = join(r('public'), 'models');
+            cpSync(r('public'), dest, {
+                recursive: true,
+                filter: (src: string) => !src.startsWith(modelsDir),
+            });
+            if (explicitBrand) {
+                for (const file of brandedPublicFiles) {
+                    const path = join(dest, file);
+                    writeFileSync(path, brandPublic(file, readFileSync(path, 'utf8'), brand));
+                }
+                writeFileSync(join(dest, 'app-brand'), `${brand.id}\n`);
             }
-            writeFileSync(join(r(outDir), 'app-brand'), `${brand.id}\n`);
-        }
-    },
-});
+        },
+    };
+};
 
 // `data-url` cells fetch remote tables from the page — hosts that send
 // no `Access-Control-Allow-Origin` (e.g. plain Cloudflare workers) are
@@ -1441,6 +1449,115 @@ const wasmPreload = () => {
     };
 };
 
+// The first-load chunk plan. Left alone, the bundler merges the modules that
+// `main` shares with the app into a lazy chunk (`experimental.chunkOptimization`
+// `mergeCommonChunks`). `main` then imports that chunk statically, and
+// index.html preloaded 106 files (3.53 MiB) before the first card. The rules in
+// rules/chunkplan.lina give every module one coarse chunk instead:
+//
+//   boot-vendor, boot-core, boot-app   loaded by index.html at once
+//   editor-cm, paint-engine            warmed after first paint (tier 1)
+//   comms-collab, media-3d-geo         kept by the service worker (tier 2)
+//
+// Books and the optional wasm modules stay with the bundler and load on
+// demand. `output.codeSplitting` is the option this Rolldown (1.2) supports:
+// `manualChunks` and `advancedChunks` are both deprecated in its types.
+//
+// A group does not make a module lazy. Only a dynamic `import()` in the source
+// does that, so a module that `main` or `App.svelte` reaches through static
+// imports is a boot module whatever its name says (`chunkFor`).
+// r[impl app.load.chunks]
+const chunkPlan = (base: () => string) => {
+    const mainId = r('src/main.ts');
+    const appId = r('src/App.svelte');
+    type Info = { importedIds?: readonly string[] } | null;
+    type Ctx = { getModuleInfo?: (id: string) => Info } | undefined;
+    let sets: { boot: Set<string>; app: Set<string> } | null = null;
+    const memo = new Map<string, string>();
+    const reach = (ctx: Ctx, root: string): Set<string> => {
+        const seen = new Set<string>([root]);
+        const queue = [root];
+        for (let i = 0; i < queue.length; i++) {
+            for (const dep of ctx?.getModuleInfo?.(queue[i])?.importedIds ?? []) {
+                if (!seen.has(dep)) {
+                    seen.add(dep);
+                    queue.push(dep);
+                }
+            }
+        }
+        return seen;
+    };
+    const groupOf = (id: string, ctx: Ctx): string => {
+        const hit = memo.get(id);
+        if (hit !== undefined) return hit;
+        sets ??= { boot: reach(ctx, mainId), app: reach(ctx, appId) };
+        const imports = (ctx?.getModuleInfo?.(id)?.importedIds ?? []).map(moduleKey);
+        const group = chunkFor(moduleKey(id), sets.boot.has(id), sets.app.has(id), imports);
+        memo.set(id, group);
+        return group;
+    };
+    // The earlier a group is listed, the higher its priority: a boot group
+    // takes a module before a lazy group can pull it in as a dependency.
+    const groups = [...EAGER_GROUPS, ...TIER1_GROUPS, ...TIER2_GROUPS].map((name, i) => ({
+        name: (id: string, ctx: Ctx) => (groupOf(id, ctx) === name ? name : null),
+        debugName: name,
+        priority: 100 - i * 10,
+    }));
+    const manifestOf = (bundle: Record<string, any>) => {
+        // Vite's `vite:build-html` plugin strips synthetic `.html` entry chunks
+        // (such as `assets/main-*.js`) from the bundle after `transformIndexHtml`
+        // and lifts their imports directly into `<script type="module">` tags in
+        // `index.html`. Exclude `.html` facade chunks so `warm-manifest.json` and
+        // `<link rel="modulepreload">` name only files that actually ship on disk.
+        const isHtmlChunk = (c: any) => typeof c.facadeModuleId === 'string' && c.facadeModuleId.endsWith('.html');
+        const htmlMain = Object.values(bundle).find((c) => c.type === 'chunk' && c.isEntry && c.name === 'main' && isHtmlChunk(c));
+        const htmlMainImports = new Set<string>(htmlMain?.imports ?? []);
+        const chunks: BuiltChunk[] = Object.values(bundle)
+            .filter((c) => c.type === 'chunk' && !isHtmlChunk(c))
+            .map((c) => ({
+                name: c.name,
+                file: c.fileName,
+                imports: [...(c.imports ?? [])],
+                entry: htmlMain ? htmlMainImports.has(c.fileName) : !!c.isEntry && c.name === 'main',
+            }));
+        return warmManifest(chunks);
+    };
+    const plugin = {
+        name: 'chunk-plan',
+        apply: 'build' as const,
+        buildStart() {
+            sets = null;
+            memo.clear();
+        },
+        // tools/memex-web/chunk-budget.lina and the service worker read this file.
+        // r[impl app.load.warm.manifest]
+        generateBundle(this: { emitFile: (f: { type: 'asset'; fileName: string; source: string }) => void; warn: (m: string) => void }, _opts: unknown, bundle: Record<string, any>) {
+            const man = manifestOf(bundle);
+            if (man.leaks.length) this.warn(`chunk-plan: a boot chunk imports a lazy chunk statically: ${man.leaks.join(', ')}`);
+            this.emitFile({ type: 'asset', fileName: 'warm-manifest.json', source: JSON.stringify(man, null, 1) + '\n' });
+        },
+        transformIndexHtml: {
+            order: 'post' as const,
+            handler(html: string, ctx: { path: string; bundle?: Record<string, any> }) {
+                if (!ctx.bundle || !/(^|\/)index\.html$/.test(ctx.path)) return html;
+                const man = manifestOf(ctx.bundle);
+                const url = (f: string) => `${base()}${f}`;
+                // The app shell is a dynamic import of `main`. A link per boot
+                // file starts its download with the page, not after `main` ran.
+                const links = man.eager
+                    .filter((f) => f.endsWith('.js') && !html.includes(`"${url(f)}"`))
+                    .map((f) => `        <link rel="modulepreload" crossorigin href="${url(f)}" />`);
+                // A data block: the browser does not run it, so the page's
+                // Content-Security-Policy needs no hash for it.
+                const warm = { build: man.build, tier1: man.tier1.map(url), tier2: man.tier2.map(url) };
+                const data = `        <script type="application/json" id="chunk-warm">${JSON.stringify(warm).replace(/</g, '\\u003c')}</script>`;
+                return html.replace('</head>', `${[...links, data].join('\n')}\n    </head>`);
+            },
+        },
+    };
+    return { groups, plugin };
+};
+
 // Content-Security-Policy (audit M2). The list and its reasons live in
 // nina/csp.lina. It is on by default for every `vite build`. LIT_CSP=1
 // turns it on in dev, and LIT_CSP=0 is the kill switch if a deploy
@@ -1536,6 +1653,183 @@ const litToMd = (src: string) => {
     }
     return out.join('\n');
 };
+
+// The in-app source book's allowlist. Paths in the catalog and the emitted
+// assets are repository-relative; the book derives the shorter display alias
+// (memex/, games/, …) from this same table.
+type LitSourceRoot = { root: string; repo: string; alias: string };
+type LitSourceFile = { path: string; aliasPath: string; full: string; bytes: number; hash8: string; slug: string };
+type LitSourceHit = { path: string; line: number; rule: string };
+
+const LIT_SOURCE_ROOTS: LitSourceRoot[] = [
+    { root: 'host/web/memex', repo: 'host/web/memex/', alias: 'memex/' },
+    { root: 'host/web/games', repo: 'host/web/games/', alias: 'games/' },
+    { root: 'host/web/lessons', repo: 'host/web/lessons/', alias: 'lessons/' },
+    { root: 'host/web/rules', repo: 'host/web/rules/', alias: 'rules/' },
+    { root: 'host/web/aswe', repo: 'host/web/aswe/', alias: 'aswe/' },
+    { root: 'host/web/components', repo: 'host/web/components/', alias: 'components/' },
+    { root: 'host/web/story', repo: 'host/web/story/', alias: 'story/' },
+    { root: 'host/web/mel', repo: 'host/web/mel/', alias: 'mel/' },
+    { root: 'host/web/evalworld', repo: 'host/web/evalworld/', alias: 'evalworld/' },
+    { root: 'host/web/e2e', repo: 'host/web/e2e/', alias: 'e2e/' },
+    { root: 'host/web/checks', repo: 'host/web/checks/', alias: 'checks/' },
+    { root: 'host/web/test', repo: 'host/web/test/', alias: 'test/' },
+    { root: 'lina/crates/library/src', repo: 'lina/crates/library/src/', alias: 'std/' },
+];
+
+const LIT_SOURCE_CAP = 200 * 1024;
+
+export function litSourceSlug(aliasPath: string): string {
+    return aliasPath
+        .replace(/\.lina$/, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+}
+
+export function litSourceExcluded(relPath: string, bytes = 0): boolean {
+    if (!relPath.endsWith('.lina')) return true;
+    if (/(^|\/)(fixtures|snapshots?)(\/|$)/.test(relPath)) return true;
+    if (/(-generated|-data|_baked|\.gen)\.lina$/.test(relPath)) return true;
+    return bytes > LIT_SOURCE_CAP;
+}
+
+const LIT_SOURCE_GATE: Array<{ rule: string; re: RegExp }> = [
+    { rule: 'key-shape', re: /sk[-_][A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[bpas]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{40,}/ },
+    { rule: 'private-key', re: /-----BEGIN [A-Z ]*PRIVATE KEY/ },
+    { rule: 'assigned-secret', re: /(token|secret|password|api[_-]?key|bearer|authorization)\s*[:=]\s*"[A-Za-z0-9_\-/+=.]{16,}"/i },
+    { rule: 'url-token', re: /[?&](token|key|secret|sig)=[A-Za-z0-9_-]{8,}/i },
+    { rule: 'local-path', re: /\/Users\/[A-Za-z0-9._-]+|\/home\/[A-Za-z0-9._-]+\// },
+    { rule: 'infra-name', re: /[a-z0-9-]+\.ts\.net|__webhook\/[A-Za-z0-9_-]+|[a-z2-7]{16,56}\.onion\b/i },
+    // Keep this expression in step with the tailnet-address rule in .gitleaks.toml.
+    { rule: 'tailnet-address', re: /(?:^|[^0-9.])100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}(?:[^0-9./]|$)/ },
+];
+
+const LIT_SOURCE_WAIVERS = new Set([
+    // a check string in the fleet lesson, not a key
+    'host/web/lessons/fleet-kit.lina\0private-key',
+    // demo seeds in test fixtures, not credentials
+    'host/web/memex/factotum.lina\0assigned-secret',
+    'host/web/test/ctl_flows.test.lina\0assigned-secret',
+]);
+
+export function scanLitSourceText(path: string, text: string): LitSourceHit[] {
+    const hits: LitSourceHit[] = [];
+    text.split(/\r?\n/).forEach((line, i) => {
+        for (const { rule, re } of LIT_SOURCE_GATE) {
+            if (!re.test(line)) continue;
+            if (LIT_SOURCE_WAIVERS.has(`${path}\0${rule}`)) continue;
+            hits.push({ path, line: i + 1, rule });
+        }
+    });
+    return hits;
+}
+
+function walkLitSourceRoot(repoRoot: string, rootDef: LitSourceRoot): Omit<LitSourceFile, 'hash8' | 'slug'>[] {
+    const absRoot = join(repoRoot, rootDef.root);
+    if (!existsSync(absRoot)) return [];
+    const out: Omit<LitSourceFile, 'hash8' | 'slug'>[] = [];
+    const visit = (abs: string, repoRel: string, aliasRel: string) => {
+        for (const ent of readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+            const full = join(abs, ent.name);
+            const repo = `${repoRel}${ent.name}`;
+            const alias = `${aliasRel}${ent.name}`;
+            if (ent.isDirectory()) {
+                if (ent.name === 'fixtures' || ent.name === 'snapshot' || ent.name === 'snapshots') continue;
+                visit(full, `${repo}/`, `${alias}/`);
+                continue;
+            }
+            if (!ent.isFile()) continue;
+            const bytes = statSync(full).size;
+            if (litSourceExcluded(repo, bytes)) continue;
+            out.push({ path: repo, aliasPath: alias, full, bytes });
+        }
+    };
+    visit(absRoot, rootDef.repo, rootDef.alias);
+    return out;
+}
+
+export function scanLitSourceFiles(repoRoot = r('../..')): LitSourceFile[] {
+    const files: LitSourceFile[] = [];
+    const hits: LitSourceHit[] = [];
+    for (const rootDef of LIT_SOURCE_ROOTS) {
+        for (const f of walkLitSourceRoot(repoRoot, rootDef)) {
+            const text = readFileSync(f.full, 'utf8');
+            hits.push(...scanLitSourceText(f.path, text));
+            files.push({
+                ...f,
+                hash8: createHash('sha256').update(text).digest('hex').slice(0, 8),
+                slug: litSourceSlug(f.aliasPath),
+            });
+        }
+    }
+    if (hits.length) {
+        throw new Error(`lit-source secret gate:\n${hits.map((h) => `${h.path}:${h.line}: ${h.rule}`).join('\n')}`);
+    }
+    const bySlug = new Map<string, LitSourceFile>();
+    for (const f of files) {
+        const old = bySlug.get(f.slug);
+        if (old) throw new Error(`lit-source slug collision: ${old.path} and ${f.path} both make ${f.slug}`);
+        bySlug.set(f.slug, f);
+    }
+    return files;
+}
+
+const sourcePlugin = () => {
+    let command: 'build' | 'serve' = 'serve';
+    return {
+        name: 'lit-source',
+        configResolved(config: { command: 'build' | 'serve' }) {
+            command = config.command;
+        },
+        resolveId: (id: string) => (id === 'virtual:lit-source' ? '\0virtual:lit-source' : null),
+        load(this: { addWatchFile(f: string): void }, id: string) {
+            if (id !== '\0virtual:lit-source') return null;
+            const files = scanLitSourceFiles();
+            for (const f of files) this.addWatchFile(f.full);
+            const rows = files.map((f) => [f.path, f.hash8, f.bytes]);
+            return `export const files = ${JSON.stringify(rows)};`;
+        },
+        buildStart(this: { emitFile(f: { type: 'asset'; fileName: string; source: string }): void }) {
+            if (command !== 'build') return;
+            for (const f of scanLitSourceFiles()) {
+                this.emitFile({ type: 'asset', fileName: `source/${f.path}`, source: readFileSync(f.full, 'utf8') });
+            }
+        },
+        configureServer(server: any) {
+            server.middlewares.use((req: any, res: any, next: Function) => {
+                let url = (req.url ?? '').split('?')[0];
+                const base = server.config?.base ?? '/';
+                if (base !== '/' && url.startsWith(base)) url = `/${url.slice(base.length)}`;
+                if (!url.startsWith('/source/')) return next();
+                let rel = '';
+                try {
+                    rel = decodeURIComponent(url.slice('/source/'.length));
+                } catch {
+                    res.statusCode = 404;
+                    res.end('not found');
+                    return;
+                }
+                let files: LitSourceFile[] = [];
+                try {
+                    files = scanLitSourceFiles();
+                } catch (e) {
+                    throw e;
+                }
+                const f = files.find((x) => x.path === rel);
+                if (!f || rel.includes('..')) {
+                    res.statusCode = 404;
+                    res.end('not found');
+                    return;
+                }
+                res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+                res.setHeader('Cache-Control', 'no-cache');
+                res.end(readFileSync(f.full));
+            });
+        },
+    };
+};
+
 // The repository feature inventory is internal prose, so it follows the
 // docs rule: dev builds see it, production builds do not unless the operator
 // explicitly opts in with LIT_FEATURE_BOOK=1. The virtual module keeps the
@@ -1764,6 +2058,7 @@ export default defineConfig(({ command, mode }) => {
     };
 
     const e2eLiteInput = command === 'serve' && process.env.LIT_E2E_LITE_INPUT === '1';
+    const chunks = chunkPlan(() => base);
 
     return {
         base,
@@ -1776,7 +2071,7 @@ export default defineConfig(({ command, mode }) => {
         // wasmGzip must precede cspPlugin — cspPlugin's generateBundle
         // emits `_headers`, which folds in the br headers wasmGzip's
         // generateBundle just produced.
-        plugins: [{ name: "user-event", configureServer(server) { server.middlewares.use(eventRoute(eventFs, Buffer)); } }, e2eIdleShutdown, wasmGzServe, ttyBridge, frozenBodies, docsPlugin(command === 'serve'), featuresPlugin(command === 'serve'), buildHealth, alsoPreview(localLibrary), noLibrary, alsoPreview(models404), evalgameServe, alsoPreview(fetchProxy), alsoPreview(pageSnap), alsoPreview(pushProxy), mlxProxy, diffProxy, mapanyProxy, bbWake, diffBuild, wasmFresh, wasmRestart, stylesRebuild, svelteStylesRebuild, tsgenWatch, ...(lit ? [wasmGzip] : []), { name: 'app-brand', transformIndexHtml: (html) => brandIndex(html, brand) }, cspPlugin(csp, base), svelte(), publicSansModels(outDir, brand, process.env.LIT_BRAND !== undefined), ...(lit ? [wasmPreload()] : [])],
+        plugins: [{ name: "user-event", configureServer(server) { server.middlewares.use(eventRoute(eventFs, Buffer)); } }, e2eIdleShutdown, wasmGzServe, ttyBridge, frozenBodies, docsPlugin(command === 'serve'), featuresPlugin(command === 'serve'), sourcePlugin(), buildHealth, alsoPreview(localLibrary), noLibrary, alsoPreview(models404), evalgameServe, alsoPreview(fetchProxy), alsoPreview(pageSnap), alsoPreview(pushProxy), mlxProxy, diffProxy, mapanyProxy, bbWake, diffBuild, wasmFresh, wasmRestart, stylesRebuild, svelteStylesRebuild, tsgenWatch, ...(lit ? [wasmGzip] : []), { name: 'app-brand', transformIndexHtml: (html) => brandIndex(html, brand) }, cspPlugin(csp, base), svelte(), publicSansModels(outDir, brand, process.env.LIT_BRAND !== undefined), ...(lit ? [wasmPreload()] : []), chunks.plugin],
         // Worker chunks are a separate build that gets *no* user plugins
         // by default — a `.svelte.ts` module pulled in through a worker
         // (evalworker → wasmload → bootload.svelte) would ship raw
@@ -1792,7 +2087,10 @@ export default defineConfig(({ command, mode }) => {
             // still ships fonts/, library.json, page.loro et al.
             outDir,
             copyPublicDir: false,
-            rollupOptions: {
+            rolldownOptions: {
+                // The coarse chunks apply to a build only. The dev server keeps
+                // its own bundle, and the E2E toggle below stays as it was.
+                ...(command === 'build' ? { output: { codeSplitting: { groups: chunks.groups } } } : {}),
                 // A lazy import leaves the dev bundle stale. When the next
                 // browser opens it, Vite rebuilds and reloads the other tabs.
                 // Build the test entries up front so each device keeps its session.
