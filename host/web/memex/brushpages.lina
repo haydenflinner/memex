@@ -1044,6 +1044,9 @@ struct BrushPageRegistry @ts(class) {
     customByPage: Map<str, BrushPageEntry>,
     lastGoodByPage: Map<str, BrushPageEntry>,
     diagsByPage: Map<str, BrushPageDiag>,
+    shippedRootSources: Map<str, str>,
+    syncedVersion: JsAny,
+    syncInflight: JsAny,
     version: float,
 }
 
@@ -1054,6 +1057,9 @@ impl BrushPageRegistry {
         self.customByPage = js_new_typed("Map", "string, BrushPageEntry");
         self.lastGoodByPage = js_new_typed("Map", "string, BrushPageEntry");
         self.diagsByPage = js_new_typed("Map", "string, BrushPageDiag");
+        self.shippedRootSources = js_new_typed("Map", "string, string");
+        self.syncedVersion = js_new_typed("WeakMap", "object, number");
+        self.syncInflight = js_new_typed("WeakMap", "object, Promise<boolean>");
         self.version = 0.0;
     }
 
@@ -1115,10 +1121,45 @@ impl BrushPageRegistry {
             profile: profile,
         };
         self.rootByPage.set(pageName, entry);
+        self.shippedRootSources.set(pageName, source);
         self.lastGoodByPage.set(pageName, entry);
         self.diagsByPage.delete(pageName);
         self.version += 1.0;
         return BrushParseOutcome { ok: true, isBrushPage: true, entry: entry, diag: null, fallbackEntry: null };
+    }
+
+    /// Returns true when a registered root Brush Page's Lina code differs from
+    /// its shipped `ROOT_BRUSH_PAGE_SOURCES` definition.
+    // r[impl ink.brush-root-persist]
+    fn isRootSourceModified(self, pageName: str, source: str) -> bool {
+        let key = pageName.trim();
+        let shipped = (js_get(self.shippedRootSources, key) ?? js_get(self.shippedRootSources, key.to_lower()));
+        if (not shipped) {
+            return false;
+        }
+        return (extractLinaCodePreserveLines(source).trim() != extractLinaCodePreserveLines(shipped).trim());
+    }
+
+    /// Restores persisted Brush Page sources on top of registered root pages,
+    /// applying root overrides before custom forks so inherited brushes see the
+    /// persisted root values.
+    // r[impl ink.brush-root-persist]
+    fn restorePersistedSources(self, saved: {str}) -> float {
+        let count = 0.0;
+        let entries = obj_entries(saved);
+        for (pn, src) in entries {
+            if self.rootByPage.has(pn) {
+                let r = self.upsertUserPage(pn, src);
+                if r.ok { count += 1.0; }
+            }
+        }
+        for (pn, src) in entries {
+            if (not self.rootByPage.has(pn)) {
+                let r = self.upsertUserPage(pn, src);
+                if r.ok { count += 1.0; }
+            }
+        }
+        return count;
     }
 
     /// Parses and registers/updates a user-created or edited Brush Page.
@@ -1139,18 +1180,30 @@ impl BrushPageRegistry {
         }
 
         // Guard against direct self-inheritance cycle
+        let isRoot = self.rootByPage.has(pageName);
         let baseName: str? = parsed.base;
+        let baseProfile: BrushProfile? = null;
         if ((baseName != null) and (brushSlug(baseName) == brushSlug(parsed.name))) {
-            // Inherit from built-in/root with that name if editing a root brush page
+            // Inherit from the stock built-in with that name when editing a root brush page
             let built = js_get(self.builtins, baseName);
-            if (not built) {
+            if built {
+                baseProfile = built;
+            } else {
+                let slug = brushSlug(baseName);
+                for (_bn, bp) in [...self.builtins] {
+                    if ((brushSlug(bp.name) == slug) or (bp.id == baseName)) {
+                        baseProfile = bp;
+                        break;
+                    }
+                }
+            }
+            if (not baseProfile) {
                 baseName = "Ink Pen";
             }
         }
-        let baseProfile = self.findBaseProfile(baseName, 0.0);
-        let isRoot = self.rootByPage.has(pageName);
+        let resolvedBase = (baseProfile ?? self.findBaseProfile(baseName, 0.0));
         let id = (if isRoot { "root:" } else { "page:" }) + brushSlug(parsed.name);
-        let profile = applyOverridesToProfile(baseProfile, id, parsed.name, isRoot, parsed.overrides);
+        let profile = applyOverridesToProfile(resolvedBase, id, parsed.name, isRoot, parsed.overrides);
         let inv = validateBrushInvariants(profile);
         if (not inv.ok) {
             let diag = BrushPageDiag { pageName: pageName, error: "brush invariant failed: " + inv.errors.join("; "), line: 1.0, col: 1.0 };
@@ -1262,6 +1315,49 @@ impl BrushPageRegistry {
         }
         (await engine.api.brushSave({ id: entry.id, name: entry.name }));
         return true;
+    }
+
+    /// Fast synchronous check: does `engine` lag behind `self.version`?
+    // r[impl ink.brush-engine-parity]
+    fn engineNeedsSync(self, engine: JsAny) -> bool {
+        if (not engine) { return false; }
+        let sv = js_get(self.syncedVersion, engine);
+        return ((sv == undefined) or (sv != self.version));
+    }
+
+    /// Converges `engine` to the current `self.version`, deduplicating concurrent
+    /// syncs per engine and returning `true` when it wrote updates to `engine`.
+    // r[impl ink.brush-engine-parity]
+    async fn ensureEngineSynced(self, engine: JsAny) -> bool {
+        if (not engine?.api) { return false; }
+        if (not self.engineNeedsSync(engine)) { return false; }
+        let inflight = js_get(self.syncInflight, engine);
+        if inflight {
+            let did: bool = (await inflight);
+            if self.engineNeedsSync(engine) {
+                let more = (await self.ensureEngineSynced(engine));
+                return (did or more);
+            }
+            return did;
+        }
+        let p = (async || {
+            let updated = false;
+            while self.engineNeedsSync(engine) {
+                let ver = self.version;
+                let _ = (await self.syncAllToEngine(engine));
+                self.syncedVersion.set(engine, ver);
+                updated = true;
+            }
+            return updated;
+        })().then(|did: bool| {
+            self.syncInflight.delete(engine);
+            return did;
+        }, |e: JsAny| {
+            self.syncInflight.delete(engine);
+            raise e;
+        });
+        self.syncInflight.set(engine, p);
+        return (await p);
     }
 
     /// Hydrates all registered Root + Custom Page-hosted brushes into a `PaintEngine`.
