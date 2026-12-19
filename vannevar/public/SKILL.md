@@ -165,7 +165,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | `std::time` | `io` | `now_ms [io], sleep_ms [io], utc_iso [io]` |
 | `std::ws` | `net` | `connect [net], send_text [net], send_binary [net], recv [net], close [net], is_open [net], listen [net], accept [net], unlisten [net]` |
 
-## 4. Formal Specification Rule Index (1433 `#r(...)` Rules Auto-Extracted)
+## 4. Formal Specification Rule Index (1453 `#r(...)` Rules Auto-Extracted)
 
 Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonical rules from `spec/chapters/*.memex`:
 
@@ -186,7 +186,7 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.contract.where`: Preconditions gate function entry (`04-lina.memex`)
 - `lina.contract.ensures`: Postconditions verify function return values (`04-lina.memex`)
 
-### Effects, Capabilities & Inference (13)
+### Effects, Capabilities & Inference (18)
 - `lina.use.page.embed`: An embed line is a host include too (`04-lina.memex`)
 - `lina.use.page.target`: An include name carries a version tail (`04-lina.memex`)
 - `lina.use.page.granting`: An include accepts a granting clause (`04-lina.memex`)
@@ -198,6 +198,11 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.fx.with`: An effect's state may be installed for a region (`04-lina.memex`)
 - `lina.fx.with.restore`: The enclosing effect state is restored (`04-lina.memex`)
 - `lina.fx.with.exits`: A silent escape from a region is refused (`04-lina.memex`)
+- `lina.fx.fn-needs`: A fn may declare its own effects (`04-lina.memex`)
+- `lina.fx.pact-effect`: A pact in needs is an effect with a handler (`04-lina.memex`)
+- `lina.fx.with-discharge`: A with region installs pact handlers (`04-lina.memex`)
+- `lina.fx.mono`: A static handler compiles to direct calls (`04-lina.memex`)
+- `lina.fx.grant-pact`: A grant may hand a pact to a kit (`04-lina.memex`)
 - `lina.use.page.as`: A page includes a kit as a module (`04-lina.memex`)
 - `lina.fx.inference`: Model inference is a tracked effect with offline replay (`04-lina.memex`)
 
@@ -313,7 +318,7 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `lina.enum.bare.clash`: A bare variant that also names something is an error (`04-lina.memex`)
 - _(+42 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 
-### Language & Page Model (1175)
+### Language & Page Model (1190)
 - `model.page`: The page is the unit (`01-model.memex`)
 - `model.sheet`: One coordinate system (`01-model.memex`)
 - `model.card`: Content lives in cards (`01-model.memex`)
@@ -338,5 +343,5 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `model.durable`: An action happens once, whatever crashes (`01-model.memex`)
 - `model.trace`: A run can be read back as its spacetime (`01-model.memex`)
 - `model.vocab`: One word, one idea (`01-model.memex`)
-- _(+1151 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+1166 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
 

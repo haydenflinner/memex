@@ -1,0 +1,363 @@
+// effects-kit: typed pact effects as data, in pure Lina.
+//
+// A Lina fn may name pacts beside the built-in effect bits:
+// `fn save_note(path: str, body: str) -> int needs { Fs, Clock }`. The
+// compiler gives the fn one handler per pact. `with Fs = h { … }` puts a
+// handler in scope, and a call that needs a pact with no handler in scope
+// does not compile. This kit models the same rules as data, so a page or
+// a test can use them before the native syntax is everywhere:
+//
+// - capability sets of built-in bits and pacts (`caps`, `caps_fits`);
+// - the lexical check: the pacts a call still needs (`missing_pacts`);
+// - Keycard grants: a page grants only what it holds, and a kit fn needs
+//   only granted pacts (`grant_check`);
+// - deterministic handlers: `MemFs` keeps files in a dict, so a test needs
+//   no temp dir, and a fixed clock always gives one time;
+// - fault injection on an atomic save, `open -> wal -> fsync -> page ->
+//   rename`, and the recovery that the journal makes possible;
+// - dispatch plans: a handler of a known struct compiles to direct calls,
+//   and a handler typed only by a pact keeps the vtable (`dispatch_plan`).
+//
+// The suite is host/web/test/effects_kit.test.lina. The lab is
+// host/web/lessons/typed-effects-lab.memex. See
+// docs/features/278-typed-pact-effects.memex.
+// r[impl lina.fx.fn-needs] r[impl lina.fx.pact-effect] r[impl lina.fx.with-discharge]
+// r[impl lina.fx.mono] r[impl lina.fx.grant-pact]
+
+// ------------------------------------------------------------ capabilities
+
+/// The built-in effect bits, in the order `Fx` prints them.
+const FX_BITS: [str] = ["doc", "net", "rng", "yield", "io", "time", "inference"]
+const FX_FS: str = "Fs"
+const FX_CLOCK: str = "Clock"
+const FX_NET: str = "Net"
+
+/// A set of capabilities: built-in bits and pacts, unique and sorted.
+struct Caps { names: [str] }
+
+/// True for a built-in bit and for the umbrella names `any` and `unaudited`.
+fn is_bit(name: str) -> bool {
+    FX_BITS.any(|b: str| b == name) || name == "any" || name == "unaudited"
+}
+
+/// True for a pact name: not a bit, and its last `::` segment starts with
+/// a capital letter (`Fs`, `std::io::Fs`).
+fn is_pact(name: str) -> bool {
+    if is_bit(name) { return false }
+    let parts = name.split("::")
+    let last = parts.get(parts.len() - 1) ?? ""
+    let first = last.chars().get(0) ?? ""
+    first != "" && first != first.to_lower()
+}
+
+/// The last `::` segment of a name: the handler a pact binds.
+fn pact_base(name: str) -> str {
+    let parts = name.split("::")
+    parts.get(parts.len() - 1) ?? name
+}
+
+/// The set of `names`, sorted, each once. A pact counts by its last segment.
+fn caps(names: [str]) -> Caps {
+    let out: [str] = []
+    for n in names {
+        let key = if is_pact(n) { pact_base(n) } else { n }
+        if !out.any(|o: str| o == key) { out.push(key) }
+    }
+    Caps { names = out.sorted() }
+}
+
+fn caps_has(c: Caps, name: str) -> bool {
+    let key = if is_pact(name) { pact_base(name) } else { name }
+    c.names.any(|n: str| n == key)
+}
+
+fn caps_union(a: Caps, b: Caps) -> Caps {
+    let all: [str] = []
+    for n in a.names { all.push(n) }
+    for n in b.names { all.push(n) }
+    caps(all)
+}
+
+/// The names of `a` that `b` does not hold.
+fn caps_minus(a: Caps, b: Caps) -> Caps {
+    caps(a.names.filter(|n: str| !caps_has(b, n)))
+}
+
+/// True when `b` holds every name of `a`: `required ⊆ granted`.
+fn caps_fits(a: Caps, b: Caps) -> bool {
+    caps_minus(a, b).names.len() == 0
+}
+
+/// The bits of a set, without its pacts.
+fn caps_bits(c: Caps) -> Caps { caps(c.names.filter(|n: str| !is_pact(n))) }
+
+/// The pacts of a set, without its bits.
+fn caps_pacts(c: Caps) -> Caps { caps(c.names.filter(|n: str| is_pact(n))) }
+
+/// `{Clock, Fs}`, the way the compiler prints a set.
+fn caps_show(c: Caps) -> str { "{" + c.names.join(", ") + "}" }
+
+// ------------------------------------------------------- the lexical check
+
+/// One fn: its name and what its `needs { … }` names.
+struct FnNeeds { name: str, needs: Caps }
+
+fn fn_needs(name: str, needs: [str]) -> FnNeeds { FnNeeds { name, needs = caps(needs) } }
+
+/// The pacts a call to `callee` still needs: the callee's pacts that the
+/// caller's `needs` does not hold and no `with` binding around the call
+/// discharges. Empty means the call compiles.
+fn missing_pacts(caller: FnNeeds, with_binds: Caps, callee: FnNeeds) -> Caps {
+    caps_minus(caps_pacts(callee.needs), caps_union(caps_pacts(caller.needs), with_binds))
+}
+
+/// The compiler's refusal for a call, or "" when the call compiles.
+fn call_error(caller: FnNeeds, with_binds: Caps, callee: FnNeeds) -> str {
+    let miss = missing_pacts(caller, with_binds, callee)
+    if miss.names.len() == 0 { return "" }
+    let p = miss.names.get(0) ?? ""
+    f"`{p}` not in needs: `{callee.name}` needs a `{p}` handler"
+}
+
+/// The refusal for `P::m(…)` inside `caller`, or "" when a handler for
+/// the pact `effect` is in scope.
+fn effect_call_error(caller: FnNeeds, with_binds: Caps, effect: str) -> str {
+    if caps_has(caps_union(caps_pacts(caller.needs), with_binds), effect) { return "" }
+    f"`{pact_base(effect)}` not in needs"
+}
+
+/// The bits a fn may do: the bits it names, joined with what the handlers
+/// of each pact it names may do (`handler_bits`).
+fn allowed_bits(f: FnNeeds, handler_bits: {[str]}) -> Caps {
+    let out: [str] = []
+    for n in f.needs.names {
+        if is_pact(n) {
+            for b in handler_bits.get(n) ?? [] { out.push(b) }
+        } else {
+            out.push(n)
+        }
+    }
+    caps(out)
+}
+
+/// The refusal when a fn does more than its `needs` allows, or "".
+fn needs_error(f: FnNeeds, inferred: Caps, handler_bits: {[str]}) -> str {
+    let extra = caps_minus(inferred, allowed_bits(f, handler_bits))
+    if extra.names.len() == 0 { return "" }
+    let declared = caps_show(f.needs)
+    f"`{f.name}` does {caps_show(extra)} beyond its declared `needs {declared}`"
+}
+
+// ------------------------------------------------------------ Keycard
+
+/// What a grant check found: `ok`, or the refusal as the compiler says it.
+struct Verdict { ok: bool, reason: str }
+
+fn verdict_ok() -> Verdict { Verdict { ok = true, reason = "" } }
+
+fn verdict_no(reason: str) -> Verdict { Verdict { ok = false, reason } }
+
+/// `use "kit" granting { … }` on a page that holds `page_needs` (`null`
+/// when the page writes no `needs`: it holds every pact), for a kit whose
+/// fns are `kit_fns`. The page must hold each granted pact, and each kit
+/// fn must need only granted pacts.
+fn grant_check(kit: str, page_needs: Caps?, granted: Caps, kit_fns: [FnNeeds]) -> Verdict @scans {
+    if page_needs != null {
+        let held = caps_pacts(page_needs ?? caps([]))
+        for p in caps_pacts(granted).names {
+            if !caps_has(held, p) {
+                return verdict_no(f"`use \"{kit}\"` grants pact `{p}`, which this page's `needs` does not name")
+            }
+        }
+    }
+    let given = caps_pacts(granted)
+    for f in kit_fns {
+        let miss = caps_minus(f.needs, caps_union(given, caps_bits(f.needs)))
+        if miss.names.len() > 0 {
+            let p = miss.names.get(0) ?? ""
+            return verdict_no(f"`{kit}` needs pact `{p}` in `{f.name}`, but the `use` grants only {caps_show(given)}")
+        }
+    }
+    verdict_ok()
+}
+
+// ------------------------------------------------------------ handlers
+
+/// A file system handler. `MemFs` and the simulated disk share one shape:
+/// files in a dict, one log line per step, and one step that may fail.
+struct MemFs { kind: str, files: {str}, log: [str], fail_at: str, down: bool }
+
+/// The deterministic in-memory file system: no temp dir, no disk.
+fn mem_fs() -> MemFs { MemFs { kind = "MemFs", files = {:}, log = [], fail_at = "", down = false } }
+
+/// A simulated disk. In a page it is still a dict; its kind says which
+/// handler a real program would install.
+fn system_fs() -> MemFs { MemFs { kind = "SystemFs", files = {:}, log = [], fail_at = "", down = false } }
+
+/// The same file system, set to fail at `step`.
+fn failing_at(fs: MemFs, step: str) -> MemFs {
+    MemFs { kind = fs.kind, files = fs.files, log = fs.log, fail_at = step, down = false }
+}
+
+fn fs_read(fs: MemFs, path: str) -> str { fs.files.get(path) ?? "" }
+
+fn fs_has(fs: MemFs, path: str) -> bool { fs.files.get(path) != null }
+
+/// Writes `body` at `path`. Gives the number of characters written.
+fn fs_write(fs: MemFs, path: str, body: str) -> int {
+    fs.files[path] = body
+    fs.log.push("write " + path)
+    body.chars().len()
+}
+
+/// Removes `path`. False when there was no file.
+fn fs_remove(fs: MemFs, path: str) -> bool {
+    if !fs_has(fs, path) { return false }
+    fs.files.remove(path)
+    fs.log.push("remove " + path)
+    true
+}
+
+/// Records `step`. False, and the file system goes down, when it is the
+/// step set to fail.
+fn fs_step(fs: MemFs, step: str) -> bool {
+    if fs.down { return false }
+    if step == fs.fail_at {
+        fs.down = true
+        fs.log.push("fault " + step)
+        return false
+    }
+    fs.log.push(step)
+    true
+}
+
+/// A clock handler: `FixedClock` always gives `t`; the simulated OS clock
+/// starts at `t` and gives one more each read.
+struct Clock { kind: str, t: int, step: int }
+
+fn fixed_clock(t: int) -> Clock { Clock { kind = "FixedClock", t, step = 0 } }
+
+fn system_clock(t: int) -> Clock { Clock { kind = "SystemClock", t, step = 1 } }
+
+fn clock_now(c: Clock) -> int {
+    let now = c.t
+    c.t = c.t + c.step
+    now
+}
+
+/// The bits each handler kind does in a real program: the disk does `io`
+/// and the OS clock reads `time`. The deterministic handlers do nothing.
+fn handler_bits(kind: str) -> [str] {
+    if kind == "SystemFs" { return ["io"] }
+    if kind == "SystemClock" { return ["time"] }
+    if kind == "HttpNet" { return ["net"] }
+    []
+}
+
+/// The bits `save_note` does under these handlers.
+fn save_bits(fs: MemFs, clock: Clock) -> Caps {
+    let all = handler_bits(fs.kind)
+    for b in handler_bits(clock.kind) { all.push(b) }
+    caps(all)
+}
+
+// ------------------------------------------------------------ atomic save
+
+/// The steps of an atomic save, in order.
+const SAVE_STEPS: [str] = ["open", "wal", "fsync", "page", "rename"]
+
+/// One save: whether it finished, the steps that ran, and the time stamp.
+struct Saved { ok: bool, steps: [str], stamp: int }
+
+/// `save_note` with its handlers passed by hand, the way the compiler
+/// passes them for `needs { Fs, Clock }`. Writes the journal, syncs it,
+/// writes the new page beside the old one, then renames it into place.
+fn save_note(fs: MemFs, clock: Clock, path: str, body: str) -> Saved {
+    let stamp = clock_now(clock)
+    let text = f"{stamp}: {body}"
+    let done: [str] = []
+    for step in SAVE_STEPS {
+        if !fs_step(fs, step) { return Saved { ok = false, steps = done, stamp } }
+        done.push(step)
+        if step == "wal" { fs_write(fs, path + ".wal", text); }
+        if step == "fsync" { fs_write(fs, path + ".wal.ok", "1"); }
+        if step == "page" { fs_write(fs, path + ".tmp", text); }
+        if step == "rename" {
+            fs_write(fs, path, fs_read(fs, path + ".tmp"));
+            fs_remove(fs, path + ".tmp");
+            fs_remove(fs, path + ".wal");
+            fs_remove(fs, path + ".wal.ok");
+        }
+    }
+    Saved { ok = true, steps = done, stamp }
+}
+
+/// After a fault, the file system comes back up and the journal decides.
+/// A synced journal replays the new text (`replayed`). A journal that was
+/// not synced is dropped and the old text stays (`rolled back`). No
+/// journal means the last save finished (`clean`).
+fn recover(fs: MemFs, path: str) -> str {
+    fs.down = false
+    fs.fail_at = ""
+    if !fs_has(fs, path + ".wal") {
+        fs_remove(fs, path + ".tmp");
+        return "clean"
+    }
+    if fs_has(fs, path + ".wal.ok") {
+        fs_write(fs, path, fs_read(fs, path + ".wal"));
+        fs_remove(fs, path + ".tmp");
+        fs_remove(fs, path + ".wal");
+        fs_remove(fs, path + ".wal.ok");
+        return "replayed"
+    }
+    fs_remove(fs, path + ".tmp");
+    fs_remove(fs, path + ".wal");
+    "rolled back"
+}
+
+/// The text at `path` after a save that fails at `step` and a recovery,
+/// starting from `old`. `step` "" means no fault.
+fn save_then_recover(step: str, old: str, body: str) -> str {
+    let fs = failing_at(mem_fs(), step)
+    fs.files["note.md"] = old
+    save_note(fs, fixed_clock(1700), "note.md", body);
+    recover(fs, "note.md");
+    fs_read(fs, "note.md")
+}
+
+// ------------------------------------------------------------ dispatch plans
+
+/// How one effect call compiles: a direct call on a known struct, or a
+/// vtable lookup through the pact.
+struct Plan { call: str, target: str, direct: bool }
+
+/// The plan for `effect::method` when the handler's struct is `known` ("" when
+/// only the pact bound is known).
+fn dispatch_plan(effect: str, method: str, known: str) -> Plan {
+    let call = pact_base(effect) + "::" + method
+    if known == "" { return Plan { call, target = "vtable " + pact_base(effect) + "." + method, direct = false } }
+    Plan { call, target = known + "::" + method, direct = true }
+}
+
+/// The plans for `save_note`'s two effect calls under a `with` whose
+/// handler structs are `fs_kind` and `clock_kind` ("" for a pact bound).
+fn save_plans(fs_kind: str, clock_kind: str) -> [Plan] {
+    [dispatch_plan(FX_CLOCK, "now", clock_kind), dispatch_plan(FX_FS, "write", fs_kind)]
+}
+
+fn direct_count(plans: [Plan]) -> int { plans.filter(|p: Plan| p.direct).len() }
+
+/// The name of the clone the compiler makes for a callee and its handler
+/// structs, one clone per combination: `save_note@MemFs+FixedClock`.
+fn clone_name(callee: str, kinds: [str]) -> str { callee + "@" + kinds.join("+") }
+
+/// The clones a program needs: one per callee and distinct handler kinds.
+fn clones(callee: str, uses: [[str]]) -> [str] {
+    let out: [str] = []
+    for kinds in uses {
+        if kinds.any(|k: str| k == "") { continue }
+        let name = clone_name(callee, kinds)
+        if !out.any(|o: str| o == name) { out.push(name) }
+    }
+    out
+}
