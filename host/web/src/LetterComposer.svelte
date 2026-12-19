@@ -15,11 +15,11 @@
     </div>
     <label>
         <span>Subject <small>(optional)</small></span>
-        <input bind:this={m.subjectInput} bind:value={m.subject} maxlength={LETTER_SUBJECT_LIMIT} disabled={m.sending} />
+        <input data-glyph-ctx="title" bind:this={m.subjectInput} bind:value={m.subject} maxlength={LETTER_SUBJECT_LIMIT} disabled={m.sending} />
     </label>
     <label>
         <span>Letter</span>
-        <textarea bind:value={m.body} rows={8} maxlength={LETTER_NOTE_LIMIT} disabled={m.sending}></textarea>
+        <textarea data-glyph-ctx="chat" bind:value={m.body} rows={8} maxlength={LETTER_NOTE_LIMIT} disabled={m.sending}></textarea>
     </label>
     {#if m.tooLong}<p class="error" role="alert">Shorten your letter by {m.text.length - LETTER_NOTE_LIMIT} characters to fit in a Nina note.</p>{/if}
     {#if m.error}<p class="error" role="alert">Couldn’t send the letter: {m.error}</p>{/if}

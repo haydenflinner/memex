@@ -76,6 +76,7 @@
                 <input
                     class="db-title"
                     type="text"
+                    data-glyph-ctx="title"
                     aria-label="Page title"
                     value={m.titleValue}
                     title="Click to rename page"

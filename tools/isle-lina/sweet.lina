@@ -1,0 +1,1137 @@
+/// tools/isle-lina/sweet.lina — Full SRFI-110 Sweet-Expression parser &
+/// pretty-printer over the canonical `SexpDoc` arena.
+///
+/// Scoped strictly to fenced `isle` / `sweet` blocks and `.sweet` files —
+/// never modifies ordinary `.lina` syntax.
+///
+/// Supported SRFI-110 constructs:
+/// - Curly-infix: `{a op b}` and `{a op b op c ...}` (hard error on mixed
+///   unparenthesized operators such as `{a + b * c}`).
+/// - Neoteric: `f(x y)`, `f()`, `f{x + y}`, `f[x y]`, and chained `f(x)(y)`
+///   (zero whitespace before `(`, `{`, or `[`).
+/// - Indentation-sensitive i-expressions (`$` SUBLIST, `\\` SPLIT,
+///   `<* ... *>` COLLECT).
+/// - Hard parse error on literal `\t` in leading indentation.
+/// - `-` remains a symbol constituent (`if-let`, `ty-int`, `-5`), requiring
+///   spaced `{x - 1}` for infix minus.
+/// - `$I64` / `$F32` stay ordinary atoms; standalone `$` is SUBLIST.
+/// - Preserves `;` line comments and blank lines in the `Trivia` sidecar.
+
+use "./sexp";
+
+// ── Predicates ──────────────────────────────────────────────────────────────
+
+fn is_infix_op(s: str) -> bool {
+    s == "+" || s == "-" || s == "*" || s == "/"
+        || s == "=" || s == "==" || s == "!="
+        || s == "<" || s == ">" || s == "<=" || s == ">="
+        || s == "&&" || s == "||"
+}
+
+fn is_special_sugar_atom(s: str) -> bool {
+    s == "$" || s == "\\\\" || s == "<*" || s == "*>" || s == "@"
+}
+
+fn is_safe_neoteric_head(s: str) -> bool {
+    s != "" && !is_special_sugar_atom(s) && !is_infix_op(s)
+}
+
+fn is_safe_iexpr_head(s: str) -> bool {
+    s != "" && !is_special_sugar_atom(s)
+}
+
+/// Convert a curly-infix child list `[e0, e1, ...]` to canonical prefix order.
+/// Returns `("", children)` on success or `(error_msg, [])` on mixed ops.
+fn desugar_curly(doc: SexpDoc, children: [int]) -> (str, [int]) {
+    let n = children.len();
+    if n == 0 {
+        return ("", []);
+    }
+    if n == 1 {
+        return ("", [children[0]]);
+    }
+    if n == 2 {
+        return ("", children);
+    }
+    if n mod 2 == 1 {
+        // Check odd positions: must all be the same atom operator
+        let first_op_node = doc.nodes[children[1]];
+        let op_name = match first_op_node.kind {
+            SexpKind::Atom => first_op_node.text,
+            _ => "",
+        };
+        if op_name != "" {
+            let all_same = true;
+            let k = 3;
+            while k < n {
+                let on = doc.nodes[children[k]];
+                let ok_op = match on.kind {
+                    SexpKind::Atom => on.text == op_name,
+                    _ => false,
+                };
+                if !ok_op {
+                    all_same = false;
+                    break;
+                }
+                k = k + 2;
+            }
+            if !all_same {
+                return (f"mixed unparenthesized operators in curly-infix expression (first op '{op_name}')", []);
+            }
+            let out: [int] = [children[1]];
+            let j = 0;
+            while j < n {
+                out.push(children[j]);
+                j = j + 2;
+            }
+            return ("", out);
+        }
+        return ("", children);
+    }
+    // Even >= 4 elements: plain n-ary list (per SRFI-110 fallthrough)
+    ("", children)
+}
+
+// ── SRFI-110 Lexer / Parser State ───────────────────────────────────────────
+
+struct SwState {
+    bs: [int],
+    n: int,
+    pos: int,
+    line: int,
+    col: int,
+    doc: SexpDoc,
+    err: ParseError,
+    failed: bool,
+}
+
+fn new_sw(src: str) -> SwState {
+    let bs = src.bytes();
+    SwState {
+        bs,
+        n = bs.len(),
+        pos = 0,
+        line = 1,
+        col = 1,
+        doc = empty_doc(),
+        err = empty_err(),
+        failed = false,
+    }
+}
+
+fn sw_fail(st: inout SwState, msg: str, line: int, col: int, offset: int) {
+    if !st.failed {
+        st.failed = true;
+        st.err = ParseError { msg, line, col, offset };
+    }
+}
+
+fn sw_adv(st: inout SwState) -> int {
+    let b = st.bs[st.pos];
+    st.pos = st.pos + 1;
+    if b == 10 {
+        st.line = st.line + 1;
+        st.col = 1;
+    } else if b != 13 {
+        st.col = st.col + 1;
+    }
+    b
+}
+
+fn sw_skip_hws(st: inout SwState) {
+    while st.pos < st.n && (st.bs[st.pos] == 32 || st.bs[st.pos] == 9) {
+        let _ = sw_adv(&st);
+    }
+}
+
+fn sw_skip_hws_spaces_only(st: inout SwState) {
+    while st.pos < st.n && st.bs[st.pos] == 32 {
+        let _ = sw_adv(&st);
+    }
+}
+
+fn sw_read_comment_text(st: inout SwState) -> str {
+    let start = st.pos;
+    while st.pos < st.n && st.bs[st.pos] != 10 && st.bs[st.pos] != 13 {
+        let _ = sw_adv(&st);
+    }
+    slice_bytes_ascii(st.bs, start, st.pos)
+}
+
+fn sw_read_same_line_comment(st: inout SwState) -> [Trivia] {
+    let tr: [Trivia] = [];
+    let saved_pos = st.pos;
+    let saved_line = st.line;
+    let saved_col = st.col;
+    sw_skip_hws(&st);
+    if st.pos < st.n && st.bs[st.pos] == 59 {
+        let cline = st.line;
+        let txt = sw_read_comment_text(&st);
+        tr.push(Trivia { kind = TriviaKind::LineComment, text = txt, line = cline });
+    } else {
+        st.pos = saved_pos;
+        st.line = saved_line;
+        st.col = saved_col;
+    }
+    tr
+}
+
+fn sw_attach_trailing(st: inout SwState, id: int, tr: [Trivia]) {
+    if tr.len() > 0 && id >= 0 {
+        let cur = st.doc.nodes[id];
+        let merged = cur.trailing;
+        for t in tr { merged.push(t); }
+        st.doc.nodes[id] = SexpNode { trailing = merged, ..cur };
+    }
+}
+
+fn sw_prepend_leading(st: inout SwState, id: int, lead: [Trivia]) {
+    if lead.len() > 0 && id >= 0 {
+        let cur = st.doc.nodes[id];
+        let merged: [Trivia] = [];
+        for t in lead { merged.push(t); }
+        for t in cur.leading { merged.push(t); }
+        st.doc.nodes[id] = SexpNode { leading = merged, ..cur };
+    }
+}
+
+/// Skip whitespace, comments, and blank lines INSIDE parens/braces/brackets.
+fn sw_skip_ws_inner(st: inout SwState) -> [Trivia] {
+    let out: [Trivia] = [];
+    let at_line_start = st.col == 1;
+    let blank_streak = 0;
+    while st.pos < st.n {
+        let b = st.bs[st.pos];
+        if b == 32 || b == 9 || b == 13 {
+            let _ = sw_adv(&st);
+        } else if b == 10 {
+            let bl = st.line;
+            let _ = sw_adv(&st);
+            if at_line_start && blank_streak > 0 {
+                out.push(Trivia { kind = TriviaKind::BlankLine, text = "", line = bl });
+            }
+            at_line_start = true;
+            blank_streak = blank_streak + 1;
+        } else if b == 59 {
+            let cl = st.line;
+            let txt = sw_read_comment_text(&st);
+            out.push(Trivia { kind = TriviaKind::LineComment, text = txt, line = cl });
+            at_line_start = false;
+            blank_streak = 0;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Consume blank lines and full-line `;` comments at top level / between i-expr lines.
+/// Stops at the start of the next code line (at its first leading whitespace byte).
+fn sw_skip_full_comment_lines(st: inout SwState) -> [Trivia] {
+    let out: [Trivia] = [];
+    while st.pos < st.n {
+        let saved_pos = st.pos;
+        let saved_line = st.line;
+        let saved_col = st.col;
+        let saw_tab = false;
+        while st.pos < st.n && (st.bs[st.pos] == 32 || st.bs[st.pos] == 9) {
+            if st.bs[st.pos] == 9 { saw_tab = true; }
+            let _ = sw_adv(&st);
+        }
+        if st.pos >= st.n {
+            return out;
+        }
+        let b = st.bs[st.pos];
+        if b == 13 {
+            let _ = sw_adv(&st);
+            if st.pos < st.n && st.bs[st.pos] == 10 {
+                let _ = sw_adv(&st);
+            }
+            out.push(Trivia { kind = TriviaKind::BlankLine, text = "", line = saved_line });
+        } else if b == 10 {
+            let _ = sw_adv(&st);
+            out.push(Trivia { kind = TriviaKind::BlankLine, text = "", line = saved_line });
+        } else if b == 59 {
+            let cl = st.line;
+            let txt = sw_read_comment_text(&st);
+            out.push(Trivia { kind = TriviaKind::LineComment, text = txt, line = cl });
+            if st.pos < st.n && st.bs[st.pos] == 13 { let _ = sw_adv(&st); }
+            if st.pos < st.n && st.bs[st.pos] == 10 { let _ = sw_adv(&st); }
+        } else {
+            // Code line starts here; rewind so caller checks indentation (incl. tabs)
+            let _ = saw_tab;
+            st.pos = saved_pos;
+            st.line = saved_line;
+            st.col = saved_col;
+            return out;
+        }
+    }
+    out
+}
+
+/// Measure leading indentation on the current line (MUST reject literal `\t`!).
+/// Returns `-1` on tab error (setting `st.failed`), else space count.
+fn sw_peek_indent(st: inout SwState) -> int {
+    let i = st.pos;
+    let count = 0;
+    let col = st.col;
+    while i < st.n {
+        let b = st.bs[i];
+        if b == 32 {
+            count = count + 1;
+            col = col + 1;
+            i = i + 1;
+        } else if b == 9 {
+            sw_fail(&st, "literal tab character is forbidden in SRFI-110 indentation", st.line, col, i);
+            return -1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+fn sw_consume_eol(st: inout SwState) {
+    if st.pos < st.n && st.bs[st.pos] == 13 { let _ = sw_adv(&st); }
+    if st.pos < st.n && st.bs[st.pos] == 10 { let _ = sw_adv(&st); }
+}
+
+fn sw_at_eol_or_eof(st: SwState) -> bool {
+    st.pos >= st.n || st.bs[st.pos] == 10 || st.bs[st.pos] == 13
+}
+
+fn sw_parse_string(st: inout SwState, leading: [Trivia]) -> int {
+    let sp_pos = st.pos;
+    let sp_line = st.line;
+    let sp_col = st.col;
+    let _ = sw_adv(&st); // '"'
+    let out: [int] = [];
+    let closed = false;
+    while st.pos < st.n {
+        let b = sw_adv(&st);
+        if b == 34 {
+            closed = true;
+            break;
+        } else if b == 92 {
+            if st.pos >= st.n {
+                sw_fail(&st, "unterminated escape in string literal", sp_line, sp_col, sp_pos);
+                return -1;
+            }
+            let esc = sw_adv(&st);
+            if esc == 110 { out.push(10); }
+            else if esc == 114 { out.push(13); }
+            else if esc == 116 { out.push(9); }
+            else if esc == 34 { out.push(34); }
+            else if esc == 92 { out.push(92); }
+            else { out.push(esc); }
+        } else {
+            out.push(b);
+        }
+    }
+    if !closed {
+        sw_fail(&st, "unterminated string literal", sp_line, sp_col, sp_pos);
+        return -1;
+    }
+    let text = str::from_bytes(out) ?? "";
+    let span = Span { start = sp_pos, end = st.pos, line = sp_line, col = sp_col };
+    add_node(&st.doc, make_str(text, span, leading))
+}
+
+/// Peek whether the current position starts a two-char sugar token `<*` or `*>` or `\\`.
+fn sw_is_exact_token(st: SwState, tok: str) -> bool {
+    let tb = tok.bytes();
+    if st.pos + tb.len() > st.n { return false; }
+    for i in 0..tb.len() {
+        if st.bs[st.pos + i] != tb[i] { return false; }
+    }
+    if st.pos + tb.len() >= st.n { return true; }
+    is_delim_byte(st.bs[st.pos + tb.len()])
+}
+
+/// Parse a neoteric expression (base atom/string/list/quote + zero or more
+/// immediately attached `( ... )`, `{ ... }`, or `[ ... ]` suffixes).
+fn sw_parse_neoteric(st: inout SwState, leading: [Trivia]) -> int {
+    if st.failed { return -1; }
+    let sp_pos = st.pos;
+    let sp_line = st.line;
+    let sp_col = st.col;
+    let b = st.bs[st.pos];
+    let head_id = -1;
+
+    if b == 40 || b == 91 || b == 123 {
+        let close_b = if b == 40 { 41 } else if b == 91 { 93 } else { 125 };
+        let style = if b == 40 { ListStyle::Parens } else if b == 91 { ListStyle::Bracket } else { ListStyle::Curly };
+        let _ = sw_adv(&st);
+        let children: [int] = [];
+        let inner_tr: [Trivia] = [];
+        while true {
+            let tr = sw_skip_ws_inner(&st);
+            if st.pos >= st.n {
+                let exp = if close_b == 41 { ")" } else if close_b == 93 { "]" } else { "}" };
+                sw_fail(&st, f"unclosed delimiter, expected '{exp}'", sp_line, sp_col, sp_pos);
+                return -1;
+            }
+            let cb = st.bs[st.pos];
+            if cb == close_b {
+                let _ = sw_adv(&st);
+                inner_tr = tr;
+                break;
+            }
+            if cb == 41 || cb == 93 || cb == 125 {
+                let exp = if close_b == 41 { ")" } else if close_b == 93 { "]" } else { "}" };
+                let got = str::from_bytes([cb]) ?? "?";
+                sw_fail(&st, f"mismatched delimiter: expected '{exp}', got '{got}'", st.line, st.col, st.pos);
+                return -1;
+            }
+            let cid = sw_parse_neoteric(&st, tr);
+            if st.failed { return -1; }
+            let ctr = sw_read_same_line_comment(&st);
+            sw_attach_trailing(&st, cid, ctr);
+            children.push(cid);
+        }
+
+        let final_children = children;
+        let final_is_single_unwrap = false;
+        if b == 123 {
+            let res = desugar_curly(st.doc, children);
+            if res.0 != "" {
+                sw_fail(&st, res.0, sp_line, sp_col, sp_pos);
+                return -1;
+            }
+            final_children = res.1;
+            if children.len() == 1 {
+                final_is_single_unwrap = true;
+            }
+        }
+
+        if final_is_single_unwrap {
+            head_id = final_children[0];
+            sw_prepend_leading(&st, head_id, leading);
+        } else {
+            let span = Span { start = sp_pos, end = st.pos, line = sp_line, col = sp_col };
+            let list_node = SexpNode {
+                kind = SexpKind::List,
+                text = "",
+                style,
+                children = final_children,
+                span,
+                leading,
+                trailing = [],
+                inner_trivia = inner_tr,
+            };
+            head_id = add_node(&st.doc, list_node);
+        }
+    } else if b == 39 || b == 96 || b == 44 {
+        let _ = sw_adv(&st);
+        let prefix = if b == 39 {
+            "'"
+        } else if b == 96 {
+            "`"
+        } else if st.pos < st.n && st.bs[st.pos] == 64 {
+            let _ = sw_adv(&st);
+            ",@"
+        } else {
+            ","
+        };
+        let target = sw_parse_neoteric(&st, []);
+        if st.failed { return -1; }
+        let span = Span { start = sp_pos, end = st.pos, line = sp_line, col = sp_col };
+        head_id = add_node(&st.doc, make_quote(prefix, target, span, leading));
+    } else if b == 34 {
+        head_id = sw_parse_string(&st, leading);
+        if st.failed { return -1; }
+    } else if b == 64 {
+        let _ = sw_adv(&st);
+        let span = Span { start = sp_pos, end = st.pos, line = sp_line, col = sp_col };
+        head_id = add_node(&st.doc, make_atom("@", span, leading));
+        // Note: `@` in ISLE `x@(pat)` is a standalone binding operator, NOT a neoteric call!
+        return head_id;
+    } else {
+        while st.pos < st.n && !is_delim_byte(st.bs[st.pos]) {
+            let _ = sw_adv(&st);
+        }
+        let text = slice_bytes_ascii(st.bs, sp_pos, st.pos);
+        let span = Span { start = sp_pos, end = st.pos, line = sp_line, col = sp_col };
+        head_id = add_node(&st.doc, make_atom(text, span, leading));
+    }
+
+    // Neoteric suffix loop: zero whitespace before `(`, `{`, or `[`!
+    while !st.failed && st.pos < st.n {
+        let nb = st.bs[st.pos];
+        if nb != 40 && nb != 91 && nb != 123 {
+            break;
+        }
+        // Parse the argument container
+        let close_b = if nb == 40 { 41 } else if nb == 91 { 93 } else { 125 };
+        let suf_line = st.line;
+        let suf_col = st.col;
+        let suf_pos = st.pos;
+        let _ = sw_adv(&st);
+        let args: [int] = [];
+        let inner_tr: [Trivia] = [];
+        while true {
+            let tr = sw_skip_ws_inner(&st);
+            if st.pos >= st.n {
+                let exp = if close_b == 41 { ")" } else if close_b == 93 { "]" } else { "}" };
+                sw_fail(&st, f"unclosed neoteric delimiter, expected '{exp}'", suf_line, suf_col, suf_pos);
+                return -1;
+            }
+            let cb = st.bs[st.pos];
+            if cb == close_b {
+                let _ = sw_adv(&st);
+                inner_tr = tr;
+                break;
+            }
+            if cb == 41 || cb == 93 || cb == 125 {
+                let exp = if close_b == 41 { ")" } else if close_b == 93 { "]" } else { "}" };
+                let got = str::from_bytes([cb]) ?? "?";
+                sw_fail(&st, f"mismatched neoteric delimiter: expected '{exp}', got '{got}'", st.line, st.col, st.pos);
+                return -1;
+            }
+            let aid = sw_parse_neoteric(&st, tr);
+            if st.failed { return -1; }
+            let atr = sw_read_same_line_comment(&st);
+            sw_attach_trailing(&st, aid, atr);
+            args.push(aid);
+        }
+
+        let new_children: [int] = [head_id];
+        if nb == 123 {
+            // f{a + b} -> (f (+ a b))
+            let res = desugar_curly(st.doc, args);
+            if res.0 != "" {
+                sw_fail(&st, res.0, suf_line, suf_col, suf_pos);
+                return -1;
+            }
+            let cspan = Span { start = suf_pos, end = st.pos, line = suf_line, col = suf_col };
+            let cnode = if args.len() == 1 {
+                res.1[0]
+            } else {
+                add_node(&st.doc, make_list(ListStyle::Curly, res.1, cspan, []))
+            };
+            new_children.push(cnode);
+        } else {
+            for a in args { new_children.push(a); }
+        }
+        let span = Span { start = sp_pos, end = st.pos, line = sp_line, col = sp_col };
+        let call_node = SexpNode {
+            kind = SexpKind::List,
+            text = "",
+            style = ListStyle::Neoteric,
+            children = new_children,
+            span,
+            leading = [],
+            trailing = [],
+            inner_trivia = inner_tr,
+        };
+        head_id = add_node(&st.doc, call_node);
+    }
+    head_id
+}
+
+/// Build an i-expression result from the items parsed on a single line (handling
+/// standalone `$` SUBLIST right-associatively and `<* ... *>` COLLECT blocks).
+fn sw_parse_head_items(
+    st: inout SwState,
+    first_leading: [Trivia],
+    stop_at_collect_end: bool,
+    base_indent: int,
+) -> (int, bool, [Trivia]) {
+    // Returns (node_id, saw_trailing_collect_end, line_trailing_comment)
+    let items: [int] = [];
+    let sublist_splits: [int] = []; // indices in `items` before which `$` appeared
+    let line_comment: [Trivia] = [];
+    let is_first = true;
+    let saw_collect_end = false;
+    let leading_group = false;
+
+    while !st.failed {
+        sw_skip_hws_spaces_only(&st);
+        if st.pos < st.n && st.bs[st.pos] == 9 {
+            // Tab inside line after code is allowed as separator? Keep simple: skip it
+            let _ = sw_adv(&st);
+            continue;
+        }
+        if sw_at_eol_or_eof(st) {
+            break;
+        }
+        if st.bs[st.pos] == 59 {
+            let cl = st.line;
+            let txt = sw_read_comment_text(&st);
+            line_comment.push(Trivia { kind = TriviaKind::LineComment, text = txt, line = cl });
+            break;
+        }
+        if sw_is_exact_token(st, "*>") {
+            if !stop_at_collect_end {
+                sw_fail(&st, "unexpected '*>' outside '<* ... *>' collect block", st.line, st.col, st.pos);
+                return (-1, false, []);
+            }
+            let _ = sw_adv(&st);
+            let _ = sw_adv(&st);
+            saw_collect_end = true;
+            line_comment = sw_read_same_line_comment(&st);
+            break;
+        }
+        if sw_is_exact_token(st, "\\\\") {
+            let _ = sw_adv(&st);
+            let _ = sw_adv(&st);
+            if is_first && sw_at_eol_or_eof(st) {
+                leading_group = true;
+                break;
+            }
+            // SPLIT: flush current group or keep items
+            sw_skip_hws_spaces_only(&st);
+            if st.pos < st.n && st.bs[st.pos] == 59 {
+                let cl = st.line;
+                let txt = sw_read_comment_text(&st);
+                line_comment.push(Trivia { kind = TriviaKind::LineComment, text = txt, line = cl });
+                break;
+            }
+            if sw_at_eol_or_eof(st) {
+                break;
+            }
+            is_first = false;
+            continue;
+        }
+        if sw_is_exact_token(st, "$") {
+            let _ = sw_adv(&st);
+            sublist_splits.push(items.len());
+            is_first = false;
+            continue;
+        }
+        if sw_is_exact_token(st, "<*") {
+            let c_pos = st.pos;
+            let c_line = st.line;
+            let c_col = st.col;
+            let _ = sw_adv(&st);
+            let _ = sw_adv(&st);
+            let collected = sw_parse_collect_body(&st, c_line, c_col, c_pos);
+            if st.failed { return (-1, false, []); }
+            for cid in collected {
+                items.push(cid);
+            }
+            is_first = false;
+            continue;
+        }
+
+        let item_lead: [Trivia] = if is_first { first_leading } else { [] };
+        let id = sw_parse_neoteric(&st, item_lead);
+        if st.failed { return (-1, false, []); }
+        items.push(id);
+        is_first = false;
+    }
+
+    if !saw_collect_end {
+        sw_consume_eol(&st);
+    }
+
+    // Parse indented child lines (if not closed by `*>`)
+    let child_items: [int] = [];
+    if !st.failed && !saw_collect_end && !leading_group {
+        while !st.failed {
+            let saved_pos = st.pos;
+            let saved_line = st.line;
+            let saved_col = st.col;
+            let comment_tr = sw_skip_full_comment_lines(&st);
+            if st.pos >= st.n {
+                // Rewind so outer loop attaches EOF trivia
+                st.pos = saved_pos;
+                st.line = saved_line;
+                st.col = saved_col;
+                break;
+            }
+            let ind = sw_peek_indent(&st);
+            if st.failed { return (-1, false, []); }
+            if ind <= base_indent {
+                // Rewind to before comments so next sibling gets its leading comments
+                st.pos = saved_pos;
+                st.line = saved_line;
+                st.col = saved_col;
+                break;
+            }
+            // Check for `*>` closing an enclosing collect block
+            let line_start_pos = st.pos;
+            let line_start_line = st.line;
+            let line_start_col = st.col;
+            for _ in 0..ind { let _ = sw_adv(&st); }
+            if stop_at_collect_end && sw_is_exact_token(st, "*>") {
+                st.pos = line_start_pos;
+                st.line = line_start_line;
+                st.col = line_start_col;
+                break;
+            }
+            let sub = sw_parse_head_items(&st, comment_tr, stop_at_collect_end, ind);
+            if st.failed { return (-1, false, []); }
+            if sub.0 >= 0 {
+                child_items.push(sub.0);
+            }
+            if sub.1 {
+                saw_collect_end = true;
+                break;
+            }
+        }
+    }
+
+    if leading_group {
+        // Standalone `\\` line: parse children at indent > base_indent as a list
+        let grp: [int] = [];
+        while !st.failed {
+            let saved_pos = st.pos;
+            let saved_line = st.line;
+            let saved_col = st.col;
+            let comment_tr = sw_skip_full_comment_lines(&st);
+            if st.pos >= st.n {
+                st.pos = saved_pos;
+                st.line = saved_line;
+                st.col = saved_col;
+                break;
+            }
+            let ind = sw_peek_indent(&st);
+            if st.failed { return (-1, false, []); }
+            if ind <= base_indent {
+                st.pos = saved_pos;
+                st.line = saved_line;
+                st.col = saved_col;
+                break;
+            }
+            for _ in 0..ind { let _ = sw_adv(&st); }
+            let sub = sw_parse_head_items(&st, comment_tr, stop_at_collect_end, ind);
+            if st.failed { return (-1, false, []); }
+            if sub.0 >= 0 { grp.push(sub.0); }
+        }
+        let span = empty_span();
+        let node = SexpNode {
+            kind = SexpKind::List,
+            text = "",
+            style = ListStyle::Sugar,
+            children = grp,
+            span,
+            leading = first_leading,
+            trailing = line_comment,
+            inner_trivia = [],
+        };
+        return (add_node(&st.doc, node), saw_collect_end, line_comment);
+    }
+
+    if items.len() == 0 && child_items.len() == 0 {
+        return (-1, saw_collect_end, line_comment);
+    }
+
+    // Fold right-to-left over any `$` SUBLIST split points
+    let res_id = if sublist_splits.len() == 0 {
+        let all: [int] = [];
+        for x in items { all.push(x); }
+        for c in child_items { all.push(c); }
+        if all.len() == 1 {
+            let only_id = all[0];
+            sw_attach_trailing(&st, only_id, line_comment);
+            only_id
+        } else {
+            let lead_node = st.doc.nodes[all[0]];
+            let lead_tr = lead_node.leading;
+            // Move leading trivia from first item to enclosing list
+            st.doc.nodes[all[0]] = SexpNode { leading = [], ..lead_node };
+            let span = Span {
+                start = lead_node.span.start,
+                end = st.pos,
+                line = lead_node.span.line,
+                col = lead_node.span.col,
+            };
+            let list_node = SexpNode {
+                kind = SexpKind::List,
+                text = "",
+                style = ListStyle::Sugar,
+                children = all,
+                span,
+                leading = lead_tr,
+                trailing = line_comment,
+                inner_trivia = [],
+            };
+            add_node(&st.doc, list_node)
+        }
+    } else {
+        // Build nested sublist from the rightmost `$` split back to index 0
+        let tail_start = sublist_splits[sublist_splits.len() - 1];
+        let rhs_items: [int] = [];
+        for i in tail_start..items.len() { rhs_items.push(items[i]); }
+        for c in child_items { rhs_items.push(c); }
+        let acc_id = if rhs_items.len() == 1 {
+            rhs_items[0]
+        } else {
+            let sp = st.doc.nodes[rhs_items[0]].span;
+            add_node(&st.doc, make_list(ListStyle::Sugar, rhs_items, sp, []))
+        };
+        let si = sublist_splits.len() - 1;
+        while si >= 0 {
+            let seg_end = sublist_splits[si];
+            let seg_start = if si == 0 { 0 } else { sublist_splits[si - 1] };
+            let seg: [int] = [];
+            for j in seg_start..seg_end { seg.push(items[j]); }
+            seg.push(acc_id);
+            let first_n = st.doc.nodes[seg[0]];
+            let lead_tr = if si == 0 { first_n.leading } else { [] };
+            if si == 0 {
+                st.doc.nodes[seg[0]] = SexpNode { leading = [], ..first_n };
+            }
+            let list_node = SexpNode {
+                kind = SexpKind::List,
+                text = "",
+                style = ListStyle::Sugar,
+                children = seg,
+                span = first_n.span,
+                leading = lead_tr,
+                trailing = if si == 0 { line_comment } else { [] },
+                inner_trivia = [],
+            };
+            acc_id = add_node(&st.doc, list_node);
+            si = si - 1;
+        }
+        acc_id
+    };
+
+    (res_id, saw_collect_end, line_comment)
+}
+
+fn sw_parse_collect_body(st: inout SwState, open_line: int, open_col: int, open_pos: int) -> [int] @scans {
+    let out: [int] = [];
+    // If more content remains on the same line after `<*`, parse it first
+    let first_line_end_tr = sw_read_same_line_comment(&st);
+    let _ = first_line_end_tr;
+    if !sw_at_eol_or_eof(st) {
+        let sub = sw_parse_head_items(&st, [], true, -1);
+        if st.failed { return []; }
+        if sub.0 >= 0 { out.push(sub.0); }
+        if sub.1 { return out; }
+    } else {
+        sw_consume_eol(&st);
+    }
+
+    while !st.failed {
+        let tr = sw_skip_full_comment_lines(&st);
+        if st.pos >= st.n {
+            sw_fail(&st, "unclosed '<*' collect block, expected '*>'", open_line, open_col, open_pos);
+            return [];
+        }
+        let ind = sw_peek_indent(&st);
+        if st.failed { return []; }
+        for _ in 0..ind { let _ = sw_adv(&st); }
+        if sw_is_exact_token(st, "*>") {
+            let _ = sw_adv(&st);
+            let _ = sw_adv(&st);
+            let _ = sw_read_same_line_comment(&st);
+            sw_consume_eol(&st);
+            return out;
+        }
+        let sub = sw_parse_head_items(&st, tr, true, ind);
+        if st.failed { return []; }
+        if sub.0 >= 0 { out.push(sub.0); }
+        if sub.1 { return out; }
+    }
+    out
+}
+
+// r[impl isle.sweet.bijection]
+pub fn parse_sweet(src: str) -> SexpResult {
+    let st = new_sw(src);
+    while !st.failed {
+        let tr = sw_skip_full_comment_lines(&st);
+        if st.pos >= st.n {
+            st.doc.eof_trivia = tr;
+            break;
+        }
+        let ind = sw_peek_indent(&st);
+        if st.failed { break; }
+        for _ in 0..ind { let _ = sw_adv(&st); }
+        let res = sw_parse_head_items(&st, tr, false, ind);
+        if st.failed { break; }
+        if res.0 >= 0 {
+            st.doc.roots.push(res.0);
+        }
+    }
+    if st.failed {
+        SexpResult { ok = false, doc = empty_doc(), err = st.err }
+    } else {
+        doc_ok(st.doc)
+    }
+}
+
+// ── Lossless SRFI-110 Sweet-Expression Pretty-Printer ───────────────────────
+
+fn has_any_comments(doc: SexpDoc, id: int) -> bool {
+    let stack: [int] = [id];
+    while stack.len() > 0 {
+        let cur = stack.pop()!;
+        let n = doc.nodes[cur];
+        if n.leading.len() > 0 || n.trailing.len() > 0 || n.inner_trivia.len() > 0 {
+            return true;
+        }
+        for cid in n.children {
+            stack.push(cid);
+        }
+    }
+    false
+}
+
+fn has_leading_or_trailing_trivia(n: SexpNode) -> bool {
+    n.leading.len() > 0 || n.trailing.len() > 0 || n.inner_trivia.len() > 0
+}
+
+fn print_sweet_inline(doc: SexpDoc, id: int) -> str {
+    let n = doc.nodes[id];
+    match n.kind {
+        SexpKind::Atom => n.text,
+        SexpKind::Str => escape_string(n.text),
+        SexpKind::Quote => {
+            if n.children.len() > 0 {
+                n.text + print_sweet_inline(doc, n.children[0])
+            } else {
+                n.text
+            }
+        },
+        SexpKind::List => {
+            let k = n.children.len();
+            if k == 0 {
+                return "()";
+            }
+            let h = doc.nodes[n.children[0]];
+            let h_atom = match h.kind {
+                SexpKind::Atom => h.text,
+                _ => "",
+            };
+            // Curly-infix for safe binary/n-ary symbolic operators: {a + b}
+            if k >= 3 && is_infix_op(h_atom) {
+                let parts: [str] = [];
+                let all_ok = true;
+                for i in 1..k {
+                    let arg_n = doc.nodes[n.children[i]];
+                    match arg_n.kind {
+                        SexpKind::Atom => {
+                            if is_special_sugar_atom(arg_n.text) {
+                                all_ok = false;
+                            }
+                        },
+                        _ => {},
+                    }
+                    parts.push(print_sweet_inline(doc, n.children[i]));
+                }
+                if all_ok {
+                    return "{" + parts.join(f" {h_atom} ") + "}";
+                }
+            }
+            // Neoteric for clean atom heads (not special tokens like `@`, `$`, `\\`)
+            let has_at_arg = false;
+            for i in 1..k {
+                let an = doc.nodes[n.children[i]];
+                match an.kind {
+                    SexpKind::Atom => { if an.text == "@" || is_special_sugar_atom(an.text) { has_at_arg = true; } },
+                    _ => {},
+                }
+            }
+            if is_safe_neoteric_head(h_atom) {
+                let args: [str] = [];
+                for i in 1..k {
+                    args.push(print_sweet_inline(doc, n.children[i]));
+                }
+                if has_at_arg {
+                    h_atom + "(" + args.join(" ") + ")"
+                } else {
+                    h_atom + "(" + args.join(" ") + ")"
+                }
+            } else {
+                let parts: [str] = [];
+                for cid in n.children {
+                    parts.push(print_sweet_inline(doc, cid));
+                }
+                "(" + parts.join(" ") + ")"
+            }
+        },
+    }
+}
+
+fn emit_sw_trivia(out: inout [str], trivias: [Trivia], indent: int) {
+    let pad = repeat_spaces(indent);
+    for t in trivias {
+        match t.kind {
+            TriviaKind::LineComment => { out.push(pad + t.text); },
+            TriviaKind::BlankLine => { out.push(""); },
+        }
+    }
+}
+
+fn print_sweet_paren_lines(doc: SexpDoc, id: int, indent: int, out: inout [str]) @scans {
+    let n = doc.nodes[id];
+    emit_sw_trivia(&out, n.leading, indent);
+    let pad = repeat_spaces(indent);
+    let suffix = if n.trailing.len() > 0 { " " + n.trailing[0].text } else { "" };
+    match n.kind {
+        SexpKind::List => {
+            if !has_any_comments(doc, id) && (indent + print_sweet_inline(doc, id).len() <= 96 || n.children.len() <= 1) {
+                out.push(pad + print_sweet_inline(doc, id) + suffix);
+            } else {
+                out.push(pad + "(");
+                for cid in n.children {
+                    print_sweet_paren_lines(doc, cid, indent + 2, &out);
+                }
+                emit_sw_trivia(&out, n.inner_trivia, indent + 2);
+                out.push(pad + ")" + suffix);
+            }
+        },
+        _ => {
+            out.push(pad + print_sweet_inline(doc, id) + suffix);
+        },
+    }
+}
+
+fn print_sweet_block_lines(doc: SexpDoc, id: int, indent: int, out: inout [str]) @scans {
+    let n = doc.nodes[id];
+    emit_sw_trivia(&out, n.leading, indent);
+    let pad = repeat_spaces(indent);
+    let suffix = if n.trailing.len() > 0 { " " + n.trailing[0].text } else { "" };
+
+    match n.kind {
+        SexpKind::List => {
+            let k = n.children.len();
+            if k == 0 {
+                if n.inner_trivia.len() > 0 {
+                    out.push(pad + "(");
+                    emit_sw_trivia(&out, n.inner_trivia, indent + 2);
+                    out.push(pad + ")" + suffix);
+                } else {
+                    out.push(pad + "()" + suffix);
+                }
+                return;
+            }
+            // If inner_trivia exists, use explicit parens so inner comments stay attached
+            if n.inner_trivia.len() > 0 {
+                out.push(pad + "(");
+                for cid in n.children {
+                    print_sweet_paren_lines(doc, cid, indent + 2, &out);
+                }
+                emit_sw_trivia(&out, n.inner_trivia, indent + 2);
+                out.push(pad + ")" + suffix);
+                return;
+            }
+            let h = doc.nodes[n.children[0]];
+            let h_atom = match h.kind {
+                SexpKind::Atom => h.text,
+                _ => "",
+            };
+            let head_has_trivia = has_leading_or_trailing_trivia(h);
+
+            // Fast compact inline form when subtree has no internal comments and fits nicely
+            let inline = print_sweet_inline(doc, id);
+            let children_have_comments = false;
+            for i in 0..k {
+                if has_any_comments(doc, n.children[i]) {
+                    children_have_comments = true;
+                }
+            }
+            if !children_have_comments && (k <= 1 || indent + inline.len() <= 88) {
+                out.push(pad + inline + suffix);
+                return;
+            }
+
+            // Indentation i-expression form: requires a clean atom head with no head trivia
+            // and no `@` / `$` / `\\` / `<*` / `*>` tokens directly at child level
+            let child_has_special = false;
+            for i in 1..k {
+                let cn = doc.nodes[n.children[i]];
+                match cn.kind {
+                    SexpKind::Atom => { if is_special_sugar_atom(cn.text) { child_has_special = true; } },
+                    _ => {},
+                }
+            }
+            if is_safe_iexpr_head(h_atom) && !head_has_trivia && !child_has_special && k >= 2 && !is_infix_op(h_atom) {
+                out.push(pad + h_atom + suffix);
+                for i in 1..k {
+                    print_sweet_block_lines(doc, n.children[i], indent + 2, &out);
+                }
+            } else {
+                // Explicit parens preserve 100% bijection for edge shapes (leading list, comments on head, `@`)
+                out.push(pad + "(");
+                for cid in n.children {
+                    print_sweet_paren_lines(doc, cid, indent + 2, &out);
+                }
+                emit_sw_trivia(&out, n.inner_trivia, indent + 2);
+                out.push(pad + ")" + suffix);
+            }
+        },
+        _ => {
+            out.push(pad + print_sweet_inline(doc, id) + suffix);
+        },
+    }
+}
+
+pub fn print_sweet(doc: SexpDoc) -> str {
+    let out: [str] = [];
+    for rid in doc.roots {
+        print_sweet_block_lines(doc, rid, 0, &out);
+    }
+    emit_sw_trivia(&out, doc.eof_trivia, 0);
+    if out.len() == 0 { "" } else { out.join("\n") + "\n" }
+}
+
+/// Convert raw S-expr text directly into SRFI-110 Sweet-expr text.
+pub fn sexp_to_sweet(src: str) -> (bool, str) {
+    let r = parse_sexp(src);
+    if !r.ok {
+        (false, f"line {r.err.line}:{r.err.col}: {r.err.msg}")
+    } else {
+        (true, print_sweet(r.doc))
+    }
+}
+
+/// Convert SRFI-110 Sweet-expr text directly into canonical S-expr text.
+pub fn sweet_to_sexp(src: str) -> (bool, str) {
+    let r = parse_sweet(src);
+    if !r.ok {
+        (false, f"line {r.err.line}:{r.err.col}: {r.err.msg}")
+    } else {
+        (true, print_sexp(r.doc))
+    }
+}
+
+check {
+    let r = parse_sweet("{x + 1}")
+    r.ok && print_node_inline(r.doc, r.doc.roots[0]) == "(+ x 1)"
+}
+check {
+    let r = parse_sweet("{a + b + c}")
+    r.ok && print_node_inline(r.doc, r.doc.roots[0]) == "(+ a b c)"
+}
+check {
+    let r = parse_sweet("{a + b * c}")
+    !r.ok && r.err.msg.contains("mixed")
+}
+check {
+    let r = parse_sweet("f(x y)")
+    r.ok && print_node_inline(r.doc, r.doc.roots[0]) == "(f x y)"
+}
+check {
+    let r = parse_sweet("pliron_rules_on()")
+    r.ok && print_node_inline(r.doc, r.doc.roots[0]) == "(pliron_rules_on)"
+}
+check {
+    let r = parse_sweet("f{x - 1}")
+    r.ok && print_node_inline(r.doc, r.doc.roots[0]) == "(f (- x 1))"
+}
+check {
+    let r = parse_sweet("rule\n\tsimplify(x)")
+    !r.ok && r.err.msg.contains("tab")
+}
+check {
+    let r = parse_sweet("if-let true pliron_rules_on()")
+    r.ok && print_node_inline(r.doc, r.doc.roots[0]) == "(if-let true (pliron_rules_on))"
+}
+check {
+    let r = parse_sweet("rule\n  simplify(iadd($I64 x y))\n  subsume(x)\n")
+    r.ok && print_node_inline(r.doc, r.doc.roots[0]) == "(rule (simplify (iadd $I64 x y)) (subsume x))"
+}
+check {
+    let r = parse_sweet("a b $ c d")
+    r.ok && print_node_inline(r.doc, r.doc.roots[0]) == "(a b (c d))"
+}
+check {
+    let r = parse_sweet("rule <*\n  simplify(x)\n  y\n*>")
+    r.ok && print_node_inline(r.doc, r.doc.roots[0]) == "(rule (simplify x) y)"
+}

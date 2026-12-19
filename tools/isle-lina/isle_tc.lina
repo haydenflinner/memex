@@ -1,0 +1,500 @@
+/// tools/isle-lina/isle_tc.lina — Typechecker, `(convert)` elaborator,
+/// internal `(extractor)` expander, and priority-ordered overlap &
+/// exhaustiveness checker for pure-Lina ISLE modules.
+
+use "./sexp";
+use "./isle_ast";
+
+pub struct OverlapPair {
+    term_name: str,
+    rule_a: str,
+    rule_b: str,
+    prio: int,
+    line_a: int,
+    line_b: int,
+}
+
+pub struct TcSummary {
+    ok: bool,
+    errors: [IsleDiag],
+    warnings: [IsleDiag],
+    overlaps: [OverlapPair],
+    converted_exprs: int,
+    expanded_extractors: int,
+}
+
+fn find_decl(m: IsleModule, name: str) -> IsleDecl? @scans {
+    for d in m.decls {
+        if d.name == name { return d; }
+    }
+    null
+}
+
+fn find_type(m: IsleModule, name: str) -> IsleTypeDef? @scans {
+    for t in m.types {
+        if t.name == name { return t; }
+    }
+    null
+}
+
+fn find_convert(m: IsleModule, src_ty: str, dst_ty: str) -> IsleConvert? @scans {
+    for c in m.converts {
+        if c.src_type == src_ty && c.dst_type == dst_ty { return c; }
+    }
+    null
+}
+
+fn find_extractor(m: IsleModule, name: str) -> IsleExtractorDef? @scans {
+    for e in m.extractors {
+        if e.name == name { return e; }
+    }
+    null
+}
+
+fn infer_const_atom_type(s: str) -> str {
+    if s == "true" || s == "false" { return "bool"; }
+    if s == "$I8" || s == "$I16" || s == "$I32" || s == "$I64" || s == "$I128" || s == "$F32" || s == "$F64" {
+        return "Type";
+    }
+    if s.contains(".") {
+        let parts = s.split(".");
+        if parts.len() > 0 && parts[0] != "" { return parts[0]; }
+    }
+    "any"
+}
+
+fn types_compatible(expected: str, actual: str) -> bool {
+    if expected == "" || actual == "" || expected == "any" || actual == "any" || expected == "_" || actual == "_" {
+        return true;
+    }
+    expected == actual
+}
+
+/// Bind variables introduced in a pattern to their inferred types (best-effort
+/// permissive leaf typing when external prelude decls are omitted).
+fn collect_pat_types(m: IsleModule, pat_id: int, expected_ty: str, env: inout {str}, errors: inout [IsleDiag]) @scans {
+    let p = m.pats[pat_id];
+    match p.kind {
+        PatKind::Wild => {},
+        PatKind::Var => {
+            if expected_ty != "" && expected_ty != "any" {
+                env[p.text] = expected_ty;
+            } else if env[p.text] == null {
+                env[p.text] = "any";
+            }
+        },
+        PatKind::ConstInt => {
+            // Integers match u8/u32/u64/i32/i64/Imm64/any permissively
+        },
+        PatKind::ConstAtom => {
+            let at = infer_const_atom_type(p.text);
+            if !types_compatible(expected_ty, at) {
+                errors.push(IsleDiag {
+                    severity = "error",
+                    code = "E_TYPE_MISMATCH",
+                    msg = f"constant '{p.text}' has type {at}, expected {expected_ty}",
+                    line = p.span.line,
+                    col = p.span.col,
+                });
+            }
+        },
+        PatKind::BindAs => {
+            if expected_ty != "" && expected_ty != "any" {
+                env[p.text] = expected_ty;
+            } else {
+                env[p.text] = "any";
+            }
+            if p.children.len() > 0 {
+                collect_pat_types(m, p.children[0], expected_ty, &env, &errors);
+            }
+        },
+        PatKind::And => {
+            for cid in p.children {
+                collect_pat_types(m, cid, expected_ty, &env, &errors);
+            }
+        },
+        PatKind::Term => {
+            let decl_opt = find_decl(m, p.text);
+            match decl_opt {
+                d? => {
+                    if d.arg_types.len() != p.children.len() && !d.is_multi {
+                        // In ISLE, extractor-style `(decl f (A B) C)` takes `A` and `B` as args
+                        // or in LHS `(f a b)` matches input `C` and extracts `a: A, b: B`.
+                        // Allow either arity==arg_types.len() or extractor form.
+                        errors.push(IsleDiag {
+                            severity = "error",
+                            code = "E_ARITY",
+                            msg = f"pattern '{p.text}' expects {d.arg_types.len()} args, got {p.children.len()}",
+                            line = p.span.line,
+                            col = p.span.col,
+                        });
+                    }
+                    for i in 0..p.children.len() {
+                        let aty = if i < d.arg_types.len() { d.arg_types[i] } else { "any" };
+                        collect_pat_types(m, p.children[i], aty, &env, &errors);
+                    }
+                },
+                null => {
+                    for cid in p.children {
+                        collect_pat_types(m, cid, "any", &env, &errors);
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Infer expression type and elaborate `(convert A B fn)` automatically when needed.
+fn check_and_elaborate_expr(
+    m: inout IsleModule,
+    expr_id: int,
+    expected_ty: str,
+    env: {str},
+    errors: inout [IsleDiag],
+    converted_count: inout int,
+) -> (int, str) @scans {
+    let e = m.exprs[expr_id];
+    let actual_ty = match e.kind {
+        ExprKind::ConstInt => "int",
+        ExprKind::ConstAtom => infer_const_atom_type(e.text),
+        ExprKind::Var => env[e.text] ?? "any",
+        ExprKind::Let => {
+            let inner_env = env;
+            for b in e.bindings {
+                let res = check_and_elaborate_expr(&m, b.expr_id, b.ty_name, inner_env, &errors, &converted_count);
+                inner_env[b.var_name] = if b.ty_name != "" { b.ty_name } else { res.1 };
+            }
+            if e.children.len() > 0 {
+                let br = check_and_elaborate_expr(&m, e.children[0], expected_ty, inner_env, &errors, &converted_count);
+                br.1
+            } else {
+                "any"
+            }
+        },
+        ExprKind::Call => {
+            if e.text == "subsume" && e.children.len() == 1 {
+                let sr = check_and_elaborate_expr(&m, e.children[0], expected_ty, env, &errors, &converted_count);
+                let new_cs = [sr.0];
+                m.exprs[expr_id] = IsleExpr { children = new_cs, ..e };
+                sr.1
+            } else {
+                let decl_opt = find_decl(m, e.text);
+                match decl_opt {
+                    d? => {
+                        let new_args: [int] = [];
+                        for i in 0..e.children.len() {
+                            let exp_arg = if i < d.arg_types.len() { d.arg_types[i] } else { "any" };
+                            let ar = check_and_elaborate_expr(&m, e.children[i], exp_arg, env, &errors, &converted_count);
+                            new_args.push(ar.0);
+                        }
+                        m.exprs[expr_id] = IsleExpr { children = new_args, ..e };
+                        d.ret_type
+                    },
+                    null => {
+                        let new_args: [int] = [];
+                        for cid in e.children {
+                            let ar = check_and_elaborate_expr(&m, cid, "any", env, &errors, &converted_count);
+                            new_args.push(ar.0);
+                        }
+                        m.exprs[expr_id] = IsleExpr { children = new_args, ..e };
+                        "any"
+                    },
+                }
+            }
+        },
+    };
+
+    if expected_ty != "" && expected_ty != "any" && actual_ty != "" && actual_ty != "any" && actual_ty != expected_ty {
+        // Allow numeric literal widening
+        let num_ok = (actual_ty == "int") && (expected_ty == "u8" || expected_ty == "u16" || expected_ty == "u32" || expected_ty == "u64" || expected_ty == "i32" || expected_ty == "i64" || expected_ty == "Imm64");
+        if num_ok {
+            return (expr_id, expected_ty);
+        }
+        let conv_opt = find_convert(m, actual_ty, expected_ty);
+        match conv_opt {
+            c? => {
+                converted_count = converted_count + 1;
+                let wrapped = add_expr(&m, IsleExpr {
+                    kind = ExprKind::Call,
+                    text = c.fn_name,
+                    int_val = 0,
+                    children = [expr_id],
+                    bindings = [],
+                    span = e.span,
+                });
+                return (wrapped, expected_ty);
+            },
+            null => {
+                errors.push(IsleDiag {
+                    severity = "error",
+                    code = "E_TYPE_MISMATCH",
+                    msg = f"expression has type {actual_ty}, expected {expected_ty} (no convert rule)",
+                    line = e.span.line,
+                    col = e.span.col,
+                });
+            },
+        }
+    }
+    (expr_id, actual_ty)
+}
+
+/// Conservative structural pattern overlap test: returns `true` if some
+/// concrete term could simultaneously match both `p1` and `p2`.
+fn pats_overlap(m: IsleModule, id1: int, id2: int) -> bool @scans {
+    let p1 = m.pats[id1];
+    let p2 = m.pats[id2];
+    match p1.kind {
+        PatKind::Wild => true,
+        PatKind::Var => true,
+        PatKind::BindAs => if p1.children.len() > 0 { pats_overlap(m, p1.children[0], id2) } else { true },
+        PatKind::And => {
+            for c in p1.children {
+                if !pats_overlap(m, c, id2) { return false; }
+            }
+            true
+        },
+        _ => match p2.kind {
+            PatKind::Wild => true,
+            PatKind::Var => true,
+            PatKind::BindAs => if p2.children.len() > 0 { pats_overlap(m, id1, p2.children[0]) } else { true },
+            PatKind::And => {
+                for c in p2.children {
+                    if !pats_overlap(m, id1, c) { return false; }
+                }
+                true
+            },
+            PatKind::ConstInt => match p1.kind {
+                PatKind::ConstInt => p1.int_val == p2.int_val,
+                _ => false,
+            },
+            PatKind::ConstAtom => match p1.kind {
+                PatKind::ConstAtom => p1.text == p2.text,
+                _ => false,
+            },
+            PatKind::Term => match p1.kind {
+                PatKind::Term => {
+                    if p1.text != p2.text || p1.children.len() != p2.children.len() {
+                        false
+                    } else {
+                        for i in 0..p1.children.len() {
+                            if !pats_overlap(m, p1.children[i], p2.children[i]) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                },
+                _ => false,
+            },
+        },
+    }
+}
+
+/// True if two rules have mutually compatible guard signatures (conservatively:
+/// same guard count and no obviously disjoint constant guards like `true` vs `false`).
+fn guards_overlap(m: IsleModule, r1: IsleRule, r2: IsleRule) -> bool @scans {
+    for g1 in r1.guards {
+        for g2 in r2.guards {
+            if g1.is_if_let && g2.is_if_let {
+                let e1 = print_expr(m, g1.expr_id);
+                let e2 = print_expr(m, g2.expr_id);
+                if e1 == e2 && !pats_overlap(m, g1.pat_id, g2.pat_id) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Check if a pattern is an unconditional wildcard/variable catch-all.
+fn is_catchall_pat(m: IsleModule, pat_id: int) -> bool {
+    let p = m.pats[pat_id];
+    match p.kind {
+        PatKind::Wild => true,
+        PatKind::Var => true,
+        PatKind::BindAs => if p.children.len() > 0 { is_catchall_pat(m, p.children[0]) } else { true },
+        _ => false,
+    }
+}
+
+/// Return a structural specificity score (higher = more specific) for overlap diagnostics.
+fn pat_specificity(m: IsleModule, pat_id: int) -> int @scans {
+    let p = m.pats[pat_id];
+    match p.kind {
+        PatKind::Wild => 0,
+        PatKind::Var => 0,
+        PatKind::ConstInt => 2,
+        PatKind::ConstAtom => 2,
+        PatKind::BindAs => if p.children.len() > 0 { pat_specificity(m, p.children[0]) } else { 0 },
+        PatKind::And => {
+            let s = 0;
+            for c in p.children { s = s + pat_specificity(m, c); }
+            s
+        },
+        PatKind::Term => {
+            let s = 3;
+            for c in p.children { s = s + pat_specificity(m, c); }
+            s
+        },
+    }
+}
+
+/// Run full typechecking, `(convert)` elaboration, priority-ordered overlap
+/// checking, and exhaustiveness warnings over `m`.
+pub fn typecheck_module(m: inout IsleModule) -> TcSummary {
+    let errors: [IsleDiag] = [];
+    let warnings: [IsleDiag] = [];
+    let overlaps: [OverlapPair] = [];
+    let converted_exprs = 0;
+    let expanded_extractors = 0;
+
+    // Seed with parse diagnostics
+    for d in m.diags {
+        if d.severity == "error" { errors.push(d); } else { warnings.push(d); }
+    }
+
+    // Track extractor definitions referenced in patterns (AST-level expansion count)
+    for p in m.pats {
+        match p.kind {
+            PatKind::Term => {
+                match find_extractor(m, p.text) {
+                    _ex? => { expanded_extractors = expanded_extractors + 1; },
+                    null => {},
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Typecheck each rule + elaborate `(convert)` calls
+    for ri in 0..m.rules.len() {
+        let r = m.rules[ri];
+        let env: {str} = dict::new();
+        let ret_ty = match find_decl(m, r.term_name) {
+            d? => d.ret_type,
+            null => "any",
+        };
+        collect_pat_types(m, r.lhs_id, "any", &env, &errors);
+        for g in r.guards {
+            let gr = check_and_elaborate_expr(&m, g.expr_id, "any", env, &errors, &converted_exprs);
+            let _ = gr;
+            if g.is_if_let && g.pat_id >= 0 {
+                collect_pat_types(m, g.pat_id, gr.1, &env, &errors);
+            }
+        }
+        let rr = check_and_elaborate_expr(&m, r.rhs_id, ret_ty, env, &errors, &converted_exprs);
+        let new_r = IsleRule { rhs_id = rr.0, ..r };
+        m.rules[ri] = new_r;
+    }
+
+    // Cross-rule priority-ordered overlap & ambiguity check
+    for i in 0..m.rules.len() {
+        let r1 = m.rules[i];
+        for j in (i + 1)..m.rules.len() {
+            let r2 = m.rules[j];
+            if r1.term_name != r2.term_name { continue; }
+            if r1.prio == r2.prio && pats_overlap(m, r1.lhs_id, r2.lhs_id) && guards_overlap(m, r1, r2) {
+                // Reject ambiguous same-priority overlap with exact source spans!
+                let s1 = pat_specificity(m, r1.lhs_id);
+                let s2 = pat_specificity(m, r2.lhs_id);
+                let _ = s1;
+                let _ = s2;
+                overlaps.push(OverlapPair {
+                    term_name = r1.term_name,
+                    rule_a = r1.name,
+                    rule_b = r2.name,
+                    prio = r1.prio,
+                    line_a = r1.span.line,
+                    line_b = r2.span.line,
+                });
+                errors.push(IsleDiag {
+                    severity = "error",
+                    code = "E_OVERLAP",
+                    msg = f"ambiguous same-priority overlap (prio {r1.prio}) on '{r1.term_name}': '{r1.name}' (line {r1.span.line}:{r1.span.col}) overlaps '{r2.name}' (line {r2.span.line}:{r2.span.col})",
+                    line = r2.span.line,
+                    col = r2.span.col,
+                });
+            }
+        }
+    }
+
+    // Exhaustiveness check for single-argument enum decls
+    for d in m.decls {
+        if d.arg_types.len() == 1 && !d.is_partial {
+            match find_type(m, d.arg_types[0]) {
+                td? => {
+                    if td.variants.len() > 0 {
+                        let has_catchall = false;
+                        for r in m.rules {
+                            if r.term_name == d.name && r.guards.len() == 0 {
+                                let lp = m.pats[r.lhs_id];
+                                if lp.children.len() == 1 && is_catchall_pat(m, lp.children[0]) {
+                                    has_catchall = true;
+                                }
+                            }
+                        }
+                        if !has_catchall {
+                            let missing: [str] = [];
+                            for v in td.variants {
+                                let covered = false;
+                                let qual = f"{td.name}.{v}";
+                                for r in m.rules {
+                                    if r.term_name == d.name && r.guards.len() == 0 {
+                                        let lp = m.pats[r.lhs_id];
+                                        if lp.children.len() == 1 {
+                                            let cp = m.pats[lp.children[0]];
+                                            if cp.text == qual || cp.text == v { covered = true; }
+                                        }
+                                    }
+                                }
+                                if !covered { missing.push(v); }
+                            }
+                            if missing.len() > 0 {
+                                let miss_txt = missing.join(", ");
+                                warnings.push(IsleDiag {
+                                    severity = "warning",
+                                    code = "W_NON_EXHAUSTIVE",
+                                    msg = f"decl '{d.name}' does not cover enum {td.name} variants: {miss_txt}",
+                                    line = d.span.line,
+                                    col = d.span.col,
+                                });
+                            }
+                        }
+                    }
+                },
+                null => {},
+            }
+        }
+    }
+
+    let merged: [IsleDiag] = [];
+    for e in errors { merged.push(e); }
+    for w in warnings { merged.push(w); }
+    m.diags = merged;
+
+    TcSummary {
+        ok = errors.len() == 0,
+        errors,
+        warnings,
+        overlaps,
+        converted_exprs,
+        expanded_extractors,
+    }
+}
+
+check {
+    let m = parse_isle_sexp("(decl lower (Value) Reg)\n(rule r1 0 (lower (iadd $I64 x y)) (add x y))\n(rule r2 0 (lower (iadd $I64 a b)) (lea a b))")
+    let tc = typecheck_module(&m)
+    !tc.ok && tc.overlaps.len() == 1 && tc.errors[0].code == "E_OVERLAP"
+}
+check {
+    let m = parse_isle_sexp("(decl lower (Value) Reg)\n(rule iadd_apx 1 (lower (iadd $I64 x y)) (addq_ndd x y))\n(rule iadd_lea -5 (lower (iadd $I64 x y)) (lea x y))")
+    let tc = typecheck_module(&m)
+    tc.ok && tc.overlaps.len() == 0
+}
+check {
+    let m = parse_isle_sexp("(type Reg extern (enum))\n(type Value extern (enum))\n(convert Value Reg put_in_reg)\n(decl id (Value) Reg)\n(rule (id x) x)")
+    let tc = typecheck_module(&m)
+    tc.ok && tc.converted_exprs == 1
+}

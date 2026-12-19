@@ -56,7 +56,7 @@
             </svg>
         </button>
     {/if}
-    <textarea {rows} bind:value {placeholder} aria-label={placeholder} maxlength="4000" onkeydown={(e) => m.key(e)} onpaste={(e) => m.paste(e)} ondragover={(e) => m.dragover(e)} ondrop={(e) => m.drop(e)}></textarea>
+    <textarea {rows} data-glyph-ctx="chat" bind:value {placeholder} aria-label={placeholder} maxlength="4000" onkeydown={(e) => m.key(e)} onpaste={(e) => m.paste(e)} ondragover={(e) => m.dragover(e)} ondrop={(e) => m.drop(e)}></textarea>
     <button class="send" type="button" aria-label="Send message" title="Send message" disabled={m.disabled} onclick={onSend}>
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 19V5m-6 6 6-6 6 6" />
