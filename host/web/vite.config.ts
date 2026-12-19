@@ -2114,7 +2114,7 @@ export default defineConfig(({ command, mode }) => {
                 // The wasm-pack outputs (built by `npm run wasm`), reused in place — no vendored copy.
                 'literate-wasm': r('../wasm/pkg/literate_wasm.js'),
                 // The first-paint module: page + gen eval, no
-                // tape/polars/typeset (scripts/wasm-lite.sh). Doc
+                // tape/polars/typeset (tools/memex wasm lite). Doc
                 // authority binds this; game/tape/dataframe/typeset
                 // callers reach the full module via fullglue/evalClient.
                 'literate-wasm-lite': r('../wasm/pkg-lite/literate_wasm.js'),

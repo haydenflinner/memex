@@ -26,10 +26,13 @@ use typst::{Library, LibraryExt, World};
 use typst_layout::{Page, PagedDocument};
 
 mod fonts;
+pub mod memex;
 pub mod metrics;
 mod packages;
 
 pub use fonts::inject_font;
+#[cfg(not(target_arch = "wasm32"))]
+pub use fonts::set_system_fonts;
 pub use metrics::{extract_metrics, font_metrics_json, normalize, FontMetrics, Normalization};
 pub use packages::{has_injected_package, inject_package_file, inject_package_files, PackageStore};
 pub mod wire;
@@ -646,6 +649,201 @@ impl Typesetter {
             }));
         }
         out
+    }
+}
+
+/// The output format of [`Typesetter::export_project`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProjectFormat {
+    /// One PDF file.
+    Pdf,
+    /// One PNG per page at this many pixels per inch.
+    Png { ppi: f32 },
+    /// One HTML file (Typst's in-development HTML export).
+    Html,
+}
+
+/// What [`Typesetter::export_project`] made.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ProjectExport {
+    /// The file bytes: one entry for PDF and HTML, one per page for PNG.
+    pub outputs: Vec<Vec<u8>>,
+    /// The compiler's warnings, each as `warning: path:line:col: message`.
+    pub warnings: Vec<String>,
+}
+
+/// One diagnostic as `label: path:line:col: message`, with its hints on
+/// the lines after it. A span that points nowhere gives no place.
+#[cfg(not(target_arch = "wasm32"))]
+fn describe_diag(
+    world: &TypstWorld<'_>,
+    label: &str,
+    diag: &typst::diag::SourceDiagnostic,
+) -> String {
+    let place = match diag.span.get() {
+        typst::syntax::DiagSpanKind::Number { id, num, sub_range } => {
+            let start = world
+                .source(id)
+                .ok()
+                .and_then(|src| src.range(num, sub_range).map(|r| (src, r.start)));
+            Some((id, start))
+        }
+        typst::syntax::DiagSpanKind::Range { id, range } => {
+            Some((id, world.source(id).ok().map(|src| (src, range.start))))
+        }
+        _ => None,
+    };
+    let mut out = match place {
+        Some((id, Some((src, start)))) => {
+            let text = src.text();
+            let at = start.min(text.len());
+            let at = (0..=at)
+                .rev()
+                .find(|&i| text.is_char_boundary(i))
+                .unwrap_or(0);
+            let head = &text[..at];
+            let line = head.matches('\n').count() + 1;
+            let col = head.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            format!(
+                "{label}: {}:{line}:{col}: {}",
+                id.vpath().get_without_slash(),
+                diag.message
+            )
+        }
+        Some((id, None)) => {
+            format!(
+                "{label}: {}: {}",
+                id.vpath().get_without_slash(),
+                diag.message
+            )
+        }
+        None => format!("{label}: {}", diag.message),
+    };
+    for hint in diag.hints.iter() {
+        out.push_str("\n  hint: ");
+        out.push_str(&hint.v);
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Typesetter {
+    /// Compile a whole Typst project and export it: what the `typst
+    /// compile` command does, with the engine this crate already links.
+    /// `main_path` is the main file's path under the project root and
+    /// `source` is its text. `files` holds every other file of the
+    /// project by its path under the root, so `#include` and `image`
+    /// resolve the way they do on disk. Fonts come from this
+    /// typesetter's font set ([`inject_font`], [`set_system_fonts`]).
+    /// `memex_kinds` lists the card kinds of a `.memex` page. If it is
+    /// not empty, each `.memex` file is read as its Typst prose with the
+    /// cards blanked ([`memex::prose_of`]), so a project can `#include`
+    /// a page with no generated file on disk.
+    /// On failure the errors come back, one string for each.
+    pub fn export_project(
+        &mut self,
+        main_path: &str,
+        source: &str,
+        files: &HashMap<String, Vec<u8>>,
+        format: ProjectFormat,
+        memex_kinds: &[String],
+    ) -> Result<ProjectExport, Vec<String>> {
+        self.sync_runtime();
+        let vpath = VirtualPath::new(format!("/{}", main_path.trim_start_matches('/')))
+            .map_err(|e| vec![format!("error: main file path {main_path:?}: {e}")])?;
+        let main_id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
+        let mut world = TypstWorld::new(
+            &self.fonts,
+            String::new(),
+            Some(files),
+            &self.packages,
+            &self.injected_packages,
+            &self.source_cache,
+        );
+        let mut main_text = source.to_string();
+        if !memex_kinds.is_empty() {
+            world.memex_kinds = Some(memex_kinds);
+            if memex::is_memex_path(main_path) {
+                let (prose, unclosed) = memex::prose_of(source, memex_kinds);
+                if !unclosed.is_empty() {
+                    return Err(vec![format!(
+                        "error: {main_path}: the `{unclosed}` card fence has no closing fence"
+                    )]);
+                }
+                main_text = prose;
+            }
+        }
+        world.source = Source::new(main_id, main_text);
+        if format == ProjectFormat::Html {
+            let features: typst::Features = [typst::Feature::Html].into_iter().collect();
+            world.library = LazyHash::new(Library::builder().with_features(features).build());
+        }
+        if format == ProjectFormat::Html {
+            let Warned { output, warnings } = typst::compile::<typst_html::HtmlDocument>(&world);
+            comemo::evict(10);
+            let warnings: Vec<String> = warnings
+                .iter()
+                .map(|w| describe_diag(&world, "warning", w))
+                .collect();
+            let doc = output.map_err(|errors| {
+                errors
+                    .iter()
+                    .map(|e| describe_diag(&world, "error", e))
+                    .collect::<Vec<_>>()
+            })?;
+            let options = typst_html::HtmlOptions { pretty: true };
+            let html = typst_html::html(&doc, &options).map_err(|errors| {
+                errors
+                    .iter()
+                    .map(|e| describe_diag(&world, "error", e))
+                    .collect::<Vec<_>>()
+            })?;
+            return Ok(ProjectExport {
+                outputs: vec![html.into_bytes()],
+                warnings,
+            });
+        }
+        let Warned { output, warnings } = typst::compile::<PagedDocument>(&world);
+        comemo::evict(10);
+        let warnings: Vec<String> = warnings
+            .iter()
+            .map(|w| describe_diag(&world, "warning", w))
+            .collect();
+        let doc = output.map_err(|errors| {
+            errors
+                .iter()
+                .map(|e| describe_diag(&world, "error", e))
+                .collect::<Vec<_>>()
+        })?;
+        let outputs = match format {
+            ProjectFormat::Png { ppi } => {
+                let opts = typst_render::RenderOptions {
+                    pixel_per_pt: typst::utils::Scalar::new(ppi as f64 / 72.0),
+                    render_bleed: false,
+                };
+                let mut pages = Vec::new();
+                for page in doc.pages().iter() {
+                    let pixmap = typst_render::render(page, &opts);
+                    let png = pixmap
+                        .encode_png()
+                        .map_err(|e| vec![format!("error: PNG encoding failed: {e}")])?;
+                    pages.push(png);
+                }
+                pages
+            }
+            _ => {
+                let pdf =
+                    typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).map_err(|errors| {
+                        errors
+                            .iter()
+                            .map(|e| describe_diag(&world, "error", e))
+                            .collect::<Vec<_>>()
+                    })?;
+                vec![pdf]
+            }
+        };
+        Ok(ProjectExport { outputs, warnings })
     }
 }
 
@@ -1618,6 +1816,15 @@ struct TypstWorld<'a> {
     packages: &'a PackageStore,
     injected_packages: &'a PackageStore,
     source_cache: &'a Mutex<HashMap<FileId, Source>>,
+    /// Per-compile cache for project files (`self.files`) so Typst does not
+    /// re-run `prose_of` and re-parse `.memex`/`.typ` sources on every `World::source`
+    /// lookup during layout and cross-referencing. Dropped when this compile ends.
+    local_source_cache: Mutex<HashMap<FileId, Source>>,
+    /// Per-compile cache for project file bytes so `World::file` avoids repeated clones.
+    local_file_cache: Mutex<HashMap<FileId, Bytes>>,
+    /// Card kinds to strip from `.memex` sources, or `None` to read
+    /// each source as it is. Only [`Typesetter::export_project`] sets it.
+    memex_kinds: Option<&'a [String]>,
 }
 
 impl<'a> TypstWorld<'a> {
@@ -1640,6 +1847,9 @@ impl<'a> TypstWorld<'a> {
             packages,
             injected_packages,
             source_cache,
+            local_source_cache: Mutex::new(HashMap::new()),
+            local_file_cache: Mutex::new(HashMap::new()),
+            memex_kinds: None,
         }
     }
 
@@ -1705,20 +1915,48 @@ impl World for TypstWorld<'_> {
         if id == self.source.id() {
             return Ok(self.source.clone());
         }
+        if let Some(cached) = self.local_source_cache.lock().unwrap().get(&id).cloned() {
+            return Ok(cached);
+        }
         if let Some(cached) = self.source_cache.lock().unwrap().get(&id).cloned() {
             return Ok(cached);
         }
         let (bytes, cacheable) = self.resolve_bytes(id)?;
         let text = std::str::from_utf8(bytes.as_slice()).map_err(|_| FileError::InvalidUtf8)?;
-        let src = Source::new(id, text.to_string());
+        let src = match self.memex_kinds {
+            Some(kinds) if memex::is_memex_path(id.vpath().get_without_slash()) => {
+                let (prose, unclosed) = memex::prose_of(text, kinds);
+                if !unclosed.is_empty() {
+                    let why = format!("the `{unclosed}` card fence has no closing fence");
+                    return Err(FileError::Other(Some(why.into())));
+                }
+                Source::new(id, prose)
+            }
+            _ => Source::new(id, text.to_string()),
+        };
         if cacheable {
             self.source_cache.lock().unwrap().insert(id, src.clone());
+        } else {
+            self.local_source_cache
+                .lock()
+                .unwrap()
+                .insert(id, src.clone());
         }
         Ok(src)
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
-        self.resolve_bytes(id).map(|(bytes, _)| bytes)
+        if let Some(cached) = self.local_file_cache.lock().unwrap().get(&id).cloned() {
+            return Ok(cached);
+        }
+        let (bytes, cacheable) = self.resolve_bytes(id)?;
+        if !cacheable {
+            self.local_file_cache
+                .lock()
+                .unwrap()
+                .insert(id, bytes.clone());
+        }
+        Ok(bytes)
     }
 
     fn font(&self, index: usize) -> Option<Font> {
@@ -2594,5 +2832,47 @@ Hello #pin(1)world#pin(2)!
                 );
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_project_caches_memex_sources_per_compile_without_cross_call_leak() {
+        let mut ts = Typesetter::new();
+        let kinds = vec!["lina".to_string()];
+        let mut files = HashMap::new();
+        files.insert(
+            "ch.memex".to_string(),
+            b"= First\n```lina\nlet x = 1\n```\nBody.\n".to_vec(),
+        );
+        let first = ts
+            .export_project(
+                "main.typ",
+                "#include \"ch.memex\"\n",
+                &files,
+                ProjectFormat::Pdf,
+                &kinds,
+            )
+            .expect("first export");
+        assert_eq!(first.outputs.len(), 1);
+        assert!(first.outputs[0].starts_with(b"%PDF-"));
+
+        // Updating the in-memory chapter must take effect on the next compile
+        // (no cross-compile stale cache), while staying cached within one compile.
+        files.insert(
+            "ch.memex".to_string(),
+            b"= Second\n```lina\nlet y = 2\n```\nUpdated body with more text.\n".to_vec(),
+        );
+        let second = ts
+            .export_project(
+                "main.typ",
+                "#include \"ch.memex\"\n",
+                &files,
+                ProjectFormat::Pdf,
+                &kinds,
+            )
+            .expect("second export");
+        assert_eq!(second.outputs.len(), 1);
+        assert!(second.outputs[0].starts_with(b"%PDF-"));
+        assert_ne!(first.outputs[0], second.outputs[0]);
     }
 }

@@ -1,0 +1,834 @@
+/// tools/memex-wasm/wasm.lina: build one WASM package of the browser app.
+///
+///     tools/lina run tools/memex-wasm/wasm.lina -- full            # host/wasm/pkg, devwasm profile
+///     tools/lina run tools/memex-wasm/wasm.lina -- full release    # host/wasm/pkg, shipping build
+///     tools/lina run tools/memex-wasm/wasm.lina -- lite            # host/wasm/pkg-lite, shipping build
+///     tools/lina run tools/memex-wasm/wasm.lina -- lite dev        # host/wasm/pkg-lite, fastwasm profile
+///     tools/lina run tools/memex-wasm/wasm.lina -- mls [release]   # host/mls-wasm/pkg
+///     tools/lina run tools/memex-wasm/wasm.lina -- cpp             # host/cppwasm/pkg
+///     tools/lina run tools/memex-wasm/wasm.lina -- shokado         # host/shokado-wasm/pkg
+///     tools/lina run tools/memex-wasm/wasm.lina -- strip FILE.wasm # remove names and DWARF in place
+///
+/// `--print-plan` prints the steps of a build with the tool names and runs
+/// nothing. `--dry-run` prints the same steps with the tools that this
+/// machine has, and runs nothing. `--list` prints the table of builds.
+///
+/// The normal way in is the task runner: `tools/memex wasm`, `tools/memex
+/// wasm lite` and the other `wasm` tasks take the build lock and call this
+/// file through the build graph. This file takes no lock.
+///
+/// Why the builds have these steps:
+///
+/// - wasm-pack cannot build a custom cargo profile or pass feature flags, so
+///   most builds run cargo and then wasm-bindgen.
+/// - The wasm-bindgen program must have the version of the wasm-bindgen
+///   crate in Cargo.lock. The build uses the copy that wasm-pack cached for
+///   that version, or else the one on PATH.
+/// - The `name` section and the DWARF are most of a dev module (about 700 MB
+///   of 820 MB). wasm-bindgen on the full module needs about 7 GB and the
+///   OOM killer stops it. So the build strips a copy before wasm-bindgen
+///   reads it. Set LIT_WASM_NAMES=1 to keep the names of a dev build.
+/// - `pkg/SOURCES` holds the digest of the sources. The build reads the
+///   digest before cargo starts, so the stamp never claims a later edit.
+/// - Vite watches `host/mls-wasm/pkg`. That build writes into a sibling
+///   directory and swaps it in when every file exists.
+
+use std::cli;
+use std::fs;
+use std::Path;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+
+// ---------------------------------------------------------------- the table
+
+const WASM32 = "wasm32-unknown-unknown";
+
+/// One build. `plan` turns a row into steps.
+struct Build {
+    /// `full`, `lite`, `mls`, `cpp` or `shokado`.
+    package: str,
+    /// `dev` or `release`.
+    mode: str,
+    /// `any`, or `on` / `off` for a row that applies only with or without
+    /// LIT_WASM_NAMES.
+    names: str,
+    /// The crate directory under `host/`. Each step runs there.
+    crate_dir: str,
+    /// `cargo`: cargo, then wasm-bindgen. `wasm-pack`: wasm-pack does both.
+    builder: str,
+    /// The arguments of `cargo` (or of `wasm-pack`).
+    build_args: [str],
+    /// The directory of the module under `host/target/wasm32-unknown-unknown/`.
+    profile_dir: str,
+    /// The module name: the `.wasm` file and the wasm-bindgen `--out-name`.
+    wasm_name: str,
+    /// The package directory under the crate directory.
+    out_dir: str,
+    /// The wasm-bindgen flags after `--target web`.
+    bindgen: [str],
+    /// Strip a copy before wasm-bindgen: `never`, `always` or `unless-names`.
+    strip: str,
+    /// The wasm-opt level for the package module, or "" for no wasm-opt.
+    opt: str,
+    /// The text of `PROFILE` in the package. "" leaves the file alone and
+    /// "-" removes it.
+    stamp: str,
+    /// `sources` for the digest of the main module's sources, `crate` for
+    /// the digest of the crate's closure.
+    digest: str,
+    /// Write into a sibling directory and swap it in at the end.
+    staged: bool,
+    /// Lines for the user at the end, on standard error.
+    notes: [str],
+    /// The `ls` flags for the final listing, or "".
+    listing: str,
+}
+
+fn cargo_build(args: [str]) -> [str] {
+    let out = ["build", "--locked"];
+    for a in args {
+        out.push(a);
+    }
+    out
+}
+
+fn builds() -> [Build] {
+    [
+        Build {
+            package = "full", mode = "dev", names = "any", crate_dir = "wasm", builder = "cargo",
+            build_args = cargo_build(["--target", WASM32, "-p", "literate-wasm", "--profile", "devwasm"]),
+            profile_dir = "devwasm", wasm_name = "literate_wasm", out_dir = "pkg",
+            bindgen = ["--debug"], strip = "unless-names", opt = "", stamp = "devwasm",
+            digest = "sources", staged = false,
+            notes = ["*** pkg is a devwasm build (opt-level=1, no LTO) — 'npm run wasm:release' for shipping."],
+            listing = "",
+        },
+        Build {
+            package = "full", mode = "release", names = "any", crate_dir = "wasm", builder = "cargo",
+            build_args = cargo_build(["--target", WASM32, "-p", "literate-wasm", "--release"]),
+            profile_dir = "release", wasm_name = "literate_wasm", out_dir = "pkg",
+            bindgen = [], strip = "always", opt = "-O", stamp = "-",
+            digest = "sources", staged = false, notes = [], listing = "",
+        },
+        Build {
+            package = "lite", mode = "release", names = "any", crate_dir = "wasm", builder = "cargo",
+            build_args = cargo_build(["--profile", "wasm-lite", "--target", WASM32, "-p", "literate-wasm", "--no-default-features"]),
+            profile_dir = "wasm-lite", wasm_name = "literate_wasm", out_dir = "pkg-lite",
+            bindgen = [], strip = "never", opt = "-Oz", stamp = "release",
+            digest = "sources", staged = false, notes = [], listing = "",
+        },
+        Build {
+            package = "lite", mode = "dev", names = "off", crate_dir = "wasm", builder = "cargo",
+            build_args = cargo_build(["--target", WASM32, "-p", "literate-wasm", "--no-default-features", "--profile", "fastwasm"]),
+            profile_dir = "fastwasm", wasm_name = "literate_wasm", out_dir = "pkg-lite",
+            bindgen = ["--remove-name-section"], strip = "never", opt = "", stamp = "fastwasm",
+            digest = "sources", staged = false,
+            notes = ["*** pkg-lite is a fastwasm build (opt-level=2, no LTO) — 'npm run wasm:lite' for shipping."],
+            listing = "",
+        },
+        Build {
+            package = "lite", mode = "dev", names = "on", crate_dir = "wasm", builder = "cargo",
+            build_args = cargo_build(["--target", WASM32, "-p", "literate-wasm", "--no-default-features", "--profile", "devwasm"]),
+            profile_dir = "devwasm", wasm_name = "literate_wasm", out_dir = "pkg-lite",
+            bindgen = ["--debug"], strip = "never", opt = "", stamp = "dev",
+            digest = "sources", staged = false,
+            notes = [
+                "*** pkg-lite is a DEBUG build (LIT_WASM_NAMES=1) — page/live eval runs ~20x slower.",
+                "*** Rebuild 'npm run wasm:lite' before perf-sensitive testing.",
+            ],
+            listing = "",
+        },
+        Build {
+            package = "mls", mode = "dev", names = "any", crate_dir = "mls-wasm", builder = "cargo",
+            build_args = cargo_build(["--target", WASM32, "-p", "literate-mls-wasm", "--profile", "devwasm"]),
+            profile_dir = "devwasm", wasm_name = "literate_mls_wasm", out_dir = "pkg",
+            bindgen = ["--debug"], strip = "unless-names", opt = "", stamp = "devwasm",
+            digest = "crate", staged = true, notes = [], listing = "",
+        },
+        Build {
+            package = "mls", mode = "release", names = "any", crate_dir = "mls-wasm", builder = "cargo",
+            build_args = cargo_build(["--target", WASM32, "-p", "literate-mls-wasm", "--release"]),
+            profile_dir = "release", wasm_name = "literate_mls_wasm", out_dir = "pkg",
+            bindgen = ["--remove-name-section"], strip = "always", opt = "-O", stamp = "",
+            digest = "crate", staged = true, notes = [], listing = "",
+        },
+        Build {
+            package = "cpp", mode = "release", names = "any", crate_dir = "cppwasm", builder = "wasm-pack",
+            build_args = ["build", "--release", "--target", "web", "--out-dir", "pkg", "--", "--locked"],
+            profile_dir = "", wasm_name = "", out_dir = "pkg",
+            bindgen = [], strip = "never", opt = "", stamp = "",
+            digest = "crate", staged = false, notes = [], listing = "-la",
+        },
+        Build {
+            package = "shokado", mode = "release", names = "any", crate_dir = "shokado-wasm", builder = "wasm-pack",
+            build_args = ["build", "--release", "--target", "web", "--out-dir", "pkg", "--", "--locked"],
+            profile_dir = "", wasm_name = "", out_dir = "pkg",
+            bindgen = [], strip = "never", opt = "", stamp = "",
+            digest = "crate", staged = false, notes = [], listing = "-lh",
+        },
+    ]
+}
+
+/// The mode a package builds when the command line names none. These are
+/// the defaults of the shell scripts this file replaced.
+fn default_mode(package: str) -> str {
+    if package == "full" || package == "mls" { "dev" } else { "release" }
+}
+
+/// The row for a package and a mode, or null. `names_on` is true when
+/// LIT_WASM_NAMES is set.
+fn find_build(package: str, mode: str, names_on: bool) -> Build? {
+    let want = if names_on { "on" } else { "off" };
+    for b in builds() {
+        if b.package == package && b.mode == mode && (b.names == "any" || b.names == want) {
+            return b;
+        }
+    }
+    null
+}
+
+// ---------------------------------------------------------------- the plan
+
+/// One step of a build. `args` depend on `op`:
+///
+///   digest    the command whose output is the sources' digest
+///   run       a command; `@bindgen` stands for the wasm-bindgen program
+///   quiet     a command whose standard output is dropped
+///   stage     make the empty staging directory `@stage`
+///   copy      from, to
+///   strip     the module to strip in place (no work without wasm-opt)
+///   opt       level, module (no work without wasm-opt)
+///   gzip      the directory whose `*.wasm` files get a `.gz` file each
+///   write     path, text; `@digest` stands for the digest
+///   remove    path
+///   swap      the package directory that `@stage` replaces
+///   list      ls flags, directory
+///   note      a line for the user
+struct Step {
+    op: str,
+    args: [str],
+}
+
+fn step(op: str, args: [str]) -> Step {
+    Step { op, args }
+}
+
+/// The steps of a build, in order. All paths are relative to the crate
+/// directory. This function reads nothing from the machine.
+fn plan(b: Build, names_on: bool) -> [Step] {
+    let out: [Step] = [];
+    let digest_flag = if b.digest == "sources" { ["--digest"] } else { ["--crate-digest", "."] };
+    let digest_cmd = ["node", "../web/scripts/wasm-stamp.mjs"];
+    for f in digest_flag {
+        digest_cmd.push(f);
+    }
+    out.push(step("digest", digest_cmd));
+    let dest = if b.staged { "@stage" } else { b.out_dir };
+    if b.staged {
+        out.push(step("stage", []));
+    }
+
+    if b.builder == "wasm-pack" {
+        // wasm-pack runs `cargo metadata` with no --locked first, and that
+        // call can rewrite a stale lock. A locked call fails before it does.
+        out.push(step("quiet", ["cargo", "metadata", "--locked", "--format-version", "1"]));
+        let pack = ["wasm-pack"];
+        for a in b.build_args {
+            pack.push(a);
+        }
+        out.push(step("run", pack));
+    } else {
+        let cargo = ["cargo"];
+        for a in b.build_args {
+            cargo.push(a);
+        }
+        out.push(step("run", cargo));
+        let built = f"../target/{WASM32}/{b.profile_dir}/{b.wasm_name}.wasm";
+        let input = built;
+        if b.strip == "always" || (b.strip == "unless-names" && !names_on) {
+            input = f"../target/{WASM32}/{b.profile_dir}/{b.wasm_name}.stripped.wasm";
+            out.push(step("copy", [built, input]));
+            out.push(step("strip", [input]));
+        }
+        let bindgen = ["@bindgen", "--target", "web"];
+        for f in b.bindgen {
+            bindgen.push(f);
+        }
+        for a in ["--out-dir", dest, "--out-name", b.wasm_name, input] {
+            bindgen.push(a);
+        }
+        out.push(step("run", bindgen));
+        if b.opt != "" {
+            out.push(step("opt", [b.opt, f"{dest}/{b.wasm_name}_bg.wasm"]));
+        }
+    }
+
+    if b.stamp == "-" {
+        out.push(step("remove", [f"{dest}/PROFILE"]));
+    }
+    out.push(step("gzip", [dest]));
+    if b.stamp != "" && b.stamp != "-" {
+        out.push(step("write", [f"{dest}/PROFILE", b.stamp]));
+    }
+    out.push(step("write", [f"{dest}/SOURCES", "@digest"]));
+    if b.staged {
+        out.push(step("swap", [b.out_dir]));
+    }
+    if b.listing != "" {
+        out.push(step("list", [b.listing, f"{b.out_dir}/"]));
+    }
+    for n in b.notes {
+        out.push(step("note", [n]));
+    }
+    out
+}
+
+/// One line for a step, for `--print-plan` and `--dry-run`.
+fn step_line(s: Step) -> str {
+    let text = if s.op == "copy" {
+        f"{s.args[0]} -> {s.args[1]}"
+    } else if s.op == "write" {
+        f"{s.args[0]} = {s.args[1]}"
+    } else if s.op == "gzip" {
+        f"gzip -9kf {s.args[0]}/*.wasm"
+    } else if s.op == "stage" {
+        "@stage (a new empty directory beside the package)"
+    } else if s.op == "swap" {
+        f"@stage -> {s.args[0]}"
+    } else if s.op == "list" {
+        f"ls {s.args[0]} {s.args[1]}"
+    } else {
+        s.args.join(" ")
+    };
+    f"  {s.op.pad_end(7, " ")} {text}"
+}
+
+fn plan_text(b: Build, names_on: bool) -> str {
+    let lines = [f"{b.package} {b.mode}: host/{b.crate_dir}/{b.out_dir}  (in host/{b.crate_dir})"];
+    for s in plan(b, names_on) {
+        lines.push(step_line(s));
+    }
+    lines.join("\n")
+}
+
+fn list_text() -> str {
+    let lines: [str] = [];
+    for b in builds() {
+        let when = if b.names == "on" { "  (with LIT_WASM_NAMES)" } else if b.names == "off" { "  (without LIT_WASM_NAMES)" } else { "" };
+        let star = if b.mode == default_mode(b.package) { "*" } else { " " };
+        lines.push(f"{b.package.pad_end(8, " ")} {b.mode.pad_end(8, " ")}{star} host/{b.crate_dir}/{b.out_dir}  {b.builder}{when}");
+    }
+    lines.push("strip    FILE      remove the name section and the DWARF of FILE in place");
+    lines.push("* the mode when you name none");
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------- the tools
+
+/// The version of the wasm-bindgen crate in a Cargo.lock, or "".
+fn bindgen_version(lock: str) -> str {
+    let lines = lock.split("\n");
+    for i in lines.len() {
+        if lines[i] == "name = \"wasm-bindgen\"" && i + 1 < lines.len() {
+            let parts = lines[i + 1].split("\"");
+            if parts.len() >= 2 {
+                return parts[1];
+            }
+        }
+    }
+    ""
+}
+
+/// The directory where wasm-pack keeps the tools it downloads.
+fn pack_cache(os: str, home: str, xdg: str) -> str {
+    if os == "macos" {
+        return home + "/Library/Caches/.wasm-pack";
+    }
+    (if xdg != "" { xdg } else { home + "/.cache" }) + "/.wasm-pack"
+}
+
+/// The wasm-bindgen program that wasm-pack cached for `version`.
+fn cached_bindgen(cache: str, version: str) -> str {
+    f"{cache}/wasm-bindgen-cargo-install-{version}/wasm-bindgen"
+}
+
+fn is_executable(path: str) -> bool {
+    let r = process::output("test", ["-x", path]) absolve |_| process::Output { code = 1, stdout = "", stderr = "" };
+    r.code == 0
+}
+
+fn basename(path: str) -> str {
+    let parts = path.split("/");
+    parts[parts.len() - 1]
+}
+
+/// The tools of this machine.
+struct Tools {
+    /// The wasm-bindgen program to run.
+    bindgen: str,
+    /// The wasm-opt program, or "" when the machine has none.
+    opt: str,
+}
+
+fn this_cache() -> str {
+    pack_cache(sys::os(), sys::env("HOME") ?? "", sys::env("XDG_CACHE_HOME") ?? "")
+}
+
+/// wasm-opt on PATH, or else the first copy that wasm-pack cached, or "".
+fn find_opt(cache: str) -> str {
+    let on_path = (process::output("sh", ["-c", "command -v wasm-opt"]) absolve |_| process::Output { code = 1, stdout = "", stderr = "" });
+    if on_path.code == 0 && on_path.stdout.trim() != "" {
+        return on_path.stdout.trim().split("\n")[0];
+    }
+    let dirs = (fs::list_dir(cache) absolve |_| []).filter(|d| basename(d).starts_with("wasm-opt-"));
+    for d in dirs.sorted() {
+        let bin = d + "/bin/wasm-opt";
+        if fs::is_file(bin) {
+            return bin;
+        }
+    }
+    ""
+}
+
+fn find_tools(root: str) -> Tools {
+    let cache = this_cache();
+    let version = bindgen_version(fs::read(root + "/Cargo.lock") absolve |_| "");
+    let cached = cached_bindgen(cache, version);
+    Tools {
+        bindgen = if version != "" && is_executable(cached) { cached } else { "wasm-bindgen" },
+        opt = find_opt(cache),
+    }
+}
+
+/// The wasm-opt arguments that strip `file` in place. Binaryen 133 and later
+/// write compact imports with `--all-features`, and wasm-bindgen cannot read
+/// them, so the flag that turns them off goes in when wasm-opt has it.
+fn strip_args(file: str, has_compact_flag: bool) -> [str] {
+    let a = ["--all-features"];
+    if has_compact_flag {
+        a.push("--disable-compact-imports");
+    }
+    for x in ["--strip-debug", file, "-o", file] {
+        a.push(x);
+    }
+    a
+}
+
+fn with_first(first: str, rest: [str]) -> [str] {
+    let out = [first];
+    for r in rest {
+        out.push(r);
+    }
+    out
+}
+
+fn opt_has_compact_flag(opt: str) -> bool {
+    let r = process::output(opt, ["--help"]) absolve |_| process::Output { code = 1, stdout = "", stderr = "" };
+    (r.stdout + r.stderr).contains("--disable-compact-imports")
+}
+
+// ---------------------------------------------------------------- running
+
+/// Run a command in `cwd` with this process's terminal. Returns the exit
+/// code. A SIGINT or SIGTERM to this process stops the command and gives
+/// 130, so the caller can clean up before it exits.
+fn run_in(cwd: str, argv: [str], quiet: bool) -> int {
+    let rest: [str] = [];
+    for i in argv.len() {
+        if i > 0 {
+            rest.push(argv[i]);
+        }
+    }
+    let opts = SpawnOpts::new().cwd(cwd).stdin("inherit").stdout(if quiet { "ignore" } else { "inherit" }).stderr("inherit");
+    let child = process::spawn(argv[0], rest, opts) absolve |why| {
+        sys::eprint(f"wasm: cannot start {argv[0]}: {why}");
+        Child { id = -1 }
+    };
+    if child.id < 0 {
+        return 127;
+    }
+    let stopped = false;
+    loop {
+        for ev in process::poll_events([child], 500) {
+            match ev {
+                ProcEvent::Exited { id = _, code = c, signal = _ } => {
+                    return if stopped { 130 } else { c ?? 1 };
+                },
+                ProcEvent::Signal { name = _ } => {
+                    if !stopped {
+                        stopped = true;
+                        let _ = child.kill("SIGTERM");
+                    }
+                },
+                _ => {},
+            }
+        }
+        match child.try_wait() {
+            s? => { return if stopped { 130 } else { s.code ?? 1 }; },
+            null => {},
+        }
+    }
+}
+
+fn write_file(path: str, text: str) -> bool! {
+    fs::write(path, text)?;
+    true
+}
+
+fn fill(args: [str], tools: Tools, stage: str) -> [str] {
+    args.map(|a: str| if a == "@bindgen" { tools.bindgen } else { a.replace("@stage", stage) })
+}
+
+/// The `.wasm` files of a directory, sorted.
+fn wasm_files(dir: str) -> [str] {
+    (fs::list_dir(dir) absolve |_| []).filter(|p| p.ends_with(".wasm")).map(|p: str| basename(p)).sorted()
+}
+
+fn sh_ok(cwd: str, argv: [str]) -> bool {
+    run_in(cwd, argv, false) == 0
+}
+
+/// Do one step. Returns the exit code: 0 to go on.
+fn do_step(s: Step, cwd: str, tools: Tools, stage: str, digest: str) -> int @scans {
+    let a = fill(s.args, tools, stage);
+    if s.op == "run" {
+        return run_in(cwd, a, false);
+    }
+    if s.op == "quiet" {
+        return run_in(cwd, a, true);
+    }
+    if s.op == "stage" {
+        return if sh_ok(cwd, ["rm", "-rf", stage, old_dir(stage)]) && sh_ok(cwd, ["mkdir", stage]) { 0 } else { 1 };
+    }
+    if s.op == "copy" {
+        return run_in(cwd, ["cp", a[0], a[1]], false);
+    }
+    if s.op == "strip" {
+        if tools.opt == "" {
+            return 0;
+        }
+        return run_in(cwd, with_first(tools.opt, strip_args(a[0], opt_has_compact_flag(tools.opt))), false);
+    }
+    if s.op == "opt" {
+        if tools.opt == "" {
+            return 0;
+        }
+        return run_in(cwd, [tools.opt, a[0], a[1], "-o", a[1]], false);
+    }
+    if s.op == "gzip" {
+        let files = wasm_files(cwd + "/" + a[0]);
+        if files.len() == 0 {
+            sys::eprint(f"wasm: no .wasm file in {a[0]}");
+            return 1;
+        }
+        let argv = ["gzip", "-9kf"];
+        for f in files {
+            argv.push(a[0] + "/" + f);
+        }
+        return run_in(cwd, argv, false);
+    }
+    if s.op == "write" {
+        let text = if a[1] == "@digest" { digest } else { a[1] };
+        let wrote = write_file(cwd + "/" + a[0], text + "\n") absolve |why| {
+            sys::eprint(f"wasm: cannot write {a[0]}: {why}");
+            false
+        };
+        return if wrote { 0 } else { 1 };
+    }
+    if s.op == "remove" {
+        return run_in(cwd, ["rm", "-f", a[0]], false);
+    }
+    if s.op == "swap" {
+        let old = old_dir(stage);
+        if fs::is_dir(cwd + "/" + a[0]) && !sh_ok(cwd, ["mv", a[0], old]) {
+            return 1;
+        }
+        if !sh_ok(cwd, ["mv", stage, a[0]]) {
+            return 1;
+        }
+        return run_in(cwd, ["rm", "-rf", old], false);
+    }
+    if s.op == "list" {
+        return run_in(cwd, ["ls", a[0], a[1]], false);
+    }
+    if s.op == "note" {
+        sys::eprint(a[0]);
+        return 0;
+    }
+    sys::eprint(f"wasm: unknown step {s.op}");
+    2
+}
+
+/// The directory that holds the old package during a swap.
+fn old_dir(stage: str) -> str {
+    stage.replace(".pkg-stage-", ".pkg-old-")
+}
+
+/// Remove what a staged build left when it stopped early: the staging
+/// directory, and the old package if the swap moved it and put nothing back.
+fn clean_stage(cwd: str, stage: str, out_dir: str) {
+    let old = old_dir(stage);
+    let _ = sh_ok(cwd, ["rm", "-rf", stage]);
+    if fs::is_dir(cwd + "/" + old) {
+        if fs::is_dir(cwd + "/" + out_dir) {
+            let _ = sh_ok(cwd, ["rm", "-rf", old]);
+        } else {
+            let _ = sh_ok(cwd, ["mv", old, out_dir]);
+        }
+    }
+}
+
+/// Run a build. Returns the exit code.
+fn run_build(root: str, b: Build, names_on: bool) -> int {
+    let cwd = f"{root}/host/{b.crate_dir}";
+    let tools = find_tools(root);
+    let stage = f".pkg-stage-{sys::pid()}";
+    let digest = "";
+    let rc = 0;
+    for s in plan(b, names_on) {
+        if s.op == "digest" {
+            let r = process::output(s.args[0], s.args.slice(1, s.args.len()), null, SpawnOpts::new().cwd(cwd)) absolve |why| process::Output { code = 127, stdout = "", stderr = f"{why}" };
+            if r.code != 0 {
+                sys::eprint(f"wasm: the digest command failed: {r.stderr.trim()}");
+                rc = if r.code == 0 { 1 } else { r.code };
+                break;
+            }
+            digest = r.stdout.trim();
+            continue;
+        }
+        rc = do_step(s, cwd, tools, stage, digest);
+        if rc != 0 {
+            sys::eprint(f"wasm: {b.package} {b.mode} stopped at step `{s.op}` (exit {rc})");
+            break;
+        }
+    }
+    if b.staged && rc != 0 {
+        clean_stage(cwd, stage, b.out_dir);
+    }
+    rc
+}
+
+/// `--dry-run`: the plan with the tools of this machine filled in.
+fn dry_run_text(root: str, b: Build, names_on: bool) -> str {
+    let tools = find_tools(root);
+    let stage = f".pkg-stage-{sys::pid()}";
+    let lines = [f"{b.package} {b.mode}: host/{b.crate_dir}/{b.out_dir}  (in {root}/host/{b.crate_dir})"];
+    for s in plan(b, names_on) {
+        let filled = Step { op = s.op, args = fill(s.args, tools, stage) };
+        if s.op == "strip" || s.op == "opt" {
+            let tool = if tools.opt == "" { "(no wasm-opt on this machine: no work)" } else { tools.opt };
+            lines.push(step_line(filled) + "   with " + tool);
+        } else {
+            lines.push(step_line(filled));
+        }
+    }
+    lines.join("\n")
+}
+
+/// `strip FILE`: strip one module in place. No work without wasm-opt.
+fn run_strip(file: str, dry: bool) -> int {
+    let opt = find_opt(this_cache());
+    if opt == "" {
+        if dry {
+            print("strip: no wasm-opt on this machine: no work");
+        }
+        return 0;
+    }
+    let argv = with_first(opt, strip_args(file, opt_has_compact_flag(opt)));
+    if dry {
+        print(argv.join(" "));
+        return 0;
+    }
+    run_in(fs::cwd() absolve |_| ".", argv, false)
+}
+
+// ---------------------------------------------------------------- checks
+
+fn ops(steps: [Step]) -> str {
+    steps.map(|s: Step| s.op).join(" ")
+}
+
+fn cmd(steps: [Step], op: str, nth: int) -> str {
+    let seen = 0;
+    for s in steps {
+        if s.op == op {
+            if seen == nth {
+                return s.args.join(" ");
+            }
+            seen += 1;
+        }
+    }
+    ""
+}
+
+fn must(package: str, mode: str, names_on: bool) -> [Step] {
+    match find_build(package, mode, names_on) {
+        null => [],
+        b => plan(b!, names_on),
+    }
+}
+
+// Every row is found, and a mode that no row has is not.
+check builds().len() == 9
+check find_build("full", "dev", false) != null && find_build("full", "dev", true) != null
+check find_build("lite", "dev", false)!.profile_dir == "fastwasm"
+check find_build("lite", "dev", true)!.profile_dir == "devwasm"
+check find_build("cpp", "dev", false) == null
+check find_build("nope", "release", false) == null
+check default_mode("full") == "dev" && default_mode("mls") == "dev"
+check default_mode("lite") == "release" && default_mode("cpp") == "release" && default_mode("shokado") == "release"
+
+// full dev (was scripts/wasm.sh).
+check ops(must("full", "dev", false)) == "digest run copy strip run gzip write write note"
+check cmd(must("full", "dev", false), "digest", 0) == "node ../web/scripts/wasm-stamp.mjs --digest"
+check cmd(must("full", "dev", false), "run", 0) == "cargo build --locked --target wasm32-unknown-unknown -p literate-wasm --profile devwasm"
+check cmd(must("full", "dev", false), "copy", 0) == "../target/wasm32-unknown-unknown/devwasm/literate_wasm.wasm ../target/wasm32-unknown-unknown/devwasm/literate_wasm.stripped.wasm"
+check cmd(must("full", "dev", false), "strip", 0) == "../target/wasm32-unknown-unknown/devwasm/literate_wasm.stripped.wasm"
+check cmd(must("full", "dev", false), "run", 1) == "@bindgen --target web --debug --out-dir pkg --out-name literate_wasm ../target/wasm32-unknown-unknown/devwasm/literate_wasm.stripped.wasm"
+check cmd(must("full", "dev", false), "write", 0) == "pkg/PROFILE devwasm"
+check cmd(must("full", "dev", false), "write", 1) == "pkg/SOURCES @digest"
+// LIT_WASM_NAMES keeps the names: no copy, no strip, bindgen reads the module.
+check ops(must("full", "dev", true)) == "digest run run gzip write write note"
+check cmd(must("full", "dev", true), "run", 1) == "@bindgen --target web --debug --out-dir pkg --out-name literate_wasm ../target/wasm32-unknown-unknown/devwasm/literate_wasm.wasm"
+
+// full release (was scripts/wasm-release.sh).
+check ops(must("full", "release", false)) == "digest run copy strip run opt remove gzip write"
+check cmd(must("full", "release", false), "run", 0) == "cargo build --locked --target wasm32-unknown-unknown -p literate-wasm --release"
+check cmd(must("full", "release", false), "run", 1) == "@bindgen --target web --out-dir pkg --out-name literate_wasm ../target/wasm32-unknown-unknown/release/literate_wasm.stripped.wasm"
+check cmd(must("full", "release", false), "opt", 0) == "-O pkg/literate_wasm_bg.wasm"
+check cmd(must("full", "release", false), "remove", 0) == "pkg/PROFILE"
+check cmd(must("full", "release", false), "write", 0) == "pkg/SOURCES @digest"
+// A release strips the names with or without LIT_WASM_NAMES.
+check ops(must("full", "release", true)) == ops(must("full", "release", false))
+
+// lite (was scripts/wasm-lite.sh).
+check ops(must("lite", "release", false)) == "digest run run opt gzip write write"
+check cmd(must("lite", "release", false), "run", 0) == "cargo build --locked --profile wasm-lite --target wasm32-unknown-unknown -p literate-wasm --no-default-features"
+check cmd(must("lite", "release", false), "run", 1) == "@bindgen --target web --out-dir pkg-lite --out-name literate_wasm ../target/wasm32-unknown-unknown/wasm-lite/literate_wasm.wasm"
+check cmd(must("lite", "release", false), "opt", 0) == "-Oz pkg-lite/literate_wasm_bg.wasm"
+check cmd(must("lite", "release", false), "write", 0) == "pkg-lite/PROFILE release"
+// lite dev (was scripts/wasm-lite.sh dev).
+check ops(must("lite", "dev", false)) == "digest run run gzip write write note"
+check cmd(must("lite", "dev", false), "run", 0) == "cargo build --locked --target wasm32-unknown-unknown -p literate-wasm --no-default-features --profile fastwasm"
+check cmd(must("lite", "dev", false), "run", 1) == "@bindgen --target web --remove-name-section --out-dir pkg-lite --out-name literate_wasm ../target/wasm32-unknown-unknown/fastwasm/literate_wasm.wasm"
+check cmd(must("lite", "dev", false), "write", 0) == "pkg-lite/PROFILE fastwasm"
+check ops(must("lite", "dev", true)) == "digest run run gzip write write note note"
+check cmd(must("lite", "dev", true), "run", 0) == "cargo build --locked --target wasm32-unknown-unknown -p literate-wasm --no-default-features --profile devwasm"
+check cmd(must("lite", "dev", true), "run", 1) == "@bindgen --target web --debug --out-dir pkg-lite --out-name literate_wasm ../target/wasm32-unknown-unknown/devwasm/literate_wasm.wasm"
+check cmd(must("lite", "dev", true), "write", 0) == "pkg-lite/PROFILE dev"
+
+// mls (was scripts/wasm-mls.sh): staged, swapped in at the end.
+check ops(must("mls", "dev", false)) == "digest stage run copy strip run gzip write write swap"
+check cmd(must("mls", "dev", false), "digest", 0) == "node ../web/scripts/wasm-stamp.mjs --crate-digest ."
+check cmd(must("mls", "dev", false), "run", 0) == "cargo build --locked --target wasm32-unknown-unknown -p literate-mls-wasm --profile devwasm"
+check cmd(must("mls", "dev", false), "run", 1) == "@bindgen --target web --debug --out-dir @stage --out-name literate_mls_wasm ../target/wasm32-unknown-unknown/devwasm/literate_mls_wasm.stripped.wasm"
+check cmd(must("mls", "dev", false), "gzip", 0) == "@stage"
+check cmd(must("mls", "dev", false), "write", 0) == "@stage/PROFILE devwasm"
+check cmd(must("mls", "dev", false), "write", 1) == "@stage/SOURCES @digest"
+check cmd(must("mls", "dev", false), "swap", 0) == "pkg"
+check ops(must("mls", "dev", true)) == "digest stage run run gzip write write swap"
+check ops(must("mls", "release", false)) == "digest stage run copy strip run opt gzip write swap"
+check cmd(must("mls", "release", false), "run", 0) == "cargo build --locked --target wasm32-unknown-unknown -p literate-mls-wasm --release"
+check cmd(must("mls", "release", false), "run", 1) == "@bindgen --target web --remove-name-section --out-dir @stage --out-name literate_mls_wasm ../target/wasm32-unknown-unknown/release/literate_mls_wasm.stripped.wasm"
+check cmd(must("mls", "release", false), "opt", 0) == "-O @stage/literate_mls_wasm_bg.wasm"
+check cmd(must("mls", "release", false), "write", 0) == "@stage/SOURCES @digest"
+
+// cpp and shokado (were scripts/build_cppwasm.sh and build_shokado_wasm.sh).
+check ops(must("cpp", "release", false)) == "digest quiet run gzip write list"
+check cmd(must("cpp", "release", false), "quiet", 0) == "cargo metadata --locked --format-version 1"
+check cmd(must("cpp", "release", false), "run", 0) == "wasm-pack build --release --target web --out-dir pkg -- --locked"
+check cmd(must("cpp", "release", false), "list", 0) == "-la pkg/"
+check cmd(must("shokado", "release", false), "list", 0) == "-lh pkg/"
+check cmd(must("shokado", "release", false), "digest", 0) == "node ../web/scripts/wasm-stamp.mjs --crate-digest ."
+check find_build("cpp", "release", false)!.crate_dir == "cppwasm" && find_build("shokado", "release", false)!.crate_dir == "shokado-wasm"
+
+// Every cargo call is locked, and every build reads the digest first.
+check builds().all(|b: Build| b.build_args.contains("--locked"))
+check builds().all(|b: Build| plan(b, false)[0].op == "digest")
+// SOURCES is written after the build, never before.
+check builds().all(|b: Build| ops(plan(b, false)).contains("gzip write") || ops(plan(b, false)).contains("gzip write write"))
+
+// The tools.
+check bindgen_version("[[package]]\nname = \"wasm-bindgen\"\nversion = \"0.2.127\"\nsource = \"x\"\n") == "0.2.127"
+check bindgen_version("[[package]]\nname = \"wasm-bindgen-macro\"\nversion = \"0.2.1\"\n") == ""
+check bindgen_version("") == ""
+check pack_cache("macos", "/home/u", "") == "/home/u/Library/Caches/.wasm-pack"
+check pack_cache("macos", "/home/u", "/x") == "/home/u/Library/Caches/.wasm-pack"
+check pack_cache("linux", "/home/u", "") == "/home/u/.cache/.wasm-pack"
+check pack_cache("linux", "/home/u", "/x") == "/x/.wasm-pack"
+check cached_bindgen("/c", "0.2.127") == "/c/wasm-bindgen-cargo-install-0.2.127/wasm-bindgen"
+check strip_args("m.wasm", true) == ["--all-features", "--disable-compact-imports", "--strip-debug", "m.wasm", "-o", "m.wasm"]
+check strip_args("m.wasm", false) == ["--all-features", "--strip-debug", "m.wasm", "-o", "m.wasm"]
+check old_dir(".pkg-stage-42") == ".pkg-old-42"
+check fill(["@bindgen", "--out-dir", "@stage", "@stage/x"], Tools { bindgen = "/b", opt = "" }, ".s") == ["/b", "--out-dir", ".s", ".s/x"]
+
+// The plan text is the same on every machine.
+check plan_text(find_build("cpp", "release", false)!, false).split("\n")[0] == "cpp release: host/cppwasm/pkg  (in host/cppwasm)"
+check plan_text(find_build("cpp", "release", false)!, false).split("\n")[2] == "  quiet   cargo metadata --locked --format-version 1"
+check plan_text(find_build("mls", "dev", false)!, false).split("\n").len() == 11
+check list_text().split("\n").len() == 11
+
+// ---------------------------------------------------------------- command line
+
+struct Args {
+    print_plan: bool = false @help("Print the steps with the tool names and run nothing"),
+    dry_run: bool = false @help("Print the steps with the tools of this machine and run nothing"),
+    list: bool = false @help("Print the table of builds and stop"),
+    self_test: bool = false @help("Run the checks in this file and stop"),
+    words: [str] = [] @positional @help("PACKAGE [MODE] (full, lite, mls, cpp, shokado; dev or release), or: strip FILE"),
+}
+
+fn fail(msg: str) {
+    sys::eprint(f"wasm: {msg}");
+    sys::exit(2);
+}
+
+fn main() {
+    let a: Args = cli::parse_or_exit("wasm", "Build one WASM package of the browser app", sys::args());
+    if a.self_test {
+        return;
+    }
+    if a.list {
+        print(list_text());
+        sys::exit(0);
+    }
+    if a.words.len() == 0 {
+        fail("name a package: full, lite, mls, cpp or shokado (see --list)");
+    }
+    if a.words[0] == "strip" {
+        if a.words.len() != 2 {
+            fail("usage: strip FILE.wasm");
+        }
+        sys::exit(run_strip(a.words[1], a.dry_run || a.print_plan));
+    }
+    if a.words.len() > 2 {
+        fail(f"too many words: {a.words.join(" ")}");
+    }
+    let package = a.words[0];
+    let mode = if a.words.len() == 2 { a.words[1] } else { default_mode(package) };
+    let names_on = (sys::env("LIT_WASM_NAMES") ?? "") != "";
+    let b = match find_build(package, mode, names_on) {
+        null => {
+            fail(f"no build `{package} {mode}` (see --list)");
+            return;
+        },
+        found => found!,
+    };
+    if a.print_plan {
+        print(plan_text(b, names_on));
+        sys::exit(0);
+    }
+    // Path::here() is this file's directory, tools/memex-wasm.
+    let root = fs::realpath((Path::here() / "../..").to_string()) absolve |_| (Path::here() / "../..").to_string();
+    if a.dry_run {
+        print(dry_run_text(f"{root}", b, names_on));
+        sys::exit(0);
+    }
+    sys::trap_signals(["SIGINT", "SIGTERM", "SIGHUP"]) absolve |why| { sys::eprint(f"wasm: signals are not trapped: {why}"); };
+    sys::exit(run_build(f"{root}", b, names_on));
+}
+
+main();

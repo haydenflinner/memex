@@ -1,0 +1,1342 @@
+/// tools/lib/build-lock.lina: serialize heavy builds under a kernel-held file lock.
+///
+///     tools/build-lock <cmd...>     run cmd while this process holds the lock
+///     tools/build-lock --try cmd    run cmd if the lock is free, else exit 75 at once
+///     tools/build-lock --status     print "free" or "held by pid <pid> (<cmd>) since <time> ..."
+///
+/// `tools/build-lock` is a small shell file that starts this one. Use this
+/// file's functions from a test with `use "build-lock"`; an import runs no
+/// top-level code.
+///
+/// THE LOCK. The lock is `flock(2)` on $DSA_BUILD_LOCK (default
+/// /tmp/dsa-build.lock). The kernel releases it when the holder exits, also
+/// on kill -9, so a stale lock cannot exist. This process is the holder: it
+/// keeps the lock, starts the job as a child and waits for it. The lock file
+/// descriptor closes on exec, so a server that a job leaves behind does not
+/// keep the lock.
+///
+/// THE QUEUE. Plain lock order let a line of compile jobs keep a two-minute
+/// e2e behind several 20-minute holds. So each caller takes a ticket in
+/// $LOCK.queue before it waits for the lock. Only the active ticket waits for
+/// the lock, and its owner removes it after the job ends. A short job that
+/// arrives while a compile job is still queued can pass it. The kernel lock
+/// is still the only permit to run: if ticket order goes wrong, two jobs
+/// still do not run together.
+///
+/// Compile-only jobs are class B and all other jobs are class S. Two bounds
+/// stop a convoy of either class:
+///
+/// - DSA_LOCK_COMPILE_BYPASS (default 2) is the most class-S choices in a
+///   row while a compile waits.
+/// - The oldest compile that waits ages by one for each class-S choice after
+///   its own arrival. At DSA_LOCK_COMPILE_AGE (default 4) a short job that
+///   arrives later cannot pass it. A short job that was in the queue before
+///   that point can still pass, inside the first bound.
+///
+/// Compile tickets keep arrival order among themselves. DSA_LOCK_QUEUE_POLL
+/// (default 1 s) is the time between two looks at the queue.
+///
+/// A ticket is a file `w-<seq>-<pid>-<class>-<birth>` (waiting) or `a-...`
+/// (active). `seq` and `birth` have 20 digits, so name order is arrival
+/// order. `.seq`, `.shortseq` and `.compilebase` are counters. `.lock` is the
+/// mutex for one queue operation; no caller holds it while it takes the
+/// build lock. The file names and the counters are the same as in the bash
+/// tool that this file replaced, so a checkout with the old tool and a
+/// checkout with this one share one queue and one lock.
+///
+/// THE HOLD LIMIT. A job holds the lock for 5 minutes at most. At the limit
+/// its process group gets TERM, then KILL after DSA_LOCK_GRACE (default
+/// 10 s), and the exit code is 124. A compile-only job gets 20 minutes: a
+/// release link cannot be split. Compile-only means cargo
+/// build/check/install/clean/sweep, wasm-pack build, wasm-bindgen, wasm-opt,
+/// the WASM build tool and its wrappers. Tests, benchmarks, `cargo run` and
+/// e2e keep 5 minutes, also after a build in the same command.
+/// DSA_LOCK_TIMEOUT sets a shorter limit (a fraction is permitted); a longer
+/// one is cut to the job's ceiling. DSA_LOCK_TICK (default 1 s) is the time
+/// between two checks. The job reads its limit in DSA_LOCK_HOLD.
+///
+/// The job runs in its own session, so the limit stops all of it (cargo,
+/// rustc, node, chrome). INT, TERM or HUP to this process goes to the job's
+/// group as TERM. A second small process watches this one: if the holder
+/// dies (kill -9), the kernel has released the lock, and the watcher stops
+/// the job so it does not run without the lock.
+///
+/// THE HOLDER RECORD. The holder writes `pid|start|worktree|command` to
+/// $LOCK.holder. A waiter prints that line every DSA_LOCK_BEAT (default
+/// 60 s). $LOCK.held.<pid> marks a holder; a marker or a record of a dead
+/// pid is removed. A directory at the lock path is the lock of a much older
+/// tool: it is removed unless a live pid file is in it.
+///
+/// THE DISK GATE. After it takes the lock and before the job starts, the
+/// holder reads the free space of the job's volume. Below
+/// DSA_LOCK_DISKFREE_GB (default 20; 0 turns the gate off) it runs
+/// tools/disk-pressure-prune.sh once, which deletes only cargo cache that
+/// can be built again, and reads the space again. If the space is still low
+/// it names the largest target directories and exits 75 with no job run.
+/// `--try` does not prune. DSA_LOCK_DISKPROBE names a command whose first
+/// integer is the free space in GB, and DSA_LOCK_DISKPRUNE names another
+/// prune command. DSA_WORKSPACES names the directory that holds the lanes
+/// (default: the parent of this checkout).
+///
+/// THE MEMORY GATE. Then the holder waits until DSA_LOCK_MEMFREE percent of
+/// memory is free (default 30; 0 turns the gate off). The OOM killer sends
+/// TERM at 10% available, so 30% leaves room for a release link or a
+/// headless Chrome. The probe is /proc/meminfo, or `memory_pressure` on
+/// macOS; DSA_LOCK_MEMPROBE names a command whose first integer is the
+/// percentage. A probe that gives no number lets the job start with a
+/// warning. The holder probes every DSA_LOCK_MEMPOLL (default 5 s) and
+/// prints the level and the three largest processes every DSA_LOCK_BEAT.
+/// After DSA_LOCK_MEMWAIT (default 600 s) it exits 75 with no job run: a job
+/// that starts below the line is the one the OOM killer stops. `--try`
+/// probes once. The wait is not part of the hold.
+///
+/// RE-ENTRY. A job inherits DSA_LOCK_INSIDE=1. A build-lock call inside a
+/// held job runs its command at once: the ancestor holds the lock for the
+/// whole subtree.
+///
+/// EXIT CODES. The job's own code; 124 at the hold limit; 75 when `--try`
+/// finds the lock or the queue busy, or a gate refuses; 70 when the queue
+/// cannot be used; 2 for a bad command line; 127 when the job cannot start.
+///
+/// This file uses only old parts of Lina, with no `std::cli`, so the lock
+/// still works when the nearest `lina` binary is some weeks old.
+
+use std::fs;
+use std::fs::FileLock;
+use std::Path;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+// ---------------------------------------------------------------- numbers
+
+fn is_digits(s: str) -> bool {
+    s != "" && re"^[0-9]+$".is_match(s)
+}
+
+/// True for a decimal number of seconds: digits with one dot at most.
+fn is_seconds(s: str) -> bool {
+    s != "" && s != "." && re"^[0-9]*\.?[0-9]*$".is_match(s)
+}
+
+/// A setting that must be a number of seconds, or else its default.
+fn seconds_or(raw: str, fallback: str) -> str {
+    if is_seconds(raw) { raw } else { fallback }
+}
+
+/// A setting that must be a whole number, or else its default.
+fn count_or(raw: str, fallback: int) -> int {
+    if is_digits(raw) { raw.to_int() ?? fallback } else { fallback }
+}
+
+/// Seconds as text to milliseconds. `text` passes `is_seconds`.
+fn to_ms(text: str) -> int {
+    let parts = text.split(".");
+    let whole = if parts[0] == "" { 0 } else { parts[0].to_int() ?? 0 };
+    let frac = if parts.len() > 1 { (parts[1] + "000").slice(0, 3) } else { "000" };
+    whole * 1000 + (frac.to_int() ?? 0)
+}
+
+/// A number of seconds the way awk prints `h + 0`: no zeros at the end.
+fn plain_seconds(text: str) -> str {
+    let parts = text.split(".");
+    let whole = if parts[0] == "" { "0" } else { f"{parts[0].to_int() ?? 0}" };
+    if parts.len() < 2 {
+        return whole;
+    }
+    let frac = re"0+$".replace_all(parts[1], "");
+    if frac == "" { whole } else { whole + "." + frac }
+}
+
+// ---------------------------------------------------------------- job class
+
+/// True for a compile-only job: it gets the long ceiling and class B.
+/// `args` is the job's command line.
+fn is_build(args: [str]) -> bool {
+    let s = " " + args.join(" ") + " ";
+    for not_build in [" cargo test", " cargo bench", "nextest", " cargo run", "e2e/", " test/",
+                      " test ", " test:", " wasm:test", " wasm:guard ", " wasm guard "] {
+        if s.contains(not_build) {
+            return false;
+        }
+    }
+    for build in [" pkg-build ", " cargo build", " cargo check", " cargo install", " cargo clean",
+                  " cargo sweep", "wasm-pack build", "wasm-bindgen", "wasm-opt"] {
+        if s.contains(build) {
+            return true;
+        }
+    }
+    // Whole names inside a shell command, with or without a path before
+    // them. A script pattern stays inside one file name.
+    if re"[ /]scripts/(wasm[^ /]*|build_[^ /]*wasm)\.sh ".is_match(s) {
+        return true;
+    }
+    // The WASM build tool (it replaced those scripts).
+    if re"[ /]memex-wasm/wasm\.lina ".is_match(s) {
+        return true;
+    }
+    if re"[ /]npm run (wasm(:[^ ]+)?|build(:(lit|root))?) ".is_match(s) {
+        return true;
+    }
+    // The spec typeset builds (build-graph runs spec-tool.lina directly).
+    if re"[ /]memex-spec/spec-tool\.lina -- (build|pdf|html|png) ".is_match(s) {
+        return true;
+    }
+    if re"[ /]memex spec( (pdf|build|html|png))? $".is_match(s) {
+        return true;
+    }
+    re"[ /]memex (wasm|verify ([^ ]+ )*(devwasm|typeset-bin|spec-pdf|wasm-(fast|lite(-dev)?|release)|[a-z0-9]+-wasm(-release)?)) ".is_match(s)
+}
+
+const SHORT_HOLD = 300;
+const BUILD_HOLD = 1200;
+
+/// The hold limit of one job.
+struct Hold {
+    /// The limit in seconds as the job reads it in DSA_LOCK_HOLD.
+    text: str,
+    /// The time between two checks, as text and in milliseconds.
+    tick: str,
+    tick_ms: int,
+    /// The limit as a count of ticks. The job stops after `ticks * tick_ms`.
+    ticks: int,
+}
+
+/// The limit for a job whose ceiling is `max_hold` seconds. `timeout` is
+/// DSA_LOCK_TIMEOUT and `tick` is DSA_LOCK_TICK; "" when not set.
+/// DSA_LOCK_TIMEOUT only makes the limit shorter.
+fn hold_for(max_hold: int, timeout: str, tick: str) -> Hold {
+    let raw = if is_seconds(timeout) { timeout } else { f"{max_hold}" };
+    let (text, hold_ms) = if raw.contains(".") {
+        let ms = to_ms(raw);
+        if ms > max_hold * 1000 {
+            (f"{max_hold}", max_hold * 1000)
+        } else if ms < 50 {
+            ("0.05", 50)
+        } else {
+            (plain_seconds(raw), ms)
+        }
+    } else {
+        let n = raw.to_int() ?? max_hold;
+        if n > max_hold { n = max_hold; }
+        if n < 1 { n = 1; }
+        (f"{n}", n * 1000)
+    };
+    let tick_text = seconds_or(tick, "1");
+    let tick_ms = to_ms(tick_text);
+    if tick_ms <= 0 { tick_ms = 1000; }
+    let ticks = hold_ms ~/ tick_ms;
+    if ticks * tick_ms < hold_ms { ticks += 1; }
+    if ticks < 1 { ticks = 1; }
+    Hold { text, tick = tick_text, tick_ms, ticks }
+}
+
+// ---------------------------------------------------------------- tickets
+
+/// One ticket file. `base` is the file name.
+struct Ticket {
+    base: str,
+    state: str,
+    seq: int,
+    pid: int,
+    class: str,
+    birth: int,
+}
+
+fn pad20(n: int) -> str {
+    f"{n}".pad_start(20, "0")
+}
+
+/// The part of a ticket name after the state: `<seq>-<pid>-<class>-<birth>`.
+fn ticket_name(seq: int, pid: int, class: str, birth: int) -> str {
+    f"{pad20(seq)}-{pid}-{class}-{pad20(birth)}"
+}
+
+/// Read a ticket file name, or null for a name that is not a ticket.
+fn parse_ticket(base: str) -> Ticket? {
+    let parts = base.split("-");
+    if parts.len() != 5 {
+        return null;
+    }
+    if parts[0] != "w" && parts[0] != "a" {
+        return null;
+    }
+    if !is_digits(parts[1]) || !is_digits(parts[2]) || !is_digits(parts[4]) {
+        return null;
+    }
+    if parts[3] != "B" && parts[3] != "S" {
+        return null;
+    }
+    Ticket {
+        base,
+        state = parts[0],
+        seq = parts[1].to_int() ?? 0,
+        pid = parts[2].to_int() ?? 0,
+        class = parts[3],
+        birth = parts[4].to_int() ?? 0,
+    }
+}
+
+/// The class to run next: "S", "B" or "" for an empty queue.
+///
+/// `has_s` and `has_b` say if a short and a compile ticket wait. `s_birth`
+/// and `b_birth` are the birth counts of the first of each. `shortnow` counts
+/// the class-S choices so far, and `compilebase` is its value at the last
+/// compile choice.
+fn choose_class(has_s: bool, s_birth: int, has_b: bool, b_birth: int, shortnow: int, compilebase: int, cap: int, agecap: int) -> str {
+    if has_s && has_b {
+        let consecutive = if shortnow < compilebase { 0 } else { shortnow - compilebase };
+        let compile_age = if shortnow < b_birth { 0 } else { shortnow - b_birth };
+        let horizon = b_birth + agecap;
+        // An aged compile closes the gate only behind it. A short ticket
+        // with a smaller birth count was in the queue before that point and
+        // can still pass, inside the cap on choices in a row.
+        if compile_age >= agecap && s_birth >= horizon {
+            return "B";
+        }
+        if consecutive >= cap {
+            return "B";
+        }
+        return "S";
+    }
+    if has_s {
+        return "S";
+    }
+    if has_b {
+        return "B";
+    }
+    ""
+}
+
+// ---------------------------------------------------------------- files
+
+/// The files of one lock.
+struct Paths {
+    lock: str,
+    meta: str,
+    qdir: str,
+    qlock: str,
+    qseq: str,
+    qshort: str,
+    qbase: str,
+}
+
+fn paths_for(lock: str) -> Paths {
+    let qdir = lock + ".queue";
+    Paths {
+        lock,
+        meta = lock + ".holder",
+        qdir,
+        qlock = qdir + "/.lock",
+        qseq = qdir + "/.seq",
+        qshort = qdir + "/.shortseq",
+        qbase = qdir + "/.compilebase",
+    }
+}
+
+fn base_of(path: str) -> str {
+    let parts = path.split("/");
+    parts[parts.len() - 1]
+}
+
+fn dir_of(path: str) -> str {
+    let parts = path.split("/");
+    if parts.len() < 2 {
+        return ".";
+    }
+    let out: [str] = [];
+    for i in parts.len() - 1 {
+        out.push(parts[i]);
+    }
+    let d = out.join("/");
+    if d == "" { "/" } else { d }
+}
+
+fn drop_file(path: str) {
+    fs::remove(path) absolve |_gone| {};
+}
+
+fn put_file(path: str, text: str) -> bool! {
+    fs::write(path, text)?;
+    true
+}
+
+fn ran(cmd: str, args: [str]) -> process::Output {
+    process::output(cmd, args) absolve |why| process::Output { code = 127, stdout = "", stderr = f"{why}" }
+}
+
+/// Write `text` to `path` in one step: a reader sees the old file or the new
+/// one, and a writer that dies leaves the old one.
+fn put_atomic(path: str, text: str) -> bool {
+    let tmp = f"{path}.tmp.{sys::pid()}";
+    let wrote = put_file(tmp, text) absolve |_| false;
+    if !wrote {
+        return false;
+    }
+    ran("mv", ["-f", tmp, path]).code == 0
+}
+
+fn read_counter(file: str) -> int {
+    let first = (fs::read(file) absolve |_| "").split("\n")[0];
+    if is_digits(first) { first.to_int() ?? 0 } else { 0 }
+}
+
+fn write_counter(file: str, value: int) -> bool {
+    put_atomic(file, f"{value}\n")
+}
+
+/// The pids that are zombies. `kill -0` still answers yes for a zombie, and
+/// a zombie owner never releases its ticket. One process-table read serves
+/// one look at the queue.
+fn zombie_pids() -> [int] {
+    let out: [int] = [];
+    for line in ran("ps", ["-axo", "pid=,stat="]).stdout.split("\n") {
+        let words = line.trim().split(" ").filter(|w| w != "");
+        if words.len() >= 2 && words[1].starts_with("Z") {
+            out.push(words[0].to_int() ?? -1);
+        }
+    }
+    out
+}
+
+fn pid_live(pid: int, zombies: [int]) -> bool {
+    pid > 0 && process::pid_alive(pid) && !zombies.contains(pid)
+}
+
+/// The fields of the holder record: pid, start, worktree, command. The
+/// command can hold `|`.
+fn meta_fields(text: str) -> [str] {
+    let line = text.split("\n")[0];
+    let parts = line.split("|");
+    if parts.len() < 4 {
+        return parts;
+    }
+    let cmd: [str] = [];
+    for i in parts.len() {
+        if i >= 3 {
+            cmd.push(parts[i]);
+        }
+    }
+    [parts[0], parts[1], parts[2], cmd.join("|")]
+}
+
+fn meta_pid(p: Paths) -> int {
+    let f = meta_fields(fs::read(p.meta) absolve |_| "");
+    if f.len() >= 1 && is_digits(f[0]) { f[0].to_int() ?? -1 } else { -1 }
+}
+
+fn write_meta(p: Paths, pid: int, since: int, wd: str, cmd: str) -> bool {
+    put_atomic(p.meta, f"{pid}|{since}|{wd}|{cmd}\n")
+}
+
+/// A ticket is live while its owner is. An active ticket whose owner is gone
+/// is live while the holder in the record is: after a kill, this can change
+/// the order, and it never lets a second job run.
+fn ticket_live(t: Ticket, zombies: [int], p: Paths) -> bool {
+    if pid_live(t.pid, zombies) {
+        return true;
+    }
+    t.state == "a" && pid_live(meta_pid(p), zombies)
+}
+
+fn now_s() -> int {
+    time::now_ms() ~/ 1000
+}
+
+// ---------------------------------------------------------------- the queue
+
+/// Take the queue mutex. It waits: one queue operation is short. Returns a
+/// lock with id -1 when the queue directory does not exist.
+fn queue_mutex(p: Paths) -> FileLock {
+    loop {
+        if !fs::is_dir(p.qdir) {
+            return FileLock { id = -1 };
+        }
+        match fs::try_lock_exclusive(p.qlock) {
+            null => { time::sleep_ms(2); },
+            l => { return l!; },
+        }
+    }
+}
+
+/// Put a ticket of `class` for the process `owner` in the queue. Returns the
+/// ticket name (with no state), or "" when the queue cannot be used.
+fn enqueue(p: Paths, class: str, owner: int) -> str {
+    fs::make_dir(p.qdir) absolve |_exists| {};
+    let m = queue_mutex(p);
+    if m.id < 0 {
+        sys::eprint(f"build-lock: cannot create ticket queue {p.qdir}");
+        return "";
+    }
+    let seq = read_counter(p.qseq) + 1;
+    let name = "";
+    if write_counter(p.qseq, seq) {
+        let candidate = ticket_name(seq, owner, class, read_counter(p.qshort));
+        let made = put_file(f"{p.qdir}/w-{candidate}", "") absolve |_| false;
+        if made {
+            name = candidate;
+        }
+    }
+    m.unlock();
+    name
+}
+
+/// The ticket file names of the queue with this state, in arrival order.
+fn ticket_files(p: Paths, state: str) -> [str] {
+    (fs::list_dir(p.qdir) absolve |_| []).map(|f: str| base_of(f)).filter(|b: str| b.starts_with(state + "-")).sorted()
+}
+
+/// One look at the queue for the ticket `caller`. Returns "active" when the
+/// caller can go for the build lock, "wait" when it cannot yet, and "error"
+/// when the queue cannot be written.
+///
+/// With no active ticket, this picks the next one and makes it active. A
+/// ticket of a dead owner is removed.
+fn select(p: Paths, caller: str, cap: int, agecap: int) -> str @scans {
+    if !fs::is_dir(p.qdir) {
+        return "wait";
+    }
+    let m = queue_mutex(p);
+    if m.id < 0 {
+        return "wait";
+    }
+    let answer = select_locked(p, caller, cap, agecap);
+    m.unlock();
+    answer
+}
+
+fn select_locked(p: Paths, caller: str, cap: int, agecap: int) -> str @scans {
+    let zombies = zombie_pids();
+    for base in ticket_files(p, "a") {
+        match parse_ticket(base) {
+            null => { drop_file(f"{p.qdir}/{base}"); },
+            t => {
+                if ticket_live(t!, zombies, p) {
+                    return if base == "a-" + caller { "active" } else { "wait" };
+                }
+                drop_file(f"{p.qdir}/{base}");
+            },
+        }
+    }
+
+    let first_s = "";
+    let first_b = "";
+    let s_birth = 0;
+    let b_birth = 0;
+    for base in ticket_files(p, "w") {
+        match parse_ticket(base) {
+            null => { drop_file(f"{p.qdir}/{base}"); },
+            found => {
+                let t = found!;
+                if !ticket_live(t, zombies, p) {
+                    drop_file(f"{p.qdir}/{base}");
+                } else if t.class == "S" {
+                    if first_s == "" {
+                        first_s = base;
+                        s_birth = t.birth;
+                    }
+                } else if first_b == "" {
+                    first_b = base;
+                    b_birth = t.birth;
+                }
+            },
+        }
+    }
+
+    let shortnow = read_counter(p.qshort);
+    let class = choose_class(first_s != "", s_birth, first_b != "", b_birth, shortnow, read_counter(p.qbase), cap, agecap);
+    if class == "" {
+        return "wait";
+    }
+    let choice = if class == "S" { first_s } else { first_b };
+    let counted = if class == "S" { write_counter(p.qshort, shortnow + 1) } else { write_counter(p.qbase, shortnow) };
+    if !counted {
+        return "error";
+    }
+    let tail = choice.slice(2, choice.len());
+    // The owner can exit and remove its ticket after the scan and before
+    // this rename. Then the turn is open again and the next look takes it.
+    if ran("mv", ["-f", f"{p.qdir}/{choice}", f"{p.qdir}/a-{tail}"]).code == 0 && tail == caller {
+        return "active";
+    }
+    "wait"
+}
+
+/// Remove a ticket in either state. Unlink is one step and the file is the
+/// whole ticket, so this needs no mutex.
+fn release_ticket(p: Paths, name: str) {
+    if name == "" {
+        return;
+    }
+    drop_file(f"{p.qdir}/w-{name}");
+    drop_file(f"{p.qdir}/a-{name}");
+}
+
+// ---------------------------------------------------------------- the holder record
+
+/// "held by pid ..." for a live holder, or "" when the record names none.
+fn holder_line(p: Paths) -> str {
+    let f = meta_fields(fs::read(p.meta) absolve |_| "");
+    if f.len() < 4 || !is_digits(f[0]) || !is_digits(f[1]) {
+        return "";
+    }
+    let pid = f[0].to_int() ?? -1;
+    if !process::pid_alive(pid) {
+        return "";
+    }
+    let since = f[1].to_int() ?? 0;
+    let bsd = ran("date", ["-r", f[1], "+%H:%M:%S"]);
+    let gnu = if bsd.code == 0 { bsd } else { ran("date", ["-d", "@" + f[1], "+%H:%M:%S"]) };
+    let when = if gnu.code == 0 { gnu.stdout.trim() } else { f[1] };
+    f"held by pid {pid} ({f[3]}) since {when} — {now_s() - since}s, in {f[2]}"
+}
+
+/// Remove the marker files and the record of holders that are dead.
+fn sweep_stale(p: Paths) {
+    let prefix = base_of(p.lock) + ".held.";
+    let dir = dir_of(p.lock);
+    for f in fs::list_dir(dir) absolve |_| [] {
+        let base = base_of(f);
+        if base.starts_with(prefix) && !base.ends_with(".expired") {
+            let pid = base.slice(prefix.len(), base.len()).to_int() ?? -1;
+            if !process::pid_alive(pid) {
+                drop_file(dir + "/" + base);
+            }
+        }
+    }
+    if fs::is_file(p.meta) && !process::pid_alive(meta_pid(p)) {
+        drop_file(p.meta);
+    }
+}
+
+/// A directory at the lock path is the mkdir lock of an old tool. Wait for a
+/// live owner, then remove it. Returns false for a directory with other
+/// files in it: the caller must stop.
+fn sweep_legacy(p: Paths) -> bool {
+    if !fs::is_dir(p.lock) {
+        return true;
+    }
+    let pid = (fs::read(p.lock + "/pid") absolve |_| "").trim().to_int() ?? -1;
+    if pid > 0 && process::pid_alive(pid) {
+        sys::eprint(f"build-lock: legacy lock dir held by live pid {pid} — waiting for it");
+        while process::pid_alive(pid) {
+            time::sleep_ms(5000);
+        }
+    }
+    drop_file(p.lock + "/pid");
+    if ran("rmdir", [p.lock]).code == 0 {
+        sys::eprint(f"build-lock: removed stale mkdir lock dir {p.lock}");
+        return true;
+    }
+    sys::eprint(f"build-lock: {p.lock} is a non-empty dir it cannot account for — refusing to guess");
+    false
+}
+
+// ---------------------------------------------------------------- the gates
+
+fn first_int(text: str) -> int {
+    let caps = re"[0-9]+".captures_all(text);
+    if caps.len() == 0 { -1 } else { caps[0][0].to_int() ?? -1 }
+}
+
+/// The environment of a probe or a prune: it runs inside the held lock, so
+/// a build-lock call in it must not wait for the lock again.
+fn inside_env(wd: str) -> {str} {
+    let env: {str} = dict::new();
+    env["DSA_LOCK_INSIDE"] = "1";
+    env["DSA_LOCK_WD"] = wd;
+    env
+}
+
+fn probe(cmd: str, wd: str) -> str {
+    (process::output("sh", ["-c", cmd], null, SpawnOpts::new().env(inside_env(wd))) absolve |_| process::Output { code = 127, stdout = "", stderr = "" }).stdout
+}
+
+/// GB free from a `df -k` report: the fourth field of the second line.
+fn df_free_gb(report: str) -> int {
+    let lines = report.split("\n");
+    if lines.len() < 2 {
+        return -1;
+    }
+    let words = lines[1].split(" ").filter(|w| w != "");
+    if words.len() < 4 || !is_digits(words[3]) {
+        return -1;
+    }
+    (words[3].to_int() ?? 0) ~/ 1048576
+}
+
+/// Free space on the job's volume in GB, or -1 when no number is known.
+fn disk_free_gb(wd: str) -> int {
+    let custom = sys::env("DSA_LOCK_DISKPROBE") ?? "";
+    if custom != "" {
+        return first_int(probe(custom, wd));
+    }
+    df_free_gb(ran("df", ["-k", wd]).stdout)
+}
+
+/// "path N GB, path N GB" for the largest rows of a `du -sk` report.
+fn largest_dirs(report: str, limit: int) -> str {
+    let rows: [(int, str)] = [];
+    for line in report.split("\n") {
+        let cut = line.split("\t");
+        if cut.len() >= 2 && is_digits(cut[0].trim()) {
+            rows.push((cut[0].trim().to_int() ?? 0, cut[1].trim()));
+        }
+    }
+    let out: [str] = [];
+    let used: [int] = [];
+    while out.len() < limit && out.len() < rows.len() {
+        let best = -1;
+        for i in rows.len() {
+            if !used.contains(i) && (best < 0 || rows[i].0 > rows[best].0) {
+                best = i;
+            }
+        }
+        used.push(best);
+        out.push(f"{rows[best].1} {rows[best].0 ~/ 1048576} GB");
+    }
+    out.join(", ")
+}
+
+/// The five largest cargo target directories of the lanes.
+fn top_targets(tools_dir: str) -> str {
+    let spaces = sys::env("DSA_WORKSPACES") ?? dir_of(dir_of(tools_dir));
+    let dirs: [str] = [];
+    for lane in (fs::list_dir(spaces) absolve |_| []).sorted() {
+        for sub in ["/host/target", "/lina/target", "/mimas/target"] {
+            let d = spaces + "/" + base_of(lane) + sub;
+            if fs::is_dir(d) {
+                dirs.push(d);
+            }
+        }
+    }
+    if dirs.len() == 0 {
+        return "";
+    }
+    let args = ["-sk"];
+    for d in dirs {
+        args.push(d);
+    }
+    largest_dirs(ran("du", args).stdout, 5)
+}
+
+/// Percent of memory free from /proc/meminfo text, or -1.
+fn meminfo_free(text: str) -> int {
+    let total = 0;
+    let avail = -1;
+    for line in text.split("\n") {
+        if line.starts_with("MemTotal:") {
+            total = first_int(line);
+        } else if line.starts_with("MemAvailable:") {
+            avail = first_int(line);
+        }
+    }
+    if total > 0 && avail >= 0 { avail * 100 ~/ total } else { -1 }
+}
+
+/// Percent of memory free from the `memory_pressure` report, or -1.
+fn pressure_free(text: str) -> int {
+    let caps = re"free percentage: *([0-9]+)%".captures_all(text);
+    if caps.len() == 0 { -1 } else { caps[0][1].to_int() ?? -1 }
+}
+
+/// Free memory in percent, or -1 when the probe gives no number.
+fn mem_free(wd: str) -> int {
+    let custom = sys::env("DSA_LOCK_MEMPROBE") ?? "";
+    if custom != "" {
+        return first_int(probe(custom, wd));
+    }
+    if fs::is_file("/proc/meminfo") {
+        return meminfo_free(fs::read("/proc/meminfo") absolve |_| "");
+    }
+    pressure_free(ran("memory_pressure", []).stdout)
+}
+
+/// "name N MB, name N MB" for the first rows of a `ps` report of
+/// `rss comm` lines.
+fn largest_procs(report: str, skip: int, limit: int) -> str {
+    let out: [str] = [];
+    let seen = 0;
+    for line in report.split("\n") {
+        let words = line.trim().split(" ").filter(|w| w != "");
+        if words.len() < 2 || !is_digits(words[0]) {
+            continue;
+        }
+        seen += 1;
+        if seen <= skip || out.len() >= limit {
+            continue;
+        }
+        let name: [str] = [];
+        for i in words.len() {
+            if i > 0 {
+                name.push(words[i]);
+            }
+        }
+        out.push(f"{base_of(name.join(" "))} {(words[0].to_int() ?? 0) ~/ 1024} MB");
+    }
+    out.join(", ")
+}
+
+/// The three largest resident processes. On Linux the bash tool dropped the
+/// first row of the sorted report; this keeps its output.
+fn top_mem() -> str {
+    if fs::is_file("/proc/meminfo") {
+        return largest_procs(ran("ps", ["-eo", "rss=,comm=", "--sort=-rss"]).stdout, 1, 3);
+    }
+    largest_procs(ran("ps", ["-axm", "-o", "rss=,comm="]).stdout, 0, 3)
+}
+
+/// How a wait ended: "" for the full time, or the name of a signal that
+/// this process trapped.
+fn nap(ms: int) -> str {
+    for ev in process::poll_events([], ms) {
+        match ev {
+            ProcEvent::Signal { name = n } => { return n; },
+            _ => {},
+        }
+    }
+    ""
+}
+
+/// The disk gate. Returns 0 to go on and 75 to refuse.
+fn disk_gate(try_mode: bool, wd: str, cmd: str, tools_dir: str) -> int {
+    let need = count_or(sys::env("DSA_LOCK_DISKFREE_GB") ?? "", 20);
+    if need == 0 {
+        return 0;
+    }
+    let have = disk_free_gb(wd);
+    if have < 0 || have >= need {
+        return 0;
+    }
+    if try_mode {
+        sys::eprint(f"build-lock: --try: {have} GB free on the disk, need {need} GB; not starting ({cmd})");
+        return 75;
+    }
+    sys::eprint(f"build-lock: {have} GB free on the disk, need {need} GB (DSA_LOCK_DISKFREE_GB) before ({cmd}): pruning cargo caches");
+    match sys::env("DSA_LOCK_DISKPRUNE") {
+        null => {
+            // The prune is Lina; its launcher sets the repo root and turns
+            // the disk gate off for the prune's own build-lock calls.
+            let r = process::output(tools_dir + "/disk-pressure-prune.sh", [], null, SpawnOpts::new().env(inside_env(wd))) absolve |why| process::Output { code = 127, stdout = "", stderr = f"{why}" };
+            for line in (r.stdout + r.stderr).split("\n") {
+                if line != "" {
+                    sys::eprint("  " + line);
+                }
+            }
+        },
+        custom => {
+            let r = process::output("sh", ["-c", custom!], null, SpawnOpts::new().env(inside_env(wd))) absolve |why| process::Output { code = 127, stdout = "", stderr = f"{why}" };
+            let said = (r.stdout + r.stderr).trim();
+            if said != "" {
+                sys::eprint(said);
+            }
+        },
+    }
+    have = disk_free_gb(wd);
+    if have >= 0 && have < need {
+        sys::eprint(f"build-lock: still {have} GB free after the prune; did not start ({cmd}). Largest target dirs: {top_targets(tools_dir)}. Delete the target dir of a finished lane, then run it again (or set DSA_LOCK_DISKFREE_GB lower; 0 turns the gate off).");
+        return 75;
+    }
+    sys::eprint(f"build-lock: {have} GB free; starting ({cmd})");
+    0
+}
+
+/// The count of polls before the memory gate gives up, and the count of
+/// polls between two status lines.
+fn gate_polls(maxwait_ms: int, poll_ms: int, beat_ms: int) -> (int, int) {
+    let p = if poll_ms <= 0 { 5000 } else { poll_ms };
+    let polls = maxwait_ms ~/ p;
+    if polls * p < maxwait_ms { polls += 1; }
+    let per_beat = beat_ms ~/ p;
+    if per_beat * p < beat_ms { per_beat += 1; }
+    if per_beat < 1 { per_beat = 1; }
+    (polls, per_beat)
+}
+
+/// The memory gate. Returns 0 to start the job, 75 to refuse, and 128 + n
+/// when signal n stopped the wait.
+fn memory_gate(p: Paths, try_mode: bool, wd: str, cmd: str) -> int {
+    let need = count_or(sys::env("DSA_LOCK_MEMFREE") ?? "", 30);
+    if need == 0 {
+        return 0;
+    }
+    let have = mem_free(wd);
+    if have < 0 {
+        sys::eprint(f"build-lock: the memory probe gave no number; starting ({cmd}) without the memory gate");
+        return 0;
+    }
+    if have >= need {
+        return 0;
+    }
+    if try_mode {
+        sys::eprint(f"build-lock: --try: {have}% memory free, need {need}%; not starting ({cmd}). Largest: {top_mem()}");
+        return 75;
+    }
+    let maxwait = seconds_or(sys::env("DSA_LOCK_MEMWAIT") ?? "", "600");
+    let poll_ms = to_ms(seconds_or(sys::env("DSA_LOCK_MEMPOLL") ?? "", "5"));
+    let beat_ms = to_ms(seconds_or(sys::env("DSA_LOCK_BEAT") ?? "", "60"));
+    let (polls, per_beat) = gate_polls(to_ms(maxwait), poll_ms, beat_ms);
+    // A waiter on the lock sees that the holder waits for memory.
+    let f = meta_fields(fs::read(p.meta) absolve |_| "");
+    if f.len() >= 3 && is_digits(f[0]) && is_digits(f[1]) {
+        let _w = write_meta(p, f[0].to_int() ?? 0, f[1].to_int() ?? 0, f[2], f"waiting for {need}% free memory before: {cmd}");
+    }
+    sys::eprint(f"build-lock: waiting for memory: {have}% free, need {need}% (DSA_LOCK_MEMFREE) before ({cmd}). Largest: {top_mem()}");
+    let n = 0;
+    while n < polls {
+        let sig = nap(if poll_ms <= 0 { 5000 } else { poll_ms });
+        if sig != "" {
+            return 128 + signal_number(sig);
+        }
+        n += 1;
+        have = mem_free(wd);
+        if have < 0 {
+            return 0;
+        }
+        if have >= need {
+            sys::eprint(f"build-lock: {have}% memory free; starting ({cmd})");
+            return 0;
+        }
+        if n mod per_beat == 0 {
+            sys::eprint(f"build-lock: still waiting for memory: {have}% free, need {need}% before ({cmd}). Largest: {top_mem()}");
+        }
+    }
+    sys::eprint(f"build-lock: gave up after {maxwait}s: {have}% memory free, need {need}%; did not start ({cmd}). Largest: {top_mem()}. Free memory and run it again, or set DSA_LOCK_MEMFREE lower (0 turns the gate off).");
+    75
+}
+
+// ---------------------------------------------------------------- the job
+
+/// The number of a signal from its name, for an exit code of 128 + n.
+fn signal_number(name: str) -> int {
+    let linux = sys::os() == "linux";
+    let known = [
+        ("SIGHUP", 1), ("SIGINT", 2), ("SIGQUIT", 3), ("SIGABRT", 6), ("SIGKILL", 9),
+        ("SIGSEGV", 11), ("SIGPIPE", 13), ("SIGALRM", 14), ("SIGTERM", 15),
+        ("SIGUSR1", if linux { 10 } else { 30 }), ("SIGUSR2", if linux { 12 } else { 31 }),
+    ];
+    for (n, v) in known {
+        if n == name {
+            return v;
+        }
+    }
+    (name.strip_prefix("SIG") ?? "").to_int() ?? 1
+}
+
+/// The `lina` program for the watcher: the one that the shell file found, or
+/// else the launcher beside it.
+fn lina_program(tools_dir: str) -> str {
+    let named = sys::env("DSA_LOCK_LINA") ?? "";
+    if named != "" { named } else { tools_dir + "/lina" }
+}
+
+/// Everything the holder must undo when it leaves.
+struct Held {
+    p: Paths,
+    ticket: str,
+    marker: str,
+    lock: FileLock,
+    wrote_meta: bool,
+}
+
+/// Undo the holder's state and exit. The lock goes before the ticket: the
+/// next ticket then finds the lock free.
+fn leave(h: Held, rc: int) {
+    if h.wrote_meta {
+        drop_file(h.p.meta);
+    }
+    if h.marker != "" {
+        drop_file(h.marker);
+    }
+    if h.lock.id >= 0 {
+        h.lock.unlock();
+    }
+    release_ticket(h.p, h.ticket);
+    sys::exit(rc);
+}
+
+/// Wait for a child. A signal to this process goes to the child's group as
+/// TERM when `group` is true, and to the child when it is not. `limit_ms`
+/// is the hold limit, or 0 for none; `tick_ms` is the time between two
+/// checks. Returns the exit code, or 124 after the limit.
+fn wait_job(job: Child, group: bool, limit_ms: int, tick_ms: int, grace_ms: int, hold_text: str, cmd: str) -> int {
+    let target = if group { 0 - job.pid() } else { job.pid() };
+    let started = time::now_ms();
+    let expired = false;
+    let killed = false;
+    let kill_at = 0;
+    let done = false;
+    let rc = 0;
+    while !done {
+        let wait_ms = tick_ms;
+        if limit_ms > 0 && !expired {
+            let left = started + limit_ms - time::now_ms();
+            if left < wait_ms { wait_ms = left; }
+        } else if expired && !killed {
+            let left = kill_at - time::now_ms();
+            if left < wait_ms { wait_ms = left; }
+        }
+        if wait_ms < 5 { wait_ms = 5; }
+        for ev in process::poll_events([job], wait_ms) {
+            match ev {
+                ProcEvent::Exited { id = _, code = c, signal = s } => {
+                    done = true;
+                    rc = match c {
+                        null => 128 + signal_number(s ?? "SIGTERM"),
+                        n => n!,
+                    };
+                },
+                ProcEvent::Signal { name = _ } => {
+                    let _k = process::kill_pid(target, "SIGTERM") absolve |_| false;
+                },
+                _ => {},
+            }
+        }
+        let now = time::now_ms();
+        if done {
+            // The job ended.
+        } else if limit_ms > 0 && !expired && now >= started + limit_ms {
+            expired = true;
+            kill_at = now + grace_ms;
+            sys::eprint(f"build-lock: stopped ({cmd}) after {hold_text}s: a job holds the lock for at most {hold_text}s. Split it into shorter jobs.");
+            let _k = process::kill_pid(target, "SIGTERM") absolve |_| false;
+        } else if expired && !killed && now >= kill_at {
+            killed = true;
+            let _k = process::kill_pid(target, "SIGKILL") absolve |_| false;
+        }
+    }
+    if expired { 124 } else { rc }
+}
+
+/// Run the job with the lock held. Returns the exit code.
+fn run_held(h: Held, cmd_args: [str], try_mode: bool, hold: Hold, wd: str, started: int, tools_dir: str) -> int {
+    let p = h.p;
+    let cmd = cmd_args.join(" ");
+    let me = sys::pid();
+    let _m = put_file(h.marker, "") absolve |_| false;
+    h.wrote_meta = write_meta(p, me, now_s(), wd, cmd);
+
+    let gate = disk_gate(try_mode, wd, cmd, tools_dir);
+    if gate == 0 {
+        gate = memory_gate(p, try_mode, wd, cmd);
+    }
+    if gate != 0 {
+        return gate;
+    }
+    // The hold starts when the job starts. The time for the lock or for
+    // memory is not a hold.
+    h.wrote_meta = write_meta(p, me, now_s(), wd, cmd);
+
+    let env: {str} = dict::new();
+    env["DSA_LOCK_INSIDE"] = "1";
+    env["DSA_LOCK_HELD_PATH"] = p.lock;
+    env["DSA_LOCK_HOLD"] = hold.text;
+    env["DSA_LOCK_TICK"] = hold.tick;
+    env["DSA_LOCK_TICKS"] = f"{hold.ticks}";
+    env["DSA_LOCK_META"] = p.meta;
+    env["DSA_LOCK_HELD_FILE"] = h.marker;
+    env["DSA_LOCK_WD"] = wd;
+    env["DSA_LOCK_START"] = f"{started}";
+    env["DSA_LOCK_SELF"] = tools_dir + "/build-lock";
+    env["DSA_LOCK_TRY"] = if try_mode { "1" } else { "0" };
+
+    let rest: [str] = [];
+    for i in cmd_args.len() {
+        if i > 0 {
+            rest.push(cmd_args[i]);
+        }
+    }
+    let why_not = "";
+    let job = process::spawn(cmd_args[0], rest, SpawnOpts::new().env(env).detached(true).stdin("inherit").stdout("inherit").stderr("inherit")) absolve |why| {
+        why_not = f"{why}";
+        Child { id = -1 }
+    };
+    if job.id < 0 {
+        sys::eprint(f"build-lock: cannot start ({cmd}): {why_not}");
+        return 127;
+    }
+    // The watcher stops the job if this process dies with the job alive.
+    // It has its own session and no terminal, so it keeps no pipe open.
+    let dog = process::spawn(lina_program(tools_dir), ["run", sys::file(), "--", "--watchdog", f"{me}", f"{job.pid()}", f"{hold.tick_ms}", p.lock],
+        SpawnOpts::new().detached(true).stdin("ignore").stdout("ignore").stderr("ignore")) absolve |_| Child { id = -1 };
+
+    let grace_ms = to_ms(seconds_or(sys::env("DSA_LOCK_GRACE") ?? "", "10"));
+    let rc = wait_job(job, true, hold.ticks * hold.tick_ms, hold.tick_ms, grace_ms, hold.text, cmd);
+    if dog.id >= 0 {
+        dog.kill("SIGTERM") absolve |_gone| {};
+    }
+    rc
+}
+
+/// The watcher: `--watchdog <holder pid> <job pid> <tick ms> <lock path>`.
+/// When the holder is gone, it sends TERM to the job's group and ends. The
+/// holder stops the watcher when the job ends.
+fn watchdog(args: [str]) {
+    if args.len() < 4 {
+        sys::exit(2);
+    }
+    let holder = args[1].to_int() ?? -1;
+    let job = args[2].to_int() ?? -1;
+    let tick_ms = args[3].to_int() ?? 1000;
+    if holder <= 0 || job <= 1 {
+        sys::exit(2);
+    }
+    while process::pid_alive(holder) {
+        if !process::pid_alive(job) {
+            sys::exit(0);
+        }
+        time::sleep_ms(if tick_ms < 5 { 5 } else { tick_ms });
+    }
+    let _k = process::kill_pid(0 - job, "SIGTERM") absolve |_| false;
+    sys::exit(0);
+}
+
+/// Run a command with no lock: the caller is inside a held lock.
+fn run_inside(cmd_args: [str]) -> int {
+    let rest: [str] = [];
+    for i in cmd_args.len() {
+        if i > 0 {
+            rest.push(cmd_args[i]);
+        }
+    }
+    let why_not = "";
+    let job = process::spawn(cmd_args[0], rest, SpawnOpts::new().stdin("inherit").stdout("inherit").stderr("inherit")) absolve |why| {
+        why_not = f"{why}";
+        Child { id = -1 }
+    };
+    if job.id < 0 {
+        sys::eprint(f"build-lock: cannot start ({cmd_args.join(" ")}): {why_not}");
+        return 127;
+    }
+    wait_job(job, false, 0, 1000, 0, "", "")
+}
+
+fn usage() {
+    sys::eprint("usage: build-lock [--status|--try] <cmd...>");
+    sys::exit(2);
+}
+
+// ---------------------------------------------------------------- checks
+//
+// These run with `tools/lina run tools/lib/build-lock.lina -- --self-test`.
+// tools/lib/build-lock.test.lina holds the tests that use files and
+// processes.
+
+check is_seconds("300") && is_seconds("0.05") && is_seconds(".5") && is_seconds("5.")
+check !is_seconds("") && !is_seconds(".") && !is_seconds("1.2.3") && !is_seconds("5s") && !is_seconds("-1")
+check to_ms("300") == 300000 && to_ms("0.05") == 50 && to_ms(".5") == 500 && to_ms("5.") == 5000 && to_ms("0.1234") == 123
+check plain_seconds("0.15") == "0.15" && plain_seconds("0.50") == "0.5" && plain_seconds("60.0") == "60" && plain_seconds(".5") == "0.5"
+check count_or("", 20) == 20 && count_or("0", 20) == 0 && count_or("x7", 30) == 30 && count_or("45", 30) == 45
+check seconds_or("abc", "1") == "1" && seconds_or("0.02", "1") == "0.02"
+
+// The limit: the ceiling by default, a shorter DSA_LOCK_TIMEOUT wins, a longer one is cut.
+check hold_for(300, "", "").text == "300" && hold_for(300, "", "").ticks == 300 && hold_for(300, "", "").tick_ms == 1000
+check hold_for(1200, "", "").text == "1200"
+check hold_for(300, "9999", "").text == "300"
+check hold_for(1200, "60", "").text == "60" && hold_for(1200, "60", "").ticks == 60
+check hold_for(300, "0", "").text == "1"
+check hold_for(300, "junk", "").text == "300" && hold_for(300, "1.2.3", "").text == "300"
+check hold_for(300, "0.15", "0.05").text == "0.15" && hold_for(300, "0.15", "0.05").ticks == 3
+check hold_for(300, "0.5", "0.05").ticks == 10
+check hold_for(300, "0.01", "0.05").text == "0.05" && hold_for(300, "0.01", "0.05").ticks == 1
+check hold_for(300, "9999.5", "").text == "300" && hold_for(300, "9999.5", "").ticks == 300
+check hold_for(300, "0.12", "0.05").ticks == 3
+check hold_for(300, "2", "0").tick_ms == 1000 && hold_for(300, "2", "bad").tick == "1"
+
+// Compile-only jobs.
+check is_build(["cargo", "build"]) && is_build(["cargo", "check", "-p", "x"]) && is_build(["cargo", "install", "y"])
+check is_build(["cargo", "clean"]) && is_build(["cargo", "sweep", "--time", "7"])
+check is_build(["wasm-pack", "build", "--release"]) && is_build(["/x/wasm-bindgen", "--target", "web"]) && is_build(["wasm-opt", "-O"])
+check is_build(["npm run wasm:fast"]) && is_build(["npm", "run", "wasm"]) && is_build(["npm run build:lit"]) && is_build(["npm run wasm:all:release"])
+check is_build(["../../tools/memex pkg-build nu dev"]) && is_build(["tools/memex", "pkg-build", "py", "dev"])
+check is_build(["sh scripts/wasm.sh"]) && is_build(["sh", "scripts/wasm-mls.sh", "release"]) && is_build(["./scripts/wasm-strip.sh"])
+check is_build(["sh scripts/build_cppwasm.sh"]) && is_build(["bash host/web/scripts/wasm-release.sh"])
+check is_build(["tools/memex wasm release"]) && is_build(["../../tools/memex verify wasm-release"])
+check is_build(["tools/memex verify wasm-lite wasm-release"]) && is_build(["tools/memex verify typeset-wasm-release"]) && is_build(["tools/memex", "verify", "devwasm"])
+check is_build(["tools/memex", "spec"]) && is_build(["tools/memex", "spec", "html"]) && is_build(["tools/memex", "spec", "png"]) && is_build(["tools/memex", "verify", "spec-pdf"]) && is_build(["tools/memex", "verify", "typeset-bin"])
+check is_build(["/r/tools/lina", "run", "tools/memex-spec/spec-tool.lina", "--", "build"]) && is_build(["/r/tools/lina", "run", "tools/memex-spec/spec-tool.lina", "--", "html"])
+check !is_build(["tools/memex", "spec", "check"]) && !is_build(["tools/memex", "spec", "trace"]) && !is_build(["tools/memex", "spec", "rule", "model.page"]) && !is_build(["/r/tools/lina", "run", "tools/memex-spec/spec-tool.lina", "--", "test"])
+check is_build(["/r/tools/lina", "run", "../../tools/memex-wasm/wasm.lina", "--", "full"])
+check is_build(["tools/lina run tools/memex-wasm/wasm.lina -- mls release"]) && is_build(["../../tools/lina", "run", "../../tools/memex-wasm/wasm.lina", "--", "strip", "pkg/a.wasm"])
+// Tests, runs and checks are not compile-only, also after a build.
+check !is_build(["cargo", "test", "-p", "x"]) && !is_build(["cargo", "bench"]) && !is_build(["cargo", "nextest", "run"]) && !is_build(["cargo", "run"])
+check !is_build(["npm test"]) && !is_build(["npm run wasm:guard"]) && !is_build(["tools/memex wasm guard --dist dist"])
+check !is_build(["tools/memex verify wasm-guard-test"]) && !is_build(["sh scripts/wasm-release.sh && npm test"])
+check !is_build(["npm run wasm && node e2e/a.js"]) && !is_build(["cargo build && cargo test"]) && !is_build(["sh scripts/wasm-data.txt checks.sh"])
+check !is_build(["sleep", "30"]) && !is_build(["true"]) && !is_build(["tools/lina", "run", "tools/memex-wasm/wasm.test.lina"])
+check !is_build(["tools/lina run tools/memex-wasm/wasm.lina -- full && npm test"])
+
+// Tickets.
+check ticket_name(7, 4242, "B", 3) == "00000000000000000007-4242-B-00000000000000000003"
+check parse_ticket("w-00000000000000000007-4242-B-00000000000000000003")!.seq == 7
+check parse_ticket("a-00000000000000000007-4242-S-00000000000000000003")!.state == "a"
+check parse_ticket("w-00000000000000000007-4242-B-00000000000000000003")!.birth == 3 && parse_ticket("w-00000000000000000007-4242-B-00000000000000000003")!.pid == 4242
+check parse_ticket("w-7-4242-X-3") == null && parse_ticket("x-7-4242-B-3") == null && parse_ticket("w-7-pid-B-3") == null
+check parse_ticket(".seq") == null && parse_ticket("w-7-4242-B") == null && parse_ticket("w-7-4242-B-3-9") == null
+
+// The scheduler. Arguments: has_s, s_birth, has_b, b_birth, shortnow, compilebase, cap, agecap.
+check choose_class(false, 0, false, 0, 0, 0, 2, 4) == ""
+check choose_class(true, 0, false, 0, 9, 0, 2, 4) == "S"
+check choose_class(false, 0, true, 0, 9, 0, 2, 4) == "B"
+// A short job passes a compile until two in a row have passed.
+check choose_class(true, 0, true, 0, 0, 0, 2, 4) == "S"
+check choose_class(true, 0, true, 0, 1, 0, 2, 4) == "S"
+check choose_class(true, 0, true, 0, 2, 0, 2, 4) == "B"
+// After a compile choice the base moves and short jobs pass again.
+check choose_class(true, 0, true, 0, 2, 2, 2, 4) == "S"
+// A counter file that went back does not make the count negative.
+check choose_class(true, 0, true, 0, 1, 5, 2, 4) == "S"
+// An aged compile stops a short job that arrived after the aging point.
+check choose_class(true, 4, true, 0, 4, 4, 2, 4) == "B"
+// A short job that was there before the aging point can still pass.
+check choose_class(true, 3, true, 0, 4, 4, 2, 4) == "S"
+check choose_class(true, 9, true, 6, 9, 9, 2, 4) == "S"
+
+// The holder record and the reports.
+check meta_fields("12|1700000000|/w/lane|sh -c a|b\n") == ["12", "1700000000", "/w/lane", "sh -c a|b"]
+check meta_fields("").len() == 1 && meta_fields("12|x").len() == 2
+check first_int("System-wide memory free percentage: 12%") == 12 && first_int("none") == -1 && first_int("50\n") == 50
+check pressure_free("The system has 1 pages\nSystem-wide memory free percentage: 45%\n") == 45 && pressure_free("no") == -1
+check meminfo_free("MemTotal:       16000000 kB\nMemFree: 1 kB\nMemAvailable:    4000000 kB\n") == 25 && meminfo_free("x") == -1
+check df_free_gb("Filesystem 1024-blocks Used Available Capacity\n/dev/disk1 976000000 800000000 52428800 94% /\n") == 50
+check df_free_gb("") == -1 && df_free_gb("Filesystem\n/dev/disk1 x y z") == -1
+check largest_dirs("1048576\t/w/a/host/target\n5242880\t/w/b/host/target\n2097152\t/w/c/lina/target\n", 2) == "/w/b/host/target 5 GB, /w/c/lina/target 2 GB"
+check largest_dirs("", 5) == ""
+check largest_procs(" 2048 /Applications/X.app/Contents/MacOS/X\n 1024 rustc\n  512 node\n  100 sh\n", 0, 3) == "X 2 MB, rustc 1 MB, node 0 MB"
+check largest_procs(" 2048 a\n 1024 b\n  512 c\n  100 d\n", 1, 3) == "b 1 MB, c 0 MB, d 0 MB"
+check gate_polls(600000, 5000, 60000) == (120, 12)
+check gate_polls(100, 50, 100) == (2, 2)
+check gate_polls(100, 0, 100) == (1, 1)
+check signal_number("SIGTERM") == 15 && signal_number("SIGKILL") == 9 && signal_number("SIG24") == 24
+check base_of("/tmp/x/lock") == "lock" && dir_of("/tmp/x/lock") == "/tmp/x" && dir_of("lock") == "." && dir_of("/lock") == "/"
+check paths_for("/tmp/l").meta == "/tmp/l.holder" && paths_for("/tmp/l").qbase == "/tmp/l.queue/.compilebase"
+
+// ---------------------------------------------------------------- main
+
+fn main() @scans {
+    let args = sys::args();
+    if args.len() == 0 {
+        usage();
+    }
+    if args[0] == "--self-test" {
+        return;
+    }
+    if args[0] == "--watchdog" {
+        watchdog(args);
+    }
+    let p = paths_for(sys::env("DSA_BUILD_LOCK") ?? "/tmp/dsa-build.lock");
+    if args[0] == "--status" {
+        sweep_stale(p);
+        if !sweep_legacy(p) {
+            sys::exit(1);
+        }
+        let line = holder_line(p);
+        print(if line == "" { "free" } else { line });
+        sys::exit(0);
+    }
+    let try_mode = args[0] == "--try";
+    let skip = if try_mode || args[0] == "--" { 1 } else { 0 };
+    if skip == 0 && args[0].starts_with("-") {
+        sys::eprint(f"build-lock: unknown flag {args[0]}");
+        sys::exit(2);
+    }
+    let cmd_args: [str] = [];
+    for i in args.len() {
+        if i >= skip {
+            cmd_args.push(args[i]);
+        }
+    }
+    if cmd_args.len() == 0 {
+        usage();
+    }
+    sys::trap_signals(["SIGINT", "SIGTERM", "SIGHUP"]) absolve |_why| {};
+
+    // Re-entry: an ancestor holds the same lock path for the whole subtree.
+    let held_path = sys::env("DSA_LOCK_HELD_PATH") ?? "";
+    if (sys::env("DSA_LOCK_INSIDE") ?? "") == "1" && (held_path == "" || held_path == p.lock) {
+        sys::exit(run_inside(cmd_args));
+    }
+
+    let class = if is_build(cmd_args) { "B" } else { "S" };
+    let hold = hold_for(if class == "B" { BUILD_HOLD } else { SHORT_HOLD }, sys::env("DSA_LOCK_TIMEOUT") ?? "", sys::env("DSA_LOCK_TICK") ?? "");
+    // Path::here() is this file's directory, tools/lib.
+    let tools_dir = dir_of(fs::realpath(f"{Path::here()}") absolve |_| f"{Path::here()}");
+    let wd = fs::realpath(".") absolve |_| ".";
+    let started = now_s();
+
+    sweep_stale(p);
+    if !sweep_legacy(p) {
+        sys::exit(1);
+    }
+
+    let me = sys::pid();
+    let h = Held { p, ticket = "", marker = f"{p.lock}.held.{me}", lock = FileLock { id = -1 }, wrote_meta = false };
+    let beat_ms = to_ms(seconds_or(sys::env("DSA_LOCK_BEAT") ?? "", "60"));
+    let poll_ms = to_ms(seconds_or(sys::env("DSA_LOCK_QUEUE_POLL") ?? "", "1"));
+    let cap = count_or(sys::env("DSA_LOCK_COMPILE_BYPASS") ?? "", 2);
+    let agecap = count_or(sys::env("DSA_LOCK_COMPILE_AGE") ?? "", 4);
+    let next_beat = time::now_ms() + beat_ms;
+
+    // The ticket comes first. Its owner keeps it for the wait and for the
+    // hold; its removal lets the scheduler pick the next job with every job
+    // that came in the meantime in view.
+    h.ticket = enqueue(p, class, me);
+    if h.ticket == "" {
+        sys::eprint("build-lock: could not enter the ticket queue; job not started");
+        leave(h, 70);
+    }
+    loop {
+        let state = select(p, h.ticket, cap, agecap);
+        if state == "active" {
+            break;
+        }
+        if state != "wait" {
+            sys::eprint("build-lock: ticket scheduler failed; job not started");
+            leave(h, 70);
+        }
+        if try_mode {
+            leave(h, 75);
+        }
+        let sig = nap(if poll_ms < 1 { 1 } else { poll_ms });
+        if sig != "" {
+            leave(h, 128 + signal_number(sig));
+        }
+        if time::now_ms() >= next_beat {
+            let who = holder_line(p);
+            sys::eprint("build-lock: still waiting — " + (if who == "" { "holder unknown" } else { who }));
+            next_beat = time::now_ms() + beat_ms;
+        }
+    }
+
+    // The active ticket is the only one that waits here, so the lock is
+    // free in the normal case. A holder with no ticket (a `--try`, or the
+    // plain lock of a checkout with no lina yet) can still have it.
+    loop {
+        match fs::try_lock_exclusive(p.lock) {
+            null => {},
+            l => {
+                h.lock = l!;
+                break;
+            },
+        }
+        if try_mode {
+            leave(h, 75);
+        }
+        let sig = nap(if poll_ms < 20 { poll_ms } else { 20 });
+        if sig != "" {
+            leave(h, 128 + signal_number(sig));
+        }
+        if time::now_ms() >= next_beat {
+            let who = holder_line(p);
+            sys::eprint("build-lock: still waiting — " + (if who == "" { "holder unknown" } else { who }));
+            next_beat = time::now_ms() + beat_ms;
+        }
+    }
+
+    leave(h, run_held(h, cmd_args, try_mode, hold, wd, started, tools_dir));
+}
+
+main();

@@ -15,27 +15,27 @@
 #outline(title: [Contents], depth: 2)
 
 // Chapters are authored as native Memex `.memex` pages under `chapters/*.memex`
-// and extracted to `build/generated-chapters/*.typ` by `tools/memex spec`
-// (`tools/memex-spec/spec-tool.lina`).
-#include "build/generated-chapters/00-vocabulary.typ"
-#include "build/generated-chapters/01-model.typ"
-#include "build/generated-chapters/02-pages.typ"
-#include "build/generated-chapters/03-sync.typ"
-#include "build/generated-chapters/04-lina.typ"
-#include "build/generated-chapters/05-companions.typ"
-#include "build/generated-chapters/06-world.typ"
-#include "build/generated-chapters/07-app.typ"
-#include "build/generated-chapters/08-spot.typ"
-#include "build/generated-chapters/09-security.typ"
-#include "build/generated-chapters/10-capabilities.typ"
-#include "build/generated-chapters/11-remotes.typ"
-#include "build/generated-chapters/12-outside.typ"
-#include "build/generated-chapters/13-geography.typ"
-#include "build/generated-chapters/14-offline.typ"
-#include "build/generated-chapters/15-durable.typ"
-#include "build/generated-chapters/16-spacetime.typ"
-#include "build/generated-chapters/17-switchboard.typ"
-#include "build/generated-chapters/18-grades.typ"
+// and included in place. The typesetter (`memex-typeset`, `host/typeset`) reads each
+// page in memory as its Typst prose and blanks the cards (`tools/memex spec`).
+#include "chapters/00-vocabulary.memex"
+#include "chapters/01-model.memex"
+#include "chapters/02-pages.memex"
+#include "chapters/03-sync.memex"
+#include "chapters/04-lina.memex"
+#include "chapters/05-companions.memex"
+#include "chapters/06-world.memex"
+#include "chapters/07-app.memex"
+#include "chapters/08-spot.memex"
+#include "chapters/09-security.memex"
+#include "chapters/10-capabilities.memex"
+#include "chapters/11-remotes.memex"
+#include "chapters/12-outside.memex"
+#include "chapters/13-geography.memex"
+#include "chapters/14-offline.memex"
+#include "chapters/15-durable.memex"
+#include "chapters/16-spacetime.memex"
+#include "chapters/17-switchboard.memex"
+#include "chapters/18-grades.memex"
 
 #chapter("back", 0)
 #heading(level: 1, numbering: none)[Level map]
