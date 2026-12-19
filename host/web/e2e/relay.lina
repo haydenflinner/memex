@@ -3,11 +3,13 @@
 ///
 /// Subcommands:
 ///   relay  [--bind 127.0.0.1] [--advertise localhost] [--port N] [--config-file F]
+///          [--owner-pid PID]
 ///   keeper --relay URL [--name keeper] [--timeout 30000] [--dir DIR] [--webrtc]
-///          [--advertise-relay URL] [--no-devnet] [--http ADDR] [--extra ARG]...
+///          [--advertise-relay URL] [--no-devnet] [--http ADDR] [--owner-pid PID] [--extra ARG]...
 ///
 /// Prints one `READY <json>` line on stdout once listening/linked, then
-/// streams child stdout/stderr lines until `SIGINT`/`SIGTERM` or child exit.
+/// streams child stdout/stderr lines until `SIGINT`/`SIGTERM`, owning caller
+/// exit, max lifetime (`LIT_REAPER_MAX_LIFE_S`, default 3600 s), or child exit.
 
 use std::Path;
 use std::net;
@@ -23,25 +25,59 @@ use std::time;
 use "../../../tools/lib/cli" as cli;
 
 fn resolve_mimas_bin(root: Path) -> str {
+    let env_bin = sys::env("LINA_BIN") ?? "";
+    if env_bin != "" { return env_bin; }
+    let lina = root / "tools" / "lina";
+    if lina.is_file() { return lina.to_string(); }
     let shim = root / "tools" / "mimas";
     if shim.is_file() { return shim.to_string(); }
     let p1 = root / "host" / "target" / "debug" / "mimas";
     if p1.is_file() { return p1.to_string(); }
     let p2 = root / "mimas" / "target" / "debug" / "mimas";
     if p2.is_file() { return p2.to_string(); }
-    "mimas"
+    "lina"
+}
+
+fn probe_ppid_posix() -> int {
+    if sys::os() == "windows" { return 0; }
+    let out = process::output("ps", ["-o", "ppid=", "-p", f"{sys::pid()}"], null, null)
+        absolve |_| process::Output { code = 1, stdout = "", stderr = "" };
+    if out.code != 0 { return 0; }
+    let ppid = out.stdout.trim().to_int() ?? 0;
+    if ppid > 1 { ppid } else { 0 }
+}
+
+fn resolve_caller_pid(arg_pid: int) -> int {
+    if arg_pid > 1 { return arg_pid; }
+    let env_pid = (sys::env("LIT_OWNER_PID") ?? "").trim().to_int() ?? 0;
+    if env_pid > 1 { return env_pid; }
+    probe_ppid_posix()
+}
+
+fn resolve_max_life_ms() -> int {
+    let raw = (sys::env("LIT_REAPER_MAX_LIFE_S") ?? "").trim().to_int() ?? 0;
+    let secs = if raw > 0 { raw } else { 3600 };
+    secs * 1000
+}
+
+fn caller_gone(caller_pid: int) -> bool {
+    caller_pid > 1 && !process::pid_alive(caller_pid)
 }
 
 fn spawn_owner_reaper(e2e_dir: Path, root: Path, target_pid: int) -> Child? {
-    if target_pid <= 0 { return null; }
+    let my_pid = sys::pid();
+    if my_pid <= 0 || target_pid <= 0 { return null; }
     let mimas_bin = resolve_mimas_bin(root);
     let reaper = (e2e_dir / "owner-reaper.lina").to_string();
+    let env: {str: str} = dict::new();
+    env["LIT_OWNER_PID"] = f"{my_pid}";
     let opts = SpawnOpts::new()
         .detached(true)
         .stdin("ignore")
         .stdout("ignore")
-        .stderr("ignore");
-    let ch = process::spawn(mimas_bin, ["run", reaper, "--", f"{sys::pid()}", f"{target_pid}", "0"], opts) absolve |_| Child { id = -1 };
+        .stderr("ignore")
+        .env(env);
+    let ch = process::spawn(mimas_bin, ["run", reaper, "--", f"{my_pid}", f"{target_pid}", "0"], opts) absolve |_| Child { id = -1 };
     if ch.id < 0 { null } else { ch }
 }
 
@@ -49,6 +85,24 @@ fn stop_opt(c: Child?) {
     match c {
         null => {},
         ch => { ch!.kill("SIGKILL") absolve |_| {}; }
+    }
+}
+
+fn shutdown_child(reaper: Child?, proc: Child, dir: Path?, remove_dir: bool) @scans {
+    proc.kill("SIGTERM") absolve |_| {};
+    let deadline = time::now_ms() + 1000;
+    while proc.try_wait() == null && time::now_ms() < deadline {
+        time::sleep_ms(50);
+    }
+    if proc.try_wait() == null {
+        proc.kill("SIGKILL") absolve |_| {};
+    }
+    stop_opt(reaper);
+    if remove_dir {
+        match dir {
+            null => {},
+            d => { d!.remove() absolve |_| {}; }
+        }
     }
 }
 
@@ -71,11 +125,14 @@ fn run_relay(e2e_dir: Path, root: Path, args: [str]) {
         cli::opt("advertise", "", "localhost", "Host name to advertise"),
         cli::int_opt("port", "", 0, "Port (0 picks one)"),
         cli::opt("config-file", "", "", "iroh-relay config file"),
+        cli::int_opt("owner-pid", "", 0, "Owning caller PID to watch"),
     ]), args);
     let bind = cl.str("bind");
     let advertise = cl.str("advertise");
     let asked_port = cl.int("port");
     let config_file = cl.str("config-file");
+    let caller_pid = resolve_caller_pid(cl.int("owner-pid"));
+    let max_deadline = time::now_ms() + resolve_max_life_ms();
 
     if !relay_bin.exists() {
         sys::eprint("[relay] building iroh-relay (first run takes a while)…");
@@ -111,6 +168,10 @@ fn run_relay(e2e_dir: Path, root: Path, args: [str]) {
 
     let t0 = time::now_ms();
     while !net::tcp_reachable("127.0.0.1", port, 200) {
+        if caller_gone(caller_pid) || time::now_ms() >= max_deadline {
+            shutdown_child(reaper, proc, tmp_dir, true);
+            sys::exit(0);
+        }
         let exited = proc.try_wait();
         if exited != null {
             stop_opt(reaper);
@@ -119,9 +180,7 @@ fn run_relay(e2e_dir: Path, root: Path, args: [str]) {
             sys::exit(1);
         }
         if time::now_ms() - t0 > 60000 {
-            stop_opt(reaper);
-            proc.kill("SIGKILL") absolve |_| {};
-            tmp_dir.remove() absolve |_| {};
+            shutdown_child(reaper, proc, tmp_dir, true);
             sys::eprint(f"iroh-relay never listened on :{port}");
             sys::exit(1);
         }
@@ -136,6 +195,10 @@ fn run_relay(e2e_dir: Path, root: Path, args: [str]) {
     print("READY " + (parse::to_json(Value::Object(d))!));
 
     while true {
+        if caller_gone(caller_pid) || time::now_ms() >= max_deadline {
+            shutdown_child(reaper, proc, tmp_dir, true);
+            sys::exit(0);
+        }
         for ev in process::poll_events([proc], 250) {
             match ev {
                 ProcEvent::Stdout { id: _, line } => { print(line); }
@@ -146,9 +209,7 @@ fn run_relay(e2e_dir: Path, root: Path, args: [str]) {
                     sys::exit(code ?? 0);
                 }
                 ProcEvent::Signal { name: _ } => {
-                    stop_opt(reaper);
-                    proc.kill("SIGKILL") absolve |_| {};
-                    tmp_dir.remove() absolve |_| {};
+                    shutdown_child(reaper, proc, tmp_dir, true);
                     sys::exit(0);
                 }
             }
@@ -172,6 +233,7 @@ fn run_keeper(e2e_dir: Path, root: Path, args: [str]) {
         cli::opt("advertise-relay", "", "", "Relay URL to advertise"),
         cli::flag("no-devnet", "", "Run without --devnet"),
         cli::opt("http", "", "", "HTTP listen address"),
+        cli::int_opt("owner-pid", "", 0, "Owning caller PID to watch"),
         cli::list_opt("extra", "", "Extra keeper argument (repeatable)"),
     ]), args);
     let relay_url = cl.str("relay");
@@ -182,6 +244,8 @@ fn run_keeper(e2e_dir: Path, root: Path, args: [str]) {
     let advertise_relay = cl.str("advertise-relay");
     let devnet = !cl.bool("no-devnet");
     let http_addr = cl.str("http");
+    let caller_pid = resolve_caller_pid(cl.int("owner-pid"));
+    let max_deadline = time::now_ms() + resolve_max_life_ms();
     let extra = cl.list("extra");
 
     if relay_url == "" {
@@ -224,11 +288,13 @@ fn run_keeper(e2e_dir: Path, root: Path, args: [str]) {
     let log_tail: [str] = [];
     let deadline = time::now_ms() + timeout_ms;
     while id == "" || ticket == "" {
+        if caller_gone(caller_pid) || time::now_ms() >= max_deadline {
+            shutdown_child(reaper, proc, dir, !persistent);
+            sys::exit(0);
+        }
         let now = time::now_ms();
         if now >= deadline {
-            stop_opt(reaper);
-            proc.kill("SIGKILL") absolve |_| {};
-            if !persistent { dir.remove() absolve |_| {}; }
+            shutdown_child(reaper, proc, dir, !persistent);
             sys::eprint(f"keeper printed no id in {timeout_ms}ms (killed pid {proc.pid()}):\n{log_tail.join("\n")}");
             sys::exit(1);
         }
@@ -256,9 +322,7 @@ fn run_keeper(e2e_dir: Path, root: Path, args: [str]) {
                     sys::exit(1);
                 }
                 ProcEvent::Signal { name: _ } => {
-                    stop_opt(reaper);
-                    proc.kill("SIGKILL") absolve |_| {};
-                    if !persistent { dir.remove() absolve |_| {}; }
+                    shutdown_child(reaper, proc, dir, !persistent);
                     sys::exit(0);
                 }
             }
@@ -276,6 +340,10 @@ fn run_keeper(e2e_dir: Path, root: Path, args: [str]) {
     }
 
     while true {
+        if caller_gone(caller_pid) || time::now_ms() >= max_deadline {
+            shutdown_child(reaper, proc, dir, !persistent);
+            sys::exit(0);
+        }
         for ev in process::poll_events([proc], 250) {
             match ev {
                 ProcEvent::Stdout { id: _, line } => { print(line); }
@@ -286,9 +354,7 @@ fn run_keeper(e2e_dir: Path, root: Path, args: [str]) {
                     sys::exit(code ?? 0);
                 }
                 ProcEvent::Signal { name: _ } => {
-                    stop_opt(reaper);
-                    proc.kill("SIGKILL") absolve |_| {};
-                    if !persistent { dir.remove() absolve |_| {}; }
+                    shutdown_child(reaper, proc, dir, !persistent);
                     sys::exit(0);
                 }
             }
