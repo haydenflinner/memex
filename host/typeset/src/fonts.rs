@@ -6,6 +6,8 @@
 //! Native builds additionally index system fonts lazily, the same way
 //! typst-kit's `FontSearcher` did.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::cell::Cell;
 use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
@@ -90,6 +92,21 @@ pub fn inject_font(data: Vec<u8>) -> usize {
     faces
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Whether `build` indexes the fonts installed on this machine.
+    static SYSTEM_FONTS: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Turn the system font search on or off for this thread. With it off a
+/// document sees the embedded faces and the injected ones only, so the
+/// output does not depend on the machine (`typst compile
+/// --ignore-system-fonts`). Call it before `Typesetter::new`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_system_fonts(on: bool) {
+    SYSTEM_FONTS.with(|s| s.set(on));
+}
+
 /// The injection generation a `Typesetter` compares against.
 pub(crate) fn generation() -> u64 {
     INJECTED.with(|i| i.borrow().0)
@@ -110,7 +127,9 @@ pub(crate) fn build() -> (FontSet, u64) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        if SYSTEM_FONTS.with(|s| s.get()) {
+            db.load_system_fonts();
+        }
         for f in db.faces() {
             let path = match &f.source {
                 fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => p,

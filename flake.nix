@@ -100,6 +100,13 @@
               pkgs.wasm-bindgen-cli_0_2_127
               pkgs.binaryen
               pkgs.nodejs_26
+              # typst: the spec does not use it (`tools/memex spec` builds
+              # with host/typeset). The print tools still start the typst
+              # program: tools/soundbar.lina, tools/check-soundbar.lina,
+              # tools/paperprint, tools/memex-paperprint, tools/papercontrols,
+              # tools/printbook, tools/fiducial, vannevar/scripts/eject.lina
+              # and host/web/scripts/print-pdf.ts. Remove it when they call
+              # memex-typeset.
               pkgs.typst
               # pdftoppm: the print checks render typst PDFs to PNG.
               pkgs.poppler-utils
