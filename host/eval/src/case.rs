@@ -1,13 +1,14 @@
 //! Word-casing `str` methods, `Case` strategies, and bundled `enum-kit`.
 //!
-//! Installed into every Nina runtime by [`crate::runtime::install`] so every
-//! page gets `to_pascal`, `to_camel`, `to_dash`, `to_kebab`, `to_all_caps`,
-//! `to_screaming_snake`, `enum Case`, and `pact EnumStr` automatically.
+//! Installed into every Memex runtime by [`crate::runtime::install`] so every
+//! page gets `to_pascal`, `to_dash`, `to_kebab`, `to_all_caps`,
+//! `to_screaming_snake`, `enum Case`, and `pact EnumStr` automatically
+//! (`to_snake` and `to_camel` come from `lina-library`).
 //! Pages that want the `enum_str!` derivation macro write `use "enum-kit";`,
 //! which resolves via [`bundled_kit`] in every host when no local override
 //! exists.
 
-use heck::{ToKebabCase, ToLowerCamelCase, ToShoutySnakeCase, ToUpperCamelCase};
+use heck::{ToKebabCase, ToShoutySnakeCase, ToUpperCamelCase};
 use lina::native;
 use lina::vm::api::Api;
 
@@ -33,7 +34,6 @@ pub fn bundled_kit(name: &str) -> Option<&'static str> {
 /// Install the casing `str` methods and the shipped `<enum_str>` source.
 pub(crate) fn install<'gc>(api: &mut Api<'_, 'gc>) {
     api.add_method(to_pascal);
-    api.add_method(to_camel);
     api.add_method(to_dash);
     api.add_method(to_kebab);
     api.add_method(to_all_caps);
@@ -46,13 +46,6 @@ pub(crate) fn install<'gc>(api: &mut Api<'_, 'gc>) {
 /// Returns `s` in `PascalCase` (`"first_name".to_pascal() == "FirstName"`).
 fn to_pascal(s: &str) -> String {
     s.to_upper_camel_case()
-}
-
-#[native]
-#[effects()]
-/// Returns `s` in `camelCase` (`"FirstName".to_camel() == "firstName"`).
-fn to_camel(s: &str) -> String {
-    s.to_lower_camel_case()
 }
 
 #[native]
