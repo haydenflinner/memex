@@ -24,6 +24,7 @@ pub mod host_bridge;
 pub mod llm;
 pub mod quick_panel;
 pub mod url;
+pub mod window_mgmt;
 #[cfg(target_os = "macos")]
 mod project;
 #[cfg(target_os = "macos")]

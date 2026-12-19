@@ -184,6 +184,34 @@ pub fn mac_capabilities() -> Vec<CapDesc> {
             available: true,
         },
         CapDesc {
+            name: "window.list_displays",
+            scope: "window",
+            params_schema: r#"{"displays":"DisplayInfo[]?","keycard":"object"}"#,
+            description: "List connected display frames/work-areas (Keycard cap.window).",
+            available: true,
+        },
+        CapDesc {
+            name: "window.tile_active",
+            scope: "window",
+            params_schema: r#"{"preset":"str","display_id":"str?","gap_px":"f64?","app":"str?","dry_run":"bool?","keycard":"object"}"#,
+            description: "Tile the active or named app window using deterministic presets (Keycard cap.window).",
+            available: true,
+        },
+        CapDesc {
+            name: "window.apply_workspace",
+            scope: "window",
+            params_schema: r#"{"name":"str","gap_px":"f64?","zones":"Zone[]","dry_run":"bool?","keycard":"object"}"#,
+            description: "Position named multi-app windows and Floating Daily Note (win-mac-daily) (Keycard cap.window).",
+            available: true,
+        },
+        CapDesc {
+            name: "window.list_apps",
+            scope: "window",
+            params_schema: r#"{"dry_run":"bool?","keycard":"object"}"#,
+            description: "List running visible app bundle identifiers and names fail-closed (Keycard cap.window).",
+            available: true,
+        },
+        CapDesc {
             name: "panel.quick_summon",
             scope: "panel",
             params_schema: r#"{"shortcut":"Option-Space"}"#,
@@ -590,6 +618,16 @@ impl HostBridge {
                 st.focused = true;
                 Ok(json!({ "ok": true, "focused": true }))
             }
+            "window.list_displays" => Ok(crate::window_mgmt::handle_list_displays(req)),
+            "window.tile_active" => Ok(crate::window_mgmt::handle_tile_active(req)),
+            "window.apply_workspace" => {
+                let mut st = self.state.lock().expect("host bridge lock");
+                Ok(crate::window_mgmt::handle_apply_workspace(
+                    req,
+                    &mut st.quick,
+                ))
+            }
+            "window.list_apps" => Ok(crate::window_mgmt::handle_list_apps(req)),
             "panel.quick_summon" => {
                 let screen = req
                     .get("screen")
@@ -959,6 +997,10 @@ impl HostBridge {
                     | "window.show"
                     | "window.hide"
                     | "window.focus"
+                    | "window.list_displays"
+                    | "window.tile_active"
+                    | "window.apply_workspace"
+                    | "window.list_apps"
                     | "panel.quick_summon"
                     | "panel.quick_hide"
                     | "panel.quick_toggle"
@@ -1081,6 +1123,10 @@ mod tests {
             "window.show",
             "window.hide",
             "window.focus",
+            "window.list_displays",
+            "window.tile_active",
+            "window.apply_workspace",
+            "window.list_apps",
             "panel.quick_summon",
             "panel.quick_hide",
             "panel.quick_toggle",
@@ -1527,5 +1573,65 @@ mod tests {
         assert_eq!(ok_daily["page"], "daily/2026-12-19");
         assert_eq!(ok_daily["line"], "- [ ] [14:30] OCR note");
         assert_eq!(ok_daily["day_entry_count"], 1);
+    }
+
+    // r[verify window.mgmt.native-edge]
+    // r[verify window.mgmt.keycard-gate]
+    #[test]
+    fn window_mgmt_ops_gate_cap_window_and_place_daily_note() {
+        let bridge = HostBridge::new();
+        for op in [
+            "window.list_displays",
+            "window.tile_active",
+            "window.apply_workspace",
+            "window.list_apps",
+        ] {
+            let denied = bridge.handle(&json!({ "op": op })).unwrap();
+            assert_eq!(denied["ok"], false, "expected fail-closed for {op}");
+            assert_eq!(denied["code"], "keycard_missing");
+        }
+
+        let kc = json!({ "caps": [crate::window_mgmt::CAP_WINDOW], "revoked": false });
+        let displays = bridge
+            .handle(&json!({
+                "op": "window.list_displays",
+                "keycard": kc,
+                "displays": [{ "id": "d1", "x": 0.0, "y": 0.0, "w": 1440.0, "h": 900.0, "primary": true }]
+            }))
+            .unwrap();
+        assert_eq!(displays["ok"], true);
+        assert_eq!(displays["count"], 1);
+
+        let tile = bridge
+            .handle(&json!({
+                "op": "cap.invoke",
+                "cap": "window.tile_active",
+                "req_id": "r-tile-1",
+                "args_json": r#"{"preset":"left_half","gap_px":8,"dry_run":true,"displays":[{"id":"d1","x":0.0,"y":0.0,"w":1440.0,"h":900.0,"primary":true}],"keycard":{"caps":["cap.window"]}}"#
+            }))
+            .unwrap();
+        assert_eq!(tile["ok"], true);
+        assert_eq!(tile["rect"]["w"], 708.0);
+        assert_eq!(tile["req_id"], "r-tile-1");
+
+        let ws = bridge
+            .handle(&json!({
+                "op": "window.apply_workspace",
+                "keycard": kc,
+                "name": "Reading + Research",
+                "gap_px": 8.0,
+                "dry_run": true,
+                "displays": [{ "id": "d1", "x": 0.0, "y": 0.0, "w": 1440.0, "h": 900.0, "primary": true }],
+                "zones": [
+                    { "app": "Browser", "preset": "left_half" },
+                    { "app": "Editor", "preset": "right_half" },
+                    { "app": "Daily Note", "window_id": "win-mac-daily", "is_daily_note": true, "preset": "right_third", "pinned": true }
+                ]
+            }))
+            .unwrap();
+        assert_eq!(ws["ok"], true);
+        assert_eq!(ws["applied_count"], 3);
+        assert_eq!(ws["daily_note"]["window_id"], "win-mac-daily");
+        assert_eq!(ws["daily_note"]["visible"], true);
     }
 }

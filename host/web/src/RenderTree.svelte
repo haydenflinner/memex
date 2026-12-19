@@ -248,5 +248,6 @@
     @import "./app/styles/desks/trace-harness.css";
     @import "./app/styles/desks/bots.css";
     @import "./app/styles/desks/quick-commands.css";
+    @import "./app/styles/desks/workspaces.css";
     @import "./app/styles/cards-repl.css";
 </style>
