@@ -54593,10 +54593,68 @@ static SKDIROperand bto_build_conditional(BTOBuild* build, BTOASTNode* node) {
 	return bto_build_value(build, SKD_IR_PHI, node->resolved, values, 2);
 }
 
+// Local patch 4 (see README.md). True when 'node' holds a call. A call may compute a derivative or an
+// implicit-LOD sample, which must stay in uniform control flow, so its '&&' stays eager.
+static SKDBool bto_build_has_call(const BTOASTNode* node) {
+	if (!node) {
+		return false;
+	} else if (node->kind == BTO_AST_CALL) {
+		return true;
+	}
+	for (SKDLength n = node->count, i = 0; i < n; i++) {
+		if (bto_build_has_call(bto_ast_child(node, i))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Local patch 4 (see README.md). A scalar '&&' or '||' runs its right side only when the left side
+// leaves the result open, so a guarded division or index never runs:
+//   a && b -> if a { yield b } else { yield false }; phi
+//   a || b -> if a { yield true } else { yield b }; phi
+// If-conversion in skd_opt turns the 'if' back into a select when the right side is safe to run on
+// every path. The idea follows Makepad platform/shader/src/shader_ir_short_circuit.rs
+// (Copyright (c) 2023 Makepad B.V., MIT License).
+static SKDIROperand bto_build_logical(BTOBuild* build, BTOASTNode* node, SKDIROperand lhs) {
+	BTOASTNode* const right = bto_ast_child(node, 1);
+	const SKDBool both = bto_ast_op(node) == BTO_TOKEN_LAND;
+	if (lhs.literal) {
+		// true && b -> b, false || b -> b, false && b -> false, true || b -> true
+		const SKDBool value = skd_ir_literal_imm(&SKD_TYPE_B32, lhs) != 0;
+		return value == both ? bto_build_expression(build, right) : lhs;
+	}
+	SKDIRBuilder* const builder = &build->builder;
+	SKDIROperand values[2] = { SKD_IR_NONE, SKD_IR_NONE };
+	const SKDUint32 then = skd_ir_build_if(builder, lhs, SKD_IR_SCOPE_THREAD);
+	for (SKDUint32 i = 0; i < 2; i++) {
+		skd_ir_block_begin(builder, then + i);
+		build->unreachable = false;
+		const SKDIROperand arm = (i == 0) == both
+			? bto_build_expression(build, right)
+			: skd_ir_literal_of(&SKD_TYPE_B32, both ? 0 : 1);
+		if (!build->unreachable) {
+			values[i] = arm;
+			bto_build_terminate(build, SKD_IR_YIELD);
+		}
+		skd_ir_block_end(builder);
+	}
+	build->unreachable = skd_ir_is_none(values[0]) && skd_ir_is_none(values[1]);
+	if (build->unreachable) {
+		return bto_build_value(build, SKD_IR_UNDEF, node->resolved, SKD_NULLPTR, 0);
+	}
+	return bto_build_value(build, SKD_IR_PHI, node->resolved, values, 2);
+}
+
 static SKDIROperand bto_build_binary_expression(BTOBuild* build, BTOASTNode* node) {
 	BTOASTNode* const left = bto_ast_child(node, 0);
 	BTOASTNode* const right = bto_ast_child(node, 1);
 	const SKDIROperand lhs = bto_build_expression(build, left);
+	const BTOTokenKind logical = bto_ast_op(node);
+	if ((logical == BTO_TOKEN_LAND || logical == BTO_TOKEN_LOR) && node->resolved == &SKD_TYPE_B32
+	 && !bto_build_has_call(right)) {
+		return bto_build_logical(build, node, lhs);
+	}
 	if (node->op == BTO_TOKEN_POW) {
 		const SKDUint32 power = (SKDUint32)*skd_slice_data(right->constant->values);
 		const SKDIROperand exponent = skd_ir_literal(power);

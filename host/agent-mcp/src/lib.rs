@@ -13,6 +13,7 @@ pub mod code_graph;
 pub mod http;
 pub mod inspect;
 pub mod mcp;
+pub mod prof;
 pub mod state;
 pub mod tools;
 pub mod tweak;

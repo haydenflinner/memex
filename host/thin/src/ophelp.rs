@@ -261,7 +261,7 @@ pub fn unknown_op_error(op: &str) -> String {
         }
         match spec["bodies"].as_str() {
             Some("browser") => {
-                if op.starts_with("tweak_") {
+                if op.starts_with("tweak_") || op.starts_with("prof_") {
                     if let Some(reason) = spec["refusal"].as_str() {
                         return reason.to_owned();
                     }
