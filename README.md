@@ -65,7 +65,7 @@ tools/lina run path/to/script.lina
 - `vannevar/` — The [vannevar.tech](https://vannevar.tech) Astro site, ejected from `.memex` pages
 - `tools/` — Pure-Lina task runner (`tools/memex`), content-addressed build graph (`tools/build-graph.lina`), and developer tools (`tools/memex-*`)
 - `spec/` — Formal specification chapters (`spec/chapters/*.memex`)
-- `docs/` — Architecture, build guides, and feature inventory (`docs/features/000-index.memex`)
+- `docs/` — Architecture, build guides, and feature inventory (`docs/features/index.memex`)
 
 ## Credits and License
 
