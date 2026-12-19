@@ -266,7 +266,20 @@ fn props_read_and_set() {
 #[test]
 fn a_kit_defines_a_kind_with_a_face_and_a_handler() {
     use literate_eval::pagemod::faces;
-    let kit = "//# page: pedal-kit\nstruct Rect { x: float, y: float, w: float, h: float, fill: str }\n/// a tap pedal\nfn pedal_face(me: page::Card) -> [Rect] @kind(pedal, clicks) {\n    let on = (page::prop(me.id, \"on\") ?? \"\") == \"yes\";\n    [Rect { x = 0.0, y = 0.0, w = 80.0, h = 40.0, fill = if on { \"#2a2\" } else { \"#444\" } }]\n}\nfn click(me: page::Card) @on {\n    if me.kind != \"pedal\" { pass(); return; }\n    let on = (page::prop(me.id, \"on\") ?? \"\") == \"yes\";\n    page::set_prop(me.id, \"on\", if on { \"no\" } else { \"yes\" });\n}\n\n";
+    let kit = "//# page: pedal-kit
+struct Rect { x: float, y: float, w: float, h: float, fill: str }
+/// a tap pedal
+fn pedal_face(me: page::Card) -> [Rect] @kind(pedal, clicks) {
+    let on = (page::prop(me.id, \"on\") ?? \"\") == \"yes\";
+    [Rect { x = 0.0, y = 0.0, w = 80.0, h = 40.0, fill = if on { \"#2a2\" } else { \"#444\" } }]
+}
+fn click(me: page::Card) @on {
+    if me.kind != \"pedal\" { pass(); return; }
+    let on = (page::prop(me.id, \"on\") ?? \"\") == \"yes\";
+    page::set_prop(me.id, \"on\", if on { \"no\" } else { \"yes\" });
+}
+
+";
     let page = "//# page: \nfn click(me: page::Card) @on { page::write(\"a1\", f\"page saw {me.id}\"); }\n";
     let src = format!("{kit}{page}");
     let mut cs = cards();

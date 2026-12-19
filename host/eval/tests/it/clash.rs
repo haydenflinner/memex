@@ -150,7 +150,22 @@ fn clash_selfplay_src() -> String {
     .replace(
         tick,
         "    w.ai_t -= dt;\n    if w.ai_t <= 0.0s {\n        w.ai_t = 1.3s;\n        if !game::bot_puppet(slot(FOE).to_float()) { ai_step(w); }\n    }\n    bot_ai_step(w, slot(ME));\n    bot_ai_step(w, slot(FOE));",
-    ) + "\n// Host-driven self-play hook: consume one queued\n// `game::bot_take` play per frame for puppeted sides.\n// bot_pend keeps a popped move until play() can afford it.\n// The wire channel is plain floats; tile-typing happens at the play().\nfn bot_ai_step(w: W, side: int) {\n    if w.bot_pend[side].len() == 0 {\n        let m = game::bot_take(side.to_float());\n        if m[0] >= 0.0 { w.bot_pend[side] = m; }\n    }\n    if w.bot_pend[side].len() > 0 {\n        let m = w.bot_pend[side];\n        if play(w, if side == 0 { ME } else { FOE }, m[0].to_int(), m[1] * 1.0tile, m[2] * 1.0tile) { w.bot_pend[side] = []; }\n    }\n}\n"
+    ) + r#"
+// Host-driven self-play hook: consume one queued
+// `game::bot_take` play per frame for puppeted sides.
+// bot_pend keeps a popped move until play() can afford it.
+// The wire channel is plain floats; tile-typing happens at the play().
+fn bot_ai_step(w: W, side: int) {
+    if w.bot_pend[side].len() == 0 {
+        let m = game::bot_take(side.to_float());
+        if m[0] >= 0.0 { w.bot_pend[side] = m; }
+    }
+    if w.bot_pend[side].len() > 0 {
+        let m = w.bot_pend[side];
+        if play(w, if side == 0 { ME } else { FOE }, m[0].to_int(), m[1] * 1.0tile, m[2] * 1.0tile) { w.bot_pend[side] = []; }
+    }
+}
+"#
 }
 
 /// The `game::bot_take` encoding for the same alphabet: action index

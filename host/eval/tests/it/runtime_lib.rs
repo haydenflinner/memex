@@ -143,7 +143,14 @@ check d.respond(ev(Gesture::Up)).n == 0
 // r[verify page.scene.color]
 #[test]
 fn live_fns_draw_game_prims_and_bad_colours_warn() {
-    let src = "use game;\nfn live_box() -> int {\n    game::rect(1.0px, 2.0px, 3.0px, 4.0px, \"#f00\", null, 0.0px);\n    game::rect(0.0px, 0.0px, 1.0px, 1.0px, \"red\", null, 0.0px);\n    0\n}\nfn live_cam() -> [Img] { [Img::Cam { x = 10.0px, y = 20.0px, zoom = 2.0 }, Img::Table { cols = [\"a\"], rows = [[\"1\"]], text = \"\" }] }\n";
+    let src = "use game;
+fn live_box() -> int {
+    game::rect(1.0px, 2.0px, 3.0px, 4.0px, \"#f00\", null, 0.0px);
+    game::rect(0.0px, 0.0px, 1.0px, 1.0px, \"red\", null, 0.0px);
+    0
+}
+fn live_cam() -> [Img] { [Img::Cam { x = 10.0px, y = 20.0px, zoom = 2.0 }, Img::Table { cols = [\"a\"], rows = [[\"1\"]], text = \"\" }] }
+";
     let (scenes, prints) = literate_eval::live_draws_full(src).unwrap();
     let boxes = scenes.iter().find(|s| s.name == "live_box").expect("live_box scene");
     assert_eq!(boxes.prims.len(), 2, "{:?}", boxes.prims);
@@ -241,7 +248,17 @@ fn img_qr_draws_what_game_qr_draws() {
 // r[verify page.scene.dashed]
 #[test]
 fn game_arrow_and_dashed_match_their_nodes() {
-    let src = "use game;\nfn live_a() -> int {\n    game::arrow(0.0px, 0.0px, 30.0px, 40.0px, \"#f00\", 2.0px, 6.0px);\n    game::dashed([(0.0px, 0.0px), (10.0px, 0.0px), (10.0px, 10.0px)], \"#0f0\", 1.0px, 4.0px, 2.0px, true);\n    0\n}\nfn live_b() -> [Img] { [\n    Img::Arrow { x = 0.0px, y = 0.0px, x2 = 30.0px, y2 = 40.0px, stroke = \"#f00\", stroke_w = 2.0px, head = 6.0px },\n    Img::Dashed { points = [(0.0px, 0.0px), (10.0px, 0.0px), (10.0px, 10.0px)], closed = true, stroke = \"#0f0\", stroke_w = 1.0px, dash = 4.0px, gap = 2.0px },\n] }\n";
+    let src = "use game;
+fn live_a() -> int {
+    game::arrow(0.0px, 0.0px, 30.0px, 40.0px, \"#f00\", 2.0px, 6.0px);
+    game::dashed([(0.0px, 0.0px), (10.0px, 0.0px), (10.0px, 10.0px)], \"#0f0\", 1.0px, 4.0px, 2.0px, true);
+    0
+}
+fn live_b() -> [Img] { [
+    Img::Arrow { x = 0.0px, y = 0.0px, x2 = 30.0px, y2 = 40.0px, stroke = \"#f00\", stroke_w = 2.0px, head = 6.0px },
+    Img::Dashed { points = [(0.0px, 0.0px), (10.0px, 0.0px), (10.0px, 10.0px)], closed = true, stroke = \"#0f0\", stroke_w = 1.0px, dash = 4.0px, gap = 2.0px },
+] }
+";
     let (scenes, prints) = literate_eval::live_draws_full(src).unwrap();
     assert!(!prints.iter().any(|p| p.warn), "{prints:?}");
     let a = scenes.iter().find(|s| s.name == "live_a").unwrap();
@@ -259,7 +276,23 @@ fn game_arrow_and_dashed_match_their_nodes() {
 // r[verify page.scene.layer]
 #[test]
 fn faded_groups_draw_as_one_layer() {
-    let src = "use game;\nfn sq(x: px↔) -> Img { Img::Rect { x, y = 0.0px, w = 10.0px, h = 10.0px, fill = \"#f00\", stroke = \"\", stroke_w = 0.0px } }\nstruct Group { at: (px↔, px↕), children: [Img], alpha: float }\nfn live_faded() -> [Img] { [Img::Group { at = (0.0px, 0.0px), children = [sq(0.0px), sq(5.0px)], alpha = 0.5 }] }\nfn live_own() -> [Group] { [Group { at = (0.0px, 0.0px), children = [sq(0.0px), sq(5.0px)], alpha = 0.5 }] }\nfn live_plain() -> [Img] { [Img::Group { at = (0.0px, 0.0px), children = [sq(0.0px), sq(5.0px)] }] }\nfn live_imm() -> int {\n    game::push_alpha(0.25);\n    game::rect(0.0px, 0.0px, 10.0px, 10.0px, \"#00f\", null, 0.0px);\n    game::rect(5.0px, 0.0px, 10.0px, 10.0px, \"#00f\", null, 0.0px);\n    game::pop_alpha();\n    game::push_alpha(1.0);\n    game::rect(0.0px, 0.0px, 1.0px, 1.0px, \"#000\", null, 0.0px);\n    game::pop_alpha();\n    0\n}\n";
+    let src = "use game;
+fn sq(x: px↔) -> Img { Img::Rect { x, y = 0.0px, w = 10.0px, h = 10.0px, fill = \"#f00\", stroke = \"\", stroke_w = 0.0px } }
+struct Group { at: (px↔, px↕), children: [Img], alpha: float }
+fn live_faded() -> [Img] { [Img::Group { at = (0.0px, 0.0px), children = [sq(0.0px), sq(5.0px)], alpha = 0.5 }] }
+fn live_own() -> [Group] { [Group { at = (0.0px, 0.0px), children = [sq(0.0px), sq(5.0px)], alpha = 0.5 }] }
+fn live_plain() -> [Img] { [Img::Group { at = (0.0px, 0.0px), children = [sq(0.0px), sq(5.0px)] }] }
+fn live_imm() -> int {
+    game::push_alpha(0.25);
+    game::rect(0.0px, 0.0px, 10.0px, 10.0px, \"#00f\", null, 0.0px);
+    game::rect(5.0px, 0.0px, 10.0px, 10.0px, \"#00f\", null, 0.0px);
+    game::pop_alpha();
+    game::push_alpha(1.0);
+    game::rect(0.0px, 0.0px, 1.0px, 1.0px, \"#000\", null, 0.0px);
+    game::pop_alpha();
+    0
+}
+";
     let (scenes, prints) = literate_eval::live_draws_full(src).unwrap();
     assert!(!prints.iter().any(|p| p.warn), "{prints:?}");
     let kinds = |n: &str| -> Vec<String> {
@@ -324,7 +357,14 @@ fn immediate_prims_draw_under_the_returned_picture() {
 // r[verify page.scene.poke]
 #[test]
 fn game_poke_matches_the_poke_node() {
-    let src = "use game;\nfn live_a() -> int {\n    game::rect(10.0px, 20.0px, 30.0px, 40.0px, \"#f00\", null, 0.0px);\n    game::poke(\"knob\", 10.0px, 20.0px, 30.0px, 40.0px);\n    0\n}\nfn live_b() -> [Img] { [Img::Poke { on = \"knob\", at = (0.0px, 0.0px), children = [Img::Rect { x = 10.0px, y = 20.0px, w = 30.0px, h = 40.0px, fill = \"#f00\", stroke = \"\", stroke_w = 0.0px }] }] }\n";
+    let src = "use game;
+fn live_a() -> int {
+    game::rect(10.0px, 20.0px, 30.0px, 40.0px, \"#f00\", null, 0.0px);
+    game::poke(\"knob\", 10.0px, 20.0px, 30.0px, 40.0px);
+    0
+}
+fn live_b() -> [Img] { [Img::Poke { on = \"knob\", at = (0.0px, 0.0px), children = [Img::Rect { x = 10.0px, y = 20.0px, w = 30.0px, h = 40.0px, fill = \"#f00\", stroke = \"\", stroke_w = 0.0px }] }] }
+";
     let (scenes, _) = literate_eval::live_draws_full(src).unwrap();
     let poke = |n: &str| scenes.iter().find(|s| s.name == n).unwrap().prims.iter().find_map(|p| match &p.prim {
         literate_eval::DrawPrim::Poke { x, y, w, h, on, .. } => Some((*x, *y, *w, *h, on.clone())),
@@ -346,11 +386,26 @@ fn prim_kinds(prims: &[literate_eval::DrawPrim]) -> Vec<String> {
 #[test]
 fn both_tracks_draw_in_written_order() {
     use literate_eval::game::Input;
-    let src = "use game;\nfn init() -> int { 0 }\nfn tick(w, i) -> int { w + 1 }\nfn draw(w) {\n    game::rect(0.0px, 0.0px, 1.0px, 1.0px, \"#f00\", null, 0.0px);\n    game::draw([Img::Text { x = 0.0px, y = 0.0px, text = \"mid\", size = 10.0px, fill = \"#000\" }]);\n    game::line(0.0px, 0.0px, 5.0px, 5.0px, \"#00f\", 1.0px);\n}\n";
+    let src = "use game;
+fn init() -> int { 0 }
+fn tick(w, i) -> int { w + 1 }
+fn draw(w) {
+    game::rect(0.0px, 0.0px, 1.0px, 1.0px, \"#f00\", null, 0.0px);
+    game::draw([Img::Text { x = 0.0px, y = 0.0px, text = \"mid\", size = 10.0px, fill = \"#000\" }]);
+    game::line(0.0px, 0.0px, 5.0px, 5.0px, \"#00f\", 1.0px);
+}
+";
     let mut g = Game::compile(src).unwrap_or_else(|e| panic!("{e}"));
     let prims = g.feed_and_frame(Input::default(), vec![]).unwrap();
     assert_eq!(prim_kinds(&prims), vec!["Rect", "Text", "Line"]);
-    let live = "use game;\nfn live_mix() -> [Img] {\n    game::rect(0.0px, 0.0px, 1.0px, 1.0px, \"#f00\", null, 0.0px);\n    game::draw([Img::Text { x = 0.0px, y = 0.0px, text = \"mid\", size = 10.0px, fill = \"#000\" }]);\n    game::line(0.0px, 0.0px, 5.0px, 5.0px, \"#00f\", 1.0px);\n    [Img::Ellipse { x = 0.0px, y = 0.0px, w = 2.0px, h = 2.0px, fill = \"#0f0\", stroke = \"\", stroke_w = 0.0px }]\n}\n";
+    let live = "use game;
+fn live_mix() -> [Img] {
+    game::rect(0.0px, 0.0px, 1.0px, 1.0px, \"#f00\", null, 0.0px);
+    game::draw([Img::Text { x = 0.0px, y = 0.0px, text = \"mid\", size = 10.0px, fill = \"#000\" }]);
+    game::line(0.0px, 0.0px, 5.0px, 5.0px, \"#00f\", 1.0px);
+    [Img::Ellipse { x = 0.0px, y = 0.0px, w = 2.0px, h = 2.0px, fill = \"#0f0\", stroke = \"\", stroke_w = 0.0px }]
+}
+";
     let (scenes, _) = literate_eval::live_draws_full(live).unwrap();
     let mix: Vec<literate_eval::DrawPrim> = scenes.iter().find(|s| s.name == "live_mix").unwrap().prims.iter().map(|p| p.prim.clone()).collect();
     assert_eq!(prim_kinds(&mix), vec!["Rect", "Text", "Line", "Ellipse"]);

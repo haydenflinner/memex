@@ -372,7 +372,31 @@ mod tests {
         // natives of their own (polars, tensors, music); their spans
         // index *their* text. Counted against a page with `§` and `—`
         // in its comments, one landed inside a char and panicked.
-        let src = "// the playground — §3.4 add_shipping — one thing here is wrong. fix it until the checks turn green.\nuse \"dcic-kit\";\n\n/// add shipping costs to an order total\nfn add_shipping(order_amt: float) -> float {\n    if order_amt <= 10.0 {\n        order_amt + 4.0\n    } else {\n        order_amt + 8.0\n    }\n}\n\ncheck add_shipping(10.0) == 10.0 + 4.0\ncheck add_shipping(3.95) == 3.95 + 4.0\ncheck add_shipping(20.0) == 20.0 + 8.0\ncheck add_shipping(10.01) == 10.01 + 8.0\n\n\n// the playground — §3.4 Booleans — the chapter's code, as it is. change it and watch the checks.\nuse \"dcic-kit\";\nfn show_comparisons() -> [bool] {\n    [3.95 <= 10.0, 20.0 <= 10.0, 3.95 > 20.0]\n}\nlet q = (1.5).floor()\n";
+        let src = r#"// the playground — §3.4 add_shipping — one thing here is wrong. fix it until the checks turn green.
+use "dcic-kit";
+
+/// add shipping costs to an order total
+fn add_shipping(order_amt: float) -> float {
+    if order_amt <= 10.0 {
+        order_amt + 4.0
+    } else {
+        order_amt + 8.0
+    }
+}
+
+check add_shipping(10.0) == 10.0 + 4.0
+check add_shipping(3.95) == 3.95 + 4.0
+check add_shipping(20.0) == 20.0 + 8.0
+check add_shipping(10.01) == 10.01 + 8.0
+
+
+// the playground — §3.4 Booleans — the chapter's code, as it is. change it and watch the checks.
+use "dcic-kit";
+fn show_comparisons() -> [bool] {
+    [3.95 <= 10.0, 20.0 <= 10.0, 3.95 > 20.0]
+}
+let q = (1.5).floor()
+"#;
         let out = used_surface(src).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
