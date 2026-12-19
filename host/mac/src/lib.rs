@@ -19,6 +19,7 @@
 //!   view through the responder chain). When it closes Quick goes back to
 //!   a menu-bar-less accessory.
 
+pub mod agents_sock;
 pub mod host_bridge;
 pub mod llm;
 pub mod url;

@@ -677,6 +677,66 @@ pub enum Frame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         more: Option<bool>,
     },
+    /// Peer → host (`memex.agents.v1` over `iroh` 1.6.0): subscribe to live
+    /// Story Deck approval prompts and fetch authorized status snapshots.
+    // r[impl memex.agents.iroh-relay]
+    #[serde(rename = "agent_approvals")]
+    AgentApprovals {
+        keycard: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// Host → peer: authorized agent statuses and pending Story Deck prompts.
+    #[serde(rename = "agent_state")]
+    AgentState {
+        agents: Vec<crate::agents_relay::AgentStatusSummary>,
+        approvals: Vec<crate::agents_relay::AgentApprovalPrompt>,
+        user_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// Host → subscribed peer: live push of a newly opened Story Deck prompt.
+    #[serde(rename = "agent_prompt")]
+    AgentPromptPush {
+        prompt: crate::agents_relay::AgentApprovalPrompt,
+    },
+    /// Peer → host: approve, deny, or answer a Story Deck prompt idempotently.
+    #[serde(rename = "agent_reply")]
+    AgentReply {
+        keycard: String,
+        approval_id: String,
+        option_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_user_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// Host → peer: outcome of `agent_reply` (idempotent on duplicate `approval_id`).
+    #[serde(rename = "agent_reply_ok")]
+    AgentReplyOk {
+        approval_id: String,
+        ok: bool,
+        #[serde(default)]
+        deduplicated: bool,
+        user_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// Desktop daemon → host: publish a live agent status or approval prompt.
+    #[serde(rename = "agent_publish")]
+    AgentPublish {
+        keycard: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<crate::agents_relay::AgentStatusSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<crate::agents_relay::AgentApprovalPrompt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
     /// Anything a newer peer sends that this build doesn't know.
     #[serde(other)]
     Unknown,

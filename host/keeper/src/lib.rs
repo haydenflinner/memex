@@ -23,6 +23,7 @@
 //!   keeper.db           everything else. One sqlite file (WAL)
 
 pub mod admin;
+pub mod agents_relay;
 pub mod atproto;
 pub mod billing;
 pub mod dial;
@@ -559,6 +560,9 @@ struct Peer {
     /// When this link last sent a frame (ms). A ring goes out as a push
     /// too unless one of the owner's links was heard lately.
     heard: i64,
+    /// Last verified `agent.read` Keycard used to authorize live Story Deck
+    /// approval pushes over `iroh` (re-verified before each fan-out).
+    agent_watch_keycard: Option<String>,
 }
 
 /// One in-flight `blob` part assembly: pieces in order, joined at the
@@ -903,6 +907,8 @@ pub struct World {
     gone: HashSet<String>,
     /// Process-local transport measurements for operator stats.
     pub transport: TransportMetrics,
+    /// `iroh` 1.6.0 mobile Story Deck approval relay (`memex.agents.v1`).
+    pub agents_relay: agents_relay::AgentRelay,
 }
 
 /// Reports the unsent bytes queued for a link (by remote id).
@@ -1183,6 +1189,7 @@ impl World {
             relay_addrs: HashMap::new(),
             gone: HashSet::new(),
             transport: TransportMetrics::default(),
+            agents_relay: agents_relay::AgentRelay::new(),
         };
         w.load()?;
         Ok(w)
@@ -2258,6 +2265,7 @@ impl World {
                 p.deny_stamps.clear();
                 p.deny_order.clear();
                 p.blob_parts.clear();
+                p.agent_watch_keycard = None;
             }
             None => {
                 self.peers.insert(
@@ -2281,6 +2289,7 @@ impl World {
                         source: String::new(),
                         link: 0,
                         heard: now_ms(),
+                        agent_watch_keycard: None,
                     },
                 );
             }
@@ -2544,8 +2553,171 @@ impl World {
             }
             Frame::Tx { rec } => self.on_tx(remote_id, rec),
             Frame::Account { since, tag } => self.on_account(remote_id, since, tag),
+            Frame::AgentApprovals {
+                keycard,
+                agent_id,
+                tag,
+            } => self.on_agent_approvals(remote_id, &keycard, agent_id.as_deref(), tag),
+            Frame::AgentReply {
+                keycard,
+                approval_id,
+                option_id,
+                if_user_seq,
+                tag,
+            } => self.on_agent_reply(
+                remote_id,
+                &keycard,
+                &approval_id,
+                &option_id,
+                if_user_seq,
+                tag,
+            ),
+            Frame::AgentPublish {
+                keycard,
+                status,
+                prompt,
+                tag,
+            } => self.on_agent_publish(remote_id, &keycard, status, prompt, tag),
             // Host-to-client frames a peer has no business sending.
             _ => vec![],
+        }
+    }
+
+    /// Configure the Keycard root secret guarding `Frame::Agent*` relay calls.
+    pub fn set_agent_keycard_secret(&mut self, secret: impl Into<String>) {
+        self.agents_relay.set_keycard_secret(secret);
+    }
+
+    // r[impl memex.agents.iroh-relay]
+    fn on_agent_approvals(
+        &mut self,
+        remote_id: &str,
+        keycard: &str,
+        agent_id: Option<&str>,
+        tag: Option<String>,
+    ) -> Vec<Out> {
+        let now = now_ms().max(0) as u64;
+        match self.agents_relay.snapshot(keycard, agent_id, now) {
+            Ok((agents, approvals, user_seq)) => {
+                if let Some(peer) = self.peers.get_mut(remote_id) {
+                    peer.agent_watch_keycard = Some(keycard.to_string());
+                }
+                vec![to_peer(
+                    remote_id,
+                    Frame::AgentState {
+                        agents,
+                        approvals,
+                        user_seq,
+                        tag,
+                    },
+                )]
+            }
+            Err(e) => deny(remote_id, "agent:approvals", e.code()),
+        }
+    }
+
+    fn on_agent_reply(
+        &mut self,
+        remote_id: &str,
+        keycard: &str,
+        approval_id: &str,
+        option_id: &str,
+        if_user_seq: Option<u64>,
+        tag: Option<String>,
+    ) -> Vec<Out> {
+        let now = now_ms().max(0) as u64;
+        match self.agents_relay.answer(
+            keycard,
+            approval_id,
+            option_id,
+            if_user_seq,
+            remote_id,
+            now,
+        ) {
+            Ok(receipt) => vec![to_peer(
+                remote_id,
+                Frame::AgentReplyOk {
+                    approval_id: receipt.approval_id,
+                    ok: true,
+                    deduplicated: receipt.deduplicated,
+                    user_seq: receipt.user_seq,
+                    why: None,
+                    tag,
+                },
+            )],
+            Err(e) => vec![to_peer(
+                remote_id,
+                Frame::AgentReplyOk {
+                    approval_id: approval_id.to_string(),
+                    ok: false,
+                    deduplicated: false,
+                    user_seq: self.agents_relay.user_seq(),
+                    why: Some(e.code().to_string()),
+                    tag,
+                },
+            )],
+        }
+    }
+
+    fn on_agent_publish(
+        &mut self,
+        remote_id: &str,
+        keycard: &str,
+        status: Option<agents_relay::AgentStatusSummary>,
+        prompt: Option<agents_relay::AgentApprovalPrompt>,
+        tag: Option<String>,
+    ) -> Vec<Out> {
+        let now = now_ms().max(0) as u64;
+        match self.agents_relay.publish(keycard, status, prompt, now) {
+            Ok(pushed_opt) => {
+                let mut out = vec![to_peer(
+                    remote_id,
+                    Frame::AgentReplyOk {
+                        approval_id: pushed_opt
+                            .as_ref()
+                            .map(|p| p.approval_id.clone())
+                            .unwrap_or_default(),
+                        ok: true,
+                        deduplicated: false,
+                        user_seq: self.agents_relay.user_seq(),
+                        why: None,
+                        tag,
+                    },
+                )];
+                if let Some(pushed) = pushed_opt {
+                    let watchers: Vec<(String, String)> = self
+                        .peers
+                        .iter()
+                        .filter_map(|(id, p)| {
+                            p.agent_watch_keycard
+                                .as_ref()
+                                .map(|kc| (id.clone(), kc.clone()))
+                        })
+                        .collect();
+                    for (peer_id, kc) in watchers {
+                        if self
+                            .agents_relay
+                            .authorize(
+                                &kc,
+                                agents_relay::POWER_READ,
+                                &pushed.agent_id,
+                                Some(&pushed.harness),
+                                now,
+                            )
+                            .is_ok()
+                        {
+                            out.push(to_peer(
+                                &peer_id,
+                                Frame::AgentPromptPush {
+                                    prompt: pushed.clone(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                out
+            }
+            Err(e) => deny(remote_id, "agent:publish", e.code()),
         }
     }
 

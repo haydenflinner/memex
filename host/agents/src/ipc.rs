@@ -22,6 +22,7 @@ use crate::protocol::{
     HarnessKind, LaunchSpec, PermissionMode, PromptPayload, RpcRequest, RpcResponse, SteerOutcome,
     ViewMode, AGENTS_PROTOCOL,
 };
+use crate::pty_bridge::PtySessionMap;
 
 const MAX_EVENT_RING: usize = 4096;
 
@@ -40,6 +41,7 @@ struct Inner {
     approvals: BTreeMap<String, ApprovalRequest>,
     quotas: BTreeMap<String, AccountQuota>,
     events: VecDeque<AgentEvent>,
+    pty_sessions: PtySessionMap,
 }
 
 impl DaemonState {
@@ -55,6 +57,7 @@ impl DaemonState {
                 approvals: BTreeMap::new(),
                 quotas: BTreeMap::new(),
                 events: VecDeque::with_capacity(256),
+                pty_sessions: PtySessionMap::new(),
             }),
         })
     }
@@ -190,6 +193,9 @@ impl DaemonState {
             "cancel" => self.rpc_cancel(req, now),
             "answer_approval" => self.rpc_answer_approval(req, now),
             "set_permission_mode" => self.rpc_set_permission_mode(req, now),
+            "toggle_view" => self.rpc_toggle_view(req, now),
+            "tty_attach" => self.rpc_tty_attach(req, now),
+            "tty_detach" => self.rpc_tty_detach(req, now),
             other => RpcResponse::err(
                 req.id,
                 "unknown_method",
@@ -426,6 +432,123 @@ impl DaemonState {
         drop(guard);
         self.push_event(agent_id, "state", &json!({ "permission_mode": mode }));
         RpcResponse::ok(req.id, json!({ "ok": true }))
+    }
+
+    // r[impl memex.agents.pty-toggle]
+    fn rpc_toggle_view(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing agent_id");
+        };
+        let target_mode: ViewMode = match req.params.get("view_mode") {
+            Some(v) => match serde_json::from_value(v.clone()) {
+                Ok(m) => m,
+                Err(e) => return RpcResponse::err(req.id, "bad_params", e.to_string()),
+            },
+            None => return RpcResponse::err(req.id, "bad_params", "missing view_mode"),
+        };
+        let draft = req.params.get("draft").and_then(Value::as_str);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(harness) = guard.agents.get(agent_id).map(|h| h.harness.clone()) else {
+            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        };
+        let target = AgentTarget {
+            agent_id,
+            harness: &harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let outcome = guard.pty_sessions.toggle_view(agent_id, target_mode, draft);
+        if let Some(handle) = guard.agents.get_mut(agent_id) {
+            handle.view_mode = target_mode;
+        }
+        drop(guard);
+        self.push_event(
+            agent_id,
+            "state",
+            &json!({ "view_mode": target_mode, "tty_session_id": outcome.tty_session_id }),
+        );
+        RpcResponse::ok(req.id, serde_json::to_value(outcome).unwrap_or(json!({})))
+    }
+
+    fn rpc_tty_attach(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing agent_id");
+        };
+        let Some(tty_session_id) = req.params.get("tty_session_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing tty_session_id");
+        };
+        let command = req
+            .params
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cols = req.params.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
+        let rows = req.params.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(harness) = guard.agents.get(agent_id).map(|h| h.harness.clone()) else {
+            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        };
+        let target = AgentTarget {
+            agent_id,
+            harness: &harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let att = guard
+            .pty_sessions
+            .attach(agent_id, tty_session_id, command, cols, rows);
+        if let Some(handle) = guard.agents.get_mut(agent_id) {
+            handle.view_mode = ViewMode::Terminal;
+        }
+        drop(guard);
+        self.push_event(
+            agent_id,
+            "state",
+            &json!({ "view_mode": "terminal", "tty_session_id": tty_session_id }),
+        );
+        RpcResponse::ok(req.id, serde_json::to_value(att).unwrap_or(json!({})))
+    }
+
+    fn rpc_tty_detach(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing agent_id");
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(harness) = guard.agents.get(agent_id).map(|h| h.harness.clone()) else {
+            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        };
+        let target = AgentTarget {
+            agent_id,
+            harness: &harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let removed = guard.pty_sessions.detach(agent_id);
+        let draft = guard.pty_sessions.draft(agent_id);
+        if let Some(handle) = guard.agents.get_mut(agent_id) {
+            handle.view_mode = ViewMode::Chat;
+        }
+        drop(guard);
+        self.push_event(agent_id, "state", &json!({ "view_mode": "chat" }));
+        RpcResponse::ok(
+            req.id,
+            json!({
+                "detached": removed.is_some(),
+                "restored_draft": draft,
+            }),
+        )
     }
 }
 

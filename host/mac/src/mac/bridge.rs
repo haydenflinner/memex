@@ -51,6 +51,33 @@ extern "C" fn emit_llm_on_main(ctx: *mut c_void) {
     }
 }
 
+extern "C" fn emit_agents_on_main(ctx: *mut c_void) {
+    let payload = unsafe { Box::from_raw(ctx.cast::<String>()) };
+    let web_addr = LLM_WEBVIEW.load(Ordering::Acquire);
+    if web_addr == 0 {
+        return;
+    }
+    let web = web_addr as *mut AnyObject;
+    let js = format!("window.__memexAgentEvent?.({});", *payload);
+    unsafe {
+        let _: () = msg_send![
+            web,
+            evaluateJavaScript:ns_string(&js),
+            completionHandler:null_mut::<c_void>()
+        ];
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn push_agent_event(event: Value) {
+    let json_str = Box::new(event.to_string());
+    let raw = Box::into_raw(json_str).cast::<c_void>();
+    unsafe {
+        let queue = (&DISPATCH_MAIN_QUEUE as *const u8).cast::<c_void>();
+        dispatch_async_f(queue, raw, emit_agents_on_main);
+    }
+}
+
 fn llm_event_sink() -> EventSink {
     Arc::new(|event: Value| {
         let json_str = Box::new(event.to_string());
@@ -421,6 +448,9 @@ pub(super) unsafe fn attach(config: *mut AnyObject, delegate: *mut AnyObject, ba
         // r[impl host.window.cap-manifest]
         let _: () = msg_send![controller, addScriptMessageHandlerWithReply:delegate, contentWorld:world, name:ns_string("memexHost")];
         let _ = llm_manager();
-        let _ = host_bridge();
+        // Attach to ~/.memex/agents.sock or detached-spawn memex-agentsd.
+        // Closing Memex.app intentionally leaves memex-agentsd running.
+        let bridge = host_bridge();
+        let _ = bridge.agents().ensure_attached();
     }
 }
