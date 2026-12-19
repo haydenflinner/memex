@@ -19,10 +19,14 @@ use parse::expr::{
 };
 use parse::item::{Function, Item, ItemKind};
 use parse::lex::{Lexer, TyKw};
-use parse::stmt::{AssignmentOp, Stmt, StmtKind};
+use parse::stmt::{Assignment, AssignmentOp, Stmt, StmtKind};
 use parse::Parser;
 use serde::Serialize;
 
+mod ecs_fuse;
+pub use ecs_fuse::{eval_ecs_lane_vm, lower_ecs_fused, EcsFuseSpec};
+
+use self::ecs_fuse::dotted_path;
 use crate::{
     flatten_json_args, on_diag_eval, on_eval_result, spirv_to_wgsl_and_glsl, BindingReflection,
     Diagnostic, EvalCollector, EvalVmResult, SkdDiagCb, SkdEvalCb, SkdFnCb, SkdSpvCb,
@@ -393,6 +397,14 @@ struct Lowerer {
     irb: *mut SkdIrb,
     fns: HashMap<String, FnSig>,
     scopes: Vec<HashMap<String, LocalSlot>>,
+    // r[impl bento.ecs.struct-fields]
+    // A struct value lives in one scalar local per field, named `p.x`. These
+    // scopes name the struct type of each such local, as `p` -> `Pos`.
+    struct_scopes: Vec<HashMap<String, String>>,
+    // Scalar-field struct declarations of the module, fields in order.
+    structs: HashMap<String, Vec<(String, ScalarTy)>>,
+    // An inlined ECS system must fall through to the stores after it.
+    forbid_return: bool,
     storage_params: HashMap<String, StorageBinding>,
     column_formats: HashMap<String, Vec<String>>,
     lifted_lane: Option<SkdIrbVal>,
@@ -408,6 +420,9 @@ impl Lowerer {
             irb,
             fns: HashMap::new(),
             scopes: Vec::new(),
+            struct_scopes: Vec::new(),
+            structs: HashMap::new(),
+            forbid_return: false,
             storage_params: HashMap::new(),
             column_formats: HashMap::new(),
             lifted_lane: None,
@@ -420,10 +435,12 @@ impl Lowerer {
 
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.struct_scopes.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.struct_scopes.pop();
     }
 
     fn declare_local(&mut self, name: String, ty: ScalarTy, init: SkdIrbVal) -> Result<(), String> {
@@ -583,6 +600,7 @@ impl Lowerer {
         self.storage_params.clear();
         self.uniform_params.clear();
         self.scopes.clear();
+        self.struct_scopes.clear();
         self.push_scope();
         self.current_ret_ty = ret_ty;
         self.terminated = false;
@@ -721,6 +739,7 @@ impl Lowerer {
         }
 
         self.scopes.clear();
+        self.struct_scopes.clear();
         self.push_scope();
         self.current_ret_ty = ScalarTy::Void;
         self.terminated = false;
@@ -746,6 +765,9 @@ impl Lowerer {
                     PatKind::Ident(id) => id.lexeme.clone(),
                     other => return Err(format!("unsupported let pattern `{other}` in GPU kernel")),
                 };
+                if let Some((sname, fields)) = self.struct_value(&let_stmt.right)? {
+                    return self.declare_struct(&name, &sname, fields);
+                }
                 let expected = match &let_stmt.annotation {
                     Some(ann) => Some(parse_scalar_ann(ann)?),
                     None => None,
@@ -759,40 +781,27 @@ impl Lowerer {
             StmtKind::Assignment(assign) => {
                 // Target can be an ident (local variable) or storage buffer index `buf[idx]`.
                 match assign.left.kind() {
+                    ExprKind::Ident(id) if self.struct_type(&id.lexeme).is_some() => {
+                        self.assign_struct(&id.lexeme, assign)
+                    }
                     ExprKind::Ident(id) => {
                         let slot = self.lookup_local(&id.lexeme).ok_or_else(|| {
                             format!("cannot assign to unknown local variable `{}`", id.lexeme)
                         })?;
-                        let (rhs, rty) = self.lower_expr(&assign.right, Some(slot.ty))?;
-                        let rhs_c = self.convert(rhs, rty, slot.ty)?;
-                        let new_val = if assign.op == AssignmentOp::Identity {
-                            rhs_c
-                        } else {
-                            let cur = unsafe { skd_irb_load(self.irb, slot.ptr, slot.ty.tag()) };
-                            let op_tag = match assign.op {
-                                AssignmentOp::PlusEqual => SKD_IRB_OP_ADD,
-                                AssignmentOp::MinusEqual => SKD_IRB_OP_SUB,
-                                AssignmentOp::StarEqual => SKD_IRB_OP_MUL,
-                                AssignmentOp::SlashEqual | AssignmentOp::DivEqual => SKD_IRB_OP_DIV,
-                                AssignmentOp::ModEqual => SKD_IRB_OP_REM,
-                                AssignmentOp::AndEqual => SKD_IRB_OP_BAND,
-                                AssignmentOp::OrEqual => SKD_IRB_OP_BOR,
-                                AssignmentOp::XorEqual => SKD_IRB_OP_BXOR,
-                                other => return Err(format!("unsupported assignment op `{other}`")),
-                            };
-                            unsafe {
-                                skd_irb_binary(
-                                    self.irb,
-                                    op_tag,
-                                    slot.ty.tag(),
-                                    slot.ty.tag(),
-                                    cur,
-                                    rhs_c,
-                                )
-                            }
-                        };
-                        unsafe { skd_irb_store(self.irb, slot.ptr, new_val) };
-                        Ok(())
+                        self.assign_local(slot, assign)
+                    }
+                    // r[impl bento.ecs.struct-fields]
+                    ExprKind::Access(Access::Dot { .. }) => {
+                        let path = dotted_path(&assign.left).ok_or_else(|| {
+                            format!("unsupported assignment target `{}`", assign.left)
+                        })?;
+                        if self.struct_type(&path).is_some() {
+                            return self.assign_struct(&path, assign);
+                        }
+                        let slot = self
+                            .lookup_local(&path)
+                            .ok_or_else(|| format!("cannot assign to unknown field `{path}`"))?;
+                        self.assign_local(slot, assign)
                     }
                     ExprKind::Access(Access::Square { left, key, .. }) => {
                         let bname = left
@@ -857,6 +866,31 @@ impl Lowerer {
             StmtKind::Item(_) => Ok(()),
             other => Err(format!("unsupported statement `{other}` in Shokado IR lowering")),
         }
+    }
+
+    // Store `assign.right` into one scalar local, with its compound operator.
+    fn assign_local(&mut self, slot: LocalSlot, assign: &Assignment) -> Result<(), String> {
+        let (rhs, rty) = self.lower_expr(&assign.right, Some(slot.ty))?;
+        let rhs_c = self.convert(rhs, rty, slot.ty)?;
+        let new_val = if assign.op == AssignmentOp::Identity {
+            rhs_c
+        } else {
+            let cur = unsafe { skd_irb_load(self.irb, slot.ptr, slot.ty.tag()) };
+            let op_tag = match assign.op {
+                AssignmentOp::PlusEqual => SKD_IRB_OP_ADD,
+                AssignmentOp::MinusEqual => SKD_IRB_OP_SUB,
+                AssignmentOp::StarEqual => SKD_IRB_OP_MUL,
+                AssignmentOp::SlashEqual | AssignmentOp::DivEqual => SKD_IRB_OP_DIV,
+                AssignmentOp::ModEqual => SKD_IRB_OP_REM,
+                AssignmentOp::AndEqual => SKD_IRB_OP_BAND,
+                AssignmentOp::OrEqual => SKD_IRB_OP_BOR,
+                AssignmentOp::XorEqual => SKD_IRB_OP_BXOR,
+                other => return Err(format!("unsupported assignment op `{other}`")),
+            };
+            unsafe { skd_irb_binary(self.irb, op_tag, slot.ty.tag(), slot.ty.tag(), cur, rhs_c) }
+        };
+        unsafe { skd_irb_store(self.irb, slot.ptr, new_val) };
+        Ok(())
     }
 
     fn lower_expr(
@@ -946,6 +980,18 @@ impl Lowerer {
                 let (idx_v, idx_t) = self.lower_expr(key, Some(ScalarTy::U32))?;
                 let idx_u32 = self.convert(idx_v, idx_t, ScalarTy::U32)?;
                 Ok((sb.read(self.irb,idx_u32), sb.elem_ty))
+            }
+
+            // r[impl bento.ecs.struct-fields]
+            // `p.x` and `c.value.dt` read the scalar local of one field.
+            ExprKind::Access(Access::Dot { .. }) => {
+                let path = dotted_path(expr)
+                    .ok_or_else(|| format!("unsupported field access `{expr}` in Shokado IR"))?;
+                let slot = self
+                    .lookup_local(&path)
+                    .ok_or_else(|| format!("unknown field `{path}` in Shokado IR lowering"))?;
+                let v = unsafe { skd_irb_load(self.irb, slot.ptr, slot.ty.tag()) };
+                Ok((v, slot.ty))
             }
 
             ExprKind::Unary(u) => {
@@ -1258,6 +1304,12 @@ impl Lowerer {
             }
 
             ExprKind::Return(r) => {
+                if self.forbid_return {
+                    return Err(
+                        "a fused ECS system cannot `return` early; end its body with the value"
+                            .into(),
+                    );
+                }
                 if let Some(ref vexpr) = r.value {
                     let (v, vt) = self.lower_expr(vexpr, Some(self.current_ret_ty))?;
                     let cv = self.convert(v, vt, self.current_ret_ty)?;
@@ -1575,6 +1627,11 @@ unsafe extern "C" fn on_mimas_spv(
 }
 
 pub fn lower_lina_to_shokado(source: &str, name: &str) -> MimasLowerResult {
+    lower_with(|lowerer| lowerer.lower_module(source, name))
+}
+
+// Lower with `lower`, then verify, optimize and emit every backend.
+fn lower_with(lower: impl FnOnce(&mut Lowerer) -> Result<(), String>) -> MimasLowerResult {
     let mut collector = MimasCompileCollector {
         diagnostics: Vec::new(),
         ir: String::new(),
@@ -1607,7 +1664,7 @@ pub fn lower_lina_to_shokado(source: &str, name: &str) -> MimasLowerResult {
     let _guard = IrbGuard(irb);
 
     let mut lowerer = Lowerer::new(irb);
-    if let Err(err) = lowerer.lower_module(source, name) {
+    if let Err(err) = lower(&mut lowerer) {
         collector.diagnostics.push(Diagnostic {
             severity: "error".into(),
             line: 1,
@@ -1667,6 +1724,17 @@ pub fn lower_lina_to_shokado(source: &str, name: &str) -> MimasLowerResult {
 }
 
 pub fn eval_lina_shokado_vm(source: &str, fn_name: &str, args_json: &str) -> EvalVmResult {
+    eval_with(fn_name, args_json, |lowerer| {
+        lowerer.lower_module(source, "kernel.mim")
+    })
+}
+
+// Lower with `lower`, then run `fn_name` on the checked CPU VM.
+fn eval_with(
+    fn_name: &str,
+    args_json: &str,
+    lower: impl FnOnce(&mut Lowerer) -> Result<(), String>,
+) -> EvalVmResult {
     let parsed: serde_json::Value = match serde_json::from_str(args_json) {
         Ok(v) => v,
         Err(e) => {
@@ -1745,7 +1813,7 @@ pub fn eval_lina_shokado_vm(source: &str, fn_name: &str, args_json: &str) -> Eva
     let _guard = IrbGuard(irb);
 
     let mut lowerer = Lowerer::new(irb);
-    if let Err(err) = lowerer.lower_module(source, "kernel.mim") {
+    if let Err(err) = lower(&mut lowerer) {
         collector.diagnostics.push(Diagnostic {
             severity: "error".into(),
             line: 1,

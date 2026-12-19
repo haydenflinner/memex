@@ -1,0 +1,500 @@
+// ecs-gpu-kit: plan an ECS schedule onto Bento/Shokado GPU kernels.
+//
+// Input is the graph that `std::ecs` compiles: `plan.nodes()` and
+// `plan.waves()`, or the JSON from `plan.to_json()`. `Node`, `Edge` and
+// `Graph` below have the same fields as the std types, so one decode reads
+// either. The kit does not run systems. It decides four things:
+//
+// 1. Which systems can run on the GPU. A per-entity system that reads and
+//    writes flat components and reads resources can. A system that folds
+//    into a resource, sends events, makes commands or needs change ticks
+//    stays on the CPU, with a reason.
+// 2. Which GPU systems fuse into one kernel. A per-entity system touches
+//    only its own entity's row, so a wave barrier between two of them is
+//    program order inside one thread. The fused kernel loads each column
+//    once, keeps every middle value in registers, and stores each written
+//    column once.
+// 3. Where each component is fresh, CPU or GPU, and where a frame must copy
+//    columns between them. These copies are the sync boundaries.
+// 4. Which resource fields bake into the kernel as constants and which stay
+//    live uniforms, and the cache key of each specialised kernel.
+//
+// `fuse_spec` writes the JSON that `shokado_lower_ecs` in
+// `host/shokado-wasm/src/lina_lower/ecs_fuse.rs` reads.
+use std::json;
+
+// r[impl bento.ecs.gpu-eligible]
+struct Node {
+    name: str, stage: str, inputs: [str], outputs: [str], reads: [str], writes: [str],
+    filters: [str], per_entity: bool,
+}
+struct Edge { source: str, target: str }
+struct Graph { systems: [Node], links: [Edge], groups: [[int]] }
+
+// A component or resource with a flat GPU layout: one SoA column per field.
+struct Field { name: str, ty: str }
+struct Comp { name: str, fields: [Field] }
+
+// Lina types to GPU lane types. A float with a unit is an `f32` lane. The
+// checker has already proved the units, so the GPU needs only the number.
+fn lane(ty: str) -> str {
+    if ty == "int" { return "i32" }
+    if ty == "bool" || ty == "str" || ty.starts_with("[") || ty.starts_with("{") { return "" }
+    if ty == "float" { return "f32" }
+    if ty == "any" || ty.ends_with("?") { return "" }
+    if ty.len() > 0 && ty.slice(0, 1) == ty.slice(0, 1).to_lower() { return "f32" }
+    ""
+}
+
+// Build a layout from `fields!(T)` names and types. A field that has no lane
+// leaves the type off the GPU; `flat` reports it.
+fn comp(name: str, names: [str], tys: [str]) -> Comp {
+    let fields: [Field] = []
+    for i in 0..names.len() { fields.push(Field { name = names[i], ty = lane(tys[i]) }) }
+    Comp { name, fields }
+}
+fn flat(c: Comp) -> bool { c.fields.len() > 0 && c.fields.all(|f| f.ty != "") }
+
+fn find(comps: [Comp], name: str) -> Comp? @scans {
+    for c in comps { if c.name == name { return c } }
+    null
+}
+
+// The storage buffer of one field. The Rust lowering uses the same name.
+fn column(component: str, field: str) -> str { component.to_lower() + "_" + field }
+
+fn kind_of(tag: str) -> str { tag.split_once(":")!.0 }
+fn key_of(tag: str) -> str { tag.split_once(":")!.1 }
+
+// Component names in a list of `component:K` tags. A bundle key `A+B` names
+// two components.
+fn components(tags: [str]) -> [str] {
+    let out: [str] = []
+    for tag in tags {
+        if kind_of(tag) == "component" {
+            for k in key_of(tag).split("+") { if !out.contains(k) { out.push(k) } }
+        }
+    }
+    out
+}
+fn union(a: [str], b: [str]) -> [str] {
+    let out = a.map(|x| x)
+    for x in b { if !out.contains(x) { out.push(x) } }
+    out
+}
+fn meets(a: [str], b: [str]) -> bool { a.any(|x| b.contains(x)) }
+
+struct Verdict { name: str, gpu: bool, reason: str }
+
+// r[impl bento.ecs.gpu-eligible]
+fn verdict(n: Node, comps: [Comp]) -> Verdict {
+    let no = |why: str| Verdict { name = n.name, gpu = false, reason = why }
+    if !n.per_entity { return no("runs once per step") }
+    for arg in n.inputs {
+        let kind = kind_of(arg)
+        let key = key_of(arg)
+        if kind == "component" || kind == "inout" || kind == "res" {
+            for k in key.split("+") {
+                let c? = find(comps, k) else { return no(f"{k} has no GPU layout") }
+                if !flat(c) { return no(f"{k} has a field with no GPU lane") }
+            }
+        } else if kind == "inout_res" {
+            return no(f"folds every entity into {key}")
+        } else if kind == "event" {
+            return no(f"reads {key} events")
+        } else if kind == "view" {
+            return no(f"reads a view of {key}")
+        } else if kind == "entity" {
+            return no("reads entity IDs")
+        } else if kind == "optional" {
+            return no(f"reads an optional {key}")
+        }
+    }
+    for out in n.outputs {
+        if out == "cmd" || out == "commands" { return no("makes structural edits") }
+        if find(comps, out) == null { return no(f"{out} has no GPU layout") }
+    }
+    for f in n.filters {
+        let kind = kind_of(f)
+        if kind == "changed" || kind == "added" { return no(f"@{kind} needs change ticks") }
+    }
+    Verdict { name = n.name, gpu = true, reason = "per-entity, flat columns" }
+}
+
+// One step of a frame. `kind` is "cpu" (a system on the CPU), "gpu" (one
+// fused kernel), "upload" or "download" (a sync boundary).
+struct Step { kind: str, kernel: int, systems: [str], columns: [str] }
+struct Kernel {
+    name: str, systems: [str], waves: [int], reads: [str], writes: [str],
+    loads: [str], stores: [str],
+}
+struct GpuPlan {
+    steps: [Step], kernels: [Kernel], verdicts: [Verdict], fresh: {str: str},
+}
+
+// The components whose values a system reads. A filter-only component is
+// not here: its presence is a mask bit, not a column.
+fn node_reads(n: Node) -> [str] {
+    let out: [str] = []
+    for arg in n.inputs {
+        let kind = kind_of(arg)
+        if kind == "component" || kind == "inout" || kind == "view" || kind == "optional" {
+            for k in key_of(arg).split("+") { if !out.contains(k) { out.push(k) } }
+        }
+    }
+    out
+}
+fn node_writes(n: Node) -> [str] { components(n.writes) }
+
+fn field_columns(comps: [Comp], names: [str]) -> [str] @scans {
+    let out: [str] = []
+    for name in names {
+        if let c? = find(comps, name) { for f in c.fields { out.push(column(c.name, f.name)) } }
+    }
+    out
+}
+
+// The kernel loads every column it touches, because a filtered-out entity
+// must store its old value back. It stores only the columns it writes.
+fn seal(k: Kernel, index: int, comps: [Comp]) -> Kernel {
+    let touched = union(k.reads, k.writes)
+    Kernel { name = f"fused_{index}", systems = k.systems, waves = k.waves, reads = k.reads,
+        writes = k.writes, loads = field_columns(comps, touched), stores = field_columns(comps, k.writes) }
+}
+
+fn empty_kernel() -> Kernel {
+    Kernel { name = "", systems = [], waves = [], reads = [], writes = [], loads = [], stores = [] }
+}
+
+// The planner state while it walks one frame.
+struct Walk { steps: [Step], kernels: [Kernel], open: Kernel, fresh: {str: str} }
+
+fn where_fresh(w: Walk, c: str) -> str { w.fresh.get(c) ?? "both" }
+
+// End the open kernel: upload its CPU-fresh inputs, then run it.
+fn close(w: Walk, comps: [Comp]) -> Walk {
+    if w.open.systems.len() == 0 { return w }
+    let index = w.kernels.len()
+    let steps = w.steps.map(|s| s)
+    let fresh: {str: str} = {:}
+    for k in w.fresh.keys() { fresh[k] = w.fresh[k]! }
+    let ups = union(w.open.reads, w.open.writes).filter(|c| where_fresh(w, c) == "cpu")
+    if ups.len() > 0 {
+        steps.push(Step { kind = "upload", kernel = index, systems = [], columns = ups })
+        for c in ups { fresh[c] = "both" }
+    }
+    steps.push(Step { kind = "gpu", kernel = index, systems = w.open.systems, columns = w.open.writes })
+    for c in w.open.writes { fresh[c] = "gpu" }
+    Walk { steps, kernels = [w.kernels, [seal(w.open, index, comps)]].flatten(), open = empty_kernel(), fresh }
+}
+
+// A CPU system: end the kernel if they share a component, download what it
+// reads from the GPU, then run it.
+fn on_cpu(w0: Walk, n: Node, comps: [Comp]) -> Walk @scans {
+    let w = w0
+    if meets(union(node_reads(n), node_writes(n)), union(w.open.reads, w.open.writes)) { w = close(w, comps) }
+    let steps = w.steps.map(|s| s)
+    let fresh: {str: str} = {:}
+    for k in w.fresh.keys() { fresh[k] = w.fresh[k]! }
+    let downs = node_reads(n).filter(|c| where_fresh(w, c) == "gpu")
+    if downs.len() > 0 {
+        steps.push(Step { kind = "download", kernel = -1, systems = [n.name], columns = downs })
+        for c in downs { fresh[c] = "both" }
+    }
+    steps.push(Step { kind = "cpu", kernel = -1, systems = [n.name], columns = node_writes(n) })
+    for c in node_writes(n) { fresh[c] = "cpu" }
+    Walk { steps, kernels = w.kernels, open = w.open, fresh }
+}
+
+fn on_gpu(w: Walk, n: Node, wave: int) -> Walk {
+    let o = w.open
+    let waves = if o.waves.contains(wave) { o.waves } else { [o.waves, [wave]].flatten() }
+    let open = Kernel { name = "", systems = [o.systems, [n.name]].flatten(), waves,
+        reads = union(o.reads, node_reads(n)), writes = union(o.writes, node_writes(n)),
+        loads = [], stores = [] }
+    Walk { steps = w.steps, kernels = w.kernels, open, fresh = w.fresh }
+}
+
+// r[impl bento.ecs.wave-fusion]
+// r[impl bento.ecs.sync-boundary]
+// Walk the waves in order. `start` says where the newest copy of each
+// component lives at the start of the frame: "cpu", "gpu" or "both". A
+// component that is not listed is in "both". Inside a wave the systems are
+// independent, so the GPU systems join the open kernel first. A CPU system
+// of the same wave that shares a component then ends that kernel with the
+// whole wave in it.
+fn plan_frame(g: Graph, comps: [Comp], start: {str: str}) -> GpuPlan {
+    let verdicts = g.systems.map(|n| verdict(n, comps))
+    let w = Walk { steps = [], kernels = [], open = empty_kernel(), fresh = start }
+    for wave in 0..g.groups.len() {
+        for index in g.groups[wave] {
+            if verdicts[index].gpu { w = on_gpu(w, g.systems[index], wave) }
+        }
+        for index in g.groups[wave] {
+            if !verdicts[index].gpu { w = on_cpu(w, g.systems[index], comps) }
+        }
+    }
+    w = close(w, comps)
+    GpuPlan { steps = w.steps, kernels = w.kernels, verdicts, fresh = w.fresh }
+}
+
+// The plan for a frame after the first. Persistent buffers keep GPU writes
+// on the GPU, so the second frame shows the copies every later frame makes.
+fn plan_steady(g: Graph, comps: [Comp]) -> GpuPlan {
+    let first = plan_frame(g, comps, {:})
+    plan_frame(g, comps, first.fresh)
+}
+
+fn decode_graph(text: str) -> Graph! {
+    let g: Graph = json::decode(text)?
+    g
+}
+
+// --- Waves without std::ecs -------------------------------------------------
+// `std::ecs` computes waves in its planner. A page that lists nodes by hand
+// can use this simpler rule: a system goes one wave after the latest earlier
+// system it conflicts with. Two systems conflict when one writes what the
+// other reads or writes.
+fn conflicts(a: Node, b: Node) -> bool @scans {
+    meets(a.writes, union(b.reads, b.writes)) || meets(b.writes, a.reads)
+}
+fn waves_of(nodes: [Node]) -> [[int]] {
+    let wave_of: [int] = []
+    let groups: [[int]] = []
+    for i in 0..nodes.len() {
+        let w = 0
+        for j in 0..i {
+            if conflicts(nodes[j], nodes[i]) && wave_of[j] + 1 > w { w = wave_of[j] + 1 }
+        }
+        wave_of.push(w)
+        while groups.len() <= w { groups.push([]) }
+        groups[w] = [groups[w], [i]].flatten()
+    }
+    groups
+}
+fn graph_of(nodes: [Node]) -> Graph { Graph { systems = nodes, links = [], groups = waves_of(nodes) } }
+
+// A node as std::ecs reflects it from `fn name(args) -> out @filters`.
+// `inputs` use the std tags: `component:Pos`, `inout:Pos`, `res:Clock`,
+// `inout_res:Score`, `event:Hit`, `view:Pos+Enemy`, `entity:`.
+fn system(name: str, inputs: [str], outputs: [str], filters: [str]) -> Node {
+    let reads: [str] = []
+    let writes: [str] = []
+    let per_entity = false
+    for arg in inputs {
+        let kind = kind_of(arg)
+        let key = key_of(arg)
+        if kind == "res" || kind == "event" { reads.push(arg) }
+        else if kind == "inout_res" { reads.push("res:" + key); writes.push("res:" + key) }
+        else {
+            if kind != "view" { per_entity = true }
+            if kind != "entity" {
+                for k in key.split("+") {
+                    reads.push("component:" + k)
+                    if kind == "inout" { writes.push("component:" + k) }
+                }
+            }
+        }
+    }
+    for f in filters { reads.push("component:" + key_of(f)) }
+    for out in outputs {
+        if out != "cmd" && out != "commands" {
+            if per_entity { writes.push("component:" + out) } else { writes.push("res:" + out) }
+        }
+    }
+    Node { name, stage = "Update", inputs, outputs, reads, writes, filters, per_entity }
+}
+
+// --- Memory traffic: the countertop -----------------------------------------
+// One kernel per system streams each system's columns through memory. A
+// fused kernel streams each column once. `entities` lanes of 4 bytes each.
+struct Traffic { unfused: int, fused: int, saved: int, passes_unfused: int, passes_fused: int }
+
+// r[impl bento.ecs.wave-fusion]
+fn traffic(g: Graph, comps: [Comp], p: GpuPlan, entities: int) -> Traffic {
+    let unfused = 0
+    let passes = 0
+    for i in 0..g.systems.len() {
+        if p.verdicts[i].gpu {
+            let n = g.systems[i]
+            let touched = union(node_reads(n), node_writes(n))
+            unfused += (field_columns(comps, touched).len() + field_columns(comps, node_writes(n)).len()) * 4 * entities
+            passes += 1
+        }
+    }
+    let fused = 0
+    for k in p.kernels { fused += (k.loads.len() + k.stores.len()) * 4 * entities }
+    Traffic { unfused, fused, saved = unfused - fused, passes_unfused = passes, passes_fused = p.kernels.len() }
+}
+
+// --- Specialisation ------------------------------------------------------------
+// A baked resource field becomes a constant in the kernel, so `skd_opt` can
+// fold it. A live field stays a uniform that a slider can move each frame.
+// The key changes only when a baked value changes, so a live slider never
+// recompiles the kernel.
+struct Bake { res: str, field: str, value: float }
+
+// r[impl bento.ecs.specialize]
+fn spec_key(k: Kernel, bakes: [Bake]) -> str {
+    let parts = [k.name, k.systems.join("+")]
+    for b in bakes { parts.push(f"{b.res}.{b.field}={b.value}") }
+    parts.join("|")
+}
+
+// The presence bit of each component. A system whose filter set needs no
+// mask (every entity has every column) leaves both bit sets at 0.
+fn bits(comps: [Comp], names: [str]) -> int @scans {
+    let out = 0
+    for i in 0..comps.len() { if names.contains(comps[i].name) { out = out | (1 << i) } }
+    out
+}
+fn filter_keys(n: Node, kind: str) -> [str] {
+    n.filters.filter(|f| kind_of(f) == kind).map(|f| key_of(f))
+}
+
+// The JSON that `shokado_lower_ecs` reads. Field types come from the struct
+// declarations in the Lina source, so the spec only names columns, the order
+// of systems, their masks and the baked constants.
+struct ColumnSpec { component: str, field: str, ty: str, read: bool, write: bool }
+struct SystemSpec { name: str, with_bits: int, without_bits: int }
+struct KernelSpec {
+    name: str, workgroup: int, systems: [SystemSpec], columns: [ColumnSpec], constants: [Bake],
+    has_mask: bool,
+}
+struct FuseSpec { kernels: [KernelSpec] }
+
+// r[impl bento.ecs.wave-fusion]
+fn kernel_spec(g: Graph, comps: [Comp], k: Kernel, bakes: [Bake]) -> KernelSpec {
+    let systems: [SystemSpec] = []
+    let has_mask = false
+    for n in g.systems.filter(|s| k.systems.contains(s.name)) {
+        let name = n.name
+        let without = filter_keys(n, "without")
+        if without.len() > 0 || filter_keys(n, "with").len() > 0 { has_mask = true }
+        let with = union(node_reads(n), filter_keys(n, "with")).filter(|c| !without.contains(c))
+        systems.push(SystemSpec { name, with_bits = bits(comps, with), without_bits = bits(comps, without) })
+    }
+    if !has_mask { systems = systems.map(|s| SystemSpec { name = s.name, with_bits = 0, without_bits = 0 }) }
+    let columns: [ColumnSpec] = []
+    for name in union(k.reads, k.writes) {
+        if let c? = find(comps, name) {
+            for f in c.fields {
+                columns.push(ColumnSpec { component = c.name, field = f.name, ty = f.ty,
+                    read = true, write = k.writes.contains(c.name) })
+            }
+        }
+    }
+    KernelSpec { name = k.name, workgroup = 256, systems, columns, constants = bakes, has_mask }
+}
+
+fn fuse_spec(g: Graph, comps: [Comp], p: GpuPlan, bakes: [Bake]) -> str {
+    json::encode(FuseSpec { kernels = p.kernels.map(|k| kernel_spec(g, comps, k, bakes)) })!
+}
+
+// --- Drawing -------------------------------------------------------------------
+// The same Mark and Scene shapes as `std::ecs` `plan.draw()`. Blue boxes run
+// on the CPU. Green boxes fuse into one GPU kernel; a thick border groups the
+// systems of one kernel. Amber bars are sync boundaries.
+struct Mark {
+    kind: str, x: float, y: float, x2: float = 0.0, y2: float = 0.0,
+    w: float = 0.0, h: float = 0.0, fill: str = "#14233a", stroke: str = "#69819d",
+    stroke_w: float = 1.5, head: float = 7.0, text: str = "", size: float = 12.0,
+}
+struct Scene { w: float, h: float, children: [Mark] }
+
+const CPU_FILL = "#dce8fb"
+const GPU_FILL = "#cdf2dc"
+const SYNC_FILL = "#ffe2b3"
+
+fn text(x: float, y: float, s: str, size: float) -> Mark {
+    Mark { kind = "text", x, y, text = s, size, fill = "#14233a" }
+}
+
+// r[impl bento.ecs.sync-boundary]
+fn draw(p: GpuPlan) -> Scene {
+    let marks: [Mark] = []
+    let x = 12.0
+    let height = 150.0
+    for s in p.steps {
+        if s.kind == "upload" || s.kind == "download" {
+            let arrow = if s.kind == "upload" { "CPU → GPU" } else { "GPU → CPU" }
+            marks.push(Mark { kind = "rect", x, y = 30.0, w = 74.0, h = 110.0, fill = SYNC_FILL, stroke = "#b7791f" })
+            marks.push(text(x + 6.0, 50.0, arrow, 11.0))
+            for i in 0..s.columns.len() { marks.push(text(x + 6.0, 70.0 + i.to_float() * 16.0, s.columns[i], 11.0)) }
+            x += 86.0
+        } else {
+            let gpu = s.kind == "gpu"
+            let fill = if gpu { GPU_FILL } else { CPU_FILL }
+            let rows = s.systems.len().to_float()
+            let h = 34.0 + rows * 22.0
+            if 40.0 + h > height { height = 40.0 + h }
+            let title = if gpu { f"GPU kernel {p.kernels[s.kernel].name}" } else { "CPU" }
+            marks.push(Mark { kind = "rect", x, y = 30.0, w = 180.0, h, fill,
+                stroke = if gpu { "#2f855a" } else { "#4a6fa5" }, stroke_w = if gpu { 3.0 } else { 1.5 } })
+            marks.push(text(x + 8.0, 48.0, title, 12.0))
+            for i in 0..s.systems.len() { marks.push(text(x + 8.0, 70.0 + i.to_float() * 22.0, s.systems[i], 13.0)) }
+            x += 192.0
+        }
+    }
+    marks.push(text(12.0, 16.0, "Frame order, left to right", 12.0))
+    Scene { w = x + 12.0, h = height, children = marks }
+}
+
+// --- A CPU reference for the benchmark -------------------------------------
+// The same three systems the page fuses, written as plain loops over SoA
+// lists. The GPU result must match this one; the benchmark harness in
+// `host/shokado-cluster/ecs-bench` runs the same arithmetic in Rust.
+struct Swarm { x: [float], y: [float], vx: [float], vy: [float] }
+
+fn seed(n: int) -> Swarm {
+    let s = Swarm { x = [], y = [], vx = [], vy = [] }
+    for i in 0..n {
+        let a = (i * 7919 mod 1000).to_float() / 1000.0
+        let b = (i * 104729 mod 1000).to_float() / 1000.0
+        s.x.push(a * 800.0)
+        s.y.push(b * 450.0)
+        s.vx.push((b - 0.5) * 120.0)
+        s.vy.push((a - 0.5) * 120.0)
+    }
+    s
+}
+
+// gravity, integrate and bounce, in that order, for one frame.
+fn step_swarm(s: Swarm, dt: float, g: float, w: float, h: float) -> Swarm {
+    let out = Swarm { x = [], y = [], vx = [], vy = [] }
+    for i in 0..s.x.len() {
+        let vy = s.vy[i] + g * dt
+        let x = s.x[i] + s.vx[i] * dt
+        let y = s.y[i] + vy * dt
+        let vx = s.vx[i]
+        if x < 0.0 || x > w { vx = -vx }
+        if y > h { vy = -vy * 0.9 }
+        out.x.push(x.clamp(0.0, w))
+        out.y.push(y.min(h))
+        out.vx.push(vx)
+        out.vy.push(vy)
+    }
+    out
+}
+
+// --- The live view -------------------------------------------------------------
+// A value with `kind = "gpu"` renders as a GPU view. `bentoecs.lina` lowers
+// `source` with the fuse spec, checks lanes on the VM, then steps the world
+// every frame. Live uniforms use the names `shokado_lower_ecs` gives them.
+struct GpuView { kind: str, text: str }
+struct EcsViewSpec {
+    engine: str, spec: FuseSpec, source: str, entities: int, seed: {str: [float]}, draw: [str],
+    uniforms: {str: float}, steps: int, mask: int, tag_bits: int, tag_every: int, vm_lanes: int,
+    w: int, h: int, world_w: float, world_h: float, read_as: str,
+}
+
+fn uniform_name(res: str, field: str) -> str { res.to_lower() + "_" + field }
+
+// r[impl bento.ecs.persistent-soa]
+fn ecs_view(spec: FuseSpec, source: str, entities: int, seed: {str: [float]}, draw: [str],
+    uniforms: {str: float}, mask: int, tag_bits: int, tag_every: int, w: int, h: int) -> GpuView {
+    let v = EcsViewSpec { engine = "shokado-ecs", spec, source, entities, seed, draw, uniforms,
+        steps = 1, mask, tag_bits, tag_every, vm_lanes = 4, w, h, world_w = w.to_float(),
+        world_h = h.to_float(), read_as = "ecs_timing" }
+    GpuView { kind = "gpu", text = json::encode(v)! }
+}

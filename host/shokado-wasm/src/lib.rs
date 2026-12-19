@@ -13,7 +13,8 @@ pub mod precise;
 pub mod short_circuit;
 pub mod structured_opt;
 pub use lina_lower::{
-    eval_lina_shokado_vm, lower_lina_to_shokado, MimasKernelEntry, MimasLowerResult,
+    eval_ecs_lane_vm, eval_lina_shokado_vm, lower_ecs_fused, lower_lina_to_shokado, EcsFuseSpec,
+    MimasKernelEntry, MimasLowerResult,
 };
 
 const STD_BENTO: &str = include_str!("../vendor/shokado/std.bento");
@@ -1223,6 +1224,38 @@ pub fn shokado_lower_mimas(source: &str, name: &str) -> String {
             r#"{{"ok":false,"version":"","ir":"","diagnostics":[{{"severity":"error","line":1,"col":1,"message":"serialize error: {e}"}}],"entries":[],"functions":[]}}"#
         )
     })
+}
+
+// r[impl bento.ecs.wave-fusion]
+/// Lower the ECS systems that `spec_json` names into fused compute kernels.
+/// The spec comes from `fuse_spec` in `ecs-gpu-kit.lina`.
+#[wasm_bindgen]
+pub fn shokado_lower_ecs(source: &str, spec_json: &str) -> String {
+    serde_json::to_string(&lower_ecs_fused(source, spec_json)).unwrap_or_else(|e| {
+        format!(
+            r#"{{"ok":false,"version":"","ir":"","diagnostics":[{{"severity":"error","line":1,"col":1,"message":"serialize error: {e}"}}],"entries":[],"functions":[]}}"#
+        )
+    })
+}
+
+// r[impl bento.ecs.vm-check]
+/// Run one lane of a fused kernel on the checked CPU VM. `fn_name` is a lane
+/// function such as `fused_0__pos_x`; `args_json` lists the column values,
+/// the mask word when the kernel has one, then the live uniform fields.
+#[wasm_bindgen]
+pub fn shokado_eval_ecs_lane_vm(
+    source: &str,
+    spec_json: &str,
+    fn_name: &str,
+    args_json: &str,
+) -> String {
+    serde_json::to_string(&eval_ecs_lane_vm(source, spec_json, fn_name, args_json)).unwrap_or_else(
+        |e| {
+            format!(
+                r#"{{"ok":false,"value":null,"type":null,"steps_used":0,"diagnostics":[{{"severity":"error","line":1,"col":1,"message":"serialize error: {e}"}}]}}"#
+            )
+        },
+    )
 }
 
 #[wasm_bindgen]
