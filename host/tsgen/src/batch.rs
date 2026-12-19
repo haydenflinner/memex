@@ -240,8 +240,9 @@ pub const RULE_ROOTS: &[(&str, &str)] = &[
 /// `host/web/src/a/x.gen.ts`, and `x.svelte.lina` is `x.gen.svelte.ts`.
 /// `None` when no rule root holds it.
 pub fn rule_module_for(source: &str) -> Option<String> {
+    let norm = source.replace('\\', "/");
     RULE_ROOTS.iter().find_map(|(src, out)| {
-        let sub = source.strip_prefix(src)?.strip_prefix('/')?;
+        let sub = norm.strip_prefix(src)?.strip_prefix('/')?;
         let stem = sub
             .strip_suffix(".lina")
             .or_else(|| sub.strip_suffix(".mimas"))?;

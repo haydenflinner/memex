@@ -132,7 +132,8 @@ const ttyBridge = {
         let ready: Promise<number | null> | null = null;
         const ensure = (): Promise<number | null> => {
             if (child && !child.killed && ready) return ready;
-            const bin = r('../target/debug/literate-ttyd');
+            const ext = process.platform === 'win32' ? '.exe' : '';
+            const bin = r(`../target/debug/literate-ttyd${ext}`);
             if (!existsSync(bin)) return Promise.resolve(null);
             port = 0;
             const proc = spawn(bin, ['--port', '0', '--token', token], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -1105,7 +1106,23 @@ const wasmFresh = {
     configureServer(server: { middlewares: { use: Function } }) {
         // The guard is pure Lina; a warm run takes about a second (stat-keyed cache).
         const root = r('../..');
-        execFile(join(root, 'tools/lina'), ['run', join(root, 'tools/memex-wasm/wasm-guard.lina'), '--', '--no-names'], { cwd: root }, (err, stdout) => {
+        const guardScript = join(root, 'tools/memex-wasm/wasm-guard.lina');
+        const linaCmd = (() => {
+            if (process.platform === 'win32') {
+                for (const rel of [
+                    'host/target/debug/lina.exe',
+                    'host/target/release/lina.exe',
+                    'lina/target/debug/lina.exe',
+                    'lina/target/release/lina.exe',
+                ]) {
+                    const exe = join(root, rel);
+                    if (existsSync(exe)) return { cmd: exe, args: ['run', guardScript, '--', '--no-names'] };
+                }
+                return { cmd: 'sh', args: [join(root, 'tools/lina'), 'run', guardScript, '--', '--no-names'] };
+            }
+            return { cmd: join(root, 'tools/lina'), args: ['run', guardScript, '--', '--no-names'] };
+        })();
+        execFile(linaCmd.cmd, linaCmd.args, { cwd: root }, (err, stdout) => {
             const fails = String(stdout ?? '').split('\n').filter((l) => l.includes('FAIL'));
             for (const l of fails) console.warn(`[wasm-fresh] ${l.trim().replace(/^FAIL /, '')}`);
             if (err && !fails.length) console.warn(`[wasm-fresh] stale check failed: ${err.message}`);
@@ -1919,13 +1936,33 @@ export default defineConfig(({ command, mode }) => {
         const webRoot = r('.');
         let materializedOnce = false;
         const resolveTsgenBin = (): string | null => {
-            const custom = process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, 'debug/tsgen') : null;
+            const exe = process.platform === 'win32' ? '.exe' : '';
+            const customDebug = process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, `debug/tsgen${exe}`) : null;
+            const customRel = process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, `release/tsgen${exe}`) : null;
             const bins = [
-                join(repoRoot, 'host/target/debug/tsgen'),
-                custom,
-                join(repoRoot, 'host/target/release/tsgen'),
-            ].filter((b): b is string => !!b);
-            return bins.find((b) => existsSync(b)) ?? null;
+                join(repoRoot, `host/target/debug/tsgen${exe}`),
+                join(repoRoot, `host/target/release/tsgen${exe}`),
+                customDebug,
+                customRel,
+            ].filter((b): b is string => !!b && existsSync(b));
+            if (!bins.length) return null;
+            bins.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+            return bins[0];
+        };
+        const runToolSync = (tool: string, args: string[]) => {
+            const stdio: ['ignore', number, number] = ['ignore', 2, 2];
+            if (process.platform === 'win32') {
+                if (tool === join(repoRoot, 'tools/tsgen')) {
+                    const exe = resolveTsgenBin();
+                    if (exe) {
+                        execFileSync(exe, args, { cwd: repoRoot, stdio });
+                        return;
+                    }
+                }
+                execFileSync('sh', [tool, ...args], { cwd: repoRoot, stdio });
+                return;
+            }
+            execFileSync(tool, args, { cwd: repoRoot, stdio });
         };
         const ensureMaterialized = () => {
             if (materializedOnce) return;
@@ -1949,15 +1986,9 @@ export default defineConfig(({ command, mode }) => {
             // on it and e2e failed with "vite never came up" (2026-12-10).
             try {
                 if (existsSync(tsgenWrapper)) {
-                    execFileSync(tsgenWrapper, ['sync'], {
-                        cwd: repoRoot,
-                        stdio: 'inherit',
-                    });
+                    runToolSync(tsgenWrapper, ['sync']);
                 } else if (existsSync(ninaBin)) {
-                    execFileSync(ninaBin, ['verify', 'tsgen-eject'], {
-                        cwd: repoRoot,
-                        stdio: 'inherit',
-                    });
+                    runToolSync(ninaBin, ['verify', 'tsgen-eject']);
                 }
             } catch (err) {
                 throw new Error(`[tsgen-watch] failed to materialize ejected .gen.* files: ${err instanceof Error ? err.message : String(err)}`);
@@ -1985,12 +2016,15 @@ export default defineConfig(({ command, mode }) => {
                         return;
                     }
                     running = true;
-                    const bin = resolveTsgenBin() ?? join(repoRoot, 'tools/tsgen');
-                    if (!existsSync(bin)) {
+                    const resolved = resolveTsgenBin();
+                    const wrapper = join(repoRoot, 'tools/tsgen');
+                    if (!resolved && !existsSync(wrapper)) {
                         running = false;
                         return;
                     }
-                    const child = spawn(bin, ['sync'], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+                    const child = !resolved && process.platform === 'win32'
+                        ? spawn('sh', [wrapper, 'sync'], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] })
+                        : spawn(resolved ?? wrapper, ['sync'], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
                     let out = '';
                     child.stdout.on('data', (d) => (out += d));
                     child.stderr.on('data', (d) => (out += d));

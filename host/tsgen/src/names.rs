@@ -171,10 +171,11 @@ pub fn key(name: &str) -> String {
 
 /// The parts of a path as written, with `.` dropped and each `..`
 /// taking back the part before it: `a/./b/../c` is `["a", "c"]`. A `..`
-/// past the start stays.
+/// past the start stays. Backslashes normalize to `/` so Windows paths
+/// never leak into import specifiers.
 pub fn normalize(p: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for part in p.split('/') {
+    for part in p.replace('\\', "/").split('/') {
         match part {
             "" | "." => {}
             ".." if out.last().is_some_and(|l| l != "..") => drop(out.pop()),
@@ -186,20 +187,10 @@ pub fn normalize(p: &str) -> Vec<String> {
 
 /// The import specifier that reaches `to` from the file `from`. Both
 /// are paths as written, relative to one directory. `test/a.gen.test.ts`
-/// and `src/a.gen.ts` give `../src/a.gen.ts`.
+/// and `src/a.gen.ts` give `../src/a.gen.ts`. Backslashes normalize to `/`
+/// so emitted JS/TS imports always use POSIX separators.
 pub fn relative_import(from: &str, to: &str) -> String {
-    let parts = |p: &str| -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for part in p.split('/') {
-            match part {
-                "" | "." => {}
-                ".." if out.last().is_some_and(|l| l != "..") => drop(out.pop()),
-                part => out.push(part.to_string()),
-            }
-        }
-        out
-    };
-    let (mut from, to) = (parts(from), parts(to));
+    let (mut from, to) = (normalize(from), normalize(to));
     from.pop();
     let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
     let ups = from.len() - shared;
@@ -260,5 +251,7 @@ mod tests {
         assert_eq!(relative_import("host/web/test/terms.gen.test.ts", "host/web/src/terms.gen.ts"), "../src/terms.gen.ts");
         assert_eq!(relative_import("a.gen.test.ts", "a.gen.ts"), "./a.gen.ts");
         assert_eq!(relative_import("t/x/a.test.ts", "./t/a.gen.ts"), "../a.gen.ts");
+        assert_eq!(relative_import("src/a.gen.ts", "src\\kit-a.gen.ts"), "./kit-a.gen.ts");
+        assert_eq!(relative_import("host\\web\\test\\a.gen.test.ts", "host\\web\\src\\kit-a.gen.ts"), "../src/kit-a.gen.ts");
     }
 }

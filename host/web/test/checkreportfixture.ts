@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EditorState } from '@codemirror/state';
 import { createServer, type Plugin } from 'vite';
@@ -6,8 +7,8 @@ import type { CheckReport } from '../src/page.ts';
 
 type Card = { id: string; kind: string; text: string };
 
-const appDir = fileURLToPath(new URL('../src/app/', import.meta.url));
-const web = fileURLToPath(new URL('../', import.meta.url));
+const appDir = fileURLToPath(new URL('../src/app/', import.meta.url)).replaceAll('\\', '/');
+const web = fileURLToPath(new URL('../', import.meta.url)).replaceAll('\\', '/');
 const stubs: Record<string, string> = {
     'state/app.svelte.ts': 'export const app = {}',
     'state/ide.svelte.ts': 'export const ide = { specDrift: [] }',
@@ -36,13 +37,19 @@ export async function checkReportFixture(plugins: Plugin[] = []) {
         configFile: false,
         root: web,
         logLevel: 'silent',
+        resolve: {
+            alias: {
+                'literate-wasm-lite': resolve(web, '../wasm/pkg-lite/literate_wasm.js'),
+            },
+        },
         server: { middlewareMode: true, watch: null, ws: false },
         plugins: [
             ...plugins,
             {
                 name: 'check-report-fixture',
                 load(id) {
-                    const path = id.startsWith(appDir) ? id.slice(appDir.length) : id === `${web}src/shipstamp.ts` ? '../shipstamp.ts' : '';
+                    const norm = id.split('?')[0].replaceAll('\\', '/').replace(/^\/@fs/, '').replace(/^\/+(?=[A-Za-z]:\/)/, '');
+                    const path = norm.startsWith(appDir) ? norm.slice(appDir.length) : norm === `${web}src/shipstamp.ts` ? '../shipstamp.ts' : '';
                     return stubs[path];
                 },
             },
