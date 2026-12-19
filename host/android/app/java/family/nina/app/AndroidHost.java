@@ -15,6 +15,7 @@ final class AndroidHost {
     static final int PICK = 751;
     private final MainActivity host;
     private final ProjectFiles files;
+    private final HostBridge hostBridge;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     final OperatorCalls calls;
     private Reply picker;
@@ -22,6 +23,7 @@ final class AndroidHost {
     AndroidHost(MainActivity host) {
         this.host = host;
         files = new ProjectFiles(host);
+        hostBridge = new HostBridge(host);
         calls = new OperatorCalls(host);
         io.execute(files::restore);
     }
@@ -95,6 +97,21 @@ final class AndroidHost {
                         return;
                     }
                     reply.send(null, null);
+                } catch (Exception e) { reply.send(null, e.toString()); }
+            });
+        // r[impl host.window.origin-gate]
+        // r[impl host.window.cap-manifest]
+        WebViewCompat.addWebMessageListener(web, "MemexHost", Collections.singleton(MainActivity.ORIGIN),
+            (view, message, origin, main, proxy) -> {
+                if (!HostBridge.Companion.isOriginAllowed(origin.toString(), main)
+                    || !MainActivity.deviceGrant(host).allowsNetwork()) return;
+                JSONObject args;
+                try { args = new JSONObject(message.getData()); }
+                catch (Exception invalid) { return; }
+                Reply reply = new Reply(proxy, args.optString("id"));
+                try {
+                    if (!host.unlocked()) throw new IllegalStateException("Unlock the app first.");
+                    reply.send(hostBridge.handle(args), null);
                 } catch (Exception e) { reply.send(null, e.toString()); }
             });
     }
