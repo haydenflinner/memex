@@ -3065,16 +3065,17 @@ mod tests {
         // goes quiet, so `settle` can't return. Pause every node and
         // drain the wire instead, then compare the merged state.
         sim.quiesce(10).unwrap();
+        assert!(sim.converged("~pong"));
         assert!(sim.converged("pong"));
 
-        let root = sim.node(0).chan_state("pong").unwrap();
+        let root = sim.node(0).chan_state("~pong").unwrap();
         // Both seats claimed, by different connections.
         let (l, r) = (seat_of(&root, "left"), seat_of(&root, "right"));
         assert!(l.is_some() && r.is_some(), "seats: {root:?}");
         assert_ne!(seat_conn(l.unwrap()), seat_conn(r.unwrap()));
         // `conn` records the holder's printed `chan::id`, one per node.
         let ids: Vec<String> = (0..2)
-            .map(|i| sim.node(i).chan_id("pong").unwrap().to_string())
+            .map(|i| sim.node(i).chan_id("~pong").unwrap().to_string())
             .collect();
         for seat in [l.unwrap(), r.unwrap()] {
             assert!(ids.contains(&seat_conn(seat)), "seat: {seat:?}");
@@ -3132,10 +3133,11 @@ mod tests {
             sim.tick(&[input("s"), input("arrowup")]).unwrap();
         }
         // Mid-partition: neither side has seen the other's writes.
-        assert!(!sim.converged("pong"));
+        assert!(!sim.converged("~pong"));
         // The partition lifts on its own during settle, queued frames
         // deliver in order and the merged map re-unifies.
         sim.settle(60).unwrap();
+        assert!(sim.converged("~pong"));
         assert!(sim.converged("pong"));
     }
 
@@ -3170,14 +3172,15 @@ mod tests {
             sim.tick(&[input("s"), input("arrowdown")]).unwrap();
         }
         sim.quiesce(10).unwrap();
+        assert!(sim.converged("~pong"));
         assert!(sim.converged("pong"));
         // The rebooted node still holds a seat, its conn (the doc's
         // peer id) survived the reboot, and its seat claim was in the
         // persisted doc. Well under HB_TTL, so nothing reaped it.
-        let root = sim.node(1).chan_state("pong").unwrap();
+        let root = sim.node(1).chan_state("~pong").unwrap();
         let (l, r) = (seat_of(&root, "left"), seat_of(&root, "right"));
         assert!(l.is_some() && r.is_some(), "seats: {root:?}");
-        let me = sim.node(1).chan_id("pong").unwrap().to_string();
+        let me = sim.node(1).chan_id("~pong").unwrap().to_string();
         assert!(
             seat_conn(l.unwrap()) == me || seat_conn(r.unwrap()) == me,
             "rebooted node lost its seat: {root:?}"
@@ -3215,8 +3218,9 @@ mod tests {
             "joiner HUD: {hud:?}"
         );
         sim.quiesce(10).unwrap();
+        assert!(sim.converged("~pong"));
         assert!(sim.converged("pong"));
-        let root = sim.node(2).chan_state("pong").unwrap();
+        let root = sim.node(2).chan_state("~pong").unwrap();
         let (l, r) = (seat_of(&root, "left"), seat_of(&root, "right"));
         // Both seats already claimed, the joiner saw them and stayed
         // a spectator rather than overwriting either.
@@ -3245,6 +3249,7 @@ mod tests {
             sim.tick(&[input("s"), input("arrowdown")]).unwrap();
         }
         sim.settle(60).unwrap();
+        assert!(sim.converged("~pong"));
         assert!(sim.converged("pong"));
     }
 
@@ -3278,9 +3283,10 @@ mod tests {
         // don't assert divergence, assert the resync converges either
         // way. A few sync rounds cover snapshots being dropped too.
         for _ in 0..8 {
+            sim.sync("~pong").unwrap();
             sim.sync("pong").unwrap();
             sim.settle(80).unwrap();
-            if sim.converged("pong") {
+            if sim.converged("~pong") && sim.converged("pong") {
                 return;
             }
         }
