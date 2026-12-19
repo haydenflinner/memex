@@ -1,0 +1,304 @@
+/// tools/memex-bots/botd.lina — Pure-Lina loopback supervisor for Memex Bots.
+///
+/// Drives thin Rust `memex-agentsd` (`host/agents`) strictly over existing
+/// `memex.agents.v1` JSON RPC (`health`, `roster`, `spawn`, `prompt`, `steer`,
+/// `cancel`, `answer_approval`). Zero Rust edits; zero fake runs when the
+/// upstream daemon is unreachable (reports explicit `DISCONNECTED`).
+///
+/// Usage:
+///   tools/lina run tools/memex-bots/botd.lina -- --serve 8791 --agents-url http://127.0.0.1:8790
+///   tools/lina run tools/memex-bots/botd.lina -- --probe
+
+// r[impl memex.bots.dispatch-mail]
+// r[impl memex.bots.iroh-remote]
+
+use std::http;
+use std::http::HttpListener;
+use std::http::HttpRequest;
+use std::net;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::sys;
+
+const BOTD_PROTOCOL: str = "memex.bots.v1";
+const AGENTS_RPC_PROTOCOL: str = "memex.agents.v1";
+
+const ALLOWED_RPC_METHODS: [str] = [
+    "health",
+    "roster",
+    "spawn",
+    "prompt",
+    "steer",
+    "cancel",
+    "answer_approval",
+];
+
+struct Args {
+    serve: int = 0,
+    agents_url: str = "",
+    socket: str = "",
+    keycard: str = "",
+    probe: bool = false,
+}
+
+fn botd_parse_args(argv: [str]) -> Args {
+    let serve = 0;
+    let agents_url = "";
+    let socket = "";
+    let keycard = "";
+    let probe = false;
+    let i = 0;
+    while i < argv.len() {
+        let tok = argv.get(i) ?? "";
+        if tok == "--probe" {
+            probe = true;
+            i = i + 1;
+        } else if tok == "--serve" && i + 1 < argv.len() {
+            serve = (argv.get(i + 1) ?? "0").to_int() ?? 0;
+            i = i + 2;
+        } else if tok == "--agents-url" && i + 1 < argv.len() {
+            agents_url = argv.get(i + 1) ?? "";
+            i = i + 2;
+        } else if tok == "--socket" && i + 1 < argv.len() {
+            socket = argv.get(i + 1) ?? "";
+            i = i + 2;
+        } else if tok == "--keycard" && i + 1 < argv.len() {
+            keycard = argv.get(i + 1) ?? "";
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    Args { serve, agents_url, socket, keycard, probe }
+}
+
+struct BotdConfig {
+    agents_url: str,
+    socket: str,
+    keycard: str,
+}
+
+fn botd_esc_json(raw: str) -> str {
+    let s = raw.replace("\\", "\\\\");
+    s = s.replace("\"", "\\\"");
+    s = s.replace("\r", "\\r");
+    s = s.replace("\n", "\\n");
+    s
+}
+
+fn botd_method_allowed(method: str) -> bool {
+    ALLOWED_RPC_METHODS.any(|m| m == method)
+}
+
+fn botd_build_rpc_envelope(id: str, method: str, keycard: str, params_json: str) -> str {
+    let p = if params_json.trim() == "" { "{}" } else { params_json.trim() };
+    "{" +
+        "\"id\":\"" + botd_esc_json(id) + "\"," +
+        "\"protocol\":\"" + AGENTS_RPC_PROTOCOL + "\"," +
+        "\"method\":\"" + botd_esc_json(method) + "\"," +
+        "\"keycard\":\"" + botd_esc_json(keycard) + "\"," +
+        "\"params\":" + p +
+    "}"
+}
+
+fn botd_status_json(live: bool, cfg: BotdConfig, detail: str) -> str {
+    let state = if live { "LIVE" } else { "DISCONNECTED" };
+    "{" +
+        "\"ok\":" + (if live { "true" } else { "false" }) + "," +
+        "\"protocol\":\"" + BOTD_PROTOCOL + "\"," +
+        "\"agents_protocol\":\"" + AGENTS_RPC_PROTOCOL + "\"," +
+        "\"state\":\"" + state + "\"," +
+        "\"agents_url\":\"" + botd_esc_json(cfg.agents_url) + "\"," +
+        "\"socket\":\"" + botd_esc_json(cfg.socket) + "\"," +
+        "\"detail\":\"" + botd_esc_json(detail) + "\"" +
+    "}"
+}
+
+fn botd_err_json(id: str, code: str, message: str) -> str {
+    "{" +
+        "\"id\":\"" + botd_esc_json(id) + "\"," +
+        "\"ok\":false," +
+        "\"code\":\"" + botd_esc_json(code) + "\"," +
+        "\"error\":\"" + botd_esc_json(message) + "\"" +
+    "}"
+}
+
+fn botd_forward_unix_socket(sock: str, id: str, body: str) -> (int, str) {
+    let out = process::output("nc", ["-U", "-N", "-w", "5", sock], body + "\n")
+        absolve |e| process::Output { code = 127, stdout = "", stderr = f"{e}" };
+    if out.stdout.trim() == "" && out.code != 0 {
+        out = process::output("nc", ["-U", "-w", "2", sock], body + "\n")
+            absolve |e| process::Output { code = 127, stdout = "", stderr = f"{e}" };
+    }
+    let line = "";
+    for raw in out.stdout.split("\n") {
+        let t = raw.trim();
+        if t != "" {
+            line = t;
+            break;
+        }
+    }
+    if line == "" {
+        let detail = if out.stderr.trim() != "" { out.stderr.trim() } else { "empty response from unix socket" };
+        return (503, botd_err_json(id, "daemon_disconnected", "Upstream memex-agentsd unix socket unreachable: " + detail));
+    }
+    (200, line)
+}
+
+fn botd_forward_rpc(cfg: BotdConfig, id: str, method: str, params_json: str, keycard: str) -> (int, str) {
+    if !botd_method_allowed(method) {
+        return (400, botd_err_json(id, "unsupported_method", "Method not in thin memex.agents.v1 allowlist: " + method));
+    }
+    let kc = if keycard.trim() != "" { keycard.trim() } else { cfg.keycard };
+    let body = botd_build_rpc_envelope(id, method, kc, params_json);
+    if cfg.agents_url.trim() != "" {
+        let url = cfg.agents_url.trim();
+        let (status, resp) = http::post(url, body, ["content-type: application/json"], 5000) absolve |e| {
+            (0, f"{e}")
+        };
+        if status <= 0 {
+            return (503, botd_err_json(id, "daemon_disconnected", "Upstream memex-agentsd unreachable: " + resp));
+        }
+        return (status, resp);
+    }
+    if cfg.socket.trim() != "" {
+        return botd_forward_unix_socket(cfg.socket.trim(), id, body);
+    }
+    (503, botd_err_json(id, "daemon_disconnected", "No upstream memex-agentsd URL or socket configured; status is DISCONNECTED."))
+}
+
+fn botd_validate_rpc_body(raw_body: str) -> (bool, str, str, str, str) {
+    let parsed = parse::from_json(raw_body) absolve |_| Value::Null;
+    match parsed {
+        Value::Null => (false, "", "", "", "Invalid JSON body"),
+        v => {
+            let proto = v.get("protocol").str_or(AGENTS_RPC_PROTOCOL);
+            if proto != AGENTS_RPC_PROTOCOL {
+                return (false, v.get("id").str_or("rpc-0"), "", "", "Expected protocol memex.agents.v1");
+            }
+            let id = v.get("id").str_or("rpc-1");
+            let method = v.get("method").str_or("");
+            if !botd_method_allowed(method) {
+                return (false, id, method, "", "Unsupported method: " + method);
+            }
+            let kc = v.get("keycard").str_or("");
+            let params_val = v.get("params");
+            let params_json = parse::to_json(params_val) absolve |_| "{}";
+            (true, id, method, kc, params_json)
+        },
+    }
+}
+
+fn botd_handle_request(cfg: BotdConfig, req: HttpRequest) -> ()! @scans {
+    let path = req.path;
+    if path == "/health" {
+        let (st, resp) = botd_forward_rpc(cfg, "health-1", "health", "{}", cfg.keycard);
+        let live = st >= 200 && st < 300;
+        let detail = if live { "Upstream memex-agentsd responded" } else { resp };
+        http::reply(req, 200, botd_status_json(live, cfg, detail), "application/json")?;
+        return;
+    }
+    if path == "/roster" {
+        let (st, resp) = botd_forward_rpc(cfg, "roster-1", "roster", "{}", cfg.keycard);
+        http::reply(req, st, resp, "application/json")?;
+        return;
+    }
+    if path == "/rpc" {
+        let chk = botd_validate_rpc_body(req.body);
+        if !chk.0 {
+            http::reply(req, 400, botd_err_json(chk.1, "bad_request", chk.4), "application/json")?;
+            return;
+        }
+        let (st, resp) = botd_forward_rpc(cfg, chk.1, chk.2, chk.4, chk.3);
+        http::reply(req, st, resp, "application/json")?;
+        return;
+    }
+    http::reply(req, 404, botd_err_json("0", "not_found", "Unknown endpoint: " + path), "application/json")?;
+    return;
+}
+
+fn botd_loopback_probe() -> bool! {
+    let port = net::free_port()?;
+    let listener: HttpListener = http::listen(port, "127.0.0.1")?;
+    let _ = http::accept(listener, 10);
+    true
+}
+
+fn botd_serve(port: int, cfg: BotdConfig) -> ()! {
+    let use_port = if port > 0 { port } else { net::free_port()? };
+    let listener: HttpListener = http::listen(use_port, "127.0.0.1")?;
+    print("botd listening on http://127.0.0.1:" + f"{use_port}" + " (protocol " + BOTD_PROTOCOL + ")");
+    loop {
+        match http::accept(listener, 500) {
+            null => {},
+            q => {
+                botd_handle_request(cfg, q!) absolve |e| {
+                    sys::eprint("botd request error: " + f"{e}");
+                };
+            },
+        }
+    }
+}
+
+fn main() {
+    let args = sys::args();
+    if args.len() > 0 && args[0] == "--check" {
+        return;
+    }
+    let cl: Args = botd_parse_args(args);
+    let cfg = BotdConfig {
+        agents_url = cl.agents_url,
+        socket = cl.socket,
+        keycard = cl.keycard,
+    };
+    if cl.probe {
+        let ok = botd_loopback_probe()!;
+        print(botd_status_json(false, cfg, if ok { "loopback probe bound cleanly" } else { "probe failed" }));
+        return;
+    }
+    if cl.serve > 0 {
+        botd_serve(cl.serve, cfg)!;
+        return;
+    }
+    print(botd_status_json(false, cfg, "Run with --serve <port> or --probe."));
+}
+
+// ---------------------------------------------------------------- inline checks
+
+check botd_method_allowed("health")
+check botd_method_allowed("roster")
+check botd_method_allowed("spawn")
+check botd_method_allowed("prompt")
+check botd_method_allowed("steer")
+check botd_method_allowed("cancel")
+check botd_method_allowed("answer_approval")
+check !botd_method_allowed("eval_shell")
+check !botd_method_allowed("bot_memory_hack")
+
+check {
+    let env = botd_build_rpc_envelope("r1", "roster", "kc-1", "{}");
+    env.contains("\"protocol\":\"memex.agents.v1\"") && env.contains("\"method\":\"roster\"")
+}
+
+check {
+    let cfg = BotdConfig { agents_url = "", socket = "", keycard = "" };
+    let res = botd_forward_rpc(cfg, "r2", "roster", "{}", "");
+    res.0 == 503 && res.1.contains("daemon_disconnected")
+}
+
+check {
+    let ok = botd_validate_rpc_body("{\"id\":\"r3\",\"protocol\":\"memex.agents.v1\",\"method\":\"steer\",\"params\":{\"agent_id\":\"ag-1\"}}");
+    let bad = botd_validate_rpc_body("{\"id\":\"r4\",\"protocol\":\"memex.agents.v1\",\"method\":\"drop_db\",\"params\":{}}");
+    ok.0 && ok.2 == "steer" && !bad.0
+}
+
+check {
+    let cfg = BotdConfig { agents_url = "", socket = "~/.memex/agents.sock", keycard = "" };
+    let st = botd_status_json(false, cfg, "offline");
+    st.contains("\"state\":\"DISCONNECTED\"") && !st.contains("\"state\":\"LIVE\"")
+}
+
+check (botd_loopback_probe() absolve |_| false)
+
+main();

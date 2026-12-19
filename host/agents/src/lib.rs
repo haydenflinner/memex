@@ -11,6 +11,7 @@ pub mod driver;
 pub mod drivers;
 pub mod guard;
 pub mod ipc;
+pub mod otel;
 pub mod protocol;
 pub mod pty_bridge;
 
