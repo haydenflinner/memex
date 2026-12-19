@@ -105,6 +105,22 @@ class MainActivity : ComponentActivity() {
     private val reflexSentAtMs = mutableMapOf<Int, Long>()
     private var lastReflexBeepAtMs = 0L
 
+    // r[impl host.window.cap-manifest]
+    private val memexHostBridge by lazy {
+        HostBridge(
+            context = this,
+            onHudDisplay = { text, _ ->
+                if (text.isNotBlank()) say(text, "hud.display")
+            },
+            onVoiceCapture = { active ->
+                if (active) startAmbientListening() else stopAmbientListening()
+            },
+            onCameraSnap = {
+                requestGlance(System.currentTimeMillis())
+            },
+        )
+    }
+
     private fun buildConfigRelayUrl(): String {
         for (className in listOf("family.nina.app.BuildConfig", "family.nina.glassesbridge.BuildConfig")) {
             val value = runCatching {
@@ -434,6 +450,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    // r[impl host.window.origin-gate]
+    /** Dispatch one `memex.host.v1` request from an explicitly verified origin. */
+    fun handleMemexHostRequest(originUrl: String?, isMainFrame: Boolean, rawMessage: String): JSONObject =
+        memexHostBridge.handleGated(originUrl, isMainFrame, rawMessage)
 
     inner class ReflexBridge {
         @JavascriptInterface

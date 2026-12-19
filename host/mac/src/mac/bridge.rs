@@ -1,4 +1,5 @@
 use super::*;
+use crate::host_bridge::HostBridge;
 use crate::llm::{
     EventSink, LlmManager, is_allowed_origin, is_frame_origin_allowed, memory_pressure,
 };
@@ -16,7 +17,12 @@ thread_local! {
 }
 
 static LLM_MANAGER: OnceLock<Arc<LlmManager>> = OnceLock::new();
+static HOST_BRIDGE: OnceLock<Arc<HostBridge>> = OnceLock::new();
 static LLM_WEBVIEW: AtomicUsize = AtomicUsize::new(0);
+
+fn host_bridge() -> Arc<HostBridge> {
+    Arc::clone(HOST_BRIDGE.get_or_init(|| Arc::new(HostBridge::new())))
+}
 
 unsafe extern "C" {
     #[link_name = "_dispatch_main_q"]
@@ -357,8 +363,11 @@ extern "C-unwind" fn receive(
         };
         let name = string(msg_send![msg, name]);
         // r[impl host.native.llm-origin-gate]
+        // r[impl host.window.origin-gate]
         let result = if name == "memexLlm" {
             llm_manager().handle(&request, llm_event_sink())
+        } else if name == "memexHost" {
+            host_bridge().handle(&request)
         } else {
             handle(&request, this)
         };
@@ -409,6 +418,9 @@ pub(super) unsafe fn attach(config: *mut AnyObject, delegate: *mut AnyObject, ba
         let _: () = msg_send![controller, addScriptMessageHandlerWithReply:delegate, contentWorld:world, name:ns_string("memexProject")];
         // r[impl host.native.llm-bridge]
         let _: () = msg_send![controller, addScriptMessageHandlerWithReply:delegate, contentWorld:world, name:ns_string("memexLlm")];
+        // r[impl host.window.cap-manifest]
+        let _: () = msg_send![controller, addScriptMessageHandlerWithReply:delegate, contentWorld:world, name:ns_string("memexHost")];
         let _ = llm_manager();
+        let _ = host_bridge();
     }
 }

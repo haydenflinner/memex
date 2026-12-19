@@ -80,6 +80,7 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, WKUIDelegate,
 {
   let server = MemexServer(root: Bundle.main.bundleURL.appendingPathComponent("dist"))
   lazy var project = ProjectFsBridge(events: server.events)
+  let hostBridge = HostBridge()
   lazy var llm = LlmBridge { [weak self] payload in
     guard let self,
       let bytes = try? JSONSerialization.data(withJSONObject: payload, options: []),
@@ -105,6 +106,9 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, WKUIDelegate,
       handler, contentWorld: .page, name: "memexProject")
     configuration.userContentController.addScriptMessageHandler(
       handler, contentWorld: .page, name: "memexLlm")
+    // r[impl host.window.cap-manifest]
+    configuration.userContentController.addScriptMessageHandler(
+      handler, contentWorld: .page, name: "memexHost")
     configuration.userContentController.addScriptMessageHandler(
       handler, contentWorld: .page, name: "ipadShare")
     #if DEBUG
@@ -308,6 +312,11 @@ final class MemexWebView: UIViewController, WKNavigationDelegate, WKUIDelegate,
       // r[impl host.native.llm-origin-gate]
       if message.name == "memexLlm" {
         editor.llm.request(body, reply: reply)
+        return
+      }
+      // r[impl host.window.origin-gate]
+      if message.name == "memexHost" {
+        editor.hostBridge.request(body, reply: reply)
         return
       }
       if message.name == "ipadShare" {
