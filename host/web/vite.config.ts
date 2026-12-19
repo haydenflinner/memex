@@ -5,7 +5,7 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { existsSync, readFileSync, readdirSync, cpSync, statSync, watch, mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve, sep, extname, dirname } from 'node:path';
+import { join, resolve, sep, extname, dirname, delimiter } from 'node:path';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
 import { brotliCompress, constants, gzip, gzipSync } from 'node:zlib';
@@ -16,6 +16,42 @@ import { selectBrand, brandIndex, brandPublic, brandedPublicFiles, type AppBrand
 import { sourceDigest, readStamp } from './scripts/wasm-stamp.mjs';
 
 const r = (p: string) => fileURLToPath(new URL(p, import.meta.url));
+
+// Windows runs no shebang scripts: `tools/lina` and `tools/tsgen` are POSIX
+// `sh` wrappers, and `spawn`/`execFile` on one fails with ENOENT or EFTYPE.
+// On win32 take the built `.exe` the wrapper itself would pick, then one on
+// PATH, then the wrapper run through a POSIX `sh` (Git for Windows) when
+// PATH has one. POSIX keeps the wrapper, so freshness checks still run.
+// This stays here, not in a `.lina` module: it runs before tsgen has
+// ejected anything.
+const IS_WIN = process.platform === 'win32';
+const EXE = IS_WIN ? '.exe' : '';
+const onPath = (name: string): string | null => {
+    for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+        if (dir && existsSync(join(dir, name))) return join(dir, name);
+    }
+    return null;
+};
+type ToolCmd = { cmd: string; pre: string[] };
+function toolCmd(root: string, tool: 'lina' | 'tsgen'): ToolCmd | null {
+    const pinned = tool === 'lina' ? process.env.LINA_BIN : process.env.TSGEN_BIN;
+    if (pinned && existsSync(pinned)) return { cmd: pinned, pre: [] };
+    const wrapper = join(root, 'tools', tool);
+    if (!IS_WIN) return existsSync(wrapper) ? { cmd: wrapper, pre: [] } : null;
+    const target = process.env.CARGO_TARGET_DIR;
+    const built = [
+        join(root, 'host', 'target', 'debug', tool + EXE),
+        target ? join(target, 'debug', tool + EXE) : null,
+        join(root, 'host', 'target', 'release', tool + EXE),
+        tool === 'lina' ? join(root, 'lina', 'target', 'debug', 'lina.exe') : null,
+        tool === 'lina' ? join(root, 'lina', 'target', 'release', 'lina.exe') : null,
+    ].find((b): b is string => !!b && existsSync(b));
+    if (built) return { cmd: built, pre: [] };
+    const listed = onPath(tool + EXE);
+    if (listed) return { cmd: listed, pre: [] };
+    const sh = onPath('sh.exe') ?? onPath('bash.exe');
+    return sh && existsSync(wrapper) ? { cmd: sh, pre: [wrapper] } : null;
+}
 
 // FNV-1a 64, hex. Shared with host/wasm/build.rs — the two sides must
 // hash the porcelain text identically.
@@ -132,8 +168,7 @@ const ttyBridge = {
         let ready: Promise<number | null> | null = null;
         const ensure = (): Promise<number | null> => {
             if (child && !child.killed && ready) return ready;
-            const ext = process.platform === 'win32' ? '.exe' : '';
-            const bin = r(`../target/debug/literate-ttyd${ext}`);
+            const bin = r('../target/debug/literate-ttyd' + EXE);
             if (!existsSync(bin)) return Promise.resolve(null);
             port = 0;
             const proc = spawn(bin, ['--port', '0', '--token', token], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -349,7 +384,7 @@ const buildHealth = {
                                 ready: !!bd?.hasBuildOutput,
                                 stale: !!state?.hasStaleOutput,
                                 error: err ? String(err.message ?? err) : null,
-                                lkgRollback: process.env.NINA_LKG_FALLBACK || null,
+                                lkgRollback: process.env.MEMEX_LKG_FALLBACK || null,
                             }),
                         );
                     })
@@ -1106,23 +1141,9 @@ const wasmFresh = {
     configureServer(server: { middlewares: { use: Function } }) {
         // The guard is pure Lina; a warm run takes about a second (stat-keyed cache).
         const root = r('../..');
-        const guardScript = join(root, 'tools/memex-wasm/wasm-guard.lina');
-        const linaCmd = (() => {
-            if (process.platform === 'win32') {
-                for (const rel of [
-                    'host/target/debug/lina.exe',
-                    'host/target/release/lina.exe',
-                    'lina/target/debug/lina.exe',
-                    'lina/target/release/lina.exe',
-                ]) {
-                    const exe = join(root, rel);
-                    if (existsSync(exe)) return { cmd: exe, args: ['run', guardScript, '--', '--no-names'] };
-                }
-                return { cmd: 'sh', args: [join(root, 'tools/lina'), 'run', guardScript, '--', '--no-names'] };
-            }
-            return { cmd: join(root, 'tools/lina'), args: ['run', guardScript, '--', '--no-names'] };
-        })();
-        execFile(linaCmd.cmd, linaCmd.args, { cwd: root }, (err, stdout) => {
+        const lina = toolCmd(root, 'lina');
+        if (!lina) console.warn('[wasm-fresh] no lina binary: build it, or set LINA_BIN');
+        else execFile(lina.cmd, [...lina.pre, 'run', join(root, 'tools/memex-wasm/wasm-guard.lina'), '--', '--no-names'], { cwd: root }, (err, stdout) => {
             const fails = String(stdout ?? '').split('\n').filter((l) => l.includes('FAIL'));
             for (const l of fails) console.warn(`[wasm-fresh] ${l.trim().replace(/^FAIL /, '')}`);
             if (err && !fails.length) console.warn(`[wasm-fresh] stale check failed: ${err.message}`);
@@ -1936,12 +1957,11 @@ export default defineConfig(({ command, mode }) => {
         const webRoot = r('.');
         let materializedOnce = false;
         const resolveTsgenBin = (): string | null => {
-            const exe = process.platform === 'win32' ? '.exe' : '';
-            const customDebug = process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, `debug/tsgen${exe}`) : null;
-            const customRel = process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, `release/tsgen${exe}`) : null;
+            const customDebug = process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, 'debug', 'tsgen' + EXE) : null;
+            const customRel = process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, 'release', 'tsgen' + EXE) : null;
             const bins = [
-                join(repoRoot, `host/target/debug/tsgen${exe}`),
-                join(repoRoot, `host/target/release/tsgen${exe}`),
+                join(repoRoot, 'host', 'target', 'debug', 'tsgen' + EXE),
+                join(repoRoot, 'host', 'target', 'release', 'tsgen' + EXE),
                 customDebug,
                 customRel,
             ].filter((b): b is string => !!b && existsSync(b));
@@ -1949,46 +1969,33 @@ export default defineConfig(({ command, mode }) => {
             bins.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
             return bins[0];
         };
-        const runToolSync = (tool: string, args: string[]) => {
-            const stdio: ['ignore', number, number] = ['ignore', 2, 2];
-            if (process.platform === 'win32') {
-                if (tool === join(repoRoot, 'tools/tsgen')) {
-                    const exe = resolveTsgenBin();
-                    if (exe) {
-                        execFileSync(exe, args, { cwd: repoRoot, stdio });
-                        return;
-                    }
-                }
-                execFileSync('sh', [tool, ...args], { cwd: repoRoot, stdio });
-                return;
-            }
-            execFileSync(tool, args, { cwd: repoRoot, stdio });
-        };
         const ensureMaterialized = () => {
             if (materializedOnce) return;
             materializedOnce = true;
-            // Fast path when `tools/nina verify dev-ready` / `web-bundle` already verified
+            // Fast path when `tools/memex verify dev-ready` / `web-bundle` already verified
             // `tsgen-eject` in this invocation and the outputs manifest + files are present.
             if (
-                process.env.NINA_DAG_VERIFIED === '1' &&
+                process.env.MEMEX_DAG_VERIFIED === '1' &&
                 existsSync(join(webRoot, '.tsgen-outputs.ARTIFACT.json')) &&
                 existsSync(join(webRoot, 'src/lina.gen.ts'))
             ) {
                 return;
             }
-            const ninaBin = join(repoRoot, 'tools/nina');
-            const tsgenWrapper = join(repoRoot, 'tools/tsgen');
-            // `tools/tsgen sync` first: it rewrites only the outputs whose
-            // source changed and takes about 3 s. `tools/nina verify
-            // tsgen-eject` reaches the same files, but the memex CLI takes
-            // about 35 s to start, and this runs before vite listens, so
-            // every dev start and every e2e `serve()` (30 s limit) waited
-            // on it and e2e failed with "vite never came up" (2026-12-10).
+            // `tsgen sync` first: it rewrites only the outputs whose source
+            // changed and takes about 3 s. `tools/memex verify tsgen-eject`
+            // reaches the same files, but the memex CLI takes about 35 s to
+            // start, and this runs before vite listens, so every dev start
+            // and every e2e `serve()` (30 s limit) waited on it and e2e
+            // failed with "vite never came up" (2026-12-10).
+            const tsgen = toolCmd(repoRoot, 'tsgen');
             try {
-                if (existsSync(tsgenWrapper)) {
-                    runToolSync(tsgenWrapper, ['sync']);
-                } else if (existsSync(ninaBin)) {
-                    runToolSync(ninaBin, ['verify', 'tsgen-eject']);
+                if (tsgen) {
+                    execFileSync(tsgen.cmd, [...tsgen.pre, 'sync'], {
+                        cwd: repoRoot,
+                        stdio: ['ignore', 2, 2],
+                    });
+                } else {
+                    console.warn('[tsgen-watch] no tsgen binary or wrapper: run `cargo build -p tsgen`, or set TSGEN_BIN');
                 }
             } catch (err) {
                 throw new Error(`[tsgen-watch] failed to materialize ejected .gen.* files: ${err instanceof Error ? err.message : String(err)}`);
@@ -2016,15 +2023,13 @@ export default defineConfig(({ command, mode }) => {
                         return;
                     }
                     running = true;
-                    const resolved = resolveTsgenBin();
-                    const wrapper = join(repoRoot, 'tools/tsgen');
-                    if (!resolved && !existsSync(wrapper)) {
+                    const built = resolveTsgenBin();
+                    const tool = built ? { cmd: built, pre: [] } : toolCmd(repoRoot, 'tsgen');
+                    if (!tool) {
                         running = false;
                         return;
                     }
-                    const child = !resolved && process.platform === 'win32'
-                        ? spawn('sh', [wrapper, 'sync'], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] })
-                        : spawn(resolved ?? wrapper, ['sync'], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
+                    const child = spawn(tool.cmd, [...tool.pre, 'sync'], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] });
                     let out = '';
                     child.stdout.on('data', (d) => (out += d));
                     child.stderr.on('data', (d) => (out += d));

@@ -37,6 +37,9 @@ try {
     // The operator publishes a public page: `setListed` files the name
     // into the catalog, `access('read')` answers readers.
     await E.boot(net.url + frag);
+    // A keycard link asks first, in the ask stack, not a confirm() box.
+    await E.waitFor(`!!document.querySelector('.ticketask')`, { timeout: 60000, label: 'the keycard link asks' });
+    await E.clickQuery(`[...document.querySelectorAll('.ticketask button')].find((b) => b.textContent.trim() === 'Go on')`);
     await E.waitFor(`__lit.network().connected && __lit.network().person === ${JSON.stringify(keeperPerson)}`, {
         timeout: 120000,
         label: 'E is the keeper person',

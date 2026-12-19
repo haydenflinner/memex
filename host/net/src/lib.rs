@@ -14,6 +14,8 @@ use wasm_bindgen::prelude::*;
 
 /// The `memex/mesh/0` service mesh from a tab.
 mod mesh;
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+mod ladder;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod webrtc;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -671,6 +673,12 @@ impl Conn {
         }
         if !any {
             webrtc::dbg(&format!("refreshDirect {remote}: no open paths"));
+            return;
+        }
+        // A peer whose channels keep dying young holds on the relay for a
+        // while (`ladder.rs`); a refresh must not restart the flap cycle.
+        if !self.rtc.may_offer(remote.as_bytes()) {
+            webrtc::dbg(&format!("refreshDirect {remote}: held on the relay"));
             return;
         }
         // The JSEP signaling conn dials these addrs, the known paths

@@ -36,7 +36,7 @@
     # all native-only, so the composed src scopes them out of members
     # (a wasm32 deps layer can't compile that tree anyway).
     iroh-src = {
-      url = "github:haydenflinner/iroh/8176c1a0dd99d0d8be48dde1d4ef504a7e5f8a16";
+      url = "github:haydenflinner/iroh/2812ff686324aa367a10d44ea48e0410c7532acd";
       flake = false;
     };
     kurbo-src = {
@@ -48,7 +48,7 @@
       flake = false;
     };
     iroh-webrtc-src = {
-      url = "github:haydenflinner/iroh-webrtc-transport/4c5272e3716138665884a3befac8e307ce707404";
+      url = "github:haydenflinner/iroh-webrtc-transport/6af318c1a09fc0ad44dfedd9f0793f61b692fbfa";
       flake = false;
     };
   };

@@ -152,7 +152,7 @@
     import { setListed, openShareSheet, EYE_W, EYE_H, deleteHistory, eyeDown, eyeMove, eyeUp, pagePublished, publishCopy, unpublishCopy } from './app/access';
     import { isAndroidShell, requestPinSetup } from './app/androidpin';
     import { stageSet, stageRewind, personCreate, personClaim, personRemoveDevice, dockShowOffer, appIntent, wizLandChoices, wizRecover, personRelease, personKeycardSaved, personRotateCard, keycardTicket } from './app/person';
-    import { openTicket, joinAccept, joinDecline, shareRole, libraryCopyPage } from './app/share';
+    import { openTicket, joinAccept, joinDecline, ticketAccept, ticketDecline, shareRole, libraryCopyPage } from './app/share';
     import { shareUrl } from './app/sharepage';
     import { pageIsGuest, makeMyCopy } from './app/assign';
     import { copyAgentInvite, revokeAgentInvite } from './app/inviteagent';
@@ -5167,9 +5167,20 @@
                 </div>
             </div>
         {/if}
-        {#if acl.linkAsk || acl.readAsk || acl.capAsk}
+        {#if acl.ticketAsk || acl.linkAsk || acl.readAsk || acl.capAsk}
             <!-- The asks stack top-down — no per-dialog offsets to collide. -->
             <div class="askstack">
+                {#if acl.ticketAsk}
+                    <!-- A sign-in or pairing link (app/ticketguard). It asks
+                         here, not in a confirm() box: a modal box stops the
+                         page and hangs an automated session. -->
+                    <div class="enginecrash readask ticketask" role="alertdialog" aria-label="link asks first">
+                        <span>{acl.ticketAsk.question}</span>
+                        {@render popoverClose(() => ticketDecline())}
+                        <button class="ticketask-go" onclick={(e) => ticketAccept(e)}>Go on</button>
+                        <button onclick={() => ticketDecline()}>Don't use it</button>
+                    </div>
+                {/if}
                 {#if acl.linkAsk}
                     <div class="enginecrash readask linkask" role="alertdialog" aria-label="open outside link">
                         <span>“{acl.linkAsk.from}” wants to open <b class="linkask-url">{acl.linkAsk.url}</b></span>

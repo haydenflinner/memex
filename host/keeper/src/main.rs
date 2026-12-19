@@ -930,6 +930,9 @@ fn watch_paths(conn: iroh::endpoint::Connection, world: Arc<Mutex<World>>) {
     tokio::spawn(async move {
         let mut selected: Option<&'static str> = None;
         let mut ever_direct = false;
+        // When the current direct path was selected, to tell a flap (a
+        // channel that dies young) from an honest late downgrade.
+        let mut direct_since: Option<std::time::Instant> = None;
         let mut first_at: Option<std::time::Instant> = None;
         let initial_kind = conn
             .paths()
@@ -940,6 +943,9 @@ fn watch_paths(conn: iroh::endpoint::Connection, world: Arc<Mutex<World>>) {
             selected = Some(kind);
             ever_direct = kind == "webrtc" || kind == "ip";
             first_at = Some(std::time::Instant::now());
+            if ever_direct {
+                direct_since = first_at;
+            }
             world.lock().await.transport.transport_initial(kind);
         }
         let mut events = conn.path_events();
@@ -954,8 +960,20 @@ fn watch_paths(conn: iroh::endpoint::Connection, world: Arc<Mutex<World>>) {
                     if let Some(old) = selected {
                         w.transport.transport_selected(old, new, ms);
                         eprintln!("keeper: path {old} -> {new} after {ms}ms");
+                        let new_direct = new == "webrtc" || new == "ip";
+                        let old_direct = old == "webrtc" || old == "ip";
+                        if old_direct && !new_direct {
+                            if let Some(at) = direct_since.take() {
+                                w.transport.transport_direct_lost(at.elapsed().as_millis() as u64);
+                            }
+                        } else if new_direct && !old_direct {
+                            direct_since = Some(now);
+                        }
                     } else {
                         first_at = Some(now);
+                        if new == "webrtc" || new == "ip" {
+                            direct_since = Some(now);
+                        }
                         w.transport.transport_initial(new);
                     }
                     drop(w);

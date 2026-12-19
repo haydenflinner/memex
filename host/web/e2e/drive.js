@@ -613,6 +613,9 @@ export class Driver {
      *  Pass `names` to wait for just those pages. Outside vite dev (no
      *  /src modules) it falls back to "more than 10 pages listed". */
     async waitForBundle({ names = null, timeout = 120000 } = {}) {
+        if (!process.env.LIT_E2E_DIST && names?.length) {
+            await this.eval(`__lit.publishBundle({dryRun:true,noTapes:true,only:${JSON.stringify(names)}})`, true);
+        }
         const want = names ? JSON.stringify(names) : 'null';
         return this.waitFor(
             `(async () => { if (!window.__lit?.pages) return false;` +
