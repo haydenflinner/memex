@@ -128,6 +128,12 @@ pub struct Gen<'a> {
     /// offset: proved while the block's own scope was alive, so a `let`
     /// bound to the block keeps its annotation after that scope is gone.
     pub(crate) block_tys: BTreeMap<usize, Ty>,
+    /// The comprehensions being emitted, innermost last: the array each
+    /// `collect` pushes to, and the element type joined so far.
+    collects: Vec<(String, Option<Ty>)>,
+    /// Types the module declares that a check or fixture names: the tests
+    /// file imports them with `import type` (r[impl tsgen.check.type-import]).
+    pub used_types: BTreeSet<String>,
 }
 
 impl<'a> Gen<'a> {
@@ -154,6 +160,8 @@ impl<'a> Gen<'a> {
             current_class: None,
             closure_depth: 0,
             enclosing_lets: Vec::new(),
+            collects: Vec::new(),
+            used_types: BTreeSet::new(),
         }
     }
 
@@ -207,15 +215,39 @@ impl<'a> Gen<'a> {
     }
 
     /// `k::name` from `use "kit" as k;` needs `import * as k`.
+    /// A check or fixture that names `k::x` puts the namespace import in
+    /// the tests file, not in the module.
     pub fn note_namespace_use(&mut self, name: &str) {
         let alias = name.split_once("::").map_or(name, |(k, _)| k);
         if let Some(spec) = self.decls.namespaces.get(alias) {
-            self.used_imports.entry(spec.clone()).or_default().namespace_name = Some(alias.to_string());
+            let map = if self.in_check {
+                &mut self.check_imports
+            } else {
+                &mut self.used_imports
+            };
+            map.entry(spec.clone()).or_default().namespace_name = Some(alias.to_string());
         }
     }
 
     pub fn note_type_use(&mut self, name: &str) {
         self.note_namespace_use(name);
+        // A check's annotation (`const s: Stumble`) can name a type the
+        // module declares. The tests file is a module of its own, so it
+        // must import that type from the module. r[impl tsgen.check.type-import]
+        if self.in_check
+            && self.decls.local_names.contains(name)
+            && !self.decls.private_names.contains(name)
+            && (self.decls.structs.contains_key(name)
+                || self.decls.enums.contains_key(name)
+                || self.decls.type_aliases.contains_key(name))
+        {
+            // A class is a value too: a plain import serves both uses.
+            if self.decls.classes.contains(name) {
+                self.used_fns.insert(name.to_string());
+            } else {
+                self.used_types.insert(name.to_string());
+            }
+        }
         if let Some(imp) = self.decls.imported.get(name) {
             let map = if self.in_check { &mut self.check_imports } else { &mut self.used_imports };
             let entry = map.entry(imp.module.clone()).or_default();
@@ -310,10 +342,51 @@ impl<'a> Gen<'a> {
         self.declare(name, ty)
     }
 
+    /// The Lina name of an imported or global value whose TypeScript
+    /// name is `ts`: `toggleAddonBar` from `use "./x"::toggleAddonBar`,
+    /// `thumb` from a sibling kit's `fn thumb`, `setTimeout` from a
+    /// `@ts(global)` stub. Type-only imports do not count: TypeScript keeps
+    /// types and values apart.
+    pub(crate) fn imported_value_named(&self, ts: &str) -> Option<&'a str> {
+        let decls = self.decls;
+        let imported = decls
+            .imported
+            .iter()
+            .find(|(_, imp)| !imp.is_type && !imp.is_namespace && imp.local_name == ts)
+            .map(|(lina, _)| lina.as_str());
+        imported.or_else(|| {
+            decls
+                .globals
+                .iter()
+                .find(|(_, js)| js.as_str() == ts)
+                .map(|(lina, _)| lina.as_str())
+        })
+    }
+
+    /// Refuse a local whose TypeScript name is the name of an imported
+    /// value under a different Lina name. `toggle_addon_bar` and the import
+    /// `toggleAddonBar` are two names in Lina and one in TypeScript, so
+    /// every use of the import in that scope would reach the local instead.
+    /// r[impl tsgen.name.import-shadow]
+    fn refuse_import_shadow(&mut self, lina: &str, ts: &str, at: usize) -> bool {
+        let Some(other) = self.imported_value_named(ts) else {
+            return false;
+        };
+        if other == lina {
+            return false;
+        }
+        let why = format!(
+            "it becomes `{ts}` in TypeScript, the name of the imported `{other}`, so code that calls `{other}` would reach `{lina}` instead; rename `{lina}`"
+        );
+        self.refuse(at, format!("name `{lina}`"), &why);
+        true
+    }
+
     /// Bind `name` in the innermost scope and give its TypeScript name.
     fn declare(&mut self, name: &Ident, ty: Ty) -> String {
         let at = name.span().start();
         let ts = self.value_name(&name.lexeme, at);
+        self.refuse_import_shadow(&name.lexeme, &ts, at);
         let scope = self.scopes.last_mut().expect("a binding sits inside a function or a check");
         match scope.taken.insert(ts.clone(), name.lexeme.clone()) {
             Some(prior) if prior == name.lexeme => {
@@ -359,6 +432,23 @@ impl<'a> Gen<'a> {
             let taken = if is_val { &mut taken_vals } else { &mut taken_types };
             if let Some(prior) = taken.insert(ts.clone(), name.as_str()) {
                 let why = format!("`{prior}` has the same TypeScript name `{ts}`");
+                self.refuse(at, format!("name `{name}`"), &why);
+            }
+            // A module-level `fn toggle_addon_bar` beside the import
+            // `toggleAddonBar` is one TypeScript name twice: the import
+            // clashes, or a call meant for the import recurses into the
+            // local. The same Lina name twice is a clash too.
+            // r[impl tsgen.name.import-shadow]
+            if is_val && let Some(other) = self.imported_value_named(&ts) {
+                let why = if other == name.as_str() {
+                    format!(
+                        "this file also imports `{other}`, and TypeScript cannot hold the import and the local under one name `{ts}`; rename one"
+                    )
+                } else {
+                    format!(
+                        "it becomes `{ts}` in TypeScript, the name of the imported `{other}`, so a call of `{other}` would reach this local (a call inside it recurses into itself); rename `{name}`"
+                    )
+                };
                 self.refuse(at, format!("name `{name}`"), &why);
             }
         }
@@ -1061,6 +1151,405 @@ impl<'a> Gen<'a> {
         out
     }
 
+    /// A `match` whose value nothing reads: a statement. Arms become an
+    /// `if` / `else if` chain, not a `switch`, so a `break` or `continue`
+    /// in an arm still reaches the enclosing loop.
+    /// r[impl tsgen.match.statement]
+    fn stmt_match(&mut self, m: &Match, at: usize) -> Vec<String> {
+        if m.panic_terminator {
+            return vec![self.refuse(
+                at,
+                "match with a `!` arm",
+                "cover every case, or end with `_`",
+            )];
+        }
+        if !is_path(&m.identity) {
+            return vec![self.refuse(
+                m.identity.span().start(),
+                "match on a computed value",
+                "bind it with let, then match on the name",
+            )];
+        }
+        if let Some(guard) = m.cases.iter().find_map(|c| c.guard()) {
+            return vec![self.refuse(
+                guard.span().start(),
+                "match guard",
+                "use if and else inside the arm",
+            )];
+        }
+        let subject = self.expr(&m.identity);
+        let subject_ty = self.prove(&m.identity);
+        let is_null = |p: &PatKind| matches!(p, PatKind::Literal(Literal::Null));
+        if m.cases
+            .iter()
+            .any(|c| is_null(c.pat().kind()) || matches!(c.pat().kind(), PatKind::NullBind(_)))
+        {
+            let Ty::Opt(inner) = subject_ty else {
+                return vec![self.refuse(
+                    at,
+                    "match on null",
+                    "the value is not declared as an option",
+                )];
+            };
+            let null_arm = m.cases.iter().find(|c| is_null(c.pat().kind()));
+            let bind_arm = m.cases.iter().find_map(|c| match c.pat().kind() {
+                PatKind::NullBind(inner) => inner.as_ident().map(|i| (i, c)),
+                _ => None,
+            });
+            let (Some(null_arm), Some((binder, bind_arm)), 2) = (null_arm, bind_arm, m.cases.len())
+            else {
+                return vec![self.refuse(
+                    at,
+                    "match on an option",
+                    "write exactly two arms: `null => ..` and `name? => ..`",
+                )];
+            };
+            self.push_scope();
+            let on_null = self.effect(null_arm.body());
+            self.pop_scope();
+            self.push_scope();
+            let mut on_some = Vec::new();
+            if m.identity
+                .as_ident()
+                .is_some_and(|i| i.lexeme == binder.lexeme)
+            {
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .vars
+                    .insert(binder.lexeme.clone(), *inner);
+            } else if binder.lexeme != "_" {
+                let ts = self.declare(binder, *inner);
+                on_some.push(format!("const {ts} = {subject};"));
+            }
+            on_some.extend(self.effect(bind_arm.body()));
+            self.pop_scope();
+            return match (on_null.is_empty(), on_some.is_empty()) {
+                (true, true) => Vec::new(),
+                (true, false) => branch(format!("if ({subject} != null)"), on_some),
+                (false, true) => branch(format!("if ({subject} == null)"), on_null),
+                (false, false) => [
+                    vec![format!("if ({subject} == null) {{")],
+                    indent(on_null),
+                    vec!["} else {".into()],
+                    indent(on_some),
+                    vec!["}".into()],
+                ]
+                .concat(),
+            };
+        }
+        let on_tag = m.cases.iter().any(|c| {
+            matches!(
+                c.pat().kind(),
+                PatKind::Variant(_) | PatKind::TupleVariant(..) | PatKind::Struct(..)
+            )
+        });
+        let enum_name = match (&subject_ty, on_tag) {
+            (Ty::Enum(name), true) => Some(name.clone()),
+            (_, true) => {
+                return vec![self.refuse(
+                    m.identity.span().start(),
+                    "match on variants",
+                    "the declared types do not prove which enum this value is",
+                )];
+            }
+            (Ty::Str | Ty::Int | Ty::Bool, false) => None,
+            (_, false) => {
+                return vec![self.refuse(
+                    m.identity.span().start(),
+                    "match on literals",
+                    "the value is not proven to be a str, an int or a bool",
+                )];
+            }
+        };
+        let is_str_enum = enum_name
+            .as_deref()
+            .is_some_and(|n| self.decls.string_enums.contains_key(n));
+        let tag_field = enum_name
+            .as_deref()
+            .map_or("tag", |n| self.decls.enum_tag_field(n))
+            .to_string();
+        let tested = if on_tag && !is_str_enum {
+            format!("{subject}.{tag_field}")
+        } else {
+            subject.clone()
+        };
+        let mut out: Vec<String> = Vec::new();
+        let mut closed = false;
+        for case in &m.cases {
+            if closed {
+                // An arm after `_` never runs; Lina warns about it.
+                break;
+            }
+            let pat_at = case.pat().span().start();
+            self.push_scope();
+            let mut binds = Vec::new();
+            let cond = match case.pat().kind() {
+                PatKind::Ident(i) if i.lexeme == "_" => None,
+                PatKind::Literal(Literal::String(s)) if !on_tag => Some(format!("{tested} === {}", names::quote(s))),
+                PatKind::Literal(Literal::Int(n)) if !on_tag => Some(format!("{tested} === {n}")),
+                PatKind::Literal(Literal::True) if !on_tag => Some(format!("{tested} === true")),
+                PatKind::Literal(Literal::False) if !on_tag => Some(format!("{tested} === false")),
+                PatKind::Variant(path) | PatKind::TupleVariant(path, _) | PatKind::Struct(path, _) => {
+                    let enum_name = enum_name.as_deref().unwrap_or_default();
+                    match self.variant_of(path, enum_name) {
+                        Some((variant, member)) => {
+                            let value = if is_str_enum {
+                                self.decls.variant_str(enum_name, variant).unwrap_or_else(|| variant.to_string())
+                            } else {
+                                binds = self.payload_binds(case.pat().kind(), member, &subject, pat_at);
+                                self.decls.enum_tag_value(enum_name, variant)
+                            };
+                            Some(format!("{tested} === {}", names::quote(&value)))
+                        }
+                        None => Some(self.refuse(pat_at, "variant pattern", &format!("it does not name a variant of `{enum_name}` as `{enum_name}::Variant`"))),
+                    }
+                }
+                PatKind::Ident(i) => Some(self.refuse(pat_at, format!("pattern `{}`", i.lexeme), "a bare name binds or names a variant; write `Enum::Variant`, a literal or `_`")),
+                _ => Some(self.refuse(pat_at, "pattern", "the subset matches `Enum::Variant`, a str, int or bool literal, `null`, `x?` and `_`")),
+            };
+            let body = [binds, self.effect(case.body())].concat();
+            self.pop_scope();
+            let head = match (&cond, out.is_empty()) {
+                (Some(c), true) => format!("if ({c}) {{"),
+                (Some(c), false) => format!("}} else if ({c}) {{"),
+                (None, true) => "{".to_string(),
+                (None, false) => "} else {".to_string(),
+            };
+            closed = cond.is_none();
+            out.push(head);
+            out.extend(indent(body));
+        }
+        if !out.is_empty() {
+            out.push("}".into());
+        }
+        out
+    }
+
+    /// An expression whose value nothing reads, as statements: a match
+    /// arm's body, or the last expression of a block in statement place.
+    fn effect(&mut self, e: &Expr) -> Vec<String> {
+        let at = e.span().start();
+        match e.kind() {
+            ExprKind::Block(_) => self.stmt_block(e),
+            ExprKind::If(i) => self.stmt_if(i, at),
+            ExprKind::Match(m) => self.stmt_match(m, at),
+            ExprKind::For(f) => self.stmt_for(f, at),
+            ExprKind::While(w) => self.stmt_while(w, at),
+            ExprKind::Loop(l) => self.stmt_loop(l, at),
+            ExprKind::Return(_) => self.tail(e),
+            ExprKind::Raise(r) => vec![self.emit_raise(r)],
+            ExprKind::Absolve(a) => self.stmt_absolve(a),
+            ExprKind::Continue(_) if self.loop_depth > 0 => vec!["continue;".into()],
+            ExprKind::Break(_) if self.loop_depth > 0 => vec!["break;".into()],
+            ExprKind::Literal(Literal::Unit) => Vec::new(),
+            ExprKind::Collect(c) if !self.collects.is_empty() => self.collect_push(&c.value),
+            ExprKind::Call(c)
+                if matches!(
+                    c.left.as_ident().map(|i| i.lexeme.as_str()),
+                    Some("js_finally")
+                ) && c.arguments.len() == 2 =>
+            {
+                self.stmt_js_finally(&c.arguments[0].value, &c.arguments[1].value)
+            }
+            ExprKind::Call(c) => match self.dict_effect(c) {
+                Some(line) => vec![line],
+                None => vec![format!("{};", self.expr(e))],
+            },
+            ExprKind::Grouping(g) => self.effect(&g.inner),
+            other => vec![self.refuse(
+                at,
+                format!("{} as a statement", kind_name(other)),
+                "this arm gives a value that nothing reads",
+            )],
+        }
+    }
+
+    /// `collect v` inside a comprehension: push `v` onto the innermost
+    /// comprehension's array, and join its type into the element type.
+    fn collect_push(&mut self, v: &Expr) -> Vec<String> {
+        if self.collects.is_empty() {
+            return vec![self.refuse(
+                v.span().start(),
+                "collect",
+                "it stands outside a comprehension",
+            )];
+        }
+        // Emit first: a nested comprehension records its type as it is
+        // emitted, and the outer one's element type reads it.
+        let value = self.expr(v);
+        let ty = self.prove(v);
+        let (out, acc) = self.collects.last_mut().expect("checked above");
+        *acc = Some(match acc.take() {
+            None => ty,
+            Some(prev) => prev.join(ty),
+        });
+        vec![format!("{out}.push({value});")]
+    }
+
+    /// `[e for x in xs if p]` (the parser's `for … collect` loop) as an
+    /// IIFE that pushes each value onto one array. Each clause keeps its
+    /// own lowering: a range loop counts, an `if` guards, a second `for`
+    /// nests. r[impl tsgen.comprehension]
+    fn comprehension(&mut self, e: &Expr, f: &parse::For) -> (String, u8) {
+        let out = if self.collects.is_empty() {
+            "$out".to_string()
+        } else {
+            format!("$out{}", self.collects.len())
+        };
+        self.collects.push((out.clone(), None));
+        // A `break` inside the IIFE cannot reach a loop outside it.
+        let outer_loops = std::mem::replace(&mut self.loop_depth, 0);
+        self.push_scope();
+        let body = self.stmt_for(f, e.span().start());
+        self.pop_scope();
+        self.loop_depth = outer_loops;
+        let elem = self
+            .collects
+            .pop()
+            .and_then(|(_, t)| t)
+            .unwrap_or(Ty::Unknown);
+        let elem_ts = match elem.ts().filter(|_| elem != Ty::Unknown) {
+            Some(t) => {
+                for word in t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')) {
+                    if !word.is_empty() {
+                        self.note_type_use(word);
+                    }
+                }
+                if matches!(elem, Ty::Opt(_) | Ty::Union(_) | Ty::Fn(..)) {
+                    format!("({t})[]")
+                } else {
+                    format!("{t}[]")
+                }
+            }
+            None => "any[]".to_string(),
+        };
+        self.block_tys
+            .insert(e.span().start(), Ty::List(Box::new(elem)));
+        let lines = [
+            vec![format!("const {out}: {elem_ts} = [];")],
+            body,
+            vec![format!("return {out};")],
+        ]
+        .concat();
+        if expr_has_await(e) {
+            (
+                format!(
+                    "(await (async () => {{\n{}\n}})())",
+                    indent(lines).join("\n")
+                ),
+                P_PRIMARY,
+            )
+        } else {
+            (
+                format!("(() => {{\n{}\n}})()", indent(lines).join("\n")),
+                P_POSTFIX,
+            )
+        }
+    }
+
+    /// `a..b` and `a..=b` as a value: the list of ints from `a`, ending
+    /// before `b` (or at `b`). A range that runs backward is empty.
+    /// r[impl tsgen.range.value]
+    fn range_value(&mut self, r: &parse::Range, at: usize) -> (String, u8) {
+        let (st, et) = (
+            self.prove(&r.start).unwrap_nullish(),
+            self.prove(&r.end).unwrap_nullish(),
+        );
+        let int_like = |t: &Ty| matches!(t, Ty::Int | Ty::Any | Ty::Unknown);
+        if !int_like(&st) || !int_like(&et) {
+            return (
+                self.refuse(at, "range", "both ends must be proven ints"),
+                P_PRIMARY,
+            );
+        }
+        let plus_one = if r.inclusive { " + 1" } else { "" };
+        let zero = matches!(r.start.kind(), ExprKind::Literal(Literal::Int(0)));
+        let start = self.wrap(&r.start, P_ADDITIVE + 1);
+        let end = self.wrap(&r.end, P_ADDITIVE);
+        let simple = |t: &str| {
+            !t.is_empty()
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$')
+        };
+        if zero {
+            return (
+                format!("Array.from({{ length: Math.max(0, {end}{plus_one}) }}, (_, i) => i)"),
+                P_POSTFIX,
+            );
+        }
+        if simple(start.as_str()) && simple(end.as_str()) {
+            return (
+                format!(
+                    "Array.from({{ length: Math.max(0, {end} - {start}{plus_one}) }}, (_, i) => {start} + i)"
+                ),
+                P_POSTFIX,
+            );
+        }
+        // Each end is emitted once, above, and passed in.
+        (
+            format!(
+                "((a: number, b: number) => Array.from({{ length: Math.max(0, b - a{plus_one}) }}, (_, i) => a + i))({start}, {end})"
+            ),
+            P_POSTFIX,
+        )
+    }
+
+    /// `a < b` on two strs. Lina orders strs by code point (Rust's byte
+    /// order); TypeScript's `<` orders UTF-16 code units, and the two
+    /// differ when one side holds a char past U+FFFF. Beside a literal with
+    /// no char at or past U+D800 they agree, so that case stays `<`.
+    /// r[impl tsgen.str.order]
+    fn str_order(&mut self, eq: &parse::Equality) -> (String, u8) {
+        let plain_literal = |e: &Expr| matches!(e.kind(), ExprKind::Literal(Literal::String(s)) if s.chars().all(|c| (c as u32) < 0xD800));
+        if plain_literal(&eq.left) || plain_literal(&eq.right) {
+            return (
+                format!(
+                    "{} {} {}",
+                    self.wrap(&eq.left, P_RELATIONAL + 1),
+                    eq.op,
+                    self.wrap(&eq.right, P_RELATIONAL + 1)
+                ),
+                P_RELATIONAL,
+            );
+        }
+        let (a, b) = (self.expr(&eq.left), self.expr(&eq.right));
+        let cmp = "((a: string, b: string): number => { let i = 0; while (i < a.length && i < b.length && a.charCodeAt(i) === b.charCodeAt(i)) i++; \
+                   if (i === a.length || i === b.length) return a.length - b.length; let x = a.charCodeAt(i); let y = b.charCodeAt(i); \
+                   if (x >= 0xd800 && y >= 0xd800) { x += x >= 0xe000 ? -0x800 : 0x2000; y += y >= 0xe000 ? -0x800 : 0x2000; } return x - y; })";
+        (format!("{cmp}({a}, {b}) {} 0", eq.op), P_RELATIONAL)
+    }
+
+    /// `d.insert(k, v)` and `d.remove(k)` on a dict whose value nothing
+    /// reads: a plain write or `delete`. r[impl tsgen.dict.effects]
+    fn dict_effect(&mut self, c: &Call) -> Option<String> {
+        let ExprKind::Access(Access::Dot {
+            left,
+            right,
+            kind: AccessKind::Direct,
+        }) = c.left.kind()
+        else {
+            return None;
+        };
+        let m = right.as_ident()?;
+        if !matches!(self.prove(left), Ty::Dict(_)) {
+            return None;
+        }
+        match (m.lexeme.as_str(), c.arguments.as_slice()) {
+            ("insert", [k, v]) => {
+                let d = self.wrap(left, P_POSTFIX);
+                let (k, v) = (self.expr(&k.value), self.expr(&v.value));
+                Some(format!("{d}[{k}] = {v};"))
+            }
+            ("remove", [k]) => {
+                let d = self.wrap(left, P_POSTFIX);
+                let k = self.expr(&k.value);
+                Some(format!("delete {d}[{k}];"))
+            }
+            _ => None,
+        }
+    }
+
     /// A match on an option: one `null` arm and one `x?` arm.
     fn option_match(&mut self, m: &Match, subject: &str, subject_ty: Ty, at: usize) -> Vec<String> {
         let Ty::Opt(inner) = subject_ty else {
@@ -1223,6 +1712,8 @@ impl<'a> Gen<'a> {
                 ExprKind::For(f) => self.stmt_for(f, at),
                 ExprKind::While(w) => self.stmt_while(w, at),
                 ExprKind::Loop(l) => self.stmt_loop(l, at),
+                ExprKind::Match(m) => self.stmt_match(m, at),
+                ExprKind::Collect(c) if !self.collects.is_empty() => self.collect_push(&c.value),
                 ExprKind::Continue(_) if self.loop_depth > 0 => vec!["continue;".into()],
                 ExprKind::Break(_) if self.loop_depth > 0 => vec!["break;".into()],
                 ExprKind::Block(_) => {
@@ -1231,7 +1722,10 @@ impl<'a> Gen<'a> {
                 ExprKind::Call(c) if matches!(c.left.as_ident().map(|i| i.lexeme.as_str()), Some("js_finally")) && c.arguments.len() == 2 => {
                     self.stmt_js_finally(&c.arguments[0].value, &c.arguments[1].value)
                 }
-                ExprKind::Call(_) => vec![format!("{};", self.expr(e))],
+                ExprKind::Call(c) => match self.dict_effect(c) {
+                    Some(line) => vec![line],
+                    None => vec![format!("{};", self.expr(e))],
+                },
                 ExprKind::Grouping(g) => vec![format!("{};", self.expr(&g.inner))],
                 other => vec![self.refuse(at, format!("{} as a statement", kind_name(other)), "nothing in the subset has an effect, so its value would be lost")],
             },
@@ -1248,6 +1742,23 @@ impl<'a> Gen<'a> {
                 l.right.kind(),
                 ExprKind::Call(c) if c.left.as_ident().is_some_and(|i| i.lexeme == "js_async")
             );
+        // `let thumb = thumb(x)` reads the imported `thumb` in Lina. In
+        // TypeScript the right side sees the new `const thumb` before it is
+        // set, a ReferenceError. A recursive closure (`let tick = |...| { ... tick ... }`)
+        // intentionally captures its own binding after initialization.
+        // r[impl tsgen.name.import-shadow]
+        if !is_rec_closure
+            && let Some(name) = l.left.as_ident()
+            && self.lookup(&name.lexeme).is_none()
+            && self.imported_value_named(&names::camel(&name.lexeme)) == Some(name.lexeme.as_str())
+            && mentions_name(&l.right, &name.lexeme)
+        {
+            let why = format!(
+                "the value reads the imported `{0}`, but in TypeScript it would read the new local `{0}` before it is set; give the local another name",
+                name.lexeme
+            );
+            return vec![self.refuse(name.span().start(), format!("name `{}`", name.lexeme), &why)];
+        }
         if is_rec_closure {
             if let Some(name) = l.left.as_ident() {
                 if name.lexeme != "_" {
@@ -1439,6 +1950,14 @@ impl<'a> Gen<'a> {
             }
             _ => return vec![self.refuse(at, "assignment target", "assign to a local variable, field, or index")],
         };
+        if matches!(a.op, AssignmentOp::PlusEqual) && matches!(self.prove(&a.left), Ty::List(_)) {
+            // r[impl tsgen.list.concat]
+            return vec![self.refuse(
+                at,
+                "`+=` on a list",
+                "TypeScript `+=` joins the two lists' text; write `xs = xs + ys` or `xs.push(y)`",
+            )];
+        }
         let rhs = self.expr(&a.right);
         let op = match a.op {
             AssignmentOp::Identity => "=",
@@ -1636,8 +2155,12 @@ impl<'a> Gen<'a> {
         }
 
         let iter_ty = self.prove(&f.iterator).unwrap_nullish();
+        let is_dict = matches!(iter_ty, Ty::Dict(_));
         let elem_ty = match iter_ty {
             Ty::List(inner) | Ty::Set(inner) => *inner,
+            // `for (k, v) in d` gives each key with its value.
+            // r[impl tsgen.dict.for]
+            Ty::Dict(v) => Ty::Tuple(vec![Ty::Str, *v]),
             Ty::Str => Ty::Str,
             Ty::Bytes => Ty::Int,
             Ty::TypedArray(ref t) => if t.starts_with("Float") { Ty::Float } else { Ty::Int },
@@ -1648,7 +2171,11 @@ impl<'a> Gen<'a> {
                 return vec![self.refuse(f.iterator.span().start(), "for loop", "iterator must be proven to be a list, set, typed array or range")];
             }
         };
-        let iter_ts = self.expr(&f.iterator);
+        let iter_ts = if is_dict {
+            format!("Object.entries({})", self.expr(&f.iterator))
+        } else {
+            self.expr(&f.iterator)
+        };
         self.push_scope();
         let bind_ts = self.declare_for_pat(&f.binding, elem_ty, at);
         self.loop_depth += 1;
@@ -1712,6 +2239,19 @@ impl<'a> Gen<'a> {
 
     pub fn stmt_block(&mut self, e: &Expr) -> Vec<String> {
         let ExprKind::Block(b) = e.kind() else {
+            // A comprehension's loop body is a bare `collect`, or an `if`
+            // or a `for` around one: the parser's desugar has no braces.
+            if !self.collects.is_empty()
+                && matches!(
+                    e.kind(),
+                    ExprKind::Collect(_) | ExprKind::If(_) | ExprKind::For(_)
+                )
+            {
+                self.push_scope();
+                let out = self.effect(e);
+                self.pop_scope();
+                return out;
+            }
             return vec![self.refuse(e.span().start(), "branch without braces", "write a block")];
         };
         let mut lets_here = BTreeSet::new();
@@ -1732,6 +2272,8 @@ impl<'a> Gen<'a> {
                 ExprKind::For(f) => self.stmt_for(f, y_at),
                 ExprKind::While(w) => self.stmt_while(w, y_at),
                 ExprKind::Loop(l) => self.stmt_loop(l, y_at),
+                ExprKind::Match(m) => self.stmt_match(m, y_at),
+                ExprKind::Collect(c) if !self.collects.is_empty() => self.collect_push(&c.value),
                 ExprKind::Continue(_) if self.loop_depth > 0 => vec!["continue;".into()],
                 ExprKind::Break(_) if self.loop_depth > 0 => vec!["break;".into()],
                 ExprKind::Absolve(a) => self.stmt_absolve(a),
@@ -1739,7 +2281,10 @@ impl<'a> Gen<'a> {
                 ExprKind::Call(c) if matches!(c.left.as_ident().map(|i| i.lexeme.as_str()), Some("js_finally")) && c.arguments.len() == 2 => {
                     self.stmt_js_finally(&c.arguments[0].value, &c.arguments[1].value)
                 }
-                ExprKind::Call(_) => vec![format!("{};", self.expr(y))],
+                ExprKind::Call(c) => match self.dict_effect(c) {
+                    Some(line) => vec![line],
+                    None => vec![format!("{};", self.expr(y))],
+                },
                 ExprKind::Grouping(g) => vec![format!("{};", self.expr(&g.inner))],
                 other => vec![self.refuse(y_at, format!("{} as a statement", kind_name(other)), "this branch gives a value that nothing reads")],
             });
@@ -1934,6 +2479,11 @@ impl<'a> Gen<'a> {
                 let right = self.same_side(&eq.right, &eq.left);
                 (format!("{left} {op} {right}"), P_EQUALITY)
             }
+            ExprKind::Equality(eq)
+                if self.prove(&eq.left) == Ty::Str && self.prove(&eq.right) == Ty::Str =>
+            {
+                self.str_order(eq)
+            }
             ExprKind::Equality(eq) => {
                 let (lt, rt) = (self.prove(&eq.left).unwrap_nullish(), self.prove(&eq.right).unwrap_nullish());
                 let ok = (lt.is_number() || matches!(lt, Ty::Any | Ty::Unknown | Ty::Union(_)))
@@ -1942,6 +2492,18 @@ impl<'a> Gen<'a> {
                     return (self.refuse(at, format!("`{}`", eq.op), "both sides must be proven numbers; strings order differently in the two languages"), P_RELATIONAL);
                 }
                 (format!("{} {} {}", self.wrap(&eq.left, P_RELATIONAL + 1), eq.op, self.wrap(&eq.right, P_RELATIONAL + 1)), P_RELATIONAL)
+            }
+            // `a + b` on two lists is a new list: `a`'s items, then `b`'s.
+            // TypeScript's `+` would join their text. r[impl tsgen.list.concat]
+            ExprKind::Evaluation(ev)
+                if matches!(ev.op, EvaluationOp::Plus)
+                    && matches!(self.prove(&ev.left), Ty::List(_))
+                    && matches!(self.prove(&ev.right), Ty::List(_)) =>
+            {
+                (
+                    format!("[...{}, ...{}]", self.expr(&ev.left), self.expr(&ev.right)),
+                    P_PRIMARY,
+                )
             }
             ExprKind::Evaluation(ev) => {
                 let (l, r) = (self.prove(&ev.left).unwrap_nullish(), self.prove(&ev.right).unwrap_nullish());
@@ -2018,6 +2580,8 @@ impl<'a> Gen<'a> {
             ExprKind::Closure(c) => (self.closure(c, None), P_TERNARY),
             ExprKind::Call(call) => self.call(call, at),
             ExprKind::Access(access) => self.access(access, at),
+            ExprKind::Range(r) => self.range_value(r, at),
+            ExprKind::For(f) if is_comprehension(&f.body) => self.comprehension(e, f),
             other => (self.refuse(at, kind_name(other), "outside the subset"), P_PRIMARY),
         }
     }
@@ -2062,6 +2626,81 @@ impl<'a> Gen<'a> {
             }
             _ => None,
         }
+    }
+
+    /// `x?.m(..)` where `m` is a Lina method with another TypeScript
+    /// spelling. `xs?.len()` is `(xs?.length ?? null)`: TypeScript's `?.`
+    /// gives `undefined` for a missing receiver, and Lina gives `null`. A
+    /// form with no optional chain in TypeScript (`d?.len()` on a dict,
+    /// `xs?.is_empty()`) tests for null in a small function. A Lina-only
+    /// name on a Lina value that has no lowering is refused. `None` leaves
+    /// the call as written.
+    /// r[impl tsgen.opt.method]
+    fn opt_lina_method(
+        &mut self,
+        left: &Expr,
+        m: &str,
+        args: &[Argument],
+        at: usize,
+    ) -> Option<(String, u8)> {
+        let inner = match self.prove(left) {
+            Ty::Opt(t) => *t,
+            t => t,
+        };
+        let is_list = matches!(inner, Ty::List(_) | Ty::Bytes | Ty::TypedArray(_));
+        let is_str = matches!(inner, Ty::Str);
+        let is_dict = matches!(inner, Ty::Dict(_));
+        let is_sized = matches!(inner, Ty::Set(_) | Ty::Map(..));
+        let lina_value = is_list || is_str || is_dict || is_sized;
+        let lina_only = matches!(m, "len" | "is_empty") || (lina_value && m.contains('_'));
+        let lina_spelled = match (m, args.len()) {
+            ("contains", 1) => is_list || is_str,
+            ("any" | "all", 1) => is_list,
+            _ => false,
+        };
+        if !lina_only && !lina_spelled {
+            return None;
+        }
+        let recv = self.wrap(left, P_POSTFIX);
+        let ts_args: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
+        let guarded = |body: &str| format!("((__o) => __o == null ? null : {body})({recv})");
+        let out = match (m, ts_args.len()) {
+            ("len", 0) if is_list => format!("({recv}?.length ?? null)"),
+            ("len", 0) if is_sized => format!("({recv}?.size ?? null)"),
+            ("len", 0) if is_dict => guarded("Object.keys(__o).length"),
+            ("is_empty", 0) if is_list || is_str => guarded("__o.length === 0"),
+            ("is_empty", 0) if is_sized => guarded("__o.size === 0"),
+            ("is_empty", 0) if is_dict => guarded("Object.keys(__o).length === 0"),
+            ("contains", 1) if is_list || is_str => {
+                format!("({recv}?.includes({}) ?? null)", ts_args[0])
+            }
+            ("any", 1) if is_list => format!("({recv}?.some({}) ?? null)", ts_args[0]),
+            ("all", 1) if is_list => format!("({recv}?.every({}) ?? null)", ts_args[0]),
+            ("flat_map", 1) if is_list => format!("({recv}?.flatMap({}) ?? null)", ts_args[0]),
+            ("starts_with", _) if is_str => {
+                format!("({recv}?.startsWith({}) ?? null)", ts_args.join(", "))
+            }
+            ("ends_with", _) if is_str => {
+                format!("({recv}?.endsWith({}) ?? null)", ts_args.join(", "))
+            }
+            ("slice_from", _) if is_str || is_list => {
+                format!("({recv}?.slice({}) ?? null)", ts_args.join(", "))
+            }
+            ("to_lower", 0) if is_str => format!("({recv}?.toLowerCase() ?? null)"),
+            ("to_upper", 0) if is_str => format!("({recv}?.toUpperCase() ?? null)"),
+            ("trim_start", 0) if is_str => format!("({recv}?.trimStart() ?? null)"),
+            ("trim_end", 0) if is_str => format!("({recv}?.trimEnd() ?? null)"),
+            ("len", 0) if is_str => {
+                return Some((self.refuse(at, "`?.len()` on a string", "a string's length counts differently in the two languages; match on the option"), P_POSTFIX));
+            }
+            _ => {
+                let why = format!(
+                    "`{m}` is a Lina method, and tsgen has no TypeScript form of it for this receiver; match on the option and call it on the value"
+                );
+                return Some((self.refuse(at, format!("`?.{m}()`"), &why), P_POSTFIX));
+            }
+        };
+        Some((out, P_PRIMARY))
     }
 
     fn dict_get(&mut self, left: &Expr, key: &Expr) -> String {
@@ -2126,8 +2765,8 @@ impl<'a> Gen<'a> {
                 let declared: Vec<String> = match s.name.kind() {
                     _ if struct_name.is_some() => {
                         let n = struct_name.clone().unwrap_or_default();
-                        self.note_type_use(&n);
                         if self.decls.classes.contains(&n) && s.base.is_none() {
+                            self.note_type_use(&n);
                             self.note_value_use(&n);
                             is_class_ctor = Some(n.clone());
                         }
@@ -2140,7 +2779,6 @@ impl<'a> Gen<'a> {
                             return (self.refuse(at, "struct literal", "its name is not a record variant of an enum in this file"), P_PRIMARY);
                         };
                         let (tag_field, tag_val) = if let Some(e) = enum_path.as_deref() {
-                            self.note_type_use(e);
                             (self.decls.enum_tag_field(e).to_string(), self.decls.enum_tag_value(e, &right.lexeme))
                         } else {
                             ("tag".to_string(), right.lexeme.clone())
@@ -2532,6 +3170,11 @@ impl<'a> Gen<'a> {
                     return (self.refuse(at, "option chain `?.`", "a missing value is undefined in TypeScript and null in Nina; match on the option"), P_POSTFIX);
                 }
                 let m = right.as_ident().unwrap();
+                if let Some(done) =
+                    self.opt_lina_method(left, m.lexeme.as_str(), &call.arguments, at)
+                {
+                    return done;
+                }
                 let recv = self.wrap(left, P_POSTFIX);
                 let args: Vec<String> = call.arguments.iter().map(|a| self.expr_arg(&a.value)).collect();
                 let ts_m = match m.lexeme.as_str() {
@@ -2617,7 +3260,6 @@ impl<'a> Gen<'a> {
                     None => return (self.refuse(at, "call through `::`", "it does not name a variant of an enum in this file"), P_POSTFIX),
                 };
                 let (tag_field, tag_val) = if let Some(e) = enum_path.as_deref() {
-                    self.note_type_use(e);
                     (self.decls.enum_tag_field(e).to_string(), self.decls.enum_tag_value(e, &right.lexeme))
                 } else {
                     ("tag".to_string(), right.lexeme.clone())
@@ -2630,10 +3272,10 @@ impl<'a> Gen<'a> {
                     && self.decls.structs.contains_key(&i.lexeme)
                     && !self.decls.extern_structs.contains(&i.lexeme) =>
             {
-                self.note_type_use(&i.lexeme);
                 let keys: Vec<String> = self.decls.structs[&i.lexeme].fields.iter().filter_map(field_name).map(str::to_string).collect();
                 let obj = self.positional(None, &keys, &call.arguments, at);
                 if self.decls.classes.contains(&i.lexeme) {
+                    self.note_type_use(&i.lexeme);
                     self.note_value_use(&i.lexeme);
                     if self.in_check {
                         self.used_fns.insert(i.lexeme.clone());
@@ -2871,7 +3513,7 @@ impl<'a> Gen<'a> {
                     }
                     "js_opt_field" if call.arguments.len() == 2 => {
                         if let ExprKind::Literal(Literal::String(prop)) = call.arguments[1].value.kind() {
-                            return (format!("{}?.{prop}", self.wrap(&call.arguments[0].value, P_POSTFIX)), P_POSTFIX);
+                            return (format!("{}{}", self.wrap(&call.arguments[0].value, P_POSTFIX), names::member(prop, true)), P_POSTFIX);
                         }
                         return (format!("{}?.[{}]", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
                     }
@@ -2885,7 +3527,10 @@ impl<'a> Gen<'a> {
                             if meth.is_empty() {
                                 return (format!("{obj}?.({})", rest.join(", ")), P_POSTFIX);
                             }
-                            return (format!("{obj}?.{meth}({})", rest.join(", ")), P_POSTFIX);
+                            return (
+                                format!("{obj}{}({})", names::member(meth, true), rest.join(", ")),
+                                P_POSTFIX,
+                            );
                         }
                         return (format!("{obj}?.[{}]?.({})", self.expr(&call.arguments[1].value), rest.join(", ")), P_POSTFIX);
                     }
@@ -2918,7 +3563,7 @@ impl<'a> Gen<'a> {
                     }
                     "js_prop" if call.arguments.len() == 2 => {
                         if let ExprKind::Literal(Literal::String(prop)) = call.arguments[1].value.kind() {
-                            return (format!("{}.{prop}", self.wrap(&call.arguments[0].value, P_POSTFIX)), P_POSTFIX);
+                            return (format!("{}{}", self.wrap(&call.arguments[0].value, P_POSTFIX), names::member(prop, false)), P_POSTFIX);
                         }
                         return (format!("{}[{}]", self.wrap(&call.arguments[0].value, P_POSTFIX), self.expr(&call.arguments[1].value)), P_POSTFIX);
                     }
@@ -2926,7 +3571,7 @@ impl<'a> Gen<'a> {
                         let obj = self.wrap(&call.arguments[0].value, P_POSTFIX);
                         let val = self.expr(&call.arguments[2].value);
                         if let ExprKind::Literal(Literal::String(prop)) = call.arguments[1].value.kind() {
-                            return (format!("({obj}.{prop} = {val})"), P_PRIMARY);
+                            return (format!("({obj}{} = {val})", names::member(prop, false)), P_PRIMARY);
                         }
                         return (format!("({obj}[{}] = {val})", self.expr(&call.arguments[1].value)), P_PRIMARY);
                     }
@@ -3081,7 +3726,7 @@ impl<'a> Gen<'a> {
                         let obj = self.wrap(&call.arguments[0].value, P_POSTFIX);
                         let rest: Vec<String> = call.arguments[2..].iter().map(|a| self.expr_arg(&a.value)).collect();
                         if let ExprKind::Literal(Literal::String(meth)) = call.arguments[1].value.kind() {
-                            return (format!("{obj}.{meth}({})", rest.join(", ")), P_POSTFIX);
+                            return (format!("{obj}{}({})", names::member(meth, false), rest.join(", ")), P_POSTFIX);
                         }
                         return (format!("{obj}[{}]({})", self.expr(&call.arguments[1].value), rest.join(", ")), P_POSTFIX);
                     }
@@ -3096,7 +3741,14 @@ impl<'a> Gen<'a> {
                                     self.note_type_use(tok);
                                 }
                             }
-                            return (format!("{obj}.{meth}<{targs}>({})", rest.join(", ")), P_POSTFIX);
+                            return (
+                                format!(
+                                    "{obj}{}<{targs}>({})",
+                                    names::member(meth, false),
+                                    rest.join(", ")
+                                ),
+                                P_POSTFIX,
+                            );
                         }
                         return (format!("{obj}[{}]({})", self.expr(&call.arguments[1].value), rest.join(", ")), P_POSTFIX);
                     }
@@ -3362,14 +4014,27 @@ impl<'a> Gen<'a> {
                     let k = self.expr(&args[0].value);
                     return (format!("(Object.hasOwn({r}, {k}) ? {rw}[{k}] : null)"), P_PRIMARY);
                 }
+                // As values, `insert` and `remove` give the value the key
+                // held before, or null. A statement is a plain write
+                // (`dict_effect`). r[impl tsgen.dict.effects]
                 ("insert", 2) => {
                     let k = self.expr(&args[0].value);
                     let v = self.expr(&args[1].value);
-                    return (format!("({rw}[{k}] = {v})"), P_PRIMARY);
+                    return (
+                        format!(
+                            "(<V,>(d: Record<string, V>, k: string, v: V): V | null => {{ const prev = Object.hasOwn(d, k) ? d[k] : null; d[k] = v; return prev; }})({r}, {k}, {v})"
+                        ),
+                        P_POSTFIX,
+                    );
                 }
                 ("remove", 1) => {
                     let k = self.expr(&args[0].value);
-                    return (format!("delete {rw}[{k}]"), P_UNARY);
+                    return (
+                        format!(
+                            "(<V,>(d: Record<string, V>, k: string): V | null => {{ if (!Object.hasOwn(d, k)) return null; const prev = d[k]; delete d[k]; return prev; }})({r}, {k})"
+                        ),
+                        P_POSTFIX,
+                    );
                 }
                 _ => {
                     let args_ts: Vec<String> = args.iter().map(|a| self.expr_arg(&a.value)).collect();
@@ -4046,7 +4711,6 @@ impl<'a> Gen<'a> {
                 let enum_ident = Ident::new(enum_name, left.location());
                 match self.decls.member(&enum_ident.lexeme, &right.lexeme) {
                     Some(Member::Struct(fields)) if fields.is_empty() => {
-                        self.note_type_use(&enum_ident.lexeme);
                         if let Some(formatted) = self.decls.variant_str(&enum_ident.lexeme, &right.lexeme) {
                             (names::quote(&formatted), P_PRIMARY)
                         } else {
@@ -4056,7 +4720,6 @@ impl<'a> Gen<'a> {
                         }
                     }
                     Some(Member::Tuple(ps)) if ps.is_empty() => {
-                        self.note_type_use(&enum_ident.lexeme);
                         if let Some(formatted) = self.decls.variant_str(&enum_ident.lexeme, &right.lexeme) {
                             (names::quote(&formatted), P_PRIMARY)
                         } else {
@@ -4206,6 +4869,48 @@ fn prefix_expr(e: &Expr, xs: &str, index: &str, reads: &mut BTreeSet<u64>) -> bo
     }
 }
 
+/// Whether a `for` body is the parser's comprehension desugar: a
+/// `collect`, under any `if` guards and nested `for` clauses.
+pub(crate) fn is_comprehension(body: &Expr) -> bool {
+    match body.kind() {
+        ExprKind::Collect(_) => true,
+        ExprKind::If(i) if i.else_expr.is_none() => is_comprehension(&i.main_body),
+        ExprKind::For(f) => is_comprehension(&f.body),
+        _ => false,
+    }
+}
+
+/// Whether `e` reads the bare name `name` (not a field `x.name`).
+fn mentions_name(e: &Expr, name: &str) -> bool {
+    struct Finder<'n> {
+        name: &'n str,
+        fields: BTreeSet<u64>,
+        found: bool,
+    }
+    impl parse::Visitor for Finder<'_> {
+        fn expr(&mut self, e: &Expr) {
+            match e.kind() {
+                ExprKind::Access(Access::Dot { right, .. }) => {
+                    self.fields.insert(right.id().index());
+                }
+                ExprKind::Ident(i)
+                    if i.lexeme == self.name && !self.fields.contains(&e.id().index()) =>
+                {
+                    self.found = true
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut finder = Finder {
+        name,
+        fields: BTreeSet::new(),
+        found: false,
+    };
+    parse::walk_expr(e, &mut finder);
+    finder.found
+}
+
 /// Collect local variable names that are assigned to anywhere inside `e`.
 pub(crate) fn collect_mutated(e: &Expr, out: &mut BTreeSet<String>) {
     match e.kind() {
@@ -4306,6 +5011,22 @@ pub(crate) fn collect_mutated(e: &Expr, out: &mut BTreeSet<String>) {
             collect_mutated(key, out);
         }
         ExprKind::Propagate(p) => collect_mutated(&p.expr, out),
+        // A comprehension's value, a raise and an unwrap can hold a block
+        // that reassigns its own `let`.
+        ExprKind::Collect(c) => collect_mutated(&c.value, out),
+        ExprKind::Raise(r) => collect_mutated(&r.value, out),
+        ExprKind::Unwrap(u) => collect_mutated(&u.expr, out),
+        ExprKind::In(i) => {
+            collect_mutated(&i.left, out);
+            collect_mutated(&i.right, out);
+        }
+        ExprKind::FString(f) => {
+            for part in &f.parts {
+                if let FStringPart::Expr(hole) = part {
+                    collect_mutated(hole, out);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -4436,7 +5157,7 @@ fn collect_pat_names(pat: &Pat, out: &mut BTreeSet<String>) {
     }
 }
 
-fn expr_has_await(e: &Expr) -> bool {
+pub(crate) fn expr_has_await(e: &Expr) -> bool {
     match e.kind() {
         ExprKind::Call(c) => {
             if c.left.as_ident().is_some_and(|i| matches!(i.lexeme.as_str(), "await_js" | "__await")) {

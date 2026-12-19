@@ -13,6 +13,7 @@ pub mod code_graph;
 pub mod http;
 pub mod inspect;
 pub mod mcp;
+pub mod pair;
 pub mod prof;
 pub mod state;
 pub mod tools;
@@ -38,6 +39,17 @@ pub const DEFAULT_PORT: u16 = 4311;
 pub async fn serve(listener: TcpListener, bridge: Bridge, auth: Auth) -> std::io::Result<()> {
     let port = listener.local_addr()?.port();
     eprintln!("[agent-mcp] :{port} bound — serving as bridge");
+    if let Auth::Keyed { store } = &auth {
+        // The code is as secret as root.key: show it only on a terminal.
+        use std::io::IsTerminal;
+        match pair::code(store) {
+            Ok(c) if std::io::stderr().is_terminal() => {
+                eprintln!("[agent-mcp] keycard pairing code: {c} (type it in the app: Agent keycards, Pair this computer)")
+            }
+            Ok(_) => eprintln!("[agent-mcp] keycard pairing code: in {}", store.join(pair::CODE_FILE).display()),
+            Err(e) => eprintln!("[agent-mcp] no keycard pairing code: {e}"),
+        }
+    }
     if auth.is_open() {
         eprintln!(
             "[agent-mcp] {} is set: this bridge takes requests without a keycard. Development and tests only.",
@@ -106,6 +118,21 @@ async fn handle(sock: tokio::net::TcpStream, bridge: Bridge, port: u16, auth: Au
             let mut h = b.health(port, VERSION).await;
             h["auth"] = json!(auth.mode());
             http::write_json(&mut wr, 200, &h).await
+        }
+        // The bench on this machine copies the person's synced keycard
+        // roots and revocations here. The pairing proof is the gate.
+        ("POST", "/keycards/pair") => {
+            let Auth::Keyed { store } = &auth else {
+                return http::write_json(&mut wr, 404, &http::err_json("this bridge runs without keycards")).await;
+            };
+            let body = match req.json() {
+                Ok(v) => v,
+                Err(e) => return http::write_json(&mut wr, 400, &http::err_json(e)).await,
+            };
+            match pair::accept(store, &body) {
+                Ok(v) => http::write_json(&mut wr, 200, &v).await,
+                Err((code, msg)) => http::write_json(&mut wr, code, &http::err_json(msg)).await,
+            }
         }
         ("GET", "/agent/inspect") => {
             // The report lists the person's pages: a read of the account.

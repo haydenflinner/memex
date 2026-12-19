@@ -1,10 +1,9 @@
 <script lang="ts">
     // SendSheet — thin Svelte 5 view over `host/web/memex/ui/sendsheet.svelte.lina`.
+    // The one Share sheet, in Read mode and in Edit mode.
     // r[impl send.sheet] r[impl send.sheet.phone]
     import UiIcon from './UiIcon.svelte';
-    import { CAN, type Role } from './audience.ts';
-    import { linkSummary } from './terms.gen.ts';
-    import { deskmode } from './app/state/deskmode.gen.svelte';
+    import { CAN, linkAccessLine, type Role } from './audience.ts';
     import { SendSheetModel, RING_ICON, PLACE_ICON, PART_ICON, initialOf, type SendSheetProps } from './ui/sendsheet.gen.svelte';
 
     let props: SendSheetProps = $props();
@@ -14,26 +13,53 @@
 
 <svelte:window onkeydowncapture={(e) => m.onKey(e)} />
 <div class="sendscrim" onclick={() => props.onClose()} role="presentation"></div>
-<div class="sendsheet" role="dialog" aria-modal="true" aria-label="send this page" tabindex="-1" bind:this={m.sheetEl}>
+<div class="sendsheet" role="dialog" aria-modal="true" aria-label="Share" tabindex="-1" data-testid="send-sheet" bind:this={m.sheetEl}>
     <div class="grab" aria-hidden="true"></div>
     <header>
         <div class="head">
-            <b class="pname">{props.page?.name ?? 'This page'}</b>
+            <b class="pname">Share “{props.page?.name ?? 'this page'}”</b>
             <p class="aud ring-{props.audience?.ring ?? 'me'}" data-ring={props.audience?.ring ?? 'me'}>
                 <UiIcon name={RING_ICON[props.audience?.ring ?? 'me']} />
-                <span>{props.audience ? props.audience.line : props.joined ? 'Only this device holds this page. It syncs when the host answers.' : 'Only this device holds this page.'}</span>
+                <span>{props.audience ? props.audience.line : props.preparing ? 'Getting this page ready to share…' : props.joined ? 'Only you can open this page.' : 'This page is on this device.'}</span>
             </p>
         </div>
         <button class="x" aria-label="close" onclick={() => props.onClose()}>✕</button>
     </header>
 
+    {#snippet linkButtons()}
+        <div class="row linkacts">
+            <button class="copylink" data-testid="share-copy" disabled={m.linkBusy} onclick={() => void m.copyLink()}><UiIcon name="link" /> Copy link</button>
+            {#if m.canShare}<button class="sharelink" disabled={m.linkBusy} onclick={() => void m.shareLink()}><UiIcon name="share" /> Share…</button>{/if}
+        </div>
+        {#if m.linkUrl && props.general.access !== 'restricted'}
+            <input class="linkurl" readonly aria-label="the link" value={m.linkUrl} onfocus={(e) => (e.currentTarget as HTMLInputElement).select()} />
+        {/if}
+        {#if m.linkNote}<p class="ok" role="status" data-testid="share-note">{m.linkNote}</p>{/if}
+    {/snippet}
+
     {#if !props.joined}
-        <section>
-            <p class="muted">Join to send pages to people. Until then this page stays on this device.</p>
-            <button class="go wide" onclick={() => props.onJoin()}>Join</button>
+        <!-- r[impl app.share.join-returns] Join from here comes back here. -->
+        <section class="linkonly">
+            {#if props.address}
+                <h4>Link</h4>
+                {@render linkButtons()}
+                <p class="muted" data-testid="share-can">People who open this link can view the page and draw their own notes on it.</p>
+            {/if}
+            <p class="muted">Join to add people, make a link or invite your agent.</p>
+            <button class="go wide" data-testid="share-join" onclick={() => props.onJoin()}>Join</button>
         </section>
     {:else if !props.page || !props.audience}
-        <section><p class="muted">{props.connected ? 'This page is still getting ready to sync. Try again in a moment.' : 'Waiting for the host…'}</p></section>
+        <section class="preparing" data-testid="share-preparing">
+            {#if props.preparing}
+                <p class="muted"><span class="dot" aria-hidden="true"></span> Getting this page ready to share. This takes a moment.</p>
+            {:else if props.address}
+                <h4>Link</h4>
+                {@render linkButtons()}
+            {:else}
+                <p class="muted">{props.connected ? 'This page is not ready to share yet. Try again in a moment.' : 'Waiting for the host…'}</p>
+            {/if}
+            <button class="act" data-testid="share-copy-for-me" onclick={() => props.onCopyPage()}><UiIcon name="copy" /> Make a copy that is yours</button>
+        </section>
     {:else if m.editing}
         <!-- One circle: who is in it. -->
         <section class="circle-edit">
@@ -44,7 +70,7 @@
             {#if m.editing.kind === 'friends'}
                 <p class="muted">Friends follows your friends list. Add or remove a friend there.</p>
             {:else}
-                <p class="muted">People in a circle can see who else is in it. Taking someone out stops new pages and new edits from reaching them. They keep what they already have.</p>
+                <p class="muted">People in a circle can see who else is in it. Taking someone out stops new pages and new edits from reaching them.</p>
             {/if}
             {#each props.circleMembers(m.editing) as cm (cm.person)}
                 <div class="who">
@@ -66,223 +92,222 @@
             {/if}
         </section>
     {:else}
-        {#if props.audience.mine === 'admin'}
-            <section class="pick">
-                <h4>Send to</h4>
-                <div class="faces" role="group" aria-label="people">
-                    {#each props.faces as f (f.person)}
-                        {@const k = `p:${f.person}`}
-                        <button class="face" class:on={m.isPicked(k)} class:has={m.has(k)} aria-pressed={m.isPicked(k)} disabled={m.has(k)} title={m.has(k) ? `${f.label} has this page` : f.label} onclick={() => m.toggle({ kind: 'person', person: f.person, label: f.label })}>
-                            <span class="avatar" class:online={f.online}>{initialOf(f.label)}</span>
-                            <span class="cap">{f.label}</span>
-                        </button>
-                    {/each}
-                    {#each m.picked.filter((t) => t.kind === 'handle') as t (m.keyOf(t))}
-                        <button class="face on" aria-pressed="true" onclick={() => m.toggle(t)}>
-                            <span class="avatar">{initialOf(t.kind === 'handle' ? t.handle : '')}</span>
-                            <span class="cap">@{t.kind === 'handle' ? t.handle : ''}</span>
-                        </button>
-                    {/each}
-                </div>
-                <div class="row">
-                    <input class="handle" bind:value={m.handle} placeholder="@handle" aria-label="send to a handle" autocapitalize="off" autocomplete="off" spellcheck="false" maxlength="48" onkeydown={(e) => e.key === 'Enter' && m.addHandle()} />
-                    <button disabled={!m.handle.trim()} onclick={() => m.addHandle()}>add</button>
-                </div>
-                <div class="places" role="group" aria-label="circles">
-                    {#each props.places as p (p.kind + p.group)}
-                        {@const k = `g:${p.group || `new:${p.kind}`}`}
-                        <div class="placewrap">
-                            <button class="place" class:on={m.isPicked(k)} class:has={m.has(`g:${p.group}`)} aria-pressed={m.isPicked(k)} disabled={!!p.group && m.has(`g:${p.group}`)} onclick={() => m.tapPlace(p)}>
-                                <UiIcon name={PLACE_ICON[p.kind]} size={20} />
-                                <span class="cap">{p.label}</span>
-                                <span class="n">{p.n === 0 && p.kind !== 'community' ? 'add people' : p.n === 1 ? '1 person' : `${p.n} people`}</span>
+        {@const admin = props.audience.mine === 'admin'}
+        <!-- 1. People -->
+        <section class="pick people">
+            <h4>People</h4>
+            {#if admin}
+                {#if props.faces.length || m.picked.some((t) => t.kind === 'handle')}
+                    <div class="faces" role="group" aria-label="people">
+                        {#each props.faces as f (f.person)}
+                            {@const k = `p:${f.person}`}
+                            <button class="face" class:on={m.isPicked(k)} class:has={m.has(k)} aria-pressed={m.isPicked(k)} disabled={m.has(k)} title={m.has(k) ? `${f.label} has this page` : f.label} onclick={() => m.toggle({ kind: 'person', person: f.person, label: f.label })}>
+                                <span class="avatar" class:online={f.online}>{initialOf(f.label)}</span>
+                                <span class="cap">{f.label}</span>
                             </button>
-                            {#if p.kind !== 'community'}
-                                <button class="place-edit" aria-label="who is in {p.label}" title="who is in {p.label}" onclick={() => (m.editKey = { kind: p.kind, group: p.group })}><UiIcon name="edit" size={13} /></button>
-                            {/if}
-                        </div>
-                    {/each}
-                    <div class="placewrap">
-                        <button class="place" class:on={m.isPicked('public')} class:has={m.hasPublic} aria-pressed={m.isPicked('public')} disabled={m.hasPublic} onclick={() => m.toggle({ kind: 'public' })}>
-                            <UiIcon name="globe" size={20} />
-                            <span class="cap">Everyone</span>
-                            <span class="n">public</span>
-                        </button>
-                    </div>
-                    <div class="placewrap">
-                        {#if m.naming}
-                            <div class="newcircle">
-                                <!-- svelte-ignore a11y_autofocus -->
-                                <input bind:value={m.newCircle} placeholder="circle name" aria-label="new circle name" maxlength="60" autofocus onkeydown={(e) => e.key === 'Enter' && void m.circleCreate()} />
-                                <button disabled={!m.newCircle.trim()} onclick={() => void m.circleCreate()}>make</button>
-                            </div>
-                        {:else}
-                            <button class="place new" onclick={() => (m.naming = true)}>
-                                <UiIcon name="plus" size={20} />
-                                <span class="cap">New circle</span>
-                                <span class="n">&nbsp;</span>
+                        {/each}
+                        {#each m.picked.filter((t) => t.kind === 'handle') as t (m.keyOf(t))}
+                            <button class="face on" aria-pressed="true" onclick={() => m.toggle(t)}>
+                                <span class="avatar">{initialOf(t.kind === 'handle' ? t.handle : '')}</span>
+                                <span class="cap">@{t.kind === 'handle' ? t.handle : ''}</span>
                             </button>
-                        {/if}
+                        {/each}
                     </div>
-                </div>
-                <div class="row roles" role="radiogroup" aria-label="what they can do">
-                    <button class="seg" class:on={m.role === 'read'} role="radio" aria-checked={m.role === 'read'} onclick={() => (m.role = 'read')}>can view</button>
-                    <button class="seg" class:on={m.role === 'write'} role="radio" aria-checked={m.role === 'write'} onclick={() => (m.role = 'write')}>can edit</button>
-                </div>
-                {#if m.confirmPublic}
-                    <div class="release" role="alert">
-                        <p><b>Make this page public?</b> Anyone who reaches it can {m.role === 'write' ? 'open and edit' : 'open'} it, and the host can read it too. You can take this back here; copies people already made stay with them.</p>
-                        <div class="row">
-                            <button class="go" disabled={m.busy} onclick={() => void m.send()}>Make it public</button>
-                            <button onclick={() => ((m.confirmPublic = false), (m.picked = m.picked.filter((t) => t.kind !== 'public')))}>Not now</button>
-                        </div>
-                    </div>
-                {:else}
-                    <button class="go wide send" disabled={(!m.picked.length && !m.handle.trim()) || m.busy} onclick={() => void m.send()}>{m.busy ? 'Sending…' : m.summary ? `Send — ${m.summary}` : 'Send'}</button>
                 {/if}
+                {#if props.places.length}
+                    <div class="places" role="group" aria-label="circles">
+                        {#each props.places as p (p.kind + p.group)}
+                            {@const k = `g:${p.group || `new:${p.kind}`}`}
+                            <div class="placewrap">
+                                <button class="place" class:on={m.isPicked(k)} class:has={m.has(`g:${p.group}`)} aria-pressed={m.isPicked(k)} disabled={!!p.group && m.has(`g:${p.group}`)} onclick={() => m.tapPlace(p)}>
+                                    <UiIcon name={PLACE_ICON[p.kind]} size={16} />
+                                    <span class="cap">{p.label}</span>
+                                    <span class="n">{p.n === 0 && p.kind !== 'community' ? 'add people' : p.n === 1 ? '1 person' : `${p.n} people`}</span>
+                                </button>
+                                {#if p.kind !== 'community'}
+                                    <button class="place-edit" aria-label="who is in {p.label}" title="who is in {p.label}" onclick={() => (m.editKey = { kind: p.kind, group: p.group })}><UiIcon name="edit" size={13} /></button>
+                                {/if}
+                            </div>
+                        {/each}
+                    </div>
+                {/if}
+                <div class="row addrow">
+                    <input class="handle" bind:value={m.handle} placeholder="Add @handle" aria-label="add a person by handle" autocapitalize="off" autocomplete="off" spellcheck="false" maxlength="48" onkeydown={(e) => e.key === 'Enter' && m.addHandle()} />
+                    <div class="roles" role="radiogroup" aria-label="what they can do">
+                        <button class="seg" class:on={m.role === 'read'} role="radio" aria-checked={m.role === 'read'} onclick={() => (m.role = 'read')}>Can view</button>
+                        <button class="seg" class:on={m.role === 'write'} role="radio" aria-checked={m.role === 'write'} onclick={() => (m.role = 'write')}>Can edit</button>
+                    </div>
+                </div>
+                <button class="go wide send" disabled={(!m.picked.length && !m.handle.trim()) || m.busy} onclick={() => void m.send()}>{m.busy ? 'Sending…' : m.summary ? `Send — ${m.summary}` : 'Send'}</button>
                 {#if m.err}<p class="err" role="alert">{m.err}</p>{/if}
                 {#if m.done}<p class="ok" role="status">{m.done}</p>{/if}
-            </section>
-        {:else}
-            <section>
-                <p class="muted">
-                    {props.audience.mine ? `You ${CAN[props.audience.mine]} this page.` : 'You are visiting this page.'}
-                    Only its owner sends it to more people. To pass it on yourself, make a copy: the copy is yours.
-                </p>
+            {:else}
+                <p class="muted">{props.audience.mine ? `You ${CAN[props.audience.mine]} this page.` : 'You are reading this page.'} Only its owner adds people. A copy you make is yours to share.</p>
+                <!-- r[impl app.share.copy-first] -->
+                <button class="act" data-testid="share-copy-for-me" onclick={() => props.onCopyPage()}><UiIcon name="copy" /> Make a copy that is yours</button>
+            {/if}
+
+            <div class="has" role="list" aria-label="who has access">
+                <h5>Who has access</h5>
+                <div class="who" role="listitem">
+                    <span class="avatar me">{props.audience.mine ? 'Y' : '·'}</span>
+                    <span class="grow">You</span>
+                    <span class="muted">{admin ? 'owner' : props.audience.mine ? CAN[props.audience.mine] : 'reading'}</span>
+                </div>
+                {#if props.atpSpaceBy}
+                    <p class="warn">{props.atpSpaceBy === 'you' ? 'You share' : `${props.atpSpaceBy} shares`} a copy of this page's text on atproto. Members who connected an account, and the hosts of those accounts, can read it.</p>
+                {/if}
+                {#each props.audience.parts.filter((p) => p.kind !== 'outside') as part (part.id)}
+                    <div class="who" role="listitem" data-part={part.kind}>
+                        <span class="avatar"><UiIcon name={PART_ICON[part.kind]} size={14} /></span>
+                        <span class="grow">{part.label}</span>
+                        {#if admin && part.kind === 'person'}
+                            <select aria-label="what {part.label} can do" value={part.role} onchange={(e) => props.onRole(part.id, (e.currentTarget as HTMLSelectElement).value as Role)}>
+                                <option value="read">Can view</option>
+                                <option value="write">Can edit</option>
+                                <option value="admin">Can manage</option>
+                            </select>
+                        {:else}
+                            <span class="muted">{CAN[part.role]}</span>
+                        {/if}
+                        {#if admin}
+                            <button class="ghost takeback" title="new edits stop reaching them" onclick={() => void props.onTakeBack(part)}>{part.kind === 'link' ? 'Turn off' : part.kind === 'public' ? 'Make private' : 'Remove'}</button>
+                        {/if}
+                    </div>
+                {/each}
+            </div>
+        </section>
+
+        <!-- 2. Link access -->
+        <!-- r[impl send.link-access] r[impl app.share.says-what] -->
+        <section class="linkaccess">
+            <h4>Link access</h4>
+            {#if admin}
+                <div class="row roles access" role="radiogroup" aria-label="who can open the page by its link">
+                    <button class="seg" class:on={props.general.access === 'restricted'} role="radio" aria-checked={props.general.access === 'restricted'} disabled={m.linkBusy} onclick={() => void m.setAccess('restricted')}><UiIcon name="lock" size={14} /> Restricted</button>
+                    <button class="seg" class:on={props.general.access !== 'restricted'} role="radio" aria-checked={props.general.access !== 'restricted'} disabled={m.linkBusy} onclick={() => void m.setAccess(props.general.access === 'edit' ? 'edit' : 'view')}><UiIcon name="link" size={14} /> Anyone with the link</button>
+                </div>
+                {#if props.general.access !== 'restricted'}
+                    <div class="row roles linkroles" role="radiogroup" aria-label="what the link allows">
+                        <button class="seg" class:on={props.general.access === 'view'} role="radio" aria-checked={props.general.access === 'view'} disabled={m.linkBusy} onclick={() => void m.setAccess('view')}>Can view</button>
+                        <button class="seg" class:on={props.general.access === 'edit'} role="radio" aria-checked={props.general.access === 'edit'} disabled={m.linkBusy} onclick={() => void m.setAccess('edit')}>Can edit</button>
+                    </div>
+                {/if}
+                <p class="muted line" data-testid="share-can">{linkAccessLine(props.general.access)}</p>
+            {/if}
+            {@render linkButtons()}
+        </section>
+
+        {#if admin}
+            <!-- 3. An AI agent -->
+            <section class="agentinvite">
+                <h4>Share with an AI agent</h4>
+                <div class="row">
+                    <div class="roles" role="radiogroup" aria-label="what the agent can do">
+                        <button class="seg" class:on={m.agentRole === 'read'} role="radio" aria-checked={m.agentRole === 'read'} onclick={() => m.agentRoleSet('read')}>Can view</button>
+                        <button class="seg" class:on={m.agentRole === 'write'} role="radio" aria-checked={m.agentRole === 'write'} onclick={() => m.agentRoleSet('write')}>Can edit</button>
+                    </div>
+                    <button class="act agentinvite-go" disabled={m.agentBusy} onclick={() => void m.inviteAgent()}><UiIcon name="robot" /> {m.agentBusy ? 'Making the invite…' : m.agentText ? 'New invite' : 'Invite your agent'}</button>
+                </div>
+                {#if m.agentText}
+                    <textarea class="agenttext" readonly rows="5" value={m.agentText} onclick={(e) => (e.currentTarget as HTMLTextAreaElement).select()}></textarea>
+                    <div class="row">
+                        <button class="agentinvite-copy" onclick={() => void m.agentCopy()}><UiIcon name="copy" /> Copy</button>
+                        {#if m.canShare}<button class="agentinvite-share" onclick={() => void m.agentShare()}><UiIcon name="share" /> Share…</button>{/if}
+                        {#if m.agentLink}<button class="ghost agentinvite-revoke" title="turn the invite off and remove the agent that used it" onclick={() => void m.revokeAgent()}>Revoke</button>{/if}
+                    </div>
+                    <p class="muted">Works once, for 24 hours, on this page only. The agent can {m.agentRole === 'read' ? 'view' : 'edit'} it.</p>
+                {/if}
+                {#if m.agentNote}<p class="ok" role="status">{m.agentNote}</p>{/if}
+                <button class="linkish agentkey-go" data-testid="sendsheet-connect-agent" onclick={() => props.onKeycards()}><UiIcon name="robot" /> Agent keycards</button>
             </section>
         {/if}
 
-        <section class="has">
-            <h4>Who has it</h4>
-            <div class="who">
-                <span class="avatar me">{props.audience.mine ? 'Y' : '·'}</span>
-                <span class="grow">You</span>
-                <span class="muted">{props.audience.mine === 'admin' ? 'owner' : props.audience.mine ? CAN[props.audience.mine] : 'visiting'}</span>
-            </div>
-            {#if props.atpSpaceBy}
-                <p class="warn">{props.atpSpaceBy === 'you' ? 'You share' : `${props.atpSpaceBy} shares`} a copy of this page's text on atproto. Members who connected an account, and the hosts of those accounts, can read it.</p>
-            {/if}
-            {#each props.audience.parts.filter((p) => p.kind !== 'outside') as part (part.id)}
-                <div class="who" data-part={part.kind}>
-                    <span class="avatar"><UiIcon name={PART_ICON[part.kind]} size={14} /></span>
-                    <span class="grow">{part.label}</span>
-                    {#if props.audience.mine === 'admin' && part.kind === 'person'}
-                        <select aria-label="what {part.label} can do" value={part.role} onchange={(e) => props.onRole(part.id, (e.currentTarget as HTMLSelectElement).value as Role)}>
-                            <option value="read">can view</option>
-                            <option value="write">can edit</option>
-                            <option value="admin">can manage</option>
-                        </select>
-                    {:else if part.kind !== 'outside'}
-                        <span class="muted">{CAN[part.role]}</span>
-                    {/if}
-                    {#if props.audience.mine === 'admin' && part.kind !== 'outside'}
-                        <button class="ghost takeback" title="they keep what they already have, and get nothing new" onclick={() => void props.onTakeBack(part)}>{part.kind === 'link' ? 'turn off' : part.kind === 'public' ? 'make private' : 'take back'}</button>
-                    {/if}
-                </div>
-            {/each}
-        </section>
-
-        <section class="acts">
-            {#if props.audience.mine === 'admin'}
-                {#if m.linkStep === ''}
-                    <button class="act" onclick={() => (m.linkStep = 'ask')}><UiIcon name="link" /> Make a link</button>
-                {:else if m.linkStep === 'ask'}
-                    <div class="release">
-                        <p><b>A link opens the page for anyone who gets it.</b> You cannot see who holds it, only how many people joined. You can turn it off here.</p>
-                        <div class="row roles" role="radiogroup" aria-label="what the link allows">
-                            <button class="seg" class:on={m.linkRole === 'read'} role="radio" aria-checked={m.linkRole === 'read'} onclick={() => (m.linkRole = 'read')}>can view</button>
-                            <button class="seg" class:on={m.linkRole === 'write'} role="radio" aria-checked={m.linkRole === 'write'} onclick={() => (m.linkRole = 'write')}>can edit</button>
-                        </div>
-                        <!-- r[impl invite.terms] The bounds a role cannot say. -->
-                        <label class="check" title="they open no other page and see no page menu until they leave">
-                            <input type="checkbox" bind:checked={m.linkStay} />
-                            <span>They stay on this page</span>
-                        </label>
-                        <label class="check" title="their app offers you their screen while they are here; you see when it stops">
-                            <input type="checkbox" bind:checked={m.linkWatch} />
-                            <span>I can watch their screen while they are here</span>
-                        </label>
-                        <p class="muted">Whoever opens the link reads these terms and joins only if they accept. No one with a link can delete the page or its history, or send it on.</p>
-                        <div class="row">
-                            <button class="go" disabled={m.busy} onclick={() => void m.makeLink()}>Make the link — {linkSummary(m.linkRole, m.linkTerms)}</button>
-                            <button onclick={() => (m.linkStep = '')}>Not now</button>
-                        </div>
-                    </div>
-                {:else}
-                    <div class="release">
-                        <p class="ok">Link copied.</p>
-                        <code class="secret">{m.linkUrl}</code>
-                        <div class="row">
-                            <button onclick={() => void m.passLink()}><UiIcon name="share" /> Send the link with another app</button>
-                            <button onclick={() => ((m.linkStep = ''), (m.linkUrl = ''))}>done</button>
-                        </div>
-                    </div>
-                {/if}
-                <div class="agentinvite">
-                    <div class="row">
-                        <button class="act agentkey-go" data-testid="sendsheet-connect-agent" onclick={() => deskmode.openKeycards()}><UiIcon name="robot" /> Connect an agent (keycard)</button>
-                    </div>
-                    <div class="row">
-                        <button class="act agentinvite-go" disabled={m.agentBusy} onclick={() => void m.inviteAgent()}><UiIcon name="robot" /> {m.agentText ? 'Copy agent invite again' : m.agentBusy ? 'Minting…' : 'Invite an AI agent to this page for one use'}</button>
-                        {#if m.agentLink}<button class="ghost agentinvite-revoke" title="revoke this invite and remove the agent that used it" onclick={() => void m.revokeAgent()}>revoke</button>{/if}
-                    </div>
-                    {#if m.agentText}
-                        <p class="muted">One use, 24 hours, edit on this page only. Paste the text into your agent; it carries a secret, so paste it nowhere else.</p>
-                        <textarea class="agenttext" readonly rows="6" value={m.agentText} onclick={(e) => (e.currentTarget as HTMLTextAreaElement).select()}></textarea>
-                    {/if}
-                </div>
-                {#if m.handing}
-                    <div class="release">
-                        <p><b>Hand this page over.</b> The person you pick becomes its owner. You keep edit. Send it to them first if they are not listed.</p>
-                        {#each props.audience.parts.filter((p) => p.kind === 'person' && p.role !== 'admin') as part (part.id)}
-                            <button class="act" onclick={() => void m.handOver(part.id)}>Hand over to {part.label}</button>
+        <!-- 4. Advanced: closed until opened. -->
+        <details class="advanced">
+            <summary>Advanced</summary>
+            <div class="acts">
+                {#if admin}<button class="act" data-testid="share-make-copy" onclick={() => props.onCopyPage()}><UiIcon name="copy" /> Make a copy</button>{/if}
+                <button class="act" onclick={() => void m.versionLink()}><UiIcon name="link" /> Copy link to this version</button>
+                <button class="act" onclick={() => void m.toProfile()}><UiIcon name="smile" /> Add to my profile</button>
+                <button class="act" data-testid="share-venti-snap" onclick={() => void m.snapshot()}><UiIcon name="clock" /> Save a snapshot and copy its link</button>
+                <button class="act" onclick={() => void m.showQr()}><UiIcon name="grid" /> Show a QR code</button>
+                {#if m.qrUrl}<img class="qr" src={m.qrUrl} alt="QR code for this page" />{/if}
+                {#if m.qrErr}<p class="err" data-testid="share-qr-error">{m.qrErr}</p>{/if}
+                <button class="act" onclick={() => m.beam()}><UiIcon name="phone" /> Beam, pair or start a call</button>
+                <button class="act" onclick={() => props.onAudit()}><UiIcon name="shield" /> Access details</button>
+                {#if m.moreNote}<p class="ok" role="status">{m.moreNote}</p>{/if}
+                {#if admin}
+                    <div class="newcirclewrap">
+                        {#if m.naming}
+                            <div class="newcircle row">
+                                <!-- svelte-ignore a11y_autofocus -->
+                                <input bind:value={m.newCircle} placeholder="circle name" aria-label="new circle name" maxlength="60" autofocus onkeydown={(e) => e.key === 'Enter' && void m.circleCreate()} />
+                                <button disabled={!m.newCircle.trim()} onclick={() => void m.circleCreate()}>Make</button>
+                            </div>
                         {:else}
-                            <p class="muted">No one else has this page yet.</p>
-                        {/each}
-                        <button onclick={() => (m.handing = false)}>Not now</button>
+                            <button class="act place new" onclick={() => (m.naming = true)}><UiIcon name="plus" /> New circle</button>
+                        {/if}
                     </div>
-                {:else}
-                    <button class="act" onclick={() => (m.handing = true)}><UiIcon name="crown" /> Hand over…</button>
-                {/if}
-            {/if}
-            <button class="act" onclick={() => props.onCopyPage()}><UiIcon name="copy" /> Make a copy that is yours</button>
-            <button class="act" onclick={() => props.onAudit()}><UiIcon name="shield" /> Who exactly can open this</button>
-            {#if props.audience.mine === 'admin'}
-                <!-- r[impl share.publish.state] The published copy, and whether the page moved past it. -->
-                <div class="publish" data-state={props.published.state}>
-                    {#if props.published.state === 'no'}
-                        <button class="act publish-go" disabled={m.publishing} onclick={() => void m.publishGo()}><UiIcon name="globe" /> {m.publishing ? 'Publishing…' : 'Publish a copy under my name'}</button>
-                        <p class="muted">Anyone can read the copy. Your later edits stay private until you publish again.</p>
+                    {#if m.handing}
+                        <div class="release">
+                            <p><b>Transfer ownership.</b> The person you pick becomes the owner. You keep edit.</p>
+                            {#each props.audience.parts.filter((p) => p.kind === 'person' && p.role !== 'admin') as part (part.id)}
+                                <button class="act" onclick={() => void m.handOver(part.id)}>Transfer to {part.label}</button>
+                            {:else}
+                                <p class="muted">Add the person first, then transfer.</p>
+                            {/each}
+                            <button onclick={() => (m.handing = false)}>Not now</button>
+                        </div>
                     {:else}
-                        <p class="publish-line" class:behind={props.published.state === 'changed'}>{props.published.line}</p>
-                        <div class="row">
-                            {#if props.published.state === 'changed'}
-                                <button class="act publish-again" disabled={m.publishing} onclick={() => void m.publishGo()}><UiIcon name="globe" /> {m.publishing ? 'Publishing…' : 'Publish again'}</button>
-                            {:else if props.published.state === 'live'}
-                                <button class="act publish-go" disabled={m.publishing} title="readers stop seeing each edit; they see the copy until you publish again" onclick={() => void m.publishGo()}><UiIcon name="globe" /> {m.publishing ? 'Publishing…' : 'Publish a frozen copy instead'}</button>
-                            {/if}
-                            {#if props.published.state !== 'live'}<button class="ghost publish-off" disabled={m.publishing} title="take the copy down; it stays on your shelf, private" onclick={() => void m.unpublishGo()}>unpublish</button>{/if}
+                        <button class="act" onclick={() => (m.handing = true)}><UiIcon name="crown" /> Transfer ownership…</button>
+                    {/if}
+                    <label class="check" title="anyone who reaches the page's address can open it">
+                        <input type="checkbox" checked={m.hasPublic} onchange={(e) => void m.publicToggle(e)} />
+                        <span>Anyone can open it from its address (public)</span>
+                    </label>
+                    {#if m.publicAsk}
+                        <div class="release" role="alert">
+                            <p><b>Make this page public?</b> Anyone who reaches it can open it. You can make it private again here.</p>
+                            <div class="row">
+                                <button class="go" onclick={() => void m.publicYes()}>Make it public</button>
+                                <button onclick={() => (m.publicAsk = false)}>Not now</button>
+                            </div>
                         </div>
                     {/if}
-                    {#if m.publishErr}<p class="err" role="alert">{m.publishErr}</p>{/if}
-                </div>
-                {#if props.published.state === 'no' || props.published.state === 'live'}
-                    <!-- r[impl share.listed-toggle] Listing is its own switch. -->
-                    <label class="check" title="list this page under your name — never changes who can open it">
-                        <input type="checkbox" checked={props.page.listed} onchange={(e) => void m.listedToggle(e)} />
-                        <span>List under my name <span class="muted">(never changes who can open it)</span></span>
-                    </label>
-                {/if}
-                <details class="more">
-                    <summary>More</summary>
+                    <!-- r[impl share.publish.state] The published copy, and whether the page moved past it. -->
+                    <div class="publish" data-state={props.published.state}>
+                        {#if props.published.state === 'no'}
+                            <button class="act publish-go" disabled={m.publishing} onclick={() => void m.publishGo()}><UiIcon name="globe" /> {m.publishing ? 'Publishing…' : 'Publish a copy under my name'}</button>
+                            <p class="muted">Anyone can read the copy. Your later edits stay private until you publish again.</p>
+                        {:else}
+                            <p class="publish-line" class:behind={props.published.state === 'changed'}>{props.published.line}</p>
+                            <div class="row">
+                                {#if props.published.state === 'changed'}
+                                    <button class="act publish-again" disabled={m.publishing} onclick={() => void m.publishGo()}><UiIcon name="globe" /> {m.publishing ? 'Publishing…' : 'Publish again'}</button>
+                                {:else if props.published.state === 'live'}
+                                    <button class="act publish-go" disabled={m.publishing} title="readers stop seeing each edit; they see the copy until you publish again" onclick={() => void m.publishGo()}><UiIcon name="globe" /> {m.publishing ? 'Publishing…' : 'Publish a frozen copy instead'}</button>
+                                {/if}
+                                {#if props.published.state !== 'live'}<button class="ghost publish-off" disabled={m.publishing} title="take the copy down; it stays on your shelf, private" onclick={() => void m.unpublishGo()}>unpublish</button>{/if}
+                            </div>
+                        {/if}
+                        {#if m.publishErr}<p class="err" role="alert">{m.publishErr}</p>{/if}
+                    </div>
+                    {#if props.published.state === 'no' || props.published.state === 'live'}
+                        <!-- r[impl share.listed-toggle] Listing is its own switch. -->
+                        <label class="check" title="list this page under your name — never changes who can open it">
+                            <input type="checkbox" checked={props.page.listed} onchange={(e) => void m.listedToggle(e)} />
+                            <span>List under my name <span class="muted">(never changes who can open it)</span></span>
+                        </label>
+                    {/if}
                     {#if props.atpHere && props.onAtpSpace}
                         <label class="check" title="an atproto space holds this page's text for the members who linked an account; it is not end-to-end encrypted there">
                             <input type="checkbox" checked={props.page.atpSpace} onchange={(e) => void m.atpSpaceToggle(e)} />
-                            <span>share a copy with members on atproto</span>
+                            <span>Share a copy with members on atproto</span>
                         </label>
                     {/if}
                     <div class="row">
-                        <span class="muted" title="presenting live: readers see other people's edits late, so you can take a bad one back before anyone sees it">readers see edits:</span>
+                        <span class="muted" title="presenting live: readers see other people's edits late, so you can take a bad one back before anyone sees it">Readers see edits:</span>
                         <select aria-label="readers see edits" value={String(props.page.stage)} onchange={(e) => props.onStage(Number((e.currentTarget as HTMLSelectElement).value))}>
                             <option value="0">live</option>
                             <option value="5">5s late</option>
@@ -291,9 +316,9 @@
                         </select>
                         {#if props.page.stage}<button title="undo the last 10 seconds of edits before readers see them" onclick={() => props.onRewind()}>take back 10s</button>{/if}
                     </div>
-                </details>
-            {/if}
-        </section>
+                {/if}
+            </div>
+        </details>
     {/if}
 </div>
 
@@ -468,7 +493,7 @@
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
         gap: 6px;
-        margin-top: 10px;
+        margin-top: 8px;
     }
     .placewrap {
         position: relative;
@@ -507,6 +532,8 @@
         gap: 4px;
     }
     .roles {
+        display: flex;
+        align-items: stretch;
         gap: 0;
     }
     .seg {
@@ -596,23 +623,74 @@
         border-radius: 7px;
         padding: 6px;
     }
-    .more summary {
+    .advanced summary {
         cursor: pointer;
         padding: 6px 0;
         opacity: 0.75;
+    }
+    .advanced {
+        margin-top: 12px;
+        padding-top: 6px;
+        border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+    }
+    h5 {
+        margin: 12px 0 4px;
+        font-size: 12px;
+        font-weight: 600;
+        opacity: 0.7;
+    }
+    .addrow .handle {
+        flex: 1 1 140px;
+    }
+    .linkurl {
+        width: 100%;
+        margin-top: 6px;
+        font-size: 12px;
+    }
+    .line {
+        margin: 6px 0 0;
+    }
+    .qr {
+        display: block;
+        width: 180px;
+        height: 180px;
+        margin: 4px auto;
+        image-rendering: pixelated;
+    }
+    button.linkish {
+        border: 0;
+        background: transparent;
+        padding: 4px 0;
+        margin-top: 6px;
+        text-decoration: underline;
+        display: inline-flex;
+        gap: 6px;
+        align-items: center;
+    }
+    .dot {
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        margin-right: 6px;
+        border-radius: 50%;
+        background: var(--send-accent);
+        animation: sendpulse 1.2s ease-in-out infinite;
+    }
+    @keyframes sendpulse {
+        50% {
+            opacity: 0.3;
+        }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .dot {
+            animation: none;
+        }
     }
     .check {
         display: flex;
         align-items: center;
         gap: 8px;
         padding: 4px 0;
-    }
-    .secret {
-        display: block;
-        font-size: 10.5px;
-        word-break: break-all;
-        opacity: 0.75;
-        margin: 4px 0;
     }
     button {
         font: inherit;
@@ -731,7 +809,7 @@
         .check {
             min-height: 44px;
         }
-        .more summary {
+        .advanced summary {
             display: flex;
             align-items: center;
             min-height: 44px;

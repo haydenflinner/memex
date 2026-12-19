@@ -423,18 +423,41 @@ impl Auth {
             )
         })?;
         let root = std::fs::read_to_string(store.join("root.key")).map(|s| s.trim().to_string()).unwrap_or_default();
-        if root.is_empty() {
+        // This machine's root first, then the roots pairing copied from
+        // the person's other devices (`crate::pair`).
+        let roots: Vec<String> = std::iter::once(root).filter(|r| !r.is_empty()).chain(crate::pair::roots(store)).collect();
+        if roots.is_empty() {
             return Err(Refusal::new(
                 401,
                 "key_invalid",
                 format!(
-                    "no keycard root in {}: mint a key on this machine with `tools/memex key mint`",
+                    "no keycard root in {}: mint a key on this machine with `tools/memex key mint`, or pair the bench",
                     store.display()
                 ),
             ));
         }
-        let k = keycard::verify(token, &root, &revoked_ids(store), now_ms)
-            .map_err(|e| Refusal::new(401, "key_invalid", format!("keycard refused: {e}")))?;
+        let revoked = revoked_ids(store);
+        let mut why: Option<String> = None;
+        let mut found = None;
+        for r in &roots {
+            match keycard::verify(token, r, &revoked, now_ms) {
+                Ok(k) => {
+                    found = Some(k);
+                    break;
+                }
+                // A key that fails under its own root (revoked, expired)
+                // says so, not "bad signature" from another root.
+                Err(e) => {
+                    let e = e.to_string();
+                    if why.as_ref().map_or(true, |w| w.contains("bad signature")) {
+                        why = Some(e);
+                    }
+                }
+            }
+        }
+        let k = found.ok_or_else(|| {
+            Refusal::new(401, "key_invalid", format!("keycard refused: {}", why.unwrap_or_default()))
+        })?;
         if !k.guards().is_empty() {
             return Err(Refusal::new(
                 403,
@@ -506,9 +529,12 @@ pub fn store_dir() -> PathBuf {
 /// holds from the next call.
 pub(crate) fn revoked_ids(store: &std::path::Path) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let Ok(text) = std::fs::read_to_string(store.join("keys.tsv")) else {
-        return out;
-    };
+    // Revocations from `tools/memex key` and from pairing both hold.
+    let text = [store.join("keys.tsv"), store.join(crate::pair::KEYS_FILE)]
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
     for line in text.lines() {
         let mut cells = line.split('\t');
         let (Some(payload), Some(flag)) = (cells.next(), cells.next()) else { continue };

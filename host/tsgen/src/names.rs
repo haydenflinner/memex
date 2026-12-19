@@ -105,6 +105,29 @@ pub fn is_ident(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Whether `.name` can read a property: an ASCII identifier name, where
+/// `$` counts as a letter and reserved words are allowed.
+pub fn is_member_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+// r[impl tsgen.js.prop-key]
+/// The text after an object that reads the property `name`: `.name` when
+/// that is valid TypeScript, else `['name']`. With `optional`, `?.name` or
+/// `?.['name']`.
+pub fn member(name: &str, optional: bool) -> String {
+    match (is_member_name(name), optional) {
+        (true, false) => format!(".{name}"),
+        (true, true) => format!("?.{name}"),
+        (false, false) => format!("[{}]", quote(name)),
+        (false, true) => format!("?.[{}]", quote(name)),
+    }
+}
+
 /// Words a TypeScript binding cannot take.
 pub fn is_reserved(name: &str) -> bool {
     const WORDS: &[&str] = &[
@@ -144,6 +167,21 @@ pub fn template_text(text: &str) -> String {
 /// An object key: bare when it is an identifier, quoted when it is not.
 pub fn key(name: &str) -> String {
     if is_ident(name) { name.to_string() } else { quote(name) }
+}
+
+/// The parts of a path as written, with `.` dropped and each `..`
+/// taking back the part before it: `a/./b/../c` is `["a", "c"]`. A `..`
+/// past the start stays.
+pub fn normalize(p: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in p.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if out.last().is_some_and(|l| l != "..") => drop(out.pop()),
+            part => out.push(part.to_string()),
+        }
+    }
+    out
 }
 
 /// The import specifier that reaches `to` from the file `from`. Both
@@ -190,6 +228,31 @@ mod tests {
         assert_eq!(quote("The page’s people · it's"), "'The page’s people · it\\'s'");
         assert_eq!(quote("a\nb\\"), "'a\\nb\\\\'");
         assert_eq!(template_text("a`b${c}"), "a\\`b\\${c}");
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_name_reads_with_brackets() {
+        assert_eq!(member("$type", false), ".$type");
+        assert_eq!(member("default", false), ".default");
+        assert_eq!(
+            member("https://plc.directory/", false),
+            "['https://plc.directory/']"
+        );
+        assert_eq!(member("a-b", true), "?.['a-b']");
+        assert_eq!(member("2x", false), "['2x']");
+        assert_eq!(member("has space", false), "['has space']");
+        assert_eq!(member("", false), "['']");
+        assert_eq!(member("x", true), "?.x");
+    }
+
+    #[test]
+    fn a_path_normalizes_its_dots() {
+        assert_eq!(
+            normalize("host/web/components/../memex/./venti"),
+            ["host", "web", "memex", "venti"]
+        );
+        assert_eq!(normalize("./a/b"), ["a", "b"]);
+        assert_eq!(normalize("../x"), ["..", "x"]);
     }
 
     #[test]

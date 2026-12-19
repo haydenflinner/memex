@@ -195,6 +195,23 @@
 
                 <div class="ss-row">
                     <div>
+                        <div class="ss-label">Wrap code lines on page</div>
+                        <p class="ss-hint">Code cards grow to fit long lines. Off: long lines scroll sideways in the card.</p>
+                    </div>
+                    <button
+                        class="ss-switch"
+                        role="switch"
+                        aria-checked={ui.wrapCode}
+                        aria-label="Wrap code lines on page"
+                        data-testid="wrap-code"
+                        onclick={() => m.toggleWrapCode()}
+                    >
+                        <span class="ss-knob"></span>
+                    </button>
+                </div>
+
+                <div class="ss-row">
+                    <div>
                         <div class="ss-label">Indentation view</div>
                         <p class="ss-hint">Hide braces visually while keeping braced source.</p>
                     </div>

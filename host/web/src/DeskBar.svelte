@@ -16,6 +16,7 @@
     import { mobilePlay } from './app/gamestart';
     import { toggleGameFullscreen } from './app/gameconsole';
     import { runCommand } from './app/commands';
+    import { openShareSheet } from './app/access';
     import { enterAnnotate, enterEdit, enterRead } from './app/readmode';
     import { enterPresent } from './app/presentmode';
     import { doUndo, doRedo } from './app/undo';
@@ -113,7 +114,7 @@
             <button
                 class="db-privacy pagewho"
                 class:synced={m.syncEncrypted}
-                class:public={m.privacyRing === 'world'}
+                class:public={m.privacyRing === 'public'}
                 data-testid="privacy-status-pill"
                 data-ring={m.privacyRing}
                 data-copy-first={m.copyFirst ? '1' : undefined}
@@ -122,7 +123,7 @@
                 onclick={() => m.openPrivacy()}
             >
                 <svg viewBox="0 0 16 16" aria-hidden="true">
-                    {#if m.privacyRing === 'world'}
+                    {#if m.privacyRing === 'public'}
                         <circle cx="8" cy="8" r="5.6" />
                         <path d="M2.6 8 H13.4 M8 2.4 C9.9 4.2 9.9 11.8 8 13.6 M8 2.4 C6.1 4.2 6.1 11.8 8 13.6" />
                     {:else}
@@ -329,9 +330,9 @@
         <button
             class="db-pill db-share-btn"
             data-testid="share-qr-btn"
-            title="Share link or beam QR code"
+            title="Share — people, link access and your agent"
             aria-label="Share"
-            onclick={() => deskmode.openShare()}
+            onclick={() => openShareSheet()}
         >
             <svg viewBox="0 0 16 16" aria-hidden="true">
                 <rect x="2.2" y="2.2" width="4.4" height="4.4" rx="0.8" />
