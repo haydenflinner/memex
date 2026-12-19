@@ -6,9 +6,12 @@
 
 use crate::agents_sock::AgentsSupervisor;
 use crate::quick_panel::{
-    PanelSlotKind, PanelSlotSpec, QuickPanelState, ScreenFrame, clamp_bounds_to_screen,
-    clipboard_read, clipboard_write, dictation_focus_status, frontmost_url, notify_send,
-    ocr_recognize, validate_screenshot_region,
+    CAP_CLIPBOARD, CAP_DAILY, CAP_FRONTMOST, CAP_OCR, CAP_SCREEN, PanelSlotKind, PanelSlotSpec,
+    QuickPanelState, ScreenFrame, check_surface_keycard, clamp_bounds_to_screen, clipboard_read,
+    clipboard_write, dictation_focus_status, format_daily_append_line, frontmost_url, notify_send,
+    ocr_recognize, scrub_secret_text, surface_clipboard_read_write, surface_frontmost_context,
+    surface_ocr_image, surface_screenshot_region, surface_selection_text, validate_daily_date,
+    validate_screenshot_region,
 };
 use serde_json::{Value, json};
 use std::io;
@@ -348,6 +351,48 @@ pub fn mac_capabilities() -> Vec<CapDesc> {
             description: "Replay deterministic RFC 8949 CBOR AgentEvent envelopes after after_seq.",
             available: true,
         },
+        CapDesc {
+            name: "surface.screenshot_region",
+            scope: "surface",
+            params_schema: r#"{"interactive":"bool?","bounds":"WindowBounds?","dry_run":"bool?","keycard":"object"}"#,
+            description: "Capture a local region screenshot via screencapture (Keycard cap.screen, zero upload).",
+            available: true,
+        },
+        CapDesc {
+            name: "surface.ocr_image",
+            scope: "surface",
+            params_schema: r#"{"local_path":"str?","image_b64":"str?","engine":"str?","loopback_url":"str?","keycard":"object"}"#,
+            description: "Run local Vision or tesseract OCR with cloud_egress=false (Keycard cap.ocr).",
+            available: true,
+        },
+        CapDesc {
+            name: "surface.frontmost_context",
+            scope: "surface",
+            params_schema: r#"{"include_url":"bool?","dry_run":"bool?","keycard":"object"}"#,
+            description: "Read frontmost app name and active browser tab URL fail-closed (Keycard cap.frontmost).",
+            available: true,
+        },
+        CapDesc {
+            name: "surface.selection_text",
+            scope: "surface",
+            params_schema: r#"{"use_clipboard_fallback":"bool?","dry_run":"bool?","keycard":"object"}"#,
+            description: "Read selected text safely via Accessibility or scrubbed clipboard fallback (Keycard cap.frontmost).",
+            available: true,
+        },
+        CapDesc {
+            name: "surface.clipboard_read_write",
+            scope: "surface",
+            params_schema: r#"{"action":"read|write","text":"str?","scrub_guard":"bool?","keycard":"object"}"#,
+            description: "Read or write pasteboard honoring concealed markers and secret scrubbing (Keycard cap.clipboard).",
+            available: true,
+        },
+        CapDesc {
+            name: "surface.daily_append",
+            scope: "surface",
+            params_schema: r#"{"date":"YYYY-MM-DD","line":"str","as_todo":"bool?","timestamp":"str?","keycard":"object"}"#,
+            description: "Append a scrubbed line or checklist item to daily/YYYY-MM-DD (Keycard cap.daily).",
+            available: true,
+        },
     ]
 }
 
@@ -361,6 +406,7 @@ struct HostState {
     home: WindowHome,
     quick_title: String,
     quick: QuickPanelState,
+    daily_appends: Vec<(String, String)>,
 }
 
 impl Default for HostState {
@@ -381,6 +427,7 @@ impl Default for HostState {
             home,
             quick_title: QUICK_PANEL_TITLE.to_string(),
             quick: QuickPanelState::default(),
+            daily_appends: Vec::new(),
         }
     }
 }
@@ -820,6 +867,74 @@ impl HostBridge {
                 let role = req.get("role").and_then(Value::as_str).unwrap_or("");
                 Ok(dictation_focus_status(role))
             }
+            "surface.screenshot_region" => {
+                if let Err(denied) = check_surface_keycard(req, CAP_SCREEN) {
+                    return Ok(denied);
+                }
+                Ok(surface_screenshot_region(req))
+            }
+            "surface.ocr_image" => {
+                if let Err(denied) = check_surface_keycard(req, CAP_OCR) {
+                    return Ok(denied);
+                }
+                Ok(surface_ocr_image(req))
+            }
+            "surface.frontmost_context" => {
+                if let Err(denied) = check_surface_keycard(req, CAP_FRONTMOST) {
+                    return Ok(denied);
+                }
+                Ok(surface_frontmost_context(req))
+            }
+            "surface.selection_text" => {
+                if let Err(denied) = check_surface_keycard(req, CAP_FRONTMOST) {
+                    return Ok(denied);
+                }
+                Ok(surface_selection_text(req))
+            }
+            "surface.clipboard_read_write" => {
+                if let Err(denied) = check_surface_keycard(req, CAP_CLIPBOARD) {
+                    return Ok(denied);
+                }
+                surface_clipboard_read_write(req)
+            }
+            "surface.daily_append" => {
+                if let Err(denied) = check_surface_keycard(req, CAP_DAILY) {
+                    return Ok(denied);
+                }
+                let raw_date = req.get("date").and_then(Value::as_str).unwrap_or("");
+                let Some(page) = validate_daily_date(raw_date) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "invalid_daily_date",
+                        "error": "surface.daily_append requires date in YYYY-MM-DD format",
+                    }));
+                };
+                let raw_line = req.get("line").and_then(Value::as_str).unwrap_or("");
+                let scrub = scrub_secret_text(raw_line, &[]);
+                if scrub.scrubbed {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "scrubbed_secret_refused",
+                        "scrubbed": true,
+                        "scrub_rule_id": scrub.rule_id,
+                        "scrub_reason": scrub.reason,
+                    }));
+                }
+                let as_todo = req.get("as_todo").and_then(Value::as_bool).unwrap_or(false);
+                let ts = req.get("timestamp").and_then(Value::as_str);
+                let formatted = format_daily_append_line(raw_line, as_todo, ts)?;
+                let mut st = self.state.lock().expect("host bridge lock");
+                st.daily_appends.push((page.clone(), formatted.clone()));
+                let count = st.daily_appends.iter().filter(|(p, _)| p == &page).count();
+                Ok(json!({
+                    "ok": true,
+                    "page": page,
+                    "line": formatted,
+                    "scrubbed": false,
+                    "appended": true,
+                    "day_entry_count": count,
+                }))
+            }
             "cap.invoke" => {
                 let cap = req
                     .get("cap")
@@ -861,7 +976,13 @@ impl HostBridge {
                     | "ocr.recognize"
                     | "screenshot.region"
                     | "notify.send"
-                    | "dictation.focus" => {
+                    | "dictation.focus"
+                    | "surface.screenshot_region"
+                    | "surface.ocr_image"
+                    | "surface.frontmost_context"
+                    | "surface.selection_text"
+                    | "surface.clipboard_read_write"
+                    | "surface.daily_append" => {
                         let args = req
                             .get("args_json")
                             .and_then(Value::as_str)
@@ -984,6 +1105,12 @@ mod tests {
             "agents.roster",
             "agents.invoke",
             "agents.stream.subscribe",
+            "surface.screenshot_region",
+            "surface.ocr_image",
+            "surface.frontmost_context",
+            "surface.selection_text",
+            "surface.clipboard_read_write",
+            "surface.daily_append",
         ] {
             assert!(names.contains(&expected), "missing cap: {expected}");
         }
@@ -1245,5 +1372,160 @@ mod tests {
             "https://app.vannevar.tech:0",
             "https://evil.example:0"
         ));
+    }
+
+    // r[verify quick.cmd.surface-hooks]
+    // r[verify quick.cmd.keycard-gate]
+    #[test]
+    fn surface_hooks_enforce_keycards_validate_args_and_scrub_secrets() {
+        let bridge = HostBridge::new();
+
+        // Missing keycard fails closed on every surface hook.
+        for op in [
+            "surface.screenshot_region",
+            "surface.ocr_image",
+            "surface.frontmost_context",
+            "surface.selection_text",
+            "surface.clipboard_read_write",
+            "surface.daily_append",
+        ] {
+            let denied = bridge.handle(&json!({ "op": op })).unwrap();
+            assert_eq!(denied["ok"], false, "expected fail-closed for {op}");
+            assert_eq!(denied["code"], "keycard_missing");
+        }
+
+        let kc = json!({
+            "caps": [CAP_SCREEN, CAP_OCR, CAP_FRONTMOST, CAP_CLIPBOARD, CAP_DAILY],
+            "revoked": false,
+        });
+
+        // 1. screenshot_region validates bounds and supports dry-run local capture.
+        let bad_shot = bridge
+            .handle(&json!({
+                "op": "surface.screenshot_region",
+                "keycard": kc,
+                "bounds": { "x": 0.0, "y": 0.0, "w": 0.0, "h": 100.0 }
+            }))
+            .unwrap();
+        assert_eq!(bad_shot["ok"], false);
+        assert_eq!(bad_shot["code"], "invalid_bounds");
+
+        let ok_shot = bridge
+            .handle(&json!({
+                "op": "surface.screenshot_region",
+                "keycard": kc,
+                "interactive": true,
+                "dry_run": true
+            }))
+            .unwrap();
+        assert_eq!(ok_shot["ok"], true);
+        assert_eq!(ok_shot["cloud_egress"], false);
+        assert_eq!(ok_shot["png_digest"].as_str().unwrap().len(), 64);
+
+        // 2. ocr_image blocks non-loopback URLs and runs dry-run Vision contract.
+        let blocked_ocr = bridge
+            .handle(&json!({
+                "op": "surface.ocr_image",
+                "keycard": kc,
+                "local_path": "/tmp/shot.png",
+                "loopback_url": "https://cloud.example.com/ocr"
+            }))
+            .unwrap();
+        assert_eq!(blocked_ocr["ok"], false);
+        assert_eq!(blocked_ocr["code"], "cloud_egress_blocked");
+
+        let ok_ocr = bridge
+            .handle(&json!({
+                "op": "surface.ocr_image",
+                "keycard": kc,
+                "local_path": "/tmp/shot.png",
+                "dry_run": true,
+                "dry_run_text": "Ship sprint checklist"
+            }))
+            .unwrap();
+        assert_eq!(ok_ocr["ok"], true);
+        assert_eq!(ok_ocr["cloud_egress"], false);
+        assert_eq!(ok_ocr["text"], "Ship sprint checklist");
+
+        // 3. frontmost_context and selection_text work with cap.frontmost and scrub secrets.
+        let ctx = bridge
+            .handle(&json!({
+                "op": "surface.frontmost_context",
+                "keycard": kc,
+                "dry_run": true
+            }))
+            .unwrap();
+        assert_eq!(ctx["ok"], true);
+
+        let api_tok = ["s", "k", "-", "demo", "0123456789abcdef"].concat();
+        let scrubbed_sel = bridge
+            .handle(&json!({
+                "op": "surface.selection_text",
+                "keycard": kc,
+                "dry_run": true,
+                "dry_run_text": api_tok
+            }))
+            .unwrap();
+        assert_eq!(scrubbed_sel["ok"], true);
+        assert_eq!(scrubbed_sel["scrubbed"], true);
+        assert_eq!(scrubbed_sel["text"], "");
+
+        // 4. clipboard_read_write refuses secret writes when scrub_guard is enabled.
+        let bad_clip = bridge
+            .handle(&json!({
+                "op": "surface.clipboard_read_write",
+                "keycard": kc,
+                "action": "write",
+                "text": api_tok
+            }))
+            .unwrap();
+        assert_eq!(bad_clip["ok"], false);
+        assert_eq!(bad_clip["code"], "scrubbed_secret_refused");
+
+        let bad_action = bridge
+            .handle(&json!({
+                "op": "surface.clipboard_read_write",
+                "keycard": kc,
+                "action": "wipe"
+            }))
+            .unwrap();
+        assert_eq!(bad_action["ok"], false);
+        assert_eq!(bad_action["code"], "invalid_clipboard_action");
+
+        // 5. daily_append validates YYYY-MM-DD, scrubs secrets, and appends clean lines.
+        let bad_date = bridge
+            .handle(&json!({
+                "op": "surface.daily_append",
+                "keycard": kc,
+                "date": "../bad",
+                "line": "hello"
+            }))
+            .unwrap();
+        assert_eq!(bad_date["ok"], false);
+        assert_eq!(bad_date["code"], "invalid_daily_date");
+
+        let secret_daily = bridge
+            .handle(&json!({
+                "op": "surface.daily_append",
+                "keycard": kc,
+                "date": "2026-12-19",
+                "line": api_tok
+            }))
+            .unwrap();
+        assert_eq!(secret_daily["ok"], false);
+        assert_eq!(secret_daily["code"], "scrubbed_secret_refused");
+
+        let ok_daily = bridge
+            .handle(&json!({
+                "op": "cap.invoke",
+                "cap": "surface.daily_append",
+                "req_id": "r-daily-1",
+                "args_json": r#"{"date":"2026-12-19","line":"OCR note","as_todo":true,"timestamp":"14:30","keycard":{"caps":["cap.daily"]}}"#
+            }))
+            .unwrap();
+        assert_eq!(ok_daily["ok"], true);
+        assert_eq!(ok_daily["page"], "daily/2026-12-19");
+        assert_eq!(ok_daily["line"], "- [ ] [14:30] OCR note");
+        assert_eq!(ok_daily["day_entry_count"], 1);
     }
 }
