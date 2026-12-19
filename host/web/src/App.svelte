@@ -151,9 +151,11 @@
     import { setListed, openShareSheet, EYE_W, EYE_H, deleteHistory, eyeDown, eyeMove, eyeUp, pagePublished, publishCopy, unpublishCopy } from './app/access';
     import { isAndroidShell, requestPinSetup } from './app/androidpin';
     import { stageSet, stageRewind, personCreate, personClaim, personRemoveDevice, dockShowOffer, appIntent, wizLandChoices, wizRecover, personRelease, personKeycardSaved, personRotateCard, keycardTicket } from './app/person';
-    import { openTicket, joinAccept, joinDecline, pageLink, shareRole, libraryCopyPage } from './app/share';
+    import { openTicket, joinAccept, joinDecline, shareRole, libraryCopyPage } from './app/share';
+    import { shareUrl } from './app/sharepage';
+    import { pageIsGuest, makeMyCopy } from './app/assign';
     import { copyAgentInvite, revokeAgentInvite } from './app/inviteagent';
-    import { sendTo, takeBack, handOver, sendFaces, sendPlaces, circleMembers, circleNew, circleAdd, circleRemove, RING_ICON } from './app/send';
+    import { sendTo, takeBack, handOver, sendFaces, sendPlaces, circleMembers, circleNew, circleAdd, circleRemove, RING_ICON, pageGeneral, setLinkAccess, generalLinkUrl, setPublicFloor } from './app/send';
     import { peerTile, localTile } from './app/peers';
     import { cardMapH, miniGo } from './app/minimap';
     import { nudgeInk, fontScrub, commitFontEdit, focusEl, setFullFonts } from './app/fonts';
@@ -3773,7 +3775,7 @@
 {/if}
 {#if !ui.guestbookEmbed}
 <div class="phone-actions" class:actionrow={ui.mobile && ui.phoneFlow}>
-    {#if !game.gameFullscreen && !deck.present && !desk.paperPick && !ui.cmdMenu && !deskmode.driveOpen && !deskmode.settingsOpen && !deskmode.shareOpen && !(deskmode.desk === 'studio' && deskmode.studioLayersOpen) && deskmode.desk !== 'ide' && !(ui.mobile && (deskmode.desk === 'lounge' || deskmode.desk === 'studio'))}
+    {#if !game.gameFullscreen && !deck.present && !desk.paperPick && !ui.cmdMenu && !deskmode.driveOpen && !deskmode.settingsOpen && !acl.sendOpen && !(deskmode.desk === 'studio' && deskmode.studioLayersOpen) && deskmode.desk !== 'ide' && !(ui.mobile && (deskmode.desk === 'lounge' || deskmode.desk === 'studio'))}
         <HeraldDock onopen={() => void openPageNamed(HERALD_PAGE)} />
     {/if}
     {#if deskmode.legacyRail && ui.mobile && !game.gameFullscreen && !acl.wizOpen && (!acl.me || acl.me.keycard) && !game.tour}
@@ -3804,7 +3806,6 @@
 {#if deskmode.driveOpen}{#await import('./DrivePicker.svelte') then { default: DrivePicker }}<DrivePicker />{/await}{/if}
 {#if deskmode.settingsOpen}{#await import('./SettingsSheet.svelte') then { default: SettingsSheet }}<SettingsSheet />{/await}{/if}
 {#if dxExplorer.open}{#await import('./app/DiagramExplorer.svelte') then { default: DiagramExplorer }}<DiagramExplorer />{/await}{/if}
-{#if deskmode.shareOpen}{#await import('./ShareModal.svelte') then { default: ShareModal }}<ShareModal />{/await}{/if}
 {#if deskmode.keycardsOpen}{#await import('./KeycardBench.svelte') then { default: KeycardBench }}<KeycardBench />{/await}{/if}
 <OutboxPill />
 {#if deskmode.legacyRail && !ui.readMode && !ui.mobile && !game.gameFullscreen && !deck.present && !(ui.chromeOn && ui.topChrome) && !(ui.lens === 'draw' && ui.topChrome)}
@@ -3814,14 +3815,12 @@
      state is set, so the gate lives here and the component loads with it. -->
 {#if soc.arrivals.length}{#await import('./ArrivalsPill.svelte') then { default: ArrivalsPill }}<ArrivalsPill />{/await}{/if}
 <FlightPill />
-{#if acl.guest}{#await import('./GuestBar.gen.svelte') then { default: GuestBar }}<GuestBar />{/await}{/if}
 <AddonBar />
-{#if app.copyOffer !== ''}{#await import('./CopyBar.gen.svelte') then { default: CopyBar }}<CopyBar />{/await}{/if}
 <Plan9Desk from="bar" />
 {#if upstream.pillShown() || upstream.open}{#await import('./UpstreamPullModal.svelte') then { default: UpstreamPullModal }}<UpstreamPullModal />{/await}{/if}
 {#if acl.joinAsk}
     {#await import('./JoinSheet.svelte') then { default: JoinSheet }}
-        <JoinSheet name={acl.joinAsk.name} role={acl.joinAsk.role} terms={acl.joinAsk.terms} byLabel={acl.joinAsk.byLabel} onJoin={joinAccept} onDecline={joinDecline} />
+        <JoinSheet name={acl.joinAsk.name} role={acl.joinAsk.role} byLabel={acl.joinAsk.byLabel} onJoin={joinAccept} onDecline={joinDecline} />
     {/await}
 {/if}
 {#if files.deviceOpen}{#await import('./DevicePanel.svelte') then { default: DevicePanel }}<DevicePanel />{/await}{/if}
@@ -4429,8 +4428,7 @@
                         const goal = acl.wizGoal;
                         acl.wizOpen = false;
                         acl.wizGoal = '';
-                        if (goal === 'send') openShareSheet();
-                        else deskmode.openShare();
+                        if (goal) openShareSheet();
                     }}
                 />
             {/await}
@@ -4482,8 +4480,11 @@
                 <SendSheet
                     connected={net.libraryConnected}
                     joined={!!acl.me}
+                    preparing={acl.sendPreparing}
+                    address={shareUrl() ?? ''}
                     page={acl.peoplePage}
                     audience={acl.audience}
+                    general={pageGeneral()}
                     faces={sendFaces()}
                     places={sendPlaces()}
                     onJoin={() => {
@@ -4494,7 +4495,9 @@
                     onSend={sendTo}
                     onRole={(p, role) => void shareRole(p, role)}
                     onTakeBack={takeBack}
-                    onLink={pageLink}
+                    onLinkAccess={setLinkAccess}
+                    onLinkUrl={generalLinkUrl}
+                    onPublic={setPublicFloor}
                     onHandOver={handOver}
                     onListed={(l) => setListed(l)}
                     published={pagePublished()}
@@ -4502,14 +4505,19 @@
                     onUnpublish={unpublishCopy}
                     onCopyPage={() => {
                         acl.sendOpen = false;
-                        void libraryCopyPage();
+                        if (pageIsGuest() || net.libraryVisiting) void makeMyCopy();
+                        else void libraryCopyPage();
+                    }}
+                    onKeycards={() => {
+                        acl.sendOpen = false;
+                        deskmode.openKeycards();
                     }}
                     onAudit={() => (audit.open = true)}
                     onCircleNew={circleNew}
                     onCircleAdd={circleAdd}
                     onCircleRemove={circleRemove}
                     {circleMembers}
-                    onInviteAgent={() => copyAgentInvite()}
+                    onInviteAgent={(role) => copyAgentInvite(role)}
                     onRevokeAgentInvite={(link) => revokeAgentInvite(link)}
                     onStage={(delay) => void stageSet(delay)}
                     onRewind={() => void stageRewind(10)}

@@ -71,8 +71,9 @@ impl AgentInvite {
         if self.host.id.len() != 64 || !self.host.id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invite has a bad host id".into());
         }
-        if self.page.role != "write" {
-            return Err("this bootstrap accepts only a write invite".into());
+        // r[impl invite.agent.role]
+        if self.page.role != "write" && self.page.role != "read" {
+            return Err("this bootstrap accepts only a read or write invite".into());
         }
         if self.link.id.len() != 64 || !self.link.id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invite has a bad link id".into());
@@ -165,6 +166,16 @@ mod tests {
         assert_eq!(inv.link_ticket(), "link.xyz");
         assert!(parse_invite("no invite here").is_err());
         v["kind"] = serde_json::json!("something-else");
+        assert!(parse_invite(&v.to_string()).is_err());
+    }
+
+    // r[verify invite.agent.role]
+    #[test]
+    fn takes_a_view_invite_and_refuses_admin() {
+        let mut v: serde_json::Value = serde_json::from_str(&json()).unwrap();
+        v["page"]["role"] = serde_json::json!("read");
+        assert_eq!(parse_invite(&v.to_string()).unwrap().page.role, "read");
+        v["page"]["role"] = serde_json::json!("admin");
         assert!(parse_invite(&v.to_string()).is_err());
     }
 }

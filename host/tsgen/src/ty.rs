@@ -137,7 +137,8 @@ impl Ty {
             Ty::Regex => "RegExp".into(),
             Ty::Json => "unknown".into(),
             Ty::Any => "any".into(),
-            Ty::Struct(name) | Ty::Enum(name) => name.clone(),
+            // A kit type `k::Op` reads `k.Op` through `import * as k`.
+            Ty::Struct(name) | Ty::Enum(name) => ts_path(name, false),
             Ty::List(t) if matches!(**t, Ty::Opt(_) | Ty::Union(_)) => format!("({})[]", t.ts()?),
             Ty::List(t) => format!("{}[]", t.ts()?),
             Ty::Dict(t) => format!("Record<string, {}>", t.ts()?),
@@ -576,6 +577,13 @@ impl Gen<'_> {
                 let num_like = |t: &Ty| t.is_number() || matches!(t, Ty::Any | Ty::Json | Ty::Unknown);
                 let str_like = |t: &Ty| t.is_str(self.decls) || matches!(t, Ty::Any | Ty::Json | Ty::Unknown);
                 match ev.op {
+                    // r[impl tsgen.list.concat]
+                    EvaluationOp::Plus if matches!((&l, &r), (Ty::List(_), Ty::List(_))) => {
+                        match l.clone().join(r) {
+                            Ty::Unknown => l,
+                            joined => joined,
+                        }
+                    }
                     EvaluationOp::Plus if (l.is_str(self.decls) || r.is_str(self.decls)) && str_like(&l) && str_like(&r) => Ty::Str,
                     EvaluationOp::Plus | EvaluationOp::Minus | EvaluationOp::Multiply | EvaluationOp::Modulo
                         if num_like(&l) && num_like(&r) =>
@@ -923,6 +931,19 @@ impl Gen<'_> {
                 }
                 _ => Ty::Unknown,
             },
+            // A comprehension's type is known once it is emitted (the
+            // element type needs the loop's bindings in scope).
+            // Before that, a comprehension that collects comprehensions
+            // is a list of lists, so `.flatten()` on it is proven.
+            ExprKind::For(f) if crate::emit::is_comprehension(&f.body) => {
+                match self.block_tys.get(&shared::Located::span(e).start()) {
+                    Some(ty) => ty.clone(),
+                    None => match collected(&f.body) {
+                        Some(v) if is_comprehension_expr(v) => Ty::List(Box::new(self.prove(v))),
+                        _ => Ty::List(Box::new(Ty::Unknown)),
+                    },
+                }
+            }
             ExprKind::Block(b) => match self.block_tys.get(&shared::Located::span(e).start()) {
                 Some(ty) => ty.clone(),
                 None => b.yielded_expr.as_ref().map_or(Ty::Unknown, |y| self.prove(y)),
@@ -944,6 +965,21 @@ impl Gen<'_> {
             _ => Ty::Unknown,
         }
     }
+}
+
+/// The value a comprehension's loop body collects.
+fn collected(body: &Expr) -> Option<&Expr> {
+    match body.kind() {
+        ExprKind::Collect(c) => Some(&c.value),
+        ExprKind::If(i) => collected(&i.main_body),
+        ExprKind::For(f) => collected(&f.body),
+        _ => None,
+    }
+}
+
+/// Whether `e` is itself a comprehension.
+fn is_comprehension_expr(e: &Expr) -> bool {
+    matches!(e.kind(), ExprKind::For(f) if crate::emit::is_comprehension(&f.body))
 }
 
 /// The value of a block that holds no statements.

@@ -416,7 +416,7 @@ fn collect_sibling_decls(root: &Path, use_name: &str, paths: &Paths, decls: &mut
     if let Some(err) = errors.first() {
         return Err(format!("sibling `{}` did not parse: {err}", candidate.display()));
     }
-    let spec = sibling_import(paths.module, clean);
+    let spec = kit_module_spec(paths, use_name, clean)?;
     for stmt in ast.own_stmts() {
         let StmtKind::Item(item) = stmt.kind() else { continue };
         register_item_decl(item, decls, Some(&spec));
@@ -424,13 +424,82 @@ fn collect_sibling_decls(root: &Path, use_name: &str, paths: &Paths, decls: &mut
     Ok(())
 }
 
-/// Batch output merges rules and components into src. Within a source
-/// tree, preserve the path from a nested module to its sibling kit.
-fn sibling_import(module: &str, clean: &str) -> String {
-    let clean = clean.strip_prefix("../rules/").or_else(|| clean.strip_prefix("../memex/")).unwrap_or(clean);
-    let out_dir = Path::new(module).parent().unwrap_or_else(|| Path::new("."));
-    let target = out_dir.join(format!("{clean}.gen.ts"));
-    names::relative_import(module, &target.to_string_lossy())
+/// The import specifier, from `paths.module`, of the module the kit
+/// `use "<use_name>"` ejects to. `clean` is `use_name` without `.lina`.
+///
+/// A kit under one of the batch roots lands where `tsgen sync` puts it
+/// (`host/web/memex/x.lina` is `host/web/src/x.gen.ts`), so a component
+/// reaches a rule kit with `../memex/x`. Any other kit is placed the way
+/// the importer itself is: the importer's folder swap (`rules/` to `src/`)
+/// applied to the kit's path. A kit outside the importer's source tree has
+/// no known place, and the `use` is refused: a guessed `./x.gen.ts` would
+/// compile and fail at load time. r[impl tsgen.use.cross-folder]
+pub(crate) fn kit_module_spec(
+    paths: &Paths,
+    use_name: &str,
+    clean: &str,
+) -> Result<String, String> {
+    let source_dir = paths.source.rsplit_once('/').map_or("", |(d, _)| d);
+    let kit = names::normalize(&format!("{source_dir}/{clean}"));
+    let kit_path = kit.join("/");
+    if let Some(module) = batch::rule_module_for(&format!("{kit_path}.lina")) {
+        return Ok(names::relative_import(paths.module, &module));
+    }
+    let strip_src = |p: &str| -> String {
+        let p = p
+            .strip_suffix(".lina")
+            .or_else(|| p.strip_suffix(".mimas"))
+            .unwrap_or(p);
+        p.strip_suffix(".svelte")
+            .or_else(|| p.strip_suffix(".test"))
+            .unwrap_or(p)
+            .to_string()
+    };
+    let strip_out = |p: &str| -> String {
+        [
+            ".gen.svelte.ts",
+            ".gen.svelte",
+            ".gen.test.ts",
+            ".gen.ts",
+            ".ts",
+        ]
+        .iter()
+        .find_map(|ext| p.strip_suffix(ext))
+        .unwrap_or(p)
+        .to_string()
+    };
+    let mut src_dirs = names::normalize(&strip_src(paths.source));
+    let mut out_dirs = names::normalize(&strip_out(paths.module));
+    src_dirs.pop();
+    out_dirs.pop();
+    // The folders both paths end with are the part the swap keeps.
+    let kept = src_dirs
+        .iter()
+        .rev()
+        .zip(out_dirs.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let src_root = &src_dirs[..src_dirs.len() - kept];
+    let out_root = &out_dirs[..out_dirs.len() - kept];
+    if kit.len() > src_root.len() && kit[..src_root.len()] == *src_root {
+        let mut target: Vec<String> = out_root.to_vec();
+        target.extend(kit[src_root.len()..].iter().cloned());
+        let target = target.join("/");
+        let target = match target.strip_suffix(".svelte") {
+            Some(stem) => format!("{stem}.gen.svelte.ts"),
+            None => format!("{target}.gen.ts"),
+        };
+        return Ok(names::relative_import(paths.module, &target));
+    }
+    let root = if src_root.is_empty() {
+        ".".to_string()
+    } else {
+        src_root.join("/")
+    };
+    Err(format!(
+        "`use \"{use_name}\"` reads `{kit_path}.lina`, outside `{root}/`, the folder this file ejects from, so tsgen cannot tell where that kit's `.gen.ts` lands; \
+         move the kit under `{root}/` or `host/web/memex/`, or import the ejected module by path with `use \"<path>.gen\"::name`"
+    ))
 }
 
 /// The shared stub file of ambient JS globals, from the repository root.
@@ -548,7 +617,7 @@ fn collect_sibling_namespace(root: &Path, use_name: &str, alias: &str, paths: &P
     if let Some(err) = errors.first() {
         return Err(format!("sibling `{}` did not parse: {err}", candidate.display()));
     }
-    let spec = sibling_import(paths.module, clean);
+    let spec = kit_module_spec(paths, use_name, clean)?;
     let mut kit_types: BTreeSet<String> = BTreeSet::new();
     for stmt in ast.own_stmts() {
         let StmtKind::Item(item) = stmt.kind() else { continue };

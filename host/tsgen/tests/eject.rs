@@ -289,8 +289,6 @@ fn a_refusal_prints_its_place_its_construct_and_the_reason() {
 #[test]
 fn what_the_two_languages_read_differently_is_refused() {
     refused("struct P { x: int }\nfn same(a: P, b: P) -> bool { a == b }\n", "`==`", "a == b");
-    refused("fn cat(a: [int], b: [int]) -> [int] { a + b }\n", "operator `+`", "a + b");
-    refused("fn before(a: str, b: str) -> bool { a < b }\n", "`<`", "a < b");
     refused("fn first(xs: [int]) -> int { xs[true] }\n", "list index", "xs[true]");
     refused("fn show(x: float) -> str { f\"{x}\" }\n", "f-string hole", "x}");
     refused("fn n(s: str) -> int { s.len() }\n", "method `len`", "len()");
@@ -448,9 +446,9 @@ fn two_names_must_not_meet_in_typescript() {
 
 #[test]
 fn every_refusal_in_a_file_is_reported() {
-    let got = refusals("fn cat(a: [int], b: [int]) -> [int] { a + b }\nfn first(xs: [int]) -> int { xs[true] }\n");
+    let got = refusals("fn cat(a: [int], b: [int]) -> [int] {\n    let c = a;\n    c += b;\n    c\n}\nfn first(xs: [int]) -> int { xs[true] }\n");
     let constructs: Vec<&str> = got.iter().map(|r| r.construct.as_str()).collect();
-    assert_eq!(constructs, ["operator `+`", "list index"]);
+    assert_eq!(constructs, ["`+=` on a list", "list index"]);
 }
 
 #[test]

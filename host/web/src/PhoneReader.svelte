@@ -68,20 +68,9 @@
                 >Sheet</button>
             </div>
 
+            <!-- The one Share sheet, as in Edit mode. -->
             <button class="prrow" onclick={() => m.share()}>
-                <span class="prglyph"><UiIcon name={m.canNativeShare ? 'share' : 'link'} /></span><span>{m.canNativeShare ? 'Share this page' : 'Copy the page link'}</span>
-            </button>
-            <button class="prrow" onclick={() => void m.versionShare()}>
-                <span class="prglyph"><UiIcon name="pin" /></span><span>Copy a link to this version</span>
-            </button>
-            {#if m.versionLink}
-                <label class="prpin">
-                    <span>{m.versionLink.copied ? 'Copied. It opens this version, also after the page changes.' : 'Select it and copy. It opens this version, also after the page changes.'}</span>
-                    <input class="prpinlink" readonly value={m.versionLink.url} onfocus={(e) => e.currentTarget.select()} />
-                </label>
-            {/if}
-            <button class="prrow" onclick={() => m.profile()}>
-                <span class="prglyph"><UiIcon name="plus" /></span><span>Keep on my profile</span>
+                <span class="prglyph"><UiIcon name="share" /></span><span>Share…</span>
             </button>
             <button class="prrow" onclick={() => m.commands()}>
                 <span class="prglyph">␣</span><span>All commands</span>
@@ -234,27 +223,6 @@
     }
     .premake {
         border-color: color-mix(in srgb, var(--accent) 60%, var(--border2));
-    }
-    /* The link to this version, in a field the reader can select. */
-    .prpin {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-        padding: 0 4px;
-        color: var(--text);
-        font: 15px/1.35 system-ui, sans-serif;
-    }
-    .prpinlink {
-        box-sizing: border-box;
-        width: 100%;
-        min-height: 44px;
-        padding: 6px 10px;
-        border: 1px solid var(--border2);
-        border-radius: 10px;
-        background: var(--bg);
-        color: var(--text);
-        /* 16px: iOS zooms into a smaller field on focus */
-        font: 16px/1.3 ui-monospace, monospace;
     }
     .prview {
         display: grid;

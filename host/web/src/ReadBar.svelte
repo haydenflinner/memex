@@ -11,7 +11,7 @@
     import { openCmdMenu } from './app/cmdmenu';
     import { enterEdit, setFlowView } from './app/readmode';
     import { enterPresent, openSpeakerNotes } from './app/presentmode';
-    import { sharePage, addToProfile, copyVersionLink, copyAssignLink } from './app/sharepage';
+    import { openShareSheet } from './app/access';
     import Breadcrumbs from './Breadcrumbs.svelte';
     import QuickdialDock from './QuickdialDock.gen.svelte';
     import { openPageNamed } from './app/pages';
@@ -19,7 +19,6 @@
     import AnnoLayers from './AnnoLayers.svelte';
 
     const m = new ReadBarModel();
-    const selectAll = (el: HTMLInputElement) => m.selectAll(el);
 </script>
 
 <nav class="readbar" aria-label="reading bar" class:phone={ui.mobile} bind:clientWidth={m.barW}>
@@ -87,77 +86,10 @@
     {/if}
     <AnnoLayers from="read" />
 
-    <!-- r[impl app.share.button] -->
-    <div class="rbshare">
-        <button
-            class="rb icon"
-            title="share this page — send the link, a link to this version, or add it to your profile"
-            aria-label="Share"
-            aria-haspopup="menu"
-            aria-expanded={m.shareOpen}
-            onclick={() => {
-                m.versionLink = null;
-                m.shareOpen = !m.shareOpen;
-            }}
-        >
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 10.5 V2 M4.8 5 L8 1.8 L11.2 5" /><path d="M3.5 7.5 V13.5 H12.5 V7.5" /></svg>
-        </button>
-        {#if m.shareOpen}
-            <div class="rbscrim" role="presentation" onclick={() => (m.shareOpen = false)}></div>
-            <div class="rbmenu" role="menu" aria-label="Share" tabindex="-1" onkeydown={(e) => e.key === 'Escape' && (m.shareOpen = false)}>
-                <button
-                    class="rbitem"
-                    role="menuitem"
-                    onclick={() => {
-                        m.shareOpen = false;
-                        void sharePage();
-                    }}>{m.canNativeShare ? 'Share link…' : 'Copy link'}</button
-                >
-                <!-- r[impl app.share.version] -->
-                <button
-                    class="rbitem"
-                    role="menuitem"
-                    onclick={async () => {
-                        m.shareOpen = false;
-                        m.versionLink = await copyVersionLink();
-                    }}>Copy link to this version</button
-                >
-                <!-- r[impl app.share.assign] -->
-                <button
-                    class="rbitem"
-                    role="menuitem"
-                    onclick={async () => {
-                        m.shareOpen = false;
-                        const l = await copyAssignLink();
-                        m.versionLink = l && { ...l, assign: true };
-                    }}>Assign as homework</button
-                >
-                <button
-                    class="rbitem"
-                    role="menuitem"
-                    onclick={() => {
-                        m.shareOpen = false;
-                        void addToProfile();
-                    }}>Add to my profile</button
-                >
-            </div>
-        {/if}
-        {#if m.versionLink}
-            <div class="rbscrim" role="presentation" onclick={() => (m.versionLink = null)}></div>
-            <div class="rbmenu rbpin" role="dialog" aria-label={m.versionLink.assign ? 'Homework link' : 'Link to this version'} tabindex="-1" onkeydown={(e) => e.key === 'Escape' && (m.versionLink = null)}>
-                <label class="rbpinhead">
-                    <span>{m.versionLink.assign ? 'Homework link' : 'Link to this version'}{m.versionLink.copied ? ' — copied' : ' — select it and copy'}</span>
-                    <input class="rbpinlink" readonly value={m.versionLink.url} use:selectAll onfocus={(e) => e.currentTarget.select()} />
-                </label>
-                {#if m.versionLink.assign}
-                    <p class="rbpinnote">Send it to your students. It asks each one once, then makes their own copy of this page. The copy takes your later edits, a changed test too, and you can open it live.</p>
-                {:else}
-                    <p class="rbpinnote">It opens this version of the page, also after the page changes. It opens only while the page keeps its history.</p>
-                {/if}
-                <button class="rbitem rbpindone" onclick={() => (m.versionLink = null)}>Done</button>
-            </div>
-        {/if}
-    </div>
+    <!-- r[impl app.share.button] Share opens the one Share sheet, as in Edit mode. -->
+    <button class="rb icon rbshare" title="Share — people, link access and your agent" aria-label="Share" aria-haspopup="dialog" onclick={() => openShareSheet()}>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 10.5 V2 M4.8 5 L8 1.8 L11.2 5" /><path d="M3.5 7.5 V13.5 H12.5 V7.5" /></svg>
+    </button>
     <!-- On a narrow phone Pages and ☰ fold into this one button, so the
          title stays readable (readbar CSS below swaps them). -->
     <div class="rbmore">
@@ -401,7 +333,6 @@
             display: none;
         }
     }
-    .rbshare,
     .rbmore {
         position: relative;
     }
@@ -450,53 +381,5 @@
     .rbitem:focus-visible {
         background: var(--panel2, rgba(0, 0, 0, 0.05));
         outline: none;
-    }
-    /* The link to this version: a field the reader can select, since a
-       browser may refuse the clipboard. */
-    .rbpin {
-        width: min(380px, calc(100vw - 32px));
-        box-sizing: border-box;
-        gap: 6px;
-        padding: 10px;
-    }
-    .rbpinhead {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-        color: var(--text);
-        font: 600 13px/1.3 system-ui, sans-serif;
-    }
-    .rbpinlink {
-        box-sizing: border-box;
-        width: 100%;
-        min-height: 36px;
-        padding: 4px 8px;
-        border: 1px solid var(--border2);
-        border-radius: 6px;
-        background: var(--panel2, rgba(0, 0, 0, 0.04));
-        color: var(--text);
-        font: 12px/1.3 ui-monospace, monospace;
-    }
-    .rbpinnote {
-        margin: 0;
-        color: var(--text);
-        opacity: 0.72;
-        font: 13px/1.35 system-ui, sans-serif;
-    }
-    .rbpindone {
-        align-self: flex-end;
-    }
-    @media (max-width: 479px) {
-        .rbpin {
-            position: fixed;
-            left: 16px;
-            right: 16px;
-            top: calc(env(safe-area-inset-top, 0px) + 54px);
-            width: auto;
-        }
-        /* iOS zooms into a field under 16px on focus */
-        .rbpinlink {
-            font-size: 16px;
-        }
     }
 </style>

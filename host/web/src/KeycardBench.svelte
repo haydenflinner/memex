@@ -86,6 +86,24 @@
             </div>
             {#if m.revokeNote}<p class="note" data-testid="kc-revoke-note">{m.revokeNote}</p>{/if}
             <p class="muted small">Revoking a key also revokes every key shrunk from it.</p>
+            <!-- r[impl keycard.sync.sealed] r[impl keycard.sync.pair] -->
+            <div class="sync" data-testid="kc-sync">
+                <div class="sec-head"><span class="sec-title">Your devices</span></div>
+                <p class="muted small">Your keys and revocations sync, sealed, to your other devices. A key you mint on your phone works on your computer.</p>
+                {#if m.paired}
+                    <p class="small">This computer's agent bridge is paired.</p>
+                    <div class="row">
+                        <button data-testid="kc-pair-again" onclick={() => void m.pairAgain()}>Send keys again</button>
+                        <button onclick={() => m.unpair()}>Forget pairing</button>
+                    </div>
+                {:else}
+                    <label>Pair this computer's agent bridge: type the code it prints when it starts
+                        <input placeholder="XXXXX-XXXXX" bind:value={m.pairInput} autocapitalize="characters" autocomplete="off" spellcheck="false" data-testid="kc-pair-code" />
+                    </label>
+                    <button disabled={!m.pairInput.trim()} data-testid="kc-pair" onclick={() => void m.pair()}>Pair</button>
+                {/if}
+                {#if m.pairNote}<p class="note" role="status" data-testid="kc-pair-note">{m.pairNote}</p>{/if}
+            </div>
         </section>
     {:else}
         <div class="layout">
@@ -218,6 +236,7 @@
                         <pre data-testid="kc-handoff">{m.handoff}</pre>
                         <div class="row">
                             <button onclick={() => m.copy()}>Copy again</button>
+                            {#if m.canShare}<button data-testid="kc-share" onclick={() => void m.share()}>Share…</button>{/if}
                             {#if m.view === 'mint'}<button data-testid="kc-shrink-this" onclick={() => m.shrinkMinted()}>Shrink this key</button>{/if}
                         </div>
                         <details class="keyonly"><summary>The key alone</summary><code class="token" data-testid="kc-token">{m.token}</code></details>
@@ -302,6 +321,9 @@
     .muted { color: var(--dim, #666); }
     .small { font-size: 11px; }
     .note { margin: 6px 0 0; font-weight: 600; }
+    .sync { margin-top: 16px; padding-top: 12px; border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); }
+    .sync label { display: block; margin: 6px 0; }
+    .sync input { display: block; margin-top: 4px; font-family: ui-monospace, monospace; letter-spacing: 0.05em; }
     .keys { list-style: none; margin: 0 0 12px; padding: 0; }
     .keys li { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 8px 0; border-top: 1px solid var(--border2, #e2e0ea); }
     .keys li:first-child { border-top: 0; }

@@ -82,10 +82,6 @@
     li :global(svg) {
         margin-top: 3px;
     }
-    li.bound {
-        font-weight: 600;
-        color: color-mix(in srgb, #c98a12 65%, var(--text, #1c1b18));
-    }
     li.never {
         opacity: 0.7;
     }

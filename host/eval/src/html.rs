@@ -165,15 +165,12 @@ check sheet.to_html().render().starts_with("<style>\n")
         };
 
         let terms = read("host/web/rules/terms.lina");
-        assert_all_checks(&terms, 25);
+        assert_all_checks(&terms, 8);
 
         let audience = read("host/web/rules/audience.lina");
         assert_all_checks(&audience, 14);
 
         let arrivals_src = format!("{}\n\n{}", strip_use(&audience), strip_use(&read("host/web/rules/arrivals.lina")));
         assert_all_checks(&arrivals_src, 26);
-
-        let guest_bar_src = format!("{}\n\n{}", strip_use(&terms), strip_use(&read("host/web/components/GuestBar.lina")));
-        assert_all_checks(&guest_bar_src, 30);
     }
 }

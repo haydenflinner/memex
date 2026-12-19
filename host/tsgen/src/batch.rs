@@ -224,29 +224,45 @@ fn collect_existing_gen_files(repo_root: &Path, dir: &Path, out: &mut Vec<String
     }
 }
 
+/// The folders whose sources eject as plain modules (`TargetKind::Rule`),
+/// each with the folder its modules land in.
+pub const RULE_ROOTS: &[(&str, &str)] = &[
+    ("host/web/rules", "host/web/src"),
+    ("host/web/memex", "host/web/src"),
+];
+
+/// The module `tsgen sync` writes for the rule source `source` (a
+/// repo-relative path): `host/web/memex/a/x.lina` is
+/// `host/web/src/a/x.gen.ts`, and `x.svelte.lina` is `x.gen.svelte.ts`.
+/// `None` when no rule root holds it.
+pub fn rule_module_for(source: &str) -> Option<String> {
+    RULE_ROOTS.iter().find_map(|(src, out)| {
+        let sub = source.strip_prefix(src)?.strip_prefix('/')?;
+        let stem = sub
+            .strip_suffix(".lina")
+            .or_else(|| sub.strip_suffix(".mimas"))?;
+        Some(match stem.strip_suffix(".svelte") {
+            Some(base) => format!("{out}/{base}.gen.svelte.ts"),
+            None => format!("{out}/{stem}.gen.ts"),
+        })
+    })
+}
+
 /// Discover all `.mimas` ejection jobs under `repo_root/host/web`.
 pub fn discover(repo_root: &Path) -> Vec<Job> {
     let mut jobs = Vec::new();
-    collect_dir(
-        repo_root,
-        &repo_root.join("host/web/rules"),
-        "host/web/rules",
-        "host/web/src",
-        Some("host/web/test"),
-        ".gen.ts",
-        TargetKind::Rule,
-        &mut jobs,
-    );
-    collect_dir(
-        repo_root,
-        &repo_root.join("host/web/memex"),
-        "host/web/memex",
-        "host/web/src",
-        Some("host/web/test"),
-        ".gen.ts",
-        TargetKind::Rule,
-        &mut jobs,
-    );
+    for (src, out) in RULE_ROOTS {
+        collect_dir(
+            repo_root,
+            &repo_root.join(src),
+            src,
+            out,
+            Some("host/web/test"),
+            ".gen.ts",
+            TargetKind::Rule,
+            &mut jobs,
+        );
+    }
     collect_dir(
         repo_root,
         &repo_root.join("host/web/components"),
