@@ -4,13 +4,15 @@
 //! `memexLlm` over `WKScriptMessageHandlerWithReply`. Uses zero external
 //! Cargo dependencies beyond `serde_json` already in `host/mac/Cargo.toml`.
 
+use crate::agents_sock::AgentsSupervisor;
 use serde_json::{Value, json};
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 // r[impl host.window.cap-manifest]
 // r[impl host.window.home-landing]
 // r[impl host.window.origin-gate]
+// r[impl memex.agents.mac-supervision]
 
 pub const HOST_PROTOCOL: &str = "memex.host.v1";
 pub const QUICK_PANEL_TITLE: &str = "Memex";
@@ -243,6 +245,27 @@ pub fn mac_capabilities() -> Vec<CapDesc> {
             description: "Stream tokens from the native memexLlm bridge.",
             available: true,
         },
+        CapDesc {
+            name: "agents.roster",
+            scope: "agents",
+            params_schema: "{}",
+            description: "List live supervised agent handles over ~/.memex/agents.sock.",
+            available: true,
+        },
+        CapDesc {
+            name: "agents.invoke",
+            scope: "agents",
+            params_schema: r#"{"method":"str","args_json":"str","keycard":"str"}"#,
+            description: "Forward a Keycard-scoped memex.agents.v1 RPC to memex-agentsd.",
+            available: true,
+        },
+        CapDesc {
+            name: "agents.stream.subscribe",
+            scope: "agents",
+            params_schema: r#"{"agent_id":"str?","after_seq":"int?"}"#,
+            description: "Replay deterministic RFC 8949 CBOR AgentEvent envelopes after after_seq.",
+            available: true,
+        },
     ]
 }
 
@@ -281,6 +304,7 @@ impl Default for HostState {
 /// Thread-safe coordinator for `memex.host.v1` requests on macOS.
 pub struct HostBridge {
     state: Mutex<HostState>,
+    agents: Arc<AgentsSupervisor>,
 }
 
 impl Default for HostBridge {
@@ -291,9 +315,18 @@ impl Default for HostBridge {
 
 impl HostBridge {
     pub fn new() -> Self {
+        Self::with_agents(Arc::new(AgentsSupervisor::default()))
+    }
+
+    pub fn with_agents(agents: Arc<AgentsSupervisor>) -> Self {
         Self {
             state: Mutex::new(HostState::default()),
+            agents,
         }
+    }
+
+    pub fn agents(&self) -> &Arc<AgentsSupervisor> {
+        &self.agents
     }
 
     pub fn manifest_json(&self) -> Value {
@@ -418,6 +451,52 @@ impl HostBridge {
                         }
                         Ok(res)
                     }
+                    "agents.roster" | "agents.invoke" | "agents.stream.subscribe" => {
+                        let args = req
+                            .get("args_json")
+                            .and_then(Value::as_str)
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .unwrap_or(json!({}));
+                        let keycard = args.get("keycard").and_then(Value::as_str).unwrap_or("");
+                        let daemon_reply = match cap {
+                            "agents.roster" => self.agents.roster(req_id, keycard),
+                            "agents.invoke" => {
+                                let method = args
+                                    .get("method")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("health");
+                                let params = args
+                                    .get("args_json")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                    .or_else(|| args.get("params").cloned())
+                                    .unwrap_or(json!({}));
+                                self.agents.invoke(req_id, method, params, keycard)
+                            }
+                            _ => {
+                                let agent_id = args.get("agent_id").and_then(Value::as_str);
+                                let after_seq = args.get("after_seq").and_then(Value::as_u64);
+                                self.agents.subscribe(req_id, agent_id, after_seq, keycard)
+                            }
+                        };
+                        match daemon_reply {
+                            Ok(reply) => Ok(json!({
+                                "ok": reply.get("ok").and_then(Value::as_bool).unwrap_or(true),
+                                "cap": cap,
+                                "req_id": req_id,
+                                "data_json": reply.to_string(),
+                                "after_seq": self.agents.last_seq(),
+                            })),
+                            Err(err) => Ok(json!({
+                                "ok": false,
+                                "code": "daemon_unavailable",
+                                "error": err.to_string(),
+                                "cap": cap,
+                                "req_id": req_id,
+                                "after_seq": self.agents.last_seq(),
+                            })),
+                        }
+                    }
                     _ => Ok(json!({
                         "ok": true,
                         "code": "dispatched",
@@ -466,9 +545,40 @@ mod tests {
             "fs.project",
             "llm.status",
             "llm.generate",
+            "agents.roster",
+            "agents.invoke",
+            "agents.stream.subscribe",
         ] {
             assert!(names.contains(&expected), "missing cap: {expected}");
         }
+    }
+
+    // r[verify memex.agents.mac-supervision]
+    #[test]
+    fn cap_invoke_routes_agents_calls_with_after_seq() {
+        use crate::agents_sock::AgentsConfig;
+        let dir = std::env::temp_dir().join(format!("memex-mac-hb-{}", uuid::Uuid::new_v4()));
+        let agents = Arc::new(AgentsSupervisor::new(AgentsConfig {
+            socket_path: dir.join("missing.sock"),
+            state_dir: dir.join("accounts"),
+            cursor_path: dir.join("replay.seq"),
+            daemon_bin: None,
+        }));
+        let bridge = HostBridge::with_agents(agents);
+        let res = bridge
+            .handle(&json!({
+                "op": "cap.invoke",
+                "cap": "agents.stream.subscribe",
+                "args_json": r#"{"agent_id":"ag-1"}"#,
+                "req_id": "r-ag-1"
+            }))
+            .unwrap();
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["code"], "daemon_unavailable");
+        assert_eq!(res["cap"], "agents.stream.subscribe");
+        assert_eq!(res["after_seq"], 0);
+        assert_eq!(res["req_id"], "r-ag-1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // r[verify host.window.home-landing]

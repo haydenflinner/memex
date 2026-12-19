@@ -14,6 +14,7 @@ const MAX_REQ: usize = 1024 * 1024;
 
 pub struct State {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    agent_map: Mutex<HashMap<String, String>>,
     token: String,
 }
 
@@ -38,7 +39,11 @@ pub async fn serve(port: u16, token: String) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let port = listener.local_addr()?.port();
     eprintln!("[ttyd] :{port} bound — Nina tty sessions");
-    let state = Arc::new(State { sessions: Mutex::new(HashMap::new()), token });
+    let state = Arc::new(State {
+        sessions: Mutex::new(HashMap::new()),
+        agent_map: Mutex::new(HashMap::new()),
+        token,
+    });
     loop {
         let (sock, _) = listener.accept().await?;
         let state = state.clone();
@@ -63,13 +68,15 @@ async fn route(state: &Arc<State>, req: &Req) -> Value {
     if req.method == "GET" && req.path == "/__tty/health" {
         return json!({"ok": true, "version": "nina-tty/0.1", "sessions": state.sessions.lock().unwrap().len()});
     }
-    if req.header("x-nina-tty-token") != Some(state.token.as_str()) {
+    let tok = req.header("x-memex-tty-token").or_else(|| req.header("x-nina-tty-token"));
+    if tok != Some(state.token.as_str()) {
         return json!({"ok": false, "error": "tty token refused"});
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/__tty/spawn") => {
             let body = match req.json() { Ok(v) => v, Err(e) => return err(e) };
             let command = body.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+            let agent_id = body.get("agent_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
             let cwd = body.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
             let cols = body.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
             let rows = body.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
@@ -80,7 +87,10 @@ async fn route(state: &Arc<State>, req: &Req) -> Value {
                 Ok(session) => {
                     let id = session.id.clone();
                     state.sessions.lock().unwrap().insert(id.clone(), session);
-                    json!({"ok": true, "id": id, "cols": cols, "rows": rows, "command": command})
+                    if let Some(ref aid) = agent_id {
+                        state.agent_map.lock().unwrap().insert(aid.clone(), id.clone());
+                    }
+                    json!({"ok": true, "id": id, "agent_id": agent_id, "cols": cols, "rows": rows, "command": command})
                 },
                 Err(e) => err(e),
             }
@@ -112,7 +122,13 @@ async fn route(state: &Arc<State>, req: &Req) -> Value {
             let Some(session) = find(state, req) else { return err("unknown tty session") };
             session.close();
             state.sessions.lock().unwrap().remove(&session.id);
+            state.agent_map.lock().unwrap().retain(|_, sid| sid != &session.id);
             json!({"ok": true})
+        },
+        ("GET", "/__tty/sessions") => {
+            let map = state.agent_map.lock().unwrap().clone();
+            let ids: Vec<String> = state.sessions.lock().unwrap().keys().cloned().collect();
+            json!({"ok": true, "sessions": ids, "agents": map})
         },
         ("GET", "/__tty/recording") => {
             let Some(session) = find(state, req) else { return err("unknown tty session") };

@@ -12,5 +12,6 @@ pub mod drivers;
 pub mod guard;
 pub mod ipc;
 pub mod protocol;
+pub mod pty_bridge;
 
 pub const PROTOCOL: &str = protocol::AGENTS_PROTOCOL;
