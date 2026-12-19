@@ -27,7 +27,7 @@
 //! `skd_opt`: decided ifs and single-break loops are spliced by `fold`,
 //! single-write temps and local copies by `mem2reg`, `cse` and `fold`,
 //! algebra under each block's fast-math flags by `algebra`, and dead locals
-//! and statements by `dce`. See docs/features/288-shokado-precise-math-opt.memex.
+//! and statements by `dce`. See docs/features/shokado-precise-math-opt.memex.
 //!
 //! Adapted from Makepad `platform/shader/src/shader_ir_opt.rs`
 //! (Copyright (c) 2023 Makepad B.V., MIT License). See

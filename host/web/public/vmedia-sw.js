@@ -218,7 +218,7 @@ function warm(urls, doc) {
     return warming;
 }
 
-// The tier-2 chunk warm (docs/features/284-first-load-chunk-plan.memex).
+// The tier-2 chunk warm (docs/features/first-load-chunk-plan.memex).
 // After first paint a tab on a good link posts the tier-2 list of its build
 // (`chunk-warm`): the comms and media chunks that a later visit can need.
 // The worker fetches each file into the offline shell cache. No tab imports

@@ -1,7 +1,7 @@
 //! prima-tunnel: the `memex/mesh/0` service mesh, and the prima.cpp
 //! spike's narrow TCP adapter.
 //!
-//! Mesh modes (see `docs/features/269-tier1-mesh-proxy.memex`):
+//! Mesh modes (see `docs/features/tier1-mesh-proxy.memex`):
 //!   prima-tunnel mesh-host --relay URL --registry PAGE.memex --page shelf/page
 //!       [--rosters DIR]
 //!       publishes the page's `mesh_services` rows. Keycards are checked

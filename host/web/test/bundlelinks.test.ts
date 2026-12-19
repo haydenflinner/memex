@@ -50,8 +50,13 @@ try {
 
     // Old bare names resolve by their tail, so a tail two pages share is
     // ambiguous. `piano` is both the music page and the sample bank.
+    // Internal `features/*` chapters require their `features/` namespace
+    // and do not claim legacy bare names.
     const tails = new Map<string, string[]>();
-    for (const n of names) tails.set(leafOf(n), [...(tails.get(leafOf(n)) ?? []), n]);
+    for (const n of names) {
+        if (n.startsWith('features/')) continue;
+        tails.set(leafOf(n), [...(tails.get(leafOf(n)) ?? []), n]);
+    }
     // The course's `*/hw1`, `*/hw2` and `*/hw3` submissions share a
     // tail on purpose: the gradebook reads every one.
     const SHARED_OK = new Set(['piano', 'hw1', 'hw2', 'hw3']);
@@ -177,6 +182,8 @@ try {
         && manifest.get('curriculum') === by('curriculum') && !manifest.has('missing-example'));
     check('site manifest: ambiguous leaf names require their namespace',
         manifest.get('music/piano') === 'music/piano' && !manifest.has('piano') && !manifest.has('hw1'));
+    check('site manifest: features/* requires its namespace and does not shadow bare names',
+        manifest.get('write-it-twice') === 'essays/write-it-twice' && manifest.get('features/write-it-twice') === 'features/write-it-twice');
     check('old names: `pong` finds games/pong', by('pong') === 'games/pong');
     check('old names: `game-kit` finds parts/game-kit', by('game-kit') === 'parts/game-kit');
     check('old names: a full name matches exactly', by('htc/htc-pictures') === 'htc/htc-pictures');

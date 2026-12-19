@@ -15,7 +15,7 @@ Ratchet 7 (`no-new-js-ts`) forbids new hand-written `.js`, `.mjs`, `.cjs`, `.ts`
 
 Import `std::vm` for an in-process pipeline. Call `vm::run_source(source)` or `vm::run_file(path, opts)`. The caller needs `FsRead` to load a file. Each child starts with no host access and can request only permissions its caller holds.
 
-Check `RunOutcome.ok` before you pass `stdout` to the next stage as `RunOpts.stdin`. See [the pipeline recipe](docs/features/257-in-vm-child-dispatch.memex).
+Check `RunOutcome.ok` before you pass `stdout` to the next stage as `RunOpts.stdin`. See [the pipeline recipe](docs/features/in-vm-child-dispatch.memex).
 
 ## Write a page
 
@@ -59,7 +59,7 @@ Inspect the program the browser gets with `tools/memex page source FILE.memex`. 
 
 ## Write Lina
 
-Use `use std::ecs::*;` to schedule ordinary functions. Return updated components or resources by default. Use `x: inout T` or `x: inout Res<T>` when a system edits a value in place. Return `Cmd` values for structural changes. Order writers with `.after(fn_name)` and check `plan.waves()`. Keep the world from `plan.step(world).world`, or call `world.run(plan)`. Components hold native values, units included. See [runtime schedules](docs/features/263-ecs-runtime-schedule.memex).
+Use `use std::ecs::*;` to schedule ordinary functions. Return updated components or resources by default. Use `x: inout T` or `x: inout Res<T>` when a system edits a value in place. Return `Cmd` values for structural changes. Order writers with `.after(fn_name)` and check `plan.waves()`. Keep the world from `plan.step(world).world`, or call `world.run(plan)`. Components hold native values, units included. See [runtime schedules](docs/features/ecs-runtime-schedule.memex).
 
 ```lina
 struct Goal { ids: [int], kinds: [str] }
@@ -86,7 +86,7 @@ See the [recipes](docs/lina-agent-recipes.memex) and [authoring reference](docs/
 
 ## Write a command-line tool
 
-Use `std::cli` with a typed `struct Args`. Put defaults and trailing tags such as `@short("o")`, `@help("Output file")` and `@positional` on its fields. Use `let cfg: Args = cli::parse_or_exit("tool", "Read files", sys::args())` in a script. It handles `--help` and `--help-json`. In a pipeline, pass `cli::to_args(cfg)` to `cli::parse` and check the result against `cfg`. See [the command-line recipe](docs/features/256-tyro-cli-reflection.memex).
+Use `std::cli` with a typed `struct Args`. Put defaults and trailing tags such as `@short("o")`, `@help("Output file")` and `@positional` on its fields. Use `let cfg: Args = cli::parse_or_exit("tool", "Read files", sys::args())` in a script. It handles `--help` and `--help-json`. In a pipeline, pass `cli::to_args(cfg)` to `cli::parse` and check the result against `cfg`. See [the command-line recipe](docs/features/tyro-cli-reflection.memex).
 
 ## Extend the browser
 
@@ -109,6 +109,6 @@ Use `std::cli` with a typed `struct Args`. Put defaults and trailing tags such a
 ## Record the work
 
 - Track unfinished work in [todo.memex](host/web/lessons/todo.memex) in the same change. Set `state` to `doing` while active. On completion, remove the row and write a `.memex` devlog. Run `tools/memex todo`.
-- Document user changes in `docs/features/*.memex`. Link new entries from [the index](docs/features/000-index.memex). Add Markdown docs only on request.
+- Document user changes in plain-slug `docs/features/*.memex` chapters (no numeric prefixes; [the index](docs/features/index.memex) auto-derives its sections list). Add Markdown docs only on request.
 - Follow [spec/README.memex](spec/README.memex). Read `tools/memex tracey ID` first. Pair `// r[impl ID]` with `// r[verify ID]`. Record disagreements with `#drift[..]` and corrections with `#resolved[..]`.
 - Apply [STE80](.claude/skills/ste80-humanizer/SKILL.md) and [site copy rules](vannevar/AGENTS.md). Cut prompt echoes, task IDs, disclaimers, and repeated UI labels. Protect code and strings during prose edits. Run `tools/memex ste FILE`.
