@@ -1,0 +1,683 @@
+/// tools/memex-ocr/ocr-bridge.lina — Pure-Lina loopback-only local OCR HTTP bridge.
+///
+/// Strictly binds to 127.0.0.1 (zero cloud calls). On macOS, invokes native Vision
+/// (`VNRecognizeTextRequest` via `/usr/bin/swift -`, supporting images and PDFs via
+/// `ImageIO` / `PDFKit`). Falls back to `tesseract` when Vision is unavailable.
+/// Returns honest HTTP 503 `ocr_unavailable` when neither OCR backend exists.
+///
+/// Usage:
+///   tools/lina run tools/memex-ocr/ocr-bridge.lina -- --probe
+///   tools/lina run tools/memex-ocr/ocr-bridge.lina -- --serve 4791 --engine auto
+
+use std::bytes;
+use std::fs;
+use std::http;
+use std::http::HttpRequest;
+use std::net;
+use std::parse;
+use std::process;
+use std::sys;
+
+const OCR_BIND_HOST: str = "127.0.0.1";
+const OCR_MAX_BYTES: int = 20971520;
+const OCR_HEX: [str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+struct OcrEngineInfo {
+    requested: str,
+    selected: str,
+    status: str,
+    vision_available: bool,
+    tesseract_available: bool,
+    vision_bin: str,
+    tesseract_bin: str,
+}
+
+struct OcrConfig {
+    mode: str,
+    port: int,
+    engine: str,
+}
+
+struct OcrRunResult {
+    ok: bool,
+    http_status: int,
+    status: str,
+    engine: str,
+    text: str,
+    lines: [str],
+    error: str,
+}
+
+// ---------------------------------------------------------------- json helpers
+
+fn json_esc(s: str) -> str {
+    let out = "\"";
+    for ch in s.chars() {
+        let code = ch.ord() ?? 0;
+        if ch == "\"" {
+            out = out + "\\\"";
+        } else if ch == "\\" {
+            out = out + "\\\\";
+        } else if code == 10 {
+            out = out + "\\n";
+        } else if code == 13 {
+            out = out + "\\r";
+        } else if code == 9 {
+            out = out + "\\t";
+        } else if code < 32 {
+            out = out + "\\u00" + (OCR_HEX.get((code >> 4) & 15) ?? "0") + (OCR_HEX.get(code & 15) ?? "0");
+        } else {
+            out = out + ch;
+        }
+    }
+    out + "\""
+}
+
+fn json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+fn json_str_array(xs: [str]) -> str {
+    let parts: [str] = [];
+    for x in xs {
+        parts.push(json_esc(x));
+    }
+    "[" + parts.join(",") + "]"
+}
+
+fn cors_headers(req_origin: str) -> [str] {
+    let allow_origin = if req_origin.starts_with("http://127.0.0.1")
+        || req_origin.starts_with("http://localhost")
+        || req_origin.starts_with("https://app.vannevar.tech")
+    {
+        req_origin
+    } else {
+        "http://127.0.0.1"
+    };
+    [
+        f"Access-Control-Allow-Origin: {allow_origin}",
+        "Vary: Origin",
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers: content-type",
+        "Access-Control-Allow-Private-Network: true",
+        "Access-Control-Max-Age: 600",
+    ]
+}
+
+// ---------------------------------------------------------------- pure-Lina base64 decode
+
+fn b64_val(ch: str) -> int {
+    let code = ch.ord() ?? -1;
+    if code >= 65 && code <= 90 { return code - 65; }
+    if code >= 97 && code <= 122 { return code - 71; }
+    if code >= 48 && code <= 57 { return code + 4; }
+    if ch == "+" || ch == "-" { return 62; }
+    if ch == "/" || ch == "_" { return 63; }
+    -1
+}
+
+fn b64_decode_bytes(raw_b64: str) -> [int]! {
+    let out: [int] = [];
+    let q: [int] = [];
+    let pad = 0;
+    for ch in raw_b64.chars() {
+        if ch == " " || ch == "\n" || ch == "\r" || ch == "\t" {
+            continue;
+        }
+        if ch == "=" {
+            pad = pad + 1;
+            q.push(0);
+        } else {
+            let v = b64_val(ch);
+            if v < 0 {
+                raise f"invalid base64 character '{ch}'";
+            }
+            q.push(v);
+        }
+        if q.len() == 4 {
+            let b0 = q[0];
+            let b1 = q[1];
+            let b2 = q[2];
+            let b3 = q[3];
+            out.push(((b0 << 2) | (b1 >> 4)) & 255);
+            if pad < 2 {
+                out.push((((b1 & 15) << 4) | (b2 >> 2)) & 255);
+            }
+            if pad < 1 {
+                out.push((((b2 & 3) << 6) | b3) & 255);
+            }
+            q = [];
+            pad = 0;
+        }
+    }
+    if q.len() != 0 {
+        // Support unpadded base64url tail safely.
+        while q.len() < 4 {
+            q.push(0);
+            pad = pad + 1;
+        }
+        let b0 = q[0];
+        let b1 = q[1];
+        let b2 = q[2];
+        let b3 = q[3];
+        out.push(((b0 << 2) | (b1 >> 4)) & 255);
+        if pad < 2 {
+            out.push((((b1 & 15) << 4) | (b2 >> 2)) & 255);
+        }
+        if pad < 1 {
+            out.push((((b2 & 3) << 6) | b3) & 255);
+        }
+    }
+    out
+}
+
+fn sanitize_ext(filename: str, mime: str) -> str {
+    let lower = filename.trim().to_lower();
+    let m = mime.trim().to_lower();
+    if lower.ends_with(".pdf") || m.contains("pdf") { return ".pdf"; }
+    if lower.ends_with(".png") || m.contains("png") { return ".png"; }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || m.contains("jpeg") { return ".jpg"; }
+    if lower.ends_with(".webp") || m.contains("webp") { return ".webp"; }
+    if lower.ends_with(".heic") || m.contains("heic") { return ".heic"; }
+    if lower.ends_with(".tif") || lower.ends_with(".tiff") || m.contains("tiff") { return ".tiff"; }
+    ".bin"
+}
+
+// ---------------------------------------------------------------- engine detection & invocation
+
+fn find_bin(name: str, candidates: [str]) -> str {
+    for p in candidates {
+        if fs::exists(p) {
+            return p;
+        }
+    }
+    let found = process::run("sh", ["-c", "command -v " + name + " 2>/dev/null || true"], null, null) absolve |_| "";
+    found.trim()
+}
+
+fn is_macos_host() -> bool {
+    let u = process::run("uname", ["-s"], null, null) absolve |_| "";
+    u.trim().to_lower() == "darwin"
+}
+
+fn probe_ocr_engine(requested_raw: str) -> OcrEngineInfo {
+    let req = requested_raw.trim().to_lower();
+    let requested = if req == "vision" || req == "tesseract" { req } else { "auto" };
+    let mac = is_macos_host();
+    let vision_bin = if mac { find_bin("swift", ["/usr/bin/swift"]) } else { "" };
+    let vision_available = mac && vision_bin != "";
+    let tesseract_bin = find_bin("tesseract", ["/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract"]);
+    let tesseract_available = tesseract_bin != "";
+
+    let selected = if requested == "vision" {
+        if vision_available { "vision" } else { "none" }
+    } else if requested == "tesseract" {
+        if tesseract_available { "tesseract" } else { "none" }
+    } else if vision_available {
+        "vision"
+    } else if tesseract_available {
+        "tesseract"
+    } else {
+        "none"
+    };
+    let status = if selected == "none" { "ocr_unavailable" } else { "ready" };
+    OcrEngineInfo {
+        requested,
+        selected,
+        status,
+        vision_available,
+        tesseract_available,
+        vision_bin,
+        tesseract_bin,
+    }
+}
+
+fn vision_swift_source() -> str {
+    [
+        "import CoreGraphics",
+        "import Foundation",
+        "import ImageIO",
+        "import PDFKit",
+        "import Vision",
+        "let args = CommandLine.arguments",
+        "if args.count < 2 { exit(2) }",
+        "let path = args[1]",
+        "let url = URL(fileURLWithPath: path)",
+        "func ocrImage(_ img: CGImage) -> [String] {",
+        "  let req = VNRecognizeTextRequest()",
+        "  req.recognitionLevel = .accurate",
+        "  req.usesLanguageCorrection = true",
+        "  try? VNImageRequestHandler(cgImage: img, options: [:]).perform([req])",
+        "  return (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }",
+        "}",
+        "var lines: [String] = []",
+        "if path.lowercased().hasSuffix(\".pdf\") {",
+        "  if let doc = PDFDocument(url: url) {",
+        "    for i in 0..<doc.pageCount {",
+        "      guard let page = doc.page(at: i) else { continue }",
+        "      let txt = (page.string ?? \"\").trimmingCharacters(in: .whitespacesAndNewlines)",
+        "      if !txt.isEmpty {",
+        "        for ln in txt.components(separatedBy: .newlines) {",
+        "          let t = ln.trimmingCharacters(in: .whitespaces)",
+        "          if !t.isEmpty { lines.append(t) }",
+        "        }",
+        "      } else {",
+        "        let bounds = page.bounds(for: .mediaBox)",
+        "        let scale: CGFloat = 2.0",
+        "        let w = max(1, Int(bounds.width * scale))",
+        "        let h = max(1, Int(bounds.height * scale))",
+        "        let cs = CGColorSpaceCreateDeviceRGB()",
+        "        if let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {",
+        "          ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)",
+        "          ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))",
+        "          ctx.scaleBy(x: scale, y: scale)",
+        "          page.draw(with: .mediaBox, to: ctx)",
+        "          if let img = ctx.makeImage() { lines.append(contentsOf: ocrImage(img)) }",
+        "        }",
+        "      }",
+        "    }",
+        "  }",
+        "} else if let src = CGImageSourceCreateWithURL(url as CFURL, nil),",
+        "          let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {",
+        "  lines = ocrImage(img)",
+        "} else {",
+        "  exit(3)",
+        "}",
+        "for ln in lines { print(ln) }",
+    ].join("\n")
+}
+
+fn split_non_empty_lines(text: str) -> [str] {
+    let out: [str] = [];
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let t = raw.trim();
+        if t != "" {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn run_ocr_on_bytes(info: OcrEngineInfo, filename: str, mime: str, data_b64: str) -> OcrRunResult {
+    if info.selected == "none" {
+        return OcrRunResult {
+            ok = false,
+            http_status = 503,
+            status = "ocr_unavailable",
+            engine = "none",
+            text = "",
+            lines = [],
+            error = "neither macOS Vision (/usr/bin/swift) nor tesseract is available on this host",
+        };
+    }
+    let b64_err = "";
+    let decoded = b64_decode_bytes(data_b64) absolve |e| {
+        b64_err = f"{e}";
+        []
+    };
+    if b64_err != "" {
+        return OcrRunResult {
+            ok = false,
+            http_status = 400,
+            status = "invalid_base64",
+            engine = info.selected,
+            text = "",
+            lines = [],
+            error = b64_err,
+        };
+    }
+    if decoded.len() == 0 {
+        return OcrRunResult {
+            ok = false,
+            http_status = 400,
+            status = "empty_payload",
+            engine = info.selected,
+            text = "",
+            lines = [],
+            error = "empty document payload",
+        };
+    }
+    if decoded.len() > OCR_MAX_BYTES {
+        return OcrRunResult {
+            ok = false,
+            http_status = 413,
+            status = "payload_too_large",
+            engine = info.selected,
+            text = "",
+            lines = [],
+            error = f"document exceeds {OCR_MAX_BYTES} byte local limit",
+        };
+    }
+    let tmp_err = "";
+    let tmpdir = fs::mkdtemp("memex-ocr") absolve |e| {
+        tmp_err = f"{e}";
+        ""
+    };
+    if tmp_err != "" {
+        return OcrRunResult {
+            ok = false,
+            http_status = 500,
+            status = "tmpdir_failed",
+            engine = info.selected,
+            text = "",
+            lines = [],
+            error = tmp_err,
+        };
+    }
+    let ext = sanitize_ext(filename, mime);
+    let in_path = tmpdir + "/input" + ext;
+    let write_err = "";
+    let raw_bytes = bytes::from_list(decoded) absolve |e| {
+        write_err = f"{e}";
+        bytes::from_utf8("")
+    };
+    if write_err == "" {
+        fs::write_bytes(in_path, raw_bytes) absolve |e| {
+            write_err = f"{e}";
+        };
+    }
+    if write_err != "" {
+        let _clean = process::run("rm", ["-rf", tmpdir], null, null) absolve |_| "";
+        return OcrRunResult {
+            ok = false,
+            http_status = 500,
+            status = "write_failed",
+            engine = info.selected,
+            text = "",
+            lines = [],
+            error = write_err,
+        };
+    }
+
+    let out_text = "";
+    let failed = false;
+    let fail_err = "";
+    if info.selected == "vision" {
+        let swift_path = tmpdir + "/ocr.swift";
+        fs::write(swift_path, vision_swift_source()) absolve |e| {
+            failed = true;
+            fail_err = f"{e}";
+        };
+        if !failed {
+            out_text = process::run(info.vision_bin, [swift_path, in_path], null, null) absolve |e| {
+                failed = true;
+                fail_err = f"{e}";
+                ""
+            };
+        }
+    } else {
+        out_text = process::run(info.tesseract_bin, [in_path, "stdout", "--psm", "6", "-l", "eng"], null, null) absolve |e| {
+            failed = true;
+            fail_err = f"{e}";
+            ""
+        };
+    }
+    let _cleanup = process::run("rm", ["-rf", tmpdir], null, null) absolve |_| "";
+    if failed {
+        return OcrRunResult {
+            ok = false,
+            http_status = 500,
+            status = "ocr_failed",
+            engine = info.selected,
+            text = "",
+            lines = [],
+            error = fail_err,
+        };
+    }
+    let lines = split_non_empty_lines(out_text);
+    OcrRunResult {
+        ok = true,
+        http_status = 200,
+        status = "ok",
+        engine = info.selected,
+        text = lines.join("\n"),
+        lines,
+        error = "",
+    }
+}
+
+fn health_json(info: OcrEngineInfo) -> str {
+    let ok = info.selected != "none";
+    "{\"ok\":" + json_bool(ok)
+        + ",\"status\":" + json_esc(info.status)
+        + ",\"engine\":" + json_esc(info.selected)
+        + ",\"requested\":" + json_esc(info.requested)
+        + ",\"vision_available\":" + json_bool(info.vision_available)
+        + ",\"tesseract_available\":" + json_bool(info.tesseract_available)
+        + ",\"bind\":" + json_esc(OCR_BIND_HOST)
+        + ",\"cloud_egress\":false"
+        + "}"
+}
+
+fn ocr_result_json(r: OcrRunResult) -> str {
+    "{\"ok\":" + json_bool(r.ok)
+        + ",\"status\":" + json_esc(r.status)
+        + ",\"engine\":" + json_esc(r.engine)
+        + ",\"text\":" + json_esc(r.text)
+        + ",\"lines\":" + json_str_array(r.lines)
+        + ",\"error\":" + json_esc(r.error)
+        + "}"
+}
+
+// ---------------------------------------------------------------- explicit argv parser
+
+fn parse_ocr_args(raw: [str]) -> OcrConfig! {
+    let mode = "probe";
+    let port = 4791;
+    let engine = "auto";
+    let i = 0;
+    while i < raw.len() {
+        let a = raw[i];
+        if a == "--help" || a == "-h" {
+            mode = "help";
+            i = i + 1;
+        } else if a == "--probe" {
+            mode = "probe";
+            i = i + 1;
+        } else if a == "--serve" {
+            mode = "serve";
+            if i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
+                let p_opt: int? = raw[i + 1].to_int();
+                match p_opt {
+                    null => raise f"invalid --serve port: {raw[i + 1]}",
+                    p? => {
+                        if p < 0 || p > 65535 {
+                            raise f"--serve port out of range: {p}";
+                        }
+                        port = p;
+                    }
+                }
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
+        } else if a.starts_with("--serve=") {
+            mode = "serve";
+            let ps = a.replace("--serve=", "");
+            let p_opt: int? = ps.to_int();
+            match p_opt {
+                null => raise f"invalid --serve port: {ps}",
+                p? => {
+                    if p < 0 || p > 65535 {
+                        raise f"--serve port out of range: {p}";
+                    }
+                    port = p;
+                }
+            }
+            i = i + 1;
+        } else if a == "--engine" {
+            if i + 1 >= raw.len() {
+                raise "missing value for --engine (expected auto|vision|tesseract)";
+            }
+            let e = raw[i + 1].trim().to_lower();
+            if e != "auto" && e != "vision" && e != "tesseract" {
+                raise f"unsupported --engine '{e}' (expected auto|vision|tesseract)";
+            }
+            engine = e;
+            i = i + 2;
+        } else if a.starts_with("--engine=") {
+            let e = a.replace("--engine=", "").trim().to_lower();
+            if e != "auto" && e != "vision" && e != "tesseract" {
+                raise f"unsupported --engine '{e}' (expected auto|vision|tesseract)";
+            }
+            engine = e;
+            i = i + 1;
+        } else {
+            raise f"unknown flag: {a}";
+        }
+    }
+    OcrConfig { mode, port, engine }
+}
+
+// ---------------------------------------------------------------- loopback HTTP server & probe
+
+fn handle_request(info: OcrEngineInfo, q: HttpRequest) -> () @scans {
+    let origin = q.headers.get("origin") ?? "";
+    let cors = cors_headers(origin);
+    if q.method == "OPTIONS" {
+        http::reply(q, 204, "", "text/plain", cors) absolve |_| {};
+        return;
+    }
+    if q.method == "GET" && (q.path == "/health" || q.path == "/") {
+        http::reply(q, 200, health_json(info), "application/json", cors) absolve |_| {};
+        return;
+    }
+    if q.method == "POST" && q.path == "/ocr" {
+        if info.selected == "none" {
+            let unavailable = OcrRunResult {
+                ok = false,
+                http_status = 503,
+                status = "ocr_unavailable",
+                engine = "none",
+                text = "",
+                lines = [],
+                error = "neither macOS Vision (/usr/bin/swift) nor tesseract is available on this host",
+            };
+            http::reply(q, 503, ocr_result_json(unavailable), "application/json", cors) absolve |_| {};
+            return;
+        }
+        let json_err = "";
+        let body_val = parse::from_json(q.body) absolve |e| {
+            json_err = f"{e}";
+            parse::Value::Null
+        };
+        if json_err != "" {
+            let bad = OcrRunResult {
+                ok = false,
+                http_status = 400,
+                status = "invalid_json",
+                engine = info.selected,
+                text = "",
+                lines = [],
+                error = json_err,
+            };
+            http::reply(q, 400, ocr_result_json(bad), "application/json", cors) absolve |_| {};
+            return;
+        }
+        let filename = body_val.get("filename").str_or("document.png");
+        let mime = body_val.get("mime").str_or("");
+        let data_b64 = body_val.get("data_b64").str_or("");
+        let res = run_ocr_on_bytes(info, filename, mime, data_b64);
+        http::reply(q, res.http_status, ocr_result_json(res), "application/json", cors) absolve |_| {};
+        return;
+    }
+    http::reply(q, 404, "{\"ok\":false,\"status\":\"not_found\"}", "application/json", cors) absolve |_| {};
+}
+
+fn serve_loop(info: OcrEngineInfo, port: int) -> ()! {
+    let l = http::listen(port, OCR_BIND_HOST)?;
+    print(f"[memex-ocr] listening strictly on {l.url} (engine={info.selected}, status={info.status}, cloud_egress=false)");
+    while true {
+        match http::accept(l, 250) {
+            null => {},
+            q? => handle_request(info, q),
+        }
+    }
+}
+
+fn probe_loopback_bind() -> (bool, str)! {
+    let port = net::free_port()?;
+    let l = http::listen(port, OCR_BIND_HOST)?;
+    let url = l.url;
+    let reachable = net::tcp_reachable(OCR_BIND_HOST, port, 500);
+    let ok = url.starts_with("http://127.0.0.1:") && reachable;
+    (ok, url)
+}
+
+// ---------------------------------------------------------------- inline self-tests
+
+check parse_ocr_args(["--probe"])!.mode == "probe"
+check parse_ocr_args(["--serve", "4791", "--engine", "auto"])!.port == 4791
+check parse_ocr_args(["--serve=0", "--engine=tesseract"])!.engine == "tesseract"
+check {
+    let d = b64_decode_bytes("aGVsbG8=") absolve |_| [];
+    d == [104, 101, 108, 108, 111]
+}
+check {
+    let d = b64_decode_bytes("YWJjZA") absolve |_| [];
+    d == [97, 98, 99, 100]
+}
+check sanitize_ext("invoice.PDF", "") == ".pdf"
+check sanitize_ext("scan", "image/jpeg") == ".jpg"
+check {
+    let none = OcrEngineInfo {
+        requested = "vision",
+        selected = "none",
+        status = "ocr_unavailable",
+        vision_available = false,
+        tesseract_available = false,
+        vision_bin = "",
+        tesseract_bin = "",
+    };
+    let r = run_ocr_on_bytes(none, "scan.png", "image/png", "aGVsbG8=");
+    !r.ok && r.http_status == 503 && r.status == "ocr_unavailable" && r.text == ""
+}
+check {
+    let h = health_json(OcrEngineInfo {
+        requested = "auto",
+        selected = "none",
+        status = "ocr_unavailable",
+        vision_available = false,
+        tesseract_available = false,
+        vision_bin = "",
+        tesseract_bin = "",
+    });
+    h.contains("\"bind\":\"127.0.0.1\"") && h.contains("\"cloud_egress\":false") && h.contains("\"status\":\"ocr_unavailable\"")
+}
+
+fn main() {
+    let args = sys::args();
+    let cfg = parse_ocr_args(args) absolve |e| {
+        sys::eprint(f"ocr-bridge: {e}");
+        sys::exit(2);
+    };
+    if cfg.mode == "help" {
+        print("usage: tools/lina run tools/memex-ocr/ocr-bridge.lina -- [--probe | --serve <port>] [--engine auto|vision|tesseract]");
+        sys::exit(0);
+    }
+    let info = probe_ocr_engine(cfg.engine);
+    if cfg.mode == "probe" {
+        let lp = probe_loopback_bind() absolve |e| {
+            sys::eprint(f"ocr-bridge loopback probe failed: {e}");
+            sys::exit(1);
+        };
+        if !lp.0 {
+            sys::eprint(f"ocr-bridge loopback probe failed: url={lp.1}");
+            sys::exit(1);
+        }
+        print(
+            "{\"probe\":\"ok\""
+                + ",\"loopback_url\":" + json_esc(lp.1)
+                + ",\"loopback_reachable\":true"
+                + ",\"health\":" + health_json(info)
+                + "}"
+        );
+        sys::exit(0);
+    }
+    serve_loop(info, cfg.port) absolve |e| {
+        sys::eprint(f"ocr-bridge serve failed: {e}");
+        sys::exit(1);
+    };
+}
+
+main();
