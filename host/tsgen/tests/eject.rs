@@ -118,7 +118,22 @@ fn an_if_in_value_position_is_a_ternary() {
 fn a_match_on_an_enum_is_a_switch_on_its_tag() {
     let src = "enum Shape { Circle(float), Rect { w: float, h: float }, Dot }\n\
                fn area(s: Shape) -> float {\n    match s {\n        Shape::Circle(r) => 3.0 * r * r,\n        Shape::Rect { w, h } => w * h,\n        Shape::Dot => 0.0,\n    }\n}\n";
-    let want = "export function area(s: Shape): number {\n    switch (s.tag) {\n        case 'Circle': {\n            const r = s._0;\n            return 3 * r * r;\n        }\n        case 'Rect': {\n            const w = s.w;\n            const h = s.h;\n            return w * h;\n        }\n        case 'Dot':\n            return 0;\n    }\n}\n";
+    let want = r#"export function area(s: Shape): number {
+    switch (s.tag) {
+        case 'Circle': {
+            const r = s._0;
+            return 3 * r * r;
+        }
+        case 'Rect': {
+            const w = s.w;
+            const h = s.h;
+            return w * h;
+        }
+        case 'Dot':
+            return 0;
+    }
+}
+"#;
     assert_eq!(module(src).split_once("\n\n").unwrap().1, want);
 }
 
@@ -838,7 +853,15 @@ const KIT_B: &str = "pub struct Op { label: str }\npub enum Kind @ts(string_unio
 // r[verify lina.use.page.as]
 #[test]
 fn two_kits_with_one_struct_name_eject_as_two_namespaces() {
-    let src = "use \"kit-a\" as a;\nuse \"kit-b\" as b;\nstruct Op { local: bool }\nfn total() -> int { let x: a::Op = a::helper(2); x.n + a::LIMIT }\nfn label() -> str { b::helper().label }\nfn kind(s: str) -> b::Kind? { b::Kind::parse(s) }\nfn build() -> a::Op { a::Op { name: \"z\", n: 1 } }\nfn mine() -> Op { Op { local: true } }\n";
+    let src = r#"use "kit-a" as a;
+use "kit-b" as b;
+struct Op { local: bool }
+fn total() -> int { let x: a::Op = a::helper(2); x.n + a::LIMIT }
+fn label() -> str { b::helper().label }
+fn kind(s: str) -> b::Kind? { b::Kind::parse(s) }
+fn build() -> a::Op { a::Op { name: "z", n: 1 } }
+fn mine() -> Op { Op { local: true } }
+"#;
     let out = eject_beside("ns2", &[("kit-a", KIT_A), ("kit-b", KIT_B)], src).unwrap_or_else(|r| panic!("refused: {r:?}"));
     assert!(out.contains("import * as a from './kit-a.gen.ts';\nimport * as b from './kit-b.gen.ts';\n"), "{out}");
     assert!(out.contains("export interface Op {\n    local: boolean;\n}"), "{out}");
@@ -879,7 +902,18 @@ fn two_kit_namespaces_run_under_node_without_a_collision() {
         let out = eject(text, &p).unwrap_or_else(|r| panic!("{name} refused: {r:?}"));
         std::fs::write(dir.join(&module), out.module).unwrap();
     }
-    let src = "use \"kit-a\" as a;\nuse \"kit-b\" as b;\nstruct Op { local: bool }\nfn total() -> int { let x: a::Op = a::helper(2); x.n + a::LIMIT }\nfn label() -> str { b::helper().label }\nfn known(s: str) -> bool { b::Kind::parse(s) != null }\nfn mine() -> bool { Op { local: true }.local }\ncheck total() == 5\ncheck label() == \"b\"\ncheck known(\"small\") && !known(\"huge\")\ncheck mine()\n";
+    let src = r#"use "kit-a" as a;
+use "kit-b" as b;
+struct Op { local: bool }
+fn total() -> int { let x: a::Op = a::helper(2); x.n + a::LIMIT }
+fn label() -> str { b::helper().label }
+fn known(s: str) -> bool { b::Kind::parse(s) != null }
+fn mine() -> bool { Op { local: true }.local }
+check total() == 5
+check label() == "b"
+check known("small") && !known("huge")
+check mine()
+"#;
     let ejected = tsgen::eject_in(&dir, src, &WITH_TESTS).unwrap_or_else(|r| panic!("refused: {r:?}"));
     std::fs::write(dir.join("src/a.gen.ts"), &ejected.module).unwrap();
     std::fs::write(dir.join("test/a.gen.test.ts"), ejected.tests.unwrap()).unwrap();
@@ -917,7 +951,18 @@ fn run_checks(tag: &str, src: &str) -> bool {
 // r[verify lina.eject.twins]
 #[test]
 fn enum_parse_and_name_eject_for_both_enum_shapes() {
-    let src = "enum Status @ts(string_union, snake_case) { Open, InReview }\nenum Dir { Up, Down }\nfn st(s: str) -> Status? { Status::parse(s) }\nfn sn(s: Status) -> str { s.name() }\nfn dr(s: str) -> Dir? { Dir::parse(s) }\nfn dn(d: Dir) -> str { d.name() }\ncheck st(\"in_review\") == Status::InReview\ncheck st(\"InReview\") == null\ncheck sn(Status::Open) == \"open\"\ncheck dr(\"Down\") != null && dr(\"down\") == null\ncheck dn(Dir::Up) == \"Up\"\n";
+    let src = r#"enum Status @ts(string_union, snake_case) { Open, InReview }
+enum Dir { Up, Down }
+fn st(s: str) -> Status? { Status::parse(s) }
+fn sn(s: Status) -> str { s.name() }
+fn dr(s: str) -> Dir? { Dir::parse(s) }
+fn dn(d: Dir) -> str { d.name() }
+check st("in_review") == Status::InReview
+check st("InReview") == null
+check sn(Status::Open) == "open"
+check dr("Down") != null && dr("down") == null
+check dn(Dir::Up) == "Up"
+"#;
     let out = module(src);
     assert!(out.contains("(['open', 'in_review'] as string[]).includes(s) ? (s as Status) : null"), "{out}");
     assert!(out.contains("case 'Up': return { tag: 'Up' };"), "{out}");

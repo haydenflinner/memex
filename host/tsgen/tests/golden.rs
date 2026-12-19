@@ -163,7 +163,43 @@ style {
 "#;
     let p = Paths { source: "components/Counter.lina", module: "src/Counter.gen.svelte", tests: None };
     let got = eject_svelte(src, &p).unwrap_or_else(|r| panic!("refused: {r:?}"));
-    let expected = "<script lang=\"ts\">\n    interface Props {\n        title: string;\n        step?: number;\n    }\n    let { title, step = 1 }: Props = $props();\n    \n    let count: number = $state(0);\n    \n    const hot: boolean = $derived(count >= 3);\n    \n    function bump(): void {\n        count += step;\n    }\n    \n    $effect(() => {\n        const cur = count;\n        return () => {\n            void (cur);\n        };\n    });\n</script>\n\n{#snippet pill(text: string)}\n    <span class=\"pill\">{text}</span>\n{/snippet}\n<section class=\"box\" class:hot={hot}>\n    <h2>{title}</h2>\n    {@render pill(`${count}`)}\n    <button onclick={() => void bump()}>+</button>\n</section>\n\n<style>\n    .box {\n        display: flex;\n    }\n    .box.hot {\n        border-color: red;\n    }\n</style>\n";
+    let expected = "<script lang=\"ts\">
+    interface Props {
+        title: string;
+        step?: number;
+    }
+    let { title, step = 1 }: Props = $props();
+    \n    let count: number = $state(0);
+    \n    const hot: boolean = $derived(count >= 3);
+    \n    function bump(): void {
+        count += step;
+    }
+    \n    $effect(() => {
+        const cur = count;
+        return () => {
+            void (cur);
+        };
+    });
+</script>
+
+{#snippet pill(text: string)}
+    <span class=\"pill\">{text}</span>
+{/snippet}
+<section class=\"box\" class:hot={hot}>
+    <h2>{title}</h2>
+    {@render pill(`${count}`)}
+    <button onclick={() => void bump()}>+</button>
+</section>
+
+<style>
+    .box {
+        display: flex;
+    }
+    .box.hot {
+        border-color: red;
+    }
+</style>
+";
     assert_eq!(strip_header(&got.module), expected);
 }
 

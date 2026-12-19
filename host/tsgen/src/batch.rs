@@ -16,6 +16,7 @@
 //! `// tsgen-shim: none`. A named path wins over another module's default.
 
 use crate::{Paths, eject_in, eject_store_in, eject_svelte_in, eject_tests_in};
+use parse::lex::{Lexer, TokKind};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -369,8 +370,7 @@ fn collect_dir(
         };
         let src = fs::read_to_string(&path).unwrap_or_default();
         let tests = test_prefix.and_then(|tp| {
-            let has_check = src.lines().any(|l| l.trim_start().starts_with("check "));
-            has_check.then(|| format!("{tp}/{stem}.gen.test.ts"))
+            has_top_level_check(&src).then(|| format!("{tp}/{stem}.gen.test.ts"))
         });
         // A bad `// tsgen-shim:` line is reported by `run_all`; here it falls back.
         let shim = read_shim_ask(&src, &module).unwrap_or(ShimAsk::Default);
@@ -513,4 +513,46 @@ pub fn run_all(repo_root: &Path, check_only: bool) -> BatchReport {
         }
     }
     rep
+}
+
+/// True when `src` contains a top-level `check` token (outside strings,
+/// comments, and nested blocks). Replaces line-prefix scanning so multiline
+/// string templates that emit Lina `check` lines are not misclassified.
+fn has_top_level_check(src: &str) -> bool {
+    let mut depth: i32 = 0;
+    for tok in Lexer::new(src, 0, String::new()) {
+        match tok.kind {
+            TokKind::LeftBrace => depth += 1,
+            TokKind::RightBrace => depth = (depth - 1).max(0),
+            TokKind::Ident("check") if depth == 0 => {
+                let start = tok.location.span().start();
+                let line_prefix = src[..start].rsplit('\n').next().unwrap_or("");
+                if line_prefix.trim().is_empty() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_top_level_check;
+
+    #[test]
+    fn ignores_check_inside_multiline_strings_and_comments() {
+        let tmpl = "fn emit() -> str {\n    return \"\ncheck 1 == 1\n\";\n}\n";
+        assert!(!has_top_level_check(tmpl));
+
+        let triple = "const PROBE: str = \"\"\"\ncheck 1 == 1\n\"\"\";\n";
+        assert!(!has_top_level_check(triple));
+
+        let commented = "// check 1 == 1\nfn check(x: int) -> int { x }\n";
+        assert!(!has_top_level_check(commented));
+
+        let real = "fn f(x: int) -> int { x + 1 }\ncheck f(1) == 2\n";
+        assert!(has_top_level_check(real));
+    }
 }

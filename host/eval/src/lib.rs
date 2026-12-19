@@ -8797,7 +8797,18 @@ let old = Old { n = 0 }
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
         let img = std::fs::read_to_string(dir.join("img.lina")).unwrap();
         let src = format!(
-            "{img}\nstruct Fig {{ n: int }}\nimpl Draw for Fig {{\n    fn draw(self) -> [Img] {{\n        [pose(60.0px, 60.0px,\n            [Img::Poke {{ on = \"k\", at = (0.0px, 0.0px),\n                children = [rect(-10.0px, -10.0px, 20.0px, 20.0px, \"#ffffff\")] }}],\n            spin = 0.5)]\n    }}\n}}\nlet fig = Fig {{ n = 1 }}\n"
+            "{img}
+struct Fig {{ n: int }}
+impl Draw for Fig {{
+    fn draw(self) -> [Img] {{
+        [pose(60.0px, 60.0px,
+            [Img::Poke {{ on = \"k\", at = (0.0px, 0.0px),
+                children = [rect(-10.0px, -10.0px, 20.0px, 20.0px, \"#ffffff\")] }}],
+            spin = 0.5)]
+    }}
+}}
+let fig = Fig {{ n = 1 }}
+"
         );
         let out = live_page(&src, true, None).unwrap_or_else(|e| panic!("{e:?}"));
         let prims = &out
@@ -9163,7 +9174,16 @@ let c = Canvas { x = 500.0 }
     fn write_back_keeps_units() {
         let page = |lit: &str| {
             format!(
-                "struct V {{ x: px, y: px }}\nstruct P {{ at: V, trail: [px], r: float, n: int }}\nimpl Draw for P {{\n    fn draw(self) -> [Img] {{ [Img::Poke {{ on = \"p\", at = (0.0px, 0.0px), children = [] }}] }}\n}}\nimpl Respond for P {{\n    fn respond(self, ev: LitEv) -> P {{ P {{ at: V {{ x: self.at.x + 10.5px, y: 3px }}, trail: self.trail + [self.at.x], r: 0.1 + 0.2, n: self.n + 1 }} }}\n}}\nlet p = {lit}\n"
+                r#"struct V {{ x: px, y: px }}
+struct P {{ at: V, trail: [px], r: float, n: int }}
+impl Draw for P {{
+    fn draw(self) -> [Img] {{ [Img::Poke {{ on = "p", at = (0.0px, 0.0px), children = [] }}] }}
+}}
+impl Respond for P {{
+    fn respond(self, ev: LitEv) -> P {{ P {{ at: V {{ x: self.at.x + 10.5px, y: 3px }}, trail: self.trail + [self.at.x], r: 0.1 + 0.2, n: self.n + 1 }} }}
+}}
+let p = {lit}
+"#
             )
         };
         let ev: Vec<(String, ArgVal)> = vec![("on".into(), ArgVal::Str("p".into())), ("kind".into(), ArgVal::Str("down".into()))];
