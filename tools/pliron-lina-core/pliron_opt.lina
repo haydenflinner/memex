@@ -1,0 +1,482 @@
+/// tools/pliron-lina-core/pliron_opt.lina — Real SSA simplification and
+/// constant-folding pass over `IrArena`, driven by our Phase 1 compiled ISLE
+/// rules (`tools/isle-lina/`).
+///
+/// Combines `opts/pliron.isle` (add-constant normalization) and
+/// `opts/arithmetic.isle` identities (`x + 0 -> x`, `x - x -> 0`, `x * 1 -> x`,
+/// `x * 0 -> 0`, `x * 2 -> x << 1`, bitwise/shift/comparison identities),
+/// constant folding, and fixed-point dead-instruction cleanup with an exact
+/// rule-fire trace.
+
+use "../isle-lina/sexp";
+use "../isle-lina/isle";
+use "../isle-lina/isle_trie";
+use "./ir_arena";
+
+pub const PLIRON_OPT_ISLE: str = "
+(decl pure pliron_rules_on () bool)
+(extern constructor pliron_rules_on pliron_rules_on)
+
+(rule addnorm_add_add 14
+  (simplify (iadd (iadd x (iconst k1)) (iconst k2)))
+  (if-let true (pliron_rules_on))
+  (iadd x (iconst (imm64_add $I64 k1 k2))))
+
+(rule mul_zero_r 12
+  (simplify (imul x (iconst 0)))
+  (subsume (iconst 0)))
+
+(rule mul_zero_l 11
+  (simplify (imul (iconst 0) x))
+  (subsume (iconst 0)))
+
+(rule sub_self 11
+  (simplify (isub x x))
+  (subsume (iconst 0)))
+
+(rule xor_self 11
+  (simplify (bxor x x))
+  (subsume (iconst 0)))
+
+(rule icmp_eq_self 11
+  (simplify (eq x x))
+  (subsume (iconst 1)))
+
+(rule mul_one_r 10
+  (simplify (imul x (iconst 1)))
+  (subsume x))
+
+(rule sub_zero 10
+  (simplify (isub x (iconst 0)))
+  (subsume x))
+
+(rule and_zero_r 10
+  (simplify (band x (iconst 0)))
+  (subsume (iconst 0)))
+
+(rule or_zero_r 10
+  (simplify (bor x (iconst 0)))
+  (subsume x))
+
+(rule xor_zero_r 10
+  (simplify (bxor x (iconst 0)))
+  (subsume x))
+
+(rule shl_zero 10
+  (simplify (ishl x (iconst 0)))
+  (subsume x))
+
+(rule ushr_zero 10
+  (simplify (ushr x (iconst 0)))
+  (subsume x))
+
+(rule add_zero_r 9
+  (simplify (iadd x (iconst 0)))
+  (subsume x))
+
+(rule mul_one_l 9
+  (simplify (imul (iconst 1) x))
+  (subsume x))
+
+(rule and_self 9
+  (simplify (band x x))
+  (subsume x))
+
+(rule or_self 9
+  (simplify (bor x x))
+  (subsume x))
+
+(rule add_zero_l 8
+  (simplify (iadd (iconst 0) x))
+  (subsume x))
+
+(rule mul_two_r 8
+  (simplify (imul x (iconst 2)))
+  (ishl x (iconst 1)))
+
+(rule mul_two_l 7
+  (simplify (imul (iconst 2) x))
+  (ishl x (iconst 1)))
+";
+
+pub struct OptTraceEntry {
+    fn_name: str,
+    inst_idx: int,
+    rule_name: str,
+    before_term: str,
+    after_term: str,
+}
+
+pub struct OptReport {
+    arena: IrArena,
+    rules_fired: [OptTraceEntry],
+    dead_removed: int,
+    consts_folded: int,
+    isle_rules_compiled: int,
+    isle_ok: bool,
+}
+
+fn resolve_alias(alias: [int], v: int) -> int @scans {
+    let cur = v;
+    let guard = 0;
+    while cur >= 0 && cur < alias.len() && alias[cur] != cur && guard < 64 {
+        cur = alias[cur];
+        guard = guard + 1;
+    }
+    cur
+}
+
+fn const_val_of(a: IrArena, v: int) -> (bool, int) {
+    if v < 0 || v >= a.val_def_inst.len() { return (false, 0); }
+    let di = a.val_def_inst[v];
+    if di < 0 || a.inst_dead[di] { return (false, 0); }
+    match a.inst_op[di] {
+        OpKind::ConstI64 => (true, a.inst_imm[di]),
+        _ => (false, 0),
+    }
+}
+
+fn val_to_sexp(a: IrArena, v: int, depth: int) -> str @scans {
+    let cv = const_val_of(a, v);
+    if cv.0 {
+        return f"(iconst {cv.1})";
+    }
+    if depth > 0 && v >= 0 && v < a.val_def_inst.len() {
+        let di = a.val_def_inst[v];
+        if di >= 0 && !a.inst_dead[di] {
+            match a.inst_op[di] {
+                OpKind::AddI64 => {
+                    if const_val_of(a, a.inst_arg1[di]).0 {
+                        let ls = val_to_sexp(a, a.inst_arg0[di], depth - 1);
+                        let rs = val_to_sexp(a, a.inst_arg1[di], depth - 1);
+                        return f"(iadd {ls} {rs})";
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    f"v{v}"
+}
+
+fn inst_to_simplify_term(a: IrArena, ii: int) -> str {
+    let op = a.inst_op[ii];
+    let name = op_name(op);
+    match op {
+        OpKind::AddI64 => {
+            let ls = val_to_sexp(a, a.inst_arg0[ii], 1);
+            let rs = val_to_sexp(a, a.inst_arg1[ii], 1);
+            f"(simplify ({name} {ls} {rs}))"
+        },
+        OpKind::SubI64 | OpKind::MulI64 | OpKind::AndI64 | OpKind::OrI64
+        | OpKind::XorI64 | OpKind::ShlI64 | OpKind::UshrI64
+        | OpKind::IcmpEq | OpKind::IcmpLt | OpKind::IcmpUlt => {
+            let ls = val_to_sexp(a, a.inst_arg0[ii], 0);
+            let rs = val_to_sexp(a, a.inst_arg1[ii], 0);
+            f"(simplify ({name} {ls} {rs}))"
+        },
+        _ => "",
+    }
+}
+
+fn parse_int_token(s: str) -> (bool, int) {
+    let bs = s.bytes();
+    if bs.len() == 0 { return (false, 0); }
+    let i = 0;
+    let neg = false;
+    if bs[0] == 45 {
+        if bs.len() == 1 { return (false, 0); }
+        neg = true;
+        i = 1;
+    }
+    let acc = 0;
+    while i < bs.len() {
+        let b = bs[i];
+        if b < 48 || b > 57 { return (false, 0); }
+        acc = acc * 10 + (b - 48);
+        i = i + 1;
+    }
+    (true, if neg { -acc } else { acc })
+}
+
+fn parse_val_ref(s: str) -> (bool, int) {
+    if !s.starts_with("v") { return (false, -1); }
+    let rest = s.strip_prefix("v") ?? "";
+    parse_int_token(rest)
+}
+
+/// Insert a fresh `ConstI64(imm)` into `block_insts[bi]` immediately before `before_ii`.
+fn insert_const_before(a: inout IrArena, bi: int, before_ii: int, imm: int) -> int {
+    let new_ii = a.inst_op.len();
+    let new_vi = a.val_ty.len();
+    a.val_ty.push(TY_I64);
+    a.val_def_inst.push(new_ii);
+    a.val_def_block.push(bi);
+    a.val_name.push(f"opt_k{imm}");
+    a.val_use_count.push(0);
+    a.val_uses.push([]);
+
+    a.inst_op.push(OpKind::ConstI64);
+    a.inst_result.push(new_vi);
+    a.inst_imm.push(imm);
+    a.inst_arg0.push(-1);
+    a.inst_arg1.push(-1);
+    a.inst_arg2.push(-1);
+    a.inst_extra_args.push([]);
+    a.inst_else_args.push([]);
+    a.inst_target0.push(-1);
+    a.inst_target1.push(-1);
+    a.inst_callee.push("");
+    a.inst_block.push(bi);
+    a.inst_dead.push(false);
+
+    let old_list = a.block_insts[bi];
+    let new_list: [int] = [];
+    let inserted = false;
+    for x in old_list {
+        if !inserted && x == before_ii {
+            new_list.push(new_ii);
+            inserted = true;
+        }
+        new_list.push(x);
+    }
+    if !inserted { new_list.push(new_ii); }
+    a.block_insts[bi] = new_list;
+    new_vi
+}
+
+fn rewrite_operands_with_alias(a: inout IrArena, fi: int, alias: [int]) @scans {
+    for bi in a.fn_blocks[fi] {
+        for ii in a.block_insts[bi] {
+            if a.inst_dead[ii] { continue; }
+            if a.inst_arg0[ii] >= 0 { a.inst_arg0[ii] = resolve_alias(alias, a.inst_arg0[ii]); }
+            if a.inst_arg1[ii] >= 0 { a.inst_arg1[ii] = resolve_alias(alias, a.inst_arg1[ii]); }
+            if a.inst_arg2[ii] >= 0 { a.inst_arg2[ii] = resolve_alias(alias, a.inst_arg2[ii]); }
+            let ex = a.inst_extra_args[ii];
+            if ex.len() > 0 {
+                let nex: [int] = [];
+                for v in ex { nex.push(resolve_alias(alias, v)); }
+                a.inst_extra_args[ii] = nex;
+            }
+            let el = a.inst_else_args[ii];
+            if el.len() > 0 {
+                let nel: [int] = [];
+                for v in el { nel.push(resolve_alias(alias, v)); }
+                a.inst_else_args[ii] = nel;
+            }
+        }
+    }
+}
+
+/// Apply one parsed ISLE rewrite RHS string to instruction `ii` in block `bi`.
+fn apply_isle_output(
+    a: inout IrArena,
+    bi: int,
+    ii: int,
+    output: str,
+    alias: inout [int],
+) -> bool @scans {
+    let res = a.inst_result[ii];
+    if res < 0 { return false; }
+
+    // Case 1: direct value forwarding `v<N>`
+    let vr = parse_val_ref(output);
+    if vr.0 {
+        alias[res] = resolve_alias(alias, vr.1);
+        a.inst_dead[ii] = true;
+        return true;
+    }
+
+    let parsed = parse_sexp(output);
+    if !parsed.ok || parsed.doc.roots.len() != 1 { return false; }
+    let root = parsed.doc.nodes[parsed.doc.roots[0]];
+    match root.kind {
+        SexpKind::List => {
+            if root.children.len() < 2 { return false; }
+            let head = parsed.doc.nodes[root.children[0]].text;
+            // Case 2: `(iconst <K>)`
+            if head == "iconst" && root.children.len() == 2 {
+                let kv = parse_int_token(parsed.doc.nodes[root.children[1]].text);
+                if !kv.0 { return false; }
+                a.inst_op[ii] = OpKind::ConstI64;
+                a.inst_imm[ii] = kv.1;
+                a.inst_arg0[ii] = -1;
+                a.inst_arg1[ii] = -1;
+                return true;
+            }
+            // Case 3: `(ishl v<N> (iconst <K>))` or `(iadd v<N> (iconst <K>))`
+            if (head == "ishl" || head == "iadd") && root.children.len() == 3 {
+                let arg_x = parse_val_ref(parsed.doc.nodes[root.children[1]].text);
+                let rhs_node = parsed.doc.nodes[root.children[2]];
+                if !arg_x.0 { return false; }
+                match rhs_node.kind {
+                    SexpKind::List => {
+                        if rhs_node.children.len() != 2 { return false; }
+                        let rh = parsed.doc.nodes[rhs_node.children[0]].text;
+                        if rh != "iconst" { return false; }
+                        let kv = parse_int_token(parsed.doc.nodes[rhs_node.children[1]].text);
+                        if !kv.0 { return false; }
+                        let k_vid = insert_const_before(&a, bi, ii, kv.1);
+                        while alias.len() < a.val_ty.len() { alias.push(alias.len()); }
+                        a.inst_op[ii] = if head == "ishl" { OpKind::ShlI64 } else { OpKind::AddI64 };
+                        a.inst_arg0[ii] = resolve_alias(alias, arg_x.1);
+                        a.inst_arg1[ii] = k_vid;
+                        a.inst_imm[ii] = 0;
+                        return true;
+                    },
+                    _ => { return false; },
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Optimize every function in `arena` using our compiled Phase 1 ISLE ruleset,
+/// constant folding, and fixed-point dead-instruction elimination.
+// r[impl pliron.lina.opt-pass]
+pub fn optimize_arena(input: IrArena, pliron_rules_on: bool) -> OptReport {
+    let flags = [FlagEntry { name = "pliron_rules_on", enabled = pliron_rules_on }];
+    let compiled = compile_isle(PLIRON_OPT_ISLE, "sexp", flags, false);
+    let a = clone_arena(input);
+    let rules_fired: [OptTraceEntry] = [];
+    let consts_folded = 0;
+    let dead_removed = 0;
+
+    if !compiled.ok {
+        return OptReport {
+            arena = a,
+            rules_fired,
+            dead_removed = 0,
+            consts_folded = 0,
+            isle_rules_compiled = 0,
+            isle_ok = false,
+        };
+    }
+
+    let alias: [int] = [];
+    for v in 0..a.val_ty.len() { alias.push(v); }
+
+    let nf = a.fn_name.len();
+    for fi in 0..nf {
+        let fname = a.fn_name[fi];
+        let pass = 0;
+        let changed = true;
+        while changed && pass < 8 {
+            changed = false;
+            pass = pass + 1;
+            rewrite_operands_with_alias(&a, fi, alias);
+
+            let blocks = a.fn_blocks[fi];
+            for bi in blocks {
+                let insts = a.block_insts[bi];
+                for ii in insts {
+                    if a.inst_dead[ii] { continue; }
+                    let op = a.inst_op[ii];
+                    if !is_pure_op(op) { continue; }
+                    match op {
+                        OpKind::ConstI64 => { continue; },
+                        _ => {},
+                    }
+
+                    // 1. Constant folding when all operands are constant.
+                    match op {
+                        OpKind::Select => {
+                            let c0 = const_val_of(a, a.inst_arg0[ii]);
+                            if c0.0 {
+                                let chosen = if c0.1 != 0 { a.inst_arg1[ii] } else { a.inst_arg2[ii] };
+                                let res = a.inst_result[ii];
+                                alias[res] = resolve_alias(alias, chosen);
+                                a.inst_dead[ii] = true;
+                                consts_folded = consts_folded + 1;
+                                rules_fired.push(OptTraceEntry {
+                                    fn_name = fname,
+                                    inst_idx = ii,
+                                    rule_name = "const_fold:select",
+                                    before_term = f"(select (iconst {c0.1}) v{a.inst_arg1[ii]} v{a.inst_arg2[ii]})",
+                                    after_term = f"v{chosen}",
+                                });
+                                changed = true;
+                                continue;
+                            }
+                        },
+                        _ => {
+                            let c0 = const_val_of(a, a.inst_arg0[ii]);
+                            let c1 = const_val_of(a, a.inst_arg1[ii]);
+                            if c0.0 && c1.0 {
+                                let folded = eval_binop_i64(op, c0.1, c1.1);
+                                let before = f"({op_name(op)} (iconst {c0.1}) (iconst {c1.1}))";
+                                a.inst_op[ii] = OpKind::ConstI64;
+                                a.inst_imm[ii] = folded;
+                                a.inst_arg0[ii] = -1;
+                                a.inst_arg1[ii] = -1;
+                                consts_folded = consts_folded + 1;
+                                rules_fired.push(OptTraceEntry {
+                                    fn_name = fname,
+                                    inst_idx = ii,
+                                    rule_name = f"const_fold:{op_name(op)}",
+                                    before_term = before,
+                                    after_term = f"(iconst {folded})",
+                                });
+                                changed = true;
+                                continue;
+                            }
+                        },
+                    }
+
+                    // 2. Compiled Phase 1 ISLE rule rewrite.
+                    let term = inst_to_simplify_term(a, ii);
+                    if term == "" { continue; }
+                    let tr = eval_trie(compiled.isle_mod, compiled.trie, term, flags);
+                    if tr.matched {
+                        if apply_isle_output(&a, bi, ii, tr.output, &alias) {
+                            rules_fired.push(OptTraceEntry {
+                                fn_name = fname,
+                                inst_idx = ii,
+                                rule_name = tr.rule_name,
+                                before_term = term,
+                                after_term = tr.output,
+                            });
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            rewrite_operands_with_alias(&a, fi, alias);
+        }
+    }
+
+    // 3. Fixed-point dead-instruction cleanup using exact def-use edges.
+    let dce_changed = true;
+    while dce_changed {
+        dce_changed = false;
+        rebuild_def_use(&a);
+        let ni = a.inst_op.len();
+        for ii in 0..ni {
+            if a.inst_dead[ii] { continue; }
+            if !is_pure_op(a.inst_op[ii]) { continue; }
+            let rv = a.inst_result[ii];
+            if rv >= 0 && a.val_use_count[rv] == 0 {
+                a.inst_dead[ii] = true;
+                dead_removed = dead_removed + 1;
+                dce_changed = true;
+            }
+        }
+    }
+    rebuild_def_use(&a);
+
+    let compiled_count = 0;
+    for d in compiled.trie.decls {
+        compiled_count = compiled_count + d.rule_count;
+    }
+
+    OptReport {
+        arena = a,
+        rules_fired,
+        dead_removed,
+        consts_folded,
+        isle_rules_compiled = compiled_count,
+        isle_ok = true,
+    }
+}
