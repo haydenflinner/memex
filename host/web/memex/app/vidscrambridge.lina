@@ -1,0 +1,1048 @@
+/// Lazy browser bridge for `parts/vidscram` (`vidscramdesk` face).
+///
+/// Loaded strictly on demand via `js_import("./vidscrambridge")` from
+/// `app/rendertree.lina` when a `vidscramdesk` card mounts (0 KiB eager growth;
+/// `bundlemanifest.lina` untouched).
+///
+/// Responsibilities:
+///   1. Real file drop and hidden `<input type="file" accept="video/*,audio/*">`
+///      ingestion into `<video>` (for video/*) or `<audio>` (for audio/*).
+///   2. WebAudio `AudioContext.decodeAudioData` PCM decoding -> mono 32 kHz
+///      window extraction -> `VSPCM1` wire dispatch into pure-Lina `vidscram-kit`.
+///   3. Real in-browser RIFF/WAVE test clip & query audio synthesis via standard
+///      Web APIs (`Uint8Array` + `Blob` + `URL.createObjectURL` + `decodeAudioData`).
+///   4. Live mic query via `navigator.mediaDevices.getUserMedia({ audio: true })`
+///      failing closed cleanly (`DENIED` / `UNAVAILABLE`) with zero console errors.
+///   5. Interactive `<svg>` 24-Bark specific loudness chart and slice timeline
+///      built with `document.createElementNS` (zero `innerHTML`, zero raw JS).
+///   6. Real slice seek/playback preview and match-sequence playback on the
+///      mounted `<video>` / `<audio>` element, plus Loro CRDT flush for reload.
+
+// r[impl media.vidscram.sampler-page]
+const app: JsAny @ts(import, "./state/app.svelte") = null;
+
+fn swallowLog(_p0: str, _p1: Json) -> () @ts(import, "../once.ts") {}
+
+fn sendMessage(_p0: str, _p1: str, _p2?: JsAny) -> Promise<JsAny?> @ts(import, "./messages") { null }
+
+fn faceLocalOf(_cardId: str) -> JsAny @ts(import, "./rendertree") { null }
+
+const VS_SVG_NS @ts(private) = "http://www.w3.org/2000/svg";
+const VS_SHARED_PROP_KEY: str = "vidscram.shared.v1";
+const VS_TARGET_SR: float = 32000.0;
+const VS_FFT_SIZE: float = 256.0;
+
+// Viewer-local runtime handles keyed by card id (never enters Loro CRDT).
+const vsRuntime @ts(private) = js_new_typed("Map", "string, any");
+
+fn vsSvgEl(tag: str) -> JsAny @ts(private) {
+    return document.createElementNS(VS_SVG_NS, tag);
+}
+
+fn vsClamp(x: float, lo: float, hi: float) -> float @ts(private) {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+fn vsSafeName(raw: str) -> str @ts(private) {
+    let cleaned = raw.trim().split("|").join("-").split(";").join("-").split(":").join("-");
+    if (cleaned == "") {
+        return "Media Clip";
+    }
+    return cleaned;
+}
+
+// ---------------------------------------------------------------- Tree & Card State Helpers
+
+fn vsFindTreeNodeByCls(node: JsAny, clsNeedle: str) -> JsAny? @ts(private) {
+    if (not node) {
+        return null;
+    }
+    let c = str_of(js_at(node, "cls") ?? "");
+    if (c.contains(clsNeedle)) {
+        return node;
+    }
+    let kids = (js_at(node, "kids") ?? []);
+    for k in kids {
+        let hit = vsFindTreeNodeByCls(k, clsNeedle);
+        if (hit != null) {
+            return hit;
+        }
+    }
+    return null;
+}
+
+fn vsFindTreeNodeByAction(node: JsAny, addr: str) -> JsAny? @ts(private) {
+    if (not node or addr == "") {
+        return null;
+    }
+    let act = str_of(js_at(node, "action") ?? "");
+    let fld = str_of(js_at(node, "field") ?? "");
+    if (act == addr or fld == addr) {
+        return node;
+    }
+    let kids = (js_at(node, "kids") ?? []);
+    for k in kids {
+        let hit = vsFindTreeNodeByAction(k, addr);
+        if (hit != null) {
+            return hit;
+        }
+    }
+    return null;
+}
+
+async fn vsActionCls(cardId: str, address: str) -> str @ts(private) {
+    let cmdsMod = (await js_import("./state/cmds.svelte"));
+    let trees = js_at(cmdsMod.cmds, "kindTrees");
+    if (not trees) {
+        return "";
+    }
+    let hit = vsFindTreeNodeByAction(js_at(trees, cardId), address);
+    if (hit == null) {
+        return "";
+    }
+    return str_of(js_at(hit, "cls") ?? "");
+}
+
+async fn vsBridgeField(cardId: str, clsNeedle: str) -> str @ts(private) {
+    let cmdsMod = (await js_import("./state/cmds.svelte"));
+    let trees = js_at(cmdsMod.cmds, "kindTrees");
+    if (not trees) {
+        return "";
+    }
+    let tree = js_at(trees, cardId);
+    let hit = vsFindTreeNodeByCls(tree, clsNeedle);
+    if (hit == null) {
+        return "";
+    }
+    return str_of(js_at(hit, "field") ?? js_at(hit, "action") ?? "");
+}
+
+async fn vsDispatchInput(cardId: str, clsNeedle: str, value: str) -> () @ts(private) {
+    let field = (await vsBridgeField(cardId, clsNeedle));
+    if (field == "") {
+        return;
+    }
+    let _ = (await sendMessage(field, cardId, { kind: "input", value: value }).catch(|e: JsAny| {
+        swallowLog("vidscram:dispatch", e);
+        return null;
+    }));
+}
+
+fn vsLiveCard(card: JsAny) -> JsAny @ts(private) {
+    if (not app or not app.doc) {
+        return card;
+    }
+    let cid = str_of(js_at(card, "id") ?? "");
+    let cards = app.doc.cards();
+    if (not json_is_arr(cards)) {
+        return card;
+    }
+    let found = cards.find(|c: JsAny| (str_of(js_at(c, "id") ?? "") == cid));
+    return (found ?? card);
+}
+
+fn vsReadModel(card: JsAny) -> JsAny @ts(private) {
+    let live = vsLiveCard(card);
+    let props = js_at(live, "props") ?? dict::new();
+    let cid = str_of(js_at(live, "id") ?? "");
+    let sharedObj: JsAny = null;
+    let localObj: JsAny = null;
+
+    let savedUi = str_of(js_at(props, "ui.VidscramDesk") ?? "");
+    if (savedUi != "") {
+        ({
+            let parsed = json_parse(savedUi);
+            let model = if (json_is_arr(parsed)) { js_at(parsed, 1) } else { parsed };
+            if (model) {
+                sharedObj = js_at(model, "shared") ?? null;
+                localObj = js_at(model, "local") ?? null;
+            }
+        }) absolve |_err| {
+            sharedObj = null;
+        }
+    }
+
+    let rawLocal = js_at(faceLocalOf(cid), "ui.VidscramDesk");
+    if (rawLocal) {
+        ({
+            let parsedLoc = json_parse(str_of(rawLocal));
+            let loc = if (json_is_arr(parsedLoc)) { js_at(parsedLoc, 1) } else { parsedLoc };
+            if (loc) {
+                localObj = loc;
+            }
+        }) absolve |_err| {
+            // Keep existing local object if parse fails.
+        }
+    }
+
+    return { shared: sharedObj, local: localObj };
+}
+
+fn vsFlushShared(card: JsAny, sharedObj: JsAny) -> () @ts(private) {
+    if (not app or not app.doc or not sharedObj) {
+        return;
+    }
+    let cid = str_of(js_at(card, "id") ?? "");
+    if (cid == "") {
+        return;
+    }
+    let raw = json_stringify(sharedObj);
+    if (not raw.contains("memex.vidscram.shared.v1")) {
+        return;
+    }
+    app.doc.setCardProp(cid, VS_SHARED_PROP_KEY, raw);
+    app.doc.dirty();
+    if (app.doc.flush) {
+        app.doc.flush();
+    }
+}
+
+// ---------------------------------------------------------------- Real RIFF/WAVE Synthesis (Web APIs)
+
+fn vsWriteU16(u8: JsAny, off: float, val: float) -> () @ts(private) {
+    let v = Math.floor(val);
+    u8[off] = v % 256;
+    u8[off + 1] = Math.floor(v / 256) % 256;
+}
+
+fn vsWriteU32(u8: JsAny, off: float, val: float) -> () @ts(private) {
+    let v = Math.floor(val);
+    u8[off] = v % 256;
+    u8[off + 1] = Math.floor(v / 256) % 256;
+    u8[off + 2] = Math.floor(v / 65536) % 256;
+    u8[off + 3] = Math.floor(v / 16777216) % 256;
+}
+
+fn vsWrite4(u8: JsAny, off: float, b0: float, b1: float, b2: float, b3: float) -> () @ts(private) {
+    u8[off] = b0;
+    u8[off + 1] = b1;
+    u8[off + 2] = b2;
+    u8[off + 3] = b3;
+}
+
+/// Encodes mono float samples `[-1..1]` into a real binary RIFF/WAVE 16-bit PCM Blob.
+fn vsBuildWavBlob(samples: [float], sampleRate: float) -> JsAny @ts(private) {
+    let count = samples.len();
+    let dataBytes = count * 2;
+    let totalBytes = 44 + dataBytes;
+    let u8 = Uint8Array::new(totalBytes);
+
+    vsWrite4(u8, 0, 82, 73, 70, 70);   // "RIFF"
+    vsWriteU32(u8, 4, totalBytes - 8);
+    vsWrite4(u8, 8, 87, 65, 86, 69);   // "WAVE"
+    vsWrite4(u8, 12, 102, 109, 116, 32); // "fmt "
+    vsWriteU32(u8, 16, 16);
+    vsWriteU16(u8, 20, 1);
+    vsWriteU16(u8, 22, 1);
+    vsWriteU32(u8, 24, sampleRate);
+    vsWriteU32(u8, 28, sampleRate * 2);
+    vsWriteU16(u8, 32, 2);
+    vsWriteU16(u8, 34, 16);
+    vsWrite4(u8, 36, 100, 97, 116, 97); // "data"
+    vsWriteU32(u8, 40, dataBytes);
+
+    let i = 0;
+    while (i < count) {
+        let s = vsClamp(samples[i], -1.0, 1.0);
+        let pcm = Math.round(s * 32767.0);
+        let u16 = if (pcm < 0) { pcm + 65536 } else { pcm };
+        vsWriteU16(u8, 44 + i * 2, u16);
+        i = i + 1;
+    }
+    return Blob::new([js_as(u8.buffer, "ArrayBuffer")], { type: "audio/wav" });
+}
+
+/// Generates a real 1.6s 32 kHz 4-section WAV clip (bass tone -> bright chirp ->
+/// percussive burst -> mid harmonic bell) for real WebAudio decode & indexing.
+fn vsSynthesizeTestClipBlob() -> JsAny @ts(private) {
+    let sr = VS_TARGET_SR;
+    let sec = 12800; // 0.40s per section -> 1.60s total
+    let total = sec * 4;
+    let out: [float] = [];
+    let tau = 6.283185307179586;
+    let seed = 4242;
+    let i = 0;
+    while (i < total) {
+        let local = i % sec;
+        let t = local / sr;
+        let part = Math.floor(i / sec);
+        let sample = 0.0;
+        if (part == 0) {
+            // Warm bass tone (220 Hz + 440 Hz)
+            let env = Math.min(1.0, t * 40.0) * Math.min(1.0, (0.40 - t) * 25.0);
+            sample = env * (0.65 * Math.sin(tau * 220.0 * t) + 0.25 * Math.sin(tau * 440.0 * t));
+        } else if (part == 1) {
+            // Bright ascending chirp (2200 Hz -> 6200 Hz)
+            let phase = tau * (2200.0 * t + 0.5 * (4000.0 / 0.40) * t * t);
+            let env = Math.min(1.0, t * 40.0) * Math.min(1.0, (0.40 - t) * 25.0);
+            sample = env * 0.72 * Math.sin(phase);
+        } else if (part == 2) {
+            // Percussive transient hits at t=0.00s and t=0.20s
+            seed = (seed * 1103515245 + 12345) % 2147483647;
+            let noise = ((seed % 2000) / 1000.0) - 1.0;
+            let hitT = if (t < 0.20) { t } else { t - 0.20 };
+            let env = Math.exp(-36.0 * hitT);
+            let body = Math.sin(tau * 135.0 * hitT) * Math.exp(-24.0 * hitT);
+            sample = 0.85 * (0.65 * noise * env + 0.35 * body);
+        } else {
+            // Mid-band harmonic bell chord (1000 Hz + 1500 Hz)
+            let env = Math.min(1.0, t * 40.0) * Math.exp(-2.8 * t);
+            sample = env * (0.55 * Math.sin(tau * 1000.0 * t) + 0.30 * Math.sin(tau * 1500.0 * t));
+        }
+        out.push(sample);
+        i = i + 1;
+    }
+    return vsBuildWavBlob(out, sr);
+}
+
+/// Generates a real 0.80s 32 kHz 2-phrase WAV query blob (220 Hz bass + 3600 Hz chime).
+fn vsSynthesizeQueryClipBlob() -> JsAny @ts(private) {
+    let sr = VS_TARGET_SR;
+    let sec = 12800; // 0.40s each -> 0.80s total
+    let total = sec * 2;
+    let out: [float] = [];
+    let tau = 6.283185307179586;
+    let i = 0;
+    while (i < total) {
+        let local = i % sec;
+        let t = local / sr;
+        let part = Math.floor(i / sec);
+        let env = Math.min(1.0, t * 40.0) * Math.min(1.0, (0.40 - t) * 25.0);
+        let sample = if (part == 0) {
+            env * 0.75 * Math.sin(tau * 220.0 * t)
+        } else {
+            env * 0.72 * Math.sin(tau * 3600.0 * t)
+        };
+        out.push(sample);
+        i = i + 1;
+    }
+    return vsBuildWavBlob(out, sr);
+}
+
+// ---------------------------------------------------------------- Real WebAudio decodeAudioData -> VSPCM1
+
+/// Decodes any browser-supported video/audio Blob via real `AudioContext.decodeAudioData`
+/// and extracts compact 32 kHz 256-sample PCM analysis windows into `VSPCM1` wire format.
+async fn vsDecodeBlobToPcmWire(blob: JsAny, name: str, mime: str) -> str @ts(private) {
+    let arrayBuf = (await blob.arrayBuffer());
+    let oacCtor = if (js_typeof(globalThis) != "undefined") { js_at(globalThis, "OfflineAudioContext") } else { null };
+    let audioCtx: JsAny = if (oacCtor) {
+        js_new(oacCtor, 1, 1, VS_TARGET_SR)
+    } else {
+        AudioContext::new()
+    };
+    let decoded: JsAny = null;
+    ({
+        decoded = (await audioCtx.decodeAudioData(arrayBuf.slice(0)));
+    }) absolve |err| {
+        if (audioCtx.close) {
+            let _ = audioCtx.close().catch(|| null);
+        }
+        raise error_new("decodeAudioData failed: " + str_of(err));
+    }
+    if (audioCtx.close) {
+        let _ = audioCtx.close().catch(|| null);
+    }
+
+    let origSr = num_of(js_at(decoded, "sampleRate") ?? 44100.0);
+    let origLen = num_of(js_at(decoded, "length") ?? 0.0);
+    let numCh = num_of(js_at(decoded, "numberOfChannels") ?? 1.0);
+    let durS = num_of(js_at(decoded, "duration") ?? (origLen / Math.max(origSr, 1.0)));
+
+    if (origLen < 64) {
+        raise error_new("decoded audio buffer too short");
+    }
+
+    // Mix down to mono Float32Array.
+    let ch0 = decoded.getChannelData(0);
+    let mono: [float] = [];
+    let ch1 = if (numCh > 1) { decoded.getChannelData(1) } else { null };
+
+    // Resample to target 32 kHz so all 24 Bark bands (20..15500 Hz) resolve cleanly.
+    let maxDurS = Math.min(durS, 12.0);
+    let targetLen = Math.max(Math.floor(maxDurS * VS_TARGET_SR), VS_FFT_SIZE);
+    let ratio = origSr / VS_TARGET_SR;
+    let i = 0;
+    while (i < targetLen) {
+        let srcPos = i * ratio;
+        let idx = Math.min(Math.floor(srcPos), origLen - 1);
+        let v = num_of(js_at(ch0, idx) ?? 0.0);
+        if (ch1 != null) {
+            v = 0.5 * (v + num_of(js_at(ch1, idx) ?? 0.0));
+        }
+        mono.push(v);
+        i = i + 1;
+    }
+
+    let frameCount = Math.round(vsClamp(maxDurS * 16.0, 8.0, 26.0));
+    let usable = Math.max(mono.len() - VS_FFT_SIZE, 1);
+    let step = if (frameCount > 1) { usable / (frameCount - 1) } else { 0.0 };
+
+    let frameChunks: [str] = [];
+    let f = 0;
+    while (f < frameCount) {
+        let startIdx = Math.min(Math.floor(f * step), mono.len() - VS_FFT_SIZE);
+        let tMs = Math.round((startIdx / VS_TARGET_SR) * 1000.0);
+        let toks: [str] = [];
+        let k = 0;
+        while (k < VS_FFT_SIZE) {
+            let sVal = num_of(js_at(mono, startIdx + k) ?? 0.0);
+            let q = Math.round(vsClamp(sVal, -1.0, 1.0) * 1000.0);
+            toks.push(str_of(q));
+            k = k + 1;
+        }
+        frameChunks.push(str_of(tMs) + ":" + toks.join(","));
+        f = f + 1;
+    }
+
+    let durMs = Math.max(Math.round(durS * 1000.0), 80);
+    let cleanName = vsSafeName(name);
+    let cleanMime = if (mime.trim() == "") { "audio/wav" } else { mime.trim() };
+    return "VSPCM1|" + cleanName + "|" + cleanMime + "|" + str_of(durMs) + "|32000|256|" + frameChunks.join(";");
+}
+
+// ---------------------------------------------------------------- Media Player & Slice Playback
+
+fn vsEnsureRuntime(cardId: str) -> JsAny @ts(private) {
+    let existing = vsRuntime.get(cardId);
+    if (existing != null) {
+        return existing;
+    }
+    let rt: JsAny = {
+        cardId: cardId,
+        attachedEl: null,
+        mediaEl: null,
+        objectUrl: "",
+        mediaMime: "",
+        mediaName: "",
+        stopTimer: null,
+        seqTimer: null,
+        fileInput: null,
+    };
+    vsRuntime.set(cardId, rt);
+    return rt;
+}
+
+fn vsStopPlaybackTimers(rt: JsAny) -> () @ts(private) {
+    if (rt.stopTimer != null) {
+        clearTimeout(rt.stopTimer);
+        rt.stopTimer = null;
+    }
+    if (rt.seqTimer != null) {
+        clearTimeout(rt.seqTimer);
+        rt.seqTimer = null;
+    }
+    if (rt.mediaEl != null) {
+        ({
+            rt.mediaEl.pause();
+        }) absolve |_e| {}
+    }
+}
+
+fn vsMountBlobInPlayer(cardId: str, blob: JsAny, name: str, mime: str) -> () @ts(private) {
+    if (js_typeof(document) == "undefined") {
+        return;
+    }
+    let host = document.querySelector(".vs-media-host");
+    if (not host) {
+        return;
+    }
+    let rt = vsEnsureRuntime(cardId);
+    vsStopPlaybackTimers(rt);
+    if (rt.objectUrl != "") {
+        ({
+            URL.revokeObjectURL(rt.objectUrl);
+        }) absolve |_e| {}
+    }
+    let url = URL.createObjectURL(blob);
+    rt.objectUrl = url;
+    rt.mediaMime = mime;
+    rt.mediaName = name;
+
+    let isVideo = mime.to_lower().starts_with("video/");
+    let el = document.createElement(if (isVideo) { "video" } else { "audio" });
+    el.setAttribute("controls", "true");
+    el.setAttribute("preload", "auto");
+    el.setAttribute("class", if (isVideo) { "vs-video-el" } else { "vs-audio-el" });
+    el.setAttribute("aria-label", "Vidscram media player: " + name);
+    if (isVideo) {
+        el.setAttribute("playsinline", "true");
+    }
+    el.src = url;
+    rt.mediaEl = el;
+
+    host.replaceChildren();
+    let wrap = document.createElement("div");
+    wrap.setAttribute("class", "vs-player-wrap");
+    let cap = document.createElement("div");
+    cap.setAttribute("class", "vs-player-cap");
+    cap.textContent = name + " · " + mime;
+    wrap.appendChild(cap);
+    wrap.appendChild(el);
+    host.appendChild(wrap);
+}
+
+fn vsRemountExistingPlayerIfNeeded(cardId: str) -> () @ts(private) {
+    if (js_typeof(document) == "undefined") {
+        return;
+    }
+    let rt = vsRuntime.get(cardId);
+    if (not rt or not rt.mediaEl or rt.objectUrl == "") {
+        return;
+    }
+    let host = document.querySelector(".vs-media-host");
+    if (not host) {
+        return;
+    }
+    if (host.querySelector(".vs-player-wrap") != null) {
+        return;
+    }
+    host.replaceChildren();
+    let wrap = document.createElement("div");
+    wrap.setAttribute("class", "vs-player-wrap");
+    let cap = document.createElement("div");
+    cap.setAttribute("class", "vs-player-cap");
+    cap.textContent = str_of(rt.mediaName ?? "Media") + " · " + str_of(rt.mediaMime ?? "");
+    wrap.appendChild(cap);
+    wrap.appendChild(rt.mediaEl);
+    host.appendChild(wrap);
+}
+
+fn vsSeekAndPlayWindow(cardId: str, startS: float, endS: float, label: str) -> () @ts(private) {
+    let rt = vsEnsureRuntime(cardId);
+    vsStopPlaybackTimers(rt);
+    let durMs = Math.max(Math.round((endS - startS) * 1000.0), 180);
+    if (rt.mediaEl != null) {
+        ({
+            rt.mediaEl.currentTime = Math.max(startS, 0.0);
+            let p = rt.mediaEl.play();
+            if (p and p.catch) {
+                let _ = p.catch(|| null);
+            }
+        }) absolve |_e| {}
+    }
+    let headMs = Math.round(Math.max(startS, 0.0) * 1000.0);
+    let _ = vsDispatchInput(
+        cardId,
+        "vs-bridge-local",
+        "playing=1|head_ms=" + str_of(headMs) + "|status=Previewing " + label,
+    );
+    rt.stopTimer = setTimeout(|| {
+        if (rt.mediaEl != null) {
+            ({
+                rt.mediaEl.pause();
+            }) absolve |_e| {}
+        }
+        rt.stopTimer = null;
+        let _ = vsDispatchInput(cardId, "vs-bridge-local", "playing=0|status=Finished slice preview (" + label + ").");
+    }, durMs);
+}
+
+fn vsPlayMatchSequence(card: JsAny) -> () @ts(private) {
+    let cid = str_of(js_at(card, "id") ?? "");
+    let rt = vsEnsureRuntime(cid);
+    vsStopPlaybackTimers(rt);
+    let model = vsReadModel(card);
+    let shared = js_at(model, "shared");
+    let matches = if (shared and json_is_arr(shared.matches)) { shared.matches } else { [] };
+    if (matches.length == 0) {
+        let _ = vsDispatchInput(cid, "vs-bridge-local", "playing=0|status=No query matches to play yet. Click Query Test Audio or Mic Query first.");
+        return;
+    }
+    let stepNext = |idx: float| {};
+    stepNext = |idx: float| {
+        if (idx >= matches.length) {
+            vsStopPlaybackTimers(rt);
+            let _ = vsDispatchInput(cid, "vs-bridge-local", "playing=0|status=Completed matched sequence playback (" + str_of(matches.length) + " slices).");
+            return;
+        }
+        let m = js_at(matches, idx);
+        let s0 = num_of(js_at(m, "start_s") ?? 0.0);
+        let s1 = num_of(js_at(m, "end_s") ?? (s0 + 0.25));
+        let durMs = Math.max(Math.round((s1 - s0) * 1000.0), 180);
+        if (rt.mediaEl != null) {
+            ({
+                rt.mediaEl.currentTime = Math.max(s0, 0.0);
+                let p = rt.mediaEl.play();
+                if (p and p.catch) {
+                    let _ = p.catch(|| null);
+                }
+            }) absolve |_e| {}
+        }
+        let _ = vsDispatchInput(
+            cid,
+            "vs-bridge-local",
+            "playing=1|head_ms=" + str_of(Math.round(s0 * 1000.0)) + "|status=Playing match " + str_of(idx + 1) + "/" + str_of(matches.length),
+        );
+        rt.seqTimer = setTimeout(|| {
+            stepNext(idx + 1);
+        }, durMs);
+    };
+    stepNext(0);
+}
+
+// ---------------------------------------------------------------- Live Ingest / Query Flows
+
+async fn vsIngestMediaBlob(card: JsAny, blob: JsAny, name: str, mime: str) -> () @ts(private) {
+    let cid = str_of(js_at(card, "id") ?? "");
+    vsMountBlobInPlayer(cid, blob, name, mime);
+    let _ = (await vsDispatchInput(cid, "vs-bridge-local", "busy=1|ready=1|media=Decoding " + vsSafeName(name) + " via WebAudio..."));
+    let wire = "";
+    let errMsg = "";
+    ({
+        wire = (await vsDecodeBlobToPcmWire(blob, name, mime));
+    }) absolve |err| {
+        errMsg = str_of(err);
+    }
+    if (errMsg != "" or wire == "") {
+        let _ = (await vsDispatchInput(cid, "vs-bridge-local", "busy=0|status=Audio decode failed: " + errMsg));
+        return;
+    }
+    (await vsDispatchInput(cid, "vs-bridge-ingest", wire));
+    (await syncVidscramHost(card, false));
+}
+
+async fn vsQueryMediaBlob(card: JsAny, blob: JsAny, name: str, mime: str) -> () @ts(private) {
+    let cid = str_of(js_at(card, "id") ?? "");
+    let _ = (await vsDispatchInput(cid, "vs-bridge-local", "busy=1|status=Decoding query audio via WebAudio..."));
+    let wire = "";
+    let errMsg = "";
+    ({
+        wire = (await vsDecodeBlobToPcmWire(blob, name, mime));
+    }) absolve |err| {
+        errMsg = str_of(err);
+    }
+    if (errMsg != "" or wire == "") {
+        let _ = (await vsDispatchInput(cid, "vs-bridge-local", "busy=0|status=Query decode failed: " + errMsg));
+        return;
+    }
+    (await vsDispatchInput(cid, "vs-bridge-query", wire));
+    (await syncVidscramHost(card, false));
+}
+
+async fn vsRunMicQuery(card: JsAny) -> () @ts(private) {
+    let cid = str_of(js_at(card, "id") ?? "");
+    let nav: JsAny = if (js_typeof(navigator) != "undefined") { navigator } else { null };
+    let md = if (nav) { js_at(nav, "mediaDevices") } else { null };
+    if (not md or not md.getUserMedia or js_typeof(MediaRecorder) == "undefined") {
+        let _ = (await vsDispatchInput(
+            cid,
+            "vs-bridge-local",
+            "mic=UNAVAILABLE|busy=0|status=Microphone unavailable in this browser; use Query Test Audio or drop an audio file.",
+        ));
+        return;
+    }
+    let stream: JsAny = null;
+    let errText = "";
+    ({
+        stream = (await md.getUserMedia({ audio: true }));
+    }) absolve |err| {
+        errText = str_of(err);
+    }
+    if (not stream) {
+        let code = if (errText.to_lower().contains("denied") or errText.to_lower().contains("notallowed")) { "DENIED" } else { "UNAVAILABLE" };
+        let _ = (await vsDispatchInput(
+            cid,
+            "vs-bridge-local",
+            "mic=" + code + "|busy=0|status=Mic " + code + " — fail-closed cleanly; use Query Test Audio fallback.",
+        ));
+        return;
+    }
+
+    let _ = (await vsDispatchInput(cid, "vs-bridge-local", "mic=LISTENING|busy=1|status=Recording 1.0s live microphone audio for 24-Bark query..."));
+    let chunks: [JsAny] = [];
+    let rec = MediaRecorder::new(stream);
+    let recordedBlob: JsAny = (await Promise::new(|resolve: JsAny| {
+        rec.addEventListener("dataavailable", |ev: JsAny| {
+            let d = js_at(ev, "data");
+            if (d and num_of(d.size ?? 0) > 0) {
+                chunks.push(d);
+            }
+        });
+        rec.addEventListener("stop", || {
+            let tracks = stream.getTracks();
+            for tr in tracks {
+                tr.stop();
+            }
+            resolve(Blob::new(chunks, { type: str_of(rec.mimeType ?? "audio/webm") }));
+        });
+        rec.start();
+        setTimeout(|| {
+            if (rec.state != "inactive") {
+                rec.stop();
+            }
+        }, 1000);
+    }));
+    let _ = (await vsDispatchInput(cid, "vs-bridge-local", "mic=IDLE"));
+    (await vsQueryMediaBlob(card, recordedBlob, "Mic Query", str_of(recordedBlob.type ?? "audio/webm")));
+}
+
+// ---------------------------------------------------------------- Interactive 24-Bark SVG Timeline
+
+fn vsBarkColor(bandIdx: float) -> str @ts(private) {
+    if (bandIdx <= 5) { return "#3b82f6"; }
+    if (bandIdx <= 12) { return "#14b8a6"; }
+    if (bandIdx <= 18) { return "#f59e0b"; }
+    return "#ec4899";
+}
+
+fn vsRenderTimelineSvg(card: JsAny, sharedObj: JsAny, selectedSliceId: str) -> bool @ts(private) {
+    if (js_typeof(document) == "undefined") {
+        return false;
+    }
+    let host = document.querySelector(".vs-timeline-svg-host");
+    if (not host) {
+        return false;
+    }
+    let slices: [JsAny] = if (sharedObj and json_is_arr(sharedObj.slices)) { sharedObj.slices } else { [] };
+
+    let svgW = 560.0;
+    let svgH = 176.0;
+    host.replaceChildren();
+    let svg = vsSvgEl("svg");
+    svg.setAttribute("xmlns", VS_SVG_NS);
+    svg.setAttribute("viewBox", "0 0 560 176");
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("class", "vs-timeline-svg");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "24-Bark Zwicker specific loudness and slice timeline");
+    svg.setAttribute("data-testid", "vs-timeline-svg");
+
+    let bg = vsSvgEl("rect");
+    bg.setAttribute("x", "0");
+    bg.setAttribute("y", "0");
+    bg.setAttribute("width", str_of(svgW));
+    bg.setAttribute("height", str_of(svgH));
+    bg.setAttribute("rx", "8");
+    bg.setAttribute("fill", "#0f172a");
+    bg.setAttribute("stroke", "#334155");
+    bg.setAttribute("stroke-width", "1.5");
+    svg.appendChild(bg);
+
+    if (slices.length == 0) {
+        let empty = vsSvgEl("text");
+        empty.setAttribute("x", "280");
+        empty.setAttribute("y", "92");
+        empty.setAttribute("text-anchor", "middle");
+        empty.setAttribute("fill", "#94a3b8");
+        empty.setAttribute("font-size", "13");
+        empty.textContent = "Drop video/audio or click Generate Test Clip to inspect 24-Bark slices";
+        svg.appendChild(empty);
+        host.appendChild(svg);
+        return true;
+    }
+
+    // Resolve selected slice (default first slice).
+    let activeSlice: JsAny = js_at(slices, 0);
+    for sl in slices {
+        if (str_of(js_at(sl, "id") ?? "") == selectedSliceId) {
+            activeSlice = sl;
+        }
+    }
+    let activeId = str_of(js_at(activeSlice, "id") ?? "");
+
+    // Upper strip: slice timeline blocks
+    let tlLbl = vsSvgEl("text");
+    tlLbl.setAttribute("x", "14");
+    tlLbl.setAttribute("y", "20");
+    tlLbl.setAttribute("fill", "#cbd5e1");
+    tlLbl.setAttribute("font-size", "11");
+    tlLbl.setAttribute("font-weight", "600");
+    tlLbl.textContent = "Slice Timeline (" + str_of(slices.length) + " slices · mode=" + str_of(js_at(sharedObj, "mode") ?? "scramble") + ")";
+    svg.appendChild(tlLbl);
+
+    let maxEnd = 0.1;
+    for sl in slices {
+        let e = num_of(js_at(sl, "end_s") ?? 0.0);
+        if (e > maxEnd) { maxEnd = e; }
+    }
+    let stripX = 14.0;
+    let stripW = 532.0;
+    let stripY = 27.0;
+    let stripH = 34.0;
+
+    for sl in slices {
+        let sid = str_of(js_at(sl, "id") ?? "");
+        let s0 = num_of(js_at(sl, "start_s") ?? 0.0);
+        let s1 = num_of(js_at(sl, "end_s") ?? (s0 + 0.1));
+        let dom = num_of(js_at(sl, "dominant_bark") ?? 0.0);
+        let bx = stripX + (s0 / maxEnd) * stripW;
+        let bw = Math.max(((s1 - s0) / maxEnd) * stripW - 2.0, 6.0);
+        let isSel = sid == activeId;
+
+        let r = vsSvgEl("rect");
+        r.setAttribute("x", str_of(Math.round(bx)));
+        r.setAttribute("y", str_of(stripY));
+        r.setAttribute("width", str_of(Math.round(bw)));
+        r.setAttribute("height", str_of(stripH));
+        r.setAttribute("rx", "4");
+        r.setAttribute("fill", vsBarkColor(dom));
+        r.setAttribute("fill-opacity", if (isSel) { "0.98" } else { "0.62" });
+        r.setAttribute("stroke", if (isSel) { "#f8fafc" } else { "#1e293b" });
+        r.setAttribute("stroke-width", if (isSel) { "2.2" } else { "1" });
+        r.setAttribute("data-slice-id", sid);
+        r.setAttribute("style", "cursor:pointer");
+        let idxNum = num_of(js_at(sl, "index") ?? 0.0);
+        let targetPrefix = "#" + str_of(idxNum + 1) + " ·";
+        r.addEventListener("click", || {
+            let btns = document.querySelectorAll(".vs-slice-row button, button.vs-slice-row");
+            let j = 0;
+            while (j < btns.length) {
+                let b = js_as(js_at(btns, j), "HTMLElement | null");
+                if (b and str_of(b.textContent ?? "").contains(targetPrefix)) {
+                    b.click();
+                    return;
+                }
+                j = j + 1;
+            }
+        });
+        svg.appendChild(r);
+    }
+
+    // Lower strip: 24-Bark Zwicker specific loudness bars
+    let specLbl = vsSvgEl("text");
+    specLbl.setAttribute("x", "14");
+    specLbl.setAttribute("y", "78");
+    specLbl.setAttribute("fill", "#cbd5e1");
+    specLbl.setAttribute("font-size", "11");
+    specLbl.setAttribute("font-weight", "600");
+    specLbl.textContent = "24-Bark Specific Loudness N'(z) · Slice #" + str_of(num_of(js_at(activeSlice, "index") ?? 0) + 1);
+    svg.appendChild(specLbl);
+
+    let specArr: [JsAny] = if (activeSlice and json_is_arr(activeSlice.specific_loudness)) { activeSlice.specific_loudness } else { [] };
+    let peakVal = 0.05;
+    for v in specArr {
+        let nv = num_of(v ?? 0.0);
+        if (nv > peakVal) { peakVal = nv; }
+    }
+    let barBaseY = 152.0;
+    let barMaxH = 64.0;
+    let barStep = stripW / 24.0;
+    let b = 0;
+    while (b < 24) {
+        let nv = if (b < specArr.length) { num_of(js_at(specArr, b) ?? 0.0) } else { 0.0 };
+        let bh = Math.max((nv / peakVal) * barMaxH, 2.0);
+        let bx = stripX + b * barStep + 2.0;
+        let bw = Math.max(barStep - 4.0, 6.0);
+        let rect = vsSvgEl("rect");
+        rect.setAttribute("x", str_of(Math.round(bx)));
+        rect.setAttribute("y", str_of(Math.round(barBaseY - bh)));
+        rect.setAttribute("width", str_of(Math.round(bw)));
+        rect.setAttribute("height", str_of(Math.round(bh)));
+        rect.setAttribute("rx", "2");
+        rect.setAttribute("fill", vsBarkColor(b));
+        rect.setAttribute("data-bark-band", str_of(b + 1));
+        svg.appendChild(rect);
+        b = b + 1;
+    }
+
+    let axisLabels: [JsAny] = [
+        { x: "14", t: "B1 50Hz" },
+        { x: "125", t: "B6 570Hz" },
+        { x: "240", t: "B11 1.4kHz" },
+        { x: "365", t: "B17 3.4kHz" },
+        { x: "485", t: "B24 13.5kHz" },
+    ];
+    for lbl in axisLabels {
+        let tx = vsSvgEl("text");
+        tx.setAttribute("x", str_of(js_at(lbl, "x") ?? "14"));
+        tx.setAttribute("y", "167");
+        tx.setAttribute("fill", "#94a3b8");
+        tx.setAttribute("font-size", "9.5");
+        tx.textContent = str_of(js_at(lbl, "t") ?? "");
+        svg.appendChild(tx);
+    }
+
+    host.appendChild(svg);
+    return true;
+}
+
+// ---------------------------------------------------------------- Mount & Event Delegation
+
+fn vsAttachShellListeners(card: JsAny) -> () @ts(private) {
+    if (js_typeof(document) == "undefined") {
+        return;
+    }
+    let cid = str_of(js_at(card, "id") ?? "");
+    if (cid == "") {
+        return;
+    }
+    let rt = vsEnsureRuntime(cid);
+    let shell = document.querySelector(".vs-shell");
+    if (not shell) {
+        return;
+    }
+    if (rt.attachedEl == shell) {
+        return;
+    }
+    rt.attachedEl = shell;
+
+    // Hidden real `<input type="file" accept="video/*,audio/*">`
+    let fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = "video/*,audio/*";
+    fileInput.setAttribute("class", "vs-file-input");
+    fileInput.setAttribute("data-testid", "vs-file-input");
+    fileInput.style.display = "none";
+    fileInput.addEventListener("change", || {
+        let files = fileInput.files;
+        if (files and files.length > 0) {
+            let f = js_at(files, 0);
+            let name = str_of(js_at(f, "name") ?? "Uploaded Media");
+            let mime = str_of(js_at(f, "type") ?? "audio/wav");
+            let _ = vsIngestMediaBlob(card, f, name, mime).catch(|e: JsAny| swallowLog("vidscram:file", e));
+        }
+        fileInput.value = "";
+    });
+    shell.appendChild(fileInput);
+    rt.fileInput = fileInput;
+
+    shell.addEventListener("click", |ev: JsAny| {
+        let target = js_at(ev, "target");
+        if (not target or not target.closest) {
+            return;
+        }
+        if (target.closest(".vs-dropzone")) {
+            fileInput.click();
+        }
+    });
+
+    shell.addEventListener("dragover", |ev: JsAny| {
+        ev.preventDefault();
+        shell.classList.add("vs-drag-over");
+    });
+    shell.addEventListener("dragleave", |_ev: JsAny| {
+        shell.classList.remove("vs-drag-over");
+    });
+    shell.addEventListener("drop", |ev: JsAny| {
+        ev.preventDefault();
+        shell.classList.remove("vs-drag-over");
+        let dt = js_at(ev, "dataTransfer");
+        let files = if (dt) { js_at(dt, "files") } else { null };
+        if (files and files.length > 0) {
+            let f = js_at(files, 0);
+            let name = str_of(js_at(f, "name") ?? "Dropped Media");
+            let mime = str_of(js_at(f, "type") ?? "audio/wav");
+            let _ = vsIngestMediaBlob(card, f, name, mime).catch(|e: JsAny| swallowLog("vidscram:drop", e));
+        }
+    });
+}
+
+/// Handles `ui:` widget clicks dispatched through `rendertree.lina` after Lina VM state update.
+async fn onVidscramUi(card: JsAny, address: str) -> () {
+    let cid = str_of(js_at(card, "id") ?? "");
+    if (cid == "") {
+        return;
+    }
+    let rt = vsEnsureRuntime(cid);
+    vsAttachShellListeners(card);
+    let cls = (await vsActionCls(cid, address));
+
+    if (cls.contains("vs-btn-choose")) {
+        if (rt.fileInput != null) {
+            rt.fileInput.click();
+        }
+        return;
+    }
+    if (cls.contains("vs-btn-gen")) {
+        let blob = vsSynthesizeTestClipBlob();
+        (await vsIngestMediaBlob(card, blob, "Test-Clip-4Sec.wav", "audio/wav"));
+        return;
+    }
+    if (cls.contains("vs-btn-mic")) {
+        (await vsRunMicQuery(card));
+        return;
+    }
+    if (cls.contains("vs-btn-query")) {
+        let qBlob = vsSynthesizeQueryClipBlob();
+        (await vsQueryMediaBlob(card, qBlob, "Query-Bass-Chime.wav", "audio/wav"));
+        return;
+    }
+    if (cls.contains("vs-btn-play-slice")) {
+        let model = vsReadModel(card);
+        let shared = js_at(model, "shared");
+        let loc = js_at(model, "local");
+        let slices = if (shared and json_is_arr(shared.slices)) { shared.slices } else { [] };
+        let selId = str_of(js_at(loc, "selected_slice_id") ?? "");
+        let hit: JsAny = if (slices.length > 0) { js_at(slices, 0) } else { null };
+        for sl in slices {
+            if (str_of(js_at(sl, "id") ?? "") == selId) {
+                hit = sl;
+            }
+        }
+        if (hit != null) {
+            let s0 = num_of(js_at(hit, "start_s") ?? 0.0);
+            let s1 = num_of(js_at(hit, "end_s") ?? (s0 + 0.25));
+            vsSeekAndPlayWindow(cid, s0, s1, "slice #" + str_of(num_of(js_at(hit, "index") ?? 0) + 1));
+        }
+        (await syncVidscramHost(card, false));
+        return;
+    }
+    if (cls.contains("vs-btn-play-seq")) {
+        vsPlayMatchSequence(card);
+        (await syncVidscramHost(card, false));
+        return;
+    }
+    if (cls.contains("vs-btn-stop")) {
+        vsStopPlaybackTimers(rt);
+        (await syncVidscramHost(card, false));
+        return;
+    }
+    (await syncVidscramHost(card, false));
+}
+
+fn vsApplyDomSync(card: JsAny) -> () @ts(private) {
+    let cid = str_of(js_at(card, "id") ?? "");
+    if (cid == "") {
+        return;
+    }
+    vsAttachShellListeners(card);
+    vsRemountExistingPlayerIfNeeded(cid);
+    let model = vsReadModel(card);
+    let shared = js_at(model, "shared");
+    let loc = js_at(model, "local");
+    let selId = str_of(js_at(loc, "selected_slice_id") ?? "");
+    let _svgOk = vsRenderTimelineSvg(card, shared, selId);
+    if (shared != null) {
+        vsFlushShared(card, shared);
+    }
+}
+
+/// Synchronizes `vidscramdesk` card state with the live SVG timeline, mounted
+/// `<video>`/`<audio>` player, and durable Loro CRDT flush.
+async fn syncVidscramHost(card: JsAny, isMount: bool) -> bool {
+    let cid = str_of(js_at(card, "id") ?? "");
+    if (cid == "") {
+        return false;
+    }
+    vsApplyDomSync(card);
+    // Re-sync once after Svelte flushes updated RenderTree nodes.
+    setTimeout(|| {
+        vsApplyDomSync(card);
+    }, if (isMount) { 80 } else { 40 });
+    return true;
+}
+
+fn unmountVidscramBridge(card: JsAny) -> () {
+    let cid = str_of(js_at(card, "id") ?? "");
+    let rt = vsRuntime.get(cid);
+    if (rt != null) {
+        vsStopPlaybackTimers(rt);
+        if (rt.objectUrl != "") {
+            ({
+                URL.revokeObjectURL(rt.objectUrl);
+            }) absolve |_e| {}
+        }
+        vsRuntime.delete(cid);
+    }
+}
+
+check VS_SHARED_PROP_KEY == "vidscram.shared.v1"
+check vsSafeName("demo|clip:1;ok") == "demo-clip-1-ok"
+check vsBarkColor(2) == "#3b82f6"
+check vsBarkColor(10) == "#14b8a6"
+check vsBarkColor(16) == "#f59e0b"
+check vsBarkColor(22) == "#ec4899"
