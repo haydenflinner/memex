@@ -1,0 +1,2255 @@
+// prof-kit: a profile trace that survives a crash, and the text queries
+// an agent asks it.
+//
+// Pure Lina. `tools/lina` runs it, a page imports it with
+// `use "prof-kit";`, the `tools/memex prof` command reads files with it,
+// and tsgen ejects it for the app's `prof_query` and `prof_diff` ops
+// (`app/prof.lina`).
+//
+// Why one framed format for the live stream and the file. A profiler
+// that writes JSON at exit loses the whole trace when the program
+// crashes, and that is the trace you need most. Here the file is the
+// stream, byte for byte: a short prelude, then records. Each record is
+// a tag, a byte length and a payload. A reader takes the bytes in any
+// pieces. It applies each whole record and keeps the rest until more
+// bytes come. A file that a crash cut short reads to its last whole
+// record, and the status says how many bytes it dropped. A reader skips
+// a tag that it does not know by its length, so an old reader can read
+// a newer writer's file.
+//
+// Why varints and deltas. A trace holds millions of timestamps that are
+// close together. Each one is a zigzag delta from the one before, in
+// LEB128, so most take one to three bytes. Each name is written once in
+// a string table and then used by its number.
+//
+// Why text answers. A flame graph is for eyes. An agent reads text. Each
+// query here gives a finding on line 1, then a small table with the
+// units in its header, then the next queries to ask. `frames`,
+// `hitches`, `top`, `jit`, `util` and `timeline` read one profile.
+// `prof_diff` compares a baseline with a candidate. The browser lab, the
+// shell command and the agent's MCP tools all call these same functions.
+//
+// The design follows Makepad's `libs/prof_stream` (the profile stream,
+// its model and its query engine), `libs/gpu_trace` (tagged chunks that
+// skip by length) and `libs/prof_view` (Makepad B.V., MIT License). The
+// byte layout here is our own, so the magic is `MXPF` and not Makepad's
+// `MKPF`. See host/web/lessons/credits.memex.
+// r[impl prof.codec]
+
+const NL: str = "\n";
+
+// ---------------------------------------------------------------- names
+
+/// The ops of the agent bridge, in the order the tools list them.
+const PROF_OPS: [str] = ["prof_query", "prof_diff"];
+
+/// The query kinds of `prof_ask` (a diff has its own op).
+const QUERY_KINDS: [str] = ["frames", "hitches", "top", "jit", "util", "timeline"];
+
+/// The built-in traces the bridge can name.
+const SAMPLE_TRACES: [str] = ["sample", "sample-base"];
+
+/// The magic `MXPF`, then the version.
+const MAGIC: [int] = [77, 88, 80, 70];
+const VERSION: int = 1;
+
+// r[impl prof.codec.record]
+const TAG_STRINGS: int = 1;
+const TAG_LANE: int = 2;
+const TAG_SPANS: int = 3;
+const TAG_WAITS: int = 4;
+const TAG_FRAMES: int = 5;
+const TAG_JIT: int = 6;
+const TAG_GPU: int = 7;
+/// The writer closed the stream: a stream without it ended early.
+const TAG_END: int = 15;
+
+const LANE_KINDS: [str] = ["cpu", "vm", "gpu", "owner"];
+const SPAN_CATS: [str] = ["cpu", "vm", "gpu", "pass", "owner"];
+const JIT_EVENTS: [str] = ["compile", "tier_up", "deopt"];
+/// JIT tiers, lowest first.
+const TIERS: [str] = ["bytecode", "cranelift", "opt"];
+
+/// Records of one kind per batch. A cut loses at most one batch.
+const BATCH: int = 16;
+
+fn name_at(names: [str], i: int) -> str {
+    names.get(i) ?? "?"
+}
+
+fn index_in(names: [str], s: str) -> int @scans {
+    let i = 0;
+    for n in names {
+        if n == s {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn index_of_int(xs: [int], x: int) -> int @scans {
+    let i = 0;
+    for v in xs {
+        if v == x {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+/// The number of a name in `names`, or 0 for an unknown name.
+fn code_in(names: [str], s: str) -> int @scans {
+    let i = index_in(names, s);
+    if i < 0 {
+        return 0;
+    }
+    i
+}
+
+// ---------------------------------------------------------------- bytes out
+
+/// The zigzag form of a signed number: 0, -1, 1, -2 become 0, 1, 2, 3.
+// r[impl prof.codec.varint]
+fn zigzag(v: int) -> int {
+    if v >= 0 {
+        return v * 2;
+    }
+    0 - v * 2 - 1
+}
+
+fn unzigzag(z: int) -> int {
+    if z mod 2 == 0 {
+        return z ~/ 2;
+    }
+    0 - (z + 1) ~/ 2
+}
+
+/// An unsigned LEB128 varint: seven bits a byte, low bits first.
+fn put_u(out: [int], v: int) -> () {
+    let x = v;
+    if x < 0 {
+        x = 0;
+    }
+    while x >= 128 {
+        out.push(x mod 128 + 128);
+        x = x ~/ 128;
+    }
+    out.push(x);
+}
+
+fn put_i(out: [int], v: int) -> () {
+    put_u(out, zigzag(v));
+}
+
+/// The UTF-8 bytes of `s`.
+fn utf8_of(s: str) -> [int] {
+    let out: [int] = [];
+    for c in s.chars() {
+        let point = c.ord();
+        let code = point ?? 63;
+        if code < 128 {
+            out.push(code);
+        } else if code < 2048 {
+            out.push(192 + code ~/ 64);
+            out.push(128 + code mod 64);
+        } else if code < 65536 {
+            out.push(224 + code ~/ 4096);
+            out.push(128 + (code ~/ 64) mod 64);
+            out.push(128 + code mod 64);
+        } else {
+            out.push(240 + code ~/ 262144);
+            out.push(128 + (code ~/ 4096) mod 64);
+            out.push(128 + (code ~/ 64) mod 64);
+            out.push(128 + code mod 64);
+        }
+    }
+    out
+}
+
+fn put_s(out: [int], s: str) -> () {
+    let b = utf8_of(s);
+    put_u(out, b.len());
+    for x in b {
+        out.push(x);
+    }
+}
+
+/// One record: tag, payload length, payload.
+// r[impl prof.codec.record]
+fn put_record(out: [int], tag: int, payload: [int]) -> () {
+    put_u(out, tag);
+    put_u(out, payload.len());
+    for x in payload {
+        out.push(x);
+    }
+}
+
+/// The prelude: the magic, the version and the clock anchor, a monotonic
+/// time in ns and the wall time in ms taken together.
+fn prelude(mono_ns: int, unix_ms: int) -> [int] {
+    let out: [int] = [];
+    for x in MAGIC {
+        out.push(x);
+    }
+    put_u(out, VERSION);
+    put_u(out, mono_ns);
+    put_u(out, unix_ms);
+    out
+}
+
+// ---------------------------------------------------------------- bytes in
+
+/// A cursor over `b[pos..end]`. A read past `end` sets `short`; a varint
+/// longer than eight bytes sets `bad`. Reads then give 0 or "".
+struct Cur { b: [int], pos: int, end: int, short: bool, bad: bool }
+
+fn cur(b: [int], pos: int, end: int) -> Cur {
+    Cur { b, pos, end, short = false, bad = false }
+}
+
+fn get_u(c: Cur) -> int {
+    let v = 0;
+    let scale = 1;
+    let n = 0;
+    while n < 8 {
+        if c.pos >= c.end {
+            c.short = true;
+            return 0;
+        }
+        let x = c.b.get(c.pos) ?? 0;
+        c.pos = c.pos + 1;
+        v = v + (x mod 128) * scale;
+        if x < 128 {
+            return v;
+        }
+        scale = scale * 128;
+        n = n + 1;
+    }
+    c.bad = true;
+    0
+}
+
+fn get_i(c: Cur) -> int {
+    unzigzag(get_u(c))
+}
+
+/// Printable ASCII from code 32. Lina has no code-point-to-text function
+/// yet, so other code points read as U+FFFD.
+const ASCII: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+fn text_of_utf8(b: [int], start: int, end: int) -> str {
+    let table = ASCII.chars();
+    let out: [str] = [];
+    let i = start;
+    while i < end {
+        let x = b.get(i) ?? 0;
+        if x >= 32 and x < 127 {
+            out.push(table.get(x - 32) ?? "?");
+        } else if x == 10 {
+            out.push(NL);
+        } else if x < 128 {
+            out.push("?");
+        } else if x >= 192 {
+            out.push("\u{FFFD}");
+        }
+        i = i + 1;
+    }
+    out.join("")
+}
+
+fn get_s(c: Cur) -> str {
+    let n = get_u(c);
+    if c.short or c.bad {
+        return "";
+    }
+    if n > c.end - c.pos {
+        c.short = true;
+        return "";
+    }
+    let s = text_of_utf8(c.b, c.pos, c.pos + n);
+    c.pos = c.pos + n;
+    s
+}
+
+// ---------------------------------------------------------------- the model
+
+/// A thread or a GPU queue. Its kind is one of `LANE_KINDS`.
+struct Lane { id: int, kind: str, name: str }
+
+/// A span of work on a lane. Depth 0 is outermost. Its category is one
+/// of `SPAN_CATS`.
+struct Span { lane: int, t0: int, t1: int, depth: int, cat: str, name: str }
+
+/// Time a lane spent blocked on something.
+struct Wait { lane: int, t0: int, t1: int, on: str }
+
+struct Frame { id: int, t0: int, t1: int }
+
+/// A JIT event: a compile to a tier (with its time), a tier-up or a
+/// deopt from one tier to another.
+struct JitEvent { t: int, lane: int, ev: str, func: str, from_tier: str, to_tier: str, dur: int }
+
+/// One GPU pass of a frame and the shader that cost the most in it.
+struct GpuPass { frame: int, t0: int, t1: int, pass: str, shader: str }
+
+// r[impl prof.model]
+struct Profile {
+    version: int,
+    mono_ns: int,
+    unix_ms: int,
+    strings: [str],
+    lanes: [Lane],
+    spans: [Span],
+    waits: [Wait],
+    frames: [Frame],
+    jit: [JitEvent],
+    gpu: [GpuPass],
+}
+
+fn profile_new(mono_ns: int, unix_ms: int) -> Profile {
+    Profile { version = VERSION, mono_ns, unix_ms, strings = [], lanes = [], spans = [], waits = [], frames = [], jit = [], gpu = [] }
+}
+
+fn lane_name(p: Profile, id: int) -> str @scans {
+    for l in p.lanes {
+        if l.id == id {
+            return l.name;
+        }
+    }
+    f"T{id}"
+}
+
+fn lane_kind(p: Profile, id: int) -> str {
+    for l in p.lanes {
+        if l.id == id {
+            return l.kind;
+        }
+    }
+    "cpu"
+}
+
+/// The earliest time in the profile, or 0.
+fn t_first(p: Profile) -> int {
+    let t = -1;
+    for s in p.spans {
+        if t < 0 or s.t0 < t {
+            t = s.t0;
+        }
+    }
+    for f in p.frames {
+        if t < 0 or f.t0 < t {
+            t = f.t0;
+        }
+    }
+    for g in p.gpu {
+        if t < 0 or g.t0 < t {
+            t = g.t0;
+        }
+    }
+    if t < 0 {
+        return 0;
+    }
+    t
+}
+
+/// The latest time in the profile, or 0.
+fn t_last(p: Profile) -> int {
+    let t = 0;
+    for s in p.spans {
+        if s.t1 > t {
+            t = s.t1;
+        }
+    }
+    for w in p.waits {
+        if w.t1 > t {
+            t = w.t1;
+        }
+    }
+    for f in p.frames {
+        if f.t1 > t {
+            t = f.t1;
+        }
+    }
+    for g in p.gpu {
+        if g.t1 > t {
+            t = g.t1;
+        }
+    }
+    t
+}
+
+/// The code point of a one-letter text, or 0 for "". The option is
+/// bound before its fallback, so the ejected null check stays valid.
+fn code_of(c: str) -> int {
+    let code = c.ord();
+    code ?? 0
+}
+
+/// Is `a` before `b` by code points? Both languages agree on this
+/// order, which `<` on text does not promise.
+fn str_before(a: str, b: str) -> bool @scans {
+    let xs = a.chars();
+    let ys = b.chars();
+    let i = 0;
+    while i < xs.len() and i < ys.len() {
+        let x = code_of(xs.get(i) ?? "");
+        let y = code_of(ys.get(i) ?? "");
+        if x != y {
+            return x < y;
+        }
+        i = i + 1;
+    }
+    xs.len() < ys.len()
+}
+
+/// `xs` in text order (an insertion sort; lists here are short).
+fn sort_strs(xs: [str]) -> [str] {
+    let out: [str] = [];
+    for x in xs {
+        let at = out.len();
+        let i = 0;
+        while i < out.len() {
+            if str_before(x, out.get(i) ?? "") {
+                at = i;
+                break;
+            }
+            i = i + 1;
+        }
+        let next: [str] = out.slice(0, at);
+        next.push(x);
+        for y in out.slice(at, out.len()) {
+            next.push(y);
+        }
+        out = next;
+    }
+    out
+}
+
+/// Every field of a profile as text, one line a record, in text order.
+/// Two profiles hold the same records when their fingerprints are equal;
+/// the order a writer chose does not count.
+fn fingerprint(p: Profile) -> str {
+    let out: [str] = [f"v{p.version} {p.mono_ns} {p.unix_ms}"];
+    for l in p.lanes {
+        out.push(f"L {l.id} {l.kind} {l.name}");
+    }
+    for s in p.spans {
+        out.push(f"S {s.lane} {s.t0} {s.t1} {s.depth} {s.cat} {s.name}");
+    }
+    for w in p.waits {
+        out.push(f"W {w.lane} {w.t0} {w.t1} {w.on}");
+    }
+    for f in p.frames {
+        out.push(f"F {f.id} {f.t0} {f.t1}");
+    }
+    for j in p.jit {
+        out.push(f"J {j.t} {j.lane} {j.ev} {j.func} {j.from_tier} {j.to_tier} {j.dur}");
+    }
+    for g in p.gpu {
+        out.push(f"G {g.frame} {g.t0} {g.t1} {g.pass} {g.shader}");
+    }
+    sort_strs(out).join(NL)
+}
+
+// ---------------------------------------------------------------- the writer
+
+/// A writer interns each name once. A record that names a string comes
+/// after the STRINGS record that holds it.
+struct Writer { out: [int], strings: [str], sent: int, records: int }
+
+fn writer_new(mono_ns: int, unix_ms: int) -> Writer {
+    Writer { out = prelude(mono_ns, unix_ms), strings = [], sent = 0, records = 0 }
+}
+
+/// The id of `s` in the writer's string table.
+// r[impl prof.codec.strings]
+fn sid(w: Writer, s: str) -> int @scans {
+    let i = index_in(w.strings, s);
+    if i >= 0 {
+        return i;
+    }
+    w.strings.push(s);
+    w.strings.len() - 1
+}
+
+fn flush_strings(w: Writer) -> () {
+    if w.sent >= w.strings.len() {
+        return;
+    }
+    let pl: [int] = [];
+    put_u(pl, w.sent);
+    put_u(pl, w.strings.len() - w.sent);
+    let i = w.sent;
+    while i < w.strings.len() {
+        put_s(pl, w.strings.get(i) ?? "");
+        i = i + 1;
+    }
+    put_record(w.out, TAG_STRINGS, pl);
+    w.records = w.records + 1;
+    w.sent = w.strings.len();
+}
+
+/// Writes one record. New strings go first in their own record.
+fn emit(w: Writer, tag: int, payload: [int]) -> () {
+    flush_strings(w);
+    put_record(w.out, tag, payload);
+    w.records = w.records + 1;
+}
+
+fn emit_lane(w: Writer, l: Lane) -> () @scans {
+    let pl: [int] = [];
+    put_u(pl, l.id);
+    put_u(pl, code_in(LANE_KINDS, l.kind));
+    put_u(pl, sid(w, l.name));
+    emit(w, TAG_LANE, pl);
+}
+
+/// One SPANS batch of one lane: lane, count, base time, then each span
+/// as a delta start, a length, a depth, a category and a name.
+fn emit_spans(w: Writer, lane: int, xs: [Span]) -> () @scans {
+    if xs.len() == 0 {
+        return;
+    }
+    let first = xs.get(0) ?? Span { lane, t0 = 0, t1 = 0, depth = 0, cat = "cpu", name = "" };
+    let pl: [int] = [];
+    put_u(pl, lane);
+    put_u(pl, xs.len());
+    put_u(pl, first.t0);
+    let prev = first.t0;
+    for s in xs {
+        put_i(pl, s.t0 - prev);
+        put_u(pl, s.t1 - s.t0);
+        put_u(pl, s.depth);
+        put_u(pl, code_in(SPAN_CATS, s.cat));
+        put_u(pl, sid(w, s.name));
+        prev = s.t0;
+    }
+    emit(w, TAG_SPANS, pl);
+}
+
+fn emit_waits(w: Writer, lane: int, xs: [Wait]) -> () @scans {
+    if xs.len() == 0 {
+        return;
+    }
+    let first = xs.get(0) ?? Wait { lane, t0 = 0, t1 = 0, on = "" };
+    let pl: [int] = [];
+    put_u(pl, lane);
+    put_u(pl, xs.len());
+    put_u(pl, first.t0);
+    let prev = first.t0;
+    for x in xs {
+        put_i(pl, x.t0 - prev);
+        put_u(pl, x.t1 - x.t0);
+        put_u(pl, sid(w, x.on));
+        prev = x.t0;
+    }
+    emit(w, TAG_WAITS, pl);
+}
+
+fn emit_frames(w: Writer, xs: [Frame]) -> () @scans {
+    if xs.len() == 0 {
+        return;
+    }
+    let first = xs.get(0) ?? Frame { id = 0, t0 = 0, t1 = 0 };
+    let pl: [int] = [];
+    put_u(pl, xs.len());
+    put_u(pl, first.t0);
+    let prev_t = first.t0;
+    let prev_id = 0;
+    for f in xs {
+        put_i(pl, f.id - prev_id);
+        put_i(pl, f.t0 - prev_t);
+        put_u(pl, f.t1 - f.t0);
+        prev_id = f.id;
+        prev_t = f.t0;
+    }
+    emit(w, TAG_FRAMES, pl);
+}
+
+fn emit_jit(w: Writer, xs: [JitEvent]) -> () @scans {
+    if xs.len() == 0 {
+        return;
+    }
+    let first = xs.get(0) ?? JitEvent { t = 0, lane = 0, ev = "compile", func = "", from_tier = "bytecode", to_tier = "bytecode", dur = 0 };
+    let pl: [int] = [];
+    put_u(pl, xs.len());
+    put_u(pl, first.t);
+    let prev = first.t;
+    for j in xs {
+        put_i(pl, j.t - prev);
+        put_u(pl, j.lane);
+        put_u(pl, code_in(JIT_EVENTS, j.ev));
+        put_u(pl, sid(w, j.func));
+        put_u(pl, code_in(TIERS, j.from_tier));
+        put_u(pl, code_in(TIERS, j.to_tier));
+        put_u(pl, j.dur);
+        prev = j.t;
+    }
+    emit(w, TAG_JIT, pl);
+}
+
+fn emit_gpu(w: Writer, frame: int, xs: [GpuPass]) -> () @scans {
+    if xs.len() == 0 {
+        return;
+    }
+    let first = xs.get(0) ?? GpuPass { frame, t0 = 0, t1 = 0, pass = "", shader = "" };
+    let pl: [int] = [];
+    put_u(pl, frame);
+    put_u(pl, xs.len());
+    put_u(pl, first.t0);
+    let prev = first.t0;
+    for g in xs {
+        put_i(pl, g.t0 - prev);
+        put_u(pl, g.t1 - g.t0);
+        put_u(pl, sid(w, g.pass));
+        put_u(pl, sid(w, g.shader));
+        prev = g.t0;
+    }
+    emit(w, TAG_GPU, pl);
+}
+
+/// Closes the stream. A reader that sees it knows nothing was cut.
+fn emit_end(w: Writer) -> () {
+    let pl: [int] = [];
+    put_u(pl, w.records);
+    emit(w, TAG_END, pl);
+}
+
+/// The index of the window that holds `t`: windows start at each
+/// frame's start, and the first also holds what came before it.
+fn window_of(starts: [int], t: int) -> int @scans {
+    let k = 0;
+    let i = 0;
+    for s in starts {
+        if t >= s {
+            k = i;
+        }
+        i = i + 1;
+    }
+    k
+}
+
+/// Writes a whole profile as a live recorder would: in time order, one
+/// window per frame. Each window has the spans, waits, JIT events and
+/// GPU passes that started in it, in batches of at most `BATCH`, and
+/// then its frame. So a cut drops the newest frames first.
+// r[impl prof.codec.writer]
+fn encode(p: Profile, closed: bool) -> [int] {
+    let w = writer_new(p.mono_ns, p.unix_ms);
+    for l in p.lanes {
+        emit_lane(w, l);
+    }
+    let starts: [int] = [];
+    for f in p.frames {
+        starts.push(f.t0);
+    }
+    let windows = if starts.len() == 0 { 1 } else { starts.len() };
+    let k = 0;
+    while k < windows {
+        for l in p.lanes {
+            let batch: [Span] = [];
+            for s in p.spans {
+                if s.lane == l.id and window_of(starts, s.t0) == k {
+                    batch.push(s);
+                    if batch.len() >= BATCH {
+                        emit_spans(w, l.id, batch);
+                        batch = [];
+                    }
+                }
+            }
+            emit_spans(w, l.id, batch);
+            let waits: [Wait] = [];
+            for x in p.waits {
+                if x.lane == l.id and window_of(starts, x.t0) == k {
+                    waits.push(x);
+                    if waits.len() >= BATCH {
+                        emit_waits(w, l.id, waits);
+                        waits = [];
+                    }
+                }
+            }
+            emit_waits(w, l.id, waits);
+        }
+        let jit: [JitEvent] = [];
+        for j in p.jit {
+            if window_of(starts, j.t) == k {
+                jit.push(j);
+                if jit.len() >= BATCH {
+                    emit_jit(w, jit);
+                    jit = [];
+                }
+            }
+        }
+        emit_jit(w, jit);
+        let frame = p.frames.get(k) ?? Frame { id = -1, t0 = 0, t1 = 0 };
+        // A GPU pass can end past the next frame's start: each GPU record
+        // holds the passes of one frame.
+        let gpu: [GpuPass] = [];
+        let gpu_frames: [int] = [];
+        for g in p.gpu {
+            if window_of(starts, g.t0) == k {
+                gpu.push(g);
+                if index_of_int(gpu_frames, g.frame) < 0 {
+                    gpu_frames.push(g.frame);
+                }
+            }
+        }
+        for gf in gpu_frames {
+            let mine: [GpuPass] = [];
+            for g in gpu {
+                if g.frame == gf {
+                    mine.push(g);
+                }
+            }
+            emit_gpu(w, gf, mine);
+        }
+        if frame.id >= 0 {
+            emit_frames(w, [frame]);
+        }
+        k = k + 1;
+    }
+    if closed {
+        emit_end(w);
+    }
+    w.out
+}
+
+// ---------------------------------------------------------------- the reader
+
+/// What a read found. `truncated` says the bytes end inside a record (or
+/// inside the prelude); `truncated_bytes` counts the bytes of that
+/// record. `skipped` counts records with a tag this reader does not know,
+/// `bad` records whose payload did not parse. `ended` says the writer
+/// closed the stream.
+// r[impl prof.codec.status]
+struct ReadStatus {
+    ok: bool,
+    version: int,
+    records: int,
+    skipped: int,
+    bad: int,
+    truncated: bool,
+    truncated_bytes: int,
+    ended: bool,
+    bytes: int,
+    error: str,
+}
+
+/// A live reader. Push bytes in any pieces; each whole record is applied
+/// at once, and a part record waits for the rest.
+// r[impl prof.codec.stream]
+struct ProfStream {
+    buf: [int],
+    pos: int,
+    prelude: bool,
+    profile: Profile,
+    version: int,
+    records: int,
+    skipped: int,
+    bad: int,
+    ended: bool,
+    bytes: int,
+    error: str,
+}
+
+fn stream_new() -> ProfStream {
+    ProfStream { buf = [], pos = 0, prelude = false, profile = profile_new(0, 0), version = 0, records = 0, skipped = 0, bad = 0, ended = false, bytes = 0, error = "" }
+}
+
+/// The bytes of the record in progress.
+fn stream_pending(s: ProfStream) -> int {
+    s.buf.len() - s.pos
+}
+
+fn stream_status(s: ProfStream) -> ReadStatus {
+    let pending = stream_pending(s);
+    ReadStatus { ok = s.error == "", version = s.version, records = s.records, skipped = s.skipped, bad = s.bad, truncated = pending > 0 and s.error == "", truncated_bytes = if s.error == "" { pending } else { 0 }, ended = s.ended, bytes = s.bytes, error = s.error }
+}
+
+/// Reads the prelude when all of it is here. False: wait for more bytes,
+/// or the stream is not ours.
+fn read_prelude(s: ProfStream) -> bool {
+    let c = cur(s.buf, s.pos, s.buf.len());
+    let i = 0;
+    while i < MAGIC.len() {
+        if c.pos >= c.end {
+            return false;
+        }
+        if (c.b.get(c.pos) ?? -1) != (MAGIC.get(i) ?? -2) {
+            s.error = "not a profile stream: the magic is not MXPF";
+            return false;
+        }
+        c.pos = c.pos + 1;
+        i = i + 1;
+    }
+    let version = get_u(c);
+    let mono = get_u(c);
+    let unix = get_u(c);
+    if c.short {
+        return false;
+    }
+    if c.bad {
+        s.error = "the prelude does not parse";
+        return false;
+    }
+    if version > VERSION or version < 1 {
+        s.error = f"profile stream version {version}; this reader knows {VERSION}";
+        return false;
+    }
+    s.version = version;
+    s.profile.mono_ns = mono;
+    s.profile.unix_ms = unix;
+    s.profile.version = version;
+    s.pos = c.pos;
+    s.prelude = true;
+    true
+}
+
+/// Adds `chunk` and applies every whole record it completes. Answers the
+/// number of records applied.
+fn stream_push(s: ProfStream, chunk: [int]) -> int @scans {
+    for x in chunk {
+        s.buf.push(x);
+    }
+    s.bytes = s.bytes + chunk.len();
+    if s.error != "" {
+        return 0;
+    }
+    if not s.prelude {
+        if not read_prelude(s) {
+            return 0;
+        }
+    }
+    let applied = 0;
+    while s.pos < s.buf.len() {
+        let c = cur(s.buf, s.pos, s.buf.len());
+        let tag = get_u(c);
+        let n = get_u(c);
+        if c.bad {
+            s.error = f"a record header does not parse at byte {s.bytes - s.buf.len() + s.pos}";
+            return applied;
+        }
+        if c.short or n > c.end - c.pos {
+            // r[impl prof.codec.truncation]
+            break;
+        }
+        apply_record(s, tag, c.pos, c.pos + n);
+        s.pos = c.pos + n;
+        applied = applied + 1;
+    }
+    // Drop the bytes that are read, so a long stream keeps a short buffer.
+    if s.pos > 65536 {
+        s.buf = s.buf.slice(s.pos, s.buf.len());
+        s.pos = 0;
+    }
+    applied
+}
+
+/// Applies one whole record. A record whose payload does not parse
+/// counts as bad and changes nothing. A tag this reader does not know is
+/// skipped by its length. A payload may be longer than this reader reads:
+/// a newer writer can add fields at its end.
+// r[impl prof.codec.unknown-tag]
+fn apply_record(s: ProfStream, tag: int, start: int, end: int) -> () {
+    let p = s.profile;
+    let c = cur(s.buf, start, end);
+    if tag == TAG_STRINGS {
+        let first = get_u(c);
+        let n = get_u(c);
+        let add: [str] = [];
+        let i = 0;
+        while i < n and not c.short and not c.bad {
+            add.push(get_s(c));
+            i = i + 1;
+        }
+        if c.short or c.bad or first != p.strings.len() {
+            s.bad = s.bad + 1;
+            return;
+        }
+        for x in add {
+            p.strings.push(x);
+        }
+    } else if tag == TAG_LANE {
+        let id = get_u(c);
+        let kind = name_at(LANE_KINDS, get_u(c));
+        let name = name_at(p.strings, get_u(c));
+        if c.short or c.bad {
+            s.bad = s.bad + 1;
+            return;
+        }
+        p.lanes.push(Lane { id, kind, name });
+    } else if tag == TAG_SPANS {
+        let lane = get_u(c);
+        let n = get_u(c);
+        let t = get_u(c);
+        let add: [Span] = [];
+        let i = 0;
+        while i < n and not c.short and not c.bad {
+            t = t + get_i(c);
+            let dur = get_u(c);
+            let depth = get_u(c);
+            let cat = name_at(SPAN_CATS, get_u(c));
+            let name = name_at(p.strings, get_u(c));
+            add.push(Span { lane, t0 = t, t1 = t + dur, depth, cat, name });
+            i = i + 1;
+        }
+        if c.short or c.bad {
+            s.bad = s.bad + 1;
+            return;
+        }
+        for x in add {
+            p.spans.push(x);
+        }
+    } else if tag == TAG_WAITS {
+        let lane = get_u(c);
+        let n = get_u(c);
+        let t = get_u(c);
+        let add: [Wait] = [];
+        let i = 0;
+        while i < n and not c.short and not c.bad {
+            t = t + get_i(c);
+            let dur = get_u(c);
+            let on = name_at(p.strings, get_u(c));
+            add.push(Wait { lane, t0 = t, t1 = t + dur, on });
+            i = i + 1;
+        }
+        if c.short or c.bad {
+            s.bad = s.bad + 1;
+            return;
+        }
+        for x in add {
+            p.waits.push(x);
+        }
+    } else if tag == TAG_FRAMES {
+        let n = get_u(c);
+        let t = get_u(c);
+        let id = 0;
+        let add: [Frame] = [];
+        let i = 0;
+        while i < n and not c.short and not c.bad {
+            id = id + get_i(c);
+            t = t + get_i(c);
+            let dur = get_u(c);
+            add.push(Frame { id, t0 = t, t1 = t + dur });
+            i = i + 1;
+        }
+        if c.short or c.bad {
+            s.bad = s.bad + 1;
+            return;
+        }
+        for x in add {
+            p.frames.push(x);
+        }
+    } else if tag == TAG_JIT {
+        let n = get_u(c);
+        let t = get_u(c);
+        let add: [JitEvent] = [];
+        let i = 0;
+        while i < n and not c.short and not c.bad {
+            t = t + get_i(c);
+            let lane = get_u(c);
+            let ev = name_at(JIT_EVENTS, get_u(c));
+            let func = name_at(p.strings, get_u(c));
+            let from_tier = name_at(TIERS, get_u(c));
+            let to_tier = name_at(TIERS, get_u(c));
+            let dur = get_u(c);
+            add.push(JitEvent { t, lane, ev, func, from_tier, to_tier, dur });
+            i = i + 1;
+        }
+        if c.short or c.bad {
+            s.bad = s.bad + 1;
+            return;
+        }
+        for x in add {
+            p.jit.push(x);
+        }
+    } else if tag == TAG_GPU {
+        let frame = get_u(c);
+        let n = get_u(c);
+        let t = get_u(c);
+        let add: [GpuPass] = [];
+        let i = 0;
+        while i < n and not c.short and not c.bad {
+            t = t + get_i(c);
+            let dur = get_u(c);
+            let pass = name_at(p.strings, get_u(c));
+            let shader = name_at(p.strings, get_u(c));
+            add.push(GpuPass { frame, t0 = t, t1 = t + dur, pass, shader });
+            i = i + 1;
+        }
+        if c.short or c.bad {
+            s.bad = s.bad + 1;
+            return;
+        }
+        for x in add {
+            p.gpu.push(x);
+        }
+    } else if tag == TAG_END {
+        s.ended = true;
+    } else {
+        s.skipped = s.skipped + 1;
+        return;
+    }
+    s.records = s.records + 1;
+}
+
+/// A read of a whole file: the profile of every whole record, and what
+/// was cut or skipped.
+struct Decoded { profile: Profile, status: ReadStatus }
+
+fn decode(bytes: [int]) -> Decoded {
+    let s = stream_new();
+    stream_push(s, bytes);
+    Decoded { profile = s.profile, status = stream_status(s) }
+}
+
+/// The byte offsets where each whole record ends, after the prelude
+/// (the first offset is the end of the prelude).
+fn record_ends(bytes: [int]) -> [int] {
+    let s = stream_new();
+    let out: [int] = [];
+    s.buf = bytes;
+    if not read_prelude(s) {
+        return out;
+    }
+    out.push(s.pos);
+    while s.pos < bytes.len() {
+        let c = cur(bytes, s.pos, bytes.len());
+        get_u(c);
+        let n = get_u(c);
+        if c.short or c.bad or n > c.end - c.pos {
+            return out;
+        }
+        s.pos = c.pos + n;
+        out.push(s.pos);
+    }
+    out
+}
+
+/// `bytes` with a record of tag `tag` put in after whole record `k` (0:
+/// right after the prelude). A reader that does not know the tag must
+/// skip it.
+fn inject_record(bytes: [int], k: int, tag: int, payload: [int]) -> [int] {
+    let ends = record_ends(bytes);
+    let at = ends.get(k) ?? bytes.len();
+    let out = bytes.slice(0, at);
+    put_record(out, tag, payload);
+    for x in bytes.slice(at, bytes.len()) {
+        out.push(x);
+    }
+    out
+}
+
+/// The first `n` bytes, as a crash at byte `n` leaves them.
+fn cut_at(bytes: [int], n: int) -> [int] {
+    let k = n;
+    if k < 0 {
+        k = 0;
+    }
+    if k > bytes.len() {
+        k = bytes.len();
+    }
+    bytes.slice(0, k)
+}
+
+/// One line on what a read found.
+fn status_line(st: ReadStatus) -> str {
+    if not st.ok {
+        return f"unreadable: {st.error}";
+    }
+    let parts: [str] = [f"{st.records} records", f"{st.bytes} bytes"];
+    if st.skipped > 0 {
+        parts.push(f"{st.skipped} unknown skipped");
+    }
+    if st.bad > 0 {
+        parts.push(f"{st.bad} bad");
+    }
+    if st.truncated {
+        parts.push(f"truncated: {st.truncated_bytes} bytes after the last whole record");
+    } else if st.ended {
+        parts.push("closed");
+    } else {
+        parts.push("not closed");
+    }
+    parts.join(" · ")
+}
+
+// ---------------------------------------------------------------- base64
+
+const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(bytes: [int]) -> str {
+    let table = B64.chars();
+    let out: [str] = [];
+    let i = 0;
+    while i < bytes.len() {
+        let a = bytes.get(i) ?? 0;
+        let b = bytes.get(i + 1) ?? 0;
+        let c = bytes.get(i + 2) ?? 0;
+        let n = a * 65536 + b * 256 + c;
+        out.push(table.get(n ~/ 262144) ?? "A");
+        out.push(table.get((n ~/ 4096) mod 64) ?? "A");
+        out.push(if i + 1 < bytes.len() { table.get((n ~/ 64) mod 64) ?? "A" } else { "=" });
+        out.push(if i + 2 < bytes.len() { table.get(n mod 64) ?? "A" } else { "=" });
+        i = i + 3;
+    }
+    out.join("")
+}
+
+/// The bytes of base64 text; null when a letter is not base64.
+fn b64_decode(text: str) -> [int]? {
+    let table = B64.chars();
+    let vals: [int] = [];
+    for ch in text.chars() {
+        if ch == "=" or ch == NL or ch == " " or ch == "\r" {
+            continue;
+        }
+        let v = index_in(table, ch);
+        if v < 0 {
+            return null;
+        }
+        vals.push(v);
+    }
+    let out: [int] = [];
+    let i = 0;
+    while i + 1 < vals.len() {
+        let a = vals.get(i) ?? 0;
+        let b = vals.get(i + 1) ?? 0;
+        let c = vals.get(i + 2) ?? 0;
+        let d = vals.get(i + 3) ?? 0;
+        let n = a * 262144 + b * 4096 + c * 64 + d;
+        out.push(n ~/ 65536);
+        if i + 2 < vals.len() {
+            out.push((n ~/ 256) mod 256);
+        }
+        if i + 3 < vals.len() {
+            out.push(n mod 256);
+        }
+        i = i + 4;
+    }
+    out
+}
+
+// ---------------------------------------------------------------- numbers as text
+
+/// A time in ns as text: µs under 0.1 ms, else ms with one decimal
+/// (none from 100 ms).
+fn ms_text(ns: int) -> str {
+    let neg = ns < 0;
+    let a = if neg { 0 - ns } else { ns };
+    let sign = if neg { "-" } else { "" };
+    if a < 100000 {
+        return sign + f"{(a + 500) ~/ 1000}µs";
+    }
+    if a >= 100000000 {
+        return sign + f"{(a + 500000) ~/ 1000000}ms";
+    }
+    let tenths = (a + 50000) ~/ 100000;
+    let frac = tenths mod 10;
+    if frac == 0 {
+        return sign + f"{tenths ~/ 10}ms";
+    }
+    sign + f"{tenths ~/ 10}.{frac}ms"
+}
+
+/// A signed change of a time: `+3.1ms`, `-120µs`, `±0`.
+fn delta_text(d: int) -> str {
+    if d == 0 {
+        return "±0";
+    }
+    if d > 0 {
+        return "+" + ms_text(d);
+    }
+    ms_text(d)
+}
+
+/// `n` and a noun: `1 deopt`, `2 deopts`.
+fn count_of(n: int, one: str, many: str) -> str {
+    if n == 1 {
+        return f"1 {one}";
+    }
+    f"{n} {many}"
+}
+
+/// `part` of `whole` in whole percent, rounded.
+fn pct(part: int, whole: int) -> int {
+    if whole <= 0 {
+        return 0;
+    }
+    (part * 100 + whole ~/ 2) ~/ whole
+}
+
+/// The change from `a` to `b` in signed whole percent: `+12%`, `-3%`.
+fn change_pct(a: int, b: int) -> str {
+    if a <= 0 {
+        if b <= 0 {
+            return "±0%";
+        }
+        return "new";
+    }
+    let d = b - a;
+    let mag = if d < 0 { 0 - d } else { d };
+    let p = (mag * 100 + a ~/ 2) ~/ a;
+    if p == 0 {
+        return "±0%";
+    }
+    if d > 0 {
+        return f"+{p}%";
+    }
+    f"-{p}%"
+}
+
+/// `xs` from low to high (an insertion sort; lists here are short).
+fn sort_ints(xs: [int]) -> [int] {
+    let out: [int] = [];
+    for x in xs {
+        let at = out.len();
+        let i = 0;
+        while i < out.len() {
+            if x < (out.get(i) ?? 0) {
+                at = i;
+                break;
+            }
+            i = i + 1;
+        }
+        let next: [int] = out.slice(0, at);
+        next.push(x);
+        for y in out.slice(at, out.len()) {
+            next.push(y);
+        }
+        out = next;
+    }
+    out
+}
+
+/// The value at percentile `q` (0..100) of sorted `xs`: the nearest rank.
+fn percentile(sorted: [int], q: int) -> int {
+    if sorted.len() == 0 {
+        return 0;
+    }
+    let i = ((sorted.len() - 1) * q + 50) ~/ 100;
+    sorted.get(i) ?? 0
+}
+
+const BARS: str = "▁▂▃▄▅▆▇█";
+
+/// One block per value, scaled to the largest. With more values than
+/// `width`, each block is the largest value of its bucket, so a spike
+/// stays visible.
+// r[impl prof.query.sparkline]
+fn sparkline(xs: [int], width: int) -> str {
+    if xs.len() == 0 {
+        return "";
+    }
+    let n = xs.len();
+    if width >= 1 and width < n {
+        n = width;
+    }
+    let pooled: [int] = [];
+    let i = 0;
+    while i < n {
+        pooled.push(0);
+        i = i + 1;
+    }
+    let j = 0;
+    for x in xs {
+        let k = j * n ~/ xs.len();
+        if x > (pooled.get(k) ?? 0) {
+            pooled[k] = x;
+        }
+        j = j + 1;
+    }
+    let top = 1;
+    for x in pooled {
+        if x > top {
+            top = x;
+        }
+    }
+    let bars = BARS.chars();
+    let out: [str] = [];
+    for x in pooled {
+        out.push(bars.get((x * 7 + top ~/ 2) ~/ top) ?? "?");
+    }
+    out.join("")
+}
+
+/// A Markdown table: the header, the rule, the rows.
+fn table(head: [str], rows: [[str]]) -> str {
+    let lines: [str] = ["| " + head.join(" | ") + " |"];
+    let rule: [str] = [];
+    for _h in head {
+        rule.push("---");
+    }
+    lines.push("|" + rule.join("|") + "|");
+    for r in rows {
+        lines.push("| " + r.join(" | ") + " |");
+    }
+    lines.join(NL)
+}
+
+// ---------------------------------------------------------------- frames
+
+fn frame_durs(p: Profile) -> [int] {
+    let out: [int] = [];
+    for f in p.frames {
+        out.push(f.t1 - f.t0);
+    }
+    out
+}
+
+/// The median, the 95th percentile and the longest frame, in ns.
+struct FrameStats { count: int, p50: int, p95: int, max: int }
+
+fn frame_stats(p: Profile) -> FrameStats {
+    let s = sort_ints(frame_durs(p));
+    FrameStats { count = s.len(), p50 = percentile(s, 50), p95 = percentile(s, 95), max = percentile(s, 100) }
+}
+
+/// A 60 Hz frame budget.
+const BUDGET_NS: int = 16666667;
+
+/// The hitch line when no `ms=` is given: twice the median frame, and at
+/// least one and a half frame budgets.
+fn default_threshold(p: Profile) -> int {
+    let st = frame_stats(p);
+    let floor = BUDGET_NS + BUDGET_NS ~/ 2;
+    if st.p50 * 2 > floor {
+        return st.p50 * 2;
+    }
+    floor
+}
+
+// r[impl prof.query.frames]
+fn ask_frames(p: Profile, width: int) -> str {
+    let st = frame_stats(p);
+    if st.count == 0 {
+        return ["no frames", "more: util  top"].join(NL);
+    }
+    let over = 0;
+    for d in frame_durs(p) {
+        if d > BUDGET_NS {
+            over = over + 1;
+        }
+    }
+    [
+        f"{st.count} frames · p50 {ms_text(st.p50)} · p95 {ms_text(st.p95)} · max {ms_text(st.max)} · {over} over the {ms_text(BUDGET_NS)} budget",
+        sparkline(frame_durs(p), width),
+        "more: hitches  top  jit",
+    ].join(NL)
+}
+
+// ---------------------------------------------------------------- self time
+
+/// The time of span `i` that no deeper span and no wait on its lane
+/// covers. A wait inside a child counts against the child.
+fn self_time(p: Profile, i: int) -> int @scans {
+    let s = p.spans.get(i) ?? Span { lane = -1, t0 = 0, t1 = 0, depth = 0, cat = "", name = "" };
+    let own = s.t1 - s.t0;
+    for c in p.spans {
+        if c.lane == s.lane and c.depth == s.depth + 1 and c.t0 >= s.t0 and c.t1 <= s.t1 {
+            own = own - (c.t1 - c.t0);
+        }
+    }
+    for w in p.waits {
+        if w.lane == s.lane and w.t0 >= s.t0 and w.t1 <= s.t1 {
+            let in_child = false;
+            for c in p.spans {
+                if c.lane == s.lane and c.depth == s.depth + 1 and w.t0 >= c.t0 and w.t1 <= c.t1 {
+                    in_child = true;
+                }
+            }
+            if not in_child {
+                own = own - (w.t1 - w.t0);
+            }
+        }
+    }
+    if own < 0 {
+        return 0;
+    }
+    own
+}
+
+fn overlap(a0: int, a1: int, b0: int, b1: int) -> int {
+    let lo = if a0 > b0 { a0 } else { b0 };
+    let hi = if a1 < b1 { a1 } else { b1 };
+    if hi > lo {
+        return hi - lo;
+    }
+    0
+}
+
+// ---------------------------------------------------------------- hitches
+
+/// What cost a frame the most: the span with the most self time inside
+/// it, a wait inside it, a JIT compile or a GPU pass, whichever is
+/// longest.
+fn culprit(p: Profile, f: Frame, selfs: [int]) -> str @scans {
+    let best = "";
+    let best_ns = 0;
+    let i = 0;
+    for s in p.spans {
+        let ov = overlap(s.t0, s.t1, f.t0, f.t1);
+        let own = selfs.get(i) ?? 0;
+        let v = if own < ov { own } else { ov };
+        if v > best_ns {
+            best_ns = v;
+            best = f"{s.name} ({lane_name(p, s.lane)}) {ms_text(v)}";
+        }
+        i = i + 1;
+    }
+    for w in p.waits {
+        let v = overlap(w.t0, w.t1, f.t0, f.t1);
+        if v > best_ns {
+            best_ns = v;
+            best = f"wait on {w.on} ({lane_name(p, w.lane)}) {ms_text(v)}" + waited_for(p, f, w);
+        }
+    }
+    for j in p.jit {
+        if j.ev == "compile" and j.t >= f.t0 and j.t < f.t1 and j.dur > best_ns {
+            best_ns = j.dur;
+            best = f"jit compile {j.func} → {j.to_tier} {ms_text(j.dur)}";
+        }
+    }
+    for g in p.gpu {
+        let v = overlap(g.t0, g.t1, f.t0, f.t1);
+        if v > best_ns {
+            best_ns = v;
+            best = f"gpu pass {g.pass} ({g.shader}) {ms_text(v)}";
+        }
+    }
+    let extra: [str] = [];
+    for j in p.jit {
+        if j.ev == "deopt" and j.t >= f.t0 and j.t < f.t1 {
+            extra.push(f"deopt {j.func} {j.from_tier} → {j.to_tier}");
+        }
+    }
+    if extra.len() > 0 {
+        return best + "; " + extra.join("; ");
+    }
+    if best == "" {
+        return "-";
+    }
+    best
+}
+
+/// The other side of a wait: the longest GPU pass of the frame for a
+/// wait on the GPU, the longest JIT compile in the frame for a wait on
+/// the JIT. Empty when the wait names neither.
+fn waited_for(p: Profile, f: Frame, w: Wait) -> str @scans {
+    if w.on.starts_with("gpu") {
+        let best: GpuPass? = null;
+        let best_ns = 0;
+        for g in p.gpu {
+            if g.frame == f.id and g.t1 - g.t0 > best_ns {
+                best = g;
+                best_ns = g.t1 - g.t0;
+            }
+        }
+        return match best {
+            g? => f" ← gpu pass {g.pass} ({g.shader}) {ms_text(best_ns)}",
+            null => "",
+        };
+    }
+    if w.on.starts_with("jit") {
+        let best: JitEvent? = null;
+        let best_ns = 0;
+        for j in p.jit {
+            if j.ev == "compile" and j.t >= f.t0 and j.t < f.t1 and j.dur > best_ns {
+                best = j;
+                best_ns = j.dur;
+            }
+        }
+        return match best {
+            j? => f" ← jit compile {j.func} → {j.to_tier} {ms_text(best_ns)}",
+            null => "",
+        };
+    }
+    ""
+}
+
+fn all_self_times(p: Profile) -> [int] {
+    let out: [int] = [];
+    let i = 0;
+    while i < p.spans.len() {
+        out.push(self_time(p, i));
+        i = i + 1;
+    }
+    out
+}
+
+/// The frames longer than `threshold` ns. A frame exactly at the
+/// threshold is not a hitch.
+// r[impl prof.query.hitches]
+fn hitch_frames(p: Profile, threshold: int) -> [Frame] {
+    let out: [Frame] = [];
+    for f in p.frames {
+        if f.t1 - f.t0 > threshold {
+            out.push(f);
+        }
+    }
+    out
+}
+
+fn frame_dur(f: Frame) -> int {
+    f.t1 - f.t0
+}
+
+/// `fs` from the longest down.
+fn longest_first(fs: [Frame]) -> [Frame] {
+    let out: [Frame] = [];
+    for f in fs {
+        let at = out.len();
+        let i = 0;
+        while i < out.len() {
+            let g = out.get(i) ?? f;
+            if frame_dur(f) > frame_dur(g) {
+                at = i;
+                break;
+            }
+            i = i + 1;
+        }
+        let next: [Frame] = out.slice(0, at);
+        next.push(f);
+        for x in out.slice(at, out.len()) {
+            next.push(x);
+        }
+        out = next;
+    }
+    out
+}
+
+fn ask_hitches(p: Profile, threshold: int, n: int) -> str {
+    let th = if threshold > 0 { threshold } else { default_threshold(p) };
+    let st = frame_stats(p);
+    let hs = longest_first(hitch_frames(p, th));
+    if hs.len() == 0 {
+        return [f"no hitches: no frame of {st.count} took more than {ms_text(th)} (p50 {ms_text(st.p50)})", "more: frames  top"].join(NL);
+    }
+    let lost = 0;
+    for f in hs {
+        lost = lost + frame_dur(f) - st.p50;
+    }
+    let worst = hs.get(0) ?? Frame { id = 0, t0 = 0, t1 = 0 };
+    let selfs = all_self_times(p);
+    let base = t_first(p);
+    let rows: [[str]] = [];
+    let k = 0;
+    for f in hs {
+        if k < n {
+            rows.push([f"F{f.id}", ms_text(f.t0 - base), ms_text(frame_dur(f)), culprit(p, f, selfs)]);
+        }
+        k = k + 1;
+    }
+    let lines: [str] = [
+        f"{count_of(hs.len(), "hitch", "hitches")} over {ms_text(th)} cost {ms_text(lost)} past the p50; worst F{worst.id} {ms_text(frame_dur(worst))}",
+        table(["frame", "at", "time", "culprit"], rows),
+    ];
+    if hs.len() > n {
+        lines.push(f"+{count_of(hs.len() - n, "hitch", "hitches")} not shown");
+    }
+    lines.push(f"more: timeline from={ms_text(worst.t0 - base)}  top  jit");
+    lines.join(NL)
+}
+
+// ---------------------------------------------------------------- top
+
+/// The time of one name: its self time, its total time and its count.
+struct Hot { name: str, cat: str, self_ns: int, total_ns: int, count: int }
+
+fn add_hot(xs: [Hot], name: str, cat: str, own: int, total: int) -> () @scans {
+    for h in xs {
+        if h.name == name and h.cat == cat {
+            h.self_ns = h.self_ns + own;
+            h.total_ns = h.total_ns + total;
+            h.count = h.count + 1;
+            return;
+        }
+    }
+    xs.push(Hot { name, cat, self_ns = own, total_ns = total, count = 1 });
+}
+
+/// Hot spans by name and category, GPU passes by pass (`pass`) and by
+/// shader (`shader`).
+fn hot_list(p: Profile) -> [Hot] {
+    let out: [Hot] = [];
+    let selfs = all_self_times(p);
+    let i = 0;
+    for s in p.spans {
+        add_hot(out, s.name, s.cat, selfs.get(i) ?? 0, s.t1 - s.t0);
+        i = i + 1;
+    }
+    for g in p.gpu {
+        add_hot(out, g.pass, "pass", g.t1 - g.t0, g.t1 - g.t0);
+        add_hot(out, g.shader, "shader", g.t1 - g.t0, g.t1 - g.t0);
+    }
+    out
+}
+
+fn hot_key(h: Hot, by_total: bool) -> int {
+    if by_total {
+        return h.total_ns;
+    }
+    h.self_ns
+}
+
+fn sort_hot(xs: [Hot], by_total: bool) -> [Hot] {
+    let out: [Hot] = [];
+    for h in xs {
+        let at = out.len();
+        let i = 0;
+        while i < out.len() {
+            let g = out.get(i) ?? h;
+            if hot_key(h, by_total) > hot_key(g, by_total) {
+                at = i;
+                break;
+            }
+            i = i + 1;
+        }
+        let next: [Hot] = out.slice(0, at);
+        next.push(h);
+        for x in out.slice(at, out.len()) {
+            next.push(x);
+        }
+        out = next;
+    }
+    out
+}
+
+// r[impl prof.query.top]
+fn ask_top(p: Profile, by_total: bool, cat: str, n: int) -> str {
+    let all = sort_hot(hot_list(p), by_total);
+    let xs: [Hot] = [];
+    for h in all {
+        if cat == "" or h.cat == cat {
+            xs.push(h);
+        }
+    }
+    if xs.len() == 0 {
+        return [if cat == "" { "no spans" } else { f"no spans of category {cat}" }, "more: frames  util"].join(NL);
+    }
+    let span = t_last(p) - t_first(p);
+    let rows: [[str]] = [];
+    let k = 0;
+    for h in xs {
+        if k < n {
+            rows.push([h.name, h.cat, ms_text(h.self_ns), ms_text(h.total_ns), f"{h.count}", f"{pct(h.total_ns, span)}%"]);
+        }
+        k = k + 1;
+    }
+    let first = xs.get(0) ?? Hot { name = "", cat = "", self_ns = 0, total_ns = 0, count = 0 };
+    let by = if by_total { "total" } else { "self" };
+    let lines: [str] = [
+        f"hottest by {by} time: {first.name} ({first.cat}) {ms_text(hot_key(first, by_total))} over {first.count} calls, {pct(first.total_ns, span)}% of {ms_text(span)}",
+        table(["name", "cat", "self", "total", "calls", "util"], rows),
+    ];
+    if xs.len() > n {
+        lines.push(f"+{xs.len() - n} names not shown");
+    }
+    lines.push(if by_total { "more: top by=self  util  hitches" } else { "more: top by=total  util  hitches" });
+    lines.join(NL)
+}
+
+// ---------------------------------------------------------------- jit
+
+/// The JIT's work in counts and time.
+struct JitTally {
+    compiles: int,
+    by_tier: [int],
+    tier_ups: int,
+    deopts: int,
+    compile_ns: int,
+    transitions: [str],
+    transition_counts: [int],
+}
+
+// r[impl prof.query.jit]
+fn jit_tally(p: Profile) -> JitTally {
+    let by_tier: [int] = [];
+    for _t in TIERS {
+        by_tier.push(0);
+    }
+    let t = JitTally { compiles = 0, by_tier, tier_ups = 0, deopts = 0, compile_ns = 0, transitions = [], transition_counts = [] };
+    for j in p.jit {
+        if j.ev == "compile" {
+            t.compiles = t.compiles + 1;
+            t.compile_ns = t.compile_ns + j.dur;
+            let k = index_in(TIERS, j.to_tier);
+            if k >= 0 {
+                t.by_tier[k] = (t.by_tier.get(k) ?? 0) + 1;
+            }
+        } else {
+            if j.ev == "tier_up" {
+                t.tier_ups = t.tier_ups + 1;
+            } else if j.ev == "deopt" {
+                t.deopts = t.deopts + 1;
+            }
+            let key = f"{j.from_tier} → {j.to_tier}";
+            let at = index_in(t.transitions, key);
+            if at < 0 {
+                t.transitions.push(key);
+                t.transition_counts.push(1);
+            } else {
+                t.transition_counts[at] = (t.transition_counts.get(at) ?? 0) + 1;
+            }
+        }
+    }
+    t
+}
+
+fn ask_jit(p: Profile, n: int) -> str {
+    let t = jit_tally(p);
+    if p.jit.len() == 0 {
+        return ["no JIT events", "more: top  frames"].join(NL);
+    }
+    let span = t_last(p) - t_first(p);
+    let tiers: [str] = [];
+    let i = 0;
+    for name in TIERS {
+        tiers.push(f"{name} {t.by_tier.get(i) ?? 0}");
+        i = i + 1;
+    }
+    let moves: [str] = [];
+    let k = 0;
+    for m in t.transitions {
+        moves.push(f"{m} ×{t.transition_counts.get(k) ?? 0}");
+        k = k + 1;
+    }
+    // Compile time by function.
+    let hot: [Hot] = [];
+    for j in p.jit {
+        if j.ev == "compile" {
+            add_hot(hot, j.func, j.to_tier, j.dur, j.dur);
+        }
+    }
+    let rows: [[str]] = [];
+    let r = 0;
+    for h in sort_hot(hot, false) {
+        if r < n {
+            rows.push([h.name, h.cat, ms_text(h.self_ns), f"{h.count}"]);
+        }
+        r = r + 1;
+    }
+    [
+        f"jit: {count_of(t.compiles, "compile", "compiles")} ({tiers.join(", ")}), {count_of(t.tier_ups, "tier-up", "tier-ups")}, {count_of(t.deopts, "deopt", "deopts")}; compile {ms_text(t.compile_ns)}, {pct(t.compile_ns, span)}% of {ms_text(span)}",
+        "transitions: " + (if moves.len() == 0 { "none" } else { moves.join(", ") }),
+        table(["fn", "tier", "compile", "compiles"], rows),
+        "more: hitches  top cat=owner",
+    ].join(NL)
+}
+
+// ---------------------------------------------------------------- util
+
+/// The busy, wait and idle time of one lane over the trace.
+struct LaneUse { lane: int, name: str, kind: str, busy: int, wait: int, idle: int }
+
+// r[impl prof.query.util]
+fn lane_use(p: Profile) -> [LaneUse] {
+    let span = t_last(p) - t_first(p);
+    let out: [LaneUse] = [];
+    for l in p.lanes {
+        let busy = 0;
+        if l.kind == "gpu" {
+            for g in p.gpu {
+                busy = busy + (g.t1 - g.t0);
+            }
+        }
+        for s in p.spans {
+            if s.lane == l.id and s.depth == 0 {
+                busy = busy + (s.t1 - s.t0);
+            }
+        }
+        let wait = 0;
+        for w in p.waits {
+            if w.lane == l.id {
+                wait = wait + (w.t1 - w.t0);
+            }
+        }
+        // A wait inside a span is not busy time.
+        busy = busy - wait;
+        if busy < 0 {
+            busy = 0;
+        }
+        let idle = span - busy - wait;
+        if idle < 0 {
+            idle = 0;
+        }
+        out.push(LaneUse { lane = l.id, name = l.name, kind = l.kind, busy, wait, idle });
+    }
+    out
+}
+
+fn ask_util(p: Profile) -> str {
+    let span = t_last(p) - t_first(p);
+    let xs = lane_use(p);
+    if xs.len() == 0 {
+        return ["no lanes", "more: frames"].join(NL);
+    }
+    let rows: [[str]] = [];
+    let top = xs.get(0) ?? LaneUse { lane = 0, name = "", kind = "", busy = 0, wait = 0, idle = 0 };
+    let waits = top;
+    for u in xs {
+        rows.push([u.name, u.kind, f"{pct(u.busy, span)}%", f"{pct(u.wait, span)}%", f"{pct(u.idle, span)}%", ms_text(u.busy)]);
+        if u.busy > top.busy {
+            top = u;
+        }
+        if u.wait > waits.wait {
+            waits = u;
+        }
+    }
+    [
+        f"{xs.len()} lanes over {ms_text(span)}: busiest {top.name} {pct(top.busy, span)}%, most waiting {waits.name} {pct(waits.wait, span)}%",
+        table(["lane", "kind", "busy", "wait", "idle", "busy time"], rows),
+        "more: timeline  top",
+    ].join(NL)
+}
+
+// ---------------------------------------------------------------- timeline
+
+const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// One row per lane over [t0, t1), `width` columns. A column shows the
+/// letter of the deepest span that covers most of its slice, `·` for a
+/// wait and a space for idle time. The legend names the letters.
+// r[impl prof.query.timeline]
+fn prof_timeline(p: Profile, t0: int, t1: int, width: int) -> str {
+    let w = width;
+    if w < 10 {
+        w = 10;
+    }
+    if w > 200 {
+        w = 200;
+    }
+    let span = t1 - t0;
+    if span <= 0 {
+        return "empty window";
+    }
+    let letters = LETTERS.chars();
+    let names: [str] = [];
+    let label_w = 0;
+    for l in p.lanes {
+        if l.name.chars().len() > label_w {
+            label_w = l.name.chars().len();
+        }
+    }
+    let lines: [str] = [f"{ms_text(t0 - t_first(p))} … {ms_text(t1 - t_first(p))}, {ms_text(span ~/ w)} a column"];
+    for l in p.lanes {
+        let cells: [str] = [];
+        let col = 0;
+        while col < w {
+            let c0 = t0 + span * col ~/ w;
+            let c1 = t0 + span * (col + 1) ~/ w;
+            let best = "";
+            let best_ns = 0;
+            let best_depth = -1;
+            for s in p.spans {
+                if s.lane == l.id {
+                    let ov = overlap(s.t0, s.t1, c0, c1);
+                    if ov > 0 and (ov * 2 >= c1 - c0 or ov > best_ns) and s.depth >= best_depth {
+                        best = s.name;
+                        best_ns = ov;
+                        best_depth = s.depth;
+                    }
+                }
+            }
+            if l.kind == "gpu" {
+                for g in p.gpu {
+                    let ov = overlap(g.t0, g.t1, c0, c1);
+                    if ov > best_ns {
+                        best = g.pass;
+                        best_ns = ov;
+                    }
+                }
+            }
+            let waited = 0;
+            for x in p.waits {
+                if x.lane == l.id {
+                    waited = waited + overlap(x.t0, x.t1, c0, c1);
+                }
+            }
+            if waited * 2 >= c1 - c0 and waited > 0 {
+                cells.push("·");
+            } else if best == "" {
+                cells.push(" ");
+            } else {
+                let k = index_in(names, best);
+                if k < 0 {
+                    names.push(best);
+                    k = names.len() - 1;
+                }
+                cells.push(letters.get(k) ?? "#");
+            }
+            col = col + 1;
+        }
+        let pad: [str] = [];
+        let i = l.name.chars().len();
+        while i < label_w {
+            pad.push(" ");
+            i = i + 1;
+        }
+        lines.push(l.name + pad.join("") + " |" + cells.join("") + "|");
+    }
+    let legend: [str] = [];
+    let k = 0;
+    for nm in names {
+        legend.push(f"{letters.get(k) ?? "#"}={nm}");
+        k = k + 1;
+    }
+    lines.push("legend: " + legend.join(" ") + " ·=wait");
+    lines.join(NL)
+}
+
+// ---------------------------------------------------------------- the query
+
+/// The words of a query: the kind, then `key=value` pairs.
+struct Query { kind: str, keys: [str], vals: [str] }
+
+fn parse_query(q: str) -> Query {
+    let kind = "";
+    let keys: [str] = [];
+    let vals: [str] = [];
+    for w in q.trim().split(" ") {
+        if w == "" {
+            continue;
+        }
+        let kv = w.split("=");
+        if kv.len() == 2 {
+            keys.push(kv.get(0) ?? "");
+            vals.push(kv.get(1) ?? "");
+        } else if kind == "" {
+            kind = w;
+        }
+    }
+    Query { kind, keys, vals }
+}
+
+fn qget(q: Query, key: str, dflt: str) -> str {
+    let i = index_in(q.keys, key);
+    if i < 0 {
+        return dflt;
+    }
+    q.vals.get(i) ?? dflt
+}
+
+fn qint(q: Query, key: str, dflt: int) -> int {
+    let v = qget(q, key, "");
+    let n = v.to_int();
+    n ?? dflt
+}
+
+/// A time in ms as a person types it (`33.4`, `33.4ms`), in ns; -1 when it
+/// does not parse.
+fn ms_arg(v: str) -> int {
+    let t = v.trim();
+    if t.ends_with("ms") {
+        t = t.slice(0, t.chars().len() - 2);
+    }
+    let x = t.to_float();
+    match x {
+        f? => (f * 1000000.0).round().to_int(),
+        null => -1,
+    }
+}
+
+/// Answers one query on one profile as text: the finding on line 1, the
+/// evidence, then `more:` with the next queries to ask.
+// r[impl prof.query]
+fn prof_ask(p: Profile, query: str) -> str {
+    let q = parse_query(query);
+    let n = qint(q, "n", 8);
+    if q.kind == "frames" {
+        return ask_frames(p, qint(q, "width", 60));
+    }
+    if q.kind == "hitches" {
+        let ms = qget(q, "ms", "");
+        let th = if ms == "" { 0 } else { ms_arg(ms) };
+        if th < 0 {
+            return f"hitches: ms= takes a time in ms, such as ms=33.4 (got {ms})";
+        }
+        return ask_hitches(p, th, n);
+    }
+    if q.kind == "top" {
+        let by = qget(q, "by", "self");
+        if by != "self" and by != "total" {
+            return f"top: by= is self or total (got {by})";
+        }
+        return ask_top(p, by == "total", qget(q, "cat", ""), n);
+    }
+    if q.kind == "jit" {
+        return ask_jit(p, n);
+    }
+    if q.kind == "util" {
+        return ask_util(p);
+    }
+    if q.kind == "timeline" {
+        let base = t_first(p);
+        let from = ms_arg(qget(q, "from", "0"));
+        let to_text = qget(q, "to", "");
+        let to = if to_text == "" { -1 } else { ms_arg(to_text) };
+        let t0 = base + (if from < 0 { 0 } else { from });
+        let t1 = if to <= 0 { t_last(p) } else { base + to };
+        return prof_timeline(p, t0, t1, qint(q, "width", 60));
+    }
+    f"unknown query {q.kind}; ask one of: " + QUERY_KINDS.join(", ")
+}
+
+// ---------------------------------------------------------------- diff
+
+/// Self time per frame of each span name.
+fn per_frame(p: Profile) -> [Hot] {
+    let frames = if p.frames.len() == 0 { 1 } else { p.frames.len() };
+    let out: [Hot] = [];
+    for h in hot_list(p) {
+        out.push(Hot { name = h.name, cat = h.cat, self_ns = h.self_ns ~/ frames, total_ns = h.total_ns ~/ frames, count = h.count });
+    }
+    out
+}
+
+fn hot_self(xs: [Hot], name: str, cat: str) -> int @scans {
+    for h in xs {
+        if h.name == name and h.cat == cat {
+            return h.self_ns;
+        }
+    }
+    0
+}
+
+/// -1 faster, 0 within 3 %, 1 slower.
+fn direction(a: int, b: int) -> int {
+    if b * 100 < a * 97 {
+        return -1;
+    }
+    if b * 100 > a * 103 {
+        return 1;
+    }
+    0
+}
+
+/// Compares a baseline with a candidate: the verdict on line 1, then the
+/// frame, hitch and JIT numbers, then the spans that moved most.
+// r[impl prof.diff]
+fn prof_diff(base: Profile, cand: Profile, n: int) -> str {
+    let a = frame_stats(base);
+    let b = frame_stats(cand);
+    let th = default_threshold(base);
+    let ha = hitch_frames(base, th).len();
+    let hb = hitch_frames(cand, th).len();
+    let ja = jit_tally(base);
+    let jb = jit_tally(cand);
+    let d = direction(a.p95, b.p95);
+    let verdict = if d > 0 { "regression" } else if d < 0 { "improvement" } else if hb > ha { "regression" } else if hb < ha { "improvement" } else { "no change" };
+    let rows: [[str]] = [
+        ["p50", ms_text(a.p50), ms_text(b.p50), delta_text(b.p50 - a.p50), change_pct(a.p50, b.p50)],
+        ["p95", ms_text(a.p95), ms_text(b.p95), delta_text(b.p95 - a.p95), change_pct(a.p95, b.p95)],
+        ["max", ms_text(a.max), ms_text(b.max), delta_text(b.max - a.max), change_pct(a.max, b.max)],
+        [f"hitches > {ms_text(th)}", f"{ha}", f"{hb}", f"{hb - ha}", change_pct(ha, hb)],
+        ["jit compile", ms_text(ja.compile_ns), ms_text(jb.compile_ns), delta_text(jb.compile_ns - ja.compile_ns), change_pct(ja.compile_ns, jb.compile_ns)],
+        ["deopts", f"{ja.deopts}", f"{jb.deopts}", f"{jb.deopts - ja.deopts}", change_pct(ja.deopts, jb.deopts)],
+    ];
+    // The spans whose self time per frame moved most.
+    let pa = per_frame(base);
+    let pb = per_frame(cand);
+    let keys: [Hot] = [];
+    for h in pa {
+        add_hot(keys, h.name, h.cat, 0, 0);
+    }
+    for h in pb {
+        add_hot(keys, h.name, h.cat, 0, 0);
+    }
+    let moved: [Hot] = [];
+    for k in keys {
+        let x = hot_self(pa, k.name, k.cat);
+        let y = hot_self(pb, k.name, k.cat);
+        let dd = y - x;
+        moved.push(Hot { name = k.name, cat = k.cat, self_ns = if dd < 0 { 0 - dd } else { dd }, total_ns = dd, count = 0 });
+    }
+    let span_rows: [[str]] = [];
+    let i = 0;
+    for m in sort_hot(moved, false) {
+        if i < n and m.self_ns > 0 {
+            let x = hot_self(pa, m.name, m.cat);
+            let y = hot_self(pb, m.name, m.cat);
+            span_rows.push([m.name, m.cat, ms_text(x), ms_text(y), delta_text(y - x)]);
+        }
+        i = i + 1;
+    }
+    [
+        f"{verdict}: p95 {ms_text(a.p95)} → {ms_text(b.p95)} ({change_pct(a.p95, b.p95)}), hitches {ha} → {hb}, deopts {ja.deopts} → {jb.deopts}",
+        table(["metric", "base", "cand", "change", "%"], rows),
+        "self time per frame, most moved:",
+        table(["name", "cat", "base", "cand", "change"], span_rows),
+        "more: hitches (on cand)  jit  top",
+    ].join(NL)
+}
+
+// ---------------------------------------------------------------- samples
+
+/// A deterministic spread in 0..12, so sample frames are not all equal.
+fn jitter(i: int) -> int {
+    (i * 7919 + 13) mod 13
+}
+
+const T_START: int = 1000000000;
+const UNIX_START: int = 1797552000000;
+const FUNCS: [str] = ["script.tick", "physics.step", "ai.plan", "ui.layout", "anim.blend", "net.poll"];
+
+fn jit_ev(t: int, ev: str, func: str, from_tier: str, to_tier: str, dur: int) -> JitEvent {
+    JitEvent { t, lane = 2, ev, func, from_tier, to_tier, dur }
+}
+
+/// A game-like trace of 48 frames on four lanes: main (CPU), vm, a JIT
+/// owner and the GPU. The candidate (`regressed`) has three hitches: a
+/// slow Cranelift compile that the main lane waits on (F11), a deopt of
+/// `physics.step` back to bytecode (F30) and a heavy bloom pass (F41).
+/// The baseline has the same work with a fast compile, no deopt and a
+/// light bloom.
+// r[impl prof.sample]
+fn sample_profile(regressed: bool) -> Profile {
+    let p = profile_new(T_START, UNIX_START);
+    p.lanes.push(Lane { id = 0, kind = "cpu", name = "main" });
+    p.lanes.push(Lane { id = 1, kind = "vm", name = "vm" });
+    p.lanes.push(Lane { id = 2, kind = "owner", name = "jit-owner" });
+    p.lanes.push(Lane { id = 3, kind = "gpu", name = "gpu" });
+    let ms = 1000000;
+    let t = T_START;
+    let i = 0;
+    while i < 48 {
+        let f0 = t;
+        // The JIT: bytecode first, then tier-ups.
+        if i < 6 {
+            let fname = FUNCS.get(i) ?? "?";
+            p.jit.push(jit_ev(f0 + 100000, "compile", fname, "bytecode", "bytecode", 300000 + 20000 * i));
+        }
+        if i == 5 {
+            p.jit.push(jit_ev(f0 + 200000, "compile", "script.tick", "bytecode", "cranelift", 2 * ms));
+            p.jit.push(jit_ev(f0 + 2300000, "tier_up", "script.tick", "bytecode", "cranelift", 0));
+        }
+        if i == 8 {
+            p.jit.push(jit_ev(f0 + 200000, "compile", "ai.plan", "bytecode", "cranelift", 3 * ms));
+            p.jit.push(jit_ev(f0 + 3300000, "tier_up", "ai.plan", "bytecode", "cranelift", 0));
+        }
+        let compile11 = if regressed { 20 * ms } else { 4 * ms };
+        if i == 11 {
+            p.jit.push(jit_ev(f0 + 200000, "compile", "physics.step", "bytecode", "cranelift", compile11));
+            p.jit.push(jit_ev(f0 + 200000 + compile11 + 100000, "tier_up", "physics.step", "bytecode", "cranelift", 0));
+            p.spans.push(Span { lane = 2, t0 = f0 + 200000, t1 = f0 + 200000 + compile11, depth = 0, cat = "owner", name = "jit.compile" });
+        }
+        if i == 20 {
+            p.jit.push(jit_ev(f0 + 300000, "compile", "script.tick", "cranelift", "opt", 6 * ms));
+            p.jit.push(jit_ev(f0 + 6400000, "tier_up", "script.tick", "cranelift", "opt", 0));
+            p.spans.push(Span { lane = 2, t0 = f0 + 300000, t1 = f0 + 6300000, depth = 0, cat = "owner", name = "jit.compile" });
+        }
+        if regressed and i == 30 {
+            p.jit.push(jit_ev(f0 + 1500000, "deopt", "physics.step", "cranelift", "bytecode", 0));
+        }
+        if regressed and i == 33 {
+            p.jit.push(jit_ev(f0 + 200000, "compile", "physics.step", "bytecode", "cranelift", 5 * ms));
+            p.jit.push(jit_ev(f0 + 5300000, "tier_up", "physics.step", "bytecode", "cranelift", 0));
+            p.spans.push(Span { lane = 2, t0 = f0 + 200000, t1 = f0 + 5200000, depth = 0, cat = "owner", name = "jit.compile" });
+        }
+        // The main lane: input, update (the VM runs the scripts), layout, draw.
+        let input = 400000 + 10000 * jitter(i);
+        let wait_jit = if i == 11 { compile11 - 1 * ms } else { 0 };
+        let physics = if regressed and i >= 30 and i < 33 { 19 * ms + 100000 * jitter(i) } else { 2 * ms + 50000 * jitter(i) };
+        let script = if i > 5 { 1500000 } else { 3 * ms };
+        let update = 600000 + script + physics;
+        let layout = 1500000 + 20000 * jitter(i);
+        let draw = 2 * ms + 30000 * jitter(i);
+        let a = f0;
+        p.spans.push(Span { lane = 0, t0 = a, t1 = a + input, depth = 1, cat = "cpu", name = "input" });
+        a = a + input;
+        if wait_jit > 0 {
+            p.waits.push(Wait { lane = 0, t0 = a, t1 = a + wait_jit, on = "jit.install physics.step" });
+            a = a + wait_jit;
+        }
+        let u0 = a;
+        p.spans.push(Span { lane = 0, t0 = a, t1 = a + update, depth = 1, cat = "cpu", name = "update" });
+        p.spans.push(Span { lane = 1, t0 = u0 + 300000, t1 = u0 + 300000 + script + physics, depth = 0, cat = "vm", name = "vm.run" });
+        p.spans.push(Span { lane = 1, t0 = u0 + 300000, t1 = u0 + 300000 + script, depth = 1, cat = "vm", name = "script.tick" });
+        p.spans.push(Span { lane = 1, t0 = u0 + 300000 + script, t1 = u0 + 300000 + script + physics, depth = 1, cat = "vm", name = "physics.step" });
+        a = a + update;
+        p.spans.push(Span { lane = 0, t0 = a, t1 = a + layout, depth = 1, cat = "cpu", name = "layout" });
+        a = a + layout;
+        p.spans.push(Span { lane = 0, t0 = a, t1 = a + draw, depth = 1, cat = "cpu", name = "draw" });
+        a = a + draw;
+        // The GPU runs the frame's passes after the draw.
+        let bloom = if i == 41 { (if regressed { 26 * ms } else { 3 * ms }) } else { 1 * ms };
+        let g = a + 200000;
+        let passes: [str] = ["shadow", "main", "bloom", "ui"];
+        let shaders: [str] = ["depth_only", "pbr", "bloom_blur", "sdf_text"];
+        let lens: [int] = [1200000, 3500000 + 40000 * jitter(i), bloom, 600000];
+        let k = 0;
+        while k < 4 {
+            let len = lens.get(k) ?? 0;
+            p.gpu.push(GpuPass { frame = i, t0 = g, t1 = g + len, pass = passes.get(k) ?? "?", shader = shaders.get(k) ?? "?" });
+            g = g + len;
+            k = k + 1;
+        }
+        // A long GPU frame makes the main lane wait for its fence.
+        if g - a > 8 * ms {
+            p.waits.push(Wait { lane = 0, t0 = a, t1 = g - 6 * ms, on = "gpu.fence" });
+            a = g - 6 * ms;
+        }
+        p.spans.push(Span { lane = 0, t0 = f0, t1 = a, depth = 0, cat = "cpu", name = "frame" });
+        p.frames.push(Frame { id = i, t0 = f0, t1 = a });
+        // The next frame starts at the next vsync.
+        let next = f0 + BUDGET_NS;
+        while next < a {
+            next = next + BUDGET_NS;
+        }
+        t = next;
+        i = i + 1;
+    }
+    p
+}
+
+/// A built-in trace by name: `sample` (the candidate) or `sample-base`.
+fn sample_by_name(name: str) -> Profile? {
+    if name == "sample" {
+        return sample_profile(true);
+    }
+    if name == "sample-base" {
+        return sample_profile(false);
+    }
+    null
+}
+
+/// A small trace with every record kind, for tests that cut it at every
+/// byte.
+fn tiny_profile() -> Profile {
+    let p = profile_new(5000, 1797552000123);
+    p.lanes.push(Lane { id = 0, kind = "cpu", name = "main" });
+    p.lanes.push(Lane { id = 3, kind = "gpu", name = "gpu" });
+    let f = 0;
+    while f < 3 {
+        let t = 10000000 + f * BUDGET_NS;
+        let d = if f == 1 { 30000000 } else { 9000000 };
+        p.spans.push(Span { lane = 0, t0 = t, t1 = t + d, depth = 0, cat = "cpu", name = "frame" });
+        p.spans.push(Span { lane = 0, t0 = t + 100, t1 = t + d - 100, depth = 1, cat = "vm", name = "tick" });
+        p.waits.push(Wait { lane = 0, t0 = t + d - 100, t1 = t + d, on = "fence" });
+        p.gpu.push(GpuPass { frame = f, t0 = t + 1000, t1 = t + 4000, pass = "main", shader = "pbr" });
+        p.jit.push(JitEvent { t = t + 50, lane = 0, ev = if f == 2 { "deopt" } else { "compile" }, func = "tick", from_tier = "cranelift", to_tier = if f == 2 { "bytecode" } else { "opt" }, dur = 1000 * f });
+        p.frames.push(Frame { id = f, t0 = t, t1 = t + d });
+        f = f + 1;
+    }
+    p
+}
+
+/// The bytes of a built-in trace, closed.
+fn sample_bytes(name: str) -> [int] {
+    let p = sample_by_name(name) ?? tiny_profile();
+    encode(p, true)
+}
+
+// ---------------------------------------------------------------- own checks
+
+check zigzag(-1) == 1
+check unzigzag(zigzag(-64)) == -64
+check ms_text(16666667) == "16.7ms"
+check ms_text(2000000) == "2ms"
+check ms_text(42000) == "42µs"
+check change_pct(100, 150) == "+50%"
+check change_pct(100, 50) == "-50%"
+check sparkline([0, 1, 7], 0) == "▁▂█"
+check QUERY_KINDS.join(",") == "frames,hitches,top,jit,util,timeline"

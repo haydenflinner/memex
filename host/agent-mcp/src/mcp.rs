@@ -27,7 +27,10 @@ the user and need a key with scope all. memex_ui_find reads the page's semantic 
 readers read); memex_ui_act does one action on one node by id, and refuses with user_intervened when you
 send the if_user_seq you read and the person used the page since then. memex_tweak_list lists a code card's
 tunable values (sizes with units, colours, eases, choices, words); memex_tweak_apply writes one as an exact
-splice, live with done:false, and one gesture is one undo step; memex_tweak_final commits or reverts it.";
+splice, live with done:false, and one gesture is one undo step; memex_tweak_final commits or reverts it.
+memex_prof_query asks a profile trace one question (frames, hitches, top, jit, util, timeline) and answers
+compact text, finding first; a trace cut by a crash reads to its last whole record; memex_prof_diff
+compares a baseline trace with a candidate.";
 
 const RESOURCES: &[(&str, &str, &str, &str)] = &[
     ("nina://pages", "pages", "Pages", "The workspace's pages (name, id, open)."),
@@ -590,6 +593,9 @@ async fn tool_call(mcp: &Arc<Mcp>, name: &str, args: &Value) -> Result<Value, St
     } else if crate::tweak::is_tweak_tool(name) {
         // r[impl tweak.if-user-seq]
         crate::tweak::shape(name, result)
+    } else if crate::prof::is_prof_tool(name) {
+        // r[impl prof.agent-tools]
+        crate::prof::shape(name, result)
     } else {
         result
     };

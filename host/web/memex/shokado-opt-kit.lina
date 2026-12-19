@@ -1,0 +1,669 @@
+// shokado-opt-kit: models of three Shokado shader passes, in pure Lina.
+//
+// `tools/lina` runs it, a page imports it with `use "shokado-opt-kit";`,
+// and tsgen ejects it for the browser. The Rust passes live in
+// host/shokado-wasm/src/{precise,short_circuit,structured_opt}.rs. This
+// kit computes the same steps on a model, so a page can show each step
+// and a test can check each law with no GPU and no build.
+//
+// 1. precise_math. A GPU may return `a / b` and `sqrt(x)` up to 3 ulp
+//    from the nearest float; the checked VM (`skd_vm`) rounds them
+//    correctly. A wider `check` tolerance hides that drift, and it hides
+//    a real 1 ulp bug as well. An opt-in module instead corrects the
+//    hardware result with exact arithmetic: Dekker's product gives the
+//    exact remainder, and the remainder says whether the candidate or a
+//    neighbour is nearer. Modules that do not ask keep the fast ops.
+// 2. Strict `&&` and `||`. An eager `y != 0 && x / y > 1` divides by
+//    zero. The fix is in the expression builder: the right side goes in
+//    an `if`, so it runs only when the left side leaves the result open.
+//    A per-backend workaround would need the same fix in each of WGSL,
+//    GLSL ES and the VM, and a new backend would get it wrong again.
+// 3. One-shot loops. The inliner wraps a callee with an early `return`
+//    in `loop { ...; break }`. The loop runs once, but every backend
+//    emits a back edge for it. The pass turns each `if c { A; break }`
+//    guard into `if c { A } else { rest }` and drops the loop. It runs
+//    once, on the shared IR, for every target.
+//
+// f32 arithmetic here is exact. A Lina float is an f64. The f64 result of
+// +, -, *, / or sqrt on two f32 values, rounded once to f32, is the
+// correctly rounded f32 result: 53 bits is more than 2 * 24 + 2.
+//
+// Adapted from Makepad `platform/shader/src/shader_ir_precise.rs`,
+// `shader_ir_opt.rs` and `shader_ir_short_circuit.rs` (Copyright (c) 2023
+// Makepad B.V., MIT License). See host/web/lessons/credits.memex.
+// r[impl shokado.precise.model]
+
+const NL: str = "\n"
+
+// ------------------------------------------------------------ f32 model
+
+/// 2^k, exact for any k an f32 needs, by repeated squaring.
+fn pow2(k: int) -> float {
+    let n = if k < 0 { 0 - k } else { k }
+    let base = 2.0
+    let r = 1.0
+    while n > 0 {
+        if n mod 2 == 1 { r = r * base }
+        base = base * base
+        n = n ~/ 2
+    }
+    if k < 0 { 1.0 / r } else { r }
+}
+
+/// The e with 2^e <= a < 2^(e+1), for a finite a > 0. Steps of 16 first.
+fn exponent_of(a: float) -> int {
+    let e = 0
+    let p = 1.0
+    if a >= 1.0 {
+        while p * 65536.0 <= a { p = p * 65536.0; e = e + 16; }
+        while p * 2.0 <= a { p = p * 2.0; e = e + 1; }
+    } else {
+        while p / 65536.0 > a { p = p / 65536.0; e = e - 16; }
+        while p > a { p = p / 2.0; e = e - 1; }
+    }
+    e
+}
+
+fn is_nan(x: float) -> bool { x != x }
+
+fn is_inf(x: float) -> bool { x == 1.0 / 0.0 or x == -1.0 / 0.0 }
+
+/// The nearest f32 to x, ties to even, with subnormals and overflow to inf.
+fn round_f32(x: float) -> float {
+    if is_nan(x) or x == 0.0 or is_inf(x) { return x }
+    let a = x.abs()
+    let e = exponent_of(a)
+    let quantum = if e < -126 { pow2(-149) } else { pow2(e - 23) }
+    let n = a / quantum
+    let fl = n.floor()
+    let frac = n - fl
+    let k = fl
+    if frac > 0.5 { k = fl + 1.0 }
+    if frac == 0.5 and (fl / 2.0).floor() * 2.0 != fl { k = fl + 1.0 }
+    let r = k * quantum
+    if r >= pow2(128) { r = 1.0 / 0.0 }
+    if x < 0.0 { 0.0 - r } else { r }
+}
+
+fn fadd(a: float, b: float) -> float { round_f32(a + b) }
+fn fsub(a: float, b: float) -> float { round_f32(a - b) }
+fn fmul(a: float, b: float) -> float { round_f32(a * b) }
+fn fdiv(a: float, b: float) -> float { round_f32(a / b) }
+fn fsqrt(a: float) -> float { if a < 0.0 { 0.0 / 0.0 } else { round_f32(a.sqrt()) } }
+
+/// The IEEE-754 bits of an f32 value. Every NaN packs as 0x7fc00000.
+// r[impl shokado.precise.model.bits]
+fn f32_bits(x: float) -> int {
+    if is_nan(x) { return 2143289344 }
+    let neg = x < 0.0 or (x == 0.0 and 1.0 / x < 0.0)
+    let a = x.abs()
+    let sign = if neg { 2147483648 } else { 0 }
+    if a == 0.0 { return sign }
+    if is_inf(a) { return sign + 2139095040 }
+    let e = exponent_of(a)
+    if e < -126 { return sign + (a / pow2(-149)).to_int() }
+    sign + (e + 127) * 8388608 + (a / pow2(e - 23)).to_int() - 8388608
+}
+
+/// The f32 value of 32 bits.
+fn f32_from_bits(b: int) -> float {
+    let sign = if b >= 2147483648 { -1.0 } else { 1.0 }
+    let u = b mod 2147483648
+    let e = u ~/ 8388608
+    let m = u mod 8388608
+    if e == 255 { return if m == 0 { sign / 0.0 } else { 0.0 / 0.0 } }
+    if e == 0 { return sign * m.to_float() * pow2(-149) }
+    sign * (8388608 + m).to_float() * pow2(e - 150)
+}
+
+/// Bits on a line where neighbouring floats differ by one, negatives below zero.
+fn ordered(b: int) -> int { if b >= 2147483648 { 2147483648 - b } else { b } }
+
+/// How many floats apart a and b are, counted through zero.
+// r[impl shokado.precise.model.ulp]
+fn ulp_diff_f32(a: float, b: float) -> int {
+    let d = ordered(f32_bits(a)) - ordered(f32_bits(b))
+    if d < 0 { 0 - d } else { d }
+}
+
+/// The float k steps from x on the ordered line: a model of GPU drift.
+fn f32_step(x: float, k: int) -> float {
+    let o = ordered(f32_bits(x)) + k
+    f32_from_bits(if o < 0 { 2147483648 - o } else { o })
+}
+
+const HEX: [str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+/// Eight hex digits of 32 bits, for a person to read.
+fn hex32(b: int) -> str {
+    let out = ""
+    let v = b
+    for _i in 0..8 {
+        out = (HEX.get(v mod 16) ?? "0") + out
+        v = v ~/ 16
+    }
+    "0x" + out
+}
+
+// ------------------------------------------------------------ precise_math
+
+/// 2^-60 and 2^60: outside them the helpers keep the hardware result.
+const LO: float = 8.673617379884035e-19
+const HI: float = 1.152921504606847e18
+/// Three tries cover the 3 ulp that Vulkan allows for sqrt.
+const TRIES: int = 3
+
+fn in_range(v: float) -> bool { v > LO and v < HI }
+
+/// Veltkamp's split: the high 12 bits of v.
+fn split_hi(v: float) -> float {
+    let c = fmul(4097.0, v)
+    fsub(c, fsub(c, v))
+}
+
+/// a - q * b with no rounding, for q * b within a factor two of a.
+fn exact_remainder(a: float, q: float, b: float) -> float {
+    let p = fmul(q, b)
+    let qh = split_hi(q)
+    let ql = fsub(q, qh)
+    let bh = split_hi(b)
+    let bl = fsub(b, bh)
+    let err = fadd(fadd(fadd(fsub(fmul(qh, bh), p), fmul(qh, bl)), fmul(ql, bh)), fmul(ql, bl))
+    fsub(fsub(a, p), err)
+}
+
+/// One correcting step of a positive quotient candidate q of aa / ab.
+fn div_try(aa: float, ab: float, q: float) -> float {
+    let r = exact_remainder(aa, q, ab)
+    let up = f32_step(q, 1)
+    let dn = f32_step(q, -1)
+    let near_up = fmul(2.0, r) < fmul(ab, fsub(up, q))
+    let near_dn = 0.0 - fmul(2.0, r) < fmul(ab, fsub(q, dn))
+    if r >= 0.0 { if near_up { q } else { up } } else { if near_dn { q } else { dn } }
+}
+
+/// The nearest f32 to a / b, from a hardware quotient hw within 3 ulp.
+// r[impl shokado.precise.model.div]
+fn correct_div(a: float, b: float, hw: float) -> float {
+    let aa = a.abs()
+    let ab = b.abs()
+    let aq = hw.abs()
+    if !(in_range(aa) and in_range(ab) and in_range(aq)) { return hw }
+    let c = aq
+    for _i in 0..TRIES { c = div_try(aa, ab, c) }
+    if hw < 0.0 { 0.0 - c } else { c }
+}
+
+/// One correcting step of a root candidate s of x.
+fn sqrt_try(x: float, s: float) -> float {
+    let r = exact_remainder(x, s, s)
+    let up = f32_step(s, 1)
+    let dn = f32_step(s, -1)
+    let near_up = r <= fmul(s, fsub(up, s))
+    let near_dn = 0.0 - r < fmul(s, fsub(s, dn))
+    if r >= 0.0 { if near_up { s } else { up } } else { if near_dn { s } else { dn } }
+}
+
+/// The nearest f32 to sqrt(x), from a hardware root hw within 3 ulp.
+// r[impl shokado.precise.model.sqrt]
+fn correct_sqrt(x: float, hw: float) -> float {
+    if !in_range(x) { return hw }
+    let c = hw
+    for _i in 0..TRIES { c = sqrt_try(x, c) }
+    c
+}
+
+/// `n` as `places` digits, with zeros in front.
+fn pad_digits(n: int, places: int) -> str {
+    let out = f"{n}"
+    let limit = 1
+    for _i in 0..places - 1 {
+        limit = limit * 10
+        if n < limit { out = "0" + out }
+    }
+    out
+}
+
+/// A float as a person writes it, to 4 decimal places with no trailing
+/// zeros, the same in Lina and TypeScript. A value outside [1e-4, 1e9)
+/// shows its bits.
+fn num(x: float) -> str {
+    if x == 0.0 { return "0" }
+    let a = x.abs()
+    if is_nan(x) or is_inf(x) or a < 0.0001 or a >= 1000000000.0 { return hex32(f32_bits(x)) }
+    let scaled = (a * 10000.0 + 0.5).floor().to_int()
+    let whole = scaled ~/ 10000
+    let frac = scaled mod 10000
+    let places = 4
+    while places > 0 and frac mod 10 == 0 {
+        frac = frac ~/ 10
+        places = places - 1
+    }
+    let sign = if x < 0.0 { "-" } else { "" }
+    if places == 0 { sign + f"{whole}" } else { sign + f"{whole}." + pad_digits(frac, places) }
+}
+
+/// One operation seen three ways: the VM's exact bits, a GPU result that
+/// drifted, and the precise helper's correction of that GPU result.
+struct ParityRow { label: str, exact: float, gpu: float, fixed: float, gpu_ulps: int, fixed_ulps: int }
+
+fn parity_row(label: str, exact: float, gpu: float, fixed: float) -> ParityRow {
+    ParityRow { label, exact, gpu, fixed, gpu_ulps = ulp_diff_f32(gpu, exact), fixed_ulps = ulp_diff_f32(fixed, exact) }
+}
+
+/// a / b with the GPU result `drift` ulp off.
+fn div_row(a: float, b: float, drift: int) -> ParityRow {
+    let fa = round_f32(a)
+    let fb = round_f32(b)
+    let exact = fdiv(fa, fb)
+    let gpu = f32_step(exact, drift)
+    parity_row(num(fa) + " / " + num(fb), exact, gpu, correct_div(fa, fb, gpu))
+}
+
+/// sqrt(x) with the GPU result `drift` ulp off.
+fn sqrt_row(x: float, drift: int) -> ParityRow {
+    let fx = round_f32(x)
+    let exact = fsqrt(fx)
+    let gpu = f32_step(exact, drift)
+    parity_row("sqrt(" + num(fx) + ")", exact, gpu, correct_sqrt(fx, gpu))
+}
+
+fn row_line(r: ParityRow) -> str {
+    f"{r.label}: vm {hex32(f32_bits(r.exact))} · gpu {hex32(f32_bits(r.gpu))} ({r.gpu_ulps} ulp) · precise {hex32(f32_bits(r.fixed))} ({r.fixed_ulps} ulp)"
+}
+
+/// A small linear congruential generator, so each run sees the same floats.
+fn next_seed(seed: int) -> int { (seed * 1103515245 + 12345) mod 2147483648 }
+
+/// A drift like a GPU's: most results exact, about one in five 1 ulp off,
+/// a few 2 or 3 ulp off.
+fn vulkan_drift(seed: int) -> int {
+    let r = (seed ~/ 65536) mod 100
+    if r < 72 { 0 } else if r < 82 { 1 } else if r < 92 { -1 } else if r < 96 { 2 } else if r < 99 { -2 } else { 3 }
+}
+
+/// A positive normal f32 with an exponent in lo_e .. lo_e + span.
+fn sample_f32(seed: int, lo_e: int, span: int) -> float {
+    let e = lo_e + (seed ~/ 65536) mod span
+    let m = (seed mod 65536) * 128 + (seed ~/ 4096) mod 128
+    f32_from_bits((e + 127) * 8388608 + m mod 8388608)
+}
+
+/// Counts over a sweep of random divisions and roots.
+struct Sweep { ops: int, gpu_off: int, fixed_off: int, worst_gpu: int, kept: int }
+
+/// `n` random divisions and `n` roots with Vulkan-like drift.
+// r[impl shokado.precise.model.sweep]
+fn sweep(seed: int, n: int) -> Sweep {
+    let s = seed
+    let out = Sweep { ops = 0, gpu_off = 0, fixed_off = 0, worst_gpu = 0, kept = 0 }
+    for _i in 0..n {
+        s = next_seed(s)
+        let a = sample_f32(s, -30, 60)
+        s = next_seed(s)
+        let b = sample_f32(s, -30, 60)
+        s = next_seed(s)
+        let rows = [div_row(a, b, vulkan_drift(s)), sqrt_row(a, vulkan_drift(next_seed(s)))]
+        for r in rows {
+            out.ops = out.ops + 1
+            if r.gpu_ulps > 0 { out.gpu_off = out.gpu_off + 1 }
+            if r.fixed_ulps > 0 { out.fixed_off = out.fixed_off + 1 }
+            if r.gpu_ulps > out.worst_gpu { out.worst_gpu = r.gpu_ulps }
+            if f32_bits(r.fixed) == f32_bits(r.gpu) and r.gpu_ulps > 0 { out.kept = out.kept + 1 }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ strict && and ||
+
+/// What a right side does when it runs.
+const RHS_DIV: str = "div"
+const RHS_INDEX: str = "index"
+
+const TRAP_DIV: str = "trap: divide by zero"
+const TRAP_INDEX: str = "trap: index out of bounds"
+
+/// `lhs op rhs`. The right side is `x / y > 1` (RHS_DIV) or `buf[x] > 0`
+/// over a buffer of length `y` that holds 1, 2, 3, ... (RHS_INDEX).
+struct Guard { op: str, lhs: bool, rhs: str, x: int, y: int }
+
+fn guard(op: str, lhs: bool, rhs: str, x: int, y: int) -> Guard { Guard { op, lhs, rhs, x, y } }
+
+/// The right side's value, or its trap.
+fn run_rhs(g: Guard) -> str {
+    if g.rhs == RHS_DIV {
+        if g.y == 0 { return TRAP_DIV }
+        return if g.x ~/ g.y > 1 { "true" } else { "false" }
+    }
+    if g.x < 0 or g.x >= g.y { return TRAP_INDEX }
+    if g.x + 1 > 0 { "true" } else { "false" }
+}
+
+fn is_trap(v: str) -> bool { v.starts_with("trap") }
+
+fn combine(op: str, l: bool, r: bool) -> str {
+    let v = if op == "&&" { l and r } else { l or r }
+    if v { "true" } else { "false" }
+}
+
+/// The old lowering: both sides first, then `land` or `lor`.
+// r[impl shokado.opt.short-circuit.model]
+fn eval_eager(g: Guard) -> str {
+    let r = run_rhs(g)
+    if is_trap(r) { return r }
+    combine(g.op, g.lhs, r == "true")
+}
+
+/// True when the left side leaves the result open, so the right side runs.
+fn rhs_runs(g: Guard) -> bool { if g.op == "&&" { g.lhs } else { !g.lhs } }
+
+/// The new lowering: `t = lhs; if open { t = rhs }`.
+fn eval_cfg(g: Guard) -> str {
+    if !rhs_runs(g) { return if g.lhs { "true" } else { "false" } }
+    let r = run_rhs(g)
+    if is_trap(r) { return r }
+    combine(g.op, g.lhs, r == "true")
+}
+
+/// The right side as source text.
+fn rhs_text(g: Guard) -> str { if g.rhs == RHS_DIV { "x / y > 1" } else { "buf[x] > 0" } }
+
+/// The guarded control flow the backends print, as WGSL-like lines.
+fn cfg_lines(g: Guard) -> [str] {
+    let test = if g.op == "&&" { "t" } else { "!t" }
+    ["var t = lhs;", f"if ({test}) {{", f"    t = {rhs_text(g)};", "}"]
+}
+
+/// The eager form, as one line.
+fn eager_line(g: Guard) -> str { f"let t = lhs {g.op} ({rhs_text(g)});" }
+
+/// The law: the guarded form never traps where the left side decides, and
+/// it agrees with the eager form wherever the eager form does not trap.
+// r[impl shokado.opt.short-circuit.law]
+fn cfg_law(g: Guard) -> bool {
+    let e = eval_eager(g)
+    let c = eval_cfg(g)
+    let safe_when_decided = rhs_runs(g) or !is_trap(c)
+    let agrees = is_trap(e) or e == c
+    let no_new_trap = !is_trap(c) or is_trap(e)
+    safe_when_decided and agrees and no_new_trap
+}
+
+// ------------------------------------------------------------ one-shot loops
+
+/// A statement of a tiny structured IR: `do` an action, `if` a condition,
+/// `loop`, `break`, `continue` or `return`.
+struct St { kind: str, name: str, body: [St], els: [St] }
+
+fn act(name: str) -> St { St { kind = "do", name, body = [], els = [] } }
+fn when(name: str, body: [St], els: [St]) -> St { St { kind = "if", name, body, els } }
+fn loop_of(body: [St]) -> St { St { kind = "loop", name = "", body, els = [] } }
+fn brk() -> St { St { kind = "break", name = "", body = [], els = [] } }
+fn cont() -> St { St { kind = "continue", name = "", body = [], els = [] } }
+fn ret() -> St { St { kind = "return", name = "", body = [], els = [] } }
+
+/// Whether statements leave the enclosing loop by break or by continue.
+struct Esc { brk: bool, cont: bool }
+
+fn escapes(stmts: [St]) -> Esc {
+    let out = Esc { brk = false, cont = false }
+    for s in stmts {
+        if s.kind == "break" { out.brk = true }
+        if s.kind == "continue" { out.cont = true }
+        if s.kind == "if" {
+            let a = escapes(s.body)
+            let b = escapes(s.els)
+            out.brk = out.brk or a.brk or b.brk
+            out.cont = out.cont or a.cont or b.cont
+        }
+    }
+    out
+}
+
+fn has_break(s: St) -> bool { escapes([s]).brk }
+
+fn ends_break(stmts: [St]) -> bool { stmts.len() > 0 and (stmts.get(stmts.len() - 1) ?? act("")).kind == "break" }
+
+/// `stmts` without the last one.
+fn but_last(stmts: [St]) -> [St] {
+    let out: [St] = []
+    for i in 0..stmts.len() - 1 { out.push(stmts.get(i) ?? act("")) }
+    out
+}
+
+fn trimmed(stmts: [St], trim: bool) -> [St] { if trim { but_last(stmts) } else { stmts } }
+
+/// True when a loop body runs at most once and each break folds away.
+// r[impl shokado.opt.one-shot.model]
+fn can_unwrap(body: [St]) -> bool {
+    if body.len() == 0 or escapes(body).cont { return false }
+    let last = (body.get(body.len() - 1) ?? act("")).kind
+    let prefix = but_last(body)
+    if last == "return" { return !escapes(prefix).brk }
+    if last != "break" { return false }
+    for s in prefix {
+        if has_break(s) and !guard_folds(s) { return false }
+    }
+    true
+}
+
+/// True for an `if` with an arm that ends in the loop's only break.
+fn guard_folds(s: St) -> bool {
+    if s.kind != "if" { return false }
+    let ta = ends_break(s.body)
+    let te = ends_break(s.els)
+    (ta or te) and !escapes(trimmed(s.body, ta)).brk and !escapes(trimmed(s.els, te)).brk
+}
+
+/// `a` then `b`, as a new list.
+fn concat(a: [St], b: [St]) -> [St] @scans {
+    let out: [St] = []
+    for s in a { out.push(s) }
+    for s in b { out.push(s) }
+    out
+}
+
+/// Counts of what one run of the pass changed.
+struct PassCount { loops: int, guards: int }
+
+/// The body of a one-shot loop as plain statements: each guard takes the
+/// statements after it as its other arm.
+fn unwrap_body(body: [St], n: PassCount) -> [St] {
+    let stmts = if ends_break(body) { but_last(body) } else { body }
+    let tail: [St] = []
+    let i = stmts.len()
+    while i > 0 {
+        i = i - 1
+        let s = stmts.get(i) ?? act("")
+        if !has_break(s) {
+            tail = concat([s], tail)
+        } else {
+            let ta = ends_break(s.body)
+            let te = ends_break(s.els)
+            let a = trimmed(s.body, ta)
+            let e = trimmed(s.els, te)
+            n.guards = n.guards + 1
+            if ta and !te {
+                tail = [when(s.name, a, concat(e, tail))]
+            } else if te and !ta {
+                tail = [when(s.name, concat(a, tail), e)]
+            } else {
+                tail = [when(s.name, a, e)]
+            }
+        }
+    }
+    tail
+}
+
+/// Unwraps every one-shot loop in `stmts`, innermost first.
+fn unwrap_stmts(stmts: [St], n: PassCount) -> [St] {
+    let out: [St] = []
+    for s in stmts {
+        if s.kind == "if" {
+            out.push(when(s.name, unwrap_stmts(s.body, n), unwrap_stmts(s.els, n)))
+        } else if s.kind == "loop" {
+            let body = unwrap_stmts(s.body, n)
+            if can_unwrap(body) {
+                n.loops = n.loops + 1
+                for t in unwrap_body(body, n) { out.push(t) }
+            } else {
+                out.push(loop_of(body))
+            }
+        } else {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// The pass result: the new statements and what changed.
+struct Unwrapped { stmts: [St], loops: int, guards: int }
+
+// r[impl shokado.opt.one-shot.model.pass]
+fn unwrap_one_shot(stmts: [St]) -> Unwrapped {
+    let n = PassCount { loops = 0, guards = 0 }
+    let out = unwrap_stmts(stmts, n)
+    Unwrapped { stmts = out, loops = n.loops, guards = n.guards }
+}
+
+/// A run's state: the actions so far and how the block ended.
+struct Trace { acts: [str], exit: str }
+
+/// Runs statements; a condition is true when `env` names it. A loop runs
+/// its body at most 4 times, so a model loop always ends.
+fn run_block(stmts: [St], env: [str], t: Trace) -> Trace @scans {
+    for s in stmts {
+        if t.exit != "" { return t }
+        if s.kind == "do" { t.acts.push(s.name) }
+        if s.kind == "break" or s.kind == "continue" or s.kind == "return" { t.exit = s.kind }
+        if s.kind == "if" { t = run_block(if env.contains(s.name) { s.body } else { s.els }, env, t) }
+        if s.kind == "loop" { t = run_loop(s.body, env, t) }
+    }
+    t
+}
+
+/// A loop: a break ends it, a return ends the run, else it goes round.
+fn run_loop(body: [St], env: [str], t: Trace) -> Trace @scans {
+    let k = 0
+    let going = true
+    while going and k < 4 {
+        t.exit = ""
+        t = run_block(body, env, t)
+        if t.exit == "break" {
+            t.exit = ""
+            going = false
+        } else if t.exit == "return" {
+            going = false
+        } else {
+            t.exit = ""
+            k = k + 1
+        }
+    }
+    t
+}
+
+/// The actions a run does, then "return" if it returned.
+fn run(stmts: [St], env: [str]) -> [str] @scans {
+    let t = Trace { acts = [], exit = "" }
+    t = run_block(stmts, env, t)
+    let out = t.acts
+    if t.exit == "return" { out.push("return") }
+    out
+}
+
+/// Statements as indented lines, for a person to read.
+fn st_lines(stmts: [St], pad: str) -> [str] {
+    let out: [str] = []
+    for s in stmts {
+        if s.kind == "do" { out.push(pad + s.name + ";") }
+        if s.kind == "break" or s.kind == "continue" or s.kind == "return" { out.push(pad + s.kind + ";") }
+        if s.kind == "loop" {
+            out.push(pad + "loop {")
+            for l in st_lines(s.body, pad + "    ") { out.push(l) }
+            out.push(pad + "}")
+        }
+        if s.kind == "if" {
+            out.push(pad + "if " + s.name + " {")
+            for l in st_lines(s.body, pad + "    ") { out.push(l) }
+            if s.els.len() > 0 {
+                out.push(pad + "} else {")
+                for l in st_lines(s.els, pad + "    ") { out.push(l) }
+            }
+            out.push(pad + "}")
+        }
+    }
+    out
+}
+
+/// Counts of loops anywhere in `stmts`.
+fn count_loops(stmts: [St]) -> int {
+    let n = 0
+    for s in stmts {
+        if s.kind == "loop" { n = n + 1 }
+        n = n + count_loops(s.body) + count_loops(s.els)
+    }
+    n
+}
+
+/// The law: a run of the new statements does what a run of the old ones
+/// did, for each setting of the named conditions.
+// r[impl shokado.opt.one-shot.law]
+fn unwrap_law(stmts: [St], names: [str]) -> bool {
+    let after = unwrap_one_shot(stmts).stmts
+    let ok = true
+    let k = 0
+    let total = 1
+    for _n in names { total = total * 2 }
+    while k < total {
+        let env: [str] = []
+        let bits = k
+        for name in names {
+            if bits mod 2 == 1 { env.push(name) }
+            bits = bits ~/ 2
+        }
+        if run(stmts, env).join(",") != run(after, env).join(",") { ok = false }
+        k = k + 1
+    }
+    ok
+}
+
+// ------------------------------------------------------------ the audit
+
+/// One pass of Makepad's shader IR next to what Shokado does.
+struct PassRow { makepad: str, shokado: str, status: str }
+
+const HAVE: str = "have"
+const ADDED: str = "added"
+const LIMIT: str = "limit"
+
+// r[impl shokado.opt.audit]
+const AUDIT: [PassRow] = [
+    PassRow { makepad = "precise: div and sqrt to correcting helpers", shokado = "precise.rs on the Naga module (scalar f32 div, sqrt, inverseSqrt)", status = ADDED },
+    PassRow { makepad = "precise: fixed dot, length, distance, normalize", shokado = "not lowered; Naga keeps the builtins", status = LIMIT },
+    PassRow { makepad = "precise: per-lane vector helpers", shokado = "scalar only; a vector division keeps the GPU op", status = LIMIT },
+    PassRow { makepad = "opt 1: one-shot loop unwrap, early-return fold", shokado = "structured_opt.rs on the Naga module", status = ADDED },
+    PassRow { makepad = "opt 1: constant-if pruning and dead tail", shokado = "skd_opt fold splices decided ifs and drops code after a jump", status = HAVE },
+    PassRow { makepad = "opt 1: single-break loop splice", shokado = "skd_opt fold splices a loop with one break at its end", status = HAVE },
+    PassRow { makepad = "opt 2: single-assignment temp folding", shokado = "skd_opt mem2reg promotes locals to SSA values", status = HAVE },
+    PassRow { makepad = "opt 3: immutable local, constant and global propagation", shokado = "skd_opt mem2reg, rle and cse", status = HAVE },
+    PassRow { makepad = "opt 4: constant folding and algebra, strict or fast math", shokado = "skd_opt fold and algebra under each block's fast-math flags", status = HAVE },
+    PassRow { makepad = "opt 5: dead local and dead expression removal", shokado = "skd_opt dce, dse and globaldce", status = HAVE },
+    PassRow { makepad = "short-circuit: && and || as guarded ifs", shokado = "Bento builder (vendor patch 4); short_circuit.rs checks Naga", status = ADDED },
+    PassRow { makepad = "short-circuit: right side with a call", shokado = "kept eager, so derivatives stay in uniform control flow", status = LIMIT },
+]
+
+fn audit_count(status: str) -> int { AUDIT.filter(|r: PassRow| r.status == status).len() }
+
+// ------------------------------------------------------------ kit checks
+
+check f32_bits(1.0) == 1065353216
+check f32_bits(round_f32(0.1)) == 1036831949
+check hex32(f32_bits(-2.5)) == "0xc0200000"
+check ulp_diff_f32(1.0, f32_step(1.0, 3)) == 3
+check correct_div(1.0, 3.0, f32_step(fdiv(1.0, 3.0), 2)) == fdiv(1.0, 3.0)
+check correct_sqrt(2.0, f32_step(fsqrt(2.0), -3)) == fsqrt(2.0)
+check eval_eager(guard("&&", false, RHS_DIV, 10, 0)) == TRAP_DIV
+check eval_cfg(guard("&&", false, RHS_DIV, 10, 0)) == "false"
+check unwrap_one_shot([loop_of([when("c", [act("a"), brk()], []), act("b"), brk()])]).loops == 1
+check audit_count(ADDED) == 3

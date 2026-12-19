@@ -9,6 +9,9 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 pub mod lina_lower;
+pub mod precise;
+pub mod short_circuit;
+pub mod structured_opt;
 pub use lina_lower::{
     eval_lina_shokado_vm, lower_lina_to_shokado, MimasKernelEntry, MimasLowerResult,
 };
@@ -458,17 +461,59 @@ fn reflect_naga_bindings(module: &naga::Module) -> Vec<BindingReflection> {
     out
 }
 
-pub(crate) fn spirv_to_wgsl_and_glsl(
-    spv_bytes: &[u8],
-    stage: &str,
-) -> Result<(String, Option<String>, Option<String>, Vec<BindingReflection>), String> {
+/// Options for the Rust passes on the Naga module of each entry point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Lower `f32` division and square root to correctly rounded helpers
+    /// (see `precise`). Off by default, so a module keeps the fast GPU ops.
+    pub precise_math: bool,
+}
+
+impl CompileOptions {
+    /// The options a Bento source asks for: `precise_math` with its pragma.
+    pub fn from_source(source: &str) -> Self {
+        CompileOptions {
+            precise_math: precise::wants_precise(source),
+        }
+    }
+}
+
+/// SPIR-V to a Naga module, then the Rust passes: one-shot loop unwrapping
+/// always (`structured_opt`), and `precise_math` when the options ask.
+// r[impl shokado.opt.pipeline]
+pub fn spirv_to_naga(spv_bytes: &[u8], opts: CompileOptions) -> Result<naga::Module, String> {
     let spv_opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,
         block_ctx_dump_prefix: None,
     };
-    let module = naga::front::spv::parse_u8_slice(spv_bytes, &spv_opts)
+    let mut module = naga::front::spv::parse_u8_slice(spv_bytes, &spv_opts)
         .map_err(|e| format!("naga spv-in: {e:?}"))?;
+    structured_opt::unwrap_module(&mut module);
+    if opts.precise_math {
+        precise::lower_module(&mut module)?;
+    }
+    Ok(module)
+}
+
+pub(crate) fn spirv_to_wgsl_and_glsl(spv_bytes: &[u8], stage: &str) -> Result<NagaOutputs, String> {
+    spirv_to_wgsl_and_glsl_with(spv_bytes, stage, CompileOptions::default())
+}
+
+/// WGSL, GLSL ES (or the reason it failed) and binding reflection of one entry.
+type NagaOutputs = (
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<BindingReflection>,
+);
+
+pub(crate) fn spirv_to_wgsl_and_glsl_with(
+    spv_bytes: &[u8],
+    stage: &str,
+    opts: CompileOptions,
+) -> Result<NagaOutputs, String> {
+    let module = spirv_to_naga(spv_bytes, opts)?;
 
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -539,6 +584,9 @@ struct CompileCollector {
     diagnostics: Vec<Diagnostic>,
     entries: Vec<EntryPointResult>,
     functions: Vec<serde_json::Value>,
+    options: CompileOptions,
+    /// The SPIR-V of each entry point, kept only for `compile_bento_naga`.
+    spirv: Option<Vec<(String, Vec<u8>)>>,
 }
 
 unsafe extern "C" fn on_diag_compile(
@@ -614,7 +662,10 @@ unsafe extern "C" fn on_spv_compile(
         Vec::new()
     };
 
-    match spirv_to_wgsl_and_glsl(spv, &stage_s) {
+    if let Some(kept) = c.spirv.as_mut() {
+        kept.push((name.clone(), spv.to_vec()));
+    }
+    match spirv_to_wgsl_and_glsl_with(spv, &stage_s, c.options) {
         Ok((wgsl, glsl, glsl_error, mut bindings)) => {
             // Merge Bento binding & struct field names onto Naga's exact layout offsets.
             for b in &mut bindings {
@@ -848,10 +899,42 @@ fn validate_entry_binding_compatibility(entries: &[EntryPointResult]) -> Vec<Dia
 }
 
 pub fn compile_bento(source: &str, name: &str) -> CompileResult {
+    compile_bento_with(source, name, CompileOptions::from_source(source))
+}
+
+/// Compiles with explicit pass options, whatever the source asks for.
+pub fn compile_bento_with(source: &str, name: &str, options: CompileOptions) -> CompileResult {
+    compile_bento_collect(source, name, options, false).0
+}
+
+/// The Naga module of each entry point after the Rust passes, by entry name.
+pub fn compile_bento_naga(
+    source: &str,
+    name: &str,
+    options: CompileOptions,
+) -> Result<Vec<(String, naga::Module)>, String> {
+    let (res, spirv) = compile_bento_collect(source, name, options, true);
+    if !res.ok {
+        return Err(format!("compile failed: {:?}", res.diagnostics));
+    }
+    spirv
+        .into_iter()
+        .map(|(entry, bytes)| spirv_to_naga(&bytes, options).map(|m| (entry, m)))
+        .collect()
+}
+
+fn compile_bento_collect(
+    source: &str,
+    name: &str,
+    options: CompileOptions,
+    keep_spirv: bool,
+) -> (CompileResult, Vec<(String, Vec<u8>)>) {
     let mut collector = CompileCollector {
         diagnostics: Vec::new(),
         entries: Vec::new(),
         functions: Vec::new(),
+        options,
+        spirv: if keep_spirv { Some(Vec::new()) } else { None },
     };
     let rc = unsafe {
         skd_shim_compile(
@@ -875,13 +958,14 @@ pub fn compile_bento(source: &str, name: &str) -> CompileResult {
     if !ok {
         collector.entries.clear();
     }
-    CompileResult {
+    let result = CompileResult {
         ok,
         version: shokado_version(),
         diagnostics: collector.diagnostics,
         entries: collector.entries,
         functions: collector.functions,
-    }
+    };
+    (result, collector.spirv.unwrap_or_default())
 }
 
 struct PreflightCollector {
@@ -996,6 +1080,7 @@ pub fn preflight_bento_compute(
     }
 }
 
+// r[impl shokado.precise.vm-parity]
 pub fn eval_bento_vm(source: &str, fn_name: &str, args_json: &str) -> EvalVmResult {
     let parsed: serde_json::Value = match serde_json::from_str(args_json) {
         Ok(v) => v,

@@ -231,6 +231,9 @@ pub fn needs(op: &str, a: &Value) -> Vec<Need> {
         // r[impl tweak.agent-tools]
         "tweak_list" | "tweak_diff" => vec![need(Read, page())],
         "tweak_apply" | "tweak_final" => vec![need(Edit, page())],
+        // Profile queries and diffs read a trace and change nothing.
+        // r[impl prof.agent-tools]
+        "prof_query" | "prof_diff" => vec![need(Read, page())],
         "prompt" => vec![need(if sub(a) == "read" || sub(a).is_empty() { Read } else { Edit }, page())],
         "paper" => vec![need(if a.get("paper").map_or(true, Value::is_null) { Read } else { Edit }, page())],
         "theme" => vec![need(if a.get("theme").map_or(true, Value::is_null) { Read } else { Edit }, page())],
@@ -718,6 +721,25 @@ mod tests {
         assert_eq!(r.code, "key_scope");
         let want = vec![need(Power::Edit, Target::Page("lab".into()))];
         assert_eq!(needs("tweak_apply", &json!({"page": "lab"})), want);
+    }
+
+    // r[verify prof.agent-tools]
+    #[test]
+    fn a_read_key_queries_and_diffs_profiles() {
+        let a = keyed("prof");
+        let read = mint("kp1", "page:lab", "read");
+        passes(
+            &a,
+            &read,
+            "prof_query",
+            json!({"page": "lab", "kind": "hitches"}),
+        );
+        passes(&a, &read, "prof_diff", json!({"page": "lab"}));
+        // Another page's traces are out of a page key's reach.
+        let r = refusal(&a, Some(&read), "prof_query", json!({"page": "diary"}));
+        assert_eq!(r.code, "key_scope");
+        let want = vec![need(Power::Read, Target::Page("lab".into()))];
+        assert_eq!(needs("prof_diff", &json!({"page": "lab"})), want);
     }
 
     // r[verify app.agent-mcp.keycard.ops]

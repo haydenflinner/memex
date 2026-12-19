@@ -1,0 +1,841 @@
+// slotring-kit: fenced kernel output slots, named persistent buffers and a
+// tear-free layout hot swap for Bento and Goose.
+//
+// Ported from the design of Makepad `libs/render_kernels` (`ring.rs`,
+// `topology.rs`, `fences.rs`, `pipeline.rs`; MIT, Copyright (c) 2023
+// Makepad B.V.). The Rust twin is `host/shokado-ring`. Both give the same
+// fault codes for the same calls. The browser ejects this file with tsgen,
+// and native tools load it with `use "slotring-kit";`.
+//
+// A kernel output is a ring of slots. A slot is in one state:
+// - `free`: a writer may take it;
+// - `writing`: one job owns it;
+// - `published`: the slot the draw uses, and no submitted frame reads it;
+// - `in_flight`: a submitted frame reads it. It is the current slot, or a
+//   slot that a newer publish replaced (retired).
+//
+// The ring keeps a `current` index apart from the state. A frame can pin
+// the current slot again and again until a newer publish replaces it. A
+// retired slot goes back to `free` only when the fence of the last frame
+// that read it completes. A writer only gets a `free` slot, so a write
+// never touches memory that a frame in flight reads. When no slot is free
+// the request fails with `saturated` and the current slot keeps drawing.
+//
+// A layout change (a shader edit) bumps the layout generation. The current
+// slot keeps drawing in its old layout until a job under the new
+// generation publishes. A job that started under an old generation cannot
+// publish, and its slot goes back to `free`. A draw is always one slot, so
+// it never mixes two layouts.
+//
+// Every publish checks the buffer set, the byte spans, the index bounds and
+// the draw range first. A failed publish keeps the current slot.
+//
+// Differences from the Rust original:
+// - Makepad reads its fences through a trait. Here the ring holds the two
+//   serials (`submitted`, `completed`) and the caller moves them with
+//   `ring_pin` and `ring_complete`.
+// - A slot holds one byte arena with named spans in place of one word
+//   vector, so a publish can carry several named buffers.
+// - The pass graph (`graph_check`) checks named buffers before any pass
+//   runs. Makepad finds a missing buffer when the pass runs.
+// - Faults are records with a code string, so tsgen ejects them as plain
+//   objects. The Rust twin uses typed enums with the same names.
+
+// r[impl bento.ring.parity]
+
+/// Slot states.
+const FREE: str = "free"
+const WRITING: str = "writing"
+const PUBLISHED: str = "published"
+const IN_FLIGHT: str = "in_flight"
+
+/// The fault code of a call that worked.
+const OK: str = "ok"
+
+/// Buffer kinds in a pass graph. An input comes from the host and no pass
+/// writes it. A state buffer persists across frames and edits. A feedback
+/// buffer is a ping-pong pair: passes read `name@prev` (the last frame) and
+/// write `name@next`. A scratch buffer lives for one frame.
+const INPUT: str = "input"
+const STATE: str = "state"
+const FEEDBACK: str = "feedback"
+const SCRATCH: str = "scratch"
+
+/// Slot arenas and pool buffers grow in steps of this many bytes.
+const ALIGN: int = 256
+
+/// Bytes in one index.
+const INDEX_BYTES: int = 4
+
+/// The name of the index buffer in a layout's buffer set.
+const INDEX_BUFFER: str = "index"
+
+/// Topologies.
+const TRIANGLES: str = "triangles"
+const LINES: str = "lines"
+const POINTS: str = "points"
+const INSTANCES: str = "instances"
+
+// ── Faults ──────────────────────────────────────────────────────────
+
+/// The result of a call. `code` is `ok` or a fault name. `slot` is the
+/// slot, `at` a position (an index in the index list, or a pass), `a` and
+/// `b` the two numbers the fault compares, and `name` a buffer or a state.
+struct RingFault { code: str, slot: int, at: int, a: int, b: int, name: str }
+
+fn ring_fault(code: str, slot: int, at: int, a: int, b: int, name: str) -> RingFault {
+    RingFault { code, slot, at, a, b, name }
+}
+
+fn ring_ok() -> RingFault { ring_fault(OK, -1, -1, 0, 0, "") }
+
+fn fault_ok(f: RingFault) -> bool { f.code == OK }
+
+/// A fault as one line, for the workbench and for test messages.
+fn fault_text(f: RingFault) -> str {
+    if f.code == OK { return "ok" }
+    let parts: [str] = [f.code]
+    if f.slot >= 0 { parts.push(f"slot {f.slot}") }
+    if f.at >= 0 { parts.push(f"at {f.at}") }
+    if f.a != 0 || f.b != 0 { parts.push(f"{f.a} vs {f.b}") }
+    if f.name != "" { parts.push(f.name) }
+    parts.join(" · ")
+}
+
+// ── Layouts, slots and the ring ─────────────────────────────────────
+
+/// A record layout: its generation, a name, bytes per record and the named
+/// buffers a publish must carry. The first buffer holds the records.
+struct RingLayout { generation: int, name: str, stride: int, buffers: [str] }
+
+fn ring_layout(name: str, stride: int, buffers: [str]) -> RingLayout {
+    RingLayout { generation = 1, name, stride, buffers }
+}
+
+struct RingSlot {
+    index: int,
+    state: str,
+    /// The publish serial of its content (0: never published).
+    content_gen: int,
+    /// The layout generation of its content.
+    layout_gen: int,
+    /// The layout generation its writer started under.
+    job_gen: int,
+    /// The last frame fence that reads it (0: never drawn).
+    last_read: int,
+    /// Records in its content.
+    count: int,
+    /// The arena size. It never shrinks.
+    alloc_bytes: int,
+    /// Bytes the last writer asked for.
+    requested_bytes: int,
+    /// The most bytes any writer asked for.
+    high_water_bytes: int,
+    /// Bytes its published spans cover.
+    used_bytes: int,
+    /// Times its arena grew.
+    grows: int,
+}
+
+struct RingStats {
+    published: int,
+    /// Write requests refused because no slot was free.
+    saturated: int,
+    /// Publishes refused (stale, invalid, or not writing).
+    refused: int,
+    /// Publishes refused for an old layout generation.
+    stale: int,
+    /// Layout hot swaps begun.
+    hotswaps: int,
+    /// Publishes that changed the drawn layout generation.
+    cutovers: int,
+    /// Times a slot arena grew.
+    grew: int,
+    /// Retired slots returned to free.
+    retired: int,
+    /// The most slots in flight at once.
+    max_in_flight: int,
+}
+
+struct Ring {
+    slots: [RingSlot],
+    layout: RingLayout,
+    /// The slot the draw uses (-1: nothing published yet).
+    current: int,
+    next_content: int,
+    /// The last fence a frame pinned.
+    submitted: int,
+    /// The last fence the GPU completed.
+    completed: int,
+    high_water_bytes: int,
+    stats: RingStats,
+    last_fault: RingFault,
+}
+
+fn new_slot(k: int) -> RingSlot {
+    RingSlot { index = k, state = FREE, content_gen = 0, layout_gen = 0, job_gen = 0, last_read = 0, count = 0, alloc_bytes = 0, requested_bytes = 0, high_water_bytes = 0, used_bytes = 0, grows = 0 }
+}
+
+fn no_slot() -> RingSlot { new_slot(-1) }
+
+/// A ring of `n` slots (at least 2) for records in `layout`.
+fn ring_new(n: int, layout: RingLayout) -> Ring @scans {
+    let slots: [RingSlot] = []
+    for k in 0..n.max(2) { slots.push(new_slot(k)) }
+    Ring {
+        slots, layout, current = -1, next_content = 1, submitted = 0, completed = 0, high_water_bytes = 0,
+        stats = RingStats { published = 0, saturated = 0, refused = 0, stale = 0, hotswaps = 0, cutovers = 0, grew = 0, retired = 0, max_in_flight = 0 },
+        last_fault = ring_ok(),
+    }
+}
+
+fn ring_slot(r: Ring, k: int) -> RingSlot { r.slots.get(k) ?? no_slot() }
+
+fn has_slot(r: Ring, k: int) -> bool { k >= 0 && k < r.slots.len() }
+
+fn ring_states(r: Ring) -> [str] { r.slots.map(|s: RingSlot| s.state) }
+
+fn count_state(r: Ring, state: str) -> int @scans {
+    let n = 0
+    for k in 0..r.slots.len() {
+        if ring_slot(r, k).state == state { n = n + 1 }
+    }
+    n
+}
+
+/// The publish serial the draw shows (0: nothing yet).
+fn ring_generation(r: Ring) -> int {
+    if r.current < 0 { return 0 }
+    ring_slot(r, r.current).content_gen
+}
+
+/// The layout generation the draw shows (0: nothing yet).
+fn ring_drawn_layout(r: Ring) -> int {
+    if r.current < 0 { return 0 }
+    ring_slot(r, r.current).layout_gen
+}
+
+fn round_up(n: int) -> int {
+    if n <= 0 { return 0 }
+    ((n + ALIGN - 1) ~/ ALIGN) * ALIGN
+}
+
+fn note(r: Ring, f: RingFault) -> RingFault {
+    r.last_fault = f
+    f
+}
+
+fn note_in_flight(r: Ring) -> () @scans {
+    let n = count_state(r, IN_FLIGHT)
+    if n > r.stats.max_in_flight { r.stats.max_in_flight = n }
+}
+
+// ── Fences ──────────────────────────────────────────────────────────
+
+// r[impl bento.ring.fence]
+/// Returns each in-flight slot whose last frame has completed. The current
+/// slot goes back to `published`, and a retired slot goes back to `free`.
+/// Gives the count of slots freed.
+fn ring_collect(r: Ring) -> int @scans {
+    let freed = 0
+    for k in 0..r.slots.len() {
+        let s = ring_slot(r, k)
+        if s.state == IN_FLIGHT && s.last_read <= r.completed {
+            if k == r.current {
+                s.state = PUBLISHED
+            } else {
+                s.state = FREE
+                freed = freed + 1
+                r.stats.retired = r.stats.retired + 1
+            }
+        }
+    }
+    freed
+}
+
+/// What one frame reads: one slot, one content serial, one layout.
+struct RingFrame { slot: int, content_gen: int, layout_gen: int, count: int, fence: int, fault: RingFault }
+
+fn no_frame(f: RingFault) -> RingFrame {
+    RingFrame { slot = -1, content_gen = 0, layout_gen = 0, count = 0, fence = 0, fault = f }
+}
+
+/// Pins the current slot for the frame with fence `fence`. The slot is
+/// `in_flight` until that fence completes. One frame may pin it more than
+/// once. Fences only move forward.
+fn ring_pin(r: Ring, fence: int) -> RingFrame @scans {
+    if r.current < 0 { return no_frame(note(r, ring_fault("nothing_published", -1, -1, 0, 0, ""))) }
+    if fence < r.submitted { return no_frame(note(r, ring_fault("fence_regressed", r.current, -1, fence, r.submitted, ""))) }
+    if fence <= r.completed { return no_frame(note(r, ring_fault("fence_complete", r.current, -1, fence, r.completed, ""))) }
+    r.submitted = fence
+    let s = ring_slot(r, r.current)
+    s.state = IN_FLIGHT
+    s.last_read = s.last_read.max(fence)
+    note_in_flight(r)
+    RingFrame { slot = s.index, content_gen = s.content_gen, layout_gen = s.layout_gen, count = s.count, fence, fault = ring_ok() }
+}
+
+/// The GPU signalled the fence of every frame up to `fence`. A late,
+/// smaller fence changes nothing. A fence past the last pinned frame is a
+/// fault. No slot changes state: `ring_collect` or the next write or
+/// publish returns the retired slots.
+fn ring_signal(r: Ring, fence: int) -> RingFault {
+    if fence > r.submitted { return note(r, ring_fault("fence_ahead", -1, -1, fence, r.submitted, "")) }
+    r.completed = r.completed.max(fence)
+    ring_fault(OK, -1, -1, 0, r.completed, "")
+}
+
+/// Signals `fence`, then returns the retired slots whose last frame has
+/// completed. Gives `ok` with the count freed in `a`.
+fn ring_complete(r: Ring, fence: int) -> RingFault @scans {
+    let f = ring_signal(r, fence)
+    if !fault_ok(f) { return f }
+    let freed = ring_collect(r)
+    ring_fault(OK, -1, -1, freed, r.completed, "")
+}
+
+/// No slot is in flight after its fence completed. This holds after every
+/// call but `ring_signal`.
+fn ring_settled(r: Ring) -> bool @scans {
+    for s in r.slots {
+        if s.state == IN_FLIGHT && s.last_read <= r.completed { return false }
+    }
+    true
+}
+
+/// Returns one retired slot to `free` by hand.
+fn ring_retire(r: Ring, k: int) -> RingFault {
+    if !has_slot(r, k) { return note(r, ring_fault("no_slot", k, -1, 0, 0, "")) }
+    if k == r.current { return note(r, ring_fault("retire_current", k, -1, 0, 0, "")) }
+    let s = ring_slot(r, k)
+    if s.state != IN_FLIGHT { return note(r, ring_fault("not_in_flight", k, -1, 0, 0, s.state)) }
+    if s.last_read > r.completed { return note(r, ring_fault("fence_not_reached", k, -1, s.last_read, r.completed, "")) }
+    s.state = FREE
+    r.stats.retired = r.stats.retired + 1
+    ring_ok()
+}
+
+// ── Writers ─────────────────────────────────────────────────────────
+
+/// A slot a writer owns, and the layout generation it writes under.
+struct RingLease { slot: int, job_gen: int, alloc_bytes: int, fault: RingFault }
+
+fn no_lease(f: RingFault) -> RingLease { RingLease { slot = -1, job_gen = 0, alloc_bytes = 0, fault = f } }
+
+// r[impl bento.ring.high-water]
+/// Sizes a slot arena for `bytes`: at least the ring's high-water mark,
+/// rounded up to `ALIGN`. An arena never shrinks.
+fn size_slot(r: Ring, s: RingSlot, bytes: int) -> () {
+    r.high_water_bytes = r.high_water_bytes.max(bytes)
+    let want = round_up(r.high_water_bytes)
+    if want > s.alloc_bytes {
+        s.alloc_bytes = want
+        s.grows = s.grows + 1
+        r.stats.grew = r.stats.grew + 1
+    }
+    s.requested_bytes = bytes
+    s.high_water_bytes = s.high_water_bytes.max(bytes)
+}
+
+fn lease_slot(r: Ring, s: RingSlot, bytes: int) -> RingLease {
+    s.state = WRITING
+    s.job_gen = r.layout.generation
+    s.used_bytes = 0
+    size_slot(r, s, bytes)
+    r.last_fault = ring_ok()
+    RingLease { slot = s.index, job_gen = s.job_gen, alloc_bytes = s.alloc_bytes, fault = ring_ok() }
+}
+
+// r[impl bento.ring.lifecycle]
+// r[impl bento.ring.backpressure]
+/// Takes the least recently published free slot for a writer of `bytes`.
+/// With no free slot it fails with `saturated`, and the current slot keeps
+/// drawing.
+fn ring_begin_write(r: Ring, bytes: int) -> RingLease @scans {
+    if bytes < 0 { return no_lease(note(r, ring_fault("bad_request", -1, -1, bytes, 0, ""))) }
+    ring_collect(r)
+    let best = -1
+    let best_gen = 0
+    for k in 0..r.slots.len() {
+        let s = ring_slot(r, k)
+        if s.state == FREE && (best < 0 || s.content_gen < best_gen) {
+            best = k
+            best_gen = s.content_gen
+        }
+    }
+    if best < 0 {
+        r.stats.saturated = r.stats.saturated + 1
+        return no_lease(note(r, ring_fault("saturated", -1, -1, r.slots.len(), count_state(r, IN_FLIGHT), "")))
+    }
+    lease_slot(r, ring_slot(r, best), bytes)
+}
+
+/// Takes slot `k` for a writer. Only a `free` slot can be taken. A retired
+/// slot whose fence has completed is freed first.
+fn ring_begin_write_at(r: Ring, k: int, bytes: int) -> RingLease @scans {
+    if bytes < 0 { return no_lease(note(r, ring_fault("bad_request", k, -1, bytes, 0, ""))) }
+    if !has_slot(r, k) { return no_lease(note(r, ring_fault("no_slot", k, -1, 0, 0, ""))) }
+    ring_collect(r)
+    let s = ring_slot(r, k)
+    if s.state != FREE { return no_lease(note(r, ring_fault("slot_busy", k, -1, 0, 0, s.state))) }
+    lease_slot(r, s, bytes)
+}
+
+/// Gives a slot back unpublished (its job was cancelled or failed).
+fn ring_abandon(r: Ring, k: int) -> RingFault {
+    if !has_slot(r, k) { return note(r, ring_fault("no_slot", k, -1, 0, 0, "")) }
+    let s = ring_slot(r, k)
+    if s.state != WRITING { return note(r, ring_fault("not_writing", k, -1, 0, 0, s.state)) }
+    s.state = FREE
+    ring_ok()
+}
+
+// ── Layout hot swap ─────────────────────────────────────────────────
+
+// r[impl bento.ring.hotswap]
+/// Starts a layout change: later writers use `next` under a new
+/// generation. The current slot keeps drawing until the first publish in
+/// the new generation. Gives the new generation.
+fn ring_begin_hotswap(r: Ring, next: RingLayout) -> int {
+    let generation = r.layout.generation + 1
+    r.layout = RingLayout { generation, name = next.name, stride = next.stride, buffers = next.buffers }
+    r.stats.hotswaps = r.stats.hotswaps + 1
+    generation
+}
+
+// ── Publish ─────────────────────────────────────────────────────────
+
+/// A named byte range in a slot arena.
+struct DrawSpan { name: str, offset: int, bytes: int }
+
+/// What a writer publishes: the topology, the record count, the spans of
+/// each named buffer, the indices (empty unless indexed) and the draw range
+/// (`first`, `count`) in records or indices.
+struct DrawDesc { topology: str, indexed: bool, vertex_count: int, spans: [DrawSpan], indices: [int], first: int, count: int }
+
+fn has_name(xs: [str], x: str) -> bool @scans {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+fn span_named(d: DrawDesc, name: str) -> DrawSpan? @scans {
+    for s in d.spans {
+        if s.name == name { return s }
+    }
+    null
+}
+
+fn per_primitive(topology: str) -> int {
+    if topology == TRIANGLES { return 3 }
+    if topology == LINES { return 2 }
+    if topology == POINTS || topology == INSTANCES { return 1 }
+    0
+}
+
+// r[impl bento.ring.validate]
+/// Checks a publish against the layout and an arena of `alloc` bytes. The
+/// first failed check gives the fault. Gives `ok` with the bytes the spans
+/// cover in `a`.
+fn validate_draw(layout: RingLayout, alloc: int, d: DrawDesc) -> RingFault @scans {
+    let per = per_primitive(d.topology)
+    if per == 0 { return ring_fault("bad_topology", -1, -1, 0, 0, d.topology) }
+    if d.indexed && (d.topology == POINTS || d.topology == INSTANCES) { return ring_fault("bad_topology", -1, -1, 0, 0, d.topology) }
+    // The buffer set: every layout buffer once, nothing else.
+    let seen: [str] = []
+    for s in d.spans {
+        if has_name(seen, s.name) || !has_name(layout.buffers, s.name) {
+            return ring_fault("buffer_set", -1, -1, 0, 0, s.name)
+        }
+        seen.push(s.name)
+    }
+    for b in layout.buffers {
+        if !has_name(seen, b) { return ring_fault("buffer_set", -1, -1, 0, 0, b) }
+    }
+    if d.indexed && !has_name(layout.buffers, INDEX_BUFFER) { return ring_fault("buffer_set", -1, -1, 0, 0, INDEX_BUFFER) }
+    // Each span sits inside the arena.
+    let used = 0
+    for i in 0..d.spans.len() {
+        let s = d.spans.get(i) ?? DrawSpan { name = "", offset = 0, bytes = 0 }
+        if s.offset < 0 || s.bytes < 0 { return ring_fault("span_overflow", -1, i, s.offset, s.bytes, s.name) }
+        let end = s.offset + s.bytes
+        if end > alloc { return ring_fault("span_overflow", -1, i, end, alloc, s.name) }
+        used = used.max(end)
+    }
+    // No two spans share a byte.
+    for i in 0..d.spans.len() {
+        for j in (i + 1)..d.spans.len() {
+            let p = d.spans.get(i) ?? DrawSpan { name = "", offset = 0, bytes = 0 }
+            let q = d.spans.get(j) ?? DrawSpan { name = "", offset = 0, bytes = 0 }
+            if p.bytes > 0 && q.bytes > 0 && p.offset < q.offset + q.bytes && q.offset < p.offset + p.bytes {
+                return ring_fault("span_overlap", -1, j, i, j, p.name + "/" + q.name)
+            }
+        }
+    }
+    // The record buffer holds every record, and the index buffer every index.
+    if d.vertex_count < 0 { return ring_fault("draw_range", -1, -1, d.vertex_count, 0, "") }
+    let records = layout.buffers.get(0) ?? ""
+    let rec = span_named(d, records) ?? DrawSpan { name = records, offset = 0, bytes = 0 }
+    let need = d.vertex_count * layout.stride
+    if need > rec.bytes { return ring_fault("short_buffer", -1, -1, need, rec.bytes, records) }
+    if d.indexed {
+        let ix = span_named(d, INDEX_BUFFER) ?? DrawSpan { name = INDEX_BUFFER, offset = 0, bytes = 0 }
+        let ineed = d.indices.len() * INDEX_BYTES
+        if ineed > ix.bytes { return ring_fault("short_buffer", -1, -1, ineed, ix.bytes, INDEX_BUFFER) }
+    }
+    // The topology: whole primitives, and every index below the record count.
+    if !d.indexed {
+        if d.indices.len() > 0 { return ring_fault("unexpected_indices", -1, -1, d.indices.len(), 0, "") }
+        if d.vertex_count mod per != 0 { return ring_fault("ragged", -1, -1, d.vertex_count, per, "") }
+    } else {
+        if d.indices.len() mod per != 0 { return ring_fault("ragged", -1, -1, d.indices.len(), per, "") }
+        for i in 0..d.indices.len() {
+            let x = d.indices.get(i) ?? 0
+            if x < 0 || x >= d.vertex_count { return ring_fault("index_out_of_range", -1, i, x, d.vertex_count, "") }
+        }
+    }
+    // The draw range sits inside the records or the indices.
+    let limit = if d.indexed { d.indices.len() } else { d.vertex_count }
+    if d.first < 0 || d.count < 0 || d.first + d.count > limit {
+        return ring_fault("draw_range", -1, -1, d.first + d.count, limit, "")
+    }
+    ring_fault(OK, -1, -1, used, alloc, "")
+}
+
+// r[impl bento.ring.stale]
+/// Publishes the content of writing slot `k`. The checks run first: a
+/// stale generation or an invalid draw frees the slot and keeps the current
+/// slot drawing. On success the slot becomes current. The old current slot
+/// stays `in_flight` while a frame reads it, else it is `free`. Gives `ok`
+/// with the new publish serial in `a`.
+fn ring_publish(r: Ring, k: int, d: DrawDesc) -> RingFault @scans {
+    if !has_slot(r, k) { return note(r, ring_fault("no_slot", k, -1, 0, 0, "")) }
+    let s = ring_slot(r, k)
+    if s.state != WRITING {
+        r.stats.refused = r.stats.refused + 1
+        return note(r, ring_fault("not_writing", k, -1, 0, 0, s.state))
+    }
+    if s.job_gen != r.layout.generation {
+        s.state = FREE
+        r.stats.stale = r.stats.stale + 1
+        r.stats.refused = r.stats.refused + 1
+        return note(r, ring_fault("stale_generation", k, -1, s.job_gen, r.layout.generation, ""))
+    }
+    let v = validate_draw(r.layout, s.alloc_bytes, d)
+    if !fault_ok(v) {
+        s.state = FREE
+        r.stats.refused = r.stats.refused + 1
+        return note(r, RingFault { slot = k, ..v })
+    }
+    ring_collect(r)
+    if r.current >= 0 {
+        let o = ring_slot(r, r.current)
+        // A frame still reads the old slot: it stays in flight, retired.
+        if !(o.state == IN_FLIGHT && o.last_read > r.completed) { o.state = FREE }
+        if o.layout_gen != s.job_gen { r.stats.cutovers = r.stats.cutovers + 1 }
+    }
+    s.state = PUBLISHED
+    s.content_gen = r.next_content
+    r.next_content = r.next_content + 1
+    s.layout_gen = s.job_gen
+    s.count = d.vertex_count
+    s.used_bytes = v.a
+    r.current = k
+    r.stats.published = r.stats.published + 1
+    note_in_flight(r)
+    note(r, ring_fault(OK, k, -1, s.content_gen, s.layout_gen, ""))
+}
+
+// ── Invariants ──────────────────────────────────────────────────────
+
+// r[impl bento.ring.lifecycle]
+/// Checks the ring's invariants. Gives `ok`, or `invariant` with the rule
+/// that failed in `name`.
+fn ring_check(r: Ring) -> RingFault @scans {
+    if r.completed > r.submitted { return ring_fault("invariant", -1, -1, r.completed, r.submitted, "completed after submitted") }
+    if r.current >= r.slots.len() || r.current < -1 { return ring_fault("invariant", r.current, -1, 0, 0, "current out of range") }
+    if r.current >= 0 {
+        let c = ring_slot(r, r.current)
+        if c.state != PUBLISHED && c.state != IN_FLIGHT { return ring_fault("invariant", r.current, -1, 0, 0, "current is " + c.state) }
+    }
+    for k in 0..r.slots.len() {
+        let s = ring_slot(r, k)
+        if s.state == PUBLISHED && k != r.current { return ring_fault("invariant", k, -1, 0, 0, "published but not current") }
+        if s.alloc_bytes < s.high_water_bytes { return ring_fault("invariant", k, -1, s.alloc_bytes, s.high_water_bytes, "arena below its high water") }
+        if s.alloc_bytes mod ALIGN != 0 { return ring_fault("invariant", k, -1, s.alloc_bytes, ALIGN, "arena not aligned") }
+    }
+    ring_ok()
+}
+
+// ── Named persistent buffers ────────────────────────────────────────
+
+/// One named buffer that persists across frames and edits.
+struct PoolEntry {
+    name: str,
+    elem_bytes: int,
+    /// Elements the last request asked for.
+    len: int,
+    /// The most elements asked for in the current element size.
+    high_water_elems: int,
+    /// The most bytes ever asked for.
+    high_water_bytes: int,
+    /// The allocation. It never shrinks.
+    alloc_bytes: int,
+    grows: int,
+}
+
+struct BufPool { entries: [PoolEntry], grows: int }
+
+fn pool_new() -> BufPool { BufPool { entries = [], grows = 0 } }
+
+fn pool_get(p: BufPool, name: str) -> PoolEntry? @scans {
+    for e in p.entries {
+        if e.name == name { return e }
+    }
+    null
+}
+
+/// Elements of the current size that fit the allocation.
+fn pool_capacity(e: PoolEntry) -> int {
+    if e.elem_bytes <= 0 { return 0 }
+    e.alloc_bytes ~/ e.elem_bytes
+}
+
+// r[impl bento.ring.high-water]
+/// Reserves `len` elements of `elem_bytes` for buffer `name`. The
+/// allocation grows to the high-water mark in `ALIGN` steps and never
+/// shrinks, so a frame that asks for less does not reallocate. Gives `ok`
+/// with the allocation in `a` and the growth count in `b`.
+fn pool_reserve(p: BufPool, name: str, elem_bytes: int, len: int) -> RingFault @scans {
+    if elem_bytes <= 0 || len < 0 || name == "" { return ring_fault("bad_request", -1, -1, elem_bytes, len, name) }
+    let e = pool_get(p, name) ?? PoolEntry { name, elem_bytes, len = 0, high_water_elems = 0, high_water_bytes = 0, alloc_bytes = 0, grows = 0 }
+    if pool_get(p, name) == null { p.entries.push(e) }
+    if e.elem_bytes != elem_bytes {
+        e.elem_bytes = elem_bytes
+        e.high_water_elems = 0
+    }
+    e.len = len
+    e.high_water_elems = e.high_water_elems.max(len)
+    e.high_water_bytes = e.high_water_bytes.max(len * elem_bytes)
+    let want = round_up(e.high_water_bytes)
+    if want > e.alloc_bytes {
+        e.alloc_bytes = want
+        e.grows = e.grows + 1
+        p.grows = p.grows + 1
+    }
+    ring_fault(OK, -1, -1, e.alloc_bytes, e.grows, name)
+}
+
+// ── Pass graphs and feedback ────────────────────────────────────────
+
+struct BufDecl { name: str, kind: str }
+
+/// A pass reads and writes buffers by name. A feedback buffer is named
+/// with a port: `name@prev` or `name@next`.
+struct PassDecl { name: str, reads: [str], writes: [str] }
+
+struct PassGraph { buffers: [BufDecl], passes: [PassDecl] }
+
+/// Pass `from` writes `buffer` and pass `to` reads it. A feedback edge
+/// crosses to the next frame.
+struct GraphEdge { from: int, to: int, buffer: str, feedback: bool }
+
+/// The first fault, the edges, and a pass order that puts each producer
+/// before its consumers.
+struct GraphCheck { fault: RingFault, edges: [GraphEdge], order: [int] }
+
+fn buf_decl(name: str, kind: str) -> BufDecl { BufDecl { name, kind } }
+
+fn pass_decl(name: str, reads: [str], writes: [str]) -> PassDecl { PassDecl { name, reads, writes } }
+
+/// The buffer name without its port.
+fn ref_base(r: str) -> str { r.split("@").get(0) ?? "" }
+
+/// The port: `prev`, `next`, or empty.
+fn ref_port(r: str) -> str {
+    let parts = r.split("@")
+    if parts.len() < 2 { return "" }
+    parts.get(1) ?? ""
+}
+
+fn decl_kind(g: PassGraph, name: str) -> str @scans {
+    for b in g.buffers {
+        if b.name == name { return b.kind }
+    }
+    ""
+}
+
+fn pass_writes(p: PassDecl, r: str) -> bool @scans { has_name(p.writes, r) }
+
+fn has_int(xs: [int], x: int) -> bool @scans {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+/// Every same-frame producer of pass `i` is in `done`.
+fn pass_ready(edges: [GraphEdge], done: [int], i: int) -> bool @scans {
+    for e in edges {
+        if !e.feedback && e.to == i && !has_int(done, e.from) { return false }
+    }
+    true
+}
+
+fn graph_fail(code: str, at: int, name: str) -> GraphCheck {
+    GraphCheck { fault = ring_fault(code, -1, at, 0, 0, name), edges = [], order = [] }
+}
+
+/// Checks one buffer reference of pass `at`.
+fn check_ref(g: PassGraph, at: int, r: str, write: bool) -> RingFault @scans {
+    let parts = r.split("@")
+    let port = ref_port(r)
+    let kind = decl_kind(g, ref_base(r))
+    if kind == "" || parts.len() > 2 { return ring_fault("unknown_buffer", -1, at, 0, 0, r) }
+    if kind == FEEDBACK && port != "prev" && port != "next" { return ring_fault("feedback_port", -1, at, 0, 0, r) }
+    if kind != FEEDBACK && port != "" { return ring_fault("feedback_undeclared", -1, at, 0, 0, r) }
+    if write && port == "prev" { return ring_fault("feedback_write_prev", -1, at, 0, 0, r) }
+    if write && kind == INPUT { return ring_fault("input_written", -1, at, 0, 0, r) }
+    ring_ok()
+}
+
+// r[impl bento.ring.topology]
+/// Checks a pass graph before any pass runs:
+/// - every buffer is declared once with a known kind;
+/// - a feedback buffer is read as `@prev` or `@next` and written only as
+///   `@next`, and some pass writes its `@next`;
+/// - no pass writes an input, and some pass writes each scratch buffer;
+/// - only a feedback `@prev` read crosses frames: with no cycle, each read
+///   of a buffer that another pass writes comes after one such writer (a
+///   pass that reads and writes one buffer updates it in place).
+fn graph_check(g: PassGraph) -> GraphCheck @scans {
+    let names: [str] = []
+    for i in 0..g.buffers.len() {
+        let b = g.buffers.get(i) ?? buf_decl("", "")
+        if b.name == "" || b.name.contains("@") { return graph_fail("bad_buffer", i, b.name) }
+        if has_name(names, b.name) { return graph_fail("duplicate_buffer", i, b.name) }
+        if b.kind != INPUT && b.kind != STATE && b.kind != FEEDBACK && b.kind != SCRATCH { return graph_fail("bad_kind", i, b.name + ":" + b.kind) }
+        names.push(b.name)
+    }
+    for i in 0..g.passes.len() {
+        let p = g.passes.get(i) ?? pass_decl("", [], [])
+        for r in p.reads {
+            let f = check_ref(g, i, r, false)
+            if !fault_ok(f) { return GraphCheck { fault = f, edges = [], order = [] } }
+        }
+        for w in p.writes {
+            let f = check_ref(g, i, w, true)
+            if !fault_ok(f) { return GraphCheck { fault = f, edges = [], order = [] } }
+        }
+    }
+    for b in g.buffers {
+        let wanted = if b.kind == FEEDBACK { b.name + "@next" } else { b.name }
+        if b.kind == FEEDBACK || b.kind == SCRATCH {
+            let written = false
+            for p in g.passes {
+                if pass_writes(p, wanted) { written = true }
+            }
+            if !written {
+                let code = if b.kind == FEEDBACK { "feedback_unwritten" } else { "missing_producer" }
+                return graph_fail(code, -1, wanted)
+            }
+        }
+    }
+    // Edges: same-frame producer to consumer, and feedback next to prev.
+    let edges: [GraphEdge] = []
+    for i in 0..g.passes.len() {
+        let p = g.passes.get(i) ?? pass_decl("", [], [])
+        for r in p.reads {
+            let fb = ref_port(r) == "prev"
+            let wanted = if fb { ref_base(r) + "@next" } else { r }
+            for j in 0..g.passes.len() {
+                let q = g.passes.get(j) ?? pass_decl("", [], [])
+                if j != i && pass_writes(q, wanted) {
+                    edges.push(GraphEdge { from = j, to = i, buffer = r, feedback = fb })
+                }
+            }
+        }
+    }
+    // Kahn's order over the same-frame edges: a pass is ready when every
+    // pass it reads from is done. A pass left over is in a cycle.
+    let order: [int] = []
+    let moved = true
+    while moved {
+        moved = false
+        for i in 0..g.passes.len() {
+            if !moved && !has_int(order, i) && pass_ready(edges, order, i) {
+                order.push(i)
+                moved = true
+            }
+        }
+    }
+    if order.len() < g.passes.len() {
+        let stuck: [str] = []
+        let first = -1
+        for i in 0..g.passes.len() {
+            if !has_int(order, i) {
+                if first < 0 { first = i }
+                stuck.push((g.passes.get(i) ?? pass_decl("", [], [])).name)
+            }
+        }
+        return GraphCheck { fault = ring_fault("cycle", -1, first, 0, 0, stuck.join(",")), edges, order }
+    }
+    // The declared order: a read follows a writer of that buffer.
+    for i in 0..g.passes.len() {
+        let p = g.passes.get(i) ?? pass_decl("", [], [])
+        for r in p.reads {
+            if ref_port(r) != "prev" && !pass_writes(p, r) {
+                let later = false
+                let earlier = false
+                for j in 0..g.passes.len() {
+                    let q = g.passes.get(j) ?? pass_decl("", [], [])
+                    if pass_writes(q, r) && j < i { earlier = true }
+                    if pass_writes(q, r) && j > i { later = true }
+                }
+                if later && !earlier { return GraphCheck { fault = ring_fault("consumer_before_producer", -1, i, 0, 0, r), edges, order } }
+            }
+        }
+    }
+    GraphCheck { fault = ring_ok(), edges, order }
+}
+
+// r[impl bento.ring.feedback]
+/// The physical buffer behind a reference in frame `frame`, as Goose's
+/// `physName` names it: `x@next` is `x#(frame mod 2)` and `x@prev` is the
+/// other one, so frame `f + 1` reads what frame `f` wrote.
+fn phys_name(r: str, frame: int) -> str {
+    let port = ref_port(r)
+    if port == "next" { return ref_base(r) + "#" + (frame mod 2).to_str() }
+    if port == "prev" { return ref_base(r) + "#" + ((frame + 1) mod 2).to_str() }
+    r
+}
+
+/// One pass binding in one frame.
+struct PhysBind { pass: int, buffer: str, phys: str, write: bool }
+
+/// Every binding of every pass in frame `frame`, in pass order.
+fn frame_binds(g: PassGraph, frame: int) -> [PhysBind] @scans {
+    let out: [PhysBind] = []
+    for i in 0..g.passes.len() {
+        let p = g.passes.get(i) ?? pass_decl("", [], [])
+        for r in p.reads { out.push(PhysBind { pass = i, buffer = r, phys = phys_name(r, frame), write = false }) }
+        for w in p.writes { out.push(PhysBind { pass = i, buffer = w, phys = phys_name(w, frame), write = true }) }
+    }
+    out
+}
+
+/// The physical buffers that persist from frame to frame: inputs, state,
+/// and both halves of each feedback pair. Scratch buffers do not persist.
+fn persistent_buffers(g: PassGraph) -> [str] @scans {
+    let out: [str] = []
+    for b in g.buffers {
+        if b.kind == FEEDBACK {
+            out.push(b.name + "#0")
+            out.push(b.name + "#1")
+        } else if b.kind != SCRATCH {
+            out.push(b.name)
+        }
+    }
+    out
+}

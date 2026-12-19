@@ -5846,7 +5846,14 @@ mod tests {
         let mut unlisted: Vec<_> = arms.difference(&named).collect();
         unlisted.sort();
         assert!(unlisted.is_empty(), "dispatched ops help cannot name: {unlisted:?}");
-        for op in ["tweak_list", "tweak_apply", "tweak_diff", "tweak_final"] {
+        for op in [
+            "tweak_list",
+            "tweak_apply",
+            "tweak_diff",
+            "tweak_final",
+            "prof_query",
+            "prof_diff",
+        ] {
             assert!(named.contains(op) && !thin_named.contains(op) && !arms.contains(op));
             assert_eq!(
                 crate::ophelp::unknown_op_error(op),

@@ -367,6 +367,7 @@ pub fn tools() -> Value {
     if let Some(l) = list.as_array_mut() {
         l.extend(crate::ui::tools());
         l.extend(crate::tweak::tools());
+        l.extend(crate::prof::tools());
     }
     list
 }
@@ -723,6 +724,9 @@ pub fn route(name: &str, a: &Value) -> Result<(String, Value), String> {
         "memex_tweak_apply" => Ok(("tweak_apply".into(), crate::tweak::apply_args(&a)?)),
         "memex_tweak_diff" => Ok(("tweak_diff".into(), crate::tweak::diff_args(&a)?)),
         "memex_tweak_final" => Ok(("tweak_final".into(), crate::tweak::final_args(&a)?)),
+        // r[impl prof.agent-tools]
+        "memex_prof_query" => Ok(("prof_query".into(), crate::prof::query_args(&a)?)),
+        "memex_prof_diff" => Ok(("prof_diff".into(), crate::prof::diff_args(&a)?)),
         _ => Err(format!("no tool {name}")),
     }
 }
@@ -1091,6 +1095,29 @@ mod tests {
         assert!(route("memex_tweak_apply", &json!({"site": "Button.pad"})).is_err());
         assert!(route("memex_tweak_final", &json!({"action": "undo"})).is_err());
         assert!(route("memex_tweak_list", &json!({"kind": "spaceship"})).is_err());
+    }
+
+    // r[verify prof.agent-tools]
+    #[test]
+    fn the_prof_tools_route_to_the_app_ops() {
+        for (name, op) in [
+            ("memex_prof_query", "prof_query"),
+            ("memex_prof_diff", "prof_diff"),
+        ] {
+            assert!(tool(name).is_object(), "{name} missing from tools()");
+            assert_eq!(
+                tool(name)["annotations"]["readOnlyHint"],
+                json!(true),
+                "{name}"
+            );
+            assert_eq!(route(name, &json!({})).unwrap().0, op);
+        }
+        let call = json!({"kind": "hitches", "ms": 25.0, "trace": "sample", "n": 3});
+        let (op, a) = route("memex_prof_query", &call).unwrap();
+        assert_eq!((op.as_str(), a), ("prof_query", call));
+        // A malformed call never reaches the tab.
+        assert!(route("memex_prof_query", &json!({"kind": "flames"})).is_err());
+        assert!(route("memex_prof_diff", &json!({"base_trace": "prod"})).is_err());
     }
 
     #[test]
