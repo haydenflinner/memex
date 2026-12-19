@@ -237,7 +237,9 @@
     {/if}
 {/snippet}
 
-<div class="rt-root">{@render node(tree)}</div>
+<!-- `data-face-local`: a split face keeps per-viewer state outside the
+     page (spec ui.face.local.split); the e2e suite reads it -->
+<div class="rt-root" data-face-local={tree?.local ? 'true' : null}>{@render node(tree)}</div>
 
 <style>
     @import "./app/styles/cards-rendertree.css";

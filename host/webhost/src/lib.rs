@@ -15,11 +15,14 @@
 //!   whenever the mounted Nina page returns `pass()` (`status == 0`).
 //! - [`bridge`] optionally appends submissions back to a live Nina page `data`
 //!   card through `thin`'s keyed `table_append` endpoint.
+//! - [`feedfetch`] schedules the feed reader's polls by cadence and asks
+//!   with conditional requests (`ETag` / `If-Modified-Since`).
 
 pub mod assets;
 pub mod bridge;
 pub mod cron;
 pub mod federation;
+pub mod feedfetch;
 mod mesh_url;
 mod model_db;
 pub mod page_core;
@@ -37,9 +40,9 @@ pub use federation::{
 };
 pub use literate_seal::pqhybrid::{HybridSignature, HybridVerifyingKey, PqSealedBox};
 pub use page_core::{
-    encode_form_lines, kit_source, CompiledPageInfo, PageCapabilities, PageEngine, PageRequest, PageTurn,
-    WebEffect, WebResp, DEFAULT_CALL_BUDGET, FULL_PLATFORM_DEMO_MIMAS, MAX_HOST_ROUNDS,
-    STATUS_NEED_HOST, VANNEVAR_SITE_MIMAS, WEB_KIT_MIMAS,
+    encode_form_lines, kit_source, CompiledPageInfo, PageCapabilities, PageEngine, PageRequest,
+    PageTurn, WebEffect, WebResp, DEFAULT_CALL_BUDGET, FEED_KIT_LINA, FULL_PLATFORM_DEMO_MIMAS,
+    LINKBLOG_MIMAS, MAX_HOST_ROUNDS, STATUS_NEED_HOST, VANNEVAR_SITE_MIMAS, WEB_KIT_MIMAS,
 };
 pub use ro_mount::{query_ro_mount, RoMountConfig};
 pub use routing::{

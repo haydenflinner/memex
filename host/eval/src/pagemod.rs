@@ -104,6 +104,11 @@ pub struct PageIo {
     /// A read native ran: a game session's host feeds the cards from
     /// then on (the stream opt-in style of H5).
     wanted: Cell<bool>,
+    /// This viewer's local values (`page::local`), fed before the run.
+    locals: RefCell<crate::facelocal::Locals>,
+    /// The local writes the run made (`page::set_local`), kept apart
+    /// from `ops`: they never become page writes.
+    local_ops: RefCell<Vec<crate::facelocal::LocalWrite>>,
 }
 
 fn io<'gc>(ctx: Ctx<'gc>) -> &'gc PageIo {
@@ -144,6 +149,17 @@ pub fn set_cards(vm: &lina::Vm, cards: Vec<Card>) {
 // r[impl page.mod.session]
 pub fn wanted(vm: &lina::Vm) -> bool {
     vm.fixture::<PageIo>().wanted.get()
+}
+
+/// Feed this viewer's local values to `vm` before a run.
+// r[impl ui.face.local.store]
+pub fn set_locals(vm: &lina::Vm, locals: crate::facelocal::Locals) {
+    *vm.fixture::<PageIo>().locals.borrow_mut() = locals;
+}
+
+/// The local writes the run recorded, in order, and clear them.
+pub fn take_local(vm: &lina::Vm) -> Vec<crate::facelocal::LocalWrite> {
+    std::mem::take(&mut *vm.fixture::<PageIo>().local_ops.borrow_mut())
 }
 
 /// The op-table ops the run recorded, in order, and clear them. An
@@ -298,11 +314,56 @@ fn set_prop<'gc>(ctx: Ctx<'gc>, id: &str, key: &str, value: &str) {
     });
 }
 
+/// `page::local(id, key)`, this viewer's own value for the card, or
+/// `null`. Local values are not in the page: the host feeds the
+/// viewer's store before the run.
+// r[impl ui.face.local.store]
+#[native]
+#[effects(doc)]
+fn local_get<'gc>(ctx: Ctx<'gc>, id: &str, key: &str) -> Option<String> {
+    let id = resolve(ctx, id);
+    let locals = io(ctx).locals.borrow();
+    locals.get(&id).and_then(|vals| vals.get(key).cloned())
+}
+
+/// `page::set_local(id, key, value)`, set this viewer's own value for
+/// the card. The write is kept apart from the page ops, so it never
+/// reaches the page or another viewer.
+// r[impl ui.face.local.zero-writes]
+#[native]
+#[effects(doc)]
+fn local_set<'gc>(ctx: Ctx<'gc>, id: &str, key: &str, value: &str) {
+    let id = resolve(ctx, id);
+    let write = crate::facelocal::LocalWrite {
+        card: id.clone(),
+        key: key.into(),
+        value: value.into(),
+    };
+    io(ctx).local_ops.borrow_mut().push(write);
+    let mut locals = io(ctx).locals.borrow_mut();
+    let vals = locals.entry(id).or_default();
+    vals.insert(key.into(), value.into());
+}
+
 /// `page::goto(page)`, open another page once the run ends.
 #[native]
 #[effects(doc)]
 fn goto<'gc>(ctx: Ctx<'gc>, page: &str) {
     record(ctx, serde_json::json!({"op": "goto", "page": page}));
+}
+
+/// `page::vault(page, text)`, file `text` as a prose card on a new
+/// private page of the reader's own once the run ends. The host takes
+/// only a new page under `archive/`, and only one per run; it never
+/// writes over a page that exists.
+// r[impl feed.archive.vault]
+#[native]
+#[effects(doc)]
+fn vault<'gc>(ctx: Ctx<'gc>, page: &str, text: &str) {
+    record(
+        ctx,
+        serde_json::json!({"op": "vault", "page": page, "text": text}),
+    );
 }
 
 /// `pass()`, send the message in flight on along the path once this
@@ -366,8 +427,11 @@ pub fn install<'gc>(api: &mut Api<'_, 'gc>) {
     m.add(rekind);
     m.add(delete);
     m.add(goto);
+    m.add(vault);
     m.add(prop);
     m.add(set_prop);
+    m.add_named("local", local_get);
+    m.add_named("set_local", local_set);
     let mut c = api.module("card");
     c.add_named("lines", card_lines);
     c.add_named("append", card_append);
@@ -398,6 +462,9 @@ pub struct Dispatched {
     pub region: String,
     pub passed: Vec<String>,
     pub ops: Vec<serde_json::Value>,
+    /// This viewer's local writes (`page::set_local`). The host keeps
+    /// them in the viewer's store. They are never page ops.
+    pub local: Vec<crate::facelocal::LocalWrite>,
     pub fault: Option<String>,
 }
 
@@ -590,6 +657,21 @@ fn __edit{index}(ev: page::PageEv) -> {ty} {{
 }}
 "#);
         }
+        if self.local {
+            return crate::facelocal::adapter(index, ty, &initial, key, self.from_text, self.writes);
+        }
+        // r[impl ui.face.local.compat]
+        // A model with pending vault writes hands them over once, then
+        // saves itself without them (`page_writes`).
+        let apply = if self.writes {
+            "{
+            let drained = ui::apply(tree, model, ev.key, ev.value).page_writes();
+            for w in drained.0 { page::vault(w.0, w.1) }
+            drained.1
+        }"
+        } else {
+            "ui::apply(tree, model, ev.key, ev.value)"
+        };
         // A fence body can change independently of its saved controls.
         let (read, write) = if self.from_text {
             (format!(r#"let stored: (str, {ty}) = std::json::decode(raw) absolve |_| (me.text, {initial});
@@ -603,7 +685,7 @@ fn __widget{index}(me: page::Card, ev: page::PageEv, update: bool) -> ui::View<{
     {read}
     let tree = model.view();
     if update {{
-        let next = ui::apply(tree, model, ev.key, ev.value);
+        let next = {apply};
         let saved = std::json::encode({write}) absolve |_| raw;
         if saved != raw {{ page::set_prop(me.id, "ui.{key}", saved) }}
     }}
@@ -651,6 +733,14 @@ fn widget_tree(mut view: serde_json::Value, path: &str) -> serde_json::Value {
 /// default face and names the fault.
 // r[impl page.kind.defined]
 pub fn faces(source: &str, cards: Vec<Card>) -> Faces {
+    faces_local(source, cards, &crate::facelocal::Locals::new())
+}
+
+/// [`faces`] for one viewer: a face model that splits local state draws
+/// with this viewer's `locals`. Its node and the card's tree carry
+/// `local: true`.
+// r[impl ui.face.local.split]
+pub fn faces_local(source: &str, cards: Vec<Card>, locals: &crate::facelocal::Locals) -> Faces {
     let mut out = Faces::default();
     let manifest = match crate::manifest::manifest(source) {
         Ok(m) => m,
@@ -672,12 +762,14 @@ pub fn faces(source: &str, cards: Vec<Card>) -> Faces {
     };
     let cards: Vec<Card> = cards.into_iter().map(named).collect();
     set_cards(&vm, cards.clone());
+    set_locals(&vm, locals.clone());
     if let Some(e) = crate::run_top_level_for_checks(&mut vm) {
         out.fault = Some(crate::headline(&e));
         return out;
     }
     for c in &cards {
         let mut views = Vec::new();
+        let mut local = false;
         for (i, w) in manifest.widgets.iter().enumerate().filter(|(_, w)| w.owns(c)) {
             let Some(f) = vm.root().function(&format!("__widget{i}")).cloned() else { continue };
             vm.set_op_budget(crate::CHECK_OP_BUDGET);
@@ -685,6 +777,10 @@ pub fn faces(source: &str, cards: Vec<Card>) -> Faces {
                 Ok((Inspected(v), ())) => {
                     let mut node = widget_tree(crate::inspect_json(&v), &format!("ui:{i}"));
                     if let Some(kind) = &w.kind { node["cls"] = kind.clone().into(); }
+                    if w.local {
+                        node["local"] = true.into();
+                        local = true;
+                    }
                     views.push(node);
                 }
                 Err(e) => out.fault = Some(crate::headline(&format!("{e:?}"))),
@@ -692,7 +788,11 @@ pub fn faces(source: &str, cards: Vec<Card>) -> Faces {
             take_ops(&vm);
         }
         if !views.is_empty() {
-            out.trees.insert(c.id.clone(), serde_json::json!({"el":"vstack", "kids":views, "widget":true}));
+            let mut tree = serde_json::json!({"el":"vstack", "kids":views, "widget":true});
+            if local {
+                tree["local"] = true.into();
+            }
+            out.trees.insert(c.id.clone(), tree);
             continue;
         }
         let Some(k) = out.kinds.iter().find(|k| k.kind == c.kind) else { continue };
@@ -752,6 +852,19 @@ pub fn script_region(id: &str) -> String {
 /// keeps, it writes to the page.
 // r[impl page.on.run]
 pub fn dispatch(source: &str, cards: Vec<Card>, msg: &Msg) -> Dispatched {
+    dispatch_local(source, cards, msg, &crate::facelocal::Locals::new())
+}
+
+/// [`dispatch`] for one viewer: the run reads this viewer's `locals`,
+/// and the local writes it makes come back in `local`, apart from
+/// `ops`.
+// r[impl ui.face.local.zero-writes]
+pub fn dispatch_local(
+    source: &str,
+    cards: Vec<Card>,
+    msg: &Msg,
+    locals: &crate::facelocal::Locals,
+) -> Dispatched {
     let mut out = Dispatched::default();
     let manifest = match crate::manifest::manifest(source) {
         Ok(m) => m,
@@ -786,12 +899,14 @@ pub fn dispatch(source: &str, cards: Vec<Card>, msg: &Msg) -> Dispatched {
     };
     let target = cards.iter().find(|c| c.id == msg.target).cloned().map(named);
     set_cards(&vm, cards);
+    set_locals(&vm, locals.clone());
     if let Some(e) = crate::run_top_level_for_checks(&mut vm) {
         out.fault = Some(crate::headline(&e));
         return out;
     }
     // The top level's own writes are not the message's: drop them.
     take_ops(&vm);
+    take_local(&vm);
     if let Some((i, key, card)) = widget {
         let w = &manifest.widgets[i];
         if w.canvas {
@@ -826,6 +941,7 @@ pub fn dispatch(source: &str, cards: Vec<Card>, msg: &Msg) -> Dispatched {
             }
             out.handled = name;
             out.ops = take_ops(&vm);
+            out.local = take_local(&vm);
         }
         return out;
     }
@@ -849,6 +965,7 @@ pub fn dispatch(source: &str, cards: Vec<Card>, msg: &Msg) -> Dispatched {
             _ => vm.call_function::<Ignored, ()>(&f, (me, ev.clone()), |_| ()).map(|_| ()),
         };
         out.ops.extend(take_ops(&vm));
+        out.local.extend(take_local(&vm));
         if let Err(e) = ran {
             out.fault = Some(crate::headline(&format!("{e:?}")));
             out.handled = fname;

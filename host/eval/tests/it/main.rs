@@ -58,6 +58,7 @@ mod dsaswag;
 mod echo;
 mod egraphs;
 mod env_probe;
+mod face_local;
 mod fault_isolate;
 mod florilegium;
 mod frame_dump;

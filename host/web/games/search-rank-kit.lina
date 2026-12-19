@@ -1,0 +1,980 @@
+// search-rank-kit: search your Memex pages with BM25 text scores and
+// Personalized PageRank. The index is incremental. An edit re-tokenizes
+// only the changed page, patches only its postings and edges, and starts
+// PageRank from the last scores. It has two scopes. `Scope::Viewer`
+// indexes what this device can read and never leaves it.
+// `Scope::Curator` names one public or Circle corpus and drops every other
+// page before it indexes anything, so a published index cannot hold a
+// private page. Import it with `use "search-rank-kit";`.
+// r[impl search]
+use ui;
+
+// ─── Pages and scopes ───────────────────────────────────────────────
+
+/// Who can read a page. An unknown name reads as `Personal`, so a page
+/// with a missing or strange label stays private.
+enum Audience { Personal, Circle, Feed, Public }
+
+/// One page as the index sees it. `links` holds page ids. `readable` is
+/// false for a page this device has but cannot decrypt.
+struct Doc {
+    id: str,
+    title: str,
+    path: str,
+    body: str,
+    audience: Audience = Audience::Personal,
+    circle: str = "",
+    tags: [str] = [],
+    links: [str] = [],
+    readable: bool = true,
+}
+
+/// `Viewer` is "My Memex": local only, never exported. `Curator` is a
+/// published index of one corpus: `visibility` is `public` or `circle`,
+/// and for `circle` the `corpus_id` names the Circle or webring.
+enum Scope { Viewer, Curator { corpus_id: str, visibility: str, maintainer: str } }
+
+/// The teleport set of Personalized PageRank: the viewer's starred
+/// pages, the Circles they follow and their trust or invite roots.
+struct Seeds { starred: [str] = [], circles: [str] = [], roots: [str] = [] }
+
+fn audience_name(a: Audience) -> str {
+    match a {
+        Audience::Personal => "personal",
+        Audience::Circle => "circle",
+        Audience::Feed => "feed",
+        Audience::Public => "public",
+    }
+}
+
+fn audience_of(name: str) -> Audience {
+    let n = name.trim().to_lower()
+    if n == "public" { return Audience::Public }
+    if n == "circle" { return Audience::Circle }
+    if n == "feed" { return Audience::Feed }
+    Audience::Personal
+}
+
+check audience_of("Public") == Audience::Public
+check audience_of("secret") == Audience::Personal
+check audience_name(audience_of("circle")) == "circle"
+
+fn scope_key(s: Scope) -> str {
+    match s {
+        Scope::Viewer => "viewer",
+        Scope::Curator { corpus_id, visibility, maintainer } => f"curator/{visibility}/{corpus_id}/{maintainer}",
+    }
+}
+
+fn scope_badge(s: Scope) -> str {
+    match s {
+        Scope::Viewer => "My Memex · local only",
+        Scope::Curator { corpus_id, visibility, .. } =>
+            if visibility == "public" { "Published index · public" } else { f"Published index · {visibility} {corpus_id}" },
+    }
+}
+
+fn is_curator(s: Scope) -> bool { scope_key(s) != "viewer" }
+
+// r[impl search.scope.viewer]
+// r[impl search.scope.curator]
+/// The index-time capability gate. The viewer indexes every page this
+/// device can read. A curator takes public pages and, for a Circle
+/// corpus, that Circle's pages. It never takes a personal or feed page.
+fn admits(s: Scope, d: Doc) -> bool {
+    if !d.readable { return false }
+    match s {
+        Scope::Viewer => true,
+        Scope::Curator { corpus_id, visibility, .. } => {
+            if d.audience == Audience::Public { return visibility == "public" || visibility == "circle" }
+            visibility == "circle" && d.audience == Audience::Circle && d.circle != "" && d.circle == corpus_id
+        },
+    }
+}
+
+check admits(Scope::Viewer, Doc { id = "p", title = "", path = "", body = "" })
+check !admits(Scope::Viewer, Doc { id = "p", title = "", path = "", body = "", readable = false })
+check !admits(Scope::Curator { corpus_id = "public", visibility = "public", maintainer = "m" }, Doc { id = "p", title = "", path = "", body = "" })
+
+// ─── Tokens ─────────────────────────────────────────────────────────
+
+const STOPWORDS: [str] = ["a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "with"]
+
+fn word_char(c: str) -> bool {
+    let o = c.ord() ?? 0
+    (o >= 48 && o <= 57) || (o >= 97 && o <= 122) || (o >= 65 && o <= 90) || o >= 128
+}
+
+/// Lower-case words of letters and digits, stopwords dropped.
+fn tokenize(text: str) -> [str] @scans {
+    let out: [str] = []
+    let cur = ""
+    for c in text.to_lower().chars() {
+        if word_char(c) {
+            cur += c
+        } else if cur != "" {
+            if !STOPWORDS.contains(cur) { out.push(cur) }
+            cur = ""
+        }
+    }
+    if cur != "" && !STOPWORDS.contains(cur) { out.push(cur) }
+    out
+}
+
+check tokenize("The Garden-Notes, of 2026!") == ["garden", "notes", "2026"]
+check tokenize("") == []
+check tokenize("Ünïcode café") == ["ünïcode", "café"]
+
+/// Two polynomial hashes over the code points, joined. Equal pages give
+/// equal revisions on every host, so a revision can travel in a file.
+fn text_hash(s: str) -> int {
+    let h1 = 7
+    let h2 = 11
+    for c in s.chars() {
+        let o = c.ord() ?? 0
+        h1 = (h1 * 131 + o) mod 1000000007
+        h2 = (h2 * 137 + o) mod 998244353
+    }
+    h1 * 1000000000 + h2
+}
+
+/// The revision of a page: a hash of every field the index reads.
+fn rev_hash(d: Doc) -> int {
+    text_hash([d.title, d.path, d.body, audience_name(d.audience), d.circle, d.tags.join(","), d.links.join(","), if d.readable { "r" } else { "-" }].join("\u{1f}"))
+}
+
+check text_hash("abc") == text_hash("abc")
+check text_hash("abc") != text_hash("abd")
+
+// ─── The index ──────────────────────────────────────────────────────
+
+/// Layer 1, `doc_tokens(doc_id, rev)`: one page's tokens and term counts.
+/// The index keeps one per page and reuses it while `rev` holds.
+struct Entry {
+    doc: Doc,
+    rev: int,
+    tokens: [str],
+    tf: {int},
+    len: int,
+}
+
+/// What the last `update` did. Every count is exact.
+struct Telemetry {
+    reused_docs: int = 0,
+    recomputed_docs: int = 0,
+    removed_docs: int = 0,
+    skipped_out_of_scope: int = 0,
+    postings_touched: int = 0,
+    edges_touched: int = 0,
+    pr_iters: int = 0,
+    pr_warm: bool = false,
+    pr_reused: bool = false,
+    pr_delta: float = 0.0,
+    dirty_ratio: float = 0.0,
+    suppressed: int = 0,
+    query_hits_reused: int = 0,
+}
+
+/// Layers 2 to 4 live here: `postings` (term → page → count),
+/// `inbound` (the link graph turned around) and `pr` (the last scores
+/// and the seed they were computed for). `version` moves on any change,
+/// which empties the `query_hits` memo.
+struct Index {
+    scope: Scope,
+    entries: {Entry},
+    postings: {{int}},
+    total_len: int,
+    inbound: {[str]},
+    pr: {float},
+    pr_seed: str,
+    trusted: {bool},
+    touched: {bool},
+    version: int,
+    hit_memo: {[Hit]},
+    last: Telemetry,
+}
+
+fn new_index(s: Scope) -> Index {
+    Index { scope = s, entries = {:}, postings = {:}, total_len = 0, inbound = {:}, pr = {:}, pr_seed = "", trusted = {:}, touched = {:}, version = 0, hit_memo = {:}, last = Telemetry {} }
+}
+
+// r[impl search.index.tokens]
+fn doc_tokens(d: Doc, rev: int) -> Entry {
+    let tokens = tokenize(d.title + " " + d.body)
+    let tf: {int} = {:}
+    for t in tokens { tf[t] = (tf[t] ?? 0) + 1 }
+    Entry { doc = d, rev, tokens, tf, len = tokens.len() }
+}
+
+fn ids_sorted(ix: Index) -> [str] { ix.entries.keys().sorted() }
+
+/// Remove one page's postings and edges. Returns the postings it touched.
+fn unpost(ix: Index, e: Entry) -> int {
+    let touched = 0
+    for (t, _n) in e.tf {
+        let p: {int} = ix.postings[t] ?? {:}
+        p.remove(e.doc.id)
+        if p.len() == 0 {
+            ix.postings.remove(t);
+        } else {
+            ix.postings[t] = p
+        }
+        touched += 1
+    }
+    for to in e.doc.links {
+        let src = ix.inbound[to] ?? []
+        ix.inbound[to] = src.filter(|s| s != e.doc.id)
+    }
+    ix.total_len = ix.total_len - e.len
+    touched
+}
+
+/// Add one page's postings and edges. Returns the postings it touched.
+fn post(ix: Index, e: Entry) -> int {
+    let touched = 0
+    for (t, n) in e.tf {
+        let p: {int} = ix.postings[t] ?? {:}
+        p[e.doc.id] = n
+        ix.postings[t] = p
+        touched += 1
+    }
+    for to in e.doc.links {
+        let src = ix.inbound[to] ?? []
+        if !src.contains(e.doc.id) && to != e.doc.id { src.push(e.doc.id) }
+        ix.inbound[to] = src
+    }
+    ix.total_len = ix.total_len + e.len
+    touched
+}
+
+// ─── Personalized PageRank ──────────────────────────────────────────
+
+const DAMPING: float = 0.85
+const EPSILON: float = 0.000000001
+const MAX_ITERS: int = 300
+
+struct PrRun { scores: {float}, iters: int, delta: float }
+
+fn seed_sig(seeds: Seeds) -> str {
+    [seeds.starred.sorted().join(","), seeds.circles.sorted().join(","), seeds.roots.sorted().join(",")].join("|")
+}
+
+/// The teleport vector. Starred pages weigh 3, trust roots 2 and pages
+/// of a followed Circle 1. With no seed on the graph it is uniform.
+fn teleport(ix: Index, nodes: [str], seeds: Seeds) -> {float} {
+    let w: {float} = {:}
+    let total = 0.0
+    for id in nodes {
+        let e = ix.entries[id]!
+        let x = 0.0
+        if seeds.starred.contains(id) { x += 3.0 }
+        if seeds.roots.contains(id) { x += 2.0 }
+        if e.doc.circle != "" && seeds.circles.contains(e.doc.circle) { x += 1.0 }
+        w[id] = x
+        total += x
+    }
+    for id in nodes {
+        w[id] = if total > 0.0 { (w[id] ?? 0.0) / total } else { 1.0 / nodes.len().to_float() }
+    }
+    w
+}
+
+/// The links of one page that land on another indexed page, once each.
+fn edges_of(ix: Index, id: str) -> [str] @scans {
+    let out: [str] = []
+    for to in ix.entries[id]!.doc.links {
+        if to != id && ix.entries.contains_key(to) && !out.contains(to) { out.push(to) }
+    }
+    out
+}
+
+// r[impl search.rank.ppr]
+/// Iterate `r = (1-d)·v + d·(M·r + dangling·v)` until the L1 change is
+/// below `EPSILON`. A page with no outgoing link gives its mass back
+/// through the teleport vector `v`, so the scores always sum to 1.
+/// `start` is the warm start; an empty dict starts from `v`.
+fn ppr(ix: Index, nodes: [str], tele: {float}, start: {float}) -> PrRun {
+    let out: {[str]} = {:}
+    for id in nodes { out[id] = edges_of(ix, id) }
+    let r: {float} = {:}
+    let s0 = 0.0
+    for id in nodes { s0 += start[id] ?? 0.0 }
+    for id in nodes { r[id] = if s0 > 0.0 { (start[id] ?? 0.0) / s0 } else { tele[id] ?? 0.0 } }
+    let iters = 0
+    let delta = 1.0
+    while delta >= EPSILON && iters < MAX_ITERS {
+        let dangling = 0.0
+        let next: {float} = {:}
+        for id in nodes { next[id] = 0.0 }
+        for id in nodes {
+            let ts = out[id] ?? []
+            let mass = r[id] ?? 0.0
+            if ts.len() == 0 {
+                dangling += mass
+            } else {
+                let share = mass / ts.len().to_float()
+                for t in ts { next[t] = (next[t] ?? 0.0) + share }
+            }
+        }
+        delta = 0.0
+        for id in nodes {
+            let v = tele[id] ?? 0.0
+            let x = (1.0 - DAMPING) * v + DAMPING * ((next[id] ?? 0.0) + dangling * v)
+            delta += (x - (r[id] ?? 0.0)).abs()
+            next[id] = x
+        }
+        r = next
+        iters += 1
+    }
+    PrRun { scores = r, iters, delta }
+}
+
+// r[impl search.rank.sybil]
+/// Pages reachable along links from a seed. In the viewer scope the
+/// reader's own pages and feed items are roots too. A link farm that no
+/// root reaches gets no teleport mass, so its PageRank is 0, and search
+/// halves its score too.
+fn trust_reach(ix: Index, nodes: [str], tele: {float}) -> {bool} {
+    let seen: {bool} = {:}
+    let mine = !is_curator(ix.scope)
+    let todo: [str] = nodes.filter(|id| {
+        let a = ix.entries[id]!.doc.audience
+        (tele[id] ?? 0.0) > 0.0 || (mine && (a == Audience::Personal || a == Audience::Feed))
+    })
+    for id in todo { seen[id] = true }
+    let i = 0
+    while i < todo.len() {
+        for to in edges_of(ix, todo[i]) {
+            if !(seen[to] ?? false) {
+                seen[to] = true
+                todo.push(to)
+            }
+        }
+        i += 1
+    }
+    seen
+}
+
+// ─── Update: the incremental pass ───────────────────────────────────
+
+// r[impl search.index.incremental]
+// r[impl search.index.telemetry]
+/// Bring the index in line with `docs`. The gate runs first. A page
+/// whose revision did not change keeps its tokens, postings and edges.
+/// A changed page is unposted and posted again. A page that left is
+/// unposted. PageRank reruns only when the graph or the seeds changed,
+/// and then it starts from the last scores.
+fn update(ix: Index, docs: [Doc], seeds: Seeds) -> Index {
+    let t = Telemetry {}
+    let live: {bool} = {:}
+    ix.touched = {:}
+    let changed = false
+    for d in docs {
+        if !admits(ix.scope, d) {
+            t.skipped_out_of_scope += 1
+            continue
+        }
+        if live[d.id] ?? false { continue }
+        live[d.id] = true
+        let rev = rev_hash(d)
+        if let old? = ix.entries[d.id] {
+            if old.rev == rev {
+                t.reused_docs += 1
+                continue
+            }
+            t.postings_touched += unpost(ix, old)
+            t.edges_touched += old.doc.links.len()
+        }
+        let e = doc_tokens(d, rev)
+        ix.entries[d.id] = e
+        t.postings_touched += post(ix, e)
+        t.edges_touched += d.links.len()
+        t.recomputed_docs += 1
+        ix.touched[d.id] = true
+        changed = true
+    }
+    for id in ids_sorted(ix) {
+        if !(live[id] ?? false) {
+            let e = ix.entries[id]!
+            t.postings_touched += unpost(ix, e)
+            t.edges_touched += e.doc.links.len()
+            ix.entries.remove(id)
+            t.removed_docs += 1
+            changed = true
+        }
+    }
+    let nodes = ids_sorted(ix)
+    let sig = scope_key(ix.scope) + "#" + seed_sig(seeds)
+    if changed || sig != ix.pr_seed || ix.version == 0 {
+        let tele = teleport(ix, nodes, seeds)
+        let warm = ix.pr.len() > 0
+        let run = ppr(ix, nodes, tele, if warm { ix.pr } else { {:} })
+        ix.pr = run.scores
+        ix.pr_seed = sig
+        ix.trusted = trust_reach(ix, nodes, tele)
+        t.pr_iters = run.iters
+        t.pr_delta = run.delta
+        t.pr_warm = warm
+        ix.version += 1
+        ix.hit_memo = {:}
+    } else {
+        t.pr_reused = true
+    }
+    t.suppressed = nodes.filter(|id| !(ix.trusted[id] ?? false)).len()
+    t.dirty_ratio = if nodes.len() == 0 { 0.0 } else { t.recomputed_docs.to_float() / nodes.len().to_float() }
+    ix.last = t
+    ix
+}
+
+/// A fresh index of `docs` in `scope`.
+fn build_index(s: Scope, docs: [Doc], seeds: Seeds) -> Index { update(new_index(s), docs, seeds) }
+
+// ─── Queries ────────────────────────────────────────────────────────
+
+/// A parsed query. `terms` are scored with BM25 and must all appear.
+/// Each phrase must appear as consecutive tokens. The filters are exact.
+struct Query {
+    terms: [str] = [],
+    phrases: [[str]] = [],
+    site: str = "",
+    tag: str = "",
+    circle: str = "",
+    links: str = "",
+    lucky: bool = false,
+}
+
+fn add_terms(q: Query, words: [str]) -> () {
+    for w in words {
+        if !q.terms.contains(w) { q.terms.push(w) }
+    }
+}
+
+fn add_word(q: Query, raw: str) -> () @scans {
+    let parts = raw.split(":")
+    if parts.len() >= 2 && parts[0] != "" {
+        let key = parts[0].to_lower()
+        let value = parts[1..].join(":").to_lower()
+        if (key == "site" || key == "domain") && value != "" { q.site = value; return }
+        if key == "tag" && value != "" { q.tag = value; return }
+        if key == "circle" && value != "" { q.circle = value; return }
+        if key == "links" && value != "" { q.links = value; return }
+    }
+    add_terms(q, tokenize(raw))
+}
+
+// r[impl search.query.syntax]
+/// Words, `"exact phrases"` and the filters `site:` (or `domain:`),
+/// `tag:`, `circle:` and `links:`. A leading `!lucky` asks for the top
+/// hit alone, as the I'm Feeling Lucky button does.
+fn parse_query(text: str) -> Query {
+    let q = Query {}
+    let word = ""
+    let phrase = ""
+    let quoted = false
+    for c in (text + " ").chars() {
+        if c == "\"" {
+            if quoted {
+                let ws = tokenize(phrase)
+                if ws.len() > 0 {
+                    q.phrases.push(ws)
+                    add_terms(q, ws)
+                }
+                phrase = ""
+            } else if word != "" {
+                add_word(q, word)
+                word = ""
+            }
+            quoted = !quoted
+        } else if quoted {
+            phrase += c
+        } else if c == " " || c == "\t" || c == "\n" {
+            if word == "!lucky" { q.lucky = true } else if word != "" { add_word(q, word) }
+            word = ""
+        } else {
+            word += c
+        }
+    }
+    if quoted && phrase != "" { add_terms(q, tokenize(phrase)) }
+    q
+}
+
+check parse_query("garden \"cold frame\" tag:Seeds").terms == ["garden", "cold", "frame"]
+check parse_query("garden \"cold frame\" tag:Seeds").phrases == [["cold", "frame"]]
+check parse_query("garden \"cold frame\" tag:Seeds").tag == "seeds"
+check parse_query("domain:Vault links:home").site == "vault"
+check parse_query("!lucky tomatoes").lucky
+check parse_query("\"open phrase").terms == ["open", "phrase"]
+
+fn has_phrase(tokens: [str], ph: [str]) -> bool @scans {
+    if ph.len() == 0 { return true }
+    let i = 0
+    while i + ph.len() <= tokens.len() {
+        let ok = true
+        let j = 0
+        while j < ph.len() && ok {
+            if tokens[i + j] != ph[j] { ok = false }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+check has_phrase(["cold", "frame", "lid"], ["frame", "lid"])
+check !has_phrase(["cold", "lid", "frame"], ["frame", "lid"])
+
+fn link_target_matches(ix: Index, target: str, want: str) -> bool {
+    if target.to_lower() == want { return true }
+    if let e? = ix.entries[target] { return e.doc.title.to_lower() == want }
+    false
+}
+
+fn passes(ix: Index, e: Entry, q: Query) -> bool {
+    let d = e.doc
+    if q.site != "" {
+        let p = d.path.to_lower()
+        if !(p == q.site || p.starts_with(q.site + "/") || p.split("/")[0] == q.site) { return false }
+    }
+    if q.tag != "" && !d.tags.map(|t| t.to_lower()).contains(q.tag) { return false }
+    if q.circle != "" && d.circle.to_lower() != q.circle { return false }
+    if q.links != "" && !d.links.any(|t| link_target_matches(ix, t, q.links)) { return false }
+    for t in q.terms {
+        if !e.tf.contains_key(t) { return false }
+    }
+    for ph in q.phrases {
+        if !has_phrase(e.tokens, ph) { return false }
+    }
+    true
+}
+
+// ─── BM25 ───────────────────────────────────────────────────────────
+
+const K1: float = 1.2
+const B: float = 0.75
+
+// r[impl search.rank.bm25]
+/// Okapi BM25 with `idf = ln(1 + (N - n + 0.5) / (n + 0.5))`.
+fn bm25(ix: Index, e: Entry, terms: [str]) -> float {
+    let n_docs = ix.entries.len().to_float()
+    if n_docs == 0.0 { return 0.0 }
+    let avg = ix.total_len.to_float() / n_docs
+    let s = 0.0
+    for t in terms {
+        let tf = (e.tf[t] ?? 0).to_float()
+        if tf > 0.0 {
+            let n = (ix.postings[t] ?? {:}).len().to_float()
+            let idf = (1.0 + (n_docs - n + 0.5) / (n + 0.5)).ln()
+            let norm = if avg > 0.0 { 1.0 - B + B * e.len.to_float() / avg } else { 1.0 }
+            s += idf * tf * (K1 + 1.0) / (tf + K1 * norm)
+        }
+    }
+    s
+}
+
+// ─── Hits and why they ranked ───────────────────────────────────────
+
+// r[impl search.why]
+/// Every part of a hit's score, so the page can show it.
+struct WhyRanked {
+    bm25: float,
+    bm25_norm: float,
+    title_match: float,
+    authority: float,
+    authority_norm: float,
+    endorsers: [str],
+    endorse_boost: float,
+    snippet: str,
+    backlinks: [str],
+    scope_badge: str,
+    cache: str,
+    trusted: bool,
+    score: float,
+}
+
+struct Hit {
+    id: str,
+    title: str,
+    path: str,
+    crumb: str,
+    circle: str,
+    audience: str,
+    why: WhyRanked,
+}
+
+/// About `width` words of `body` around the first match, with each
+/// matched word in «guillemets».
+fn snippet(body: str, terms: [str], width: int = 16) -> str {
+    let words = body.replace("\n", " ").replace("\t", " ").split(" ").filter(|w| w != "")
+    if words.len() == 0 { return "" }
+    let hit = words.mapi(|i, w| if tokenize(w).any(|t| terms.contains(t)) { i } else { -1 }).filter(|i| i >= 0)
+    let first = if hit.len() > 0 { hit[0] } else { 0 }
+    let start = (first - (width ~/ 4).min(5)).max(0)
+    let stop = (start + width).min(words.len())
+    let shown = words[start..stop].map(|w| if tokenize(w).any(|t| terms.contains(t)) { "«" + w + "»" } else { w })
+    (if start > 0 { "… " } else { "" }) + shown.join(" ") + (if stop < words.len() { " …" } else { "" })
+}
+
+check snippet("Tomatoes like a cold frame in April.", ["cold"]) == "Tomatoes like a «cold» frame in April."
+check snippet("one two three four five six seven eight nine", ["eight"], 4) == "… seven «eight» nine"
+
+fn score_key(x: float) -> int { 0 - (x * 1000000000.0).round().to_int() }
+
+/// Rank the pages that pass `q`. BM25 counts 0.55, the share of query
+/// words in the title 0.15 and authority 0.30.
+/// Each in-link from a starred page or a followed Circle adds 0.05, up
+/// to 0.15. A page no seed reaches keeps half its score.
+fn rank(ix: Index, q: Query, seeds: Seeds) -> [Hit] {
+    let ids = ids_sorted(ix).filter(|id| passes(ix, ix.entries[id]!, q))
+    let raw = ids.map(|id| bm25(ix, ix.entries[id]!, q.terms))
+    let top_text = raw.fold(0.0, |a, x| a.max(x))
+    let all_pr = ix.pr.values()
+    let top_pr = all_pr.fold(0.0, |a, x| a.max(x))
+    let hits = ids.mapi(|i, id| {
+        let e = ix.entries[id]!
+        let pr = ix.pr[id] ?? 0.0
+        let text_n = if top_text > 0.0 { raw[i] / top_text } else { 0.0 }
+        let auth_n = if top_pr > 0.0 { pr / top_pr } else { 0.0 }
+        let back = (ix.inbound[id] ?? []).filter(|s| ix.entries.contains_key(s)).sorted()
+        let endorsers = back.filter(|s| {
+            let src = ix.entries[s]!.doc
+            seeds.starred.contains(s) || (src.circle != "" && seeds.circles.contains(src.circle))
+        })
+        let boost = (0.05 * endorsers.len().to_float()).min(0.15)
+        let trusted = ix.trusted[id] ?? false
+        let title_words = tokenize(e.doc.title)
+        let title_n = if q.terms.len() > 0 { q.terms.filter(|t| title_words.contains(t)).len().to_float() / q.terms.len().to_float() } else { 0.0 }
+        let base = if q.terms.len() > 0 { 0.55 * text_n + 0.15 * title_n + 0.30 * auth_n } else { auth_n }
+        let score = (base + boost) * (if trusted { 1.0 } else { 0.5 })
+        Hit {
+            id, title = e.doc.title, path = e.doc.path,
+            crumb = e.doc.path.split("/").filter(|p| p != "").join(" › "),
+            circle = e.doc.circle, audience = audience_name(e.doc.audience),
+            why = WhyRanked {
+                bm25 = raw[i], bm25_norm = text_n, title_match = title_n, authority = pr, authority_norm = auth_n,
+                endorsers = endorsers.map(|s| ix.entries[s]!.doc.title), endorse_boost = boost,
+                snippet = snippet(e.doc.body, q.terms),
+                backlinks = back.map(|s| ix.entries[s]!.doc.title),
+                scope_badge = scope_badge(ix.scope),
+                cache = if ix.touched[id] ?? false { "recomputed" } else { "reused" },
+                trusted, score,
+            },
+        }
+    })
+    hits.sorted_by(|h| h.id).sorted_by(|h| score_key(h.why.score))
+}
+
+/// Layer 5, `query_hits`: the ranked hits, kept per index version.
+/// A repeat of the same text on an unchanged index reads the memo.
+fn search(ix: Index, text: str, seeds: Seeds) -> [Hit] {
+    let key = f"{ix.version}|{seed_sig(seeds)}|{text}"
+    if let memo? = ix.hit_memo[key] {
+        ix.last.query_hits_reused += 1
+        return memo
+    }
+    let q = parse_query(text)
+    let hits = if q.terms.len() == 0 && q.site == "" && q.tag == "" && q.circle == "" && q.links == "" { [] } else { rank(ix, q, seeds) }
+    let kept = if q.lucky { hits[..1] } else { hits }
+    ix.hit_memo[key] = kept
+    kept
+}
+
+/// I'm Feeling Lucky: the top hit alone.
+fn lucky(ix: Index, text: str, seeds: Seeds) -> Hit? {
+    let hits = search(ix, "!lucky " + text, seeds)
+    if hits.len() > 0 { hits[0] } else { null }
+}
+
+// ─── The published snapshot ─────────────────────────────────────────
+
+fn esc(s: str) -> str { s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace(",", "\\c") }
+
+fn unesc(s: str) -> str {
+    let out = ""
+    let slash = false
+    for c in s.chars() {
+        if slash {
+            out += if c == "t" { "\t" } else if c == "n" { "\n" } else if c == "c" { "," } else { c }
+            slash = false
+        } else if c == "\\" {
+            slash = true
+        } else {
+            out += c
+        }
+    }
+    out
+}
+
+check unesc(esc("a,b\tc\\d\ne")) == "a,b\tc\\d\ne"
+
+fn esc_list(xs: [str]) -> str { xs.map(|x| esc(x)).join(",") }
+
+fn unesc_list(s: str) -> [str] {
+    if s == "" { return [] }
+    s.split(",").map(|x| unesc(x))
+}
+
+const INDEX_HEADER: str = "memex-search-index 1"
+
+// r[impl search.codec]
+/// The published index as text a Memex page can hold. Pages come in id
+/// order and scores have 12 decimals, so one index always gives the
+/// same text. A viewer index raises: it never leaves the device. The
+/// gate runs again on every page, as a second lock.
+fn encode_index(ix: Index) -> str! {
+    let (corpus, vis, maint) = match ix.scope {
+        Scope::Viewer => { raise "a viewer index is local only and is never exported" },
+        Scope::Curator { corpus_id, visibility, maintainer } => (corpus_id, visibility, maintainer),
+    }
+    let lines = [INDEX_HEADER, ["scope", esc(corpus), esc(vis), esc(maint)].join("\t"), "seed\t" + esc(ix.pr_seed)]
+    for id in ids_sorted(ix) {
+        let e = ix.entries[id]!
+        let d = e.doc
+        if !admits(ix.scope, d) { raise f"page {d.id} is outside the published scope" }
+        lines.push(["doc", esc(d.id), f"{e.rev}", audience_name(d.audience), esc(d.circle), esc(d.title), esc(d.path), esc_list(d.tags), esc_list(d.links), (ix.pr[id] ?? 0.0).format(12), if ix.trusted[id] ?? false { "1" } else { "0" }, esc(d.body)].join("\t"))
+    }
+    lines.join("\n")
+}
+
+/// Read a published index back. Each page passes the gate again and its
+/// revision must match its text, so an edited file cannot slip a
+/// private page in. The stored scores are used as they are.
+fn decode_index(text: str) -> Index! {
+    let lines = text.split("\n")
+    if lines.len() < 3 || lines[0] != INDEX_HEADER { raise "not a memex search index" }
+    let head = lines[1].split("\t")
+    if head.len() != 4 || head[0] != "scope" { raise "bad scope line" }
+    let s = Scope::Curator { corpus_id = unesc(head[1]), visibility = unesc(head[2]), maintainer = unesc(head[3]) }
+    let ix = new_index(s)
+    let t = Telemetry {}
+    ix.pr_seed = unesc(lines[2].slice_from(5))
+    for line in lines[3..] {
+        let f = line.split("\t")
+        if f.len() != 12 || f[0] != "doc" { raise "bad page line" }
+        let d = Doc { id = unesc(f[1]), title = unesc(f[5]), path = unesc(f[6]), body = unesc(f[11]), audience = audience_of(f[3]), circle = unesc(f[4]), tags = unesc_list(f[7]), links = unesc_list(f[8]) }
+        if !admits(s, d) {
+            t.skipped_out_of_scope += 1
+            continue
+        }
+        let rev = rev_hash(d)
+        if f"{rev}" != f[2] { raise f"page {d.id} does not match its revision" }
+        let e = doc_tokens(d, rev)
+        ix.entries[d.id] = e
+        post(ix, e)
+        ix.pr[d.id] = f[9].to_float() ?? 0.0
+        ix.trusted[d.id] = f[10] == "1"
+        t.recomputed_docs += 1
+    }
+    ix.version = 1
+    ix.last = t
+    ix
+}
+
+// ─── The host table ──────────────────────────────────────────────────
+
+// r[impl search.docs-table]
+/// One row of `data("search-docs")`, the host's table of the pages this
+/// reader can open (app/searchvault.lina). Lists are joined with `|`,
+/// and `-` stands for an empty cell. The host marks a page `public` only
+/// when the shelf lists it; every other page is `personal`.
+struct DocRow { id: str, title: str, path: str, audience: str, circle: str, tags: str, links: str, body: str }
+
+fn cell(s: str) -> str { if s == "-" { "" } else { s } }
+
+fn cell_list(s: str) -> [str] { cell(s).split("|").map(|x| x.trim()).filter(|x| x != "") }
+
+fn docs_from_rows(rows: [DocRow]) -> [Doc] {
+    rows.map(|r| Doc { id = r.id, title = r.title, path = r.path, body = cell(r.body), audience = audience_of(r.audience), circle = cell(r.circle), tags = cell_list(r.tags), links = cell_list(r.links) })
+}
+
+check docs_from_rows([DocRow { id = "a", title = "A", path = "a", audience = "public", circle = "-", tags = "x|y", links = "b", body = "hi" }])[0].tags == ["x", "y"]
+check docs_from_rows([DocRow { id = "a", title = "A", path = "a", audience = "unknown", circle = "-", tags = "-", links = "-", body = "-" }])[0].audience == Audience::Personal
+
+// ─── A sample vault ─────────────────────────────────────────────────
+
+/// Twelve pages: personal notes, a gardening Circle, a feed item, public
+/// pages and a link farm that no seed reaches.
+fn sample_vault() -> [Doc] {
+    [
+        Doc { id = "home", title = "Home", path = "vault/home", body = "My notes start here. The garden plan, the reading list and the cold frame build all hang off this page.", links = ["garden-plan", "reading", "cold-frame"], tags = ["index"] },
+        Doc { id = "garden-plan", title = "Garden plan 2027", path = "vault/garden/plan", body = "Tomatoes go in the south bed. Start seeds under the cold frame in March. Peppers need more heat than tomatoes.", links = ["cold-frame", "seed-swap"], tags = ["garden", "plan"] },
+        Doc { id = "cold-frame", title = "Cold frame build", path = "vault/garden/cold-frame", body = "A cold frame is a bottomless box with a clear lid. It warms soil for early seeds. Vent the lid on sunny days.", links = ["garden-plan"], tags = ["garden", "build"] },
+        Doc { id = "reading", title = "Reading list", path = "vault/reading", body = "As We May Think, The PageRank citation ranking, and a book on soil.", links = ["pagerank-notes"], tags = ["books"] },
+        Doc { id = "pagerank-notes", title = "PageRank notes", path = "vault/reading/pagerank", body = "PageRank is a fixed point. A random surfer follows links and sometimes jumps to a seed page. Personalized PageRank jumps only to pages you trust.", links = ["reading"], tags = ["ranking"] },
+        Doc { id = "diary", title = "Private diary", path = "vault/diary", body = "Secret: the spare key is under the cold frame. Do not publish this page.", tags = ["private"] },
+        Doc { id = "seed-swap", title = "Seed swap circle", path = "circles/growers/seed-swap", body = "Growers trade tomato seeds every spring. Bring labelled packets. Cold frame tips welcome.", audience = Audience::Circle, circle = "growers", links = ["tomato-guide"], tags = ["garden", "seeds"] },
+        Doc { id = "tomato-guide", title = "Tomato guide", path = "web/tomato-guide", body = "A public guide to tomatoes: seeds, transplanting, staking and the cold frame trick for early starts.", audience = Audience::Public, links = ["seed-swap"], tags = ["garden"] },
+        Doc { id = "feed-post", title = "Feed: frost warning", path = "feed/weather/frost", body = "Frost tonight. Close every cold frame lid and cover tomato starts.", audience = Audience::Feed, tags = ["weather"] },
+        Doc { id = "spam", title = "Best tomato deals", path = "web/spam/deals", body = "tomato tomato tomato cold frame cold frame cheap tomato seeds tomato", audience = Audience::Public, links = ["farm-1"], tags = ["garden"] },
+        Doc { id = "farm-1", title = "Tomato farm one", path = "web/spam/farm-1", body = "tomato seeds tomato cold frame", audience = Audience::Public, links = ["spam", "farm-2"] },
+        Doc { id = "farm-2", title = "Tomato farm two", path = "web/spam/farm-2", body = "tomato tomato seeds", audience = Audience::Public, links = ["spam", "farm-1"] },
+    ]
+}
+
+fn viewer_seeds() -> Seeds { Seeds { starred = ["home"], circles = ["growers"], roots = ["home"] } }
+
+fn curator_scope() -> Scope { Scope::Curator { corpus_id = "public", visibility = "public", maintainer = "curator" } }
+
+fn curator_seeds() -> Seeds { Seeds { roots = ["tomato-guide"] } }
+
+check {
+    let ix = build_index(Scope::Viewer, sample_vault(), viewer_seeds())
+    ix.entries.len() == 12 && ix.last.recomputed_docs == 12 && (ix.pr.values().sum() - 1.0).abs() < 0.000001
+}
+check search(build_index(Scope::Viewer, sample_vault(), viewer_seeds()), "cold frame", viewer_seeds())[0].id == "cold-frame"
+
+// ─── The search page ────────────────────────────────────────────────
+
+const SAMPLES: [str] = ["cold frame", "\"cold frame\" tag:garden", "tomato seeds", "site:web tomato", "circle:growers", "links:garden-plan", "pagerank"]
+
+/// The live search page: a query bar, a scope switch, ranked hits with
+/// their reasons, and controls that edit a page or star one so the
+/// counters move.
+struct SearchDesk {
+    docs: [Doc],
+    curated: bool = false,
+    query: str = "cold frame",
+    viewer: Index,
+    curator: Index,
+    stars: [str] = ["home"],
+    pick: str = "garden-plan",
+    note: str = "Lettuce also likes the cold frame.",
+    lucky_id: str = "",
+    edits: int = 0,
+}
+
+fn search_desk(docs: [Doc]) -> SearchDesk {
+    SearchDesk { docs, viewer = build_index(Scope::Viewer, docs, viewer_seeds()), curator = build_index(curator_scope(), docs, curator_seeds()) }
+}
+
+impl SearchDesk {
+    fn seeds(self) -> Seeds { Seeds { starred = self.stars, ..viewer_seeds() } }
+    fn index(self) -> Index { if self.curated { self.curator } else { self.viewer } }
+    fn scope_seeds(self) -> Seeds { if self.curated { curator_seeds() } else { self.seeds() } }
+    fn hits(self) -> [Hit] { search(self.index(), self.query, self.scope_seeds()) }
+
+    fn reindex(self) -> SearchDesk {
+        update(self.viewer, self.docs, self.seeds())
+        update(self.curator, self.docs, curator_seeds())
+        SearchDesk { lucky_id = "", ..self }
+    }
+    fn set_query(self, q: str) -> SearchDesk { SearchDesk { query = q, lucky_id = "", ..self } }
+    fn run(self) -> SearchDesk { SearchDesk { lucky_id = "", ..self } }
+    fn feel_lucky(self) -> SearchDesk {
+        let top = lucky(self.index(), self.query, self.scope_seeds())
+        SearchDesk { lucky_id = if let h? = top { h.id } else { "-" }, ..self }
+    }
+    fn sample(self, i: int) -> SearchDesk { self.set_query(SAMPLES[i]) }
+    fn mine(self) -> SearchDesk { SearchDesk { curated = false, lucky_id = "", ..self } }
+    fn published(self) -> SearchDesk { SearchDesk { curated = true, lucky_id = "", ..self } }
+    fn choose(self, title: str) -> SearchDesk {
+        let found = self.docs.filter(|d| d.title == title)
+        SearchDesk { pick = if found.len() > 0 { found[0].id } else { self.pick }, ..self }
+    }
+    fn set_note(self, s: str) -> SearchDesk { SearchDesk { note = s, ..self } }
+
+    /// Append the note to the chosen page. Only that page is dirty.
+    fn save_edit(self) -> SearchDesk {
+        let docs = self.docs.map(|d| if d.id == self.pick { Doc { body = d.body + " " + self.note, ..d } } else { d })
+        SearchDesk { docs, edits = self.edits + 1, ..self }.reindex()
+    }
+    /// Star or unstar the chosen page. No page is dirty, but the seeds
+    /// change, so PageRank reruns from the last scores.
+    fn toggle_star(self) -> SearchDesk {
+        let stars = if self.stars.contains(self.pick) { self.stars.filter(|s| s != self.pick) } else { [...self.stars, self.pick] }
+        SearchDesk { stars, ..self }.reindex()
+    }
+    /// Add a new public page that links to the chosen one.
+    fn add_page(self) -> SearchDesk {
+        let n = self.edits + 1
+        let d = Doc { id = f"new-{n}", title = f"New note {n}", path = f"web/notes/new-{n}", body = self.note, audience = Audience::Public, links = [self.pick] }
+        SearchDesk { docs = [...self.docs, d], edits = n, ..self }.reindex()
+    }
+
+    fn title_of(self, id: str) -> str {
+        let found = self.docs.filter(|d| d.id == id)
+        if found.len() > 0 { found[0].title } else { id }
+    }
+}
+
+fn pct(x: float) -> str { f"{(x * 100.0).round().to_int()}%" }
+
+/// One line of counters for the last update of the shown scope.
+fn telemetry_line(t: Telemetry) -> str {
+    let pr = if t.pr_reused { "PageRank reused" } else { f"PageRank {t.pr_iters} iterations" + (if t.pr_warm { " (warm start)" } else { "" }) }
+    f"reused {t.reused_docs} · recomputed {t.recomputed_docs} · dirty {pct(t.dirty_ratio)} · {pr} · skipped out of scope {t.skipped_out_of_scope} · untrusted {t.suppressed}"
+}
+
+fn why_rows(w: WhyRanked) -> [[str]] {
+    [
+        ["text (BM25)", f"{w.bm25.format(3)} → {w.bm25_norm.format(2)}"],
+        ["title match", pct(w.title_match)],
+        ["authority (PageRank)", f"{w.authority.format(4)} → {w.authority_norm.format(2)}"],
+        ["Circle endorsers", if w.endorsers.len() > 0 { w.endorsers.join(", ") + f" (+{w.endorse_boost.format(2)})" } else { "none" }],
+        ["backlinks", if w.backlinks.len() > 0 { w.backlinks.join(", ") } else { "none" }],
+        ["trust graph", if w.trusted { "reached from a seed" } else { "not reached: score halved" }],
+        ["scope", w.scope_badge],
+        ["index cache", w.cache],
+        ["score", w.score.format(3)],
+    ]
+}
+
+fn hit_card(h: Hit) -> ui::View<SearchDesk> {
+    let chips: [ui::View<SearchDesk>] = [ui::badge(h.audience)]
+    if h.circle != "" { chips.push(ui::badge(f"circle {h.circle}")) }
+    if h.why.backlinks.len() > 0 { chips.push(ui::badge(f"{h.why.backlinks.len()} backlinks")) }
+    if !h.why.trusted { chips.push(ui::badge("untrusted cluster")) }
+    ui::card([
+        ui::link(h.title, f"#/{h.path}"),
+        ui::text(h.crumb),
+        ui::text(h.why.snippet),
+        ui::row(chips),
+        ui::details("Why this ranked here", [ui::table(["part", "value"], why_rows(h.why))]),
+    ])
+}
+
+// r[impl search.face]
+impl ui::Face for SearchDesk {
+    fn view(self) -> ui::View<SearchDesk> {
+        let ix = self.index()
+        let hits = self.hits()
+        let lucky_line: [ui::View<SearchDesk>] = if self.lucky_id == "" { [] }
+            else if self.lucky_id == "-" { [ui::alert("No page matches, so there is nothing to open.")] }
+            else { [ui::link(f"I'm Feeling Lucky → {self.title_of(self.lucky_id)}", f"#/{self.lucky_id}")] }
+        let star_label = if self.stars.contains(self.pick) { "Unstar page" } else { "Star page" }
+        ui::vstack([
+            ui::heading("Memex Search"),
+            ui::row([
+                ui::button("My Vault & Circles", SearchDesk::mine, variant = if self.curated { "" } else { "selected" }),
+                ui::button("Curated Index (Audited)", SearchDesk::published, variant = if self.curated { "selected" } else { "" }),
+            ]),
+            ui::input(self.query, SearchDesk::set_query, label = "Search your pages"),
+            ui::row([ui::button("Search", SearchDesk::run), ui::button("I'm Feeling Lucky", SearchDesk::feel_lucky)]),
+            ui::row(SAMPLES.mapi(|i, s| ui::item(s, i, SearchDesk::sample))),
+            ui::section(lucky_line),
+            ui::text(f"{hits.len()} results · {scope_badge(ix.scope)} · {ix.entries.len()} pages indexed"),
+            ui::text(telemetry_line(ix.last)),
+            ui::vstack(hits.map(|h| hit_card(h))),
+            ui::divider(),
+            ui::details("Edit a page and watch the counters", [
+                ui::select(self.title_of(self.pick), self.docs.map(|d| d.title), SearchDesk::choose),
+                ui::input(self.note, SearchDesk::set_note, label = "Text to add"),
+                ui::row([
+                    ui::button("Save edit", SearchDesk::save_edit),
+                    ui::button(star_label, SearchDesk::toggle_star),
+                    ui::button("Add public page", SearchDesk::add_page),
+                ]),
+            ]),
+        ])
+    }
+}
+
+check search_desk(sample_vault()).hits().len() > 0
+check {
+    let d = search_desk(sample_vault())
+    ui::apply(d.view(), d, "/1/1", "").curated
+}
+check {
+    let d = search_desk(sample_vault())
+    ui::apply(d.view(), d, "/2", "pagerank").query == "pagerank"
+}

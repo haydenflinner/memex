@@ -26,6 +26,15 @@ pub const SCHEMA_KIT_LINA: &str = include_str!("../../web/lessons/schema-kit.lin
 /// The form rule kit (`use "form-kit";`), the same file the browser admin runs.
 pub const FORM_KIT_LINA: &str = include_str!("../../web/lessons/form-kit.lina");
 
+/// The feed reader's kit (`use "feed-kit";`), the same file the reader's
+/// pages run: the linkblog's posts and its RSS and Atom text.
+pub const FEED_KIT_LINA: &str = include_str!("../../web/games/feed-kit.lina");
+
+/// Bundled public linkblog page: RSS, Atom, the HTML list and reader
+/// comments onto the guestbook's bridge path.
+// r[impl feed.linkblog.route]
+pub const LINKBLOG_MIMAS: &str = include_str!("../pages/linkblog.lina");
+
 /// Default VM op budget per HTTP/job/cron/WS turn so a bad edit cannot wedge the server.
 pub const DEFAULT_CALL_BUDGET: u64 = 4_000_000;
 
@@ -383,6 +392,7 @@ fn default_includes() -> BTreeMap<String, String> {
     // The same files the browser admin runs: one rule source.
     map.insert("schema-kit".to_owned(), SCHEMA_KIT_LINA.to_owned());
     map.insert("form-kit".to_owned(), FORM_KIT_LINA.to_owned());
+    map.insert("feed-kit".to_owned(), FEED_KIT_LINA.to_owned());
     let orm = include_str!("../../web/lessons/orm-kit.lina").trim_start_matches("use \"./schema-kit\";");
     let core = include_str!("../../web/lessons/orm-core.lina").trim_start_matches("use \"./orm-kit\";");
     let admin = include_str!("../../web/lessons/admin-db.lina").trim_start_matches("use \"./orm-core\";");
