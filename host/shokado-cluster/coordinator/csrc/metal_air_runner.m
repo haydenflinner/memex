@@ -42,6 +42,10 @@ typedef struct {
     char gpu_name[128];
     char error[256];
     int ok;
+    // Every buffer argument the pipeline reflects, for metal_air_run_columns.
+    uint32_t n_bindings;
+    char binding_names[32][64];
+    uint32_t binding_index[32];
 } MetalAirRunner;
 
 MetalAirRunner* metal_air_runner_new(
@@ -115,6 +119,11 @@ MetalAirRunner* metal_air_runner_new(
                 if (b.type != MTLBindingTypeBuffer) continue;
                 const char* bname = [b.name UTF8String];
                 if (!bname) continue;
+                if (r->n_bindings < 32) {
+                    strncpy(r->binding_names[r->n_bindings], bname, 63);
+                    r->binding_index[r->n_bindings] = (uint32_t)b.index;
+                    r->n_bindings++;
+                }
                 if (strstr(bname, "storage0") != NULL) {
                     r->games_slot = (uint32_t)b.index;
                 } else if (strstr(bname, "storage1") != NULL) {
@@ -282,5 +291,97 @@ MetalAirBenchResult metal_air_run_mmap_file(
     madvise(mapped, map_len, MADV_SEQUENTIAL);
     out = metal_air_run_zerocopy(r, mapped, n_games, min_elo, workgroups, wg_size, trials);
     munmap(mapped, map_len);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Generic column runner for fused ECS kernels (bento.ecs.persistent-soa).
+// The kernel keeps every column resident: one upload, `frames` dispatches in
+// one compute encoder, one download. This is the steady-frame cost.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    int ok;
+    char error[256];
+    double gpu_ms;
+    double wall_ms;
+} MetalAirColumnsResult;
+
+uint32_t metal_air_binding_count(MetalAirRunner* r) {
+    return (r && r->ok) ? r->n_bindings : 0;
+}
+
+// Copies the reflected name of buffer argument `i` into `name_out` and
+// returns its Metal buffer index, or UINT32_MAX when `i` is out of range.
+uint32_t metal_air_binding_at(MetalAirRunner* r, uint32_t i, char* name_out, size_t cap) {
+    if (!r || !r->ok || i >= r->n_bindings || cap == 0) return UINT32_MAX;
+    strncpy(name_out, r->binding_names[i], cap - 1);
+    name_out[cap - 1] = 0;
+    return r->binding_index[i];
+}
+
+// `buffers[k]` holds `lengths[k]` bytes and binds at Metal index `slots[k]`.
+// Written columns are copied back into `buffers[k]` after the last frame.
+MetalAirColumnsResult metal_air_run_columns(
+    MetalAirRunner* r,
+    void* const* buffers,
+    const size_t* lengths,
+    const uint32_t* slots,
+    size_t n_buffers,
+    uint32_t workgroups,
+    uint32_t wg_size,
+    uint32_t frames
+) {
+    MetalAirColumnsResult out;
+    memset(&out, 0, sizeof(out));
+    if (!r || !r->ok) {
+        snprintf(out.error, sizeof(out.error), "runner not ready: %s", r ? r->error : "null");
+        return out;
+    }
+    if (n_buffers > 32) {
+        snprintf(out.error, sizeof(out.error), "too many buffers: %zu", n_buffers);
+        return out;
+    }
+    @autoreleasepool {
+        id<MTLBuffer> bufs[32];
+        for (size_t k = 0; k < n_buffers; k++) {
+            bufs[k] = [r->device newBufferWithBytes:buffers[k]
+                                             length:lengths[k]
+                                            options:MTLResourceStorageModeShared];
+            if (!bufs[k]) {
+                snprintf(out.error, sizeof(out.error), "newBufferWithBytes(%zu) failed", lengths[k]);
+                return out;
+            }
+        }
+        MTLSize grid = MTLSizeMake(workgroups, 1, 1);
+        MTLSize tpg = MTLSizeMake(wg_size, 1, 1);
+
+        double tw0 = now_ms();
+        id<MTLCommandBuffer> cb = [r->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:r->pipeline];
+        for (size_t k = 0; k < n_buffers; k++) {
+            [enc setBuffer:bufs[k] offset:0 atIndex:slots[k]];
+        }
+        for (uint32_t f = 0; f < frames; f++) {
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tpg];
+            // Frame f+1 reads what frame f wrote.
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        out.wall_ms = now_ms() - tw0;
+        if (cb.error) {
+            snprintf(out.error, sizeof(out.error), "commandBuffer error: %s",
+                     [[cb.error localizedDescription] UTF8String]);
+            return out;
+        }
+        out.gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        for (size_t k = 0; k < n_buffers; k++) {
+            memcpy(buffers[k], [bufs[k] contents], lengths[k]);
+        }
+        out.ok = 1;
+    }
     return out;
 }

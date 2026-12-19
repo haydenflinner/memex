@@ -237,3 +237,166 @@ fn kernelProgram(session: JsAny, vm: JsAny, compiler: JsAny, source: str) -> JsA
         return dispatchKernel(session, vm, kernel, inputs, cpu);
     };
 }
+
+// r[impl bento.ecs.persistent-soa]
+// A kernel world keeps one named column per component field across steps.
+// A step runs a fused ECS kernel in place on the device. A column comes back
+// to the CPU only when the page reads it, and goes up again only after the
+// page writes it. `fresh` names where the newest copy lives: "cpu", "gpu" or
+// "both".
+struct KernelWorld { names: [str], length: int }
+const worlds @ts(private) = js_new_typed("WeakMap", "KernelWorld, any");
+
+fn worldOf(w: KernelWorld) -> JsAny @ts(private) {
+    let state = js_get(worlds, w);
+    if not state { raise error_new("released world"); }
+    return state;
+}
+
+// `columns` maps each column name to its values. `formats` maps it to
+// "f32", "i32" or "u32".
+fn kernelWorld(session: JsAny, columns: JsAny, formats: JsAny) -> KernelWorld {
+    let names: [str] = Object.keys(columns);
+    let n = -1;
+    let cols = js_new_typed("Map", "string, any");
+    for name in names {
+        let h = kernelColumn(js_prop(formats, name) ?? "f32", js_prop(columns, name));
+        if n < 0 { n = h.length; }
+        if h.length != n { raise error_new("world columns differ in length"); }
+        cols.set(name, { kind: h.kind, cpu: stateOf(h).cpu, gpu: null, fresh: "cpu" });
+        stores.delete(h);
+    }
+    let w = KernelWorld { names, length: (0).max(n) };
+    worlds.set(w, { session: session, cols: cols, pipes: js_new_typed("Map", "string, GPUComputePipeline"), steps: 0, uploads: 0, downloads: 0, dispatches: 0 });
+    Object.freeze(w);
+    return w;
+}
+
+fn worldStats(w: KernelWorld) -> JsAny {
+    let s = worldOf(w);
+    return { steps: s.steps, uploads: s.uploads, downloads: s.downloads, dispatches: s.dispatches };
+}
+
+fn ensureDevice(s: JsAny, name: str) -> GPUBuffer @ts(private) {
+    let col = js_get(s.cols, name);
+    if not col { raise error_new("world has no column " + name); }
+    if not col.gpu {
+        col.gpu = storageBuffer(s.session.device, (4).max(col.cpu.byteLength));
+    }
+    if col.fresh == "cpu" {
+        s.session.device.queue.writeBuffer(col.gpu, 0, col.cpu);
+        col.fresh = "both";
+        s.uploads += 1;
+    }
+    return col.gpu;
+}
+
+// One std140 block from the reflected fields. `n` is the entity count; every
+// other field reads `uniforms[name]`, 0 when absent.
+fn packWorldUniforms(binding: JsAny, n: int, uniforms: JsAny) -> ArrayBuffer @ts(private) {
+    let size = (16).max(Math.ceil(binding.size / 16) * 16);
+    let bytes = bytes_new(size);
+    let view = DataView::new(bytes.buffer, 0, size);
+    for f in binding.fields {
+        let v = if f.name == "n" { n } else { js_prop(uniforms, f.name) ?? 0 };
+        if f.type == "u32" { view.setUint32(f.offset, v, true); }
+        else if f.type == "i32" { view.setInt32(f.offset, v, true); }
+        else { view.setFloat32(f.offset, v, true); }
+    }
+    return bytes.buffer;
+}
+
+// r[impl bento.ecs.persistent-soa]
+// Dispatch one fused kernel over the world. Storage bindings bind by name, so
+// the order of columns in the world does not matter. Written columns stay on
+// the device.
+async fn stepWorld(w: KernelWorld, kernel: JsAny, uniforms: JsAny) -> () {
+    let s = worldOf(w);
+    let dev = s.session.device;
+    if not dev { raise error_new("no GPU device; step the world on the CPU"); }
+    let pipe = js_get(s.pipes, kernel.wgsl);
+    if not pipe {
+        let shader = dev.createShaderModule({ code: kernel.wgsl });
+        pipe = (await dev.createComputePipelineAsync({ layout: "auto", compute: { module: shader } }));
+        s.pipes.set(kernel.wgsl, pipe);
+    }
+    let entries: [JsAny] = [];
+    let written: [str] = [];
+    let params: GPUBuffer? = null;
+    for b in kernel.bindings {
+        if b.kind == "uniform" {
+            params = dev.createBuffer({ size: (16).max(Math.ceil(b.size / 16) * 16), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+            dev.queue.writeBuffer(params, 0, packWorldUniforms(b, w.length, uniforms));
+            entries.push({ binding: b.binding, resource: { buffer: params } });
+        } else {
+            entries.push({ binding: b.binding, resource: { buffer: ensureDevice(s, b.name) } });
+            if b.kind == "storage_read_write" { written.push(b.name); }
+        }
+    }
+    let group = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: entries });
+    let encoder = dev.createCommandEncoder();
+    let pass = encoder.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(Math.ceil(w.length / (js_at(kernel.workgroup_size, 0) || 256)));
+    pass.end();
+    dev.queue.submit([encoder.finish()]);
+    params?.destroy();
+    for name in written {
+        let col = js_get(s.cols, name);
+        col.fresh = "gpu";
+    }
+    s.dispatches += 1;
+}
+
+fn endWorldStep(w: KernelWorld) -> () {
+    worldOf(w).steps += 1;
+}
+
+// r[impl bento.ecs.sync-boundary]
+// Bring one column to the CPU. A column that is fresh on the CPU costs no copy.
+async fn readWorld(w: KernelWorld, name: str) -> JsAny {
+    let s = worldOf(w);
+    let col = js_get(s.cols, name);
+    if not col { raise error_new("world has no column " + name); }
+    if col.fresh == "gpu" {
+        let dev = s.session.device;
+        let size = col.cpu.byteLength;
+        let stage = dev.createBuffer({ size: (4).max(size), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        let encoder = dev.createCommandEncoder();
+        encoder.copyBufferToBuffer(col.gpu, 0, stage, 0, size);
+        dev.queue.submit([encoder.finish()]);
+        (await stage.mapAsync(GPUMapMode.READ));
+        let buf = stage.getMappedRange().slice(0);
+        stage.destroy();
+        col.cpu = (if col.kind == "f32" { f32_array(buf) } else if col.kind == "i32" { i32_array(buf) } else { u32_array(buf) });
+        col.fresh = "both";
+        s.downloads += 1;
+    }
+    return col.cpu;
+}
+
+// r[impl bento.ecs.sync-boundary]
+// Replace one column from the CPU. The next step uploads it.
+fn writeWorld(w: KernelWorld, name: str, values: JsAny) -> () {
+    let s = worldOf(w);
+    let col = js_get(s.cols, name);
+    if not col { raise error_new("world has no column " + name); }
+    if values.length != w.length { raise error_new("column length mismatch"); }
+    let h = kernelColumn(col.kind, values);
+    col.cpu = stateOf(h).cpu;
+    stores.delete(h);
+    col.fresh = "cpu";
+}
+
+// The device buffer of a column, for a renderer that reads it in place.
+fn worldBuffer(w: KernelWorld, name: str) -> GPUBuffer {
+    return ensureDevice(worldOf(w), name);
+}
+
+fn releaseWorld(w: KernelWorld) -> () {
+    let s = js_get(worlds, w);
+    if not s { return; }
+    for col in js_method(s.cols, "values") { col.gpu?.destroy(); }
+    worlds.delete(w);
+}

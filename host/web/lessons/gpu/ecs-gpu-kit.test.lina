@@ -1,0 +1,148 @@
+// Checks for ecs-gpu-kit: eligibility, fusion, sync boundaries, traffic,
+// specialisation keys, the fuse spec and the CPU reference swarm.
+use "./ecs-gpu-kit";
+use std::json;
+
+const POS = Comp { name = "Pos", fields = [Field { name = "x", ty = "f32" }, Field { name = "y", ty = "f32" }] }
+const VEL = Comp { name = "Vel", fields = [Field { name = "dx", ty = "f32" }, Field { name = "dy", ty = "f32" }] }
+const CLOCK = Comp { name = "Clock", fields = [Field { name = "dt", ty = "f32" }] }
+const FROZEN = Comp { name = "Frozen", fields = [Field { name = "since", ty = "f32" }] }
+const KIT_COMPS = [POS, VEL, CLOCK, FROZEN]
+
+fn kit_nodes() -> [Node] {
+    [
+        system("gravity", ["inout:Vel", "res:Clock"], [], ["without:Frozen"]),
+        system("integrate", ["inout:Pos", "component:Vel", "res:Clock"], [], ["without:Frozen"]),
+        system("bounce", ["component:Pos", "component:Vel"], ["Vel"], []),
+        system("score", ["component:Pos", "inout_res:Score"], [], []),
+        system("respawn", ["component:Pos"], ["cmd"], ["changed:Pos"]),
+    ]
+}
+
+// r[verify bento.ecs.gpu-eligible]
+check lane("float") == "f32"
+check lane("px/s") == "f32"
+check lane("int") == "i32"
+check lane("str") == ""
+check comp("Pos", ["x", "y"], ["px", "px"]).fields[1].ty == "f32"
+check !flat(comp("Tag", ["name"], ["str"]))
+check column("Pos", "x") == "pos_x"
+check components(["component:Pos+Vel", "res:Clock", "component:Pos"]) == ["Pos", "Vel"]
+
+check verdict(kit_nodes()[0], KIT_COMPS).gpu
+check verdict(kit_nodes()[3], KIT_COMPS).reason == "folds every entity into Score"
+check verdict(kit_nodes()[4], KIT_COMPS).reason == "makes structural edits"
+check verdict(system("tick", ["res:Clock"], ["Clock"], []), KIT_COMPS).reason == "runs once per step"
+check verdict(system("ages", ["component:Pos"], ["Pos"], ["changed:Pos"]), KIT_COMPS).reason == "@changed needs change ticks"
+check verdict(system("tags", ["component:Label"], ["Pos"], []), KIT_COMPS).reason == "Label has no GPU layout"
+
+check waves_of(kit_nodes()) == [[0], [1], [2, 3, 4]]
+
+// r[verify bento.ecs.wave-fusion]
+// Three GPU systems in three waves fuse into one kernel. The CPU score in
+// the last wave reads Pos, so the kernel ends and Pos comes down first.
+check {
+    let g = graph_of(kit_nodes().filter(|n| n.name != "respawn"))
+    let p = plan_frame(g, KIT_COMPS, {:})
+    (p.kernels.len(), p.kernels[0].systems, p.steps.map(|s| s.kind))
+} == (1, ["gravity", "integrate", "bounce"], ["gpu", "download", "cpu"])
+
+check {
+    let nodes = [
+        system("gravity", ["inout:Vel", "res:Clock"], [], ["without:Frozen"]),
+        system("integrate", ["inout:Pos", "component:Vel", "res:Clock"], [], ["without:Frozen"]),
+        system("bounce", ["component:Pos", "component:Vel"], ["Vel"], []),
+    ]
+    let g = Graph { systems = nodes, links = [], groups = [[0], [1], [2]] }
+    let p = plan_frame(g, KIT_COMPS, {:})
+    (p.kernels.len(), p.kernels[0].systems, p.kernels[0].stores, p.steps.len())
+} == (1, ["gravity", "integrate", "bounce"], ["vel_dx", "vel_dy", "pos_x", "pos_y"], 1)
+
+// r[verify bento.ecs.sync-boundary]
+// A CPU reader between two GPU waves splits the kernel and downloads.
+check {
+    let nodes = [
+        system("integrate", ["inout:Pos", "component:Vel"], [], []),
+        system("score", ["component:Pos", "inout_res:Score"], [], []),
+        system("bounce", ["component:Pos", "component:Vel"], ["Vel"], []),
+    ]
+    let g = Graph { systems = nodes, links = [], groups = [[0], [1], [2]] }
+    plan_frame(g, KIT_COMPS, {:}).steps.map(|s| s.kind)
+} == ["gpu", "download", "cpu", "gpu"]
+
+// A CPU writer of a GPU input uploads before the next kernel.
+check {
+    let nodes = [
+        system("nudge", ["component:Vel", "event:Wind"], ["Vel"], []),
+        system("integrate", ["inout:Pos", "component:Vel"], [], []),
+    ]
+    let g = Graph { systems = nodes, links = [], groups = [[0], [1]] }
+    let p = plan_frame(g, KIT_COMPS, {:})
+    (p.steps.map(|s| s.kind), p.steps[1].columns)
+} == (["cpu", "upload", "gpu"], ["Vel"])
+
+// The steady frame keeps GPU writes on the GPU. Only the download for the
+// CPU reader repeats.
+check {
+    let nodes = [
+        system("integrate", ["inout:Pos", "component:Vel"], [], []),
+        system("score", ["component:Pos", "inout_res:Score"], [], []),
+    ]
+    let g = Graph { systems = nodes, links = [], groups = [[0], [1]] }
+    plan_steady(g, KIT_COMPS).steps.map(|s| s.kind)
+} == ["gpu", "download", "cpu"]
+
+// Fusion streams each column once instead of once per system.
+check {
+    let nodes = [
+        system("gravity", ["inout:Vel", "res:Clock"], [], []),
+        system("integrate", ["inout:Pos", "component:Vel", "res:Clock"], [], []),
+        system("bounce", ["component:Pos", "component:Vel"], ["Vel"], []),
+    ]
+    let g = Graph { systems = nodes, links = [], groups = [[0], [1], [2]] }
+    let t = traffic(g, KIT_COMPS, plan_frame(g, KIT_COMPS, {:}), 1)
+    (t.unfused, t.fused, t.passes_unfused, t.passes_fused)
+} == (64, 32, 3, 1)
+
+// r[verify bento.ecs.specialize]
+check {
+    let k = Kernel { name = "fused_0", systems = ["gravity", "integrate"], waves = [0, 1], reads = [], writes = [], loads = [], stores = [] }
+    (spec_key(k, []), spec_key(k, [Bake { res = "Clock", field = "dt", value = 0.5 }]))
+} == ("fused_0|gravity+integrate", "fused_0|gravity+integrate|Clock.dt=0.5")
+
+check {
+    let nodes = [
+        system("gravity", ["inout:Vel", "res:Clock"], [], ["without:Frozen"]),
+        system("integrate", ["inout:Pos", "component:Vel", "res:Clock"], [], []),
+    ]
+    let g = Graph { systems = nodes, links = [], groups = [[0], [1]] }
+    let p = plan_frame(g, KIT_COMPS, {:})
+    let ks = kernel_spec(g, KIT_COMPS, p.kernels[0], [])
+    (ks.has_mask, ks.systems[0].with_bits, ks.systems[0].without_bits, ks.columns.len())
+} == (true, 2, 8, 4)
+
+check {
+    let g = Graph { systems = [system("integrate", ["inout:Pos", "component:Vel"], [], [])], links = [], groups = [[0]] }
+    let p = plan_frame(g, KIT_COMPS, {:})
+    let back: FuseSpec = json::decode(fuse_spec(g, KIT_COMPS, p, []))!
+    (back.kernels[0].name, back.kernels[0].has_mask, back.kernels[0].columns.filter(|c| c.write).len())
+} == ("fused_0", false, 2)
+
+check decode_graph(json::encode(graph_of(kit_nodes()))!)!.groups == waves_of(kit_nodes())
+
+check draw(plan_frame(graph_of(kit_nodes()), KIT_COMPS, {:})).children.len() > 4
+
+check {
+    let s = step_swarm(Swarm { x = [10.0], y = [440.0], vx = [-30.0], vy = [100.0] }, 0.5, 0.0, 800.0, 450.0)
+    (s.x[0], s.y[0], s.vx[0], s.vy[0])
+} == (0.0, 450.0, 30.0, -90.0)
+check seed(3).x.len() == 3
+
+// r[verify bento.ecs.persistent-soa]
+check {
+    let g = Graph { systems = [system("integrate", ["inout:Pos", "component:Vel"], [], [])], links = [], groups = [[0]] }
+    let p = plan_frame(g, KIT_COMPS, {:})
+    let spec: FuseSpec = json::decode(fuse_spec(g, KIT_COMPS, p, []))!
+    let v = ecs_view(spec, "fn integrate() {}", 10, {"pos_x": [0.0, 1.0]}, ["pos_x", "pos_y"], {"clock_dt": 0.5}, 3, 8, 10, 64, 32)
+    (v.kind, v.text.contains("\"engine\":\"shokado-ecs\""), uniform_name("Clock", "dt"))
+} == ("gpu", true, "clock_dt")

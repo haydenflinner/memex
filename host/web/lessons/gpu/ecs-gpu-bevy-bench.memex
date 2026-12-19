@@ -1,0 +1,235 @@
+= Skip the countertop: one million entities on the GPU
+
+An ECS game loop and a data pipeline have the same shape. Each step reads
+some columns, computes, and writes some columns. A run plan orders the
+steps by what they read and write. This page compiles one such step graph onto
+the GPU with Bento/Shokado and runs it on a million entities.
+
+== The dishwasher
+
+Think of each system as a dishwasher load. The dishes are entities.
+
+- *One at a time.* An object-oriented loop takes one dish from the sink,
+  washes it, rinses it and puts it away. Then it takes the next dish. Each
+  step loads the whole object again.
+- *Four at a time, on the countertop.* An ECS such as Bevy stacks the
+  dishes by kind. Each system takes a stack, washes four dishes in one
+  SIMD stroke and puts the stack back on the countertop. The next system
+  picks the same stack up again. At a million entities the stacks can
+  outgrow the cache, so each system makes a full trip to memory.
+- *A hundred racks, no countertop.* Lina reads the step graph and sees that
+  three systems each touch only their own dish. It fuses them into one GPU
+  kernel. Each thread loads its dish once, runs all three systems in
+  registers and stores the dish once. The GPU runs thousands of these racks
+  at the same time. Lina bakes constants that do not change into the
+  kernel, and the dishes stay in the dishwasher between frames.
+
+The ordinary functions below are the systems. You do not write a shader.
+
+== The systems
+
+```widget
+entities
+number 10000..1000000 step 10000 = 1000000
+```
+
+```widget
+gravity_y
+number 0..400 step 10 = 120
+```
+
+```widget
+frozen
+check = true
+```
+
+```widget
+cpu_score
+check = true
+```
+
+```widget
+bake_dt
+check = false
+```
+
+```lina
+use "ecs-gpu-kit";
+use std::json;
+
+struct Pos { x: float, y: float }
+struct Vel { dx: float, dy: float }
+struct Sim { dt: float, gravity: float, w: float, h: float }
+struct Frozen { since: float }
+
+// The GPU copy of the systems. `shokado_lower_ecs` inlines them into one
+// kernel; the CPU reference `step_swarm` in the kit does the same arithmetic.
+const SYSTEMS = """
+struct Pos { x: float, y: float }
+struct Vel { dx: float, dy: float }
+struct Sim { dt: float, gravity: float, w: float, h: float }
+fn gravity(v: inout Vel, s: Res<Sim>) { v.dy += s.value.gravity * s.value.dt }
+fn integrate(p: inout Pos, v: Vel, s: Res<Sim>) {
+    p.x += v.dx * s.value.dt
+    p.y += v.dy * s.value.dt
+}
+fn bounce(p: inout Pos, v: inout Vel, s: Res<Sim>) {
+    if p.x < 0.0 { p.x = 0.0; v.dx = 0.0 - v.dx }
+    if p.x > s.value.w { p.x = s.value.w; v.dx = 0.0 - v.dx }
+    if p.y > s.value.h { p.y = s.value.h; v.dy = 0.0 - v.dy * 0.9 }
+}
+"""
+
+// One GPU layout per type, read from the struct declarations.
+let comps = [
+    comp("Pos", fields!(Pos).map(|f| f.name), fields!(Pos).map(|f| f.ty)),
+    comp("Vel", fields!(Vel).map(|f| f.name), fields!(Vel).map(|f| f.ty)),
+    comp("Sim", fields!(Sim).map(|f| f.name), fields!(Sim).map(|f| f.ty)),
+    comp("Frozen", fields!(Frozen).map(|f| f.name), fields!(Frozen).map(|f| f.ty)),
+]
+
+fn schedule(frozen: bool, cpu_score: bool) -> [Node] {
+    let still = if frozen { ["without:Frozen"] } else { [] }
+    let nodes = [
+        system("gravity", ["inout:Vel", "res:Sim"], [], still),
+        system("integrate", ["inout:Pos", "component:Vel", "res:Sim"], [], still),
+        system("bounce", ["inout:Pos", "inout:Vel", "res:Sim"], [], []),
+    ]
+    if cpu_score { nodes.push(system("score", ["component:Pos", "inout_res:Tally"], [], [])) }
+    nodes
+}
+
+let graph = graph_of(schedule(frozen, cpu_score))
+let plan = plan_steady(graph, comps)
+let diagram = draw(plan)
+let fused = plan.kernels.len()
+let fused_names = if fused > 0 { plan.kernels[0].systems.join(", ") } else { "none" }
+let copies = plan.steps.filter(|s| s.kind == "upload" || s.kind == "download").len()
+let cpu_list = plan.verdicts.filter(|v| !v.gpu).map(|v| f"{v.name}: {v.reason}").join("; ")
+let cpu_reasons = if cpu_list == "" { "none" } else { cpu_list }
+let cost = traffic(graph, comps, plan, entities)
+let unfused_mb = (cost.unfused.to_float() / 1000000.0).round().to_int()
+let fused_mb = (cost.fused.to_float() / 1000000.0).round().to_int()
+let saved_mb = unfused_mb - fused_mb
+
+let dt = 1.0 / 60.0
+let bakes = if bake_dt { [Bake { res = "Sim", field = "dt", value = dt }] } else { [] }
+let spec_text = fuse_spec(graph, comps, plan, bakes)
+let spec: FuseSpec = json::decode(spec_text)!
+// Live uniforms by the names the lowering gives them: resource, then field.
+let live = if bake_dt {
+    {"sim_gravity": gravity_y.to_float(), "sim_w": 720.0, "sim_h": 405.0}
+} else {
+    {"sim_gravity": gravity_y.to_float(), "sim_w": 720.0, "sim_h": 405.0, "sim_dt": dt}
+}
+let key = if fused > 0 { spec_key(plan.kernels[0], bakes) } else { "" }
+let swarm = ecs_view(spec, SYSTEMS, entities,
+    {"pos_x": [0.0, 720.0], "pos_y": [0.0, 300.0], "vel_dx": [-80.0, 80.0], "vel_dy": [-80.0, 40.0]},
+    ["pos_x", "pos_y"], live, bits(comps, ["Pos", "Vel"]), bits(comps, ["Frozen"]),
+    if frozen { 10 } else { 0 }, 720, 405)
+```
+
+#m.fused fused kernel runs #m.fused_names. The steady frame makes
+#m.copies copies between the CPU and the GPU. The CPU keeps these
+systems: #m.cpu_reasons.
+
+At #m.entities entities, one kernel per system would stream
+#m.unfused_mb MB through memory each frame. The fused kernel streams
+#m.fused_mb MB. That saves #m.saved_mb MB per frame. The kernel cache key
+is `#m.key`. Move the gravity slider: it is a live uniform, so the key
+stays the same and nothing recompiles. Tick *bake_dt*: the key changes,
+because `dt` is now a constant inside the kernel.
+
+== The frame plan
+
+Read the frame from left to right. Green boxes show fused GPU kernels. Blue
+boxes run on the CPU. Amber bars copy columns. Clear *cpu_score* and the
+download disappears: no CPU system reads a GPU column, so the columns stay
+on the GPU from frame to frame.
+
+```lina
+let frame_plan = diagram
+```
+
+== The swarm
+
+Every entity is a point. The view lowers the systems into a fused kernel
+in your browser. It runs the first lanes of the kernel on the checked CPU
+VM before any GPU dispatch. Then it steps all entities every frame. The
+point renderer reads the position columns on the GPU, so no frame copies
+entity data back to the CPU. When you tick *frozen*, every tenth entity
+gets the `Frozen` tag.
+
+```lina
+let live_swarm = swarm
+```
+
+The view needs WebGPU. WebGL2 has no compute stage, so the fused kernel
+cannot fall back to it. The checks below run on the CPU everywhere.
+
+== Check the plan and the systems
+
+```lina
+check fused == 1
+check plan.kernels[0].systems == ["gravity", "integrate", "bounce"]
+check plan_steady(graph_of(schedule(true, false)), comps).steps.map(|s| s.kind) == ["gpu"]
+check plan_steady(graph_of(schedule(true, true)), comps).steps.map(|s| s.kind) == ["gpu", "download", "cpu"]
+check traffic(graph_of(schedule(false, false)), comps, plan_steady(graph_of(schedule(false, false)), comps), 1).fused == 32
+check traffic(graph_of(schedule(false, false)), comps, plan_steady(graph_of(schedule(false, false)), comps), 1).unfused == 72
+check spec.kernels[0].columns.len() == 4
+check spec.kernels[0].has_mask == frozen
+check {
+    let s = step_swarm(Swarm { x = [10.0], y = [440.0], vx = [-30.0], vy = [100.0] }, 0.5, 0.0, 800.0, 450.0)
+    (s.x[0], s.y[0], s.vx[0], s.vy[0])
+} == (0.0, 450.0, 30.0, -90.0)
+```
+
+== Games are pipelines
+
+The same planner reads a game frame and a nightly data job. Both are a
+graph of steps over columns. A step that touches only its own row can
+fuse with the next one. A step that folds every row into one value is a
+barrier, and the planner draws the copy it needs. The chess benchmark in
+[[gpu-shokado-235x|gpu-shokado-235x]] uses the same Lina to Shokado path to
+scan millions of chess games on one GPU. The ECS kernel here is the game-loop side of that path.
+
+== Run the benchmark
+
+`host/shokado-cluster/ecs-bench` runs the same three systems on the same
+seeded world in several ways. With no features it runs four CPU modes.
+The first keeps an object per entity behind a trait. The second runs one
+SoA pass per system, in the order a CPU ECS runs them. The third runs one
+fused SoA pass, and the fourth runs it on all cores.
+
+The `bevy` feature adds a `bevy_ecs` run graph, serial and with
+`par_iter_mut`. The `gpu` feature lowers this page's systems with Shokado,
+checks four lanes on the checked VM, and runs the WGSL kernel through
+`wgpu`. The `metal-air` feature also runs the Metal AIR blob on a Mac.
+Each run prints one JSON line with the time per frame, a checksum and the
+largest difference from the fused CPU pass.
+
+```text
+cargo run --release --manifest-path host/shokado-cluster/ecs-bench/Cargo.toml -- --entities 1000000 --frames 300
+cargo run --release --manifest-path host/shokado-cluster/ecs-bench/Cargo.toml --features bevy,gpu -- --entities 1000000 --frames 300
+cargo run --release --manifest-path host/shokado-cluster/ecs-bench/Cargo.toml --features bevy,metal-air -- --entities 1000000 --frames 300
+```
+
+The GPU time counts the frames only. The columns stay on the device
+between frames, so the bench reports the upload on its own as `upload_ms`. The
+DXIL line gives the blob size only (3,036 bytes), because no D3D12 runner exists
+yet. The table below holds a measured run on one million entities over 300
+frames, with every tenth entity tagged `Frozen`. Every GPU and CPU mode matched
+the fused CPU reference checksum (`624272812.368`, `max_diff = 0`).
+
+```data
+bench_runs
+machine,backend,mode,entities,frames,ms_per_frame,entities_per_sec,date
+Apple M3 Max (14 CPU / 30 GPU),CPU 1T,oop,1000000,300,1.9740,506588037,2026-12-19
+Apple M3 Max (14 CPU / 30 GPU),CPU 1T (3 passes),soa_systems,1000000,300,2.7504,363577750,2026-12-19
+Apple M3 Max (14 CPU / 30 GPU),CPU 1T (1 pass),soa_fused,1000000,300,1.6382,610433427,2026-12-19
+Apple M3 Max (14 CPU / 30 GPU),CPU 14T (1 pass),soa_fused_mt,1000000,300,0.3079,3248152061,2026-12-19
+Apple M3 Max (14 CPU / 30 GPU),bevy_ecs 0.19.1 (1T),bevy,1000000,300,1.9691,507846439,2026-12-19
+Apple M3 Max (14 CPU / 30 GPU),bevy_ecs 0.19.1 (14T),bevy_par,1000000,300,0.4833,2068989303,2026-12-19
+Apple M3 Max (14 CPU / 30 GPU),wgpu Metal (WGSL),wgpu,1000000,300,0.1337,7480597201,2026-12-19
+Apple M3 Max (14 CPU / 30 GPU),Native Metal AIR,metal_air,1000000,300,0.0727,13746255598,2026-12-19
+```

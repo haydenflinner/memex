@@ -1,0 +1,278 @@
+/// Live view for a fused ECS schedule on Bento/Shokado.
+///
+/// A page makes the view text with `ecs_view` in `ecs-gpu-kit.lina`:
+/// `{"engine":"shokado-ecs","spec":…,"source":…,"entities":…}`. The view
+/// lowers the systems into fused kernels (`shokado_lower_ecs`), runs a few
+/// lanes of each kernel on the checked CPU VM, seeds a persistent kernel
+/// world, then steps it every animation frame. The columns stay on the GPU.
+/// A point renderer reads the two `draw` columns in place, so no frame copies
+/// entity data back to the CPU.
+///
+/// WebGL2 has no compute stage, so this view needs WebGPU. Without it the
+/// view says so; the page's CPU systems and checks still run.
+
+fn shokadoLowerEcs(_p0: str, _p1: str) -> Promise<JsAny> @ts(import, "./shokadowasm.ts") { null }
+
+fn shokadoEvalEcsLane(_p0: str, _p1: str, _p2: str, _p3: [Json]) -> Promise<JsAny> @ts(import, "./shokadowasm.ts") { null }
+
+fn gpuDevice() -> Promise<JsAny?> @ts(import, "./gpurun.ts") { null }
+
+struct ViewOpts @ts(import, "./gpurun.ts") {}
+
+fn kernelSession(_p0: JsAny, _p1: int) -> JsAny @ts(import, "./kernelstore.ts") { null }
+
+struct KernelWorld @ts(import, "./kernelstore.ts") {}
+
+fn kernelWorld(_p0: JsAny, _p1: JsAny, _p2: JsAny) -> KernelWorld @ts(import, "./kernelstore.ts") { null }
+
+fn stepWorld(_p0: KernelWorld, _p1: JsAny, _p2: JsAny) -> Promise<()> @ts(import, "./kernelstore.ts") { null }
+
+fn endWorldStep(_p0: KernelWorld) -> () @ts(import, "./kernelstore.ts") {}
+
+fn worldStats(_p0: KernelWorld) -> JsAny @ts(import, "./kernelstore.ts") { null }
+
+fn worldBuffer(_p0: KernelWorld, _p1: str) -> GPUBuffer @ts(import, "./kernelstore.ts") { null }
+
+fn releaseWorld(_p0: KernelWorld) -> () @ts(import, "./kernelstore.ts") {}
+
+// Points in world units, scaled to the canvas. Each entity is one point.
+const POINTS_WGSL @ts(private) = "@group(0) @binding(0) var<storage, read> xs: array<f32>;
+@group(0) @binding(1) var<storage, read> ys: array<f32>;
+@group(0) @binding(2) var<uniform> view: vec4<f32>;
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) tint: f32 };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+    var o: Out;
+    o.pos = vec4<f32>(xs[i] / view.x * 2.0 - 1.0, 1.0 - ys[i] / view.y * 2.0, 0.0, 1.0);
+    o.tint = f32(i % 7u) / 7.0;
+    return o;
+}
+@fragment fn fs(o: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.62 + 0.2 * o.tint, 0.16, 0.55 + 0.3 * o.tint, 1.0);
+}";
+
+// Weyl steps with independent irrational strides: column `salt` of entity
+// `i` is frac(i * a[salt]). Two columns together cover the plane evenly (the
+// R2 sequence), and a reload seeds the same world.
+const SEED_STRIDES @ts(private) = [0.6180339887498949, 0.7548776662466927, 0.5698402909980532, 0.4142135623730951, 0.7320508075688772, 0.2360679774997897];
+
+// r[impl bento.ecs.persistent-soa]
+fn seedValue(i: int, salt: int, lo: float, hi: float) -> float @ts(private) {
+    let a = js_at(SEED_STRIDES, salt mod SEED_STRIDES.len()) + Math.floor(salt / SEED_STRIDES.len()) * 0.1;
+    let t = (i + 1) * a;
+    return lo + (t - Math.floor(t)) * (hi - lo);
+}
+
+fn parseEcs(text: str) -> JsAny @ts(private) {
+    let raw = json_parse(text);
+    if raw.engine != "shokado-ecs" { raise error_new("not a shokado ECS view"); }
+    return raw;
+}
+
+// The arguments of one lane function: the kernel's columns in order, the
+// mask word, then the live uniform fields (every uniform field but `n`).
+fn laneArgs(kernel: JsAny, spec: JsAny, columns: JsAny, mask: JsAny, uniforms: JsAny, i: int) -> [Json] @ts(private) {
+    let args: [Json] = [];
+    for c in spec.columns {
+        let name = c.component.toLowerCase() + "_" + c.field;
+        args.push(js_at(js_prop(columns, name), i));
+    }
+    if spec.has_mask { args.push(js_at(mask, i)); }
+    let block = js_find(kernel.bindings, |b: JsAny| b.kind == "uniform");
+    if block {
+        for f in block.fields {
+            if f.name != "n" { args.push(js_prop(uniforms, f.name) ?? 0); }
+        }
+    }
+    return args;
+}
+
+fn bentoEcsView(root: HTMLElement, opts: ViewOpts) -> JsAny {
+    root.classList.add("gpuview", "bentoview", "bentoecs");
+    let canvas = document.createElement("canvas");
+    canvas.className = "gpucanvas";
+    let bar = document.createElement("div");
+    bar.className = "gpubar";
+    let runBtn = document.createElement("button");
+    runBtn.className = "gpureset";
+    runBtn.textContent = "⏸";
+    runBtn.title = "Pause or resume the schedule";
+    let badge = document.createElement("span");
+    badge.className = "goosek";
+    badge.textContent = "Shokado ECS";
+    let status = document.createElement("div");
+    status.className = "gpustatus";
+    bar.append(runBtn, badge);
+    root.append(canvas, bar, status);
+
+    let st: JsAny = { text: "", raw: null, world: null, kernels: [], dev: null, render: null, raf: 0, paused: false, dead: false, frames: 0, t0: 0, gpuMs: 0, generation: 0 };
+    let say = |s: str, bad: bool| {
+        status.textContent = s;
+        root.classList.toggle("gpubad", bad);
+    };
+    let stop = || {
+        if st.raf { cancelAnimationFrame(st.raf); }
+        st.raf = 0;
+        if st.world { releaseWorld(st.world); }
+        st.world = null;
+    };
+
+    // r[impl bento.ecs.persistent-soa]
+    let frame = async || {
+        st.raf = 0;
+        if st.dead || st.paused || not st.world { return; }
+        let raw = st.raw;
+        let steps = (1).max(raw.steps ?? 1);
+        for _s in 0..steps {
+            for k in st.kernels { (await stepWorld(st.world, k, raw.uniforms ?? dict::new())); }
+            endWorldStep(st.world);
+        }
+        if st.render {
+            let r = st.render;
+            let encoder = st.dev.createCommandEncoder();
+            let pass = encoder.beginRenderPass({ colorAttachments: [{ view: r.ctx.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0.04, g: 0.03, b: 0.08, a: 1 } }] });
+            pass.setPipeline(r.pipe);
+            pass.setBindGroup(0, r.group);
+            pass.draw(st.world.length);
+            pass.end();
+            st.dev.queue.submit([encoder.finish()]);
+        }
+        st.frames += 1;
+        if st.frames mod 30 == 0 {
+            let t = performance.now();
+            (await st.dev.queue.onSubmittedWorkDone());
+            st.gpuMs = (performance.now() - st.t0) / 30;
+            st.t0 = t;
+            let s = worldStats(st.world);
+            say(st.world.length.toLocaleString() + " entities · " + str_of(st.kernels.len()) + " fused kernel(s) · " + st.gpuMs.to_fixed(2) + " ms/frame · " + str_of(s.uploads) + " uploads · " + str_of(s.downloads) + " downloads", false);
+            opts.onReads?.(map_of([[raw.read_as ?? "ecs_timing", [st.gpuMs, st.world.length, s.steps, st.kernels.len()]]]));
+        }
+        if not st.dead && not st.paused { st.raf = requestAnimationFrame(|| { let _ = frame(); }); }
+    };
+
+    let start = async || {
+        stop();
+        let generation = st.generation + 1;
+        st.generation = generation;
+        let raw = st.raw;
+        canvas.width = raw.w ?? 720;
+        canvas.height = raw.h ?? 405;
+        let dev = (await gpuDevice().catch(|| null));
+        if not dev {
+            say("WebGPU is not available. WebGL2 has no compute stage, so the fused kernel cannot run here; the CPU systems above still do.", true);
+            return;
+        }
+        st.dev = dev;
+        let specJson = json_stringify(raw.spec);
+        say("Lowering systems into fused kernels…", false);
+        let lowered = (await shokadoLowerEcs(raw.source, specJson));
+        if generation != st.generation { return; }
+        if not lowered.ok {
+            say("ECS lowering: " + lowered.diagnostics.map(|d: JsAny| d.message).join("; "), true);
+            return;
+        }
+        st.kernels = raw.spec.kernels.map(|k: JsAny| js_find(lowered.entries, |e: JsAny| e.name == k.name)).filter(|e: JsAny| e);
+
+        let n = raw.entities ?? 100000;
+        let columns: {JsAny} = dict::new();
+        let formats: {str} = dict::new();
+        let salt = 0;
+        for ks in raw.spec.kernels {
+            for c in ks.columns {
+                let name = c.component.toLowerCase() + "_" + c.field;
+                if js_prop(columns, name) { continue; }
+                let range = js_prop(raw.seed ?? dict::new(), name) ?? [0, 1];
+                let values = f32_array(n);
+                for i in 0..n { values[i] = seedValue(i, salt, js_at(range, 0), js_at(range, 1)); }
+                columns[name] = values;
+                formats[name] = "f32";
+                salt += 1;
+            }
+        }
+        let mask = u32_array(n);
+        if raw.spec.kernels.some(|k: JsAny| k.has_mask) {
+            for i in 0..n {
+                let tagged = raw.tag_every && (i mod raw.tag_every == 0);
+                mask[i] = (raw.mask ?? 0) | (if tagged { raw.tag_bits ?? 0 } else { 0 });
+            }
+            columns["ecs_mask"] = mask;
+            formats["ecs_mask"] = "u32";
+        }
+
+        // r[impl bento.ecs.vm-check]
+        // Checked VM gate: run the first lanes of every written column on the
+        // CPU VM before any GPU dispatch. A fault stops the view.
+        let lanes = (0).max(raw.vm_lanes ?? 4).min(n);
+        let checked = 0;
+        for ks in raw.spec.kernels {
+            let kernel = js_find(lowered.entries, |e: JsAny| e.name == ks.name);
+            for c in ks.columns.filter(|c: JsAny| c.write) {
+                let fnName = ks.name + "__" + c.component.toLowerCase() + "_" + c.field;
+                for i in 0..lanes {
+                    let res = (await shokadoEvalEcsLane(raw.source, specJson, fnName, laneArgs(kernel, ks, columns, mask, raw.uniforms ?? dict::new(), i)));
+                    if not res.ok {
+                        say("Checked VM stopped " + fnName + " on entity " + str_of(i) + ": " + res.diagnostics.map(|d: JsAny| d.message).join("; "), true);
+                        return;
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        if generation != st.generation { return; }
+
+        st.world = kernelWorld(kernelSession(dev, 0), columns, formats);
+        let draw = raw.draw ?? [];
+        if draw.len() == 2 {
+            let ctx = canvas.getContext("webgpu");
+            if ctx {
+                let format = navigator.gpu.getPreferredCanvasFormat();
+                ctx.configure({ device: dev, format: format, alphaMode: "opaque" });
+                let shader = dev.createShaderModule({ code: POINTS_WGSL });
+                let pipe = dev.createRenderPipeline({ layout: "auto", vertex: { module: shader, entryPoint: "vs" }, fragment: { module: shader, entryPoint: "fs", targets: [{ format: format }] }, primitive: { topology: "point-list" } });
+                let viewBuf = dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+                dev.queue.writeBuffer(viewBuf, 0, f32_array([raw.world_w ?? canvas.width, raw.world_h ?? canvas.height, 0, 0]));
+                let group = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
+                    { binding: 0, resource: { buffer: worldBuffer(st.world, js_at(draw, 0)) } },
+                    { binding: 1, resource: { buffer: worldBuffer(st.world, js_at(draw, 1)) } },
+                    { binding: 2, resource: { buffer: viewBuf } },
+                ] });
+                st.render = { ctx: ctx, pipe: pipe, group: group };
+            }
+        }
+        say("Checked VM passed " + str_of(checked) + " lanes · running " + n.toLocaleString() + " entities", false);
+        st.frames = 0;
+        st.t0 = performance.now();
+        st.raf = requestAnimationFrame(|| { let _ = frame(); });
+    };
+
+    let setText = |text: str| {
+        let next: JsAny = null;
+        ({
+            next = parseEcs(text);
+        }) absolve |e| {
+            say("ECS view: " + str_of(js_as(e, "Error").message), true);
+        }
+        if not next { return; }
+        let before = st.raw;
+        st.text = text;
+        st.raw = next;
+        // A live uniform changes in place. Anything else rebuilds the world.
+        let same = before && json_stringify(before.spec) == json_stringify(next.spec) && before.source == next.source && before.entities == next.entities;
+        if not same { let _ = start(); }
+    };
+
+    runBtn.onpointerdown = |e| e.stopPropagation();
+    runBtn.onclick = |e| {
+        e.stopPropagation();
+        st.paused = not st.paused;
+        runBtn.textContent = if st.paused { "▶" } else { "⏸" };
+        if not st.paused && st.world && not st.raf { st.raf = requestAnimationFrame(|| { let _ = frame(); }); }
+    };
+    setText(opts.text);
+    return { update: |next: ViewOpts| {
+        opts = next;
+        if next.text != st.text { setText(next.text); }
+    }, destroy: || {
+        st.dead = true;
+        stop();
+    } };
+}

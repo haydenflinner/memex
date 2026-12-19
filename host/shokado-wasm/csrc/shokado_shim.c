@@ -510,6 +510,8 @@ static void write_globals_meta_json_for(SKDStream* s, const SKDIRModule* module,
 			mark_block_globals(only_fn, skd_ir_body(only_fn), used, n_globals);
 		}
 	}
+	SKDIRBindCounts vk_counts = skd_ir_bind_counts(module);
+	vk_counts.immediates = 0;
 	skd_stream_write(s, "[", 1);
 	SKDBool first = true;
 	for (SKDLength i = 0; i < n_globals; i++) {
@@ -530,7 +532,7 @@ static void write_globals_meta_json_for(SKDStream* s, const SKDIRModule* module,
 		skd_stream_print(s, SKD_STRING("{\"name\":"));
 		json_write_escaped(s, g->symbol.name);
 		skd_fmt(s, ",\"binding\":{},\"kind\":\"{}\",\"type\":",
-		        (SKDUint64)g->binding.number, kind_s);
+		        (SKDUint64)skd_ir_bind_slot(vk_counts, g->binding), kind_s);
 		json_write_type_name(s, g->symbol.type);
 		skd_fmt(s, ",\"size\":{},\"fields\":[", (SKDUint64)g->symbol.type->size);
 		const SKDType* ty = skd_type_underlying(g->symbol.type);
