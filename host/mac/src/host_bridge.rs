@@ -5,6 +5,11 @@
 //! Cargo dependencies beyond `serde_json` already in `host/mac/Cargo.toml`.
 
 use crate::agents_sock::AgentsSupervisor;
+use crate::quick_panel::{
+    PanelSlotKind, PanelSlotSpec, QuickPanelState, ScreenFrame, clamp_bounds_to_screen,
+    clipboard_read, clipboard_write, dictation_focus_status, frontmost_url, notify_send,
+    ocr_recognize, validate_screenshot_region,
+};
 use serde_json::{Value, json};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -183,6 +188,41 @@ pub fn mac_capabilities() -> Vec<CapDesc> {
             available: true,
         },
         CapDesc {
+            name: "panel.quick_hide",
+            scope: "panel",
+            params_schema: "{}",
+            description: "Hide the Memex quick panel without dropping its session.",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.quick_toggle",
+            scope: "panel",
+            params_schema: "{}",
+            description: "Toggle the Memex quick panel visibility.",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.slot_register",
+            scope: "panel",
+            params_schema: r#"{"window_id":"str","kind":"str","title":"str","home":"WindowHome?"}"#,
+            description: "Register a sibling floating panel slot (for example Daily Note).",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.slot_list",
+            scope: "panel",
+            params_schema: "{}",
+            description: "List registered floating panel slots and their WindowHome state.",
+            available: true,
+        },
+        CapDesc {
+            name: "dictation.focus",
+            scope: "context",
+            params_schema: r#"{"role":"str?"}"#,
+            description: "Check whether the focused element is a dictation-ready text target.",
+            available: true,
+        },
+        CapDesc {
             name: "clipboard.read",
             scope: "clipboard",
             params_schema: "{}",
@@ -278,6 +318,7 @@ struct HostState {
     bounds: WindowBounds,
     home: WindowHome,
     quick_title: String,
+    quick: QuickPanelState,
 }
 
 impl Default for HostState {
@@ -297,6 +338,7 @@ impl Default for HostState {
             bounds,
             home,
             quick_title: QUICK_PANEL_TITLE.to_string(),
+            quick: QuickPanelState::default(),
         }
     }
 }
@@ -332,12 +374,19 @@ impl HostBridge {
     pub fn manifest_json(&self) -> Value {
         let st = self.state.lock().expect("host bridge lock");
         let caps: Vec<Value> = mac_capabilities().iter().map(CapDesc::to_json).collect();
+        let panel_slots: Vec<Value> = st
+            .quick
+            .slots()
+            .iter()
+            .map(PanelSlotSpec::to_json)
+            .collect();
         json!({
             "protocol": HOST_PROTOCOL,
             "host_kind": "mac_main",
             "window_id": st.window_id,
             "label": st.label,
             "quick_panel_title": st.quick_title,
+            "panel_slots": panel_slots,
             "caps": caps,
         })
     }
@@ -353,6 +402,7 @@ impl HostBridge {
             "bounds": st.bounds.to_json(),
             "home": st.home.to_json(),
             "quick_panel_title": st.quick_title,
+            "quick_panel": st.quick.to_json(),
         })
     }
 
@@ -375,17 +425,39 @@ impl HostBridge {
                 let raw = req.get("home").unwrap_or(req);
                 let next = WindowHome::from_json(raw)
                     .ok_or_else(|| io::Error::other("Invalid WindowHome payload"))?;
+                let screen = req
+                    .get("screen")
+                    .and_then(WindowBounds::from_json)
+                    .map(|s| ScreenFrame {
+                        x: s.x,
+                        y: s.y,
+                        w: s.w,
+                        h: s.h,
+                    });
                 let mut st = self.state.lock().expect("host bridge lock");
-                if let Some(b) = &next.bounds {
-                    st.bounds = b.clone();
-                }
-                st.home = next.clone();
-                Ok(json!({ "ok": true, "home": next.to_json() }))
+                let applied = if let Some(ref b) = next.bounds {
+                    let clamped = screen
+                        .as_ref()
+                        .map(|s| clamp_bounds_to_screen(b, s))
+                        .unwrap_or_else(|| b.clone());
+                    st.bounds = clamped.clone();
+                    let mut next_home = next.clone();
+                    next_home.bounds = Some(clamped);
+                    next_home
+                } else {
+                    next.clone()
+                };
+                st.home = applied.clone();
+                st.quick.set_home(applied.clone(), screen.as_ref());
+                Ok(json!({ "ok": true, "home": applied.to_json() }))
             }
             "window.bounds" => {
                 let mut st = self.state.lock().expect("host bridge lock");
                 if let Some(b) = req.get("bounds").and_then(WindowBounds::from_json) {
-                    st.bounds = b;
+                    st.bounds = b.clone();
+                    if req.get("target").and_then(Value::as_str) == Some("win-mac-quick") {
+                        st.quick.set_bounds(b, None);
+                    }
                 }
                 Ok(json!({ "ok": true, "bounds": st.bounds.to_json() }))
             }
@@ -407,15 +479,155 @@ impl HostBridge {
                 Ok(json!({ "ok": true, "focused": true }))
             }
             "panel.quick_summon" => {
+                let screen = req
+                    .get("screen")
+                    .and_then(WindowBounds::from_json)
+                    .map(|s| ScreenFrame {
+                        x: s.x,
+                        y: s.y,
+                        w: s.w,
+                        h: s.h,
+                    });
                 let mut st = self.state.lock().expect("host bridge lock");
+                let quick = st.quick.summon(screen.as_ref()).clone();
                 st.visible = true;
                 st.focused = true;
                 Ok(json!({
                     "ok": true,
-                    "title": st.quick_title,
+                    "window_id": quick.id,
+                    "title": quick.title,
                     "shortcut": "Option-Space",
-                    "home": st.home.to_json(),
+                    "floating": quick.floating,
+                    "all_spaces": quick.all_spaces,
+                    "fullscreen_auxiliary": quick.fullscreen_auxiliary,
+                    "visible": quick.visible,
+                    "focused": quick.focused,
+                    "bounds": quick.bounds.to_json(),
+                    "home": quick.home.to_json(),
                 }))
+            }
+            "panel.quick_hide" => {
+                let mut st = self.state.lock().expect("host bridge lock");
+                let quick = st.quick.hide().clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": quick.id,
+                    "title": quick.title,
+                    "visible": quick.visible,
+                    "focused": quick.focused,
+                }))
+            }
+            "panel.quick_toggle" => {
+                let screen = req
+                    .get("screen")
+                    .and_then(WindowBounds::from_json)
+                    .map(|s| ScreenFrame {
+                        x: s.x,
+                        y: s.y,
+                        w: s.w,
+                        h: s.h,
+                    });
+                let mut st = self.state.lock().expect("host bridge lock");
+                let quick = st.quick.toggle(screen.as_ref()).clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": quick.id,
+                    "title": quick.title,
+                    "visible": quick.visible,
+                    "focused": quick.focused,
+                    "bounds": quick.bounds.to_json(),
+                    "home": quick.home.to_json(),
+                }))
+            }
+            "panel.quick_state" => {
+                let st = self.state.lock().expect("host bridge lock");
+                Ok(json!({ "ok": true, "quick_panel": st.quick.to_json() }))
+            }
+            "panel.slot_register" => {
+                let id = req
+                    .get("window_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| io::Error::other("Missing window_id"))?;
+                let kind_label = req.get("kind").and_then(Value::as_str).unwrap_or("custom");
+                let kind = PanelSlotKind::from_label(kind_label);
+                let home = req.get("home").and_then(WindowHome::from_json);
+                let mut st = self.state.lock().expect("host bridge lock");
+                let slot = if kind == PanelSlotKind::DailyNote || id == "win-mac-daily" {
+                    st.quick.register_daily_slot(home, None).clone()
+                } else {
+                    let title = req
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Memex")
+                        .to_string();
+                    let slot_home = home.unwrap_or_default();
+                    let bounds = slot_home.bounds.clone().unwrap_or(WindowBounds {
+                        x: 240.0,
+                        y: 160.0,
+                        w: 640.0,
+                        h: 420.0,
+                    });
+                    let spec = PanelSlotSpec {
+                        id: id.to_string(),
+                        kind,
+                        title,
+                        autosave_name: format!("MemexPanel_{id}"),
+                        floating: true,
+                        all_spaces: true,
+                        fullscreen_auxiliary: true,
+                        home: slot_home,
+                        bounds,
+                        visible: false,
+                        focused: false,
+                    };
+                    st.quick.register_slot(spec.clone());
+                    st.quick.slot(id).cloned().unwrap_or(spec)
+                };
+                Ok(json!({ "ok": true, "slot": slot.to_json() }))
+            }
+            "panel.slot_list" => {
+                let st = self.state.lock().expect("host bridge lock");
+                let slots: Vec<Value> = st
+                    .quick
+                    .slots()
+                    .iter()
+                    .map(PanelSlotSpec::to_json)
+                    .collect();
+                Ok(json!({ "ok": true, "slots": slots }))
+            }
+            "clipboard.read" => clipboard_read(),
+            "clipboard.write" => {
+                let text = req.get("text").and_then(Value::as_str).unwrap_or("");
+                clipboard_write(text)
+            }
+            "frontmost.url" => Ok(frontmost_url()),
+            "ocr.recognize" => {
+                let image_b64 = req.get("image_b64").and_then(Value::as_str).unwrap_or("");
+                ocr_recognize(image_b64)
+            }
+            "screenshot.region" => {
+                let raw = req.get("bounds").unwrap_or(req);
+                let bounds = WindowBounds::from_json(raw)
+                    .ok_or_else(|| io::Error::other("Invalid screenshot bounds"))?;
+                let valid = validate_screenshot_region(&bounds)?;
+                Ok(json!({
+                    "ok": true,
+                    "code": "screencapture_pending",
+                    "bounds": valid.to_json(),
+                }))
+            }
+            "notify.send" => {
+                let title = req.get("title").and_then(Value::as_str).unwrap_or("");
+                let body = req.get("body").and_then(Value::as_str).unwrap_or("");
+                notify_send(title, body)
+            }
+            "dictation.focus" => {
+                let role = req.get("role").and_then(Value::as_str).unwrap_or("");
+                Ok(dictation_focus_status(role))
             }
             "cap.invoke" => {
                 let cap = req
@@ -435,8 +647,24 @@ impl HostBridge {
                     }));
                 }
                 match cap {
-                    "window.state" | "window.set_home" | "window.bounds" | "window.show"
-                    | "window.hide" | "window.focus" | "panel.quick_summon" => {
+                    "window.state"
+                    | "window.set_home"
+                    | "window.bounds"
+                    | "window.show"
+                    | "window.hide"
+                    | "window.focus"
+                    | "panel.quick_summon"
+                    | "panel.quick_hide"
+                    | "panel.quick_toggle"
+                    | "panel.slot_register"
+                    | "panel.slot_list"
+                    | "clipboard.read"
+                    | "clipboard.write"
+                    | "frontmost.url"
+                    | "ocr.recognize"
+                    | "screenshot.region"
+                    | "notify.send"
+                    | "dictation.focus" => {
                         let args = req
                             .get("args_json")
                             .and_then(Value::as_str)
@@ -536,6 +764,11 @@ mod tests {
             "window.hide",
             "window.focus",
             "panel.quick_summon",
+            "panel.quick_hide",
+            "panel.quick_toggle",
+            "panel.slot_register",
+            "panel.slot_list",
+            "dictation.focus",
             "clipboard.read",
             "clipboard.write",
             "screenshot.region",
@@ -626,12 +859,88 @@ mod tests {
             .handle(&json!({
                 "op": "cap.invoke",
                 "cap": "ocr.recognize",
-                "args_json": "{}",
+                "args_json": r#"{"image_b64":"aGVsbG8="}"#,
                 "req_id": "r2"
             }))
             .unwrap();
         assert_eq!(ok["ok"], true);
         assert_eq!(ok["req_id"], "r2");
+
+        let empty_ocr = bridge
+            .handle(&json!({
+                "op": "cap.invoke",
+                "cap": "ocr.recognize",
+                "args_json": "{}",
+                "req_id": "r3"
+            }))
+            .unwrap();
+        assert_eq!(empty_ocr["ok"], false);
+        assert_eq!(empty_ocr["code"], "empty_image");
+    }
+
+    // r[verify host.mac.quick-panel]
+    #[test]
+    fn quick_panel_actions_and_daily_slot_route_cleanly() {
+        let bridge = HostBridge::new();
+        let summoned = bridge
+            .handle(&json!({
+                "op": "panel.quick_summon",
+                "screen": { "x": 0.0, "y": 0.0, "w": 1280.0, "h": 800.0 }
+            }))
+            .unwrap();
+        assert_eq!(summoned["ok"], true);
+        assert_eq!(summoned["title"], "Memex");
+        assert_eq!(summoned["window_id"], "win-mac-quick");
+        assert_eq!(summoned["floating"], true);
+        assert_eq!(summoned["all_spaces"], true);
+        assert_eq!(summoned["fullscreen_auxiliary"], true);
+        assert_eq!(summoned["visible"], true);
+
+        let toggled = bridge
+            .handle(&json!({ "op": "panel.quick_toggle" }))
+            .unwrap();
+        assert_eq!(toggled["visible"], false);
+
+        let hidden = bridge.handle(&json!({ "op": "panel.quick_hide" })).unwrap();
+        assert_eq!(hidden["visible"], false);
+
+        let daily = bridge
+            .handle(&json!({
+                "op": "panel.slot_register",
+                "window_id": "win-mac-daily",
+                "kind": "daily_note",
+                "home": { "page": "daily", "x": 0.0, "y": 0.0, "zoom": 1.0, "mode": "sticky" }
+            }))
+            .unwrap();
+        assert_eq!(daily["ok"], true);
+        assert_eq!(daily["slot"]["kind"], "daily_note");
+        assert_eq!(daily["slot"]["window_id"], "win-mac-daily");
+
+        let list = bridge.handle(&json!({ "op": "panel.slot_list" })).unwrap();
+        assert_eq!(list["slots"].as_array().unwrap().len(), 2);
+
+        let focus = bridge
+            .handle(&json!({ "op": "dictation.focus", "role": "AXTextArea" }))
+            .unwrap();
+        assert_eq!(focus["is_text_target"], true);
+
+        let shot = bridge
+            .handle(&json!({
+                "op": "screenshot.region",
+                "bounds": { "x": 10.0, "y": 10.0, "w": 200.0, "h": 150.0 }
+            }))
+            .unwrap();
+        assert_eq!(shot["ok"], true);
+        assert_eq!(shot["code"], "screencapture_pending");
+
+        let notify = bridge
+            .handle(&json!({
+                "op": "notify.send",
+                "title": "Memex",
+                "body": "Captured"
+            }))
+            .unwrap();
+        assert_eq!(notify["ok"], true);
     }
 
     // r[verify host.window.origin-gate]

@@ -22,6 +22,7 @@
 pub mod agents_sock;
 pub mod host_bridge;
 pub mod llm;
+pub mod quick_panel;
 pub mod url;
 #[cfg(target_os = "macos")]
 mod project;
@@ -110,19 +111,60 @@ pub fn choose_base(base: &str) {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{settle_activation, show};
+pub use mac::{
+    hide_quick, hide_slot, is_slot_visible, navigate_slot, settle_activation, show, summon_quick,
+    summon_slot,
+};
 
 #[cfg(not(target_os = "macos"))]
-pub fn show(_url: &str, _navigate: bool, _title: &str, _ground: (f64, f64, f64)) -> Result<Shown, String> {
+pub fn show(
+    _url: &str,
+    _navigate: bool,
+    _title: &str,
+    _ground: (f64, f64, f64),
+) -> Result<Shown, String> {
     Err("the full Memex window needs macOS WebKit; use `fullscreen` to open the browser".into())
 }
 #[cfg(not(target_os = "macos"))]
 pub fn settle_activation() {}
+#[cfg(not(target_os = "macos"))]
+pub fn summon_quick(
+    _url: &str,
+    _home: &host_bridge::WindowHome,
+    _ground: (f64, f64, f64),
+) -> Result<host_bridge::WindowBounds, String> {
+    Err("the Memex quick panel needs macOS AppKit".into())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn summon_slot(
+    _slot_id: &str,
+    _url: &str,
+    _title: &str,
+    _autosave_name: &str,
+    _home: &host_bridge::WindowHome,
+    _ground: (f64, f64, f64),
+) -> Result<host_bridge::WindowBounds, String> {
+    Err("floating Memex panels need macOS AppKit".into())
+}
+#[cfg(not(target_os = "macos"))]
+pub fn hide_quick() {}
+#[cfg(not(target_os = "macos"))]
+pub fn hide_slot(_slot_id: &str) {}
+#[cfg(not(target_os = "macos"))]
+pub fn is_slot_visible(_slot_id: &str) -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
+pub fn navigate_slot(_slot_id: &str, _url: &str) -> Result<(), String> {
+    Ok(())
+}
 
 #[cfg(target_os = "macos")]
 mod mac {
     mod bridge;
+    mod panel;
     pub use bridge::select;
+    pub use panel::{hide_quick, hide_slot, is_slot_visible, navigate_slot, summon_quick, summon_slot};
     use std::cell::RefCell;
     use std::ffi::CString;
 
