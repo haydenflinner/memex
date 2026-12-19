@@ -1,0 +1,312 @@
+/// tools/rust-glancer/lsp-probe.lina — Minimal LSP client: launch `rust-glancer lsp` against a root and probe it.
+/// Subsumes tools/rust-glancer/lsp_probe.py.
+///
+/// Usage: tools/lina run tools/rust-glancer/lsp-probe.lina -- <root> <file>:<line>:<col> [<file>:<line>:<col> ...]
+///
+/// It prints definition and references results for each position, and the
+/// server's resident memory (macOS ps) after `initialize` and at the end.
+/// The server opens each file lazily, so a position whose definition is
+/// still empty is asked again every 15 s until a 600 s deadline. The
+/// server's stderr goes to /tmp/lsp_stderr.log. LSP_PROBE_SERVER replaces
+/// the server command (default `rust-glancer lsp`); the self-test uses it.
+///
+/// Self-test: tools/lina run tools/rust-glancer/lsp-probe.test.lina
+
+use std::bytes;
+use std::bytes::Bytes;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+// ── Pure rules ────────────────────────────────────────────────────────────
+
+fn js(s: str) -> str { parse::to_json(Value::String(s)) absolve |_why| "\"\"" }
+
+/// One framed LSP message for the JSON `body`.
+fn frame(body: str) -> str {
+    f"Content-Length: {bytes::from_utf8(body).len()}\r\n\r\n" + body
+}
+
+check frame("{}") == "Content-Length: 2\r\n\r\n{}"
+check frame("\"é\"") == "Content-Length: 4\r\n\r\n\"é\""
+
+/// The Content-Length in a header block, or 0.
+fn content_length(head: str) -> int {
+    for line in head.split("\r\n") {
+        let kv = line.split(":");
+        if kv.len() >= 2 && kv[0].trim().to_lower() == "content-length" {
+            return (parse::from_json(kv[1].trim()) absolve |_why| Value::Null).int_or(0);
+        }
+    }
+    0
+}
+
+check content_length("Content-Length: 12\r\nContent-Type: x") == 12
+check content_length("content-length:7") == 7
+check content_length("X: 1") == 0
+
+/// Split the complete messages off the front of `buf`: (bodies, rest).
+/// A header block with no length is dropped, as the Python reader did.
+fn split_frames(buf: Bytes) -> ([str], Bytes) @scans {
+    let bodies: [str] = [];
+    let rest = buf;
+    let sep = bytes::from_utf8("\r\n\r\n");
+    while true {
+        let at = rest.find(sep);
+        if at < 0 { break; }
+        let head = rest.slice(0, at).to_utf8_lossy();
+        let n = content_length(head);
+        let start = at + 4;
+        if rest.len() < start + n { break; }
+        if n > 0 { bodies.push(rest.slice(start, start + n).to_utf8_lossy()); }
+        rest = rest.slice(start + n, rest.len());
+    }
+    (bodies, rest)
+}
+
+check {
+    let (b, r) = split_frames(bytes::from_utf8(frame("{\"a\":1}") + frame("[2]") + "Content-Length: 9\r\n\r\n{\"x"));
+    [b.len() == 2, b[0] == "{\"a\":1}", b[1] == "[2]", r.to_utf8_lossy() == "Content-Length: 9\r\n\r\n{\"x"]
+} == [true, true, true, true]
+check {
+    let (b, r) = split_frames(bytes::from_utf8("X: 1\r\n\r\n" + frame("1")));
+    [b == ["1"], r.len() == 0]
+} == [true, true]
+
+/// A `file:line:col` spec as (file, 0-based line, 0-based col), or null.
+fn parse_pos(spec: str) -> (str, int, int)? {
+    let parts = spec.split(":");
+    if parts.len() < 3 { return null; }
+    let n = parts.len();
+    let l = (parse::from_json(parts[n - 2]) absolve |_why| Value::Null).int_or(0);
+    let c = (parse::from_json(parts[n - 1]) absolve |_why| Value::Null).int_or(0);
+    if l < 1 || c < 1 { return null; }
+    (parts.slice(0, n - 2).join(":"), l - 1, c - 1)
+}
+
+check parse_pos("src/a.rs:10:5") == ("src/a.rs", 9, 4)
+check parse_pos("c:/x.rs:1:1") == ("c:/x.rs", 0, 0)
+check parse_pos("a.rs:10") == null
+check parse_pos("a.rs:x:1") == null
+
+fn abspath(p: str, cwd: str) -> str {
+    if p.starts_with("/") { p } else { cwd + "/" + p }
+}
+
+check abspath("a/b.rs", "/w") == "/w/a/b.rs"
+check abspath("/x", "/w") == "/x"
+
+fn basename(p: str) -> str { p.split("/").last() ?? p }
+
+/// The server capability names as Python printed its sorted list: first
+/// 15, without the textDocumentSync ones.
+fn caps_text(caps: Value) -> str {
+    let names = ((caps.as_dict() ?? {:}).keys()).filter(|k| !k.starts_with("textDocumentSync")).sorted();
+    let shown = names.slice(0, if names.len() > 15 { 15 } else { names.len() });
+    "[" + shown.map(|k| f"'{k}'").join(", ") + "]"
+}
+
+check caps_text(parse::from_json("{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true}")!) == "['definitionProvider', 'hoverProvider']"
+check caps_text(Value::Null) == "[]"
+
+/// The definition count and ` -> file:line` text, from a definition result.
+fn def_summary(defs: Value) -> (int, str) {
+    let list = defs.as_array();
+    let first = if list != null {
+        if list!.len() == 0 { return (0, ""); }
+        list![0]
+    } else {
+        if defs == Value::Null { return (0, ""); }
+        defs
+    };
+    let n = if list != null { list!.len() } else { 1 };
+    let uri = first.get("uri").str_or("");
+    let line = first.get("range").get("start").get("line").int_or(0);
+    (n, f" -> {basename(uri)}:{line + 1}")
+}
+
+check def_summary(parse::from_json("[{\"uri\":\"file:///r/src/lib.rs\",\"range\":{\"start\":{\"line\":41}}}]")!) == (1, " -> lib.rs:42")
+check def_summary(parse::from_json("{\"uri\":\"file:///r/a.rs\",\"range\":{\"start\":{\"line\":0}}}")!) == (1, " -> a.rs:1")
+check def_summary(parse::from_json("[]")!) == (0, "")
+check def_summary(Value::Null) == (0, "")
+
+// ── The client ────────────────────────────────────────────────────────────
+
+struct Lsp {
+    child: Child,
+    buf: Bytes,
+    next_id: int,
+    stash: {Value},
+    errlog: str,
+}
+
+fn send(lsp: Lsp, body: str) {
+    lsp.child.write_stdin(frame(body)) absolve |e| { sys::eprint(f"lsp-probe: {e}"); };
+}
+
+/// The answer to a server-to-client request: null, or one null per item
+/// for workspace/configuration.
+fn reply_to(msg: Value) -> str {
+    let id = parse::to_json(msg.get("id")) absolve |_why| "null";
+    let result = if msg.get("method").str_or("") == "workspace/configuration" {
+        let n = (msg.get("params").get("items").as_array() ?? []).len();
+        "[" + (for _i in 0..n collect "null").join(",") + "]"
+    } else { "null" };
+    "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}"
+}
+
+check reply_to(parse::from_json("{\"id\":7,\"method\":\"workspace/configuration\",\"params\":{\"items\":[{},{}]}}")!) == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":[null,null]}"
+check reply_to(parse::from_json("{\"id\":\"x\",\"method\":\"client/registerCapability\"}")!) == "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":null}"
+
+/// Read what the server wrote, handle every complete message, and say
+/// whether the server is still there.
+fn pump(lsp: Lsp, wait_ms: int) -> bool @scans {
+    let err = lsp.child.read_stderr_bytes(0);
+    if err != null && err!.len() > 0 { fs::append_bytes(lsp.errlog, err!) absolve |_full| {}; }
+    let chunk = lsp.child.read_stdout_bytes(wait_ms);
+    if chunk == null { return false; }
+    lsp.buf = lsp.buf.concat(chunk!);
+    let (bodies, rest) = split_frames(lsp.buf);
+    lsp.buf = rest;
+    for body in bodies {
+        let msg = parse::from_json(body) absolve |_why| Value::Null;
+        let has_id = msg.get("id") != Value::Null;
+        let method = msg.get("method").str_or("");
+        if has_id && method == "" {
+            lsp.stash[parse::to_json(msg.get("id")) absolve |_why| ""] = msg;
+        } else if method != "" && !has_id {
+            if method == "$/progress" {
+                let v = msg.get("params").get("value");
+                let kind = v.get("kind").str_or("");
+                if kind == "begin" || kind == "end" {
+                    let title = v.get("title").str_or("");
+                    let message = v.get("message").str_or("");
+                    print(f"  progress: {title} {message}");
+                }
+            }
+        } else if method != "" {
+            send(lsp, reply_to(msg));
+        }
+    }
+    true
+}
+
+/// Send a request and wait up to 300 s for its answer (null on timeout or
+/// when the server is gone).
+fn request(lsp: Lsp, method: str, params: str) -> Value @scans {
+    lsp.next_id += 1;
+    let id = lsp.next_id;
+    let p = if params == "" { "" } else { ",\"params\":" + params };
+    send(lsp, "{\"jsonrpc\":\"2.0\",\"id\":" + f"{id}" + ",\"method\":" + js(method) + p + "}");
+    let key = f"{id}";
+    let deadline = time::now_ms() + 300000;
+    while time::now_ms() < deadline {
+        let got = lsp.stash.get(key);
+        if got != null {
+            lsp.stash.remove(key);
+            return got!;
+        }
+        if !pump(lsp, 200) { return Value::Null; }
+    }
+    Value::Null
+}
+
+fn notify(lsp: Lsp, method: str, params: str) {
+    send(lsp, "{\"jsonrpc\":\"2.0\",\"method\":" + js(method) + ",\"params\":" + params + "}");
+}
+
+fn rss_mb(pid: int) -> int {
+    let out = (process::run("ps", ["-o", "rss=", "-p", f"{pid}"]) absolve |_why| "").trim();
+    let kb = (parse::from_json(out) absolve |_why| Value::Null).int_or(-1024);
+    if kb < 0 { -1 } else { kb ~/ 1024 }
+}
+
+fn secs(ms: int) -> float { ms.to_float() / 1000.0 }
+
+fn main() {
+    let args = sys::args();
+    if args.len() < 1 {
+        sys::eprint("usage: lsp-probe.lina <root> <file>:<line>:<col> [...]");
+        sys::exit(2);
+    }
+    let cwd = fs::cwd() absolve |_why| ".";
+    let root = abspath(args[0], cwd);
+    let positions: [(str, int, int)] = [];
+    for spec in args.slice(1, args.len()) {
+        let p = parse_pos(spec);
+        if p == null {
+            sys::eprint(f"lsp-probe: not file:line:col: {spec}");
+            sys::exit(2);
+        }
+        let (f, l, c) = p!;
+        positions.push((abspath(f, cwd), l, c));
+    }
+    let server_cmd = (sys::env("LSP_PROBE_SERVER") ?? "rust-glancer lsp").split(" ").filter(|w| w != "");
+    let errlog = "/tmp/lsp_stderr.log";
+    fs::write(errlog, "") absolve |_why| {};
+    let opts = SpawnOpts::new().cwd(root).stdin("pipe").stdout("bytes").stderr("bytes");
+    let child = process::spawn(server_cmd[0], server_cmd.slice(1, server_cmd.len()), opts) absolve |e| {
+        let shown = server_cmd.join(" ");
+        sys::eprint(f"lsp-probe: cannot start {shown}: {e}");
+        sys::exit(1);
+    };
+    let lsp = Lsp { child, buf = bytes::from_utf8(""), next_id = 0, stash = {:}, errlog };
+    let pid = child.pid();
+
+    let t0 = time::now_ms();
+    let init = request(lsp, "initialize",
+        "{\"processId\":" + f"{sys::pid()}" + ",\"rootUri\":" + js("file://" + root) +
+        ",\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{}},\"workspace\":{\"configuration\":true}}" +
+        ",\"initializationOptions\":{\"indexing\":{\"packageScope\":\"workspace-only\"}}}");
+    print(f"initialized in {secs(time::now_ms() - t0):.1}s, rss={rss_mb(pid)}MB");
+    let result = init.get("result");
+    if result != Value::Null {
+        print("server caps: " + caps_text(result.get("capabilities")));
+    }
+    notify(lsp, "initialized", "{}");
+
+    // Open the document first: this server indexes lazily. Then poll the
+    // definition request until deferred indexing catches up (or the deadline).
+    let deadline = time::now_ms() + 600000;
+    for (f, l, c) in positions {
+        let uri = "file://" + f;
+        let text = fs::read(f) absolve |e| { sys::eprint(f"lsp-probe: {e}"); sys::exit(1); "" };
+        notify(lsp, "textDocument/didOpen",
+            "{\"textDocument\":{\"uri\":" + js(uri) + ",\"languageId\":\"rust\",\"version\":1,\"text\":" + js(text) + "}}");
+        let pos = "\"textDocument\":{\"uri\":" + js(uri) + "},\"position\":{\"line\":" + f"{l}" + ",\"character\":" + f"{c}" + "}";
+        let defs = Value::Null;
+        while true {
+            defs = request(lsp, "textDocument/definition", "{" + pos + "}").get("result");
+            let (n, _) = def_summary(defs);
+            if n > 0 || time::now_ms() > deadline { break; }
+            print(f"  definition pending (t={secs(time::now_ms() - t0):.0}s)");
+            time::sleep_ms(15000);
+        }
+        let (n, loc) = def_summary(defs);
+        let refs = request(lsp, "textDocument/references", "{" + pos + ",\"context\":{\"includeDeclaration\":true}}").get("result");
+        let nrefs = (refs.as_array() ?? []).len();
+        print(f"{basename(f)}:{l + 1}:{c + 1}  defs={n}{loc}  refs={nrefs}");
+    }
+
+    let _ = request(lsp, "shutdown", "");
+    send(lsp, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    print(f"final rss={rss_mb(pid)}MB  total={secs(time::now_ms() - t0):.1}s");
+    child.close_stdin();
+    let t1 = time::now_ms();
+    while child.try_wait() == null && time::now_ms() - t1 < 5000 { time::sleep_ms(50); }
+    if child.try_wait() == null { child.kill("SIGKILL") absolve |_gone| {}; }
+    // Keep the rest of the server's stderr.
+    let t2 = time::now_ms();
+    while time::now_ms() - t2 < 2000 {
+        let err = child.read_stderr_bytes(100);
+        if err == null { break; }
+        if err!.len() > 0 { fs::append_bytes(errlog, err!) absolve |_full| {}; }
+    }
+}
+
+main();

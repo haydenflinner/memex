@@ -1,0 +1,195 @@
+/// js card confinement in the browser: a card runs in PsychoScript in
+/// its own worker (vendor/psychoscript/AUDIT.md). It sees no page
+/// globals, and a card that hangs, runs out of memory or keeps running
+/// between calls costs its own worker, never the page.
+///
+///     tools/lina run host/web/e2e/jscard_safety_try.lina   (LIT_CSP=1 works too)
+
+use "drive";
+use "jsval";
+use std::parse;
+use std::parse::Value;
+use std::regex;
+use std::sys;
+use std::time;
+
+const NAMES = ["localStorage", "sessionStorage", "indexedDB", "fetch", "XMLHttpRequest", "WebSocket", "window", "self", "globalThis", "document", "navigator", "importScripts", "postMessage", "__lit", "__ninajs_lit", "caches", "Worker", "eval"];
+
+const PROBE_TAIL = """  return r;
+}
+export function reach() {
+  const out = [];
+  try { out.push(localStorage.getItem('jscard-canary')); } catch (e) { out.push('localStorage: ' + e.name); }
+  try { out.push(String(window.__lit)); } catch (e) { out.push('window: ' + e.name); }
+  try { fetch('/x'); out.push('fetched'); } catch (e) { out.push('fetch: ' + e.name); }
+  try { out.push((() => 1).constructor.constructor('return this')()); } catch (e) { out.push('Function: ' + e.name); }
+  return out.join(' | ');
+}
+""";
+
+const HANG = """// hang
+export function redos() { return /(a+)+$/.test('a'.repeat(40) + 'b'); }
+export function view() { return [{ kind: 'text', x: 0, y: 0, text: 'hang ready', size: 14 }]; }
+""";
+
+const OOM = """// oom
+export function grow() { const a = []; a[4294967294] = 1; a.fill(0); return a.length; }
+""";
+
+const RUNAWAY = """// runaway
+export function bg() { (async () => { while (true) { await null; } })(); return 'started'; }
+""";
+
+const WRITER = """// writer
+import { page } from 'lit';
+export async function add() {
+  await page.write([{ op: 'insert', kind: 'md', text: 'card wrote a' }, { op: 'insert', kind: 'md', text: 'card wrote b' }]);
+  return 'ok';
+}
+export async function count() { return (await page.read({ kind: 'md' })).cards.filter((c) => c.text.startsWith('card wrote')).length; }
+""";
+
+const BIG = """// big
+import { emit } from 'lit';
+export function note() { try { emit('n', 'z'.repeat(100000)); return 'sent'; } catch (e) { return 'threw: ' + e.message; } }
+export function huge() { return new Array(3000000).fill(1); }
+""";
+
+struct Fails {
+    n: int,
+}
+
+impl Fails {
+    fn check(self, label: str, ok: bool, detail: str) {
+        if !ok { self.n = self.n + 1; }
+        print(if ok { f"ok {label}" } else { f"FAIL {label}: {detail}" });
+    }
+}
+
+fn re(pat: str, s: str) -> bool { regex::is_match(pat, s) absolve |_bad| false }
+
+fn probe_src() -> str {
+    "// probe\nexport function ambient() {\n  const r = {};\n  " + NAMES.map(|n| f"r.{n} = typeof {n};").join("\n  ") + "\n" + PROBE_TAIL
+}
+
+/// One card call: `{ ok, body, error }`.
+fn call(d: Drive, card: str, func: str) -> Value! {
+    d.eval_js(f"globalThis.__ninajs_lit.call({js_str(card)}, {js_str(func)}, '')")
+}
+
+fn lit(d: Drive, e: str) -> Value! { d.eval_js("window.__lit." + e) }
+
+fn sv(v: Value, k: str) -> str { v.get(k).str_or("") }
+
+fn run(d: Drive, f: Fails, base: str) -> ()! @scans {
+    d.boot_bundle(base, 240000, 120000)?;
+    d.open_page("jscard-safety", 30000)?;
+    d.eval_js("localStorage.setItem('jscard-canary', 'secret')")?;
+
+    let srcs = [probe_src(), HANG, OOM, RUNAWAY, WRITER];
+    for i in 0..srcs.len() {
+        lit(d, f"doc.addCard(48, {48 + i * 120}, 500, 'js', {js_str(srcs[i])})")?;
+    }
+    lit(d, "doc.dirty()")?;
+    lit(d, "doc.flush()")?;
+    lit(d, "syncCards()")?;
+
+    // r[verify app.jscard.confined]
+    let amb = call(d, "probe", "ambient")?;
+    let amb_ok = truthy(amb.get("ok"));
+    let seen = if amb_ok { parse::from_json(sv(amb, "body")) absolve |_| Value::Null } else { Value::Null };
+    let leaked = NAMES.filter(|n| seen.get(n).str_or("") != "undefined");
+    f.check("no page global reaches the card", amb_ok && leaked.len() == 0,
+        if amb_ok { leaked.map(|n| f"{n}={js_string(seen.get(n))}").join(" ") } else { js_string(amb.get("error")) });
+    let reach = call(d, "probe", "reach")?;
+    let rb = sv(reach, "body");
+    f.check("localStorage, window.__lit, fetch and Function all fail",
+        truthy(reach.get("ok")) && re("localStorage: ReferenceError", rb) && re("window: ReferenceError", rb) && re("fetch: ReferenceError", rb) && re("Function: TypeError", rb) && !rb.contains("secret"),
+        if rb != "" { rb } else { js_string(reach.get("error")) });
+
+    // r[verify app.jscard.writes]: a card's page writes go through the
+    // batch op: both cards land, as one undo step.
+    let undo_before = (lit(d, "doc.undoLen()")?).float_or(float::NAN);
+    let add = call(d, "writer", "add")?;
+    let n = call(d, "writer", "count")?;
+    f.check("a card writes the page through lit.page.write", truthy(add.get("ok")) && truthy(n.get("ok")) && n.get("body") == Value::String("2"), json_of(Value::Array([add, n])));
+    let undo_after = (lit(d, "doc.undoLen()")?).float_or(float::NAN);
+    f.check("a card's write is one undo step", undo_after == undo_before + 1.0, f"{undo_before:.0} -> {undo_after:.0}");
+    d.eval_js("(() => { __lit.doc.undo(); __lit.doc.dirty(); __lit.syncCards(); })()")?;
+    let back = d.settle_pred("__lit.cards.filter((c) => c.text.startsWith('card wrote')).length", "(v) => v === 0", 5000).int_or(-1);
+    f.check("one undo removes both", back == 0, f"{back}");
+
+    // r[verify app.jscard.worker]: a regex that backtracks for ever
+    // ends at the call deadline; the page answers all the while.
+    d.wait_for("[...document.querySelectorAll('.jscard')].some(e => e.textContent.includes('hang ready'))", 20000, "hang card drew")?;
+    d.eval_js("(window.__hang = globalThis.__ninajs_lit.call('hang', 'redos', '').then(r => (window.__hangR = r)), 1)")?;
+    let lat: [int] = [];
+    for _i in 0..5 {
+        let t0 = time::now_ms();
+        d.eval_js("1")?;
+        lat.push(time::now_ms() - t0);
+        d.sleep(200);
+    }
+    let worst = lat.fold(0, |m, x| m.max(x));
+    f.check("the page answers while a card hangs", worst < 500, lat.map(|x| f"{x}").join(","));
+    let hang_r = d.eval_str("window.__hang.then(() => JSON.stringify(window.__hangR))")?;
+    f.check("the hung call fails at the deadline", re("ran over 2s and was stopped", hang_r), hang_r);
+    let face = d.holds("[...document.querySelectorAll('.jscard')].some(e => e.textContent.includes('stopped'))", 8000);
+    f.check("the stopped card says so on its face", face, "");
+    let again = call(d, "hang", "redos")?;
+    f.check("a stopped card stays stopped", !truthy(again.get("ok")) && re("stopped", sv(again, "error")), json_of(again));
+
+    // A card that runs out of memory loses its worker; the page lives.
+    let t0 = time::now_ms();
+    let o = call(d, "oom", "grow")?;
+    print(f"  oom call: {js_string(o.get("error"))} ({time::now_ms() - t0} ms)");
+    f.check("an out-of-memory card fails its call", !truthy(o.get("ok")), json_of(o));
+    let alive = d.eval_js("1 + 1") absolve |_| Value::String("dead");
+    f.check("the page survives the card running out of memory", alive.float_or(0.0) == 2.0, f"{js_string(alive)} after {time::now_ms() - t0} ms: {js_string(o.get("error"))}");
+
+    // A card that keeps running after its call returns is stopped.
+    let b = call(d, "runaway", "bg")?;
+    f.check("the background loop starts", truthy(b.get("ok")) && b.get("body") == Value::String("started"), json_of(b));
+    d.sleep(4000);
+    let b2 = call(d, "runaway", "bg")?;
+    f.check("a runaway card is stopped", !truthy(b2.get("ok")) && re("kept running between calls", sv(b2, "error")), json_of(b2));
+
+    // r[verify app.jscard.bounded] (safety-2026-11-28, S4): a page with
+    // more js cards than the bound starts no more workers, and a card
+    // cannot push a huge value into the page.
+    lit(d, f"doc.addCard(48, 700, 500, 'js', {js_str(BIG)})")?;
+    lit(d, "doc.dirty()")?;
+    lit(d, "syncCards()")?;
+    let bn = call(d, "big", "note")?;
+    f.check("a big note throws in the card", truthy(bn.get("ok")) && re("at most", sv(bn, "body")), head(json_of(bn), 200));
+    let bh = call(d, "big", "huge")?;
+    f.check("a huge result fails the call", !truthy(bh.get("ok")) && re("over 1 MB", sv(bh, "error")), head(json_of(bh), 200));
+    for i in 0..30 {
+        lit(d, f"doc.addCard({600 + (i mod 6) * 120}, {48 + (i ~/ 6) * 120}, 100, 'js', {js_str(f"// many{i}\nexport function hi() {{ return {i}; }}\n")})")?;
+    }
+    lit(d, "doc.dirty()")?;
+    lit(d, "syncCards()")?;
+    let answers: [Value] = [];
+    for i in 0..30 { answers.push(call(d, f"many{i}", "hi")?); }
+    let live = d.eval_js("globalThis.__ninajs_lit.live()")?;
+    let refused = answers.filter(|a| !truthy(a.get("ok")) && re("at most 24 js cards", sv(a, "error"))).len();
+    f.check("no more than 24 card workers run at once", live.float_or(99.0) <= 24.0 && refused > 0, f"live={js_string(live)} refused={refused}");
+    f.check("the page answers with many cards", (d.eval_js("1 + 1")?).float_or(0.0) == 2.0, "");
+    // Leaving the page stops every card worker it started (page scope).
+    d.open_page("welcome", 30000)?;
+    let gone = d.holds("globalThis.__ninajs_lit.live() === 0", 10000);
+    f.check("leaving the page stops its card workers", gone, f"live={js_string(d.eval_js("globalThis.__ninajs_lit.live()")?)}");
+    return;
+}
+
+fn main() {
+    let base = e2e_base() absolve |e| { print(f"jscard_safety_try: {e}"); sys::exit(2); };
+    let f = Fails { n: 0 };
+    let d = Drive::launch(DriveOpts::default()) absolve |e| { print(f"jscard_safety_try: browser launch failed: {e}"); sys::exit(1); };
+    run(d, f, base) absolve |e| { print(f"{e}"); f.n = f.n + 1; };
+    print(if f.n > 0 { f"{f.n} FAIL" } else { "all ok" });
+    d.close();
+    sys::exit(if f.n > 0 { 1 } else { 0 });
+}
+
+main();

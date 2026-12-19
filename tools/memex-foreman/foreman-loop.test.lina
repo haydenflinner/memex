@@ -1,0 +1,330 @@
+/// tools/memex-foreman/foreman-loop.test.lina — crash tests for the foreman
+/// loop (spec `durable.recover.test`), `tools/memex foreman-loop-test`.
+///
+/// Each test runs the real loop (`foreman-loop.lina`) as a subprocess
+/// against a fake thin bridge (served by this process) and the fake Orca CLI
+/// (`fake-orca.lina`, which delivers each `--retry-request` key once and
+/// replays it after, as Orca does). The loop is killed with SIGKILL, or
+/// exits at a named crash point, and then starts again from its files
+/// alone. The tests check the person's words: none lost, none mailed twice.
+///
+///   tools/lina run tools/memex-foreman/foreman-loop.test.lina [-- --only NAME]
+///
+/// Replaces `tools/foreman-loop/test_foreman_loop.py`.
+
+use "./foreman-core" as fc;
+use "./foreman-harness" as h;
+use "../lib/pyjson" as pj;
+use std::fs;
+use std::process;
+use std::process::Child;
+use std::process::SpawnOpts;
+use std::sys;
+
+// § the core, without a process
+
+check fc::text_hash("please look at the market board") == "82db92d6f9bd"
+check fc::status_key("foreman", 0) == "foreman-status:foreman:g0"
+check fc::mail_key([fc::Part { card = "c1", hash = "82db92d6f9bd", seq = 2 }]) == "6597023f-3c55-55f1-befe-8362b09cd50e"
+check fc::mail_key([fc::Part { card = "b", hash = "h2", seq = 4 }, fc::Part { card = "a", hash = "h1", seq = 3 }]) == fc::mail_key([fc::Part { card = "a", hash = "h1", seq = 3 }, fc::Part { card = "b", hash = "h2", seq = 4 }])
+check fc::read_records("{\"k\": \"heard\", \"seq\": 1}\n{\"k\": \"ma").1 == 1
+check {
+    let recs = fc::read_records("{\"k\": \"heard\", \"seq\": 1, \"card\": \"c\", \"hash\": \"h\", \"text\": \"x\"}\n{\"k\": \"status\", \"seq\": 2, \"id\": \"s1\"}").0;
+    let f = fc::fold(recs);
+    (f.pending.keys(), f.status ?? "", f.gen)
+} == (["c"], "s1", 0)
+check {
+    let recs = fc::read_records("{\"k\": \"heard\", \"seq\": 1, \"card\": \"c\", \"hash\": \"h\", \"text\": \"x\"}\n{\"k\": \"mail\", \"seq\": 2, \"key\": \"m\", \"parts\": [{\"card\": \"c\", \"hash\": \"h\", \"seq\": 1}]}\n{\"k\": \"status-retired\", \"seq\": 3, \"id\": \"s0\"}").0;
+    let f = fc::fold(recs);
+    (f.pending.len(), f.open_mail.len(), f.gen)
+} == (0, 1, 1)
+check {
+    // A mail closed by `mailed` is not open; the same text heard again after it is pending.
+    let recs = fc::read_records("{\"k\": \"heard\", \"seq\": 1, \"card\": \"c\", \"hash\": \"h\", \"text\": \"yes\"}\n{\"k\": \"mail\", \"seq\": 2, \"key\": \"m\", \"parts\": [{\"card\": \"c\", \"hash\": \"h\", \"seq\": 1}]}\n{\"k\": \"mailed\", \"seq\": 3, \"key\": \"m\"}\n{\"k\": \"heard\", \"seq\": 4, \"card\": \"c\", \"hash\": \"h\", \"text\": \"yes\"}").0;
+    let f = fc::fold(recs);
+    (f.open_mail.len(), pj::int_at(f.pending["c"]!, "seq") ?? 0)
+} == (0, 4)
+
+// § the runner
+
+/// One test's failures.
+struct T { name: str, fails: [str] }
+
+fn expect(t: T, cond: bool, msg: str) {
+    if !cond {
+        t.fails.push(msg);
+        print(f"  FAIL {msg}");
+    }
+}
+
+fn started(t: T, w: h::World) { expect(t, h::wait_for(w, || h::intents(w, "start").len() > 0, 15.0, "loop start"), "the loop wrote a start record"); }
+
+fn touch(path: str) { fs::write(path, "")!; }
+
+fn assert_delivered_once(t: T, w: h::World, text: str) {
+    let n = h::delivered_count(w, text);
+    expect(t, n == 1, f"{text} delivered once, not {n} times");
+}
+
+fn quiet(secs: str) -> {str} {
+    let e: {str} = {:};
+    e["FOREMAN_QUIET"] = secs;
+    e
+}
+
+// r[verify durable.recover.test]
+// r[verify durable.commit.doubt]
+/// Orca delivered the mail, the loop died before it saw the receipt. The
+/// restart resends with the same key, Orca replays.
+fn test_kill_mid_mail_then_restart_delivers_once(t: T, w: h::World) {
+    let p = h::start(w, "", h::no_extra());
+    started(t, w);
+    touch(w.orca_dir + "/hang");
+    h::type_card(w.bridge, "c1", "please look at the market board");
+    expect(t, h::wait_for(w, || h::lines(w, "delivered.jsonl").len() > 0, 15.0, "first delivery"), "first delivery");
+    h::kill(w, p);
+    expect(t, h::intents(w, "mail").len() == 1, "one mail intent");
+    expect(t, h::intents(w, "mailed").len() == 0, "the loop never saw the receipt");
+    fs::remove(w.orca_dir + "/hang")!;
+    h::start(w, "", h::no_extra());
+    expect(t, h::wait_for(w, || h::intents(w, "mailed").len() > 0, 15.0, "mailed after restart"), "mailed after restart");
+    assert_delivered_once(t, w, "please look at the market board");
+    expect(t, h::lines(w, "replays.jsonl").len() == 1, "the resend was a replay");
+    let mailed = h::intents(w, "mailed");
+    expect(t, mailed.len() > 0 && pj::str_at(mailed[0], "message_id") == "msg-1", "the mailed record names msg-1");
+}
+
+/// The old loop held speech in memory for QUIET seconds after marking the
+/// card heard; a kill then lost it.
+fn test_kill_during_quiet_keeps_the_words(t: T, w: h::World) {
+    let p = h::start(w, "", quiet("30"));
+    started(t, w);
+    h::type_card(w.bridge, "c1", "words typed just before a crash");
+    expect(t, h::wait_for(w, || h::intents(w, "heard").len() > 0, 15.0, "heard"), "heard");
+    h::kill(w, p);
+    expect(t, h::lines(w, "delivered.jsonl").len() == 0, "nothing delivered before the crash");
+    h::start(w, "", h::no_extra());
+    expect(t, h::wait_for(w, || h::lines(w, "delivered.jsonl").len() > 0, 45.0, "delivery after restart"), "delivery after restart");
+    assert_delivered_once(t, w, "words typed just before a crash");
+    expect(t, h::intents(w, "heard").len() == 1, "heard once, not again on restart");
+}
+
+fn crash_point_case(t: T, w: h::World, point: str) {
+    let p = h::start(w, point, h::no_extra());
+    started(t, w);
+    h::type_card(w.bridge, "c1", f"crash at {point}");
+    expect(t, h::wait_for(w, || h::exit_code(p) != null, 15.0, f"crash at {point}"), f"the loop exits at {point}");
+    expect(t, h::exit_code(p) == 137, f"{point}: exit code 137, not {h::exit_code(p)}");
+    h::start(w, "", h::no_extra());
+    expect(t, h::wait_for(w, || h::intents(w, "mailed").len() > 0, 15.0, "mailed after restart"), f"{point}: mailed after restart");
+    h::pause(w, 0.5);
+    assert_delivered_once(t, w, f"crash at {point}");
+    expect(t, h::intents(w, "heard").len() == 1, f"{point}: heard once");
+    expect(t, h::intents(w, "mail").len() == 1, f"{point}: one mail intent");
+}
+
+fn test_orca_down_keeps_the_mail_open_and_retries_with_one_key(t: T, w: h::World) {
+    touch(w.orca_dir + "/down");
+    let p = h::start(w, "", h::no_extra());
+    started(t, w);
+    h::type_card(w.bridge, "c1", "sent while orca is down");
+    expect(t, h::wait_for(w, || h::intents(w, "mail-failed").len() >= 2, 15.0, "two failed tries"), "two failed tries");
+    h::kill(w, p);
+    fs::remove(w.orca_dir + "/down")!;
+    h::start(w, "", h::no_extra());
+    expect(t, h::wait_for(w, || h::intents(w, "mailed").len() > 0, 15.0, "mailed"), "mailed");
+    assert_delivered_once(t, w, "sent while orca is down");
+    let keys: {bool} = {:};
+    for r in h::intents(w, "mail-failed") + h::intents(w, "mailed") { keys[pj::str_at(r, "key") ?? ""] = true; }
+    expect(t, keys.len() == 1, "every try carried the same key");
+}
+
+fn test_a_stream_of_edits_is_one_mail_of_the_last_text(t: T, w: h::World) {
+    h::start(w, "", quiet("1.0"));
+    started(t, w);
+    for text in ["hel", "hello fore", "hello foreman, one thing"] {
+        h::type_card(w.bridge, "c1", text);
+        h::pause(w, 0.2);
+    }
+    expect(t, h::wait_for(w, || h::intents(w, "mailed").len() > 0, 15.0, "mailed"), "mailed");
+    h::pause(w, 0.5);
+    assert_delivered_once(t, w, "hello foreman, one thing");
+    expect(t, h::lines(w, "delivered.jsonl").len() == 1, "one mail for the stream");
+}
+
+fn test_same_text_heard_twice_is_two_mails(t: T, w: h::World) {
+    h::start(w, "", h::no_extra());
+    started(t, w);
+    h::type_card(w.bridge, "c1", "yes");
+    expect(t, h::wait_for(w, || h::intents(w, "mailed").len() == 1, 15.0, "first"), "first mail");
+    h::type_card(w.bridge, "c1", "no");
+    expect(t, h::wait_for(w, || h::intents(w, "mailed").len() == 2, 15.0, "second"), "second mail");
+    h::type_card(w.bridge, "c1", "yes");
+    expect(t, h::wait_for(w, || h::intents(w, "mailed").len() == 3, 15.0, "third"), "third mail");
+    expect(t, h::lines(w, "delivered.jsonl").len() == 3, "three deliveries");
+}
+
+fn test_old_content_is_not_mailed(t: T, w: h::World) {
+    h::start(w, "", h::no_extra());
+    started(t, w);
+    expect(t, h::wait_for(w, || h::status_cards(w.bridge).len() > 0, 15.0, "status card"), "a status card");
+    h::pause(w, 0.5);
+    expect(t, h::lines(w, "delivered.jsonl").len() == 0, "the old card is not mailed");
+}
+
+// r[verify durable.key.stable]
+fn test_restarts_keep_one_status_card(t: T, w: h::World) {
+    for _ in 0..3 {
+        let p = h::start(w, "", h::no_extra());
+        expect(t, h::wait_for(w, || h::status_cards(w.bridge).len() > 0, 15.0, "status card"), "a status card");
+        h::pause(w, 0.4);
+        h::kill(w, p);
+    }
+    let n = h::status_cards(w.bridge).len();
+    expect(t, n == 1, f"one status card after three restarts, not {n}");
+}
+
+fn test_a_deleted_status_card_is_replaced_once(t: T, w: h::World) {
+    let p = h::start(w, "", h::no_extra());
+    expect(t, h::wait_for(w, || h::status_cards(w.bridge).len() > 0, 15.0, "status card"), "a status card");
+    let first = h::status_cards(w.bridge)[0];
+    h::delete_card(w.bridge, first);
+    expect(t, h::wait_for(w, || h::status_cards(w.bridge).filter(|c| c != first).len() > 0, 15.0, "replacement"), "a replacement card");
+    h::pause(w, 0.6);
+    h::kill(w, p);
+    h::start(w, "", h::no_extra());
+    h::pause(w, 0.8);
+    let n = h::status_cards(w.bridge).len();
+    expect(t, n == 1, f"one status card, not {n}");
+}
+
+/// The old loop's state.json (cursor, known hashes, status card) and
+/// journal.jsonl. It heard c-lost (hash saved, `change` journaled) and died
+/// before `mailed`: the new loop mails it.
+fn test_takes_over_the_old_loops_files(t: T, w: h::World) {
+    let b = w.bridge;
+    h::type_card(b, "c-done", "mailed by the old loop");
+    h::type_card(b, "c-lost-0123456789", "lost by the old loop");
+    h::type_card(b, "legacy-status", "⟡ loop status: heartbeat 19:00:00");
+    let cards = pj::jobj([
+        pj::kv("old-card", pj::jstr(fc::text_hash(h::OLD_TEXT))),
+        pj::kv("c-done", pj::jstr(fc::text_hash("mailed by the old loop"))),
+        pj::kv("c-lost-0123456789", pj::jstr(fc::text_hash("lost by the old loop"))),
+    ]);
+    fs::write(w.home + "/state.json", pj::dumps(pj::jobj([pj::kv("after", pj::jint(b.n)), pj::kv("last_hb", pj::jint(0)), pj::kv("status_card", pj::jstr("legacy-status")), pj::kv("cards", cards)]), false, true))!;
+    let journal = [
+        pj::jobj([pj::kv("kind", pj::jstr("start"))]),
+        pj::jobj([pj::kv("kind", pj::jstr("change")), pj::kv("card", pj::jstr("c-done"[0..8]))]),
+        pj::jobj([pj::kv("kind", pj::jstr("mailed"))]),
+        pj::jobj([pj::kv("kind", pj::jstr("change")), pj::kv("card", pj::jstr("c-lost-0123456789"[0..8]))]),
+    ];
+    fs::write(w.home + "/journal.jsonl", journal.map(|r| pj::dumps(r, false, true) + "\n").join(""))!;
+    let p = h::start(w, "", h::no_extra());
+    expect(t, h::wait_for(w, || h::intents(w, "mailed").len() > 0, 15.0, "recovered mail"), "the recovered mail");
+    h::pause(w, 0.6);
+    assert_delivered_once(t, w, "lost by the old loop");
+    expect(t, h::lines(w, "delivered.jsonl").len() == 1, "nothing else is mailed");
+    expect(t, h::status_cards(b) == ["legacy-status"], "the old status card is kept");
+    h::kill(w, p);
+    h::start(w, "", h::no_extra());
+    h::pause(w, 0.8);
+    expect(t, h::lines(w, "delivered.jsonl").len() == 1, "migration runs once");
+}
+
+fn test_a_torn_last_line_is_skipped_and_the_next_append_is_clean(t: T, w: h::World) {
+    let path = w.tmp + "/intents.jsonl";
+    fs::write(path, "{\"k\": \"heard\", \"seq\": 1, \"card\": \"c\", \"hash\": \"h\", \"text\": \"x\", \"t\": 0}\n{\"k\": \"mail\", \"seq\": 2, \"ke")!;
+    let log = fc::open_log(path);
+    expect(t, log.records.len() == 1, "one whole record");
+    expect(t, log.torn == 1, "one torn line");
+    fc::append(log, "start", []);
+    let again = fc::open_log(path);
+    expect(t, again.records.map(|r| pj::str_at(r, "k") ?? "") == ["heard", "start"], "the append starts on a clean line");
+    let f = fc::fold(again.records);
+    expect(t, f.pending["c"] != null && pj::str_at(f.pending["c"]!, "text") == "x", "the heard text is still pending");
+}
+
+// § main
+
+fn other_loops() -> int {
+    let out = process::run("pgrep", ["-f", "foreman-loop\\.(py|lina)"]) absolve |_none| { "" };
+    out.split("\n").filter(|l| l.trim() != "").len()
+}
+
+/// The switch-over finds the running loop, installs the bundle, stops the
+/// old loop and starts the new one, which takes over the same files.
+fn test_switchover_replaces_the_running_loop(t: T, w: h::World) {
+    if other_loops() > 0 {
+        print("  skipped: another foreman loop is running on this machine");
+        return;
+    }
+    let p = h::start(w, "", h::no_extra());
+    started(t, w);
+    expect(t, h::wait_for(w, || fs::exists(w.home + "/env.json"), 15.0, "env.json"), "the loop records its identity");
+    let env: {str} = {:};
+    env["FOREMAN_HOME"] = w.home;
+    env["FAKE_ORCA_DIR"] = w.orca_dir;
+    let sw = process::spawn(w.lina, ["run", w.root + "/tools/memex-foreman/switchover.lina"], SpawnOpts::new().env(env).stdout("ignore").stderr("ignore"))!;
+    expect(t, h::wait_for(w, || sw.try_wait() != null, 30.0, "switchover"), "the switch-over finishes");
+    let st = sw.try_wait();
+    expect(t, st != null && (st!.code ?? -1) == 0, "the switch-over succeeds");
+    expect(t, h::exit_code(p) != null, "the old loop stopped");
+    expect(t, h::intents(w, "start").len() == 2, "the new loop wrote its start record");
+    expect(t, fs::exists(w.home + "/app/memex-foreman/foreman-core.lina") && fs::exists(w.home + "/app/lib/uuid5.lina"), "the bundle is installed");
+    h::type_card(w.bridge, "c1", "heard by the new loop");
+    expect(t, h::wait_for(w, || h::intents(w, "mailed").len() > 0, 15.0, "mailed by the new loop"), "the new loop mails");
+    assert_delivered_once(t, w, "heard by the new loop");
+    process::run("pkill", ["-KILL", "-f", w.home + "/app/"]) absolve |_gone| { "" };
+}
+
+struct Case { name: str, run: (T, h::World) -> () }
+
+fn cases() -> [Case] {
+    [
+        Case { name = "kill_mid_mail_then_restart_delivers_once", run = test_kill_mid_mail_then_restart_delivers_once },
+        Case { name = "kill_during_quiet_keeps_the_words", run = test_kill_during_quiet_keeps_the_words },
+        Case { name = "crash_at_after_heard", run = |t, w| crash_point_case(t, w, "after-heard") },
+        Case { name = "crash_at_before_mail", run = |t, w| crash_point_case(t, w, "before-mail") },
+        Case { name = "crash_at_after_mail", run = |t, w| crash_point_case(t, w, "after-mail") },
+        Case { name = "orca_down_keeps_the_mail_open_and_retries_with_one_key", run = test_orca_down_keeps_the_mail_open_and_retries_with_one_key },
+        Case { name = "a_stream_of_edits_is_one_mail_of_the_last_text", run = test_a_stream_of_edits_is_one_mail_of_the_last_text },
+        Case { name = "same_text_heard_twice_is_two_mails", run = test_same_text_heard_twice_is_two_mails },
+        Case { name = "old_content_is_not_mailed", run = test_old_content_is_not_mailed },
+        Case { name = "restarts_keep_one_status_card", run = test_restarts_keep_one_status_card },
+        Case { name = "a_deleted_status_card_is_replaced_once", run = test_a_deleted_status_card_is_replaced_once },
+        Case { name = "takes_over_the_old_loops_files", run = test_takes_over_the_old_loops_files },
+        Case { name = "a_torn_last_line_is_skipped_and_the_next_append_is_clean", run = test_a_torn_last_line_is_skipped_and_the_next_append_is_clean },
+        Case { name = "switchover_replaces_the_running_loop", run = test_switchover_replaces_the_running_loop },
+    ]
+}
+
+fn main() {
+    let args = sys::args();
+    let only = "";
+    for (i, a) in args.enumerate() {
+        if a == "--only" && i + 1 < args.len() { only = args[i + 1]; }
+    }
+    let root = h::repo_root();
+    let lina = h::lina_bin(root);
+    let failed: [str] = [];
+    let ran = 0;
+    for c in cases() {
+        if only != "" && !c.name.contains(only) { continue; }
+        let t = T { name = c.name, fails = [] };
+        print(f"test {c.name}");
+        let w = h::new_world(root, lina);
+        let run = c.run;
+        run(t, w);
+        h::close(w);
+        ran += 1;
+        if t.fails.len() > 0 { failed.push(c.name); }
+    }
+    if failed.len() > 0 {
+        let names = failed.join(", ");
+        print(f"foreman-loop-test: {failed.len()} of {ran} failed: {names}");
+        sys::exit(1);
+    }
+    print(f"foreman-loop-test: {ran} of {ran} passed");
+}
+
+main();

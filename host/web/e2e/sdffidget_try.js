@@ -3,7 +3,7 @@
 // its six figures are stored in the page (blob tokens that resolve, not
 // URLs), and a drag on the corner view turns it (the `let` is rewritten).
 // Desktop screenshots go to SHOTS (default: /tmp). Phone size is the
-// corpus sweep's: corpus_invariants_try.js --names fields/sdf-fidget.
+// corpus sweep's: corpus_invariants_try.lina -- --names fields/sdf-fidget.
 //
 //   LIT_BASE=http://127.0.0.1:5191/ ../../tools/build-lock node e2e/sdffidget_try.js
 //

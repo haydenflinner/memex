@@ -1,0 +1,438 @@
+/// Streaming `data` cards (host/streamtab + StreamGrid): a 1,000,000-row
+/// table opens from a `data-stream gen:1000000` line, the grid keeps only
+/// its scroll window in the DOM, and the question lines are answered over
+/// every row by the Rust table, one row group at a time.
+///   1. The table opens (index pass) in under 200 ms and the badge says
+///      "1,000,000 rows · streaming".
+///   2. The DOM holds fewer than 120 row elements, at the top, at row
+///      500,000, at row 999,990 and at the very end.
+///   3. "go to row" (typed, real keys) lands on rows 500,000 and 999,990
+///      with the exact cells the generator's formulas give.
+///   4. Wheel input scrolls the scaled scroller and the window follows.
+///   5. The question lines answer over all 1,000,000 rows and match the
+///      formulas; a new question typed in the ask box is answered too.
+///   6. The JS heap stays bounded: the card adds a few MB at most and
+///      scrolling adds nothing; the bytes live in wasm memory.
+///   7. Light and dark both draw the badge readably; at phone width the
+///      page does not scroll sideways. No console errors.
+/// r[verify data.stream.card]
+/// r[verify data.stream.grid]
+/// r[verify data.stream.wasm]
+/// r[verify data.stream.pushdown]
+///
+///     tools/lina run host/web/e2e/streaming_data_try.lina
+
+use "drive";
+use "vitekit";
+use "livepage";
+use std::Path;
+use std::fs;
+use std::parse::Value;
+use std::regex;
+use std::sys;
+use std::time;
+
+const N: int = 1000000;
+const CITIES: [str] = ["Oslo", "Lima", "Pune", "Kyiv", "Baku", "Rome", "Cairo", "Quito"];
+const MONTH: [int] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+// the generator's formulas (host/streamtab/src/synth.rs)
+fn city(r: int) -> str { CITIES[(7 * r + r ~/ 1000) mod 8] }
+fn qty(r: int) -> int { (37 * r) mod 1000 }
+fn pad2(n: int) -> str { if n < 10 { f"0{n}" } else { f"{n}" } }
+fn price_cents(r: int) -> int { (7919 * r) mod 100000 }
+fn price(r: int) -> str {
+    let c = price_cents(r);
+    f"{c ~/ 100}.{pad2(c mod 100)}"
+}
+fn day(r: int) -> str {
+    let d = r mod 365;
+    let m = 0;
+    while d >= MONTH[m] {
+        d = d - MONTH[m];
+        m = m + 1;
+    }
+    f"2026-{pad2(m + 1)}-{pad2(d + 1)}"
+}
+fn row(r: int) -> [str] { [f"{r}", city(r), f"{qty(r)}", price(r), day(r)] }
+fn row_json(r: int) -> str { js(Value::Array(row(r).map(|x| vstr(x)))) }
+
+/// js `n.toLocaleString('en-US')` for an integer.
+fn group(n: int) -> str {
+    let s = f"{n.abs()}";
+    let out = "";
+    let i = s.len();
+    while i > 3 {
+        out = "," + s.slice(i - 3, i) + out;
+        i = i - 3;
+    }
+    out = s.slice(0, i) + out;
+    if n < 0 { "-" + out } else { out }
+}
+
+/// js `v.toLocaleString('en-US', { maximumFractionDigits: 4 })`.
+fn fmt_f(v: float) -> str {
+    let scaled = (v * 10000.0).round().to_int();
+    let whole = scaled ~/ 10000;
+    let frac = f"{scaled mod 10000}";
+    while frac.len() < 4 { frac = "0" + frac; }
+    while frac.len() > 0 && frac.ends_with("0") { frac = frac.slice(0, frac.len() - 1); }
+    if frac == "" { group(whole) } else { f"{group(whole)}.{frac}" }
+}
+
+/// The eager answers, straight from the formulas.
+struct Eager {
+    qty_over_500: int,
+    oslo_sum: float,
+    oslo_n: int,
+    by_city_keys: [str],
+    by_city: {str: int},
+    scan999: [[str]],
+    scan999_n: int,
+}
+
+fn eager() -> Eager {
+    let e = Eager { qty_over_500: 0, oslo_sum: 0.0, oslo_n: 0, by_city_keys: [], by_city: {:}, scan999: [], scan999_n: 0 };
+    for r in 0..N {
+        let q = qty(r);
+        if q > 998 {
+            if e.scan999.len() < 5 && e.scan999_n >= 3 { e.scan999.push([f"{r}", f"{q}"]); }
+            e.scan999_n = e.scan999_n + 1;
+        }
+        if q > 500 { e.qty_over_500 = e.qty_over_500 + 1; }
+        let c = city(r);
+        if c == "Oslo" {
+            // parseFloat("D.CC") is the double nearest cents / 100
+            e.oslo_sum = e.oslo_sum + price_cents(r).to_float() / 100.0;
+            e.oslo_n = e.oslo_n + 1;
+        }
+        match e.by_city.get(c) {
+            null => {
+                e.by_city_keys.push(c);
+                e.by_city[c] = q;
+            },
+            v => { e.by_city[c] = v! + q; },
+        }
+    }
+    e
+}
+
+fn heap_mb(d: Drive) -> float! {
+    d.send("HeapProfiler.collectGarbage", {:}) absolve |_| Value::Null;
+    let m = d.send("Performance.getMetrics", {:})?;
+    for x in m.get("metrics").as_array() ?? [] {
+        if x.get("name").str_or("") == "JSHeapUsedSize" { return x.get("value").float_or(0.0) / (1024.0 * 1024.0); }
+    }
+    0.0
+}
+
+/// One real mouse-wheel notch pair (deltaY 400) at the scroller's centre.
+fn wheel(d: Drive, bx: Value) -> ()! @scans {
+    d.send("Input.dispatchMouseEvent", { "type": vstr("mouseWheel"), "x": bx.get("x"), "y": bx.get("y"), "deltaX": vnum(0), "deltaY": vnum(400) })?;
+    d.frames(2)?;
+    return;
+}
+
+fn scheme(d: Drive, value: str) -> ()! {
+    cdp_media_feature(d.cdp, "prefers-color-scheme", value)?;
+    return;
+}
+
+fn desktop(d: Drive) -> ()! {
+    d.send("Emulation.setDeviceMetricsOverride", { "width": vnum(1280), "height": vnum(900), "deviceScaleFactor": vnum(1), "mobile": Value::Bool(false) })?;
+    return;
+}
+
+/// The grid under test and its helpers.
+struct Grid { d: Drive, card: str, sel: str }
+
+impl Grid {
+    fn dom_rows(self) -> int! @scans { self.d.eval_int(f"document.querySelectorAll('{self.sel} tr.sgrow').length") }
+    fn all_tr(self) -> int! { self.d.eval_int(f"document.querySelectorAll('{self.sel} tr').length") }
+    fn row_cells(self, r: int) -> Value! @scans {
+        self.d.eval_js(f"[...(document.querySelector('{self.sel} tr.sgrow[data-row=\"{r}\"]')?.cells ?? [])].slice(1).map((c) => c.innerText)")
+    }
+    fn first_row(self) -> int! @scans {
+        self.d.eval_int(f"Number(document.querySelector('{self.sel} tr.sgrow').dataset.row)")
+    }
+
+    /// "go to row", typed with real keys; returns the ms from Enter to the
+    /// row drawn.
+    fn go_to(self, r: int) -> int! @scans {
+        self.d.click(f"{self.sel} .sggoin")?;
+        self.d.eval_js(f"(() => \{ const i = document.querySelector('{self.sel} .sggoin'); i.select(); return 1; \})()")?;
+        self.d.type_keys(f"{r}", 60)?;
+        let t = time::now_ms();
+        self.d.press("Enter")?;
+        self.d.wait_for(f"!!document.querySelector('{self.sel} tr.sgrow.sgsel[data-row=\"{r}\"]')", 5000, f"row {r} drawn")?;
+        time::now_ms() - t
+    }
+
+    fn ask_answer(self, q: str) -> str! {
+        let inner = js_str(js_str(q));
+        let attr = inner.slice(1, inner.len() - 1);
+        string(self.d.eval_js(f"document.querySelector('{self.sel} .sgask[data-ask={attr}] .sga')?.innerText ?? ''")?)
+    }
+
+    fn shot(self, dir: str, name: str) -> ()! {
+        let r = self.d.eval_js(f"(() => \{ const b = document.querySelector('{self.sel}').getBoundingClientRect(); return \{ x: b.x, y: b.y, width: b.width, height: b.height \}; \})()")?;
+        let clip = cdp_obj();
+        for k in ["x", "y", "width", "height"] { clip[k] = r.get(k); }
+        clip["scale"] = vnum(1);
+        let png = self.d.send("Page.captureScreenshot", { "format": vstr("png"), "clip": Value::Object(clip) })?;
+        fs::write_base64(f"{dir}{name}.png", png.get("data").str_or(""))?;
+        return;
+    }
+
+    fn contrast(self) -> Value! {
+        self.d.eval_js(f"(() => \{
+            const b = document.querySelector('{self.sel} .sgbadge');
+            const c = getComputedStyle(b).color;
+            const td = getComputedStyle(document.querySelector('{self.sel} tr.sgrow td:nth-child(2)')).color;
+            return \{ badge: c, cell: td \};
+        \})()")
+    }
+}
+
+fn run(d: Drive, t: Checks, e: Eager, base: str, shots: str, results: {Value}) -> ()! {
+    d.send("Performance.enable", {:}) absolve |_| Value::Null;
+    desktop(d)?;
+    d.boot(base, false, 240000)?;
+    d.open_page("zz-streaming-data", 30000)?;
+    scheme(d, "light")?;
+    d.eval_js("__lit.theme = 'light'; 1")?;
+
+    let heap0 = heap_mb(d)?;
+    let text = f"sales\ndata-stream gen:{N}\n\ncount where qty > 500\nsum(qty) by city";
+    let t0 = time::now_ms();
+    let id = string(d.eval_js(f"(() => \{
+        const id = __lit.addCard(120, 160, 620, 'data', {js_str(text)});
+        __lit.centerOn(430, 420);
+        return id;
+    \})()")?);
+    let card = f"[data-card-id=\"{id}\"]";
+    let g = Grid { d, card, sel: f"{card} .streamgrid" };
+    let grid = g.sel;
+    d.wait_for(f"document.querySelector('{grid} .sgbadge')?.dataset.rows === '{N}'", 30000, "streaming table open")?;
+    let wall_ms = time::now_ms() - t0;
+
+    // 1: open time and badge
+    let info = d.eval_js(f"(() => \{
+        const b = document.querySelector('{grid} .sgbadge');
+        return \{ badge: b.innerText, openMs: Number(b.dataset.openMs), loadMs: Number(b.dataset.loadMs), detail: document.querySelector('{grid} .sgdetail').innerText \};
+    \})()")?;
+    let open = cdp_obj();
+    for k in ["badge", "openMs", "loadMs", "detail"] { open[k] = info.get(k); }
+    open["wallMs"] = vnum(wall_ms);
+    results["open"] = Value::Object(open);
+    print(f"  open: index {fixed(num(info, "openMs"), 1)} ms, generate {fixed(num(info, "loadMs"), 1)} ms, card to first rows {wall_ms} ms — {txt(info, "detail")}");
+    t.expect("badge says 1,000,000 rows · streaming", txt(info, "badge") == "1,000,000 rows · streaming", txt(info, "badge"));
+    t.expect("index pass opens in under 200 ms", num(info, "openMs") < 200.0, f"{jn(info.get("openMs"))} ms");
+
+    // 2: the window at the top
+    let n0 = g.dom_rows()?;
+    t.expect("top: fewer than 120 row elements", n0 > 0 && n0 < 120, f"{n0}");
+    t.expect("top: row 0 has the generator cells", js(g.row_cells(0)?) == row_json(0), js(g.row_cells(0)?));
+    let dom_rows = cdp_obj();
+    dom_rows["top"] = vnum(n0);
+
+    // 3: go to row (typed with real keys)
+    for r in [500000, 999990] {
+        let ms = g.go_to(r)?;
+        let cells = g.row_cells(r)?;
+        t.expect(f"row {group(r)}: exact cells", js(cells) == row_json(r), f"{js(cells)} vs {row_json(r)}");
+        let next = g.row_cells(r + 5)?;
+        t.expect(f"row {group(r + 5)}: exact cells", js(next) == row_json(r + 5), js(next));
+        let n = g.dom_rows()?;
+        t.expect(f"row {group(r)}: fewer than 120 row elements", n > 0 && n < 120, f"{n}");
+        let top = d.eval_float(f"(() => \{
+            const s = document.querySelector('{grid} .sgscroll').getBoundingClientRect();
+            const t = document.querySelector('{grid} tr.sgrow[data-row=\"{r}\"]').getBoundingClientRect();
+            return t.top - s.top;
+        \})()")?;
+        let lay = d.eval_js(f"(() => \{
+            const sc = document.querySelector('{grid} .sgscroll');
+            const tr = document.querySelector('{grid} tr.sgrow[data-row=\"{r}\"]');
+            const spc = document.querySelector('{grid} tr.sgspc');
+            const first = document.querySelector('{grid} tr.sgrow');
+            return \{ scrollTop: sc.scrollTop, scrollHeight: sc.scrollHeight, client: sc.clientHeight, rowTop: tr.offsetTop, rowH: tr.getBoundingClientRect().height,
+                spacer: spc?.getBoundingClientRect().height, spacerStyle: spc?.cells[0].style.height, firstRow: first.dataset.row, head: document.querySelector('{grid} thead tr').getBoundingClientRect().height \};
+        \})()")?;
+        // a jump puts the row first under the header; the last screenful
+        // cannot scroll that far, so there it is just in view. The card is
+        // drawn under the canvas zoom, so compare in its own scale: the
+        // header's and the row's drawn heights, and the scroller's.
+        let view_px = d.eval_float(f"document.querySelector('{grid} .sgscroll').getBoundingClientRect().height")?;
+        let last_screen = r.to_float() > N.to_float() - ((num(lay, "client") - 26.0) / 24.0).floor();
+        let head = num(lay, "head");
+        t.expect(
+            f"row {group(r)} {if last_screen { "is in view" } else { "sits first under the header" }}",
+            if last_screen { top >= head - 0.5 && top + num(lay, "rowH") <= view_px + 0.5 } else { abs_f(top - head) < 0.5 },
+            f"{jnum(top)}px, header {jnum(head)}px, view {jnum(view_px)}px",
+        );
+        if !last_screen {
+            t.expect(f"row {group(r)}: offsetTop is scrollTop + 26 exactly", num(lay, "rowTop") == num(lay, "scrollTop") + 26.0, js(lay));
+        }
+        dom_rows[f"{r}"] = vnum(n);
+        results[f"goto{r}Ms"] = vnum(ms);
+    }
+
+    // 4: wheel input (real CDP mouse wheel) moves the scaled scroller
+    let bx = d.eval_js(f"(() => \{ const r = document.querySelector('{grid} .sgscroll').getBoundingClientRect(); return \{ x: r.x + r.width / 2, y: r.y + r.height / 2 \}; \})()")?;
+    g.go_to(250000)?;
+    let before = g.first_row()?;
+    for _ in 0..6 {
+        wheel(d, bx)?;
+    }
+    let t_wheel = time::now_ms();
+    while time::now_ms() - t_wheel < 3000 {
+        if (g.first_row() absolve |_| before) > before { break; }
+        d.sleep(50);
+    }
+    let after = g.first_row()?;
+    t.expect("wheel scrolls the window forward", after > before, f"{before} → {after}");
+    let wr = d.eval_js(f"(() => \{ const tr = document.querySelector('{grid} tr.sgrow:nth-child(4)'); return [Number(tr.dataset.row), [...tr.cells].slice(1).map((c) => c.innerText)]; \})()")?;
+    let wr_a = wr.as_array() ?? [Value::Null, Value::Null];
+    t.expect("after the wheel, drawn cells match their row", js(wr_a[1]) == row_json((wr_a[0].as_float() ?? -1.0).to_int()), js(wr));
+
+    // the very end: the scroller reaches the last row
+    d.eval_js(f"(() => \{ const s = document.querySelector('{grid} .sgscroll'); s.scrollTop = s.scrollHeight; return 1; \})()")?;
+    d.wait_for(f"!!document.querySelector('{grid} tr.sgrow[data-row=\"{N - 1}\"]')", 5000, "last row drawn")?;
+    t.expect("scroll to the end draws row 999,999", js(g.row_cells(N - 1)?) == row_json(N - 1), "");
+    let n_end = g.dom_rows()?;
+    t.expect("end: fewer than 120 row elements", n_end > 0 && n_end < 120, f"{n_end}");
+    dom_rows["end"] = vnum(n_end);
+    results["domRows"] = Value::Object(dom_rows);
+    results["allTr"] = vnum(g.all_tr()?);
+
+    // 5: question lines over every row
+    d.wait_for(f"!!document.querySelector('{grid} .sgask .sga')", 10000, "answers drawn")?;
+    let a1 = g.ask_answer("count where qty > 500")?;
+    t.expect("count where qty > 500 matches the formulas", a1 == f"= {group(e.qty_over_500)}", f"{a1} vs = {group(e.qty_over_500)}");
+    let groups = d.eval_js(f"[...document.querySelectorAll('{grid} .sgask[data-ask=\"sum(qty) by city\"] .sggroup tbody tr')].map((tr) => [...tr.cells].map((c) => c.innerText))")?;
+    let want_groups = js(Value::Array(e.by_city_keys.map(|k| Value::Array([vstr(k), vstr(group(e.by_city.get(k) ?? 0))]))));
+    t.expect("sum(qty) by city matches the formulas", js(groups) == want_groups, f"{js(groups)} vs {want_groups}");
+    // a new question, typed
+    let q3 = "mean(price) where city == Oslo";
+    // The answers make the card taller than the window (the group table has
+    // a row per city), so pan down until the ask box is in view, as a
+    // person would. The card is 620 px wide on the page, which gives the zoom.
+    d.eval_js(f"(() => \{
+        const i = document.querySelector('{grid} .sgaskin').getBoundingClientRect();
+        const zoom = document.querySelector('{card}').getBoundingClientRect().width / 620;
+        const over = i.bottom + 40 - innerHeight;
+        if (over > 0) __lit.centerOn(430, 420 + over / zoom);
+        return 1;
+    \})()")?;
+    d.frames(2)?;
+    let click_err = "";
+    d.click(f"{grid} .sgaskin") absolve |ce| { click_err = f"{ce}"; };
+    if click_err != "" {
+        // say where the box is: off the window, or under something
+        let at = string(d.eval_js(f"JSON.stringify((() => \{ const r = (el) => \{ const b = el?.getBoundingClientRect(); return b && [Math.round(b.left), Math.round(b.top), Math.round(b.width), Math.round(b.height)]; \}; const i = document.querySelector('{grid} .sgaskin'); return \{ input: r(i), card: r(i?.closest('.card')), view: [innerWidth, innerHeight] \}; \})())") absolve |_| vstr("?"));
+        raise t"{click_err}; {at}";
+    }
+    d.type_keys(q3, 80)?;
+    let tq = time::now_ms();
+    d.press("Enter")?;
+    d.wait_for(f"!!document.querySelector('{grid} .sgask[data-ask=\"{q3}\"] .sga')", 15000, "typed question answered")?;
+    let a3 = g.ask_answer(q3)?;
+    let meta3 = d.eval_js(f"document.querySelector('{grid} .sgask[data-ask=\"{q3}\"] .sgmeta')?.innerText ?? ''")?;
+    let mean = fmt_f(e.oslo_sum / e.oslo_n.to_float());
+    t.expect("typed mean(price) where city == Oslo matches", a3 == f"= {mean}", f"{a3} vs = {mean}");
+    t.expect("the typed question landed in the card text", string(d.eval_js(f"__lit.cards.find((c) => c.id === {js_str(id)}).text")?).contains(q3), "");
+    let typed = cdp_obj();
+    typed["answer"] = vstr(a3);
+    typed["meta"] = meta3;
+    typed["ms"] = vnum(time::now_ms() - tq);
+    results["typedAsk"] = Value::Object(typed);
+    results["askMeta"] = d.eval_js(f"[...document.querySelectorAll('{grid} .sgask')].map((a) => a.dataset.ask + ' → ' + (a.querySelector('.sgmeta')?.innerText ?? ''))")?;
+
+    // the relation scan (streamScan): filter + projection in Rust, one page out
+    let sc = d.eval_js(f"__lit.mod('streamtab').then((m) => m.streamScan('gen:{N}', 'id, qty', 'qty > 998', 3, 5))")?;
+    let want_scan = js(Value::Array(e.scan999.map(|p| Value::Array(p.map(|x| vstr(x))))));
+    t.expect("streamScan pages the matching rows", sc != Value::Null && num(sc, "matched") == e.scan999_n.to_float() && js(sc.get("rows")) == want_scan, cut(js(sc), 300));
+
+    // 6: heap
+    let heap1 = heap_mb(d)?;
+    for r in [123456, 777777, 31415, 999000, 0] { g.go_to(r)?; }
+    let heap2 = heap_mb(d)?;
+    let hm = cdp_obj();
+    hm["before"] = Value::Number((heap0 * 10.0).round() / 10.0);
+    hm["afterOpen"] = Value::Number((heap1 * 10.0).round() / 10.0);
+    hm["afterScrolls"] = Value::Number((heap2 * 10.0).round() / 10.0);
+    results["heapMB"] = Value::Object(hm);
+    let wasm = d.eval_js("__lit.wasmHeaps?.().then((h) => h.literate).catch(() => null)")?;
+    results["wasmMB"] = wasm;
+    print(f"  heap: {fixed(heap0, 1)} MB → {fixed(heap1, 1)} MB (card + answers) → {fixed(heap2, 1)} MB (after 5 jumps); wasm memory {jn(wasm)} MB");
+    t.expect("the card adds under 16 MB of JS heap for 1,000,000 rows", heap1 - heap0 < 16.0, f"{fixed(heap1 - heap0, 1)} MB");
+    t.expect("scrolling adds under 4 MB of JS heap", heap2 - heap1 < 4.0, f"{fixed(heap2 - heap1, 1)} MB");
+
+    // 7: light, dark, phone width
+    g.shot(shots, "streaming-light")?;
+    let light = g.contrast()?;
+    scheme(d, "dark")?;
+    d.eval_js("__lit.theme = 'dark'; 1")?;
+    d.frames(3)?;
+    g.shot(shots, "streaming-dark")?;
+    let dark = g.contrast()?;
+    t.expect("dark mode recolors the cells", txt(light, "cell") != txt(dark, "cell"), f"{txt(light, "cell")} vs {txt(dark, "cell")}");
+    let colors = cdp_obj();
+    colors["light"] = light;
+    colors["dark"] = dark;
+    results["colors"] = Value::Object(colors);
+    d.send("Emulation.setDeviceMetricsOverride", { "width": vnum(390), "height": vnum(844), "deviceScaleFactor": vnum(2), "mobile": Value::Bool(true) })?;
+    d.frames(4)?;
+    let over = d.eval_float("document.documentElement.scrollWidth - document.documentElement.clientWidth")?;
+    let grid_over = d.eval_float(f"(() => \{ const g = document.querySelector('{grid}'); return g ? g.scrollWidth - g.clientWidth : 0; \})()")?;
+    t.expect("phone width: the page does not scroll sideways", over <= 0.0, f"{jnum(over)}px");
+    t.expect("phone width: the grid box does not overflow (its table scrolls inside)", grid_over <= 0.0, f"{jnum(grid_over)}px");
+    let po = cdp_obj();
+    po["page"] = Value::Number(over);
+    po["grid"] = Value::Number(grid_over);
+    results["phoneOverflowPx"] = Value::Object(po);
+    desktop(d)?;
+
+    // the two environment probes other suites skip too: the opt-in
+    // ink-reader on 127.0.0.1:7347 and the diff server's health route
+    let all = d.cdp.console_errors;
+    let errs = all.filter(|x| !(regex::is_match("127\\.0\\.0\\.1:7347/health|/__diff/health", x) absolve |_| false));
+    let ce = cdp_obj();
+    ce["real"] = vnum(errs.len());
+    ce["probes"] = vnum(all.len() - errs.len());
+    results["consoleErrors"] = Value::Object(ce);
+    t.expect("no console errors", errs.len() == 0, errs.slice(0, errs.len().min(5)).join(" | "));
+    print("RESULTS " + js(Value::Object(results)));
+    return;
+}
+
+/// A JSON number as JavaScript prints it.
+fn jnum(x: float) -> str { js(Value::Number(x)) }
+fn jn(v: Value) -> str { string(v) }
+
+fn main() {
+    let shots = sys::env("LIT_SHOTS_DIR") ?? ((Path::here() / ".." / ".devnet" / "streaming-data").to_string() + "/");
+    fs::make_dir(shots) absolve |_there| {};
+    let e = eager();
+    let vite = suite_vite(0, {:}) absolve |err| {
+        print(f"streaming_data: vite: {err}");
+        sys::exit(1);
+    };
+    let d = Drive::launch(DriveOpts::default()) absolve |err| {
+        print(f"streaming_data: browser: {err}");
+        vite.stop();
+        sys::exit(1);
+    };
+    let t = Checks::new();
+    let results = cdp_obj();
+    run(d, t, e, vite.base, shots, results) absolve |err| {
+        print(f"  FAIL threw: {err}");
+        t.ok = false;
+    };
+    d.close();
+    vite.stop();
+    print(if t.ok { "streaming_data: ok" } else { "streaming_data: FAIL" });
+    sys::exit(if t.ok { 0 } else { 1 });
+}
+
+main();

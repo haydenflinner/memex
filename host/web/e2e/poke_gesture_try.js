@@ -194,7 +194,7 @@ try {
     }
 
     // `/__diff/health` 502s when the e2e's vite proxies for a diffuser
-    // that isn't running here — same filter as corpus_open_try.js.
+    // that isn't running here — same filter as corpus_open_try.lina.
     const errs = d.consoleErrors.filter((e) => !/favicon|127\.0\.0\.1:7347|__diff\/health|\/src\/bundle\.ts/i.test(e));
     check('no console errors', !errs.length, errs.slice(0, 2).join(' | '));
 } finally {

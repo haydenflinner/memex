@@ -1,0 +1,337 @@
+/// Zero lost keystrokes. Rapid edits to code and prose cards, card
+/// adds, deletes and moves, a drawing stroke and a layer, each followed
+/// at once (no settle, no wait for the 400 ms save debounce) by a
+/// reload, a tab close, or a renderer crash. After each, the page must
+/// come back with every keystroke, every card, the title, and a Loro
+/// doc that loads.
+///
+/// Then two tabs in one Chrome profile (shared IndexedDB and
+/// localStorage): tab 1 renames one page while tab 2 types into another,
+/// and both tabs type into the same page; neither tab may clobber the
+/// other's page list, title or edits, before or after a reload.
+///
+///     tools/lina run host/web/e2e/durability_reload_crash_recovery.lina
+///
+/// Where the JavaScript suite ran two tabs' input at once (Promise.all),
+/// this one interleaves them key by key on one thread: tab 1 presses a
+/// key, tab 2 inserts a character, and so on.
+///
+/// r[verify app.pages.title-durable]
+/// r[verify store.save.commit-now]
+
+use "drive";
+use "vitekit";
+use "durability_kit";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::sys;
+use std::time;
+
+fn js(v: Value) -> str { parse::to_json(v) absolve |_| "?" }
+fn jss(xs: [str]) -> str { js(Value::Array(xs.map(|x| vstr(x)))) }
+
+/// A fresh page `slug` in edit mode with no cards.
+fn fresh_page(tab: Drive, slug: str) -> ()! {
+    tab.eval_js(f"__lit.openPage({js_str(slug)})")?;
+    tab.wait_for(f"__lit.doc?.name() === {js_str(slug)}", 30000, f"page {slug}")?;
+    tab.eval_js("(() => { __lit.mode = 'edit'; for (const c of __lit.doc.cards()) __lit.doc.deleteCard(c.id); __lit.doc.dirty(); __lit.syncCards(); })()")?;
+    tab.wait_for_idle(15000)?;
+    return;
+}
+
+/// Add a card through the doc (the API the app's own tools call).
+fn add_card(tab: Drive, x: int, y: int, kind: str, text: str) -> str! @scans {
+    tab.eval_str(f"(() => \{ const id = __lit.doc.addCard({x}, {y}, 420, {js_str(kind)}, {js_str(text)}); __lit.doc.dirty(); __lit.syncCards(); return id; \})()")
+}
+
+/// Focus card `id`'s editor with the caret at the end, ready to type.
+fn type_prep(tab: Drive, id: str) -> ()! {
+    // a prose card mounts its editor when pressed; a code card has one
+    if !tab.truthy(f"!!__lit.cmView({js_str(id)})")? {
+        tab.click_query(f"document.querySelector('.card[data-card-id={js_str(id)}]')")?;
+    }
+    tab.wait_for(f"!!__lit.cmView({js_str(id)})", 15000, f"editor of {id}")?;
+    // the editor may still place its own caret as it mounts: settle
+    // the caret at the end, and hold it there for a few frames
+    let at_end = f"(() => \{ const v = __lit.cmView({js_str(id)}); if (!v) return false; if (!v.hasFocus) v.focus(); if (v.state.selection.main.head !== v.state.doc.length) \{ v.dispatch(\{ selection: \{ anchor: v.state.doc.length \} \}); return false; \} return true; \})()";
+    tab.wait_for(at_end, 10000, f"caret at the end of {id}")?;
+    tab.frames(3)?;
+    tab.wait_for(at_end, 10000, f"caret still at the end of {id}")?;
+    return;
+}
+
+fn insert(tab: Drive, text: str) -> ()! @scans {
+    tab.send("Input.insertText", { "text": vstr(text) })?;
+    return;
+}
+
+/// Focus card `id`'s editor with the caret at the end, then type `text`
+/// with real key input, `chunk` characters per insert (fast typing).
+fn type_into(tab: Drive, id: str, text: str, chunk: int) -> ()! {
+    type_prep(tab, id)?;
+    let i = 0;
+    while i < text.len() {
+        insert(tab, text.slice(i, (i + chunk).min(text.len())))?;
+        i += chunk;
+    }
+    return;
+}
+
+fn card_text(tab: Drive, id: str) -> Value! @scans {
+    tab.eval_js(f"__lit.doc.cards().find((c) => c.id === {js_str(id)})?.text ?? null")
+}
+
+fn card_ids(tab: Drive) -> Value! { tab.eval_js("__lit.doc.cards().map((c) => c.id).sort()") }
+
+/// Reload with nothing settled: the reload is sent right after the edit.
+fn hard_reload(tab: Drive) -> ()! {
+    tab.eval_js("window.__preReload = 1")?;
+    tab.send("Page.reload", cdp_obj())?;
+    rebooted(tab, 120000)?;
+    return;
+}
+
+/// The doc loads from storage and re-exports cleanly (not corrupted).
+fn doc_sound(tab: Drive) -> Value! {
+    tab.eval_js("(() => { try { const b = __lit.doc.page.save(); return b.byteLength > 0 && Array.isArray(__lit.doc.cards()); } catch (e) { return 'corrupt: ' + e.message; } })()")
+}
+
+/// js `String(v)`.
+fn string_of(v: Value) -> str {
+    match v {
+        Value::String(s) => s,
+        Value::Null => "null",
+        _ => js(v),
+    }
+}
+
+fn page_names(tab: Drive) -> Value! @scans { tab.eval_js("__lit.pages.map((p) => p.name ?? p)") }
+
+fn has_name(list: Value, slug: str) -> bool { (list.as_array() ?? []).any(|x| x == Value::String(slug)) }
+
+/// The suite's open tabs: `d` is the one in use; `extra` are the tabs
+/// opened since, closed at the end.
+struct Tabs { d: Drive, extra: [Drive] }
+
+fn run(t: Checker, tabs: Tabs, base: str) -> ()! {
+    let d = tabs.d;
+    d.boot(f"{base}?nomint", false, 240000)?;
+
+    // ── 1. a code card, typed fast, reloaded at once ───────────────
+    fresh_page(d, "rc-code")?;
+    let code = add_card(d, 80, 80, "code", "")?;
+    let code_text = "fn total(xs: [int]) -> int {\n    xs.sum()\n}\ncheck total([1, 2, 3]) == 6\n";
+    type_into(d, code, code_text, 3)?;
+    hard_reload(d)?;
+    d.open_page("rc-code", 30000)?;
+    t.check("code: every keystroke survives a reload sent right after typing", card_text(d, code)? == Value::String(code_text), js(card_text(d, code)?));
+    t.check("code: the doc loads sound", doc_sound(d)? == Value::Bool(true), string_of(doc_sound(d)?));
+
+    // ── 2. a prose card, typed fast, reloaded at once ──────────────
+    fresh_page(d, "rc-prose")?;
+    let prose = add_card(d, 80, 80, "prose", "= Notes\n")?;
+    let prose_text = "Buy milk, eggs and *bread*.\nCall the plumber before 5.\n";
+    type_into(d, prose, prose_text, 1)?;
+    // what the editor shows the instant before the reload is the truth
+    let shown_prose = d.eval_js(f"__lit.cmView({js_str(prose)})?.state.doc.toString()")?;
+    t.check("prose: the editor shows every keystroke", (shown_prose.as_str() ?? "").starts_with("= Notes\n" + prose_text.slice(0, prose_text.len() - 1)), js(shown_prose));
+    hard_reload(d)?;
+    d.open_page("rc-prose", 30000)?;
+    t.check("prose: every keystroke survives a reload sent right after typing", card_text(d, prose)? == shown_prose,
+        f"{js(card_text(d, prose)?)} vs shown {js(shown_prose)}");
+
+    // ── 3. card adds, a delete and a move, reloaded at once ────────
+    fresh_page(d, "rc-cards")?;
+    let ids: [str] = [];
+    for i in 0..6 {
+        ids.push(add_card(d, 80 + (i mod 3) * 460, 80 + (i ~/ 3) * 300, if i mod 2 == 1 { "prose" } else { "code" }, f"// card {i}\n")?);
+    }
+    d.eval_js(f"(() => \{ __lit.doc.deleteCard({js_str(ids[1])}); __lit.doc.deleteCard({js_str(ids[4])}); __lit.doc.setCardRect({js_str(ids[5])}, 1400, 900, 420, 200); __lit.doc.dirty(); __lit.syncCards(); \})()")?;
+    let want = d.eval_js(f"{jss([ids[0], ids[2], ids[3], ids[5]])}.sort()")?;
+    hard_reload(d)?;
+    d.open_page("rc-cards", 30000)?;
+    t.check("cards: adds and deletes survive a reload sent at once", js(card_ids(d)?) == js(want), f"{js(card_ids(d)?)} want {js(want)}");
+    let moved = d.eval_js(f"(() => \{ const c = __lit.doc.cards().find((c) => c.id === {js_str(ids[5])}); return c ? [c.x, c.y] : null; \})()")?;
+    t.check("cards: the move survives", js(moved) == "[1400,900]", js(moved));
+    let texts = d.eval_js("__lit.doc.cards().map((c) => c.text).sort()")?;
+    t.check("cards: no duplicate or missing card text", js(texts) == jss(["// card 0\n", "// card 2\n", "// card 3\n", "// card 5\n"]), js(texts));
+
+    // ── 4. a drawing stroke and a named layer, reloaded at once ────
+    fresh_page(d, "rc-ink")?;
+    d.eval_js("__lit.doc.addLayer('rc-layer', 'Sketch layer'); __lit.doc.dirty()")?;
+    d.eval_js("(() => { __lit.tool = 'draw'; __lit.pen?.reset?.(); })()")?;
+    let at = d.eval_js("(() => { const r = document.querySelector('.canvas-wrap canvas').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()")?;
+    let ax = (at.as_array() ?? []).map(|x| x.as_float() ?? 0.0);
+    let strokes0 = d.eval_int("__lit.doc.strokes().length")?;
+    let pts: [[float]] = [];
+    for i in 0..10 { pts.push([ax[0] - 80.0 + i.to_float() * 16.0, ax[1] + i.to_float().sin() * 12.0]); }
+    d.stroke(pts, 8)?;
+    d.wait_for(f"__lit.doc.strokes().length > {strokes0}", 10000, "stroke landed in the doc")?;
+    let strokes1 = d.eval_int("__lit.doc.strokes().length")?;
+    hard_reload(d)?;
+    d.open_page("rc-ink", 30000)?;
+    let ink = d.eval_js("({ strokes: __lit.doc.strokes().length, layers: __lit.doc.layers().map((l) => l.id) })")?;
+    t.check("ink: the stroke survives a reload sent at once", ink.get("strokes").int_or(-1) == strokes1, js(ink));
+    t.check("ink: the new layer survives", has_name(ink.get("layers"), "rc-layer"), js(ink));
+
+    // ── 5. type, close the tab at once, open a new tab ─────────────
+    fresh_page(d, "rc-close")?;
+    let cl = add_card(d, 80, 80, "code", "")?;
+    let close_text = "let answer = 42\n";
+    type_into(d, cl, close_text, 2)?;
+    let t2 = open_tab(d, "about:blank")?;
+    close_tab(d);
+    d = t2;
+    tabs.d = t2;
+    tabs.extra.push(t2);
+    d.boot(f"{base}?nomint", false, 240000)?;
+    d.open_page("rc-close", 30000)?;
+    t.check("close: every keystroke survives a tab closed right after typing", card_text(d, cl)? == Value::String(close_text), js(card_text(d, cl)?));
+
+    // ── 6. renderer crash: what was saved stays, the doc loads ─────
+    fresh_page(d, "rc-crash")?;
+    let cr = add_card(d, 80, 80, "code", "")?;
+    type_into(d, cr, "let saved = 1\n", 3)?;
+    d.wait_for_idle(15000)?;
+    d.eval_js("__lit.doc.flush()")?;
+    d.wait_for_idle(15000)?;
+    d.send_timeout("Page.crash", cdp_obj(), 5000) absolve |_crashed| Value::Null;
+    time::sleep_ms(500);
+    let t3 = open_tab(d, "about:blank")?;
+    tabs.extra.push(t3);
+    close_tab(d);
+    d = t3;
+    tabs.d = t3;
+    d.boot(f"{base}?nomint", false, 240000)?;
+    d.open_page("rc-crash", 30000)?;
+    t.check("crash: a saved edit survives a renderer crash", card_text(d, cr)? == Value::String("let saved = 1\n"), js(card_text(d, cr)?));
+    t.check("crash: the doc loads sound after a crash", doc_sound(d)? == Value::Bool(true), string_of(doc_sound(d)?));
+    let pages = page_names(d)?;
+    for slug in ["rc-code", "rc-prose", "rc-cards", "rc-ink", "rc-close", "rc-crash"] {
+        t.check(f"crash: the page list still has {slug}", has_name(pages, slug), js(pages));
+    }
+
+    // ── 7. two tabs, one profile: rename here, type there ──────────
+    fresh_page(d, "mt-one")?;
+    fresh_page(d, "mt-two")?;
+    let b = open_tab(d, "about:blank")?;
+    tabs.extra.push(b);
+    b.boot(f"{base}?nomint", false, 240000)?;
+    b.open_page("mt-two", 30000)?;
+    d.open_page("mt-one", 30000)?;
+    let two = add_card(b, 80, 80, "code", "")?;
+    // tab 1 renames mt-one through the header field while tab 2 types
+    d.wait_for_el_vis(".db-title", 10000)?;
+    d.click(".db-title")?;
+    d.press("End")?;
+    for _ in 0..10 { d.press("Backspace")?; }
+    type_prep(b, two)?;
+    let a_text = "Alpha Doc";
+    let b_text = "tab two was here";
+    let n = a_text.len().max(b_text.len());
+    for i in 0..n {
+        if i < a_text.len() { d.type_keys(a_text.slice(i, i + 1), 60)?; }
+        if i < b_text.len() { insert(b, b_text.slice(i, i + 1))?; }
+    }
+    d.press("Enter")?;
+    d.wait_for_idle(15000)?;
+    b.wait_for_idle(15000)?;
+    time::sleep_ms(600); // the shelf's carry write and the tab bus settle
+    // both reloads go out before either is waited on
+    d.eval_js("window.__preReload = 1")?;
+    b.eval_js("window.__preReload = 1")?;
+    d.send("Page.reload", cdp_obj())?;
+    b.send("Page.reload", cdp_obj())?;
+    rebooted(d, 120000)?;
+    rebooted(b, 120000)?;
+    for pair in [("tab 1", d), ("tab 2", b)] {
+        let (name, tab) = pair;
+        tab.open_page("mt-one", 30000)?;
+        let tt = tab.eval_js("({ meta: __lit.doc.page.metaGet('title') ?? '', field: document.querySelector('.db-title')?.value })")?;
+        t.check(f"multi-tab: {name} sees mt-one titled \"Alpha Doc\"", tt.get("meta") == vstr("Alpha Doc") && tt.get("field") == vstr("Alpha Doc"), js(tt));
+        tab.open_page("mt-two", 30000)?;
+        let txt = card_text(tab, two)?;
+        t.check(f"multi-tab: {name} has tab 2's typing on mt-two", txt == vstr("tab two was here"), js(txt));
+        let list = page_names(tab)?;
+        t.check(f"multi-tab: {name}'s page list keeps every page", ["rc-code", "rc-close", "mt-one", "mt-two"].all(|s| has_name(list, s)), js(list));
+    }
+
+    // ── 8. two tabs, one page, both typing ─────────────────────────
+    fresh_page(d, "mt-same")?;
+    let left = add_card(d, 80, 80, "code", "")?;
+    let right = add_card(d, 560, 80, "code", "")?;
+    d.wait_for_idle(15000)?;
+    b.open_page("mt-same", 30000)?;
+    let ids2 = [d.eval_js("__lit.doc.id")?, b.eval_js("__lit.doc.id")?];
+    t.check("same page: tab 2 opens the page tab 1 made (one doc, not a second page of that name)", ids2[0] == ids2[1], js(Value::Array(ids2)));
+    b.wait_for("__lit.doc.cards().length === 2", 15000, "tab 2 sees both cards")?;
+    type_prep(d, left)?;
+    type_prep(b, right)?;
+    let l_text = "left side";
+    let r_text = "right side";
+    for i in 0..l_text.len().max(r_text.len()) {
+        if i < l_text.len() { insert(d, l_text.slice(i, i + 1))?; }
+        if i < r_text.len() { insert(b, r_text.slice(i, i + 1))?; }
+    }
+    let conv = f"(() => \{ const t = (id) => __lit.doc.cards().find((c) => c.id === id)?.text; return t({js_str(left)}) === 'left side' && t({js_str(right)}) === 'right side'; \})()";
+    let texts_js = "__lit.doc.cards().map((c) => c.text)";
+    d.wait_for(conv, 15000, "tab 1 has both edits") absolve |_| Value::Null;
+    b.wait_for(conv, 15000, "tab 2 has both edits") absolve |_| Value::Null;
+    t.check("same page: tab 1 merged both tabs' typing live", d.truthy(conv)?, js(d.eval_js(texts_js)?));
+    t.check("same page: tab 2 merged both tabs' typing live", b.truthy(conv)?, js(b.eval_js(texts_js)?));
+    d.eval_js("window.__preReload = 1")?;
+    b.eval_js("window.__preReload = 1")?;
+    d.send("Page.reload", cdp_obj())?;
+    b.send("Page.reload", cdp_obj())?;
+    rebooted(d, 120000)?;
+    rebooted(b, 120000)?;
+    d.open_page("mt-same", 30000)?;
+    b.open_page("mt-same", 30000)?;
+    t.check("same page: both edits survive reloading both tabs (tab 1)", d.truthy(conv)?, js(d.eval_js(texts_js)?));
+    t.check("same page: both edits survive reloading both tabs (tab 2)", b.truthy(conv)?, js(b.eval_js(texts_js)?));
+    let count = d.eval_int("__lit.doc.cards().length")?;
+    t.check("same page: still exactly two cards", count == 2, f"{count}");
+
+    for pair in [("tab 1", d), ("tab 2", b)] {
+        let (name, tab) = pair;
+        let errs = app_errors_x(tab, []);
+        t.check(f"{name}: no app errors in the console", errs.len() == 0, errs.slice(0, errs.len().min(4)).join(" | "));
+    }
+    return;
+}
+
+fn main() {
+    let t = Checker::new("durability_reload_crash_recovery");
+    let vite = suite_vite(0, {:}) absolve |e| {
+        t.check("run", false, f"vite: {e}");
+        t.done();
+        sys::exit(1);
+    };
+    let profile = fs::mkdtemp("durability-reload-") absolve |e| {
+        t.check("run", false, f"{e}");
+        vite.stop();
+        t.done();
+        sys::exit(1);
+    };
+    let opts = DriveOpts::default();
+    opts.headless = true;
+    opts.profile = profile;
+    opts.args = ["--window-size=1400,900"];
+    let root = Drive::launch(opts) absolve |e| {
+        t.check("run", false, f"{e}");
+        fs::remove_dir(profile) absolve |_gone| {};
+        vite.stop();
+        t.done();
+        sys::exit(1);
+    };
+    let tabs = Tabs { d: root, extra: [] };
+    run(t, tabs, vite.base) absolve |e| { t.check("run", false, f"{e}"); };
+    for x in tabs.extra { x.close(); }
+    root.close();
+    fs::remove_dir(profile) absolve |_gone| {};
+    vite.stop();
+    t.done();
+}
+
+main();

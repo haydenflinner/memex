@@ -1,0 +1,289 @@
+/// tools/memex-foreman/foreman-harness.lina — a world for running the real
+/// foreman loop: a fake thin bridge served by this process, the fake Orca
+/// CLI, and the loop's own files in a temp dir.
+///
+/// The crash suite (`foreman-loop.test.lina`) and the spacetime harness
+/// (`foreman-spacetime.lina`) both build on it. The bridge is single-threaded:
+/// it answers requests only while the caller pumps it, so every wait goes
+/// through `wait_for` or `pause`, which keep the bridge answering.
+
+use "./foreman-core" as fc;
+use "../lib/pyjson" as pj;
+use std::fs;
+use std::http;
+use std::http::HttpListener;
+use std::http::HttpRequest;
+use std::process;
+use std::process::Child;
+use std::process::SpawnOpts;
+use std::sys;
+
+pub const LOCAL = "p-test-local";
+pub const OLD_TEXT = "already here before the loop";
+
+// § the fake bridge
+
+/// A watch request held until an event comes or its time is up.
+struct Watch { req: HttpRequest, after: int, deadline: float }
+
+/// The thin's `/agent` surface, enough for the loop.
+pub struct Bridge {
+    l: HttpListener,
+    port: int,
+    cards: {str},
+    keys: {str},
+    events: [pj::J],
+    n: int,
+    waiting: [Watch],
+}
+
+pub fn new_bridge() -> Bridge {
+    let l = http::listen()!;
+    Bridge { l, port = l.port, cards = {:}, keys = {:}, events = [], n = 0, waiting = [] }
+}
+
+fn emit(b: Bridge) {
+    b.n += 1;
+    b.events.push(pj::jobj([pj::kv("n", pj::jint(b.n)), pj::kv("type", pj::jstr("doc")), pj::kv("page", pj::jstr(LOCAL))]));
+}
+
+/// The person writes on the foreman page.
+pub fn type_card(b: Bridge, cid: str, text: str) {
+    b.cards[cid] = text;
+    emit(b);
+}
+
+pub fn delete_card(b: Bridge, cid: str) {
+    if cid in b.cards { b.cards.remove(cid); }
+    emit(b);
+}
+
+fn okr(result: pj::J) -> pj::J { pj::jobj([pj::kv("ok", pj::jbool(true)), pj::kv("result", result)]) }
+
+fn refuse(msg: str) -> pj::J { pj::jobj([pj::kv("ok", pj::jbool(false)), pj::kv("error", pj::jstr(msg))]) }
+
+pub fn bridge_issue(b: Bridge, op: str, a: pj::J) -> pj::J @scans {
+    if op == "readpage" {
+        let cards = b.cards.keys().map(|c| pj::jobj([pj::kv("id", pj::jstr(c)), pj::kv("text", pj::jstr(b.cards[c] ?? ""))]));
+        return okr(pj::jobj([pj::kv("ok", pj::jbool(true)), pj::kv("cards", pj::jarr(cards))]));
+    }
+    if op == "write" {
+        let card = pj::str_at(a, "card") ?? "";
+        if !(card in b.cards) { return refuse(f"no card '{card}'"); }
+        b.cards[card] = pj::str_at(a, "text") ?? "";
+        emit(b);
+        return okr(pj::jobj([pj::kv("ok", pj::jbool(true)), pj::kv("id", pj::jstr(card))]));
+    }
+    if op == "insert_once" {
+        let key = pj::str_at(a, "idempotency_key") ?? "";
+        if key in b.keys {
+            return okr(pj::jobj([pj::kv("ok", pj::jbool(true)), pj::kv("id", pj::jstr(b.keys[key] ?? "")), pj::kv("replayed", pj::jbool(true))]));
+        }
+        let cid = f"status-{b.keys.len() + 1}";
+        b.keys[key] = cid;
+        b.cards[cid] = pj::str_at(a, "text") ?? "";
+        emit(b);
+        return okr(pj::jobj([pj::kv("ok", pj::jbool(true)), pj::kv("id", pj::jstr(cid)), pj::kv("replayed", pj::jbool(false))]));
+    }
+    refuse(f"unknown op {op}")
+}
+
+fn query_int(query: str, name: str) -> int {
+    for part in query.split("&") {
+        let kv = part.split_once("=");
+        if kv != null && kv!.0 == name { return kv!.1.to_int() ?? 0; }
+    }
+    0
+}
+
+fn events_after(b: Bridge, after: int) -> [pj::J] { b.events.filter(|e| (pj::int_at(e, "n") ?? 0) > after) }
+
+fn answer_watch(b: Bridge, req: HttpRequest, after: int) @scans {
+    let body = pj::jobj([pj::kv("cursor", pj::jint(b.n)), pj::kv("events", pj::jarr(events_after(b, after)))]);
+    // The loop may have been killed mid-request.
+    http::reply(req, 200, pj::dumps(body, false, true)) absolve |_gone| {};
+}
+
+fn handle(b: Bridge, req: HttpRequest) @scans {
+    if req.method == "GET" {
+        let after = query_int(req.query, "after");
+        let ms = query_int(req.query, "ms");
+        if events_after(b, after).len() > 0 || ms <= 0 {
+            answer_watch(b, req, after);
+        } else {
+            b.waiting.push(Watch { req, after, deadline = fc::now_s() + ms.min(300).to_float() / 1000.0 });
+        }
+        return;
+    }
+    let body = pj::parse(req.body) absolve |_bad| { pj::jobj([]) };
+    let out = bridge_issue(b, pj::str_at(body, "op") ?? "", pj::get(body, "args") ?? pj::jobj([]));
+    http::reply(req, 200, pj::dumps(out, false, true)) absolve |_gone| {};
+}
+
+/// Answers requests for `seconds`, and the held watches whose events came
+/// or whose time is up.
+pub fn pump(b: Bridge, seconds: float) @scans {
+    let end = fc::now_s() + seconds;
+    while true {
+        let req = http::accept(b.l, 5);
+        if req != null { handle(b, req!); }
+        let now = fc::now_s();
+        let keep: [Watch] = [];
+        for w in b.waiting {
+            if events_after(b, w.after).len() > 0 || now >= w.deadline {
+                answer_watch(b, w.req, w.after);
+            } else {
+                keep.push(w);
+            }
+        }
+        b.waiting = keep;
+        if now >= end { break; }
+    }
+}
+
+/// The cards whose text is loop telemetry (⟡), in page order.
+pub fn status_cards(b: Bridge) -> [str] @scans {
+    b.cards.keys().filter(|c| (b.cards[c] ?? "").starts_with("⟡"))
+}
+
+// § the world
+
+/// One run's files: the loop's home, the fake Orca's dir, a bridge.
+pub struct World {
+    root: str,
+    lina: str,
+    tmp: str,
+    home: str,
+    orca_dir: str,
+    orca: str,
+    token: str,
+    log: str,
+    bridge: Bridge,
+    procs: [Child],
+}
+
+fn sh_quote(s: str) -> str { "'" + s.replace("'", "'\\''") + "'" }
+
+/// The repository root, from this suite's own path.
+pub fn repo_root() -> str {
+    let here = sys::file();
+    let cut = here.split_once("/tools/memex-foreman/");
+    if cut != null { return cut!.0; }
+    (process::run("git", ["rev-parse", "--show-toplevel"]) absolve |_none| { "." }).trim()
+}
+
+/// The Lina binary to run the loop on: `$LINA` when the runner exports it
+/// (a cluster node keeps its binary elsewhere), else the one `tools/lina` runs.
+pub fn lina_bin(root: str) -> str {
+    let given = sys::env("LINA") ?? "";
+    if given != "" { return given; }
+    let env: {str} = {:};
+    env["LINA_PRINT_BIN"] = "1";
+    (process::run(root + "/tools/lina", [], null, SpawnOpts::new().env(env)) absolve |_none| { "lina" }).trim()
+}
+
+/// A fresh world: temp dirs, the fake Orca, a token, and a page that holds
+/// one old card before the loop's first run.
+pub fn new_world(root: str, lina: str) -> World @scans {
+    let tmp = fs::mkdtemp("foreman-st-")!;
+    let home = tmp + "/home";
+    let orca_dir = tmp + "/orca";
+    fs::make_dir(home)!;
+    fs::make_dir(orca_dir)!;
+    let orca = tmp + "/fake-orca";
+    fs::write(orca, "#!/bin/sh\nexec " + sh_quote(lina) + " run " + sh_quote(root + "/tools/memex-foreman/fake-orca.lina") + " -- \"$@\" 2>/dev/null\n")!;
+    process::run("chmod", ["755", orca])!;
+    let token = tmp + "/token";
+    fs::write(token, "t")!;
+    let b = new_bridge();
+    type_card(b, "old-card", OLD_TEXT);
+    World { root, lina, tmp, home, orca_dir, orca, token, log = tmp + "/loop.log", bridge = b, procs = [] }
+}
+
+/// Starts the real loop on this world's files, with fast test timings.
+/// `extra` overrides any `FOREMAN_*` setting.
+pub fn start(w: World, crash_at: str, extra: {str}) -> Child @scans {
+    let env: {str} = {:};
+    env["FOREMAN_PORT"] = w.bridge.port.to_str();
+    env["FOREMAN_HOME"] = w.home;
+    env["FOREMAN_TOKEN_FILE"] = w.token;
+    env["FOREMAN_ORCA"] = w.orca;
+    env["FOREMAN_TARGET"] = "run:run_test";
+    env["FOREMAN_LOCAL"] = LOCAL;
+    env["FOREMAN_ROSTER"] = "r-test";
+    env["FOREMAN_QUIET"] = "0.6";
+    env["FOREMAN_HEARTBEAT"] = "0.3";
+    env["FOREMAN_RETRY"] = "0.3";
+    env["FOREMAN_WATCH_MS"] = "150";
+    env["FOREMAN_TICK"] = "0.05";
+    env["FOREMAN_CRASH_AT"] = crash_at;
+    env["FAKE_ORCA_DIR"] = w.orca_dir;
+    for (k, v) in extra { env[k] = v; }
+    let cmd = "exec " + sh_quote(w.lina) + " run " + sh_quote(w.root + "/tools/memex-foreman/foreman-loop.lina") + " >> " + sh_quote(w.log) + " 2>&1";
+    let child = process::spawn("/bin/sh", ["-c", cmd], SpawnOpts::new().env(env).detached(true).stdout("ignore").stderr("ignore"))!;
+    w.procs.push(child);
+    child
+}
+
+pub fn no_extra() -> {str} { {:} }
+
+/// SIGKILLs the loop and its children (an Orca call in flight).
+pub fn kill(w: World, c: Child) @scans {
+    process::kill_pid(-c.pid(), "SIGKILL") absolve |_gone| { false };
+    c.wait() absolve |_gone| { process::ExitStatus { code = null, signal = null } };
+    pump(w.bridge, 0.0);
+}
+
+/// The exit code once the loop has exited, else `null`.
+pub fn exit_code(c: Child) -> int? {
+    let st = c.try_wait();
+    if st == null { return null; }
+    st!.code ?? -1
+}
+
+pub fn close(w: World) @scans {
+    for c in w.procs {
+        if c.try_wait() == null {
+            process::kill_pid(-c.pid(), "SIGKILL") absolve |_gone| { false };
+            c.wait() absolve |_gone| { process::ExitStatus { code = null, signal = null } };
+        }
+    }
+    http::unlisten(w.bridge.l) absolve |_gone| {};
+    process::run("rm", ["-rf", w.tmp]) absolve |_gone| { "" };
+}
+
+/// The intent log's records, every kind or one.
+pub fn intents(w: World, kind: str) -> [pj::J] @scans {
+    let p = w.home + "/intents.jsonl";
+    if !fs::exists(p) { return []; }
+    let recs = fc::read_records(fs::read(p) absolve |_gone| { "" }).0;
+    if kind == "" { recs } else { recs.filter(|r| pj::str_at(r, "k") == kind) }
+}
+
+/// The JSON lines of one of the fake Orca's files.
+pub fn lines(w: World, name: str) -> [pj::J] @scans {
+    let p = w.orca_dir + "/" + name;
+    if !fs::exists(p) { return []; }
+    fc::read_records(fs::read(p) absolve |_gone| { "" }).0
+}
+
+/// Pumps the bridge until `pred` holds or `timeout` seconds pass; false on timeout.
+pub fn wait_for(w: World, pred: () -> bool, timeout: float, what: str) -> bool @scans {
+    let end = fc::now_s() + timeout;
+    while fc::now_s() < end {
+        if pred() { return true; }
+        pump(w.bridge, 0.05);
+    }
+    if pred() { return true; }
+    print(f"  timed out waiting for {what}");
+    false
+}
+
+/// Keeps the bridge answering for `seconds`.
+pub fn pause(w: World, seconds: float) @scans { pump(w.bridge, seconds); }
+
+/// The person's words in every delivery Orca made.
+pub fn bodies(w: World) -> str @scans { lines(w, "delivered.jsonl").map(|d| pj::str_at(d, "body") ?? "").join("\n") }
+
+/// How many times `text` reached Orca.
+pub fn delivered_count(w: World, text: str) -> int @scans { bodies(w).split(text).len() - 1 }

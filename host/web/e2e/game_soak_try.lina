@@ -1,0 +1,336 @@
+// game_soak_try.lina: one page, one game, left running. Does memory grow?
+//
+//   tools/lina run host/web/e2e/game_soak_try.lina -- --page games/pong [--minutes 4] [--every 20]
+//                             [--phone] [--idle|--drag] [--snap] [--no-start] [--out file.jsonl]
+//   LIT_BASE=http://127.0.0.1:5192/ tools/lina run host/web/e2e/game_soak_try.lina -- ...  (reuse a vite)
+//
+// It opens the page, starts its game (the same call as ▶ play), and
+// then samples every `--every` seconds for `--minutes`: the JS heap
+// after a forced GC, each wasm instance's linear memory (`eval`, the
+// game host, the main thread's lite module, darkly), the DOM counters,
+// canvases, live WebGL/WebGPU contexts, listeners, timers and the
+// browser's resident memory (e2e/probes/resprobe.js counts the timers
+// and contexts). Unless `--idle`, it presses arrow keys and space
+// every second, so a game with a game over keeps being played.
+//
+// `--snap` takes a heap snapshot after the second sample and another
+// at the end, and prints the kinds of object that grew most between
+// the two, with retainer paths for a few new ones of each kind
+// (e2e/heapgrow.lina). A snapshot of a big heap is some hundred MB of
+// JSON, so run one `--snap` run at a time.
+//
+// It prints one row per sample, then slopes per minute: one from the
+// second sample on, and a late one over the second half of the run.
+// A ring that fills and stops (the trace ring, the game console's 300
+// lines) shows in the first slope only. A leak shows in both. Runs of
+// more than 4 minutes do not fit one build-lock hold. A single page in
+// one Chrome is light enough to run outside it.
+//
+// docs/devlog/game-memory-2026-11-28.memex has the table it made.
+
+use "drive";
+use "heapgrow";
+use "jsval";
+use std::bytes;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::regex;
+use std::sys;
+use std::time;
+
+/// The word after flag `k` on the command line, else `dflt`.
+fn arg(argv: [str], k: str, dflt: str) -> str {
+    let i = 0;
+    while i < argv.len() {
+        if argv[i] == k && i + 1 < argv.len() { return argv[i + 1]; }
+        i = i + 1;
+    }
+    dflt
+}
+
+check arg(["--page", "games/pong", "--snap"], "--page", "x") == "games/pong"
+check arg(["--snap"], "--minutes", "4") == "4"
+
+struct Opts {
+    page: str,
+    minutes: float,
+    every: float,
+    phone: bool,
+    idle: bool,
+    // `--drag`: a held mouse button circling over the game at 60 Hz, so the
+    // input JSON changes every frame (the worst case for the game tape).
+    drag: bool,
+    snap: bool,
+    nostart: bool,
+    out: str,
+}
+
+/// One `ps` row: resident KB and the command line.
+struct PsRow {
+    rss: int,
+    cmd: str,
+}
+
+/// Adds the resident KB of `p` and its descendants to `acc` ([all, renderer, gpu]).
+fn walk(p: int, kids: {[int]}, info: {PsRow}, acc: [int]) @scans {
+    match info[f"{p}"] {
+        null => (),
+        i? => {
+            acc[0] += i.rss;
+            if i.cmd.contains("--type=renderer") { acc[1] += i.rss; }
+            else if i.cmd.contains("--type=gpu-process") { acc[2] += i.rss; }
+        },
+    }
+    for k in kids[f"{p}"] ?? [] { walk(k, kids, info, acc); }
+}
+
+/// The browser's resident memory in MB: all of it, its renderers, its GPU process.
+fn browser_rss_mb(pid: int) -> {Value} @scans {
+    let r = cdp_obj();
+    let acc = [0, 0, 0];
+    let ok = pid > 0;
+    if ok {
+        let out = process::run("ps", ["-eo", "pid,ppid,rss,command"], null, null) absolve |_| { ok = false; "" };
+        let kids: {[int]} = dict::new();
+        let info: {PsRow} = dict::new();
+        let lines = out.trim().split("\n");
+        for l in lines.slice(1, lines.len()) {
+            let f = regex::split("\\s+", l.trim()) absolve |_| [];
+            if f.len() < 3 { continue; }
+            let child = f[0].to_int() ?? -1;
+            let parent = f[1];
+            if !kids.contains_key(parent) { kids[parent] = []; }
+            (kids[parent]!).push(child);
+            info[f[0]] = PsRow { rss: f[2].to_int() ?? 0, cmd: f.slice(3, f.len()).join(" ") };
+        }
+        walk(pid, kids, info, acc);
+    }
+    let mb = |kb: int| -> Value { if ok { Value::Number(((kb.to_float() / 1024.0) + 0.5).floor()) } else { vnum(-1) } };
+    r["rssMB"] = mb(acc[0]);
+    r["rendMB"] = mb(acc[1]);
+    r["gpuMB"] = mb(acc[2]);
+    r
+}
+
+/// `x` to one decimal, as a number (js `+x.toFixed(1)`).
+fn tenth(x: float) -> float { (x * 10.0 + 0.5).floor() / 10.0 }
+
+/// js `x.toFixed(places)` for 0, 1 or 2 places.
+fn fixed(x: float, places: int) -> str {
+    if places == 0 { f"{x:.0}" } else if places == 1 { f"{x:.1}" } else { f"{x:.2}" }
+}
+
+fn sample(d: Drive) -> {Value}! @scans {
+    let heap_raw = d.send("Runtime.getHeapUsage", cdp_obj()) absolve |_| Value::Null;
+    d.send("HeapProfiler.collectGarbage", cdp_obj()) absolve |_| Value::Null;
+    let res = d.eval_js("""(async () => { const s = __res.snap(); s.rafPerFrame = +(await __res.rafRate(500)).toFixed(2);
+          s.gameOn = !!__lit.game?.on(); s.frames = __lit.game?.frames?.() ?? -1;
+          try { const h = await __lit.wasmHeaps(); s.liteMB = Math.round(h.literate); s.darklyMB = Math.round(h.darkly); s.evalMB = Math.round(h.eval ?? -1); s.gameMB = Math.round(h.game ?? -1); } catch { s.liteMB = -1; }
+          try { const z = __lit.game.tapeSize(); s.tapeRuns = z.runs; s.tapeKB = Math.round(z.chars / 1024); } catch { s.tapeRuns = -1; }
+          s.page = __lit.doc?.name?.(); s.status = String(__lit.status ?? '').slice(0, 60);
+          return s; })()""")?;
+    let heap = d.send("Runtime.getHeapUsage", cdp_obj()) absolve |_| Value::Null;
+    let dom = d.send("Memory.getDOMCounters", cdp_obj()) absolve |_| Value::Null;
+    let r = cdp_obj();
+    for k in (res.as_dict() ?? cdp_obj()).keys() { r[k] = res.get(k); }
+    r["heapRawMB"] = Value::Number(tenth(heap_raw.get("usedSize").float_or(0.0) / 1048576.0));
+    r["heapMB"] = Value::Number(tenth(heap.get("usedSize").float_or(0.0) / 1048576.0));
+    r["nodes"] = dom.get("nodes");
+    r["jsListeners"] = dom.get("jsEventListeners");
+    r["documents"] = dom.get("documents");
+    let rss = browser_rss_mb(d.cdp.pid);
+    for k in rss.keys() { r[k] = rss[k] ?? Value::Null; }
+    r
+}
+
+const COLS: [str] = ["t", "heapMB", "heapRawMB", "evalMB", "gameMB", "liteMB", "darklyMB", "rssMB", "rendMB", "gpuMB", "nodes", "domNodes", "canvases", "gl", "jsListeners", "listeners", "intervals", "timeouts", "rafPending", "rafPerFrame", "workers", "frames", "tapeRuns", "tapeKB", "gameOn"];
+
+fn cell(v: Value) -> str {
+    match v {
+        Value::Bool(b) => if b { "Y" } else { "-" },
+        Value::Null => "",
+        _ => js_string(v),
+    }
+}
+
+fn row(r: Value) -> str {
+    COLS.map(|c| cell(r.get(c)).pad_start(if c == "t" { 5 } else { 8 }, " ")).join(" ")
+}
+
+/// Least-squares slope of field `k` against `t`, per minute, from sample
+/// `from` on; NaN with fewer than 3 usable samples.
+fn slope(rows: [Value], k: str, from: int) -> float {
+    let pts = rows.slice(if from < rows.len() { from } else { rows.len() }, rows.len())
+        .filter(|r| r.get(k).as_float() != null && r.get(k).float_or(-1.0) >= 0.0);
+    if pts.len() < 3 { return float::NAN; }
+    let n = pts.len().to_float();
+    let mx = 0.0;
+    let my = 0.0;
+    for r in pts {
+        mx = mx + r.get("t").float_or(0.0);
+        my = my + r.get(k).float_or(0.0);
+    }
+    mx = mx / n;
+    my = my / n;
+    let num = 0.0;
+    let den = 0.0;
+    for r in pts {
+        let dt = r.get("t").float_or(0.0) - mx;
+        num = num + dt * (r.get(k).float_or(0.0) - my);
+        den = den + dt * dt;
+    }
+    (60.0 * num) / den
+}
+
+check slope([], "x", 1) != slope([], "x", 1)
+
+const KEYS: [str] = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " "];
+
+/// A held key for ~150 ms, the way a player taps.
+fn tap_key(d: Drive, k: str) {
+    let def = cdp_obj();
+    if k == " " {
+        def["key"] = vstr(" ");
+        def["code"] = vstr("Space");
+        def["windowsVirtualKeyCode"] = vnum(32);
+    } else {
+        def["key"] = vstr(k);
+        def["code"] = vstr(k);
+        def["windowsVirtualKeyCode"] = vnum(if k == "ArrowLeft" { 37 } else if k == "ArrowUp" { 38 } else if k == "ArrowRight" { 39 } else { 40 });
+    }
+    def["type"] = vstr("keyDown");
+    d.send("Input.dispatchKeyEvent", def) absolve |_| Value::Null;
+    d.sleep(150);
+    def["type"] = vstr("keyUp");
+    d.send("Input.dispatchKeyEvent", def) absolve |_| Value::Null;
+    d.sleep(850);
+}
+
+/// A held left button circling the game for a second.
+fn drag_circle(d: Drive) @scans {
+    let fallback = Value::Array([vnum(400), vnum(300), vnum(100)]);
+    let r = d.eval_js("(() => { const b = __lit.game.rootRect(); return b && b.width ? [b.x + b.width / 2, b.y + b.height / 2, Math.min(b.width, b.height) / 3] : [400, 300, 100]; })()") absolve |_| fallback;
+    let a3 = r.as_array() ?? [];
+    let p = if a3.len() == 3 { a3.map(|v| v.float_or(0.0)) } else { [400.0, 300.0, 100.0] };
+    let end = time::now_ms() + 1000;
+    let press = cdp_obj();
+    press["type"] = vstr("mousePressed");
+    press["x"] = Value::Number(p[0] + p[2]);
+    press["y"] = Value::Number(p[1]);
+    press["button"] = vstr("left");
+    press["buttons"] = vnum(1);
+    press["clickCount"] = vnum(1);
+    d.send("Input.dispatchMouseEvent", press) absolve |_| Value::Null;
+    let a = 0.0;
+    while time::now_ms() < end {
+        let mv = cdp_obj();
+        mv["type"] = vstr("mouseMoved");
+        mv["x"] = Value::Number(p[0] + p[2] * a.cos());
+        mv["y"] = Value::Number(p[1] + p[2] * a.sin());
+        mv["button"] = vstr("left");
+        mv["buttons"] = vnum(1);
+        d.send("Input.dispatchMouseEvent", mv) absolve |_| Value::Null;
+        d.sleep(16);
+        a = a + 0.1;
+    }
+}
+
+fn run(d: Drive, o: Opts, base: str) -> ()! @scans {
+    let resprobe = fs::read((Path::here() / "probes" / "resprobe.js").to_string())?;
+    let inject = cdp_obj();
+    inject["source"] = vstr(resprobe);
+    d.send("Page.addScriptToEvaluateOnNewDocument", inject)?;
+    if o.phone { d.metrics(390, 844, 2.0, true)?; } else { d.metrics(1440, 900, 1.0, false)?; }
+    d.boot_bundle(base, 240000, 120000)?;
+    d.open_page(o.page, 60000)?;
+    d.sleep(2000);
+    if !o.nostart {
+        d.eval_js("__lit.game.on() || __lit.game.start()") absolve |_| Value::Null;
+        d.wait_for("!!__lit.game?.on()", 30000, "game running") absolve |_| { print("  (no game session: page renders by itself)"); Value::Null };
+    }
+    d.sleep(3000);
+    let mode = if o.drag { ", drag" } else if o.idle { ", idle" } else { ", keys" };
+    print(f"# {o.page} {if o.phone { "phone 390x844" } else { "desktop 1440x900" }} {json_of(Value::Number(o.minutes))} min, every {json_of(Value::Number(o.every))} s{mode}");
+    print(COLS.map(|c| head(c, 8).pad_start(if c == "t" { 5 } else { 8 }, " ")).join(" "));
+    let rows: [Value] = [];
+    let t0 = time::now_ms();
+    let snap0: HeapFirst? = null;
+    let next_sample = 0.0;
+    loop {
+        let t = (time::now_ms() - t0).to_float() / 1000.0;
+        if t >= next_sample {
+            let r = cdp_obj();
+            r["t"] = Value::Number((t + 0.5).floor());
+            let s = sample(d)?;
+            for k in s.keys() { r[k] = s[k] ?? Value::Null; }
+            let rv = Value::Object(r);
+            rows.push(rv);
+            print(row(rv));
+            if o.out != "" {
+                let line = cdp_obj();
+                line["page"] = vstr(o.page);
+                line["phone"] = vbool(o.phone);
+                for k in r.keys() { line[k] = r[k] ?? Value::Null; }
+                fs::append_bytes(o.out, bytes::from_utf8(json_of(Value::Object(line)) + "\n"))?;
+            }
+            if o.snap && rows.len() == 2 { snap0 = heap_snap(d)?; }
+            next_sample = next_sample + o.every;
+            if t >= o.minutes * 60.0 { break; }
+        }
+        if o.drag {
+            drag_circle(d);
+        } else if !o.idle {
+            tap_key(d, KEYS[time::now_ms() mod KEYS.len()]);
+        } else {
+            d.sleep(1000);
+        }
+    }
+    let a = if rows.len() > 1 { rows[1] } else { rows[0] };
+    let z = rows[rows.len() - 1];
+    print(f"\nslope/min from t={js_string(a.get("t"))}s: heap {fixed(slope(rows, "heapMB", 1), 2)} MB, eval {fixed(slope(rows, "evalMB", 1), 2)} MB, game {fixed(slope(rows, "gameMB", 1), 2)} MB, rss {fixed(slope(rows, "rssMB", 1), 1)} MB, nodes {fixed(slope(rows, "nodes", 1), 0)}, jsListeners {fixed(slope(rows, "jsListeners", 1), 1)}");
+    let half = rows.len() ~/ 2;
+    print(f"late slope/min from t={js_string(rows[half].get("t"))}s: heap {fixed(slope(rows, "heapMB", half), 2)} MB, game {fixed(slope(rows, "gameMB", half), 2)} MB, eval {fixed(slope(rows, "evalMB", half), 2)} MB, nodes {fixed(slope(rows, "nodes", half), 0)}");
+    let r0 = rows[0];
+    let from_to = |k: str| -> str { f"{js_string(r0.get(k))} → {js_string(z.get(k))}" };
+    print(f"summary {o.page} {if o.phone { "phone" } else { "desktop" }} {fixed(z.get("t").float_or(0.0) / 60.0, 1)} min: heap {from_to("heapMB")} MB, eval {from_to("evalMB")} MB, game {from_to("gameMB")} MB, rss {from_to("rssMB")} MB, nodes {from_to("nodes")}, canvases {from_to("canvases")}, gl {from_to("gl")}");
+    let errs = d.cdp.console_errors;
+    if errs.len() > 0 { print(f"console errors: {errs.len()}, first: {head(errs[0], 200)}"); }
+    match snap0 {
+        null => (),
+        first? => {
+            let g = heap_grow(d, first, 10, 3, 12)?;
+            print("\nheap growth between snapshots (by bytes): kind:name  count0 → count1  +KB");
+            for gr in g.grew.slice(0, if g.grew.len() < 25 { g.grew.len() } else { 25 }) {
+                print(f"  {head(gr.kind, 70).pad_end(70, " ")} {f"{gr.n0}".pad_start(7, " ")} → {f"{gr.n}".pad_start(7, " ")}  +{gr.kb} KB");
+            }
+            print("\nretainers of new nodes:");
+            for kp in g.paths { for p in kp.paths { print(f"  {head(kp.kind, 40)}: {p}"); } }
+        },
+    }
+    return;
+}
+
+fn main() {
+    let argv = sys::args();
+    let o = Opts {
+        page: arg(argv, "--page", "games/pong"),
+        minutes: arg(argv, "--minutes", "4").to_float() ?? float::NAN,
+        every: arg(argv, "--every", "20").to_float() ?? float::NAN,
+        phone: argv.contains("--phone"),
+        idle: argv.contains("--idle"),
+        drag: argv.contains("--drag"),
+        snap: argv.contains("--snap"),
+        nostart: argv.contains("--no-start"),
+        out: arg(argv, "--out", ""),
+    };
+    let base = e2e_base() absolve |e| { print(f"game_soak_try: {e}"); sys::exit(2); };
+    let d = Drive::launch(DriveOpts::default()) absolve |e| { print(f"game_soak_try: browser launch failed: {e}"); sys::exit(1); };
+    let failed = false;
+    run(d, o, base) absolve |e| { sys::eprint(f"{e}\n"); failed = true; };
+    d.close();
+    sys::exit(if failed { 1 } else { 0 });
+}
+
+main();

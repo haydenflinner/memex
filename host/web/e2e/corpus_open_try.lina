@@ -1,0 +1,261 @@
+// Corpus sweep: open every shipped page the way a reader does and
+// record each error the reader would see. The corpus is
+// `bundleSpecs()` (welcome, shelves, indexes, games, parts, banks,
+// lesson books). One JSONL line per page goes to the results file, so
+// a run that stops early resumes where it left off.
+//
+// What counts as an error shown:
+//   - a prose card that failed to typeset (`.prosefail` with a
+//     diagnostic) or that still shows its raw source after the page
+//     settled;
+//   - the page's compile error (`__lit.compileError`);
+//   - a failing `check` line (`__lit.report.results`, `ok: false`);
+//   - an error chip or diagnostic in the card DOM (`.cm-errval`, a
+//     faulted line's `.cm-warnval`, `.charterr`, `.simfail`, `.diag`, ...);
+//   - a status line that reports a failure (`live: ...`, error words);
+//   - console errors and uncaught exceptions while the page opened.
+//
+// Each batch boots one headless Chrome against the running dev server
+// and opens pages until its time budget runs out, so a batch fits
+// inside one build-lock hold (5 minutes):
+//
+//   LIT_BASE=http://127.0.0.1:5173/ ../../tools/build-lock ../../tools/lina run e2e/corpus_open_try.lina
+//
+// With no `--from`, the batch takes the pages that have no line in the
+// results file yet; repeat it until it prints `left 0`. `--from N
+// --count M` takes a fixed slice of the corpus instead, `--names a,b`
+// an explicit list, `--fresh` empties the results file first.
+// `--report` prints the summary of the results file and exits; it
+// exits 1 while any page has an error record that is not intentional
+// (see INTENT in corpus_probe.lina).
+//
+// Never let this sweep rebuild the wasm packages: the shared dev
+// server restarts itself after a pkg rebuild, which breaks every
+// other session on it. Run it with LIT_WASM_REBUILD=0 against a dev
+// server you started; rebuild by hand (`npm run wasm`).
+//
+// r[verify app.corpus.clean]
+
+use "drive";
+use "corpus_probe";
+use "corpus_sweep";
+use "jsval";
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::sys;
+use std::time;
+
+/// How long a page may wait on prose that is still typesetting.
+const PROSE_CAP = 35000;
+
+/// Every result line by page name; a later line for the same page wins.
+fn read_results(out: str) -> {Value} {
+    let by = cdp_obj();
+    for r in sweep_read_lines(out) {
+        let name = r.get("name").str_or("");
+        if name != "" { by[name] = r; }
+    }
+    by
+}
+
+fn kinds_of(r: Value) -> [str] {
+    (r.get("kinds").as_array() ?? []).map(|k| k.str_or(""))
+}
+
+/// Prints the summary of `by`; `all` (when not empty) adds how many
+/// pages are left. Returns the count of unintended error records.
+fn summary(by: {Value}, all: [str], with_left: bool) -> int {
+    let bad: [Value] = [];
+    let intents: [str] = [];
+    for name in by.keys() {
+        let r = by[name]!;
+        if r.get("errors").int_or(0) > 0 {
+            bad.push(r);
+            intents.push(corpus_intent(name, kinds_of(r)));
+        }
+    }
+    let left = all.filter(|n| !by.contains_key(n)).len();
+    let by_kind = cdp_obj();
+    let order: [str] = [];
+    for r in bad {
+        for k in kinds_of(r) {
+            if !by_kind.contains_key(k) { order.push(k); by_kind[k] = vnum(0); }
+            by_kind[k] = vnum(by_kind[k]!.int_or(0) + 1);
+        }
+    }
+    let left_part = if with_left { f", left {left}" } else { "" };
+    print(f"pages {by.len()}{left_part}, with errors {bad.len()}");
+    for k in order.sorted_by(|k| 0 - by_kind[k]!.int_or(0)) { print(f"  {k}: {by_kind[k]!.int_or(0)}"); }
+    let hard = intents.filter(|i| i == "").len();
+    print(f"errors {hard}, intentional {bad.len() - hard}");
+    for i in 0..bad.len() {
+        let r = bad[i];
+        let why = if intents[i] != "" { f" ({intents[i]})" } else { "" };
+        let tag = if intents[i] != "" { "intended" } else { "ERROR" };
+        print(f"  {tag} {r.get("name").str_or("")}: {kinds_of(r).join(", ")}{why}");
+    }
+    hard
+}
+
+/// Opens `name`, waits for it to settle and appends its record.
+fn sweep_one(d: Drive, con: SweepConsole, out: str, name: str, settle_cap: int) -> Value! @scans {
+    con.take(d);
+    let c0 = d.cdp.console_errors.len();
+    let w0 = con.warns.len();
+    let t_open = time::now_ms();
+    d.eval_js_timeout("window.__swRep = window.__lit?.report ?? null; 0", 10000) absolve |_busy| Value::Null;
+    let open_err = "";
+    d.open_page(name, 30000) absolve |e| { open_err = sweep_cut(f"{e}".split("\n")[0], 300); };
+    let settled_v = corpus_settle(d, settle_cap, PROSE_CAP);
+    let snap = settled_v["snap"]!;
+    con.take(d);
+    let errs = d.cdp.console_errors;
+    let console_all = errs.slice(c0, errs.len()).map(|s| sweep_cut(s, 400));
+    let console_errs = console_all.filter(|l| !sweep_env_line(l));
+    let console_env = console_all.filter(|l| sweep_env_line(l));
+    let prose_warns = con.warns.slice(w0, con.warns.len()).map(|s| sweep_cut(s, 1200));
+    let kinds: [str] = [];
+    if open_err != "" { kinds.push("open"); }
+    for k in corpus_snap_kinds(snap) { if k != "lint" { kinds.push(k); } } // lint is not an error
+    if console_errs.len() > 0 { kinds.push("console"); }
+    let rec = cdp_obj();
+    rec["name"] = vstr(name);
+    rec["at"] = vstr(time::utc_iso());
+    rec["ms"] = vnum(time::now_ms() - t_open);
+    rec["errors"] = vnum(kinds.len());
+    rec["kinds"] = sweep_strs(kinds);
+    rec["openErr"] = if open_err != "" { vstr(open_err) } else { Value::Null };
+    rec["page"] = snap.get("page");
+    rec["cards"] = vnum(snap.get("cards").int_or(0));
+    rec["prose"] = vnum(snap.get("prose").int_or(0));
+    rec["settled"] = vbool(truthy(snap.get("reportIn")) && truthy(snap.get("resolved")));
+    rec["proseFail"] = Value::Array(snap.get("proseFail").as_array() ?? []);
+    rec["proseRaw"] = Value::Array(snap.get("proseRaw").as_array() ?? []);
+    rec["compileError"] = snap.get("compileError");
+    rec["report"] = snap.get("report");
+    rec["dom"] = snap.get("dom");
+    rec["status"] = snap.get("status");
+    rec["tourErr"] = snap.get("tourErr");
+    rec["console"] = sweep_strs(console_errs.slice(0, if console_errs.len() < 12 { console_errs.len() } else { 12 }));
+    rec["consoleEnv"] = sweep_strs(console_env.slice(0, if console_env.len() < 4 { console_env.len() } else { 4 }));
+    rec["warns"] = sweep_strs(prose_warns.slice(0, if prose_warns.len() < 8 { prose_warns.len() } else { 8 }));
+    let v = Value::Object(rec);
+    sweep_append(out, v)?;
+    return v;
+}
+
+fn batch(argv: [str], out: str) -> ()! @scans {
+    // Seconds this batch may spend opening pages after boot. The lock
+    // stops a job at 300 s; boot plus Chrome teardown take the rest.
+    let budget = sweep_secs_ms(argv, "--budget", 240.0);
+    let settle_cap = sweep_secs_ms(argv, "--settle", 10.0);
+    // A query string for the boot URL, e.g. `--query typeset=eval` to
+    // sweep with prose baking in the eval worker (the path before
+    // ⚡/typeset-module).
+    let query = sweep_opt(argv, "--query", "");
+    sweep_mkdirs(sweep_dirname(out));
+    if sweep_flag(argv, "--fresh") { fs::write(out, "")?; }
+    let base = e2e_base()?;
+    let t0 = time::now_ms();
+    // One Chrome profile kept between batches: the dev boot then finds
+    // the bundle pages it minted last time in IndexedDB instead of
+    // minting all of them again (minutes of boot and gigabytes of
+    // renderer memory). `--fresh-profile` starts it over.
+    let profile = sweep_opt(argv, "--profile", sweep_dirname(out) + "/corpus-sweep-chrome");
+    sweep_profile(profile, sweep_flag(argv, "--fresh-profile"));
+    let opts = DriveOpts::default();
+    opts.profile = profile;
+    let d = Drive::launch(opts)?;
+    d.cdp.events_cap = 20000;
+    let con = SweepConsole::new();
+    let failed = "";
+    run_batch(d, con, argv, out, base, query, budget, settle_cap, t0) absolve |e| { failed = f"{e}"; };
+    d.close();
+    if failed != "" {
+        print(f"  FAIL threw — {failed}");
+        sys::exit(1);
+    }
+    return;
+}
+
+/// The pages this batch takes: `--names`, a `--from`/`--count` slice,
+/// or the pages with no result line yet (at most `--count` of them).
+fn pick_names(argv: [str], all_names: [str], out: str) -> [str] {
+    let names_arg = sweep_opt(argv, "--names", "");
+    if names_arg != "" { return names_arg.split(","); }
+    if argv.contains("--from") {
+        let from = sweep_int(argv, "--from", 0);
+        let count = sweep_int(argv, "--count", 40);
+        let lo = if from < all_names.len() { from } else { all_names.len() };
+        let hi = if lo + count < all_names.len() { lo + count } else { all_names.len() };
+        return all_names.slice(lo, hi);
+    }
+    let done = read_results(out);
+    let names = all_names.filter(|n| !done.contains_key(n));
+    if argv.contains("--count") {
+            let count = sweep_int(argv, "--count", 40);
+        if count < names.len() { return names.slice(0, count); }
+    }
+    names
+}
+
+fn run_batch(d: Drive, con: SweepConsole, argv: [str], out: str, base: str, query: str, budget: int, settle_cap: int, t0: int) -> ()! @scans {
+    d.boot_bundle(if query != "" { f"{base}?{query}" } else { base }, 240000, 120000)?;
+    let t_boot = time::now_ms() - t0;
+    let all = (d.eval_js_timeout("(async () => JSON.stringify((await __lit.mod('bundle')).bundleSpecs().map((s) => s.name)))()", 60000)?)
+        .str_or("[]");
+    let all_names = ((parse::from_json(all)?).as_array() ?? []).map(|v| v.str_or(""));
+    let names = pick_names(argv, all_names, out);
+    print(f"corpus {all_names.len()} pages; boot {sweep_secs(t_boot, 1)}s; this batch up to {names.len()}");
+    // Boot noise (relay, library join) is not any page's error.
+    d.cdp.console_errors = [];
+    let t_start = time::now_ms();
+    let n = 0;
+    let prev = Value::Null;
+    for name in names {
+        if time::now_ms() - t_start > budget { break; }
+        // A page that keeps the main thread busy after it settled (a
+        // runaway live pass, a solver burn) stalls every page after it.
+        // Charge the stall to that page and end the batch; the next
+        // batch boots a fresh Chrome and goes on from here.
+        if !sweep_responsive(d) {
+            if prev != Value::Null {
+                let hung = prev.as_dict() ?? cdp_obj();
+                let kinds = kinds_of(prev);
+                kinds.push("hang");
+                hung["at"] = vstr(time::utc_iso());
+                hung["errors"] = vnum(prev.get("errors").int_or(0) + 1);
+                hung["kinds"] = sweep_strs(kinds);
+                sweep_append(out, Value::Object(hung))?;
+                print(f"  HANG {prev.get("name").str_or("")} — the page kept the app busy for 20 s after it opened");
+            }
+            break;
+        }
+        let r = sweep_one(d, con, out, name, settle_cap)?;
+        prev = r;
+        n += 1;
+        let errs = r.get("errors").int_or(0);
+        let tail = if errs > 0 { f" — {kinds_of(r).join(", ")}" } else { "" };
+        let tag = if errs > 0 { "ERR " } else { "ok  " };
+        print(f"  {tag} {sweep_secs(r.get("ms").int_or(0), 1)}s {name}{tail}");
+    }
+    let by = read_results(out);
+    print(f"batch: {n} pages in {sweep_secs(time::now_ms() - t_start, 0)}s");
+    summary(by, all_names, true);
+    return;
+}
+
+fn main() {
+    let argv = sys::args();
+    let web = sweep_web();
+    let out = sweep_opt(argv, "--out", sys::env("CORPUS_SWEEP_OUT") ?? (web + "/.devnet/corpus-sweep.jsonl"));
+    if sweep_flag(argv, "--report") {
+        let hard = summary(read_results(out), [], false);
+        sys::exit(if hard > 0 { 1 } else { 0 });
+    }
+    batch(argv, out) absolve |e| { print(f"  FAIL threw — {e}"); sys::exit(1); };
+    sys::exit(0);
+}
+
+main();

@@ -1,0 +1,250 @@
+// tools/memex-society/wake-tiering-e2e.test.lina — one scratch relay,
+// keeper and pair of thin bodies.
+// r[verify society.wake-tiering.wire]
+// r[verify society.wake-tiering.batch]
+//
+// Subsumes `bots/society/wake-tiering-e2e.py`. This never dials the
+// production keeper or the devnet. It proves the whole path the society
+// uses: one thin seals `pri:"batch"` into a note, the keeper relays it
+// blind, the receiving thin opens it with the class in `inbox` and on the
+// watch ring, and await-wake holds it until a real wake carries the digest.
+// The judgement lives in ./wake (`judge`, checked there).
+//
+// Build first, dev profile is enough:
+//   (cd host && ../tools/build-lock cargo build -p literate-thin -p literate-keeper)
+//   (cd deps/iroh && ../../tools/build-lock cargo build --bin iroh-relay --features iroh-relay/server)
+// Then:
+//   tools/memex verify society-wake-tiering-e2e
+//
+// The waiter's state goes under the scratch dir ($SOCIETY_DIR), not under
+// bots/society.
+use "./society";
+use "./wake";
+use std::fs;
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+fn keeper_bin() -> str { repo_root() + "/host/target/debug/literate-keeper" }
+fn thin_bin() -> str { repo_root() + "/host/target/debug/literate-thin" }
+fn relay_bin() -> str { repo_root() + "/deps/iroh/target/debug/iroh-relay" }
+
+/// A loopback port nothing listens on now.
+fn free_port() -> int! {
+    let l = http::listen()?;
+    let p = l.port;
+    http::unlisten(l);
+    p
+}
+
+/// The scratch processes and their logs.
+struct Rig {
+    dir: str,
+    bridge: str,
+    procs: [Child],
+}
+
+fn new_rig() -> Rig! {
+    let dir = fs::mkdtemp("wake-tiering-e2e-")?;
+    let bridge = dir + "/bridge";
+    fs::make_dir(bridge)?;
+    Rig { dir, bridge, procs = [] }
+}
+
+/// Every variable of this process, plus `extra`.
+fn env_plus(extra: {str}) -> {str} {
+    let env: {str} = dict::new();
+    for (k, v) in sys::envs() { env[k] = v; }
+    for (k, v) in extra { env[k] = v; }
+    env
+}
+
+impl Rig {
+    /// Start `argv` with stdout in `<name>.out` and stderr in `<name>.log`.
+    fn start(self, name: str, argv: [str]) -> ()! {
+        // std::process has no file-redirect stdio: a tiny `sh -c` opens the
+        // logs and execs the program, so the child's pid is the program's.
+        let env = env_plus({"NINA_BRIDGE_DIR": self.bridge, "OUT": f"{self.dir}/{name}.out", "ERR": f"{self.dir}/{name}.log"});
+        let opts = SpawnOpts::new().env(env).stdin("ignore").stdout("ignore").stderr("ignore");
+        self.procs.push(process::spawn("/bin/sh", ["-c", "exec \"$@\" >\"$OUT\" 2>\"$ERR\"", "sh"] + argv, opts)?);
+    }
+
+    fn out(self, name: str) -> str { fs::read(f"{self.dir}/{name}.out") absolve |_| "" }
+
+    /// Stop every process (TERM, then KILL after 4 s); drop the scratch dir
+    /// unless its logs are wanted.
+    fn close(self, keep_logs: bool) {
+        for p in self.procs { if p.try_wait() == null { p.kill("SIGTERM") absolve |_why| {}; } }
+        let t0 = time::now_ms();
+        while time::now_ms() - t0 < 4000 && self.procs.any(|p| p.try_wait() == null) { time::sleep_ms(50); }
+        for p in self.procs { if p.try_wait() == null { p.kill("SIGKILL") absolve |_why| {}; } }
+        if !keep_logs { sh("rm", ["-rf", self.dir]); }
+    }
+
+    /// The bridge token a thin on `port` wrote.
+    fn token(self, port: int) -> str! {
+        let path = f"{self.bridge}/{port}.token";
+        wait_for(f"bridge token {port}", || (fs::read(path) absolve |_| "").trim(), 15000)
+    }
+
+    /// POST one op to the thin on `port`; raises when it is not ok and `expect_ok`.
+    fn issue(self, port: int, op: str, args: Value, expect_ok: bool) -> Value! {
+        let body = dumps(obj({"op": vs(op), "args": args}));
+        let tok = self.token(port)?;
+        let (status, text) = http::post(f"http://127.0.0.1:{port}/agent/issue", body,
+            ["content-type: application/json", f"x-nina-bridge-token: {tok}"], 15000)?;
+        if status < 200 || status >= 300 { raise f"{op}: HTTP Error {status}"; }
+        let ans = parse::from_json(text)?;
+        if expect_ok && !truthy(ans.get("ok")) { raise f"{op} refused: {py_str(ans.get("error"))}"; }
+        ans
+    }
+}
+
+/// Poll `probe` every 100 ms until it answers non-empty text; raise after `ms`.
+fn wait_for(name: str, probe: () -> str, ms: int) -> str! @scans {
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < ms {
+        let v = probe();
+        if v != "" { return v; }
+        time::sleep_ms(100);
+    }
+    raise f"{name} did not become ready"
+}
+
+/// GET a URL as JSON; Null when it fails.
+fn get_json(url: str) -> Value {
+    let (status, text) = http::get(url, [], 2000) absolve |_| (0, "");
+    if status != 200 { Value::Null } else { loads(text) }
+}
+
+/// Bob's inbox posts; [] when the call fails.
+fn inbox_posts(rig: Rig, port: int) -> [Value] {
+    let ans = rig.issue(port, "inbox", obj({"since": vi(0)}), true) absolve |_| Value::Null;
+    ans.get("result").get("posts").as_array() ?? []
+}
+
+/// Collect the waiter's stdout until it exits; raise after `ms`.
+fn communicate(w: Child, ms: int) -> str! {
+    let out: [str] = [];
+    let t0 = time::now_ms();
+    while time::now_ms() - t0 < ms {
+        for ev in process::poll_events([w], 100) {
+            match ev {
+                ProcEvent::Stdout { line, .. } => { out.push(line); },
+                ProcEvent::Exited { .. } => { return out.join("\n") + "\n"; },
+                _ => {},
+            }
+        }
+    }
+    raise f"the waiter did not exit within {ms ~/ 1000} s"
+}
+
+fn run(rig: Rig, waiter: [Child]) -> str! {
+    let relay_port = free_port()?;
+    let metrics_port = free_port()?;
+    fs::write(rig.dir + "/relay.toml", relay_toml(relay_port, metrics_port))?;
+    rig.start("relay", [relay_bin(), "--dev", "--config-path", rig.dir + "/relay.toml"])?;
+    let relay_url = f"http://localhost:{relay_port}";
+    wait_for("relay listener", || if listening(relay_port) { "up" } else { "" }, 15000)?;
+
+    rig.start("keeper", [keeper_bin(), "--dir", rig.dir + "/keeper", "--relay", relay_url, "--name", "wake-test"])?;
+    let ticket = wait_for("keeper ticket", || word_after(rig.out("keeper"), "keeper: ticket ") ?? "", 20000)?;
+    let host_id = word_after(rig.out("keeper"), "keeper: id     ") ?? "";
+
+    let bob_port = free_port()?;
+    let alice_port = free_port()?;
+    rig.start("thin-bob", [thin_bin(), "--host", host_id, "--ticket", ticket, "--relay", relay_url,
+        "--state", rig.dir + "/bob-state.json", "--port", f"{bob_port}", "--name", "bob"])?;
+    rig.start("thin-alice", [thin_bin(), "--host", host_id, "--ticket", ticket, "--relay", relay_url,
+        "--state", rig.dir + "/alice-state.json", "--port", f"{alice_port}", "--name", "alice"])?;
+    for (name, port) in [("bob", bob_port), ("alice", alice_port)] {
+        let health = f"http://127.0.0.1:{port}/agent/health";
+        wait_for(f"{name} bridge", || if truthy(get_json(health).get("ok")) { "ok" } else { "" }, 15000)?;
+        wait_for(f"{name} keeper link", || if truthy(get_json(health).get("connected")) { "ok" } else { "" }, 20000)?;
+    }
+
+    let became = rig.issue(bob_port, "self", obj({"op": vs("become"), "name": vs("bob")}), true)?;
+    let bob = py_str(became.get("result").get("person"));
+    rig.issue(alice_port, "self", obj({"op": vs("become"), "name": vs("alice")}), true)?;
+
+    // A bad class fails before the post path. This is validation in the
+    // sending body, not a keeper rule: the keeper stays blind.
+    let bad = rig.issue(alice_port, "note", obj({"to": vs(bob), "text": vs("bad class"), "pri": vs("urgent")}), false)?;
+    if !bad_class_refused(bad) { raise f"a bad class was not refused: {dumps(bad)}"; }
+
+    let w = process::spawn(lina_bin(), ["run", here() + "/await-wake.lina", "--", ".aw-e2e-bob", f"{bob_port}", "8"],
+        SpawnOpts::new().env(env_plus({"NINA_BRIDGE_DIR": rig.bridge, "SOCIETY_DIR": rig.dir})).stdout("pipe").stderr("pipe"))?;
+    waiter.push(w);
+    time::sleep_ms(800);
+    if w.try_wait() != null { raise "the waiter exited before the notes"; }
+
+    rig.issue(alice_port, "note", obj({"to": vs(bob), "text": vs("e2e batch chatter"), "pri": vs("batch")}), true)?;
+    // First prove the batch note reached Bob's body. Only then is the
+    // still-running waiter evidence: a note that never arrived cannot pass
+    // this test by absence.
+    wait_for("bob batch inbox row", || if inbox_posts(rig, bob_port).any(|p| p.get("text").str_or("") == "e2e batch chatter") { "ok" } else { "" }, 5000)?;
+    if w.try_wait() != null { raise "the batch note woke the waiter by itself"; }
+
+    rig.issue(alice_port, "note", obj({"to": vs(bob), "text": vs("e2e direct ask")}), true)?;
+    let out = communicate(w, 8000)?;
+
+    // The ring can wake the waiter in the same instant the body buffers the
+    // note, so give the inbox a moment before judging it.
+    wait_for("bob inbox posts", || if inbox_posts(rig, bob_port).len() >= 2 { "ok" } else { "" }, 5000)?;
+    match judge(out, inbox_posts(rig, bob_port)) {
+        null => {},
+        why => raise why!,
+    }
+    out
+}
+
+/// Does an HTTP server answer on 127.0.0.1:`port`, with any status?
+fn listening(port: int) -> bool {
+    let (status, _text) = http::get(f"http://127.0.0.1:{port}/", [], 500) absolve |_| (0, "");
+    status != 0
+}
+
+fn here() -> str { repo_root() + "/tools/memex-society" }
+
+fn main() -> int {
+    for path in [keeper_bin(), thin_bin(), relay_bin()] {
+        if !fs::exists(path) {
+            sys::eprint(f"missing {path}; build lines are in this file's header");
+            return 1;
+        }
+    }
+    let why = "";
+    let rig = new_rig() absolve |e| {
+        why = f"{e}";
+        Rig { dir = "", bridge = "", procs = [] }
+    };
+    if why != "" {
+        print(f"wake-tiering-e2e: FAIL — {why}");
+        return 1;
+    }
+    let waiter: [Child] = [];
+    let out = run(rig, waiter) absolve |e| {
+        why = f"{e}";
+        ""
+    };
+    for w in waiter { if w.try_wait() == null { w.kill("SIGKILL") absolve |_why| {}; } }
+    if why != "" {
+        print(f"wake-tiering-e2e: FAIL — {why}");
+        print(f"scratch logs are under {rig.dir}");
+        rig.close(true);
+        return 1;
+    }
+    print("wake-tiering-e2e: batch rode the wire, never woke, and digested on the direct note");
+    print("wake-tiering-e2e: waiter output:");
+    print(if out.ends_with("\n") { out.slice(0, out.len() - 1) } else { out });
+    rig.close(false);
+    0
+}
+
+sys::exit(main());

@@ -77,7 +77,7 @@ const noLibrary = {
                 // The handle the site's own pages are addressed under
                 // (src/addr.ts) is the app's, not one keeper's: e2e sees it too.
                 if (typeof owner === 'string') json.owner = owner;
-                // rtc_try.js plants the keeper ticket it spawned here:
+                // rtc_try.lina plants the keeper ticket it spawned here:
                 // served as `ticket`, the visit dials the keeper through
                 // the same endpoint-addr ticket a baked deployment's
                 // library.json carries (a `--webrtc` keeper's includes
@@ -379,7 +379,7 @@ function relayForHost(relay: string, hostHeader: string | undefined): string {
 }
 
 // `vite preview` runs `configurePreviewServer`, not `configureServer`.
-// The frozen bundle the browser bodies load (bots/society/deploy-web.sh,
+// The frozen bundle the browser bodies load (tools/memex-society/deploy-web.lina,
 // 🧊/frozen-bodies) is a `vite build` served by `vite preview`, and it
 // still needs the devnet's library.json, the fetch proxy and the models
 // 404. These plugins answer the same in both servers.

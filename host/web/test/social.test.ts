@@ -2,7 +2,7 @@
 // message keys sort by time, a friend's presence from their devices'
 // beacons, friend state from both rosters, the status line a friend
 // row shows. The wiring (rosters, notes, beacons, parties) runs end to
-// end in e2e/social_try.js.
+// end in e2e/social_try.lina.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { msgKey, msgAt, aggregate, friendState, statusLine, statusNews, ago, hueOf, GONE_MS, noteChain, noteConversations, noteWire, Social, type SocialDeps, type Status } from '../src/social.ts';

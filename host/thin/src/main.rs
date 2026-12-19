@@ -6,7 +6,7 @@
 //! rosters and their sealed Loro logs, keeps the pages open as plain
 //! `literate_page::Page` docs — no renderer — and serves the app's
 //! `/agent/issue` ops surface (`host/web/src/app/agentops.ts`) so
-//! `bots/society/driver.py` can point at it with `BOT_BRIDGE`
+//! `tools/memex-society/driver.lina` can point at it with `BOT_BRIDGE`
 //! unchanged. Ops that need pixels (`see`, `view`, `game_*`, …)
 //! answer an honest "no eyes" error or, when `--eyes <bridge-url>`
 //! is given, proxy to a real browser tab's bridge.
@@ -2861,7 +2861,7 @@ impl Core {
             let _ = a.send(json!({"t":"deny","why":"link dropped"}));
         }
         // `type` too: `/agent/watch?kinds=` filters on `type`, so a
-        // waiter (await-wake.sh) can sleep on `note,link`.
+        // waiter (await-wake.lina) can sleep on `note,link`.
         self.emit(json!({"type":"link","kind":"link","up":false,"why":why,"lived_s":lived_s}));
     }
 

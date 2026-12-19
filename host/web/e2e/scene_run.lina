@@ -1,0 +1,597 @@
+/// Run a browser test that is written as a Lina page (the twin of
+/// scene_run.js and scene_probes.js).
+///
+/// A scene page (e2e/scenes/*.lina, `use "e2e-kit"`) builds one `Scene`
+/// value: actors, steps and expectations as data. This runner runs the
+/// page's own `check` lines (`tools/lina run` on the page), reads its
+/// `WIRE` value (a wrapper that `use`s the page prints it), and then
+/// drives real browsers on a real keeper and relay (livenet.lina) with
+/// real input (drive.lina). The scenario lives in Lina; this kit is one
+/// loop over the kit's steps plus the kit's probes.
+///
+/// A scene's stub (`scene_<name>_try.lina`) gives the remote test
+/// machine runner and the showcase list a script name, and gives tracey
+/// the scene's `r[verify …]` markers. The runner compares those markers
+/// with the scene's `verifies` list. A stub run with `-- --plan` prints
+/// the steps and opens no browser:
+///
+///     tools/lina run host/web/e2e/scene_send_terms_try.lina -- --plan
+
+use "drive";
+use "livenet";
+use std::bytes;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::SpawnOpts;
+use std::regex;
+use std::sys;
+use std::time;
+
+fn sjs(v: Value) -> str { parse::to_json(v) absolve |_| "?" }
+
+const SN: str = "__lit.network()";
+
+/// js `String(v)`; JSON for objects.
+fn str_of(v: Value) -> str {
+    match v {
+        Value::String(s) => s,
+        Value::Null => "null",
+        _ => sjs(v),
+    }
+}
+
+fn var_of(v: Value) -> str { v.get("variant").str_or("") }
+
+// ── The kit's vocabulary (scene_probes.js) ─────────────────────────────
+
+/// A text a step takes: written in the scene, or kept by an earlier step.
+fn arg_of(a: Value, kept: {str: Value}) -> Value! @scans {
+    let v = var_of(a);
+    if v == "Lit" { return a.get("text"); }
+    if v == "Join" {
+        let out = "";
+        for p in a.get("parts").as_array() ?? [] {
+            let x = arg_of(p, kept)?;
+            // Array.join writes null as nothing
+            out = out + (if x == Value::Null { "" } else { str_of(x) });
+        }
+        return vstr(out);
+    }
+    let name = a.get("name").str_or("");
+    match kept.get(name) {
+        null => { raise t"no step remembered \"{name}\""; },
+        x => x!,
+    }
+}
+
+fn arg_s(a: Value, kept: {str: Value}) -> str! @scans { str_of(arg_of(a, kept)?) }
+
+/// The page expression that resolves to an `El`'s element.
+fn el_js(el: Value) -> str! @scans {
+    let v = var_of(el);
+    let sel = js_str(el.get("sel").str_or(""));
+    if v == "Css" { return f"document.querySelector({sel})"; }
+    if v == "Said" {
+        let t = js_str(el.get("text").str_or(""));
+        let how = var_of(el.get("how"));
+        let test = if how == "Equals" { f"e.textContent.trim() === {t}" }
+            else if how == "Starts" { f"e.textContent.trim().startsWith({t})" }
+            else if how == "Includes" { f"e.textContent.includes({t})" }
+            else { raise t"no match kind {how}"; };
+        return f"[...document.querySelectorAll({sel})].find((e) => {test})";
+    }
+    if v == "In" { return f"({el_js(el.get("outer"))?})?.querySelector({sel})"; }
+    if v == "Up" { return f"({el_js(el.get("from"))?})?.closest({sel})"; }
+    raise t"no element kind {v}";
+}
+
+/// An element's rounded box, through `pick`, or null when it is absent.
+fn box_js(el: Value, pick: str) -> str! {
+    f"(() => \{ const e = {el_js(el)?}; if (!e) return null; const r = e.getBoundingClientRect(), R = Math.round; return {pick}; \})()"
+}
+
+// What a thumb presses: the controls below that are laid out.
+const THUMBS: [str] = ["button", "select", "input:not([type=checkbox])", "summary"];
+
+/// A probe that reads the actor's page, as a page expression; "" when the
+/// probe needs no browser.
+fn page_js(p: Value, k: {str: Value}) -> str! @scans {
+    let v = var_of(p);
+    let roster = || -> str! { sjs(arg_of(p.get("roster"), k)?) };
+    if v == "Exists" { return f"!!({el_js(p.get("el"))?})"; }
+    if v == "Text" { return f"({el_js(p.get("el"))?})?.textContent.trim() ?? null"; }
+    if v == "Seen" { return f"({el_js(p.get("el"))?})?.innerText ?? null"; }
+    if v == "Texts" { return f"[...document.querySelectorAll({js_str(p.get("sel").str_or(""))})].map((e) => e.textContent.trim())"; }
+    if v == "Value" { return f"({el_js(p.get("el"))?})?.value ?? null"; }
+    if v == "Box" { return box_js(p.get("el"), "{ l: R(r.left), t: R(r.top), r: R(r.right), b: R(r.bottom), w: R(r.width), h: R(r.height) }"); }
+    if v == "Gaps" { return box_js(p.get("el"), "{ left: R(r.left), top: R(r.top), right: innerWidth - R(r.right), bottom: innerHeight - R(r.bottom) }"); }
+    if v == "SmallTargets" {
+        let sel = p.get("sel").str_or("");
+        let min = sjs(p.get("min"));
+        let q = js_str(THUMBS.map(|t| f"{sel} {t}").join(", "));
+        return f"[...document.querySelectorAll({q})].filter((e) => e.offsetParent !== null)"
+            + ".map((e) => { const r = e.getBoundingClientRect(); return { t: (e.getAttribute('aria-label') || e.textContent || e.placeholder || e.tagName).trim().slice(0, 30), w: Math.round(r.width), h: Math.round(r.height) }; })"
+            + f".filter((c) => c.w < {min} || c.h < {min})";
+    }
+    if v == "ScrollsSideways" { return f"(() => \{ const e = {el_js(p.get("el"))?}; return e.scrollWidth > e.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1; \})()"; }
+    if v == "Connected" { return f"!!{SN}.connected"; }
+    if v == "Person" { return f"{SN}.person"; }
+    if v == "PageId" { return "__lit.doc?.id ?? null"; }
+    if v == "PageName" { return "__lit.doc?.name() ?? null"; }
+    if v == "PageRoster" { return f"(__lit.doc && {SN}.rosterOf(__lit.doc.id)) || null"; }
+    if v == "Status" { return "__lit.status"; }
+    if v == "HasPage" { return f"__lit.pages.some((p) => p.name === {sjs(p.get("name"))})"; }
+    if v == "HasCard" { return f"__lit.cards.some((c) => !!c.text && c.text.includes({sjs(p.get("text"))}))"; }
+    if v == "Ring" { return f"{SN}.audience()?.ring ?? null"; }
+    if v == "PageListed" { return f"!!{SN}.listed()"; }
+    if v == "Arrivals" { return f"{SN}.arrivals()"; }
+    if v == "Arrival" { return f"{SN}.arrivals().find((a) => a.page === {roster()?}) ?? null"; }
+    // A received page's local id is `library-<host>-<roster>`.
+    if v == "Filed" { return f"__lit.pages.find((p) => p.id.startsWith('library-') && p.id.endsWith({roster()?}))?.id ?? null"; }
+    if v == "OtherPage" { return f"__lit.pages.find((p) => p.id !== {sjs(arg_of(p.get("than"), k)?)})?.id ?? ''"; }
+    if v == "PageMeta" { return f"__lit.doc.page.metaGet({sjs(arg_of(p.get("key"), k)?)}) ?? null"; }
+    if v == "View" { return f"{SN}.view({roster()?}) ?? null"; }
+    // A live link sits among a roster's members too, so people are the `p:` ones.
+    if v == "People" { return f"({SN}.view({roster()?})?.members ?? []).filter((m) => m.principal.startsWith('p:'))"; }
+    if v == "Role" { return f"{SN}.role({roster()?})"; }
+    if v == "RoleOf" { return f"{SN}.view({roster()?})?.members.find((m) => m.principal === {js_str("p:" + arg_s(p.get("person"), k)?)})?.role ?? null"; }
+    if v == "LiveLink" { return f"{SN}.view({roster()?})?.links.find((l) => l.live)?.id ?? null"; }
+    if v == "Guest" { return f"{SN}.guest() ?? null"; }
+    if v == "Js" { return p.get("expr").str_or(""); }
+    raise t"no probe {v}";
+}
+
+// A link's ticket rides in its URL as base64url JSON after `t=link.`.
+const TICKET: str = "([#&]t=link\\.)([^&#\\s]+)";
+
+fn b64url_decode(s: str) -> str! {
+    let t = s.replace("-", "+").replace("_", "/");
+    while t.len() mod 4 != 0 { t = t + "="; }
+    bytes::to_utf8_lossy(bytes::from_base64(t)?)
+}
+
+fn b64url_encode(s: str) -> str {
+    bytes::to_base64(bytes::from_utf8(s)).replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+fn ticket_of(url: str) -> Value! {
+    let caps = regex::captures(TICKET, url)?;
+    if caps.len() < 3 { raise t"no ticket in {url}"; }
+    parse::from_json(b64url_decode(caps[2])?)
+}
+
+fn with_ticket(url: str, t: Value) -> str! {
+    let caps = regex::captures(TICKET, url)?;
+    if caps.len() < 3 { raise t"no ticket in {url}"; }
+    url.replace(caps[0], caps[1] + b64url_encode(sjs(t)))
+}
+
+/// A probe that needs no browser: its value, or null (with `ok` false)
+/// when it reads the page.
+fn here_value(p: Value, k: {str: Value}) -> Value! {
+    let v = var_of(p);
+    if v == "Kept" {
+        let name = p.get("name").str_or("");
+        return match k.get(name) {
+            null => { raise t"no step remembered \"{name}\""; },
+            x => x!,
+        };
+    }
+    if v == "Ticket" { return ticket_of(arg_s(p.get("url"), k)?); }
+    if v == "LinkWithout" {
+        let url = arg_s(p.get("url"), k)?;
+        let t = ticket_of(url)?;
+        let field = p.get("field").str_or("");
+        let rest = cdp_obj();
+        match t.as_dict() {
+            null => {},
+            m? => { for key in m.keys() { if key != field { rest[key] = m[key] ?? Value::Null; } } },
+        }
+        return vstr(with_ticket(url, Value::Object(rest))?);
+    }
+    raise t"no probe {v}";
+}
+
+fn is_here(p: Value) -> bool { ["Kept", "Ticket", "LinkWithout"].contains(var_of(p)) }
+
+/// How to read a probe: a page expression and the `At` paths to pick
+/// from its value, or a value when no browser is needed.
+struct Reading { has_value: bool, value: Value, expr: str, paths: [str] }
+
+/// js `path.split('.').reduce((a, key) => a?.[key], v) ?? null`.
+fn pick(v: Value, path: str) -> Value {
+    let a = v;
+    for key in path.split(".") {
+        match a.as_dict() {
+            null => {
+                match a.as_array() {
+                    null => { return Value::Null; },
+                    xs? => {
+                        let i = key.to_int() ?? -1;
+                        a = if i >= 0 && i < xs.len() { xs[i] } else { Value::Null };
+                    },
+                }
+            },
+            m? => { a = m.get(key) ?? Value::Null; },
+        }
+    }
+    a
+}
+
+fn post(r: Reading, v: Value) -> Value {
+    let out = v;
+    for p in r.paths { out = pick(out, p); }
+    out
+}
+
+fn reading(probe: Value, kept: {str: Value}) -> Reading! @scans {
+    if var_of(probe) == "At" {
+        let inner = reading(probe.get("inner"), kept)?;
+        let path = probe.get("path").str_or("");
+        if inner.has_value { return Reading { has_value: true, value: pick(inner.value, path), expr: "", paths: [] }; }
+        inner.paths.push(path);
+        return inner;
+    }
+    if is_here(probe) { return Reading { has_value: true, value: here_value(probe, kept)?, expr: "", paths: [] }; }
+    Reading { has_value: false, value: Value::Null, expr: page_js(probe, kept)?, paths: [] }
+}
+
+/// Read a probe once on driver `d`.
+fn read(d: Drive, probe: Value, kept: {str: Value}) -> Value! @scans {
+    let r = reading(probe, kept)?;
+    if r.has_value { return r.value; }
+    post(r, d.eval_js(r.expr)?)
+}
+
+/// JavaScript truthiness.
+fn truthy_of(v: Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => b,
+        Value::String(s) => s != "",
+        Value::Number(n) => n != 0.0 && !n.is_nan(),
+        _ => true,
+    }
+}
+
+/// Does value `v` pass the expectation `want`?
+fn passes(v: Value, want: Value, kept: {str: Value}) -> bool! @scans {
+    let w = var_of(want);
+    if w == "True" { return v == Value::Bool(true); }
+    if w == "False" { return v == Value::Bool(false); }
+    if w == "Null" { return v == Value::Null; }
+    if w == "Truthy" { return truthy_of(v); }
+    if w == "Eq" { return v == arg_of(want.get("text"), kept)?; }
+    if w == "Num" { return v.as_float() != null && v.as_float() == want.get("n").as_float(); }
+    if w == "Like" {
+        return match v {
+            Value::String(s) => regex::is_match(want.get("re").str_or(""), s)?,
+            _ => false,
+        };
+    }
+    if w == "AtLeast" { return v.as_float() != null && (v.as_float() ?? 0.0) >= want.get("n").float_or(0.0); }
+    if w == "Count" { return v.as_array() != null && (v.as_array() ?? []).len().to_float() == want.get("n").float_or(-1.0); }
+    if w == "Any" {
+        for x in v.as_array() ?? [] { if passes(x, want.get("inner"), kept)? { return true; } }
+        return false;
+    }
+    if w == "Not" { return !passes(v, want.get("inner"), kept)?; }
+    raise t"no expectation {w}";
+}
+
+/// A probe or an expectation in a few words, for a FAIL line.
+fn words(x: Value) -> str @scans {
+    let parts: [str] = [];
+    match x.as_dict() {
+        null => {},
+        m? => {
+            for k in m.keys() {
+                if k == "variant" { continue; }
+                let v = m[k] ?? Value::Null;
+                let is_variant = match v.as_dict() { null => false, d? => d.get("variant") != null };
+                parts.push(if is_variant { words(v) } else { sjs(v) });
+            }
+        },
+    }
+    if parts.len() > 0 { f"{var_of(x)}({parts.join(", ")})" } else { var_of(x) }
+}
+
+// ── The runner (scene_run.js) ──────────────────────────────────────────
+
+/// What a wrapper in `dir` that `use`s the page `target` prints of `WIRE`.
+fn print_wire(lina: str, dir: str, target: str) -> str! {
+    let wrapper = f"{dir}/wire.lina";
+    fs::write(wrapper, f"use {js_str(target)};\nprint(WIRE);\n")?;
+    let out = process::output(lina, ["run", wrapper], null, SpawnOpts::new())?;
+    if out.code != 0 { raise t"{out.stderr.trim()}"; }
+    out.stdout
+}
+
+/// The scene page's checks pass, and its `WIRE` value parsed.
+fn load_scene(path: str) -> Value! {
+    let lina = sys::env("LINA_BIN") ?? (livenet_root() + "/tools/lina");
+    let checks = process::output(lina, ["run", path], null, SpawnOpts::new())?;
+    if checks.code != 0 { raise t"{path}: its checks fail:\n{(checks.stdout + checks.stderr).trim()}"; }
+    let dir = fs::mkdtemp("scene-wire-")?;
+    let target = if path.ends_with(".lina") { path.slice(0, path.len() - 5) } else { path };
+    let run_err = "";
+    let stdout = print_wire(lina, dir, target) absolve |e| { run_err = f"{e}"; "" };
+    fs::remove_dir(dir) absolve |_gone| {};
+    if run_err != "" { raise t"{path}: the page must end with `let WIRE = scene_json(SCENE)`:\n{run_err}"; }
+    let lines = stdout.trim().split("\n");
+    parse::from_json(lines[lines.len() - 1])
+}
+
+/// The `r[verify id]` ids a stub carries must be the scene's own list.
+fn marker_fault(scene: Value, stub: str) -> str! {
+    if stub == "" { return ""; }
+    let have = (regex::captures_all("r\\[verify ([\\w.-]+)\\]", fs::read(stub)?)?).map(|m| m[1]).sorted();
+    let want = (scene.get("verifies").as_array() ?? []).map(|x| x.as_str() ?? "").sorted();
+    if have == want { "" } else { f"the stub marks {if have.len() > 0 { have.join(" ") } else { "nothing" }}; the scene verifies {if want.len() > 0 { want.join(" ") } else { "nothing" }}" }
+}
+
+fn plan(steps: Value, depth: int) @scans {
+    for s in steps.as_array() ?? [] {
+        let rest = cdp_obj();
+        match s.as_dict() {
+            null => {},
+            m? => { for k in m.keys() { if k != "variant" && k != "then" { rest[k] = m[k] ?? Value::Null; } } },
+        }
+        let line = sjs(Value::Object(rest));
+        print(f"{"  ".repeat(depth)}{var_of(s)} {line.slice(0, line.len().min(150))}");
+        if s.get("then") != Value::Null { plan(s.get("then"), depth + 1); }
+    }
+}
+
+/// One scene run: the actors' drivers, what earlier steps kept, the
+/// result lines.
+struct Run {
+    scene: Value,
+    by: {str: Drive},
+    kept: {str: Value},
+    results: [str],
+    shots: str,
+}
+
+impl Run {
+    /// Each line prints when it is known, so a run that is cut short
+    /// still says how far it got.
+    fn ok(self, name: str, cond: bool, detail: str) @scans {
+        let line = if cond { f"ok {name}" } else { f"FAIL {name} — {detail}" };
+        self.results.push(line);
+        print(line);
+    }
+
+    fn d(self, who: str) -> Drive! {
+        match self.by.get(who) {
+            null => { raise t"no actor {who}"; },
+            d => d!,
+        }
+    }
+
+    fn phone(self, who: str) -> bool {
+        for a in self.scene.get("actors").as_array() ?? [] {
+            if a.get("name").str_or("") == who { return var_of(a.get("device")) == "Phone"; }
+        }
+        false
+    }
+
+    fn shot(self, who: str, name: str) -> ()! @scans {
+        if self.shots == "" { return; }
+        let s = (self.d(who)?).send("Page.captureScreenshot", { "format": vstr("png") })?;
+        fs::write_base64(f"{self.shots}/{name}.png", s.get("data").str_or(""))?;
+        return;
+    }
+
+    /// A claim that does not hold, in words. "" when it holds.
+    fn miss(self, c: Value) -> str! @scans {
+        let who = c.get("who").str_or("");
+        let probe = c.get("probe");
+        let want = c.get("want");
+        let v = read(self.d(who)?, probe, self.kept)?;
+        if passes(v, want, self.kept)? { "" } else { f"{who}: {words(probe)} is {sjs(v)}, not {words(want)}" }
+    }
+
+    fn page_open_js(self, page: Value) -> str! {
+        if var_of(page) == "Named" { f"__lit.openPage({sjs(arg_of(page.get("name"), self.kept)?)})" } else { f"__lit.openPageId({sjs(arg_of(page.get("id"), self.kept)?)})" }
+    }
+
+    fn wait(self, s: Value) -> ()! @scans {
+        let claim = s.get("claim");
+        let who = claim.get("who").str_or("");
+        let probe = claim.get("probe");
+        let want = claim.get("want");
+        let label = s.get("label").str_or("");
+        let r = reading(probe, self.kept)?;
+        let timeout = (s.get("within").float_or(0.0) * 1000.0).to_int();
+        if r.has_value {
+            if !passes(r.value, want, self.kept)? { raise t"{label}: {words(probe)} is {sjs(r.value)}"; }
+            return;
+        }
+        let d = self.d(who)?;
+        let t0 = time::now_ms();
+        let last = Value::Null;
+        let err = "";
+        loop {
+            let got = true;
+            let v = d.eval_js(r.expr) absolve |e| { err = f"{e}"; got = false; Value::Null };
+            if got {
+                err = "";
+                last = v;
+                if passes(post(r, v), want, self.kept)? { return; }
+            }
+            if time::now_ms() - t0 >= timeout { break; }
+            d.sleep(50);
+        }
+        let tail = if err != "" { let first = err.split("\n")[0]; f" — last error {first.slice(0, first.len().min(200))}" } else { "" };
+        raise t"waitFor timed out after {timeout}ms: {label} — {who}: {words(probe)} last read {sjs(last)}{tail}";
+    }
+
+    fn step(self, s: Value) -> ()! @scans {
+        let v = var_of(s);
+        let who = s.get("who").str_or("");
+        if v == "Part" { print(f"── {s.get("title").str_or("")} ──"); return; }
+        if v == "Become" {
+            // Each is a round trip to the keeper. On a loaded box one took
+            // more than the driver's 30 s (devlog-scenes-2026-12-08, run 8).
+            let d = self.d(who)?;
+            let h = js_str(s.get("handle").str_or(""));
+            d.eval_js_timeout(f"{SN}.create({h})", 120000)?;
+            let err = d.eval_js_timeout(f"{SN}.claim({h})", 120000)?;
+            if truthy_of(err) { raise t"claim {s.get("handle").str_or("")}: {str_of(err)}"; }
+            return;
+        }
+        if v == "Open" { (self.d(who)?).open_page(s.get("page").str_or(""), 30000)?; return; }
+        if v == "TryOpen" {
+            let status = (self.d(who)?).eval_js(f"(async () => \{ try \{ await {self.page_open_js(s.get("page"))?}; \} catch \{\} return __lit.status; \})()")?;
+            let as_name = s.get("status_as").str_or("");
+            if as_name != "" { self.kept[as_name] = status; }
+            return;
+        }
+        if v == "OpenLink" { (self.d(who)?).eval_js(f"{SN}.openLink({sjs(arg_of(s.get("url"), self.kept)?)})")?; return; }
+        if v == "OpenFiled" {
+            let d = self.d(who)?;
+            let probe = cdp_obj();
+            probe["variant"] = vstr("Filed");
+            probe["roster"] = s.get("roster");
+            let id = read(d, Value::Object(probe), self.kept)?;
+            // The filing's own open may still be in flight. A tap before
+            // the first bytes land answers "hasn't loaded yet".
+            for _ in 0..10 {
+                if d.truthy(f"!!__lit.doc && __lit.doc.id === {sjs(id)}")? { break; }
+                d.eval_js(f"__lit.openPageId({sjs(id)})")?;
+                d.elapse(2000); // the page fills
+            }
+            return;
+        }
+        if v == "SendTo" {
+            let res = (self.d(who)?).eval_js(f"{SN}.send([\{ kind: 'handle', handle: {sjs(s.get("handle"))} \}], {sjs(s.get("role"))})")?;
+            self.kept[s.get("result_as").str_or("")] = res;
+            return;
+        }
+        if v == "Js" { (self.d(who)?).eval_js(s.get("expr").str_or(""))?; return; }
+        if v == "AddCard" {
+            (self.d(who)?).eval_js(f"__lit.doc.addCard({sjs(s.get("x"))}, {sjs(s.get("y"))}, {sjs(s.get("w"))}, {sjs(s.get("kind"))}, {sjs(s.get("text"))}); __lit.syncCards()")?;
+            return;
+        }
+        if v == "Press" {
+            let d = self.d(who)?;
+            let e = el_js(s.get("el"))?;
+            if self.phone(who) { d.tap_query(e)?; } else { d.click_query(e)?; }
+            return;
+        }
+        if v == "Type" { (self.d(who)?).type_keys(s.get("text").str_or(""), 20)?; return; }
+        if v == "Key" { (self.d(who)?).press(s.get("key").str_or(""))?; return; }
+        if v == "Wait" { self.wait(s)?; return; }
+        if v == "Remember" {
+            self.kept[s.get("name").str_or("")] = read(self.d(who)?, s.get("probe"), self.kept)?;
+            return;
+        }
+        if v == "Check" {
+            let missed: [str] = [];
+            for c in s.get("claims").as_array() ?? [] { missed.push(self.miss(c)?); }
+            self.ok(s.get("label").str_or(""), missed.all(|m| m == ""), missed.filter(|m| m != "").join("; "));
+            return;
+        }
+        if v == "Elapse" {
+            time::sleep_ms((s.get("time").float_or(0.0) * 1000.0).to_int()); // s.why
+            return;
+        }
+        if v == "Shot" { self.shot(who, s.get("name").str_or(""))?; return; }
+        if v == "When" {
+            if truthy_of(self.kept.get(s.get("name").str_or("")) ?? Value::Null) { self.run_steps(s.get("then"))?; }
+            return;
+        }
+        raise t"no step {v}";
+    }
+
+    fn run_steps(self, steps: Value) -> ()! @scans {
+        for s in steps.as_array() ?? [] {
+            let err = "";
+            self.step(s) absolve |e| { err = f"{e}"; };
+            if err != "" {
+                // A driver error names no step. Say which one it stopped.
+                let v = var_of(s);
+                let who = s.get("who").str_or("");
+                if v != "When" && v != "Wait" { raise t"{v}{if who != "" { f" by {who}" } else { "" }}: {err}"; }
+                raise t"{err}";
+            }
+        }
+        return;
+    }
+
+    fn drive(self, net: Net) -> ()! {
+        let actors = self.scene.get("actors").as_array() ?? [];
+        let drivers = net.browsers(actors.len(), DriveOpts::default())?;
+        for i in 0..actors.len() {
+            let a = actors[i];
+            let d = drivers[i];
+            self.by[a.get("name").str_or("")] = d;
+            let dev = a.get("device");
+            let mobile = var_of(dev) == "Phone";
+            d.send("Emulation.setDeviceMetricsOverride", { "width": dev.get("w"), "height": dev.get("h"), "deviceScaleFactor": vnum(1), "mobile": Value::Bool(mobile) })?;
+            if mobile { d.send("Emulation.setTouchEmulationEnabled", { "enabled": Value::Bool(true), "maxTouchPoints": vnum(5) })?; }
+        }
+        for d in drivers { d.boot(net.url, false, 240000)?; }
+        for d in drivers { d.wait_for(f"{SN}.connected", 120000, "linked to the host")?; }
+        self.run_steps(self.scene.get("steps"))?;
+        return;
+    }
+}
+
+/// Run one scene. Returns the number of failed facts.
+fn run_scene(path: str, stub: str, plan_only: bool) -> int! {
+    let e2e = livenet_root() + "/host/web/e2e";
+    // the wrapper that reads WIRE lives in a temp folder: name the page absolutely
+    let here = fs::cwd() absolve |_| ".";
+    let file = if !fs::is_file(path) { f"{e2e}/{path}" } else if path.starts_with("/") { path } else { f"{here}/{path}" };
+    let scene = load_scene(file)?;
+    let n_actors = (scene.get("actors").as_array() ?? []).len();
+    let n_steps = (scene.get("steps").as_array() ?? []).len();
+    print(f"scene {scene.get("name").str_or("")}: {n_actors} actors, {n_steps} steps, {sjs(scene.get("checks"))} facts, {sjs(scene.get("js"))} uses of JavaScript; its own checks pass");
+    let fault = marker_fault(scene, stub)?;
+    if fault != "" { raise t"{fault}"; }
+    if plan_only {
+        plan(scene.get("steps"), 1);
+        return 0;
+    }
+    let shots = sys::env("LIT_SHOTS") ?? "";
+    if shots != "" { fs::make_dir(shots) absolve |_there| {}; }
+    let net = start_net()?;
+    let r = Run { scene, by: {:}, kept: {:}, results: [], shots };
+    r.drive(net) absolve |e| {
+        r.ok("the run did not throw", false, f"{e}");
+        for a in scene.get("actors").as_array() ?? [] {
+            let name = a.get("name").str_or("");
+            match r.by.get(name) {
+                null => {},
+                d? => {
+                    let status = d.eval_js("__lit.status") absolve |_| vstr("?");
+                    print(f"  {name} status: {str_of(status)}");
+                    let lines = d.console_lines();
+                    let tail = lines.slice(if lines.len() > 6 { lines.len() - 6 } else { 0 }, lines.len()).join(" | ");
+                    print(f"  {name} console: {tail.slice(0, tail.len().min(900))}");
+                    r.shot(name, f"{scene.get("name").str_or("")}-fail-{name}") absolve |_| {};
+                },
+            }
+        }
+    };
+    net.stop();
+    let fails = r.results.filter(|x| x.starts_with("FAIL")).len();
+    print(f"{r.results.len() - fails}/{r.results.len()} ok");
+    fails
+}
+
+/// What a stub calls: run the scene (or print its plan with `--plan`)
+/// and exit the way the suites do.
+fn scene_main(path: str, stub: str) {
+    let plan_only = sys::args().contains("--plan");
+    let fails = run_scene(path, stub, plan_only) absolve |e| {
+        print(f"FAIL the scene loads — {e}");
+        print("0/1 ok");
+        1
+    };
+    sys::exit(if fails > 0 { 1 } else { 0 });
+}

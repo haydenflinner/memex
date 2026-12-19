@@ -1,0 +1,295 @@
+/// offline_shell_try.lina — the offline shell (public/vmedia-sw.js,
+/// docs/devlog/offlineshell-2026-12-01.md).
+///   1. A first visit online opens the baked field guide (`work/ohio-birds`).
+///      The service worker keeps the shell: index.html, the scripts, the
+///      lite wasm and the baked page.
+///   2. The network goes down for the tab and for the worker (CDP on both
+///      targets, `Drive::set_offline`), and a fetch from each one fails.
+///   3. A cold reload boots from cache storage, the guide opens and its
+///      search still filters. On a build no online reload comes before it,
+///      so this is the first visit's copy (dev may need one, see step 1).
+///   4. The network comes back, and a reload comes from the network again.
+///   5. With the network, the network answers: a stale index.html and a
+///      stale manifest planted in the shell cache are not what loads. The
+///      changed index.html reads as a new version and clears the old
+///      version's kept files.
+///   6. A self-versioned wasm still comes from the cache first.
+///   7. After that clear, the new version starts offline too.
+///
+///     tools/build-lock tools/lina run host/web/e2e/offline_shell_try.lina
+
+use "drive";
+use std::parse;
+use std::parse::Value;
+use std::regex;
+use std::sys;
+use std::time;
+
+const PAGE: str = "work/ohio-birds"
+const SHELL: str = "nina-shell-v1"
+const ASSETS: str = "nina-assets-v1"
+
+/// Where each document response came from, by CDP's account: `{ url, sw,
+/// source }` per `Network.responseReceived` of type Document, oldest first.
+struct Docs { list: [Value] }
+
+impl Docs {
+    /// Moves every queued document response onto the list. The page's event
+    /// queue is raised in `main`, so no response falls off it in between.
+    fn take(self, d: Drive) {
+        for ev in cdp_take_events(d.cdp) {
+            if ev.get("method").str_or("") != "Network.responseReceived" { continue; }
+            let p = ev.get("params");
+            if p.get("type").str_or("") != "Document" { continue; }
+            let resp = p.get("response");
+            let r = cdp_obj();
+            r["url"] = vstr(resp.get("url").str_or(""));
+            r["sw"] = vbool(resp.get("fromServiceWorker").bool_or(false));
+            r["source"] = match resp.get("serviceWorkerResponseSource").as_str() {
+                null => Value::Null,
+                s => vstr(s!),
+            };
+            self.list.push(Value::Object(r));
+        }
+    }
+
+    /// `docs.length = 0`: forget every response so far.
+    fn clear(self, d: Drive) {
+        self.take(d);
+        self.list = [];
+    }
+
+    /// The first response since the last `clear` (`Value::Null` when none).
+    fn first(self, d: Drive) -> Value {
+        self.take(d);
+        if self.list.len() > 0 { self.list[0] } else { Value::Null }
+    }
+}
+
+fn json_of(v: Value) -> str {
+    parse::to_json(v) absolve |_| "?"
+}
+
+fn matches(re: str, s: str) -> bool {
+    regex::is_match(re, s) absolve |_| false
+}
+
+fn short(s: str, n: int) -> str {
+    s.slice(0, s.len().min(n))
+}
+
+fn step(t: Checks, s: str) {
+    let ms = time::now_ms() - t.t0;
+    print(f"- {s} ({(ms + 500) ~/ 1000} s)");
+}
+
+fn strs(v: Value) -> [str] {
+    (v.as_array() ?? []).map(|x| x.str_or(""))
+}
+
+fn cache_keys(d: Drive, name: str) -> [str]! {
+    let v = d.eval_js("caches.open(" + js_str(name) + ").then((c) => c.keys()).then((ks) => ks.map((r) => r.url.replace(location.origin, '')))")?;
+    strs(v)
+}
+
+fn birds(d: Drive) -> [str]! {
+    let v = d.eval_js("[...document.querySelectorAll('.figpin .vizpoke')].map((e) => e.getAttribute('aria-label')).filter((p) => p.startsWith('bird:'))")?;
+    strs(v)
+}
+
+/// A real click in the search widget, then typing (as fieldguide_try.lina).
+fn search(d: Drive, text: str) -> ()! {
+    d.eval_js("(() => { const c = __lit.cards.find((c) => c.kind === 'widget' && c.text.startsWith('search\\n')); __lit.centerOn(c.x + 360, c.y + 160); })()")?;
+    // The canvas pans to the card.
+    d.elapse(400);
+    let p = d.eval_js("(() => { const el = [...document.querySelectorAll('.wgtin')].find((x) => x.type === 'text'); if (!el) return null; const r = el.getBoundingClientRect(); return [r.left + Math.min(40, r.width / 2), r.top + r.height / 2]; })()")?;
+    let xy = p.as_array() ?? [];
+    if xy.len() != 2 { raise t"no search input"; }
+    d.click_xy(xy[0].float_or(0.0), xy[1].float_or(0.0))?;
+    for k in text.chars() { d.press(k)?; }
+    return;
+}
+
+/// Reload (or navigate) and wait for the new document's app: a marker on
+/// the old window tells the two documents apart.
+fn reload(d: Drive, base: str, navigate: bool) -> ()! {
+    d.eval_js("window.__offlineShellOld = 1")?;
+    if navigate { d.open(base)?; } else { d.send("Page.reload", cdp_obj())?; }
+    d.wait_for("!window.__offlineShellOld && !!(window.__lit && __lit.cards !== undefined)", 120000, "the new document boots")?;
+    return;
+}
+
+/// An empty `shell-warm` with a port answers once every warm queued before it is done.
+const SHELL_WARM: str = "new Promise((res) => { const ch = new MessageChannel(); ch.port1.onmessage = () => res(true); navigator.serviceWorker.controller.postMessage({ t: 'shell-warm', urls: [] }, [ch.port2]); })"
+
+fn run(d: Drive, t: Checks, base: str, docs: Docs) -> ()! {
+    d.send("Network.enable", cdp_obj())?;
+
+    // 1. first visit, online
+    step(t, "first visit");
+    d.boot(base, false, 240000)?;
+    // vite dev mints the bundle pages at boot; a build (`vite preview`)
+    // lists them from a library, so mint the guide from the build's own
+    // baked asset, as the dev boot does.
+    let dev = d.truthy("fetch(new URL('__build-health', " + js_str(base) + ").href).then((r) => r.ok && (r.headers.get('content-type') ?? '').includes('json'), () => false)")?;
+    if dev {
+        d.wait_for_bundle_names([PAGE], 120000)?;
+    } else {
+        d.eval_js("__lit.publishBundle({ dryRun: true, noTapes: true, only: [" + js_str(PAGE) + "] })")?;
+    }
+    print(f"  info: serving {if dev { "vite dev" } else { "a build" }}");
+    d.open_page(PAGE, 120000)?;
+    d.wait_for("document.querySelectorAll('.figpin .vizpoke').length >= 17", 120000, "guide figure pokes")?;
+    d.wait_for("!!navigator.serviceWorker.controller", 30000, "the worker controls the tab")?;
+    let first = docs.first(d);
+    t.expect("the first visit loaded its document from the network", first != Value::Null && !first.get("sw").bool_or(false), json_of(first));
+    // Dev only: lazy chunks the tab fetched before the worker took
+    // control need one more online load (Drive::keep_dev_shell). A build
+    // has none, and `shell-warm` keeps the first visit whole.
+    if d.keep_dev_shell(base) {
+        print("  info: dev lazy chunks loaded before the worker took control; one more online load keeps them");
+        d.open_page(PAGE, 120000)?;
+        d.wait_for("document.querySelectorAll('.figpin .vizpoke').length >= 17", 120000, "guide figure (second online load)")?;
+    } else {
+        print("  info: the first visit is kept whole");
+    }
+    // The worker keeps the shell as the tab loads it, and the first
+    // visit's earlier requests through `shell-warm`. Wait for the pieces
+    // a boot needs: the page itself, the lite wasm, the baked page.
+    let root = d.eval_str("new URL(" + js_str(base) + ").pathname")?;
+    let want = "(async () => {
+        const s = (await (await caches.open(" + js_str(SHELL) + ")).keys()).map((r) => r.url.replace(location.origin, ''));
+        const a = (await (await caches.open(" + js_str(ASSETS) + ")).keys()).map((r) => r.url.replace(location.origin, ''));
+        return s.includes(" + js_str(root) + ") && [...s, ...a].some((u) => /literate_wasm_bg-.*\\.wasm/.test(u)) && s.some((u) => /ohio-birds-.*\\.loro$/.test(u));
+    })()";
+    if !d.holds(want, 60000) {
+        // Say what is kept: "false" names none of the three missing pieces.
+        let kept = d.eval_str("(async () => { const s = (await (await caches.open(" + js_str(SHELL) + ")).keys()).map((r) => r.url.replace(location.origin, '')); const a = (await (await caches.open(" + js_str(ASSETS) + ")).keys()).map((r) => r.url.replace(location.origin, '')); return JSON.stringify({ at: location.pathname + location.hash, root: s.includes(" + js_str(root) + "), docs: s.filter((u) => !/\\.[a-z0-9]+(\\?|$)/i.test(u)).slice(0, 8), wasm: [...s, ...a].filter((u) => /literate_wasm_bg/.test(u)).slice(0, 3), loro: s.filter((u) => /\\.loro/.test(u)).slice(0, 5), shell: s.length, assets: a.length }); })()")?;
+        raise t"the shell is not kept: {kept}";
+    }
+    d.eval_js(SHELL_WARM)?;
+    let shell_keys = cache_keys(d, SHELL)?;
+    let asset_keys = cache_keys(d, ASSETS)?;
+    let before = d.eval_int("performance.getEntriesByType('resource').filter((e) => !e.workerStart && e.name.startsWith(location.origin)).length")?;
+    let mb = d.eval_int("navigator.storage.estimate().then((e) => Math.round(e.usage / 1e6))")?;
+    print(f"  info: {shell_keys.len()} shell entries, {asset_keys.len()} versioned wasm entries, {mb} MB stored; this load fetched {before} files before the worker took control");
+    t.expect("the shell cache keeps the page", shell_keys.contains(root), shell_keys.slice(0, shell_keys.len().min(8)).join(" "));
+    t.expect("the shell cache keeps the baked guide", shell_keys.any(|u| matches("ohio-birds-.*\\.loro$", u)), "");
+
+    // 2. the network goes away, for the tab and for the worker
+    step(t, "offline");
+    d.eval_js("__lit.doc.flush?.()")?;
+    d.wait_for_idle(15000)?;
+    let net = d.set_offline(true)?;
+    t.expect("the network is down for the tab", net.get("tab").str_or("") == "down", net.get("tab").str_or(""));
+    t.expect("the network is down for the worker", net.get("worker").str_or("") == "down", net.get("worker").str_or(""));
+
+    // 3. a cold reload with no network
+    // r[verify app.offline.cold-start]
+    step(t, "cold offline reload");
+    docs.clear(d);
+    reload(d, base, false)?;
+    t.expect("a cold reload with no network boots the app", d.truthy("window.__lit && __lit.cards")?, "");
+    let cold = docs.first(d);
+    t.expect("…from the kept copy in cache storage", cold.get("sw").bool_or(false) && cold.get("source").str_or("") == "cache-storage", json_of(cold));
+    d.open_page(PAGE, 120000)?;
+    d.wait_for("document.querySelectorAll('.figpin .vizpoke').length >= 17", 120000, "guide figure (offline)")?;
+    let off_birds = birds(d)?;
+    t.expect("offline, the baked guide opens with all sixteen birds", off_birds.len() == 16, off_birds.join(" "));
+    search(d, "river")?;
+    d.wait_for("[...document.querySelectorAll('.figpin .vizpoke')].filter((e) => e.getAttribute('aria-label').startsWith('bird:')).length === 4", 30000, "offline river filter")?;
+    let river = (birds(d)?).join(" ");
+    t.expect("offline, the guide still searches", river == "bird:heron bird:kingfisher bird:eagle bird:warbler", river);
+    let still = d.net_state()?;
+    t.expect("the network stayed down through the offline boot", still.get("tab").str_or("") == "down" && still.get("worker").str_or("") == "down", json_of(still));
+
+    // 4. the network comes back
+    step(t, "back online");
+    let up = d.set_offline(false)?;
+    t.expect("the network is back for the tab and the worker", up.get("tab").str_or("") == "up" && up.get("worker").str_or("") == "up", json_of(up));
+    docs.clear(d);
+    reload(d, base, false)?;
+    let back = docs.first(d);
+    t.expect("back online, a reload comes from the network again", back.get("sw").bool_or(false) && back.get("source").str_or("") == "network", json_of(back));
+
+    // 5. online: the network answers, not a kept copy
+    // r[verify app.offline.fresh]
+    step(t, "online freshness");
+    d.eval_js("Promise.all([
+        caches.open(" + js_str(SHELL) + ").then((c) => Promise.all([
+            c.put(" + js_str(root) + ", new Response('<!doctype html><title>stale shell</title><p id=\"stale\">stale</p>', { headers: { 'Content-Type': 'text/html' } })),
+            c.put('manifest.webmanifest', new Response('stale', { headers: { 'Content-Type': 'application/manifest+json' } })),
+            c.put('assets/old-chunk-ZZZZZZZZ.js', new Response('old', { headers: { 'Content-Type': 'text/javascript' } })),
+        ])),
+        caches.open(" + js_str(ASSETS) + ").then((c) => c.put('assets/old-ZZZZZZZZ.wasm.gz', new Response('old'))),
+    ]).then(() => true)")?;
+    let manifest = d.eval_str("fetch(new URL('manifest.webmanifest', " + js_str(base) + ").href).then((r) => r.text())")?;
+    t.expect("online, a kept file does not answer", manifest != "stale" && manifest.contains("{"), short(manifest, 60));
+    docs.clear(d);
+    reload(d, base, true)?;
+    t.expect("online, a reload boots the fresh shell, not the planted stale one", d.truthy("!document.getElementById('stale') && !!window.__lit")?, "");
+    let fresh = docs.first(d);
+    t.expect("…and its document came from the network through the worker", fresh.get("sw").bool_or(false) && fresh.get("source").str_or("") == "network", json_of(fresh));
+    d.wait_for("caches.open(" + js_str(SHELL) + ").then((c) => c.match(" + js_str(root) + ")).then((r) => r?.text()).then((t) => !!t && !t.includes('stale shell'))", 20000, "the stale page is replaced")?;
+    t.expect("the online load replaced the stale kept page", true, "");
+
+    // A changed index.html is a new version: the old one's files go.
+    // r[verify app.offline.one-version]
+    let leftover = (cache_keys(d, SHELL)? + cache_keys(d, ASSETS)?).filter(|u| u.contains("ZZZZZZZZ"));
+    t.expect("a new version clears the old version's kept files", leftover.len() == 0, leftover.join(" "));
+
+    // 6. versioned heavy assets: cache first, as before
+    // r[verify app.offline.versioned-cache-first]
+    step(t, "versioned cache first");
+    d.wait_for("caches.open(" + js_str(ASSETS) + ").then((c) => c.keys()).then((ks) => ks.some((r) => /literate_wasm_bg-.*\\.wasm/.test(r.url)))", 30000, "the boot wasm is kept again")?;
+    t.expect("the boot wasm sits in the versioned cache", true, "");
+    let fake = f"assets/probe-ABCDEFGH12.wasm.gz?n={time::now_ms()}";
+    d.eval_js("caches.open(" + js_str(ASSETS) + ").then((c) => c.put(" + js_str(fake) + ", new Response('from-cache'))).then(() => true)")?;
+    let hit = d.eval_str("fetch(" + js_str(fake) + ").then((r) => r.text())")?;
+    t.expect("a versioned wasm URL answers from the cache before the network", hit == "from-cache", short(hit, 60));
+
+    // 7. after the clear, the new version's own boot kept enough to start offline
+    step(t, "offline after a new version");
+    d.open_page(PAGE, 120000)?;
+    d.wait_for("document.querySelectorAll('.figpin .vizpoke').length >= 1", 120000, "guide figure (new version)")?;
+    d.eval_js(SHELL_WARM)?;
+    let down = d.set_offline(true)?;
+    t.expect("the network is down again", down.get("tab").str_or("") == "down" && down.get("worker").str_or("") == "down", json_of(down));
+    docs.clear(d);
+    reload(d, base, false)?;
+    let again = docs.first(d);
+    t.expect("the new version starts offline from cache storage", again.get("source").str_or("") == "cache-storage", json_of(again));
+    d.open_page(PAGE, 120000)?;
+    d.wait_for("document.querySelectorAll('.figpin .vizpoke').length >= 1", 120000, "guide figure (new version, offline)")?;
+    t.expect("…and the guide opens", true, "");
+    d.set_offline(false)?;
+    return;
+}
+
+fn main() {
+    let t = Checks::new();
+    let base = e2e_base() absolve |e| {
+        print(f"offline_shell: {e}");
+        sys::exit(2);
+    };
+    let d = Drive::launch(DriveOpts::default()) absolve |e| {
+        print(f"offline_shell: browser launch failed: {e}");
+        sys::exit(1);
+    };
+    // Every Network event queues until `Docs::take` reads it.
+    d.cdp.events_cap = 1000000;
+    let docs = Docs { list: [] };
+    run(d, t, base, docs) absolve |e| {
+        t.expect("suite ran to the end", false, f"{e}");
+        // What the tab could not load names the piece the shell lacks.
+        let errs = d.cdp.console_errors;
+        let from = if errs.len() > 12 { errs.len() - 12 } else { 0 };
+        for line in errs.slice(from, errs.len()) { print(f"    console: {short(line, 240)}"); }
+    };
+    step(t, "done");
+    d.close();
+    print(if t.ok { "PASS" } else { "FAIL" });
+    sys::exit(if t.ok { 0 } else { 1 });
+}
+
+main();

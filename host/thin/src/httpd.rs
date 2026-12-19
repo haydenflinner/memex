@@ -1,6 +1,6 @@
 //! The agent bridge: the same HTTP surface `agent-mcp.ts` serves in
 //! front of the browser app — `POST /agent/issue`, `GET /agent/watch`,
-//! `GET /agent/health`, `POST /agent/event` — so `bots/society/driver.py`
+//! `GET /agent/health`, `POST /agent/event` — so `tools/memex-society/driver.lina`
 //! points at a thin client with `BOT_BRIDGE` unchanged. Hand-rolled
 //! HTTP/1.1: one request per conn, no keep-alive (urllib copes, and a
 //! cancelled watch can't strand a half-read body).

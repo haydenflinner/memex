@@ -57,5 +57,5 @@ published build, unmodified.
 6. Replace `dist/`, `package.json` and `LICENSE`. Update this file.
 7. Check the `acorn` version the new `package.json` declares.
 8. Run `node test/jsprogram.test.ts`, then `node e2e/jscard_try.js`
-   and `node e2e/jscard_safety_try.js`, each also with `LIT_CSP=1`
-   (through `tools/build-lock`).
+   and `tools/lina run e2e/jscard_safety_try.lina`, each also with
+   `LIT_CSP=1` (through `tools/build-lock`).

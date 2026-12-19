@@ -310,7 +310,7 @@ mod tests {
     }
 
     /// The vectors both sides read: `host/web/test/fixtures/blobseal-vectors.json`.
-    /// The node test (`test/blobseal.test.ts`) checks the browser's wasm
+    /// The node test (`checks/blobseal.test.lina`) checks the browser's wasm
     /// build and a WebCrypto reference of the formulas against the same
     /// file, so a change here that would strand sealed blobs fails on both
     /// sides. `BLESS=1 cargo test -p literate-seal blob_vectors` rewrites it,
@@ -340,7 +340,7 @@ mod tests {
             .map(|&n| [n, padme(n)])
             .collect();
         let want = serde_json::json!({
-            "about": "Sealed keeper blobs (host/seal/src/blob.rs). Written by the Rust test blob_vectors_match_the_shared_fixture; read by test/blobseal.test.ts.",
+            "about": "Sealed keeper blobs (host/seal/src/blob.rs). Written by the Rust test blob_vectors_match_the_shared_fixture; read by checks/blobseal.test.lina.",
             "cases": cases,
             "genesis": hex(&genesis),
             "padme": padme_cases,

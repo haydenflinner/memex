@@ -8,7 +8,7 @@
 //   window.__res.rafRate(ms)   → rAF callbacks per frame over `ms`
 //
 // It counts on the main thread only. A worker that starts its own
-// workers is not seen. nav_leak_try.js reads it.
+// workers is not seen. nav_leak_try.lina reads it.
 (() => {
     if (window.__res) return;
     const live = { workers: new Set(), ws: new Set(), rtc: new Set(), audio: new Set(), gl: [] };

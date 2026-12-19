@@ -1,0 +1,150 @@
+/// chunkrep_try.lina — authenticated chunked replication over a real
+/// keeper: one browser writes a large hashcache artifact through
+/// `recordCacheWrites`, a fresh browser reads a sparse range and then the
+/// full artifact by cache key. The byte counts come from the primitive;
+/// `wantStats.hostGets` is the real wire evidence. The pure-Lina port of
+/// chunkrep_try.js.
+// r[verify page.cache.replicate]
+///
+///     tools/lina run host/web/e2e/chunkrep_try.lina
+
+use "livenet";
+use "jsval";
+use std::parse::Value;
+use std::sys;
+
+const ARTIFACT_BYTES: int = 1024 * 1024 + 913;
+
+/// The JS `io` the cache replica reads through: the hub's sealed and plain getblob.
+const IO_JS: str = """const hub = __lit.network().hub;
+        const io = {
+            getSealed: (id) => hub.getSealedBlob(id),
+            putSealed: async () => false,
+            get: (h) => hub.getBlob(h, undefined, null),
+            put: async () => false,
+        };""";
+
+fn connected(d: Drive, label: str) -> ()! {
+    d.wait_for("__lit.network().connected", 120000, f"{label} linked")?;
+    return;
+}
+
+fn run(n: Net, t: Checks) -> ()! @scans {
+    let a = (n.browsers(1, DriveOpts::default())?)[0];
+    a.boot(n.url, false, 240000)?;
+    connected(a, "A")?;
+    a.eval_js("__lit.network().create('chunka')")?;
+
+    let key = js_str("ab".repeat(32));
+    let published = a.eval_json("""(async () => {
+        const cs = await __lit.mod('cachestore');
+        const json = JSON.stringify({ artifact: 'x'.repeat(""" + f"{ARTIFACT_BYTES}" + """) });
+        cs.recordCacheWrites([[""" + key + """, json]]);
+        await cs.hashCacheIdle();
+        await cs.cacheReplicationIdle();
+        return { len: json.length, stats: { ...cs.cacheRepStats }, keys: await cs.hashCacheKeys() };
+    })()""")?;
+    print(f"  published: {json_of(published)}");
+    let keys = (published.get("keys").as_array() ?? []).map(|k| k.str_or(""));
+    t.expect("the artifact write entered the local cache", keys.contains("ab".repeat(32)), json_of(published.get("keys")));
+    let stats = published.get("stats");
+    t.expect("the artifact uploaded through cache replication",
+        stats.get("uploadedArtifacts").int_or(0) >= 1 && stats.get("uploadedBytes").int_or(0) >= ARTIFACT_BYTES, json_of(stats));
+
+    let b = (n.browsers(1, DriveOpts::default())?)[0];
+    b.boot(n.url, false, 240000)?;
+    connected(b, "B")?;
+    b.eval_js("__lit.network().create('chunkb')")?;
+    // Let the front-door prefetch settle, then compare host getblob counts
+    // around exactly one sparse fetch and exactly one full fetch.
+    b.elapse(1000);
+    let m = b.eval_json("""(async () => {
+        const cr = await __lit.mod('cacherep');
+        """ + IO_JS + """
+        const key = """ + key + """;
+        const start = 3 * 65536 + 100;
+        const end = start + 900;
+        const sparse0 = { ...hub.wantStats };
+        const sparse = await cr.getCacheReplica(key, io, { start, end });
+        const sparse1 = { ...hub.wantStats };
+        // The keeper drops a repeated getblob for two seconds as an
+        // anti-amplification rule. This measurement intentionally cold-reads
+        // the same keymap twice, so wait out that window instead of measuring
+        // the keeper's repeat-drop as a missing chunk.
+        await new Promise((r) => setTimeout(r, 2100));
+        const full0 = { ...hub.wantStats };
+        const full = await cr.getCacheReplica(key, io);
+        const full1 = { ...hub.wantStats };
+        let diag = null;
+        if (!full && sparse?.keymap) {
+            const cp = await __lit.mod('chunkrep');
+            const mb = await hub.getBlob(sparse.keymap.root, undefined, null);
+            const m = mb && cp.chunkrepParse(mb);
+            const chunks = [];
+            if (m) {
+                for (const h of m.hashes) {
+                    const b = await hub.getBlob(h, undefined, null);
+                    chunks.push(b ? b.byteLength : -1);
+                }
+            }
+            diag = { manifest: !!m, chunks, alive: !!hub.host?.alive, hostGets: hub.wantStats.hostGets };
+        }
+        return {
+            sparseLen: sparse?.bytes.byteLength ?? -1,
+            sparseText: sparse ? new TextDecoder().decode(sparse.bytes).slice(0, 20) : '',
+            sparseMoved: sparse?.moved ?? null,
+            keymap: sparse?.keymap ?? null,
+            fullLen: full?.bytes.byteLength ?? -1,
+            fullMoved: full?.moved ?? null,
+            sparseGets: sparse1.hostGets - sparse0.hostGets,
+            fullGets: full1.hostGets - full0.hostGets,
+            correct: !!full && new TextDecoder().decode(full.bytes) === JSON.stringify({ artifact: 'x'.repeat(""" + f"{ARTIFACT_BYTES}" + """) }),
+            diag,
+        };
+    })()""")?;
+    print(f"  measured: {json_of(m)}");
+    let sparse_len = m.get("sparseLen").int_or(-1);
+    t.expect("the sparse range round-trips", sparse_len == 900 && m.get("sparseText").str_or("") == "xxxxxxxxxxxxxxxxxxxx", json_of(m));
+    t.expect("the sparse fetch moves one chunk", m.get("sparseMoved").get("chunks").int_or(-1) == 1, json_of(m.get("sparseMoved")));
+    t.expect("the sparse fetch hits the keeper for keymap, manifest, and one chunk", m.get("sparseGets").int_or(-1) == 3, json_of(m.get("sparseGets")));
+    t.expect("the full artifact round-trips byte for byte",
+        m.get("correct") == Value::Bool(true) && m.get("fullLen").int_or(-1) == sparse_len - 900 + ARTIFACT_BYTES + 15, json_of(m));
+    let full_chunks = m.get("fullMoved").get("chunks").int_or(-1);
+    let want_chunks = (ARTIFACT_BYTES + 15 + 65535) ~/ 65536;
+    t.expect("the full fetch moves every chunk", full_chunks == want_chunks, json_of(m.get("fullMoved")));
+    let full_gets = m.get("fullGets").int_or(-1);
+    t.expect("the full fetch hits the keeper once per part", full_gets == full_chunks + 2, f"{full_gets} vs {full_chunks + 2}");
+
+    // Best-effort cleanup of this throwaway person's immutable blobs. The
+    // artifact is recomputed cache data; deleting it exercises exactly the
+    // absence rule and keeps the dev keeper small. Wait out the same
+    // repeat-read cooldown before reading the keymap and manifest again.
+    b.elapse(2100);
+    let deleted = b.eval_js("""(async () => {
+        const cr = await __lit.mod('cacherep');
+        const bs = await __lit.mod('blobseal');
+        """ + IO_JS + """
+        const got = await cr.getCacheReplica(""" + key + """, io, { start: 0, end: 1 });
+        if (!got) return 0;
+        const manifestBytes = await hub.getBlob(got.keymap.root, undefined, null);
+        if (!manifestBytes) return 0;
+        const view = new DataView(manifestBytes.buffer, manifestBytes.byteOffset, manifestBytes.byteLength);
+        const count = view.getUint32(16, true);
+        const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+        const ids = [got.keymap.id, await bs.sealedId(got.keymap.root)];
+        for (let i = 0; i < count; i++) ids.push(await bs.sealedId(hex(manifestBytes.subarray(20 + i * 32, 20 + (i + 1) * 32))));
+        return (await hub.delBlobs(ids)).n;
+    })()""") absolve |_best_effort| Value::Null;
+    if deleted != Value::Null { print(f"  cleanup deleted {json_of(deleted)} keeper blobs"); }
+    return;
+}
+
+fn main() {
+    let t = Checks::new();
+    let n = start_net() absolve |e| { print(f"chunkrep_try: {e}"); sys::exit(2); };
+    run(n, t) absolve |e| { t.expect("suite ran to the end", false, f"{e}"); };
+    n.stop();
+    sys::exit(if t.ok { 0 } else { 1 });
+}
+
+main();

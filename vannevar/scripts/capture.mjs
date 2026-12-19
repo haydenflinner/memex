@@ -764,7 +764,7 @@ export const SHOTS = [
 // Pictures and films of the eight trail pages of the Nina edition, for
 // the notes beside the essay on /as-we-may-think. `mint` shots boot the
 // app quiet (`?demo`) and mint only the edition's nine pages, the way
-// host/web/e2e/aswe_try.js does, instead of the whole bundle. Their area
+// host/web/e2e/aswe_try.lina does, instead of the whole bundle. Their area
 // is `aswe`, which no home-page slot asks for.
 const ASWE_FIG = `c.kind === 'widget' || (c.kind === 'prose' && c.text.startsWith('#fig('))`;
 /// Drag the slider of the widget card whose text starts with `name`

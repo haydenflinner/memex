@@ -2,7 +2,7 @@
 //
 // Sources: the old loop's telemetry (~/.nina/foreman/journal.jsonl:
 // start, change, mailed), the new loop's intent log (intents.jsonl,
-// tools/foreman-loop/foreman_loop.py), and Orca's mail, where each mailed
+// tools/memex-foreman/foreman-loop.lina), and Orca's mail, where each mailed
 // change arrives as "foreman page: your voice". A delivery found in Orca's
 // mail is evidence; the loop's own `mailed` line is only its claim.
 //
@@ -22,7 +22,7 @@ export function foremanTrace({ journal, intents, mail = [], home = '~/.nina/fore
         title: 'The foreman loop, live: a cycle of the old loop, the switch-over, the new loop',
         clock: 'wall-ms',
         determinism: 'recorded',
-        source: { kind: 'foreman-loop', paths: [`${home}/journal.jsonl`, `${home}/intents.jsonl`], code: 'tools/foreman-loop/foreman_loop.py' },
+        source: { kind: 'foreman-loop', paths: [`${home}/journal.jsonl`, `${home}/intents.jsonl`], code: 'tools/memex-foreman/foreman-loop.lina' },
     });
     tb.worldline('person', 'the person (foreman page)', 'person');
     tb.worldline('v1', 'foreman loop v1 (journal.jsonl)', 'process');

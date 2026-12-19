@@ -1,0 +1,619 @@
+/// tools/memex-clipboard/prove.lina — live proofs for the clipboard page,
+/// against a throwaway thin.
+///
+/// Subsumes `host/quick/clipboard/prove.py`.
+///
+///     tools/memex clipboard-prove --port 4471 [--out DIR]
+///
+/// Run it against a thin whose person is disposable, never the one that holds
+/// the real clipboard. It creates pages named with a fresh run id and uses a
+/// private pasteboard, so the user's clipboard and v1 never see it.
+///
+/// 1. round trip: the page projects the same files from clipboard.memex and
+///    from its copy published into Nina, and swiftc builds clipwatch.
+/// 2. hash: `clipwatch b3` equals the thin's own putblob token.
+/// 3. capture: clipwatch on a private pasteboard piped into clipd stores
+///    text, an image and files as data, refuses over-cap items and folders,
+///    and keeps a concealed clip as metadata only.
+/// 4. v1 parity: the same text, concealed and non-text events give the same
+///    card text through v1's clipboard-loop.py and through clipd.
+/// 5. retention: synthetic files against a 300 KiB budget shed the largest
+///    unpinned clip, keep the pinned one, skip and drop bytes that sit on
+///    another page (`skip into-nina`), and write the status card.
+/// 6. ceiling: one 8 MiB clip stores and the page stays synced.
+
+use "./lib";
+use std::Path;
+use std::archive;
+use std::bytes;
+use std::bytes::Bytes;
+use std::crypto;
+use std::fs;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+const KIB: int = 1024;
+
+fn repo_root() -> str {
+    let root = Path::here().parent()!.parent()!;
+    (root.resolve() absolve |_| root).to_string()
+}
+
+fn lina_bin() -> str {
+    sys::env("LINA_BIN") ?? (repo_root() + "/tools/lina")
+}
+
+fn arg_val(argv: [str], name: str, fallback: str) -> str {
+    for i in 0..argv.len() {
+        if argv[i] == name && i + 1 < argv.len() { return argv[i + 1]; }
+    }
+    fallback
+}
+
+fn run_id() -> str {
+    crypto::sha256(f"{time::now_ms()}-{sys::pid()}").slice(0, 6)
+}
+
+fn pseudo_bytes(n: int, seed: int) -> Bytes {
+    let vals: [int] = [];
+    let s = seed;
+    for _ in 0..n {
+        s = (s * 1103515245 + 12345) mod 2147483648;
+        vals.push((s div 65536) mod 256);
+    }
+    bytes::from_list(vals)!
+}
+
+// ── Pure-Lina minimal valid PNG encoder (RFC 1950/1951 stored blocks) ────────
+
+fn u32_be(n: int) -> [int] {
+    [(n div 16777216) mod 256, (n div 65536) mod 256, (n div 256) mod 256, n mod 256]
+}
+
+fn crc32_bytes(data: [int]) -> int {
+    let crc = 4294967295;
+    for b in data {
+        let x = (crc ^ b) mod 256;
+        let c = x;
+        for _ in 0..8 {
+            if (c mod 2) == 1 {
+                c = (c div 2) ^ 3988292384;
+            } else {
+                c = c div 2;
+            }
+        }
+        crc = (crc div 256) ^ c;
+    }
+    crc ^ 4294967295
+}
+
+fn adler32_bytes(data: [int]) -> int {
+    let a = 1;
+    let b = 0;
+    for byte in data {
+        a = (a + byte) mod 65521;
+        b = (b + a) mod 65521;
+    }
+    b * 65536 + a
+}
+
+fn zlib_stored(raw: [int]) -> [int] {
+    let out = [120, 1];
+    let i = 0;
+    while i < raw.len() {
+        let rem = raw.len() - i;
+        let blen = if rem > 65535 { 65535 } else { rem };
+        let last = if i + blen >= raw.len() { 1 } else { 0 };
+        out.push(last);
+        out.push(blen mod 256);
+        out.push((blen div 256) mod 256);
+        let nlen = 65535 - blen;
+        out.push(nlen mod 256);
+        out.push((nlen div 256) mod 256);
+        for k in 0..blen { out.push(raw[i + k]); }
+        i += blen;
+    }
+    for byte in u32_be(adler32_bytes(raw)) { out.push(byte); }
+    out
+}
+
+fn png_chunk(tag: [int], payload: [int]) -> [int] {
+    let out = u32_be(payload.len());
+    let body: [int] = [];
+    for b in tag { out.push(b); body.push(b); }
+    for b in payload { out.push(b); body.push(b); }
+    for b in u32_be(crc32_bytes(body)) { out.push(b); }
+    out
+}
+
+fn make_png(w: int, h: int, seed: int) -> Bytes {
+    let raw: [int] = [];
+    let s = seed;
+    for _ in 0..h {
+        raw.push(0);
+        for _ in 0..(w * 3) {
+            s = (s * 1103515245 + 12345) mod 2147483648;
+            raw.push((s div 65536) mod 256);
+        }
+    }
+    let sig = [137, 80, 78, 71, 13, 10, 26, 10];
+    let ihdr_data: [int] = [];
+    for b in u32_be(w) { ihdr_data.push(b); }
+    for b in u32_be(h) { ihdr_data.push(b); }
+    for b in [8, 2, 0, 0, 0] { ihdr_data.push(b); }
+    let idat_data = zlib_stored(raw);
+    let out: [int] = [];
+    for b in sig { out.push(b); }
+    for b in png_chunk([73, 72, 68, 82], ihdr_data) { out.push(b); }
+    for b in png_chunk([73, 68, 65, 84], idat_data) { out.push(b); }
+    for b in png_chunk([73, 69, 78, 68], []) { out.push(b); }
+    bytes::from_list(out)!
+}
+
+check {
+    let p = make_png(2, 2, 7);
+    let bs = p.to_list();
+    bs.len() > 30 && bs[0] == 137 && bs[1] == 80 && bs[2] == 78 && bs[3] == 71
+}
+
+// ── Proof context ────────────────────────────────────────────────────────────
+
+/// The args of one `read` page: up to 200 cards after the card id `after`.
+fn read_args(page: str, after: str) -> {Value} {
+    let a: {Value} = dict::new();
+    a["page"] = Value::String(page);
+    a["limit"] = Value::Number(200.0);
+    if after != "" { a["after"] = Value::String(after); }
+    a
+}
+
+struct ProofCtx {
+    port: str,
+    out: str,
+    run: str,
+    secret: str,
+    results: {Value},
+    passed: int,
+    failed: int,
+}
+
+impl ProofCtx {
+    fn check_item(self, name: str, ok: bool, detail: str) {
+        let entry: {Value} = dict::new();
+        entry["ok"] = Value::Bool(ok);
+        entry["detail"] = Value::String(detail);
+        self.results[name] = Value::Object(entry);
+        if ok { self.passed += 1; } else { self.failed += 1; }
+        let tag = if ok { "PASS" } else { "FAIL" };
+        print(f"{tag}  {name}  {detail}");
+    }
+
+    fn issue(self, op: str, args: {Value}) -> Value! {
+        bridge_issue(self.port, op, Value::Object(args))
+    }
+
+    fn create_page(self, name: str) -> ()! {
+        let a: {Value} = dict::new();
+        a["name"] = Value::String(name);
+        self.issue("create", a)?;
+        return;
+    }
+
+    fn cards(self, page: str) -> ([Value], Value)! {
+        let all: [Value] = [];
+        let last_r = self.issue("read", read_args(page, ""))?;
+        loop {
+            let batch = last_r.get("cards").as_array() ?? [];
+            for c in batch { all.push(c); }
+            if last_r.get("more") != Value::Bool(true) || batch.len() == 0 { break; }
+            let lid = batch[batch.len() - 1].get("id").str_or("");
+            let after = if lid.len() >= 8 { lid.slice(0, 8) } else { lid };
+            last_r = self.issue("read", read_args(page, after))?;
+        }
+        // Sort by (y, x)
+        for i in 1..all.len() {
+            let cur = all[i];
+            let cy = cur.get("y").float_or(0.0);
+            let cx = cur.get("x").float_or(0.0);
+            let j = i;
+            while j > 0 {
+                let py = all[j - 1].get("y").float_or(0.0);
+                let px = all[j - 1].get("x").float_or(0.0);
+                if py > cy || (py == cy && px > cx) {
+                    all[j] = all[j - 1];
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+            all[j] = cur;
+        }
+        (all, last_r)
+    }
+
+    fn get_blob(self, token: str, page: str) -> (Bytes, str)! {
+        let a: {Value} = dict::new();
+        a["hash"] = Value::String(token);
+        a["page"] = Value::String(page);
+        let r = self.issue("getblob", a)?;
+        let data = bytes::from_base64(r.get("data").str_or(""))?;
+        (data, r.get("from").str_or(""))
+    }
+
+    fn rules_page(self, page: str, rules: str) -> ()! {
+        let rname = page + " rules";
+        self.create_page(rname)?;
+        let a: {Value} = dict::new();
+        a["page"] = Value::String(rname);
+        a["kind"] = Value::String("md");
+        a["text"] = Value::String(f"rules for the proof\n\n```rules\n{rules}\n```\n");
+        self.issue("insert", a)?;
+        return;
+    }
+
+    fn run_clipd(self, page: str, events_jsonl: str, extra: [str]) -> process::Output! {
+        self.create_page(page)?;
+        let argv = ["run", self.out + "/clipd.lina", "--"];
+        for e in extra { argv.push(e); }
+        let ch = process::spawn(
+            lina_bin(),
+            argv,
+            SpawnOpts::new().stdin("pipe").stdout("pipe").stderr("pipe").env({ "CLIP_PORT": self.port, "CLIP_PAGE": page }),
+        )?;
+        ch.write_stdin(events_jsonl)?;
+        ch.close_stdin();
+        let out_lines: [str] = [];
+        let err_lines: [str] = [];
+        let code = 0;
+        let done = false;
+        while !done {
+            for ev in process::poll_events([ch], 500) {
+                match ev {
+                    ProcEvent::Stdout { id: _, line } => { out_lines.push(line); }
+                    ProcEvent::Stderr { id: _, line } => { err_lines.push(line); }
+                    ProcEvent::Exited { id: _, code: c, signal: _ } => { code = c ?? 1; done = true; }
+                    _ => {}
+                }
+            }
+        }
+        process::Output { code, stdout = out_lines.join("\n"), stderr = err_lines.join("\n") }
+    }
+
+    fn b3(self, path: str) -> str! {
+        let res = process::output(self.out + "/clipwatch", ["b3", path])?;
+        if res.code != 0 { raise t"clipwatch b3 failed: {res.stderr}"; }
+        res.stdout.trim()
+    }
+}
+
+fn step1_round_trip(ctx: ProofCtx) -> ()! {
+    let memex = repo_root() + "/host/quick/clipboard/clipboard.memex";
+    let text = fs::read(memex)?;
+    let a = tangle_text(text)?;
+    write_tangled(a, ctx.out)?;
+    let page = f"clipboard source {ctx.run}";
+    publish_page(ctx.port, page, text)?;
+    let b = tangle_text(page_text(ctx.port, page)?)?;
+    let same = a.len() == b.len();
+    if same {
+        for i in 0..a.len() {
+            if a[i].name != b[i].name || a[i].source != b[i].source { same = false; }
+        }
+    }
+    let summary = a.map(|f| f"{f.name} {f.source.len()}B").join(", ");
+    ctx.check_item("round-trip: page in Nina projects the same files as clipboard.memex", same, summary);
+    let t0 = time::now_ms();
+    let res = process::output("swiftc", ["-O", "-o", ctx.out + "/clipwatch", ctx.out + "/clipwatch.swift"])?;
+    if res.code != 0 { raise t"swiftc failed: {res.stderr}"; }
+    ctx.check_item("round-trip: swiftc builds the projected clipwatch", true, f"{(time::now_ms() - t0) div 1000}s");
+    return;
+}
+
+fn step2_hash(ctx: ProofCtx) -> ()! {
+    let page = f"hash {ctx.run}";
+    ctx.create_page(page)?;
+    let bad: [str] = [];
+    for n in [1, 64, 1024, 1025, 4097, 100003, 1048583] {
+        let p = ctx.out + f"/h{n}";
+        let data = pseudo_bytes(n, n + 17);
+        fs::write_bytes(p, data)?;
+        let a: {Value} = dict::new();
+        a["page"] = Value::String(page);
+        a["data"] = Value::String(data.to_base64());
+        let put_res = ctx.issue("putblob", a)?;
+        let tok = put_res.get("token").str_or("");
+        if tok.slice_from(5) != ctx.b3(p)? { bad.push(f"{n}"); }
+    }
+    ctx.check_item("hash: clipwatch b3 equals the thin's putblob token", bad.len() == 0, f"7 sizes, mismatches [{bad.join(", ")}]");
+    return;
+}
+
+fn step3_capture(ctx: ProofCtx) -> ()! {
+    let page = f"clip {ctx.run}";
+    ctx.rules_page(page, "budget 3MiB\nitem-cap 1MiB")?;
+    ctx.create_page(page)?;
+    let board = f"nina-proof-{ctx.run}";
+    let spool = ctx.out + "/spool";
+    let env_map = { "CLIP_PORT": ctx.port, "CLIP_PAGE": page, "CLIP_PASTEBOARD": board, "CLIP_SPOOL": spool };
+    let watch = process::spawn(ctx.out + "/clipwatch", [], SpawnOpts::new().stdin("ignore").stdout("pipe").stderr("pipe").env(env_map))?;
+    let image = make_png(96, 64, 123);
+    let notes_chunks: [str] = [];
+    for _ in 0..4000 { notes_chunks.push("the clipboard remembers what the machine forgets\n"); }
+    let notes = bytes::from_utf8(notes_chunks.join(""));
+    let noise = pseudo_bytes(600 * KIB, 777);
+    let img_path = ctx.out + "/shot.png";
+    let notes_path = ctx.out + "/notes.txt";
+    let noise_path = ctx.out + "/noise.bin";
+    let huge_path = ctx.out + "/huge.bin";
+    let folder_path = ctx.out + "/a folder";
+    fs::write_bytes(img_path, image)?;
+    fs::write_bytes(notes_path, notes)?;
+    fs::write_bytes(noise_path, noise)?;
+    fs::write_bytes(huge_path, pseudo_bytes(5 * 1024 * KIB, 999))?;
+    fs::make_dir(folder_path)?;
+
+    let puts = [
+        ("text", f"proof text {ctx.run}"),
+        ("concealed", ctx.secret),
+        ("image", img_path),
+        ("file", notes_path),
+        ("file", noise_path),
+        ("file", huge_path),
+        ("file", folder_path),
+    ];
+    let events_lines: [str] = [];
+    let pump = |ms: int| {
+        let end = time::now_ms() + ms;
+        while time::now_ms() < end {
+            for ev in process::poll_events([watch], 100) {
+                match ev {
+                    ProcEvent::Stdout { id: _, line } => { events_lines.push(line); }
+                    _ => {}
+                }
+            }
+        }
+    };
+    pump(1000);
+    for (kind, arg) in puts {
+        let r = process::output("env", [f"CLIP_PORT={ctx.port}", f"CLIP_PAGE={page}", f"CLIP_PASTEBOARD={board}", f"CLIP_SPOOL={spool}", ctx.out + "/clipwatch", "put", kind, arg])?;
+        if r.code != 0 { raise t"clipwatch put {kind} failed: {r.stderr}"; }
+        pump(1500);
+    }
+    pump(3000);
+    watch.kill("SIGTERM") absolve |_why| {};
+    pump(500);
+    let events_text = events_lines.join("\n") + "\n";
+    fs::write(ctx.out + "/capture-events.jsonl", events_text)?;
+    let d_res = ctx.run_clipd(page, events_text, [])?;
+    fs::write(ctx.out + "/capture-clipd.log", d_res.stdout + "\n" + d_res.stderr)?;
+
+    let (cs, raw) = ctx.cards(page)?;
+    let dump = parse::to_json(raw)?;
+    let texts = cs.map(|c| c.get("text").str_or(""));
+    ctx.check_item("capture: seven pasteboard writes gave seven cards", cs.len() == 7, f"{cs.len()} cards");
+    ctx.check_item("capture: text card holds the text", texts.any(|t| t.contains(f"proof text {ctx.run}")), "");
+    let conceal = texts.filter(|t| t.contains("concealed clip"));
+    let log_txt = fs::read(ctx.out + "/capture-clipd.log") absolve |_| "";
+    ctx.check_item(
+        "capture: concealed clip is a metadata card, the secret is nowhere",
+        conceal.len() == 1 && !dump.contains(ctx.secret) && !events_text.contains(ctx.secret) && !log_txt.contains(ctx.secret),
+        "secret absent from page JSON, watcher output and clipd log",
+    );
+    let img_tok = "";
+    let notes_tok = "";
+    let noise_tok = "";
+    for c in cs {
+        let tok = c.get("props").get("clip-token").str_or("");
+        let nm = c.get("props").get("clip-name").str_or("");
+        if c.get("kind").str_or("") == "image" && tok != "" { img_tok = tok; }
+        if nm == "notes.txt.gz" && tok != "" { notes_tok = tok; }
+        if nm == "noise.bin" && tok != "" { noise_tok = tok; }
+    }
+    if img_tok != "" {
+        let (got, frm) = ctx.get_blob(img_tok, page)?;
+        ctx.check_item("capture: image card's blob is the pasteboard PNG, byte for byte", got.to_hex() == image.to_hex(), f"{got.len()}B from {frm}");
+    } else {
+        ctx.check_item("capture: image card's blob is the pasteboard PNG, byte for byte", false, "no image card");
+    }
+    if notes_tok != "" {
+        let (got, _) = ctx.get_blob(notes_tok, page)?;
+        let decomp = archive::gzip_decompress(got)?;
+        ctx.check_item("capture: compressible file stored gzipped, gunzips to the original", decomp.to_hex() == notes.to_hex(), f"{notes.len()}B raw -> {got.len()}B stored");
+    } else {
+        ctx.check_item("capture: compressible file stored gzipped, gunzips to the original", false, "missing notes.txt.gz");
+    }
+    if noise_tok != "" {
+        let (got, _) = ctx.get_blob(noise_tok, page)?;
+        ctx.check_item("capture: incompressible file stored raw", got.to_hex() == noise.to_hex(), "");
+    } else {
+        ctx.check_item("capture: incompressible file stored raw", false, "missing noise.bin");
+    }
+    ctx.check_item("capture: file over the 1 MiB item cap is a note, not data", texts.any(|t| t.contains("huge.bin") && t.contains("item cap, not stored")), "");
+    ctx.check_item("capture: folder is a note", texts.any(|t| t.contains("folders are not stored")), "");
+    let spool_empty = if fs::is_dir(spool) { (fs::list_dir(spool) absolve |_| []).len() == 0 } else { true };
+    ctx.check_item("capture: spool is empty afterwards", spool_empty, "");
+    ctx.check_item("capture: the page synced", raw.get("synced") == Value::Bool(true), f"synced={parse::to_json(raw.get("synced")) absolve |_| "?"}");
+    return;
+}
+
+fn step4_v1_parity(ctx: ProofCtx) -> ()! {
+    let v1 = expand_home("~/.nina/clipboard/clipboard-loop.py");
+    if !fs::is_file(v1) {
+        ctx.check_item("v1 parity: skipped (no v1 clipboard-loop.py installed)", true, v1);
+        return;
+    }
+    let ts = time::now_ms().to_float() / 1000.0;
+    let x8192_parts: [str] = [];
+    for _ in 0..8192 { x8192_parts.push("x"); }
+    let x8192 = x8192_parts.join("");
+    let lines = [
+        f"{{\"ts\":{ts},\"kind\":\"text\",\"chars\":11,\"text\":\"parity {ctx.run}\"}}",
+        f"{{\"ts\":{ts + 1.0},\"kind\":\"concealed\",\"note\":\"password-manager clip, content not recorded\"}}",
+        f"{{\"ts\":{ts + 2.0},\"kind\":\"nontext\",\"types\":[\"public.png\",\"public.tiff\"]}}",
+        f"{{\"ts\":{ts + 3.0},\"kind\":\"text\",\"chars\":9000,\"truncated\":true,\"text\":\"{x8192}\"}}",
+    ].join("\n") + "\n";
+    ctx.create_page("clipboard")?;
+    let (before_cs, _) = ctx.cards("clipboard")?;
+    let before = before_cs.len();
+    let ch = process::spawn("python3", [v1], SpawnOpts::new().stdin("pipe").stdout("pipe").stderr("pipe").env({ "CLIP_PORT": ctx.port, "CLIP_PAGE": "clipboard" }))?;
+    ch.write_stdin(lines)?;
+    ch.close_stdin();
+    ch.wait()?;
+    let (after_v1, _) = ctx.cards("clipboard")?;
+    let v1_texts = after_v1.slice(before, after_v1.len()).map(|c| c.get("text").str_or(""));
+    let page = f"parity {ctx.run}";
+    ctx.run_clipd(page, lines, [])?;
+    let (after_v2, _) = ctx.cards(page)?;
+    let v2_texts = after_v2.map(|c| c.get("text").str_or(""));
+    ctx.check_item("v1 parity: text, concealed, non-text and truncated cards are identical", v1_texts == v2_texts, f"{v1_texts.len()} v1 cards, {v2_texts.len()} v2 cards");
+    return;
+}
+
+fn step5_retention(ctx: ProofCtx) -> ()! {
+    let page = f"ret {ctx.run}";
+    ctx.rules_page(page, "budget 300KiB\nitem-cap 200KiB\npin name keep-*\nskip into-nina")?;
+    let elsewhere = f"elsewhere {ctx.run}";
+    ctx.create_page(elsewhere)?;
+
+    let specs = [
+        ("keep-a.bin", 120 * KIB),
+        ("big1.bin", 150 * KIB),
+        ("mid.bin", 90 * KIB),
+        ("small.bin", 40 * KIB),
+        ("dup.bin", 50 * KIB),
+        ("over.bin", 250 * KIB),
+    ];
+    let fpaths: [str] = [];
+    let fb3s: [str] = [];
+    let ev_lines: [str] = [];
+    let t0 = time::now_ms().to_float() / 1000.0;
+    for i in 0..specs.len() {
+        let (nm, sz) = specs[i];
+        let p = ctx.out + "/" + nm;
+        fs::write_bytes(p, pseudo_bytes(sz, 500 + i * 313))?;
+        let h = ctx.b3(p)?;
+        fpaths.push(p);
+        fb3s.push(h);
+        ev_lines.push(f"{{\"ts\":{t0 + i.to_float()},\"kind\":\"files\",\"app\":\"com.apple.finder\",\"files\":[{{\"path\":\"{p}\",\"name\":\"{nm}\",\"bytes\":{sz},\"b3\":\"{h}\"}}]}}");
+    }
+    let put_elsewhere = |nm: str, p: str| -> ()! {
+        let raw = fs::read_bytes(p)?;
+        let pa: {Value} = dict::new();
+        pa["page"] = Value::String(elsewhere);
+        pa["data"] = Value::String(raw.to_base64());
+        let put_res = ctx.issue("putblob", pa)?;
+        let tok = put_res.get("token").str_or("");
+        let ia: {Value} = dict::new();
+        ia["page"] = Value::String(elsewhere);
+        ia["kind"] = Value::String("file");
+        ia["text"] = Value::String(f"{nm}\nfile application/octet-stream {tok}\n");
+        ctx.issue("insert", ia)?;
+        return;
+    };
+    put_elsewhere("dup.bin", fpaths[4])?;
+    ctx.run_clipd(page, ev_lines.join("\n") + "\n", [])?;
+    let (cs, _) = ctx.cards(page)?;
+    let live: [str] = [];
+    for c in cs {
+        if c.get("props").get("clip-token").str_or("") != "" { live.push(c.get("props").get("clip-name").str_or("")); }
+    }
+    let texts = cs.map(|c| c.get("text").str_or(""));
+    ctx.check_item("retention: over budget, the largest unpinned clip (big1, 150 KiB) is shed", !live.contains("big1.bin") && texts.any(|x| x.contains("big1.bin") && x.contains("shed by retention")), f"live [{live.join(", ")}]");
+    ctx.check_item("retention: the pinned clip survives", live.contains("keep-a.bin"), "");
+    ctx.check_item("retention: bytes already on another page are never stored (skip into-nina)", !live.contains("dup.bin") && texts.any(|x| x.contains("dup.bin") && x.contains("skip into-nina")), "");
+    ctx.check_item("retention: over the item cap is a note", texts.any(|x| x.contains("over.bin") && x.contains("item cap")), "");
+
+    let later_path = ctx.out + "/later.bin";
+    fs::write_bytes(later_path, pseudo_bytes(30 * KIB, 888))?;
+    let later_b3 = ctx.b3(later_path)?;
+    ctx.run_clipd(page, f"{{\"ts\":{time::now_ms().to_float() / 1000.0},\"kind\":\"files\",\"files\":[{{\"path\":\"{later_path}\",\"name\":\"later.bin\",\"bytes\":{30 * KIB},\"b3\":\"{later_b3}\"}}]}}\n", [])?;
+    put_elsewhere("later.bin", later_path)?;
+    let sw = ctx.run_clipd(page, "", ["sweep"])?;
+    let rep = parse::from_json(sw.stdout)?;
+    let (cs2, _) = ctx.cards(page)?;
+    let live2: [str] = [];
+    let used = 0;
+    for c in cs2 {
+        if c.get("props").get("clip-token").str_or("") != "" {
+            live2.push(c.get("props").get("clip-name").str_or(""));
+            used += c.get("props").get("clip-bytes").str_or("0").to_int() ?? 0;
+        }
+    }
+    let dropped_act = (rep.get("actions").as_array() ?? []).any(|a| a.get("verb").str_or("") == "drop");
+    ctx.check_item("retention: a sweep drops a stored clip once its bytes reach another page", !live2.contains("later.bin") && dropped_act, parse::to_json(rep.get("actions")) absolve |_| "?");
+    ctx.check_item("retention: the page holds no more than its budget", used <= 300 * KIB, f"{used div KIB} KiB of 300 KiB in [{live2.join(", ")}]");
+    let (_, frm) = ctx.get_blob(fb3s[1], page) absolve |_| (bytes::zeros(0), "nowhere");
+    ctx.check_item("retention: the shed blob left the page state", frm != "page", f"getblob answers from {frm}");
+    let (rcs, _) = ctx.cards(page + " rules")?;
+    let status_cs = rcs.filter(|c| c.get("props").get("clip-role").str_or("") == "status");
+    ctx.check_item("retention: one status card on the rules page", status_cs.len() == 1, if status_cs.len() > 0 { status_cs[0].get("text").str_or("").replace("\n", " / ").slice(0, 200) } else { "" });
+    ctx.results["retention-report"] = rep;
+    return;
+}
+
+fn step6_ceiling(ctx: ProofCtx) -> ()! {
+    let page = f"ceiling {ctx.run}";
+    ctx.rules_page(page, "item-cap 8MiB")?;
+    let sz = 8 * 1024 * KIB;
+    let p = ctx.out + "/eight.bin";
+    fs::write_bytes(p, pseudo_bytes(sz, 1337))?;
+    let h = ctx.b3(p)?;
+    let t0 = time::now_ms();
+    ctx.run_clipd(page, f"{{\"ts\":{t0.to_float() / 1000.0},\"kind\":\"files\",\"files\":[{{\"path\":\"{p}\",\"name\":\"eight.bin\",\"bytes\":{sz},\"b3\":\"{h}\"}}]}}\n", [])?;
+    let (cs, raw) = ctx.cards(page)?;
+    let stored = cs.any(|c| c.get("props").get("clip-bytes").str_or("") == f"{sz}");
+    ctx.check_item("ceiling: an 8 MiB clip stores and the page stays synced", stored && raw.get("synced") == Value::Bool(true), f"{((time::now_ms() - t0).to_float() / 1000.0).format(1)}s");
+    return;
+}
+
+fn main() {
+    let argv = sys::args();
+    let port = arg_val(argv, "--port", "4471");
+    let out = arg_val(argv, "--out", "");
+    if out == "" {
+        out = fs::mkdtemp("clip-prove-") absolve |e| {
+            sys::eprint(f"clipboard-prove: mkdtemp failed: {e}");
+            sys::exit(1);
+        };
+    }
+    let rid = run_id();
+    let ctx = ProofCtx {
+        port,
+        out,
+        run = rid,
+        secret = "hunter2-correct-horse-" + rid,
+        results = dict::new(),
+        passed = 0,
+        failed = 0,
+    };
+    print(f"run {ctx.run}, out {ctx.out}, thin :{ctx.port}");
+    let st = ctx.issue("status", dict::new()) absolve |e| {
+        sys::eprint(f"clipboard-prove: thin :{ctx.port} unreachable: {e}");
+        sys::exit(1);
+    };
+    if st.get("name").str_or("") == "macnative" {
+        sys::eprint("prove: refusing the real clipboard thin; start a throwaway thin");
+        sys::exit(1);
+    }
+    step1_round_trip(ctx) absolve |e| { ctx.check_item("step1_round_trip", false, f"{e}"); };
+    step2_hash(ctx) absolve |e| { ctx.check_item("step2_hash", false, f"{e}"); };
+    step3_capture(ctx) absolve |e| { ctx.check_item("step3_capture", false, f"{e}"); };
+    step4_v1_parity(ctx) absolve |e| { ctx.check_item("step4_v1_parity", false, f"{e}"); };
+    step5_retention(ctx) absolve |e| { ctx.check_item("step5_retention", false, f"{e}"); };
+    step6_ceiling(ctx) absolve |e| { ctx.check_item("step6_ceiling", false, f"{e}"); };
+
+    let ev: {Value} = dict::new();
+    ev["run"] = Value::String(ctx.run);
+    ev["port"] = Value::String(ctx.port);
+    ev["results"] = Value::Object(ctx.results);
+    fs::write(ctx.out + "/evidence.json", parse::to_json(Value::Object(ev)) absolve |_| "{}") absolve |_why| {};
+    print(f"\n{ctx.passed} checks passed, {ctx.failed} failed; evidence {ctx.out}/evidence.json");
+    sys::exit(if ctx.failed == 0 { 0 } else { 1 });
+}
+
+main();
