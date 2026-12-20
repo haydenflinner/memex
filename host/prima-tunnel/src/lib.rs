@@ -27,6 +27,7 @@
 //! `ticket` to dial from a tab.
 
 pub mod connect;
+pub mod ephemeral;
 pub mod flows;
 #[cfg(feature = "native")]
 pub mod front;

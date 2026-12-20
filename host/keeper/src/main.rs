@@ -190,6 +190,9 @@ async fn main() {
     let admtok = std::env::var("KEEPER_ADMIN_TOKEN")
         .ok()
         .filter(|s| !s.is_empty());
+    let mut tunnel_secret = std::env::var("KEEPER_TUNNEL_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty());
 
     let mut args = std::env::args().skip(1).peekable();
     // `keeper admin …`: one operator command against a state dir.
@@ -272,6 +275,7 @@ async fn main() {
             "--blob-cap" => blob_cap = size_arg(args.next()),
             "--blob-pool" => blob_pool = size_arg(args.next()),
             "--disk-floor" => disk_floor = size_arg(args.next()),
+            "--tunnel-secret" => tunnel_secret = Some(args.next().unwrap_or_else(|| usage())),
             _ => usage(),
         }
     }
@@ -296,6 +300,9 @@ async fn main() {
             r.set_devnet(devnet_on);
             literate_keeper::push::allow_private_http(devnet_on);
             r.set_welcome(welcome);
+            if let Some(ref ts) = tunnel_secret {
+                r.set_tunnel_keycard_secret(ts.clone());
+            }
             r
         }
         Err(e) => {
@@ -1545,6 +1552,17 @@ async fn serve_http(
             const CACHE_5M: &str = "cache-control: public, max-age=300\r\n";
             let route = path.split('?').next().unwrap_or("/");
             let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            // Ephemeral per-session page tunnel control + inbound routing (`/v1/tunnel/*`, `/t/<slug>`).
+            if route.starts_with("/v1/tunnel/") || route.starts_with("/t/") {
+                if let Some(resp) = world
+                    .lock()
+                    .await
+                    .tunnel_http(method, route, query, &head, body_bytes)
+                {
+                    let _ = sock.write_all(&resp.to_wire_bytes()).await;
+                    return;
+                }
+            }
             // One more response header line, for the routes a shared
             // cache may keep. Empty for every other route.
             let mut extra = "";

@@ -35,6 +35,7 @@ pub mod link;
 pub mod moderation;
 pub mod mls;
 pub mod names;
+pub mod page_tunnel;
 pub mod proto;
 pub mod push;
 pub mod ringpush;
@@ -933,6 +934,8 @@ pub struct World {
     pub transport: TransportMetrics,
     /// `iroh` 1.6.0 mobile Story Deck approval relay (`memex.agents.v1`).
     pub agents_relay: agents_relay::AgentRelay,
+    /// Ephemeral per-session HTTPS/HTTP/WebSocket/TCP tunnels for live Memex pages.
+    pub page_tunnels: page_tunnel::PageTunnelRegistry,
 }
 
 /// Reports the unsent bytes queued for a link (by remote id).
@@ -1215,6 +1218,7 @@ impl World {
             gone: HashSet::new(),
             transport: TransportMetrics::default(),
             agents_relay: agents_relay::AgentRelay::new(),
+            page_tunnels: page_tunnel::PageTunnelRegistry::new(),
         };
         w.load()?;
         Ok(w)
@@ -2350,11 +2354,14 @@ impl World {
         vec![]
     }
 
-    /// Link closed, drop the peer's subs and watches.
+    /// Link closed, drop the peer's subs, watches, and ephemeral page tunnels.
+    // r[impl tunnel.ephemeral.teardown]
     pub fn on_leave(&mut self, remote_id: &str) -> Vec<Out> {
         self.peers.remove(remote_id);
         self.ledger_peers.remove(remote_id);
         self.tx_rate.remove(remote_id);
+        let now = now_ms().max(0) as u64;
+        self.page_tunnels.teardown_peer(remote_id, now);
         vec![]
     }
 
@@ -2603,6 +2610,36 @@ impl World {
                 prompt,
                 tag,
             } => self.on_agent_publish(remote_id, &keycard, status, prompt, tag),
+            Frame::TunnelRegister {
+                keycard,
+                page,
+                slug,
+                mode,
+                ttl_ms,
+                preview_html,
+                tag,
+            } => self.on_tunnel_register(
+                remote_id,
+                &keycard,
+                &page,
+                slug.as_deref(),
+                mode.as_deref(),
+                ttl_ms,
+                preview_html,
+                tag,
+            ),
+            Frame::TunnelClose {
+                slug,
+                keycard,
+                rebind_secret,
+                tag,
+            } => self.on_tunnel_close(
+                remote_id,
+                &slug,
+                keycard.as_deref(),
+                rebind_secret.as_deref(),
+                tag,
+            ),
             // Host-to-client frames a peer has no business sending.
             _ => vec![],
         }
@@ -2611,6 +2648,99 @@ impl World {
     /// Configure the Keycard root secret guarding `Frame::Agent*` relay calls.
     pub fn set_agent_keycard_secret(&mut self, secret: impl Into<String>) {
         self.agents_relay.set_keycard_secret(secret);
+    }
+
+    /// Configure the Keycard root secret guarding ephemeral page tunnels.
+    pub fn set_tunnel_keycard_secret(&mut self, secret: impl Into<String>) {
+        self.page_tunnels.set_keycard_secret(secret);
+    }
+
+    /// Handle an HTTP `/v1/tunnel/*` or `/t/<slug>` request against `page_tunnels`.
+    pub fn tunnel_http(
+        &mut self,
+        method: &str,
+        route: &str,
+        query: &str,
+        head: &str,
+        body_bytes: &[u8],
+    ) -> Option<page_tunnel::TunnelHttpResponse> {
+        let now = now_ms().max(0) as u64;
+        page_tunnel::handle_http_route(
+            &mut self.page_tunnels,
+            method,
+            route,
+            query,
+            head,
+            body_bytes,
+            now,
+        )
+    }
+
+    // r[impl tunnel.ephemeral.keycard]
+    // r[impl tunnel.ephemeral.routing]
+    #[allow(clippy::too_many_arguments)]
+    fn on_tunnel_register(
+        &mut self,
+        remote_id: &str,
+        keycard: &str,
+        page: &str,
+        slug: Option<&str>,
+        mode: Option<&str>,
+        ttl_ms: Option<u64>,
+        preview_html: Option<String>,
+        tag: Option<String>,
+    ) -> Vec<Out> {
+        let now = now_ms().max(0) as u64;
+        let mode = page_tunnel::TunnelMode::from_str_lossy(mode.unwrap_or("webhook"));
+        match self.page_tunnels.register_session(
+            keycard,
+            page,
+            slug,
+            mode,
+            remote_id,
+            ttl_ms,
+            preview_html,
+            now,
+        ) {
+            Ok(rec) => vec![to_peer(
+                remote_id,
+                Frame::TunnelRegistered {
+                    session: rec.session,
+                    rebind_secret: rec.rebind_secret,
+                    tag,
+                },
+            )],
+            Err(e) => deny(remote_id, "tunnel:register", e.code()),
+        }
+    }
+
+    // r[impl tunnel.ephemeral.teardown]
+    fn on_tunnel_close(
+        &mut self,
+        remote_id: &str,
+        slug: &str,
+        keycard: Option<&str>,
+        rebind_secret: Option<&str>,
+        tag: Option<String>,
+    ) -> Vec<Out> {
+        let now = now_ms().max(0) as u64;
+        match self.page_tunnels.close_session(
+            slug,
+            keycard,
+            rebind_secret,
+            Some(remote_id),
+            now,
+        ) {
+            Ok(closed) => vec![to_peer(
+                remote_id,
+                Frame::TunnelClosed {
+                    slug: slug.to_string(),
+                    closed,
+                    tag,
+                },
+            )],
+            Err(e) => deny(remote_id, "tunnel:close", e.code()),
+        }
     }
 
     // r[impl memex.agents.iroh-relay]

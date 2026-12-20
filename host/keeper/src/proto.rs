@@ -737,6 +737,58 @@ pub enum Frame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
     },
+    /// Peer → host: register a Keycard-gated ephemeral page tunnel session over `iroh`.
+    // r[impl tunnel.ephemeral.keycard]
+    #[serde(rename = "tunnel_register")]
+    TunnelRegister {
+        keycard: String,
+        page: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_html: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// Host → peer: confirmation of a live ephemeral tunnel registration.
+    #[serde(rename = "tunnel_registered")]
+    TunnelRegistered {
+        session: crate::page_tunnel::TunnelSessionSummary,
+        rebind_secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// Peer ↔ host: forward an inbound webhook/WebSocket/stream event to a live page session.
+    // r[impl tunnel.ephemeral.routing]
+    #[serde(rename = "tunnel_forward")]
+    TunnelForward {
+        slug: String,
+        delivery: crate::page_tunnel::TunnelDelivery,
+    },
+    /// Peer → host: 1-click teardown of an ephemeral tunnel session.
+    // r[impl tunnel.ephemeral.teardown]
+    #[serde(rename = "tunnel_close")]
+    TunnelClose {
+        slug: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keycard: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rebind_secret: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// Host → peer: acknowledgement that an ephemeral tunnel session closed.
+    #[serde(rename = "tunnel_closed")]
+    TunnelClosed {
+        slug: String,
+        closed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
     /// Anything a newer peer sends that this build doesn't know.
     #[serde(other)]
     Unknown,

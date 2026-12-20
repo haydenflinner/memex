@@ -42,7 +42,7 @@ const ALPN: &[u8] = b"nina/prima-tunnel/0";
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  prima-tunnel mesh-host --relay <url> --registry <page.memex> --page <shelf/page> [--rosters <dir>]\n  prima-tunnel mesh-dial --relay <url> --peers <page.memex> [--default-peer <name>] [--socks <addr>] [--http <addr>] [--forward <spec>]...\n  prima-tunnel listen --relay <url> --target <host:port>\n  prima-tunnel connect --relay <url> --ticket <ticket> --listen <host:port>"
+        "usage:\n  prima-tunnel mesh-host --relay <url> --registry <page.memex> --page <shelf/page> [--rosters <dir>]\n  prima-tunnel mesh-dial --relay <url> --peers <page.memex> [--default-peer <name>] [--socks <addr>] [--http <addr>] [--forward <spec>]...\n  prima-tunnel invite --as <name> --page <shelf/page> [--ttl-sec <1..300>] [--qr]\n  prima-tunnel listen --relay <url> --target <host:port>\n  prima-tunnel connect --relay <url> --ticket <ticket> --listen <host:port>"
     );
     std::process::exit(2);
 }
@@ -423,6 +423,41 @@ async fn mesh_dial(relay: String, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn invite_mode(args: &[String]) -> Result<(), String> {
+    use prima_tunnel::ephemeral::{
+        render_ascii_qr_card, ReverseInviteStore, ONE_TIME_QR_TTL_MS,
+    };
+    let name = arg(args, "--as").unwrap_or_else(|| usage());
+    let page = arg(args, "--page").unwrap_or_else(|| "parts/tunnel".into());
+    let ttl_ms = match arg(args, "--ttl-sec") {
+        Some(raw) => {
+            let secs: u64 = raw
+                .parse()
+                .map_err(|e| format!("bad --ttl-sec {raw:?}: {e}"))?;
+            Some(secs.saturating_mul(1000))
+        }
+        None => Some(ONE_TIME_QR_TTL_MS),
+    };
+    let show_qr = args.iter().any(|a| a == "--qr");
+    let now = prima_tunnel::mesh::now_ms();
+    let salt = std::env::var("MEMEX_MESH_SECRET").unwrap_or_else(|_| format!("cli-{now}"));
+    let mut store = ReverseInviteStore::new(salt);
+    let inv = store
+        .issue_invite(&name, &page, "cli", ttl_ms, now)
+        .map_err(|e| e.to_string())?;
+    println!("prima-tunnel: invite-id {}", inv.id);
+    println!("prima-tunnel: invite-as {}", inv.slug);
+    println!("prima-tunnel: invite-page {}", inv.page);
+    println!("prima-tunnel: invite-token {}", inv.token);
+    println!("prima-tunnel: invite-rebind-secret {}", inv.rebind_secret);
+    println!("prima-tunnel: invite-expires-ms {}", inv.expires_at_ms);
+    println!("prima-tunnel: invite-uri {}", inv.qr_uri);
+    if show_qr {
+        println!("{}", render_ascii_qr_card(&inv.qr_uri));
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -435,6 +470,7 @@ async fn main() {
             mesh_host(relay, registry, page, arg(&args, "--rosters")).await
         }
         "mesh-dial" => mesh_dial(relay, &args).await,
+        "invite" => invite_mode(&args),
         "listen" => {
             let target = parse_addr(
                 &arg(&args, "--target").unwrap_or_else(|| usage()),

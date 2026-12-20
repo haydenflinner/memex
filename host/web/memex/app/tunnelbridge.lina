@@ -1,0 +1,517 @@
+// Lazy browser host bridge for `parts/tunnel` (`@card(tunneldesk)`).
+//
+// Loaded strictly via dynamic `js_import("./tunnelbridge")` from
+// `app/rendertree.lina` so `bundlemanifest.lina` and eager chunk sizes
+// stay completely flat.
+//
+// Connects a live `@card(tunneldesk)` page to a loopback `literate-keeper`
+// HTTP endpoint (`/v1/tunnel/*`, `/t/<slug>`), forwards real incoming
+// webhook POSTs, mobile HTML previews, reverse pre-named 5-minute one-time
+// QR invites, and 1-click teardowns straight into the Lina `TunnelDesk`
+// model via `sendMessage`, and persists non-secret tunnel metadata to the
+// card's `tunnel/state` Loro `Doc` prop. Bearer Keycard tokens stay strictly
+// in viewer-local memory and are never written to shared CRDT state.
+
+// r[impl tunnel.ephemeral.page]
+// r[impl tunnel.ephemeral.routing]
+// r[impl tunnel.ephemeral.teardown]
+
+const TUNNEL_DOC_PROP: str @ts(private) = "tunnel/state";
+const TUNNEL_POLL_MS: float @ts(private) = 350.0;
+
+fn sendMessage(_p0: str, _p1: str, _p2?: JsAny) -> Promise<JsAny?> @ts(import, "./messages") { null }
+
+fn swallowLog(_p0: str, _p1: JsAny) -> () @ts(import, "../once.ts") {}
+
+const activePollTimers: JsAny @ts(private) = dict::new();
+const cardDrafts: JsAny @ts(private) = dict::new();
+const cardRebindSecrets: JsAny @ts(private) = dict::new();
+const cardPollSeqs: JsAny @ts(private) = dict::new();
+
+fn tnNormalizeUrl(raw: str) -> str @ts(private) {
+    let clean = raw.trim();
+    while clean.ends_with("/") {
+        clean = clean.slice(0, clean.utf16_len() - 1);
+    }
+    return clean;
+}
+
+fn tnGetDrafts(cardId: str) -> JsAny @ts(private) {
+    let cur = js_at(cardDrafts, cardId);
+    if cur {
+        return cur;
+    }
+    let fresh: JsAny = {
+        keeper_url: "",
+        keycard: "",
+        slug: "",
+        mode: "webhook",
+        invite_name: "",
+        preview_title: "Live Memex Preview",
+        preview_body: "Served over an ephemeral per-session Memex tunnel.",
+        active_slug: "",
+    };
+    cardDrafts[cardId] = fresh;
+    return fresh;
+}
+
+fn tnFindTreeNodeByCls(node: JsAny?, clsNeedle: str) -> JsAny? @ts(private) {
+    if (not node) {
+        return null;
+    }
+    let cls = str_of(js_at(node, "cls") ?? "");
+    if cls.contains(clsNeedle) {
+        return node;
+    }
+    let kids = js_at(node, "kids");
+    if (kids and json_is_arr(kids)) {
+        for k in kids {
+            let hit = tnFindTreeNodeByCls(k, clsNeedle);
+            if hit != null {
+                return hit;
+            }
+        }
+    }
+    return null;
+}
+
+async fn tnBridgeField(cardId: str, clsNeedle: str) -> str @ts(private) {
+    let cmdsMod = (await js_import("./state/cmds.svelte"));
+    let trees = js_at(cmdsMod.cmds, "kindTrees");
+    if (not trees) {
+        return "";
+    }
+    let tree = js_at(trees, cardId);
+    let hit = tnFindTreeNodeByCls(tree, clsNeedle);
+    if (hit == null) {
+        return "";
+    }
+    return str_of(js_at(hit, "field") ?? js_at(hit, "action") ?? "");
+}
+
+async fn tnDispatchInbox(cardId: str, payloadObj: JsAny) -> () @ts(private) {
+    let field = (await tnBridgeField(cardId, "tn-bridge-inbox"));
+    if (field == "") {
+        return;
+    }
+    let raw = json_stringify(payloadObj);
+    let _ = (await sendMessage(field, cardId, { kind: "input", value: raw }).catch(|e: JsAny| {
+        swallowLog("tunnel:dispatch", e);
+        return null;
+    }));
+}
+
+async fn tnPersistMeta(cardId: str, keeperUrl: str, activeSlug: str) -> () @ts(private) {
+    ({
+        let appMod = (await js_import("./state/app.svelte"));
+        let pageMod = (await js_import("../page"));
+        let doc = appMod.app?.doc;
+        if (doc and cardId != "") {
+            let meta = json_stringify({
+                protocol: "memex.tunnel.v1",
+                keeper_url: keeperUrl,
+                active_slug: activeSlug,
+            });
+            doc.setCardProp(cardId, TUNNEL_DOC_PROP, meta);
+            doc.dirty();
+            doc.flush();
+            (await pageMod.Doc.drain());
+        }
+    }) absolve |_err| {}
+}
+
+fn tnStopPolling(cardId: str) -> () @ts(private) {
+    let prev = js_at(activePollTimers, cardId);
+    if prev != null {
+        clearInterval(prev);
+        activePollTimers[cardId] = null;
+    }
+}
+
+async fn tnPollOnce(cardId: str, baseUrl: str, slug: str) -> () @ts(private) {
+    let clean = tnNormalizeUrl(baseUrl);
+    if ((clean == "") or (slug == "")) {
+        return;
+    }
+    let seqKey = cardId + ":" + slug;
+    let since = num_of(js_at(cardPollSeqs, seqKey) ?? 0);
+    let url = clean + "/v1/tunnel/events?slug=" + slug + "&since=" + str_of(Math::floor(since));
+    ({
+        let resp = (await fetch(url, { method: "GET" }));
+        if (resp.status == 410 or resp.status == 404) {
+            tnStopPolling(cardId);
+            (await tnDispatchInbox(cardId, {
+                ev: "closed",
+                slug: slug,
+                note: "Tunnel /t/" + slug + " closed on keeper (HTTP " + str_of(resp.status) + ").",
+            }));
+            return;
+        }
+        if (not resp.ok) {
+            return;
+        }
+        let data = (await resp.json());
+        let events = js_at(data, "events");
+        if (events and json_is_arr(events)) {
+            for ev in events {
+                let evSeq = num_of(js_at(ev, "seq") ?? 0);
+                if (evSeq > since) {
+                    since = evSeq;
+                    cardPollSeqs[seqKey] = since;
+                }
+                let hdrs = js_at(ev, "headers");
+                let hdrSummary = "";
+                if (hdrs and json_is_arr(hdrs)) {
+                    let pairs: [str] = [];
+                    for pair in hdrs {
+                        if (json_is_arr(pair) and pair.len() >= 2) {
+                            pairs.push(str_of(js_at(pair, 0) ?? "") + ": " + str_of(js_at(pair, 1) ?? ""));
+                        }
+                    }
+                    hdrSummary = pairs.join("; ");
+                }
+                let rxMs = num_of(js_at(ev, "received_at_ms") ?? Date::now());
+                (await tnDispatchInbox(cardId, {
+                    ev: "delivery",
+                    id: str_of(js_at(ev, "id") ?? ""),
+                    seq: Math::floor(evSeq),
+                    slug: str_of(js_at(ev, "slug") ?? slug),
+                    method: str_of(js_at(ev, "method") ?? "POST"),
+                    path: str_of(js_at(ev, "path") ?? "/"),
+                    query: str_of(js_at(ev, "query") ?? ""),
+                    content_type: str_of(js_at(ev, "content_type") ?? ""),
+                    headers_summary: hdrSummary,
+                    body: str_of(js_at(ev, "body") ?? ""),
+                    kind: str_of(js_at(ev, "kind") ?? "webhook"),
+                    received_at_sec: Math::floor(rxMs / 1000),
+                }));
+            }
+        }
+    }) absolve |_err| {}
+}
+
+fn tnStartPolling(cardId: str, baseUrl: str, slug: str) -> () @ts(private) {
+    tnStopPolling(cardId);
+    let clean = tnNormalizeUrl(baseUrl);
+    if ((clean == "") or (slug == "")) {
+        return;
+    }
+    let timer = setInterval(|| {
+        let _ = tnPollOnce(cardId, clean, slug);
+    }, TUNNEL_POLL_MS);
+    activePollTimers[cardId] = timer;
+}
+
+fn tnBuildHtml(title: str, body: str) -> str @ts(private) {
+    let t = (if title.trim() != "" { title.trim() } else { "Live Memex Page Preview" });
+    let b = (if body.trim() != "" { body.trim() } else { "Served over an ephemeral Memex tunnel." });
+    return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + t + "</title></head><body><h1>" + t + "</h1><p>" + b + "</p></body></html>";
+}
+
+async fn tnRegisterLive(cardId: str, drafts: JsAny) -> () @ts(private) {
+    let baseUrl = tnNormalizeUrl(str_of(js_at(drafts, "keeper_url") ?? ""));
+    let keycard = str_of(js_at(drafts, "keycard") ?? "").trim();
+    let reqSlug = str_of(js_at(drafts, "slug") ?? "").trim();
+    let mode = str_of(js_at(drafts, "mode") ?? "webhook").trim();
+    let previewHtml = tnBuildHtml(
+        str_of(js_at(drafts, "preview_title") ?? ""),
+        str_of(js_at(drafts, "preview_body") ?? ""),
+    );
+    if baseUrl == "" {
+        (await tnDispatchInbox(cardId, {
+            ev: "error",
+            note: "Disconnected — enter a loopback keeper URL before opening a live tunnel.",
+        }));
+        return;
+    }
+    if keycard == "" {
+        (await tnDispatchInbox(cardId, {
+            ev: "error",
+            note: "Missing vcap_1 Keycard — paste a +net Keycard for parts/tunnel.",
+        }));
+        return;
+    }
+    let bodyObj: JsAny = {
+        page: "parts/tunnel",
+        mode: (if mode != "" { mode } else { "webhook" }),
+        owner_peer: "browser-" + cardId,
+        preview_html: previewHtml,
+    };
+    if reqSlug != "" {
+        bodyObj["slug"] = reqSlug;
+    }
+    ({
+        let resp = (await fetch(baseUrl + "/v1/tunnel/register", {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-memex-keycard": keycard,
+            },
+            body: json_stringify(bodyObj),
+        }));
+        let data = (await resp.json());
+        if ((not resp.ok) or (not js_at(data, "ok"))) {
+            let errMsg = str_of(js_at(data, "error") ?? ("HTTP " + str_of(resp.status)));
+            (await tnDispatchInbox(cardId, {
+                ev: "error",
+                note: "Tunnel registration refused: " + errMsg,
+            }));
+            return;
+        }
+        let sess = js_at(data, "session");
+        let slug = str_of(js_at(sess, "slug") ?? reqSlug);
+        let rebindSec = str_of(js_at(data, "rebind_secret") ?? "");
+        drafts["active_slug"] = slug;
+        cardRebindSecrets[cardId + ":" + slug] = rebindSec;
+        cardPollSeqs[cardId + ":" + slug] = 0;
+        let pathPrefix = str_of(js_at(sess, "path_prefix") ?? ("/t/" + slug));
+        let publicUrl = baseUrl + pathPrefix;
+        let createdSec = Math::floor(num_of(js_at(sess, "created_at_ms") ?? Date::now()) / 1000);
+        let expSec = Math::floor(num_of(js_at(sess, "expires_at_ms") ?? (Date::now() + 1800000)) / 1000);
+        (await tnPersistMeta(cardId, baseUrl, slug));
+        (await tnDispatchInbox(cardId, {
+            ev: "registered",
+            session_id: str_of(js_at(sess, "session_id") ?? ""),
+            slug: slug,
+            page: str_of(js_at(sess, "page") ?? "parts/tunnel"),
+            mode: str_of(js_at(sess, "mode") ?? "webhook"),
+            status: "live",
+            public_url: publicUrl,
+            path_prefix: pathPrefix,
+            owner_peer: str_of(js_at(sess, "owner_peer") ?? "browser"),
+            keycard_id: str_of(js_at(sess, "keycard_id") ?? ""),
+            created_at_sec: createdSec,
+            expires_at_sec: expSec,
+            rebind_count: Math::floor(num_of(js_at(sess, "rebind_count") ?? 0)),
+            delivery_count: 0,
+            last_seq: 0,
+            keeper_url: baseUrl,
+            note: "Live ephemeral tunnel open at " + publicUrl,
+        }));
+        tnStartPolling(cardId, baseUrl, slug);
+    }) absolve |_err| {
+        let _ = tnDispatchInbox(cardId, {
+            ev: "error",
+            note: "Keeper unreachable at " + baseUrl + " (DISCONNECTED).",
+        });
+    }
+}
+
+async fn tnCreateInviteLive(cardId: str, drafts: JsAny) -> () @ts(private) {
+    let baseUrl = tnNormalizeUrl(str_of(js_at(drafts, "keeper_url") ?? ""));
+    let keycard = str_of(js_at(drafts, "keycard") ?? "").trim();
+    let invSlug = str_of(js_at(drafts, "invite_name") ?? "").trim();
+    if (invSlug == "") {
+        (await tnDispatchInbox(cardId, {
+            ev: "error",
+            note: "Enter a reverse pre-name slug (e.g. worker-ci) before creating an invite.",
+        }));
+        return;
+    }
+    if ((baseUrl == "") or (keycard == "")) {
+        (await tnDispatchInbox(cardId, {
+            ev: "error",
+            note: "Enter a loopback keeper URL and vcap_1 Keycard to mint a live 5-minute QR invite.",
+        }));
+        return;
+    }
+    ({
+        let resp = (await fetch(baseUrl + "/v1/tunnel/invite", {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-memex-keycard": keycard,
+            },
+            body: json_stringify({
+                as: invSlug,
+                page: "parts/tunnel",
+                ttl_sec: 300,
+            }),
+        }));
+        let data = (await resp.json());
+        if ((not resp.ok) or (not js_at(data, "ok"))) {
+            let errMsg = str_of(js_at(data, "error") ?? ("HTTP " + str_of(resp.status)));
+            (await tnDispatchInbox(cardId, {
+                ev: "error",
+                note: "Invite creation refused: " + errMsg,
+            }));
+            return;
+        }
+        let inv = js_at(data, "invite");
+        let issuedSec = Math::floor(num_of(js_at(inv, "issued_at_ms") ?? Date::now()) / 1000);
+        let expSec = Math::floor(num_of(js_at(inv, "expires_at_ms") ?? (Date::now() + 300000)) / 1000);
+        (await tnDispatchInbox(cardId, {
+            ev: "invite",
+            id: str_of(js_at(inv, "id") ?? ""),
+            slug: str_of(js_at(inv, "slug") ?? invSlug),
+            page: str_of(js_at(inv, "page") ?? "parts/tunnel"),
+            token: str_of(js_at(inv, "token") ?? ""),
+            qr_uri: str_of(js_at(inv, "qr_uri") ?? ""),
+            issued_at_sec: issuedSec,
+            expires_at_sec: expSec,
+            consumed: false,
+            consumed_at_sec: 0,
+            bound_peer: "",
+            rebind_count: 0,
+            note: "Minted 5-minute one-time QR invite --as " + invSlug,
+        }));
+    }) absolve |_err| {
+        let _ = tnDispatchInbox(cardId, {
+            ev: "error",
+            note: "Keeper unreachable for invite creation at " + baseUrl,
+        });
+    }
+}
+
+async fn tnPublishPreviewLive(cardId: str, drafts: JsAny) -> () @ts(private) {
+    let baseUrl = tnNormalizeUrl(str_of(js_at(drafts, "keeper_url") ?? ""));
+    let keycard = str_of(js_at(drafts, "keycard") ?? "").trim();
+    let slug = str_of(js_at(drafts, "active_slug") ?? js_at(drafts, "slug") ?? "").trim();
+    if ((baseUrl == "") or (keycard == "") or (slug == "")) {
+        return;
+    }
+    let html = tnBuildHtml(
+        str_of(js_at(drafts, "preview_title") ?? ""),
+        str_of(js_at(drafts, "preview_body") ?? ""),
+    );
+    ({
+        let resp = (await fetch(baseUrl + "/v1/tunnel/preview", {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-memex-keycard": keycard,
+            },
+            body: json_stringify({ slug: slug, html: html }),
+        }));
+        if resp.ok {
+            (await tnDispatchInbox(cardId, {
+                ev: "status",
+                mode: "LIVE",
+                note: "Published live HTML preview to " + baseUrl + "/t/" + slug,
+            }));
+        }
+    }) absolve |_err| {}
+}
+
+async fn tnTeardownLive(cardId: str, drafts: JsAny) -> () @ts(private) {
+    let baseUrl = tnNormalizeUrl(str_of(js_at(drafts, "keeper_url") ?? ""));
+    let keycard = str_of(js_at(drafts, "keycard") ?? "").trim();
+    let slug = str_of(js_at(drafts, "active_slug") ?? js_at(drafts, "slug") ?? "").trim();
+    tnStopPolling(cardId);
+    if ((baseUrl == "") or (slug == "")) {
+        return;
+    }
+    let rebindSec = str_of(js_at(cardRebindSecrets, cardId + ":" + slug) ?? "");
+    let bodyObj: JsAny = { slug: slug, owner_peer: "browser-" + cardId };
+    if rebindSec != "" {
+        bodyObj["rebind_secret"] = rebindSec;
+    }
+    let hdrs: JsAny = { "content-type": "application/json" };
+    if keycard != "" {
+        hdrs["x-memex-keycard"] = keycard;
+    }
+    ({
+        let _ = (await fetch(baseUrl + "/v1/tunnel/close", {
+            method: "POST",
+            headers: hdrs,
+            body: json_stringify(bodyObj),
+        }));
+    }) absolve |_err| {}
+    drafts["active_slug"] = "";
+    (await tnPersistMeta(cardId, baseUrl, ""));
+    (await tnDispatchInbox(cardId, {
+        ev: "closed",
+        slug: slug,
+        note: "Torn down ephemeral tunnel /t/" + slug + " (410 Gone).",
+    }));
+}
+
+/// Mount hook called lazily by `app/rendertree.lina` for `tunneldesk` cards.
+fn mountTunnelBridge(card: JsAny) -> () {
+    let cardId = str_of(js_at(card, "id") ?? "");
+    if cardId == "" {
+        return;
+    }
+    let props = js_at(card, "props") ?? dict::new();
+    let rawMeta = str_of(js_at(props, TUNNEL_DOC_PROP) ?? "");
+    if rawMeta != "" {
+        ({
+            let parsed = json_parse(rawMeta);
+            let kUrl = str_of(js_at(parsed, "keeper_url") ?? "");
+            let slug = str_of(js_at(parsed, "active_slug") ?? "");
+            let drafts = tnGetDrafts(cardId);
+            if kUrl != "" { drafts["keeper_url"] = kUrl; }
+            if slug != "" {
+                drafts["active_slug"] = slug;
+                drafts["slug"] = slug;
+                tnStartPolling(cardId, kUrl, slug);
+            }
+        }) absolve |_err| {}
+    }
+}
+
+/// Unmount hook called lazily by `app/rendertree.lina` when leaving a `tunneldesk` page.
+fn unmountTunnelBridge(card: JsAny) -> () {
+    let cardId = str_of(js_at(card, "id") ?? "");
+    if cardId != "" {
+        tnStopPolling(cardId);
+    }
+}
+
+/// Minimal UI observer called lazily by `app/rendertree.lina` on `tunneldesk` events.
+fn handleTunnelCardEvent(card: JsAny, ev: JsAny, labelArg: str = "") -> () {
+    let cardId = str_of(js_at(card, "id") ?? "");
+    if cardId == "" {
+        return;
+    }
+    let drafts = tnGetDrafts(cardId);
+    let evType = str_of(js_at(ev, "type") ?? "");
+    let ariaLabel = labelArg.trim();
+    if ariaLabel == "" {
+        let evTarget = js_at(js_at(ev, "event"), "currentTarget");
+        if (evTarget and evTarget.getAttribute) {
+            ariaLabel = str_of(evTarget.getAttribute("aria-label") ?? "");
+        }
+    }
+    let val = str_of(js_at(ev, "value") ?? "");
+    if (evType == "input") {
+        let lbl = ariaLabel.to_lower();
+        if lbl.contains("keeper url") { drafts["keeper_url"] = val; }
+        else if lbl.contains("keycard") { drafts["keycard"] = val; }
+        else if lbl.contains("tunnel slug") { drafts["slug"] = val; }
+        else if lbl.contains("invite name") { drafts["invite_name"] = val; }
+        else if lbl.contains("preview title") { drafts["preview_title"] = val; }
+        else if lbl.contains("preview body") { drafts["preview_body"] = val; }
+        return;
+    }
+    if (evType != "click") {
+        return;
+    }
+    let lowered = ariaLabel.to_lower();
+    if lowered == "webhook" or lowered == "preview" or lowered == "websocket" {
+        drafts["mode"] = lowered;
+        return;
+    }
+    if lowered == "open tunnel" {
+        let _ = tnRegisterLive(cardId, drafts);
+        return;
+    }
+    if lowered == "create 5-min qr invite" {
+        let _ = tnCreateInviteLive(cardId, drafts);
+        return;
+    }
+    if lowered == "publish preview" {
+        let _ = tnPublishPreviewLive(cardId, drafts);
+        return;
+    }
+    if lowered == "refresh events" {
+        let kUrl = str_of(js_at(drafts, "keeper_url") ?? "");
+        let slug = str_of(js_at(drafts, "active_slug") ?? js_at(drafts, "slug") ?? "");
+        let _ = tnPollOnce(cardId, kUrl, slug);
+        return;
+    }
+    if (lowered == "teardown" or lowered == "teardown all") {
+        let _ = tnTeardownLive(cardId, drafts);
+        return;
+    }
+}

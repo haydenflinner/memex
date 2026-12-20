@@ -3932,6 +3932,7 @@ mod flood;
 mod secaudit;
 mod erase;
 mod atproto;
+mod page_tunnel;
 mod linkgen;
 mod dial;
 
