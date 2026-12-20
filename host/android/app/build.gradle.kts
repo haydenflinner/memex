@@ -3,6 +3,7 @@ import java.util.Properties
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val localProps = Properties().apply {
@@ -77,7 +78,10 @@ android {
         }
     }
 
-    buildFeatures { buildConfig = true }
+    buildFeatures {
+        buildConfig = true
+        compose = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -93,6 +97,15 @@ dependencies {
     // The real org.json (public domain) for JVM tests: android.jar only stubs it.
     testImplementation("org.json:json:20250517")
     implementation("androidx.activity:activity:1.10.1")
+    implementation("androidx.activity:activity-compose:1.10.1")
+    // Full-app native Compose shell (Apache-2.0). Versions verified during Gradle sync.
+    implementation(platform("androidx.compose:compose-bom:2025.05.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // Push wake for calls. Both Apache-2.0: the UnifiedPush connector (it
     // decrypts RFC 8291 Web Push) and the embedded FCM distributor (a Web Push
     // endpoint from Google Play services when no other distributor is installed).
