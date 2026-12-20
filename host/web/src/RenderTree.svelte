@@ -250,5 +250,6 @@
     @import "./app/styles/desks/quick-commands.css";
     @import "./app/styles/desks/workspaces.css";
     @import "./app/styles/desks/vidscram.css";
+    @import "./app/styles/desks/win98.css";
     @import "./app/styles/cards-repl.css";
 </style>
