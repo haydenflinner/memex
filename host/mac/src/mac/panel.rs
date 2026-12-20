@@ -15,9 +15,9 @@ use std::collections::HashMap;
 
 // r[impl host.mac.quick-panel]
 // r[impl daily.mac-panel]
-// NSWindowStyleMask: titled | closable | resizable | utilityWindow.
+// NSWindowStyleMask: titled | closable | resizable | utilityWindow | fullSizeContentView.
 // Deliberately omits nonactivatingPanel so dictation apps find the focused text field.
-const QUICK_PANEL_STYLE: usize = 1 | 2 | 8 | (1 << 4);
+const QUICK_PANEL_STYLE: usize = crate::QUICK_PANEL_STYLE;
 // NSWindowCollectionBehavior: canJoinAllSpaces | fullScreenAuxiliary | transient.
 const QUICK_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 8) | (1 << 3);
 
@@ -115,6 +115,14 @@ unsafe fn make_panel(
         let _: () = msg_send![panel, setCollectionBehavior: QUICK_COLLECTION_BEHAVIOR];
         let _: () = msg_send![panel, setHidesOnDeactivate: false];
         let _: () = msg_send![panel, setContentMinSize: Size { w: 360.0, h: 240.0 }];
+        apply_transparent_titlebar(panel);
+        // Hide unused miniaturize (1) and zoom (2) utility buttons for a sleek single-dot floating panel.
+        for button_kind in [1usize, 2usize] {
+            let btn: *mut AnyObject = msg_send![panel, standardWindowButton: button_kind];
+            if !btn.is_null() {
+                let _: () = msg_send![btn, setHidden: true];
+            }
+        }
         let (r, g, b) = ground;
         let bg: *mut AnyObject = msg_send![class!(NSColor),
             colorWithSRGBRed: r, green: g, blue: b, alpha: 1.0f64];
@@ -122,6 +130,7 @@ unsafe fn make_panel(
         let _: bool = msg_send![panel, setFrameAutosaveName: ns_string(autosave_name)];
 
         let config: *mut AnyObject = msg_send![class!(WKWebViewConfiguration), new];
+        inject_window_inset_script(config, "panel", 34);
         let delegate: *mut AnyObject = msg_send![delegate_class(), new];
         bridge::attach(config, delegate, url);
         if ephemeral() {

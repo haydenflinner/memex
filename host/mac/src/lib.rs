@@ -23,8 +23,39 @@ pub mod agents_sock;
 pub mod host_bridge;
 pub mod llm;
 pub mod quick_panel;
+pub mod static_server;
 pub mod url;
 pub mod window_mgmt;
+
+/// AppKit `NSWindowStyleMaskFullSizeContentView` bit (`1 << 15`).
+pub const NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW: usize = 1 << 15;
+/// Main Memex window mask: titled | closable | miniaturizable | resizable | fullSizeContentView.
+pub const MAIN_WINDOW_STYLE: usize = 1 | 2 | 4 | 8 | NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW;
+/// Floating Quick / Daily Note panel mask: titled | closable | resizable | utilityWindow | fullSizeContentView.
+/// Deliberately omits nonactivatingPanel so dictation apps find the focused text field.
+pub const QUICK_PANEL_STYLE: usize = 1 | 2 | 8 | (1 << 4) | NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW;
+/// AppKit `NSWindowTitleHidden` enum value (`1`).
+pub const NS_WINDOW_TITLE_HIDDEN: isize = 1;
+
+/// Memex dark-plum canvas ground (`--bg: #170712` in `host/web/src/app/styles/theme.css`).
+pub const DARK_GROUND: (f64, f64, f64) = (23.0 / 255.0, 7.0 / 255.0, 18.0 / 255.0);
+/// Memex light canvas ground (`--bg: #e3e5ea` in `host/web/src/app/styles/theme.css`).
+pub const LIGHT_GROUND: (f64, f64, f64) = (227.0 / 255.0, 229.0 / 255.0, 234.0 / 255.0);
+
+/// Return the native window background RGB tuple matching Memex's dark or light theme.
+pub fn ground_for_dark_mode(is_dark: bool) -> (f64, f64, f64) {
+    if is_dark { DARK_GROUND } else { LIGHT_GROUND }
+}
+
+/// Small document-start script that informs Memex web CSS of the macOS
+/// transparent-titlebar traffic-light inset so the top-left `V` mark never overlaps.
+/// Uses `DOMContentLoaded` + `MutationObserver` fallback because document-start
+/// user scripts run before `document.documentElement` exists.
+pub fn window_inset_user_script(kind: &str, left_px: u32) -> String {
+    format!(
+        "(function(){{function a(){{var r=document.documentElement;if(!r)return false;r.dataset.memexMacWindow={kind:?};r.style.setProperty('--memex-mac-titlebar-left','{left_px}px');return true;}}if(!a()){{document.addEventListener('DOMContentLoaded',a,{{once:true}});var m=new MutationObserver(function(){{if(a())m.disconnect();}});m.observe(document,{{childList:true}});}}}})();"
+    )
+}
 #[cfg(target_os = "macos")]
 mod project;
 #[cfg(target_os = "macos")]
@@ -115,7 +146,7 @@ pub fn choose_base(base: &str) {
 pub use mac::{
     accessibility_trusted, hide_daily, hide_quick, hide_slot, is_slot_visible, navigate_slot,
     register_hotkeys, set_slot_pinned, settle_activation, show, start_agent, summon_daily,
-    summon_quick, summon_slot,
+    summon_quick, summon_slot, system_ground,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -179,6 +210,10 @@ pub fn accessibility_trusted() -> bool {
 }
 #[cfg(not(target_os = "macos"))]
 pub fn start_agent(_url: &str) {}
+#[cfg(not(target_os = "macos"))]
+pub fn system_ground() -> (f64, f64, f64) {
+    DARK_GROUND
+}
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -244,8 +279,8 @@ mod mac {
     const MIN: Size = Size { w: 720.0, h: 480.0 };
     const AUTOSAVE: &str = "MemexFullWindow";
 
-    // NSWindowStyleMask: titled | closable | miniaturizable | resizable.
-    const STYLE: usize = 1 | 2 | 4 | 8;
+    // NSWindowStyleMask: titled | closable | miniaturizable | resizable | fullSizeContentView.
+    const STYLE: usize = crate::MAIN_WINDOW_STYLE;
     // NSBackingStoreBuffered.
     const BUFFERED: usize = 2;
     // NSViewWidthSizable | NSViewHeightSizable.
@@ -253,6 +288,70 @@ mod mac {
     // NSApplicationActivationPolicyRegular / Accessory.
     const REGULAR: isize = 0;
     const ACCESSORY: isize = 1;
+
+    /// Query macOS effective appearance so native window backgrounds match
+    /// Memex's dark-plum (`#170712`) or light (`#e3e5ea`) canvas on first frame.
+    pub fn system_ground() -> (f64, f64, f64) {
+        unsafe {
+            let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+            let style: *mut AnyObject = msg_send![defaults, stringForKey: ns_string("AppleInterfaceStyle")];
+            if !style.is_null() {
+                let bytes: *const std::ffi::c_char = msg_send![style, UTF8String];
+                if !bytes.is_null() {
+                    let s = std::ffi::CStr::from_ptr(bytes).to_string_lossy();
+                    if s.eq_ignore_ascii_case("dark") {
+                        return crate::DARK_GROUND;
+                    }
+                }
+            }
+            let application = app();
+            if responds(application, sel!(effectiveAppearance)) {
+                let appearance: *mut AnyObject = msg_send![application, effectiveAppearance];
+                if !appearance.is_null() {
+                    let name: *mut AnyObject = msg_send![appearance, name];
+                    if !name.is_null() {
+                        let bytes: *const std::ffi::c_char = msg_send![name, UTF8String];
+                        if !bytes.is_null() {
+                            let s = std::ffi::CStr::from_ptr(bytes).to_string_lossy();
+                            return crate::ground_for_dark_mode(s.contains("Dark"));
+                        }
+                    }
+                }
+            }
+            crate::DARK_GROUND
+        }
+    }
+
+    pub(super) unsafe fn apply_transparent_titlebar(window: *mut AnyObject) {
+        unsafe {
+            let _: () = msg_send![window, setTitlebarAppearsTransparent: true];
+            let _: () = msg_send![window, setTitleVisibility: crate::NS_WINDOW_TITLE_HIDDEN];
+            let _: () = msg_send![window, setMovableByWindowBackground: true];
+        }
+    }
+
+    pub(super) unsafe fn inject_window_inset_script(
+        config: *mut AnyObject,
+        kind: &str,
+        left_px: u32,
+    ) {
+        unsafe {
+            let controller: *mut AnyObject = msg_send![config, userContentController];
+            if controller.is_null() {
+                return;
+            }
+            let source = crate::window_inset_user_script(kind, left_px);
+            let script: *mut AnyObject = msg_send![class!(WKUserScript), alloc];
+            // WKUserScriptInjectionTimeAtDocumentStart = 0
+            let script: *mut AnyObject = msg_send![script,
+                initWithSource: ns_string(&source),
+                injectionTime: 0isize,
+                forMainFrameOnly: true];
+            if !script.is_null() {
+                let _: () = msg_send![controller, addUserScript: script];
+            }
+        }
+    }
 
     struct Memex {
         window: *mut AnyObject,
@@ -395,7 +494,7 @@ mod mac {
     ) -> objc2::runtime::Bool {
         if !has_visible.as_bool() {
             let url = agent_base_url();
-            let _ = show(&url, false, "Memex", (1., 1., 1.));
+            let _ = show(&url, false, "Memex", system_ground());
         }
         objc2::runtime::Bool::new(true)
     }
@@ -507,6 +606,7 @@ mod mac {
             let _: () = msg_send![window, setReleasedWhenClosed: false];
             let _: () = msg_send![window, setTitle: ns_string(title)];
             let _: () = msg_send![window, setContentMinSize: MIN];
+            apply_transparent_titlebar(window);
             let (r, g, b) = ground;
             let ground: *mut AnyObject = msg_send![class!(NSColor),
                 colorWithSRGBRed: r, green: g, blue: b, alpha: 1.0f64];
@@ -517,6 +617,7 @@ mod mac {
             let _: bool = msg_send![window, setFrameAutosaveName: ns_string(AUTOSAVE)];
 
             let config: *mut AnyObject = msg_send![class!(WKWebViewConfiguration), new];
+            inject_window_inset_script(config, "main", 78);
             let delegate: *mut AnyObject = msg_send![delegate_class(), new];
             if let Some(base) = super::chosen_base() {
                 if is_agent_mode() {
@@ -783,5 +884,30 @@ mod tests {
         assert_eq!(title_for(None), "Memex");
         assert_eq!(title_for(Some("home")), "Memex — home");
         assert_eq!(title_for(Some("https://x.test/a")), "Memex");
+    }
+
+    #[test]
+    fn titlebar_style_flags_and_ground_match_memex_canvas() {
+        assert_ne!(MAIN_WINDOW_STYLE & NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW, 0);
+        assert_ne!(QUICK_PANEL_STYLE & NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW, 0);
+        // Utility panel keeps titled | closable | resizable | utilityWindow and omits nonactivatingPanel (1 << 7).
+        assert_eq!(QUICK_PANEL_STYLE & (1 << 7), 0);
+        assert_ne!(QUICK_PANEL_STYLE & (1 << 4), 0);
+        assert_eq!(NS_WINDOW_TITLE_HIDDEN, 1);
+
+        let dark = ground_for_dark_mode(true);
+        assert!((dark.0 - 23.0 / 255.0).abs() < 1e-6);
+        assert!((dark.1 - 7.0 / 255.0).abs() < 1e-6);
+        assert!((dark.2 - 18.0 / 255.0).abs() < 1e-6);
+
+        let light = ground_for_dark_mode(false);
+        assert!((light.0 - 227.0 / 255.0).abs() < 1e-6);
+        assert!((light.1 - 229.0 / 255.0).abs() < 1e-6);
+        assert!((light.2 - 234.0 / 255.0).abs() < 1e-6);
+
+        let script = window_inset_user_script("main", 78);
+        assert!(script.contains("memexMacWindow"));
+        assert!(script.contains("--memex-mac-titlebar-left"));
+        assert!(script.contains("78px"));
     }
 }

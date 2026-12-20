@@ -15,12 +15,12 @@ use std::io;
 pub const QUICK_PANEL_TITLE: &str = "Memex";
 pub const QUICK_PANEL_WINDOW_ID: &str = "win-mac-quick";
 pub const QUICK_PANEL_AUTOSAVE: &str = "MemexQuickPanel";
-pub const QUICK_PANEL_PAGE: &str = "memex-quick";
+pub const QUICK_PANEL_PAGE: &str = "nina/parts/memex-quick";
 
 pub const DAILY_PANEL_SLOT_ID: &str = "win-mac-daily";
 pub const DAILY_PANEL_TITLE: &str = "Daily Note";
 pub const DAILY_PANEL_AUTOSAVE: &str = "MemexDailyPanel";
-pub const DAILY_PANEL_PAGE: &str = "parts/daily-note";
+pub const DAILY_PANEL_PAGE: &str = "nina/parts/daily-note";
 pub const DAILY_DEFAULT_HOTKEY: &str = "Option+N";
 
 pub const MIN_QUICK_W: f64 = 360.0;
@@ -2083,7 +2083,7 @@ mod tests {
         let mut state = QuickPanelState::new(Some(&screen));
         assert_eq!(
             state.quick_url("http://localhost:5173/"),
-            "http://localhost:5173/#/memex-quick"
+            "http://localhost:5173/#/nina%2Fparts%2Fmemex-quick"
         );
 
         state.set_home(
@@ -2230,7 +2230,7 @@ mod tests {
         let mut state = QuickPanelState::new(Some(&screen));
         assert_eq!(
             state.daily_url("http://localhost:5173/"),
-            "http://localhost:5173/#/parts%2Fdaily-note"
+            "http://localhost:5173/#/nina%2Fparts%2Fdaily-note"
         );
 
         let shown = state.summon_daily(Some(&screen)).clone();

@@ -156,7 +156,7 @@ fn dispatch_quick_toggle(base_url: &str) {
         .and_then(|reply| reply.get("home").and_then(WindowHome::from_json))
         .unwrap_or_else(default_quick_home);
     let url = crate::url::page_url(base_url, &home.page);
-    if let Err(err) = panel::summon_quick(&url, &home, (1., 1., 1.)) {
+    if let Err(err) = panel::summon_quick(&url, &home, super::system_ground()) {
         eprintln!("memex-mac: failed to summon Memex Quick: {err}");
     } else {
         eprintln!("memex-mac: hotkey Option+Space -> summon Memex Quick");
@@ -182,7 +182,7 @@ fn dispatch_daily_toggle(base_url: &str, label: &str) {
         .and_then(|r| r.get("pinned").and_then(Value::as_bool))
         .unwrap_or(true);
     let url = crate::url::page_url(base_url, &home.page);
-    if let Err(err) = panel::summon_daily(&url, &home, pinned, (1., 1., 1.)) {
+    if let Err(err) = panel::summon_daily(&url, &home, pinned, super::system_ground()) {
         eprintln!("memex-mac: failed to summon Floating Daily Note: {err}");
     } else {
         eprintln!("memex-mac: hotkey {label} -> summon Floating Daily Note");

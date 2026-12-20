@@ -59,7 +59,7 @@ fn sync_daily_native_panel(request: &Value, reply: &Value) {
             {
                 let pinned = reply.get("pinned").and_then(Value::as_bool).unwrap_or(true);
                 let url = crate::url::page_url(&base, &home.page);
-                let _ = panel::summon_daily(&url, &home, pinned, (1., 1., 1.));
+                let _ = panel::summon_daily(&url, &home, pinned, super::system_ground());
             }
         }
         "panel.daily_hide" => panel::hide_daily(),
@@ -71,7 +71,7 @@ fn sync_daily_native_panel(request: &Value, reply: &Value) {
                 {
                     let pinned = reply.get("pinned").and_then(Value::as_bool).unwrap_or(true);
                     let url = crate::url::page_url(&base, &home.page);
-                    let _ = panel::summon_daily(&url, &home, pinned, (1., 1., 1.));
+                    let _ = panel::summon_daily(&url, &home, pinned, super::system_ground());
                 }
             } else {
                 panel::hide_daily();
@@ -90,7 +90,7 @@ fn sync_daily_native_panel(request: &Value, reply: &Value) {
             {
                 let url = crate::url::page_url(&base, page);
                 let title = crate::title_for(Some(page));
-                let _ = super::show(&url, true, &title, (1., 1., 1.));
+                let _ = super::show(&url, true, &title, super::system_ground());
             }
         }
         "panel.daily_hotkey" => {
@@ -210,7 +210,7 @@ fn document(path: String) -> bool {
     });
     if !has_window && super::is_agent_mode() {
         let base = super::agent_base_url();
-        let _ = super::show(&base, false, "Memex", (1., 1., 1.));
+        let _ = super::show(&base, false, "Memex", super::system_ground());
     }
     true
 }

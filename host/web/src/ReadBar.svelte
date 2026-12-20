@@ -174,6 +174,9 @@
         font: 14px/1.2 system-ui, sans-serif;
         z-index: 12;
     }
+    :global(:root[data-memex-mac-window]) .readbar {
+        padding-left: var(--memex-mac-titlebar-left, 78px);
+    }
     .rbhead {
         flex: 1 1 auto;
         min-width: 0;

@@ -392,6 +392,10 @@
         box-sizing: border-box;
     }
 
+    :global(:root[data-memex-mac-window]) .deskbar {
+        padding-left: var(--memex-mac-titlebar-left, 78px);
+    }
+
     .deskbar.studio-dark {
         --text: #eef1f6;
         --dim: #9da6b8;
