@@ -475,7 +475,10 @@ impl<'a> Gen<'a> {
         for attr in item.attrs() {
             // `@scans` is a hint for Lina's loop-call lint (a fn that resumes a
             // scan from a cursor); it has no runtime meaning, so it ejects to nothing.
-            if !matches!(attr.name.lexeme.as_str(), "ts" | "svelte" | "effects" | "scans") {
+            if !matches!(
+                attr.name.lexeme.as_str(),
+                "ts" | "svelte" | "effects" | "scans" | "never_panics" | "total" | "refines"
+            ) {
                 return self.refuse(
                     at,
                     format!("attribute `#[{}]`", attr.name.lexeme),
@@ -590,6 +593,7 @@ impl<'a> Gen<'a> {
             ItemKind::Use(_) => self.refuse(at, "use", "only sibling `use \"name\";` files are supported"),
             ItemKind::Pact(_) => self.refuse(at, "pact", "pacts are outside the subset"),
             ItemKind::Tests(_) => self.refuse(at, "`@tests` list", "write `check` lines"),
+            ItemKind::Machine(_) | ItemKind::Refines(_) => return String::new(),
             ItemKind::Poison(_) => self.refuse(at, "item", "it did not parse"),
         };
         if body.is_empty() {

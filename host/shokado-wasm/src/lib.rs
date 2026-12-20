@@ -10,11 +10,16 @@ use wasm_bindgen::prelude::*;
 
 pub mod lina_lower;
 pub mod precise;
+pub mod refines;
 pub mod short_circuit;
 pub mod structured_opt;
 pub use lina_lower::{
     eval_ecs_lane_vm, eval_lina_shokado_vm, lower_ecs_fused, lower_lina_to_shokado, EcsFuseSpec,
     MimasKernelEntry, MimasLowerResult,
+};
+pub use refines::{
+    diff_lina_shokado_refines, diff_skd_vm_against_reference, json_values_equiv,
+    ShokadoRefinesReport, ShokadoRefinesTrial,
 };
 
 const STD_BENTO: &str = include_str!("../vendor/shokado/std.bento");

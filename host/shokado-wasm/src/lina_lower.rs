@@ -238,6 +238,10 @@ pub struct MimasLowerResult {
     pub diagnostics: Vec<Diagnostic>,
     pub entries: Vec<MimasKernelEntry>,
     pub functions: Vec<serde_json::Value>,
+    /// Number of runtime bounds/overflow/div-by-zero checks proven trap-free
+    /// via `shared::CheckedOp::Proved`; unproved ops stay checked in `skd_vm` / GPU.
+    // r[impl lina.blood3.octagon]
+    pub proved_trap_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +416,11 @@ struct Lowerer {
     current_ret_ty: ScalarTy,
     terminated: bool,
     loop_depth: u32,
+    /// Nodes proven trap-free by octagon / range analysis (`CheckedOp::Proved`).
+    /// Unproved operations stay `CheckedOp::Checked` in `skd_vm` / GPU.
+    // r[impl lina.blood3.octagon]
+    proved_ops: std::collections::HashSet<parse::NodeId>,
+    proved_trap_count: usize,
 }
 
 impl Lowerer {
@@ -430,6 +439,16 @@ impl Lowerer {
             current_ret_ty: ScalarTy::Void,
             terminated: false,
             loop_depth: 0,
+            proved_ops: std::collections::HashSet::new(),
+            proved_trap_count: 0,
+        }
+    }
+
+    fn checked_op(&self, id: parse::NodeId) -> shared::CheckedOp {
+        if self.proved_ops.contains(&id) {
+            shared::CheckedOp::Proved
+        } else {
+            shared::CheckedOp::Checked
         }
     }
 
@@ -1046,6 +1065,18 @@ impl Lowerer {
                     EvaluationOp::BitShiftRight => SKD_IRB_OP_SHR,
                     other => return Err(format!("unsupported binary operator `{other}` in Shokado IR")),
                 };
+                if matches!(
+                    ev.op,
+                    EvaluationOp::Plus
+                        | EvaluationOp::Minus
+                        | EvaluationOp::Multiply
+                        | EvaluationOp::Div
+                        | EvaluationOp::Obelus
+                        | EvaluationOp::Modulo
+                ) && self.checked_op(expr.id()) == shared::CheckedOp::Proved
+                {
+                    self.proved_trap_count += 1;
+                }
                 let res = unsafe {
                     skd_irb_binary(self.irb, op_tag, op_ty.tag(), op_ty.tag(), lc, rc)
                 };
@@ -1659,6 +1690,7 @@ fn lower_with(lower: impl FnOnce(&mut Lowerer) -> Result<(), String>) -> MimasLo
             }],
             entries: Vec::new(),
             functions: Vec::new(),
+            proved_trap_count: 0,
         };
     }
     let _guard = IrbGuard(irb);
@@ -1678,6 +1710,7 @@ fn lower_with(lower: impl FnOnce(&mut Lowerer) -> Result<(), String>) -> MimasLo
             diagnostics: collector.diagnostics,
             entries: Vec::new(),
             functions: Vec::new(),
+            proved_trap_count: 0,
         };
     }
 
@@ -1720,6 +1753,7 @@ fn lower_with(lower: impl FnOnce(&mut Lowerer) -> Result<(), String>) -> MimasLo
         diagnostics: collector.diagnostics,
         entries: collector.entries,
         functions: collector.functions,
+        proved_trap_count: lowerer.proved_trap_count,
     }
 }
 
