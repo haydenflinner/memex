@@ -1506,17 +1506,21 @@ const wasmPreload = () => {
 // imports is a boot module whatever its name says (`chunkFor`).
 // r[impl app.load.chunks]
 const chunkPlan = (base: () => string) => {
-    const mainId = r('src/main.ts');
-    const appId = r('src/App.svelte');
+    const normId = (s: string) => s.replaceAll('\\', '/');
+    const mainId = normId(r('src/main.ts'));
+    const appId = normId(r('src/App.svelte'));
     type Info = { importedIds?: readonly string[] } | null;
     type Ctx = { getModuleInfo?: (id: string) => Info } | undefined;
     let sets: { boot: Set<string>; app: Set<string> } | null = null;
     const memo = new Map<string, string>();
+    const infoOf = (ctx: Ctx, id: string): Info =>
+        ctx?.getModuleInfo?.(id) ?? ctx?.getModuleInfo?.(id.replaceAll('/', '\\')) ?? null;
     const reach = (ctx: Ctx, root: string): Set<string> => {
         const seen = new Set<string>([root]);
         const queue = [root];
         for (let i = 0; i < queue.length; i++) {
-            for (const dep of ctx?.getModuleInfo?.(queue[i])?.importedIds ?? []) {
+            for (const rawDep of infoOf(ctx, queue[i])?.importedIds ?? []) {
+                const dep = normId(rawDep);
                 if (!seen.has(dep)) {
                     seen.add(dep);
                     queue.push(dep);
@@ -1525,11 +1529,12 @@ const chunkPlan = (base: () => string) => {
         }
         return seen;
     };
-    const groupOf = (id: string, ctx: Ctx): string => {
+    const groupOf = (rawId: string, ctx: Ctx): string => {
+        const id = normId(rawId);
         const hit = memo.get(id);
         if (hit !== undefined) return hit;
         sets ??= { boot: reach(ctx, mainId), app: reach(ctx, appId) };
-        const imports = (ctx?.getModuleInfo?.(id)?.importedIds ?? []).map(moduleKey);
+        const imports = (infoOf(ctx, id)?.importedIds ?? []).map((dep) => moduleKey(normId(dep)));
         const group = chunkFor(moduleKey(id), sets.boot.has(id), sets.app.has(id), imports);
         memo.set(id, group);
         return group;

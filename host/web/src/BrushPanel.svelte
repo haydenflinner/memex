@@ -42,6 +42,26 @@
             <span class="dim">{props.picking ? 'tap the source' : props.hasSource ? 'source set' : 'no source yet'}</span>
         </div>
     {/if}
+    <div class="sub dim">color mixing</div>
+    <!-- r[impl paint.pigment.brush-toggle] -->
+    <div class="mixrow" role="group" aria-label="Color mixing mode" data-testid="brush-mix-mode">
+        {#each [
+            { id: 0, slug: 'srgb', label: 'sRGB', title: 'Standard sRGB straight alpha compositing' },
+            { id: 1, slug: 'linear', label: 'Linear', title: 'Linear-light RGB compositing' },
+            { id: 2, slug: 'spectral', label: 'Pigment', title: 'Kubelka-Munk spectral reflectance natural pigment mixing (blue + yellow = green)' },
+        ] as opt (opt.id)}
+            {@const active = (props.settings['paint.mix_mode'] ?? 0) === opt.id}
+            <button
+                class="tb mixbtn"
+                class:active={active}
+                type="button"
+                aria-pressed={active}
+                data-mix-mode={opt.slug}
+                title={opt.title}
+                onclick={() => props.onSet('paint.mix_mode', opt.id)}
+            >{opt.label}</button>
+        {/each}
+    </div>
     <div class="sub dim">colour jitter</div>
     <label class="row" title="degrees either side of the pen's hue a stroke may land">
         <span class="lbl">Hue</span>
@@ -102,6 +122,24 @@
     }
     .sub {
         margin-top: 4px;
+    }
+    .mixrow {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        margin: 2px 0 4px;
+    }
+    .mixbtn {
+        flex: 1;
+        min-width: 0;
+        padding: 3px 6px;
+        font-size: 11px;
+        text-align: center;
+    }
+    .mixbtn.active {
+        font-weight: 600;
+        border-color: var(--accent);
+        background: color-mix(in srgb, var(--accent) 16%, transparent);
     }
     .dim {
         opacity: 0.65;

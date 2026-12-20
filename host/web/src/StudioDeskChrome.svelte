@@ -216,23 +216,21 @@
                 onclick={() => m.openBrushLibrary()}
             >Open Brush Studio Library →</button>
 
-            {#if pen.brushPorts}
-                <div class="st-adv">
-                    <BrushPanel
-                        brush={pen.brush}
-                        ports={pen.brushPorts}
-                        settings={penSettingsFor(pen.brush)}
-                        jitter={pen.jitter}
-                        source={needsSource(pen.brush)}
-                        hasSource={!!pen.cloneSrc}
-                        picking={pen.pickingSource}
-                        onSet={setPenSetting}
-                        onJitter={setJitter}
-                        onReset={resetPen}
-                        onPickSource={() => (pen.pickingSource = !pen.pickingSource)}
-                    />
-                </div>
-            {/if}
+            <div class="st-adv">
+                <BrushPanel
+                    brush={pen.brush}
+                    ports={pen.brushPorts}
+                    settings={penSettingsFor(pen.brush)}
+                    jitter={pen.jitter}
+                    source={needsSource(pen.brush)}
+                    hasSource={!!pen.cloneSrc}
+                    picking={pen.pickingSource}
+                    onSet={setPenSetting}
+                    onJitter={setJitter}
+                    onReset={resetPen}
+                    onPickSource={() => (pen.pickingSource = !pen.pickingSource)}
+                />
+            </div>
         </div>
     {:else if deskmode.studioPopover === 'color'}
         <div class="st-pop" class:st-dark={deskmode.studioIsDark} role="dialog" aria-label="Color picker" tabindex="-1">

@@ -1,10 +1,35 @@
 <script lang="ts">
     // r[impl ink.gradient-stroke.editor]
-    import { DRIVERS, SPACES, PRESETS, DEFAULT_PERIOD, cmapCss, twoStops } from './gradient';
+    import { DRIVERS, SPACES, PRESETS, DEFAULT_PERIOD, cmapCss, sorted, twoStops, type StrokeCmap } from './gradient';
     import { GradientPenModel, type GradientPenProps } from './ui/gradientpen.gen.svelte';
+    import { spectralMixRgba } from './paint/spectral.gen.ts';
 
     let props: GradientPenProps = $props();
     const m = new GradientPenModel(() => props);
+
+    function stripCss(c: StrokeCmap): string {
+        if (c.space !== 'spectral') return cmapCss(c, props.show);
+        const stops = sorted(c).stops;
+        if (stops.length < 2) return cmapCss(c, props.show);
+        const parts: string[] = [];
+        for (let i = 0; i < stops.length - 1; i++) {
+            const a = stops[i];
+            const b = stops[i + 1];
+            const subSteps = 6;
+            for (let k = 0; k < subSteps; k++) {
+                if (i > 0 && k === 0) continue;
+                const f = k / subSteps;
+                const pos = (a[0] + (b[0] - a[0]) * f) * 100;
+                const mcol = spectralMixRgba(a[1], a[2], a[3], a[4], b[1], b[2], b[3], b[4], f);
+                const [r, g, bl, al] = props.show([mcol[0], mcol[1], mcol[2], mcol[3]]);
+                parts.push(`rgb(${Math.round(r * 255)} ${Math.round(g * 255)} ${Math.round(bl * 255)} / ${al}) ${pos.toFixed(1)}%`);
+            }
+        }
+        const last = stops[stops.length - 1];
+        const [lr, lg, lb, la] = props.show([last[1], last[2], last[3], last[4]]);
+        parts.push(`rgb(${Math.round(lr * 255)} ${Math.round(lg * 255)} ${Math.round(lb * 255)} / ${la}) ${(last[0] * 100).toFixed(1)}%`);
+        return `linear-gradient(to right, ${parts.join(', ')})`;
+    }
 </script>
 
 <div class="gpen" data-gradient-pen>
@@ -22,7 +47,7 @@
         class="strip"
         class:off={!props.pen.on}
         bind:this={m.strip}
-        style:background="{cmapCss(m.cmap, props.show)}, repeating-conic-gradient(#bbb 0 25%, #eee 0 50%) 0 0 / 10px 10px"
+        style:background="{stripCss(m.cmap)}, repeating-conic-gradient(#bbb 0 25%, #eee 0 50%) 0 0 / 10px 10px"
         onpointerdown={(e) => m.stripDown(e)}
         role="slider"
         tabindex="0"
