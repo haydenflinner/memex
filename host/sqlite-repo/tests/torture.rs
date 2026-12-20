@@ -71,7 +71,7 @@ fn torture_wal_writers_plus_blob_allocation_and_runaway_queries() {
     let toml = format!(
         r#"
 [mounts.events]
-path = "{}"
+path = '{}'
 tables = ["events", "big_blobs"]
 max_rows = 500
 max_bytes = 32768
@@ -248,18 +248,18 @@ fn torture_capability_restart_persistence_unknown_scope_and_audience_isolation()
     let toml = format!(
         r#"
 [mounts.self-vault]
-path = "{}"
+path = '{}'
 tables = ["events"]
 audience = "self"
 
 [mounts.peer-feed]
-path = "{}"
+path = '{}'
 tables = ["events"]
 audience = "peers"
 allowed_peers = ["{}"]
 
 [mounts.delegated-feed]
-path = "{}"
+path = '{}'
 tables = ["events"]
 audience = "delegated"
 "#,
@@ -424,8 +424,8 @@ fn torture_glob_symlink_escape_and_massive_directory_enumeration() {
     let confined_toml = format!(
         r#"
 [mounts.confined]
-root = "{}"
-glob = ["{}"]
+root = '{}'
+glob = ['{}']
 tables = ["events"]
 max_files = 16
 timeout_ms = 2000
@@ -450,8 +450,8 @@ timeout_ms = 2000
     let flood_toml = format!(
         r#"
 [mounts.flood]
-root = "{}"
-glob = ["{}"]
+root = '{}'
+glob = ['{}']
 tables = ["events"]
 max_files = 8
 timeout_ms = 2000

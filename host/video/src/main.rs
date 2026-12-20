@@ -159,7 +159,7 @@ impl Gpu {
         let slice = self.staging.slice(..);
         slice.map_async(MapMode::Read, |v| v.unwrap());
         self.device.poll(PollType::wait_indefinitely()).unwrap();
-        let data = slice.get_mapped_range().to_vec();
+        let data = slice.get_mapped_range().unwrap().to_vec();
         self.staging.unmap();
         data
     }

@@ -69,6 +69,58 @@ pub struct Frame {
     pub json: Value,
 }
 
+/// Compact cell snapshot for in-process native renderers (`host/gpui`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridCell {
+    pub ch: char,
+    pub fg_rgb: (u8, u8, u8),
+    pub bg_rgb: (u8, u8, u8),
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+/// Non-blocking snapshot of the visible Alacritty grid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridSnapshot {
+    pub seq: u64,
+    pub cols: usize,
+    pub rows: usize,
+    pub cursor_x: usize,
+    pub cursor_y: usize,
+    pub cursor_visible: bool,
+    pub alt_screen: bool,
+    pub cells: Vec<GridCell>,
+}
+
+fn color_to_rgb(c: &Color, default_rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+    match c {
+        Color::Spec(rgb) => (rgb.r, rgb.g, rgb.b),
+        Color::Indexed(n) => match n {
+            0 => (0x18, 0x18, 0x1b),
+            1 => (0xe0, 0x5d, 0x5d),
+            2 => (0x4c, 0xbf, 0x7b),
+            3 => (0xe5, 0xc0, 0x7b),
+            4 => (0x61, 0xaf, 0xef),
+            5 => (0xc6, 0x78, 0xdd),
+            6 => (0x56, 0xb6, 0xc2),
+            7 => (0xdc, 0xdf, 0xe4),
+            8 => (0x5c, 0x63, 0x70),
+            9 => (0xf0, 0x71, 0x78),
+            10 => (0x67, 0xd1, 0x92),
+            11 => (0xf2, 0xcf, 0x88),
+            12 => (0x78, 0xbd, 0xf7),
+            13 => (0xd3, 0x8c, 0xea),
+            14 => (0x6e, 0xc8, 0xd4),
+            15 => (0xf4, 0xf4, 0xf6),
+            _ => default_rgb,
+        },
+        Color::Named(_) => default_rgb,
+    }
+}
+
 impl Session {
     pub fn spawn(config: SessionConfig) -> Result<Arc<Self>, String> {
         if !(20..=240).contains(&config.cols) || !(6..=80).contains(&config.rows) {
@@ -111,6 +163,7 @@ impl Session {
             working_directory: config.cwd.as_ref().map(Into::into),
             drain_on_exit: true,
             env,
+            ..Options::default()
         };
         let pty = tty::new(&options, window_size, 1).map_err(|e| format!("spawn pty: {e}"))?;
         let id = Uuid::new_v4().simple().to_string();
@@ -226,6 +279,58 @@ impl Session {
         }
         self.record("close", &[], None);
         self.bump();
+    }
+
+    /// Take a non-blocking snapshot of the visible terminal grid via
+    /// `try_lock_unfair`. Returns `None` if the PTY parser thread holds the
+    /// lock so a UI frame never stalls on heavy terminal output.
+    // r[impl native.gpui.in-process-tty]
+    pub fn snapshot_try(&self) -> Option<GridSnapshot> {
+        let term = self.term.try_lock_unfair()?;
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let mode = *term.mode();
+        let mut cells = Vec::with_capacity(cols * rows);
+        let default_fg = (0xe8, 0xe8, 0xec);
+        let default_bg = (0x12, 0x12, 0x14);
+        for y in 0..rows {
+            for x in 0..cols {
+                let cell = &term.grid()[Line(y as i32)][Column(x)];
+                let ch = if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    ' '
+                } else {
+                    cell.c
+                };
+                cells.push(GridCell {
+                    ch,
+                    fg_rgb: color_to_rgb(&cell.fg, default_fg),
+                    bg_rgb: color_to_rgb(&cell.bg, default_bg),
+                    bold: cell.flags.contains(Flags::BOLD),
+                    dim: cell.flags.contains(Flags::DIM),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                    underline: cell.flags.contains(Flags::UNDERLINE),
+                    inverse: cell.flags.contains(Flags::INVERSE),
+                });
+            }
+        }
+        let cursor = term.grid().cursor.point;
+        Some(GridSnapshot {
+            seq: self.seq.load(Ordering::Relaxed),
+            cols,
+            rows,
+            cursor_x: cursor.column.0,
+            cursor_y: cursor.line.0.max(0) as usize,
+            cursor_visible: mode.contains(TermMode::SHOW_CURSOR),
+            alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            cells,
+        })
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
     }
 
     pub fn frame(&self) -> Frame {

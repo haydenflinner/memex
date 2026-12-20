@@ -320,7 +320,7 @@ impl Memory {
         }
         let conn = self.conn.lock().map_err(|_| "memory lock poisoned".to_string())?;
         let mut st = conn.prepare(one).map_err(|e| format!("memory_query sql: {e}"))?;
-        let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+        let cols: Vec<String> = st.column_names().into_iter().map(str::to_string).collect();
         let width = cols.len();
         let mut out = Vec::new();
         let mut rows = st.query([]).map_err(|e| format!("memory_query sql: {e}"))?;

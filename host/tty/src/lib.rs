@@ -4,4 +4,4 @@
 pub mod server;
 pub mod session;
 
-pub use session::{Frame, Session, SessionConfig};
+pub use session::{Frame, GridCell, GridSnapshot, Session, SessionConfig};

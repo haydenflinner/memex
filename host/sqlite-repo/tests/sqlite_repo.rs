@@ -43,7 +43,7 @@ fn registry_for_single(db_path: &Path, max_rows: usize, timeout_ms: u64) -> Moun
     let toml = format!(
         r#"
 [mounts.devin-sessions]
-path = "{}"
+path = '{}'
 tables = ["sessions"]
 max_rows = {}
 timeout_ms = {}
@@ -102,7 +102,7 @@ fn mounts_toml_enforces_unix_0600_permissions_and_schema() {
     let toml = format!(
         r#"
 [mounts.app]
-path = "{}"
+path = '{}'
 tables = ["sessions"]
 "#,
         db_path.display()
@@ -132,7 +132,7 @@ tables = ["sessions"]
 
     // Reject empty table allowlist and conflicting path+glob.
     let bad_empty_tables = format!(
-        "[mounts.a]\npath = \"{}\"\ntables = []\n",
+        "[mounts.a]\npath = '{}'\ntables = []\n",
         db_path.display()
     );
     assert!(matches!(
@@ -141,7 +141,7 @@ tables = ["sessions"]
     ));
 
     let bad_both = format!(
-        "[mounts.a]\npath = \"{}\"\nglob = [\"*.db\"]\ntables = [\"sessions\"]\n",
+        "[mounts.a]\npath = '{}'\nglob = [\"*.db\"]\ntables = [\"sessions\"]\n",
         db_path.display()
     );
     assert!(matches!(
@@ -536,7 +536,7 @@ fn glob_multi_db_mount_unions_files_with_anonymized_db_file_and_row_cap() {
     let toml = format!(
         r#"
 [mounts.agy-convos]
-glob = ["{}"]
+glob = ['{}']
 tables = ["steps"]
 max_rows = 4
 timeout_ms = 5000
@@ -615,7 +615,7 @@ fn progress_handler_enforces_hard_wall_clock_timeout() {
     let toml = format!(
         r#"
 [mounts.slow]
-path = "{}"
+path = '{}'
 tables = ["nums"]
 max_rows = 100
 timeout_ms = 25
@@ -787,18 +787,18 @@ fn audience_enforcement_blocks_remote_peers_on_self_mounts_and_honors_explicit_p
     let toml = format!(
         r#"
 [mounts.private-self]
-path = "{}"
+path = '{}'
 tables = ["sessions"]
 audience = "self"
 
 [mounts.friend-only]
-path = "{}"
+path = '{}'
 tables = ["sessions"]
 audience = "peers"
 allowed_peers = ["{}"]
 
 [mounts.open-delegated]
-path = "{}"
+path = '{}'
 tables = ["sessions"]
 audience = "delegated"
 "#,
@@ -930,7 +930,7 @@ fn byte_budget_and_sqlite_allocation_limits_prevent_oversized_cells_and_zeroblob
     let toml = format!(
         r#"
 [mounts.big]
-path = "{}"
+path = '{}'
 tables = ["blobs"]
 max_rows = 100
 max_bytes = 2048
@@ -1003,8 +1003,8 @@ fn glob_mounts_reject_symlinks_and_enforce_file_and_deadline_budgets() {
     let toml = format!(
         r#"
 [mounts.confined]
-root = "{}"
-glob = ["{}"]
+root = '{}'
+glob = ['{}']
 tables = ["sessions"]
 max_files = 10
 timeout_ms = 2000
@@ -1022,7 +1022,7 @@ timeout_ms = 2000
 
     // Reject '..' in glob pattern at config parse time.
     let bad_toml = format!(
-        "[mounts.bad]\nglob = [\"{}/../outside/*.db\"]\ntables = [\"sessions\"]\n",
+        "[mounts.bad]\nglob = ['{}/../outside/*.db']\ntables = [\"sessions\"]\n",
         root_dir.display()
     );
     assert!(matches!(
@@ -1039,7 +1039,7 @@ timeout_ms = 2000
     let many_toml = format!(
         r#"
 [mounts.many]
-glob = ["{}"]
+glob = ['{}']
 tables = ["sessions"]
 max_files = 2
 timeout_ms = 2000

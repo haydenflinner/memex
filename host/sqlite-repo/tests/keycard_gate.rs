@@ -26,7 +26,7 @@ fn setup() -> (TempDir, SqliteRepo) {
     .unwrap();
     drop(conn);
     let toml = format!(
-        "[mounts.analytics]\npath = \"{}\"\ntables = [\"orders\", \"customers\", \"payroll\"]\naudience = \"self\"\n",
+        "[mounts.analytics]\npath = '{}'\ntables = [\"orders\", \"customers\", \"payroll\"]\naudience = \"self\"\n",
         db.display()
     );
     let registry = MountRegistry::from_toml_str(&toml, None).unwrap();

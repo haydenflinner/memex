@@ -27,21 +27,28 @@ extern "C" {
 /// Who macOS asks about: this binary and the process that started it.
 fn who() -> String {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "literate-thin".into());
-    let ppid = std::os::unix::process::parent_id();
-    let parent = Command::new("ps")
-        .args(["-o", "comm=", "-p", &ppid.to_string()])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("pid {ppid}"));
-    if parent.ends_with("launchd") {
-        // Re-parented (nohup, a dead shell) or a launch agent: macOS still
-        // asks about the app that first started it, or this binary itself
-        // when launchd started it.
-        return format!("{exe} (parent now launchd: the app that started it, or this binary if a launch agent runs it)");
+    #[cfg(unix)]
+    {
+        let ppid = std::os::unix::process::parent_id();
+        let parent = Command::new("ps")
+            .args(["-o", "comm=", "-p", &ppid.to_string()])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("pid {ppid}"));
+        if parent.ends_with("launchd") {
+            // Re-parented (nohup, a dead shell) or a launch agent: macOS still
+            // asks about the app that first started it, or this binary itself
+            // when launchd started it.
+            return format!("{exe} (parent now launchd: the app that started it, or this binary if a launch agent runs it)");
+        }
+        format!("{exe} (started by {parent})")
     }
-    format!("{exe} (started by {parent})")
+    #[cfg(not(unix))]
+    {
+        exe
+    }
 }
 
 /// Ok when this process may capture the screen. Without a grant it asks
