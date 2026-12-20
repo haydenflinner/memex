@@ -9,6 +9,7 @@ pub mod accounts;
 pub mod auth;
 pub mod driver;
 pub mod drivers;
+pub mod ext_adapter;
 pub mod guard;
 pub mod http;
 pub mod ipc;

@@ -1,0 +1,1338 @@
+/// Dedicated lazy browser bridge for generic external-daemon adapters
+/// (`memex.ext_adapter.v1`).
+///
+/// Loaded lazily via `js_import("./extadapterbridge")` from `app/agentsbridge.lina`
+/// so eager bundle budgets stay flat and `bundlemanifest.lina` remains untouched.
+///
+/// Talks strictly to a loopback HTTP/SSE URL (`http://127.0.0.1:8793` or
+/// configured loopback override) with optional bearer/`X-Memex-Token` auth.
+/// Always reports explicit `LIVE`, `RECONNECTING`, or `DISCONNECTED` — never
+/// fabricates runs when offline. Also wires 1-click code Copy buttons, inline
+/// image & sandboxed HTML embeds, and keyboard shortcuts (`Cmd+K`, Vim `j`/`k`/`/`,
+/// `Enter`/`Shift+Enter` without intercepting `Cmd+A/C/V/X/Z`).
+///
+/// Zero raw JS strings; zero daemon-specific naming.
+
+// r[impl agents.ext-adapter.contract]
+// r[impl agents.ext-adapter.chats-stream]
+// r[impl agents.ext-adapter.items-needs-you]
+// r[impl agents.ext-adapter.workers-terminal-diff]
+// r[impl agents.ext-adapter.automations-switch]
+
+const EXT_ADAPTER_PROTOCOL: str = "memex.ext_adapter.v1";
+const DEFAULT_EXT_ADAPTER_URL: str = "http://127.0.0.1:8793";
+const EXT_MAX_BACKOFF_MS: float = 15000;
+
+struct ExtAdapterStatus {
+    mode: str,
+    url: str,
+    adapter_kind: str,
+    detail: str,
+    covered_hosts: [str],
+    uncovered_hosts: [str],
+    attempt: float,
+    checked_at_ms: float,
+}
+
+const extBridgeState: JsAny @ts(private) = dict::new();
+const mountedExtCards: JsAny @ts(private) = js_new_typed("Map", "string, any");
+const busyExtCards: JsAny @ts(private) = js_new_typed("Set", "string");
+const pendingExtRescan: JsAny @ts(private) = js_new_typed("Set", "string");
+const handledExtOutboxSeq: JsAny @ts(private) = js_new_typed("Map", "string, number");
+
+fn isLoopbackAdapterUrl(raw: str) -> bool {
+    let trimmed = raw.trim().to_lower();
+    return trimmed.starts_with("http://127.0.0.1:")
+        or trimmed.starts_with("http://localhost:")
+        or trimmed.starts_with("http://[::1]:")
+        or trimmed == "http://127.0.0.1"
+        or trimmed == "http://localhost"
+        or trimmed == "http://[::1]";
+}
+
+fn stripTrailingSlash(raw: str) -> str @ts(private) {
+    let s = raw.trim();
+    if s.ends_with("/") {
+        return s.slice(0, -1);
+    }
+    return s;
+}
+
+fn extBackoffMs(attempt: float) -> float {
+    let n = Math.max(0, Math.min(5, Math.floor(attempt)));
+    return Math.min(EXT_MAX_BACKOFF_MS, 1000 * Math.pow(2, n));
+}
+
+fn readExplicitAdapterUrl() -> str @ts(private) {
+    let target = "";
+    ({
+        if (js_typeof(globalThis) != "undefined") {
+            let g = js_as(globalThis, "any");
+            let fromGlobal = str_of(g.__memexExtAdapterUrl ?? "").trim();
+            if fromGlobal != "" {
+                target = fromGlobal;
+            }
+        }
+        if ((target == "") and (js_typeof(window) != "undefined")) {
+            let search = str_of(window?.location?.search ?? "");
+            if search != "" {
+                let params = URLSearchParams::new(search);
+                let q = str_of(params.get("ext_adapter") ?? "").trim();
+                if q != "" {
+                    target = q;
+                }
+            }
+        }
+        if ((target == "") and (js_typeof(localStorage) != "undefined")) {
+            target = str_of(localStorage.getItem("memex.ext_adapter.url") ?? "").trim();
+        }
+    }) absolve |_err| {
+        target = "";
+    }
+    return stripTrailingSlash(target);
+}
+
+fn readConfiguredAdapterUrl(overrideUrl: str = "") -> str {
+    let target = stripTrailingSlash(overrideUrl);
+    if target == "" {
+        target = readExplicitAdapterUrl();
+    }
+    if target == "" {
+        target = DEFAULT_EXT_ADAPTER_URL;
+    }
+    if not isLoopbackAdapterUrl(target) {
+        return "";
+    }
+    return target;
+}
+
+fn readAdapterToken() -> str @ts(private) {
+    let tok = "";
+    ({
+        if (js_typeof(globalThis) != "undefined") {
+            let g = js_as(globalThis, "any");
+            let fromGlobal = str_of(g.__memexExtAdapterToken ?? "").trim();
+            if fromGlobal != "" {
+                tok = fromGlobal;
+            }
+        }
+        if ((tok == "") and (js_typeof(window) != "undefined")) {
+            let search = str_of(window?.location?.search ?? "");
+            if search != "" {
+                let params = URLSearchParams::new(search);
+                let q = str_of(params.get("ext_token") ?? "").trim();
+                if q != "" {
+                    tok = q;
+                }
+            }
+        }
+        if ((tok == "") and (js_typeof(localStorage) != "undefined")) {
+            tok = str_of(localStorage.getItem("memex.ext_adapter.token") ?? "").trim();
+        }
+    }) absolve |_err| {
+        tok = "";
+    }
+    return tok;
+}
+
+fn readAdapterHeaders() -> JsAny @ts(private) {
+    let headers: JsAny = { "Content-Type": "application/json" };
+    let tok = readAdapterToken();
+    if tok != "" {
+        let _ = js_set_prop(headers, "X-Memex-Token", tok);
+    }
+    return headers;
+}
+
+fn extAdapterStatus() -> ExtAdapterStatus {
+    let st = js_at(extBridgeState, "status");
+    if st {
+        return st;
+    }
+    return ExtAdapterStatus {
+        mode = "DISCONNECTED",
+        url = DEFAULT_EXT_ADAPTER_URL,
+        adapter_kind = "",
+        detail = "External daemon adapter offline.",
+        covered_hosts = [],
+        uncovered_hosts = [],
+        attempt = 0,
+        checked_at_ms = 0,
+    };
+}
+
+/// Probe loopback `/v1/ext/health` with a short timeout.
+/// Reports explicit `LIVE` or `DISCONNECTED` without throwing.
+async fn pollExtAdapterHealth(overrideUrl: str = "") -> ExtAdapterStatus {
+    let now = Date.now();
+    let prev = extAdapterStatus();
+    let url = readConfiguredAdapterUrl(overrideUrl);
+    if url == "" {
+        let refused = ExtAdapterStatus {
+            mode = "DISCONNECTED",
+            url = overrideUrl,
+            adapter_kind = "",
+            detail = "Refused non-loopback external adapter URL.",
+            covered_hosts = [],
+            uncovered_hosts = [],
+            attempt = prev.attempt + 1,
+            checked_at_ms = now,
+        };
+        extBridgeState["status"] = refused;
+        return refused;
+    }
+
+    let ok = false;
+    let kind = "";
+    let detail = "External daemon adapter offline — start the local adapter to connect.";
+    let covered: [str] = [];
+    let uncovered: [str] = [];
+    ({
+        let resp = (await fetch(url + "/v1/ext/health", {
+            headers: readAdapterHeaders(),
+            signal: AbortSignal.timeout(5000),
+        }));
+        if resp.ok {
+            let body = (await resp.json());
+            if (js_at(body, "ok") and js_at(body, "online")) {
+                ok = true;
+                kind = str_of(js_at(body, "adapter_kind") ?? "external");
+                detail = str_of(js_at(body, "detail") ?? ("Connected to " + url));
+                let cov = js_at(body, "covered_hosts");
+                if cov { covered = js_as(cov, "string[]"); }
+                let uncov = js_at(body, "uncovered_hosts");
+                if uncov { uncovered = js_as(uncov, "string[]"); }
+            } else {
+                detail = str_of(js_at(body, "detail") ?? "Adapter reachable; upstream daemon offline.");
+            }
+        } else {
+            detail = "Adapter returned HTTP " + str_of(resp.status);
+        }
+    }) absolve |_err| {
+        ok = false;
+    }
+
+    let st = ExtAdapterStatus {
+        mode = if ok { "LIVE" } else { "DISCONNECTED" },
+        url = url,
+        adapter_kind = kind,
+        detail = detail,
+        covered_hosts = covered,
+        uncovered_hosts = uncovered,
+        attempt = if ok { 0 } else { prev.attempt + 1 },
+        checked_at_ms = now,
+    };
+    extBridgeState["status"] = st;
+    return st;
+}
+
+async fn extAdapterGetJson(path: str, overrideUrl: str = "") -> JsAny {
+    let url = readConfiguredAdapterUrl(overrideUrl);
+    if url == "" {
+        return { ok: false, error: "non-loopback URL refused" };
+    }
+    let out: JsAny = { ok: false, error: "external daemon offline" };
+    ({
+        let resp = (await fetch(url + path, {
+            headers: readAdapterHeaders(),
+            signal: AbortSignal.timeout(15000),
+        }));
+        let body = (await resp.json());
+        out = if resp.ok {
+            { ok: true, status: resp.status, data: body }
+        } else {
+            {
+                ok: false,
+                status: resp.status,
+                conflict: (resp.status == 409) or (js_at(body, "conflict") == true),
+                error: str_of(js_at(body, "error") ?? resp.statusText),
+                data: body,
+            }
+        };
+    }) absolve |err| {
+        out = { ok: false, error: str_of(err) };
+    }
+    return out;
+}
+
+async fn extAdapterPostJson(path: str, payloadJson: str, overrideUrl: str = "") -> JsAny {
+    let url = readConfiguredAdapterUrl(overrideUrl);
+    if url == "" {
+        return { ok: false, error: "non-loopback URL refused" };
+    }
+    let out: JsAny = { ok: false, error: "external daemon offline" };
+    ({
+        let resp = (await fetch(url + path, {
+            method: "POST",
+            headers: readAdapterHeaders(),
+            body: payloadJson,
+            signal: AbortSignal.timeout(12000),
+        }));
+        let body = (await resp.json());
+        out = if resp.ok {
+            { ok: true, status: resp.status, data: body }
+        } else {
+            {
+                ok: false,
+                status: resp.status,
+                conflict: (resp.status == 409) or (js_at(body, "conflict") == true),
+                error: str_of(js_at(body, "error") ?? resp.statusText),
+                data: body,
+            }
+        };
+    }) absolve |err| {
+        out = { ok: false, error: str_of(err) };
+    }
+    return out;
+}
+
+// Pillar 1: Bots & Chats
+async fn fetchExtBots() -> JsAny { return (await extAdapterGetJson("/v1/ext/bots")); }
+async fn fetchExtChats(botName: str = "", includeAll: bool = false) -> JsAny {
+    let qs: [str] = [];
+    if botName.trim() != "" { qs.push("bot=" + encodeURIComponent(botName.trim())); }
+    if includeAll { qs.push("all=1"); }
+    let q = if qs.len() == 0 { "" } else { "?" + qs.join("&") };
+    return (await extAdapterGetJson("/v1/ext/chats" + q));
+}
+async fn fetchExtChatMessages(chatId: str, botName: str = "") -> JsAny {
+    let q = if botName.trim() == "" { "" } else { "?bot=" + encodeURIComponent(botName.trim()) };
+    return (await extAdapterGetJson("/v1/ext/chats/" + encodeURIComponent(chatId) + "/messages" + q));
+}
+async fn postExtChatMessage(payloadJson: str) -> JsAny {
+    return (await extAdapterPostJson("/v1/ext/messages", payloadJson));
+}
+async fn postExtChatOpen(botName: str, chatId: str) -> JsAny {
+    return (await extAdapterPostJson("/v1/ext/chats/open", json_stringify({ bot: botName, chat_id: chatId })));
+}
+
+// Pillar 2: Items & Needs you
+async fn fetchExtItems(statusFilter: str = "", botName: str = "") -> JsAny {
+    let qs: [str] = [];
+    if botName.trim() != "" { qs.push("bot=" + encodeURIComponent(botName.trim())); }
+    if statusFilter.trim() != "" { qs.push("status=" + encodeURIComponent(statusFilter.trim())); }
+    let q = if qs.len() == 0 { "" } else { "?" + qs.join("&") };
+    return (await extAdapterGetJson("/v1/ext/items" + q));
+}
+async fn fetchExtItemDetail(itemId: float) -> JsAny {
+    return (await extAdapterGetJson("/v1/ext/items/" + str_of(itemId)));
+}
+async fn postExtItemReply(itemId: float, payloadJson: str) -> JsAny {
+    return (await extAdapterPostJson("/v1/ext/items/" + str_of(itemId) + "/reply", payloadJson));
+}
+
+// Pillar 3: Workers, Terminal & Diffs
+async fn fetchExtWorkers(botName: str = "") -> JsAny {
+    let q = if botName.trim() == "" { "" } else { "?bot=" + encodeURIComponent(botName.trim()) };
+    return (await extAdapterGetJson("/v1/ext/workers" + q));
+}
+async fn readExtTerminal(handle: str, screen: bool = true) -> JsAny {
+    let q = if screen { "?screen=1" } else { "?screen=0" };
+    return (await extAdapterGetJson("/v1/ext/terminals/" + encodeURIComponent(handle) + "/read" + q));
+}
+async fn sendExtTerminal(handle: str, text: str) -> JsAny {
+    return (await extAdapterPostJson("/v1/ext/terminals/" + encodeURIComponent(handle) + "/send", json_stringify({ text: text, enter: true })));
+}
+async fn fetchExtWorktreeDiff(worktreeId: str) -> JsAny {
+    return (await extAdapterGetJson("/v1/ext/worktrees/" + encodeURIComponent(worktreeId) + "/diff"));
+}
+async fn stopExtWorker(dispatchId: str) -> JsAny {
+    return (await extAdapterPostJson("/v1/ext/workers/" + encodeURIComponent(dispatchId) + "/stop", "{}"));
+}
+async fn messageExtWorker(dispatchId: str, text: str, interrupt: bool = false) -> JsAny {
+    return (await extAdapterPostJson("/v1/ext/workers/" + encodeURIComponent(dispatchId) + "/message", json_stringify({ body: text, interrupt: interrupt })));
+}
+
+// Pillar 4: Automations & Snapshot
+async fn fetchExtAutomations() -> JsAny { return (await extAdapterGetJson("/v1/ext/automations")); }
+async fn fetchExtSnapshot(botName: str = "", includeAll: bool = false) -> JsAny {
+    let qs: [str] = [];
+    if botName.trim() != "" { qs.push("bot=" + encodeURIComponent(botName.trim())); }
+    if includeAll { qs.push("all=1"); }
+    let q = if qs.len() == 0 { "" } else { "?" + qs.join("&") };
+    return (await extAdapterGetJson("/v1/ext/snapshot" + q));
+}
+
+// ---------------------------------------------------------------- DOM enhancement & card bridge
+
+fn findNodeByCls(node: JsAny, clsNeedle: str) -> JsAny? @ts(private) {
+    if (not node) {
+        return null;
+    }
+    let c = str_of(js_at(node, "cls") ?? "");
+    if c.contains(clsNeedle) {
+        return node;
+    }
+    let kids = (js_at(node, "kids") ?? []);
+    for k in kids {
+        let hit = findNodeByCls(k, clsNeedle);
+        if hit != null {
+            return hit;
+        }
+    }
+    return null;
+}
+
+fn cardTreeOf(cmds: JsAny, cardId: str) -> JsAny? @ts(private) {
+    if (not cmds) { return null; }
+    let trees = js_at(cmds, "kindTrees");
+    if (not trees) { return null; }
+    return (js_at(trees, cardId) ?? null);
+}
+
+fn extFieldOf(cmds: JsAny, cardId: str, clsNeedle: str) -> str @ts(private) {
+    let hit = findNodeByCls(cardTreeOf(cmds, cardId), clsNeedle);
+    if hit == null { return ""; }
+    return str_of(js_at(hit, "field") ?? js_at(hit, "action") ?? "");
+}
+
+fn extValueOf(cmds: JsAny, cardId: str, clsNeedle: str) -> str @ts(private) {
+    let hit = findNodeByCls(cardTreeOf(cmds, cardId), clsNeedle);
+    if hit == null { return ""; }
+    return str_of(js_at(hit, "value") ?? "");
+}
+
+async fn dispatchExtInput(cardId: str, field: str, value: str) -> () @ts(private) {
+    if field == "" { return; }
+    let msgMod = (await js_import("./messages"));
+    let _ = (await msgMod.sendMessage(field, cardId, { kind: "input", value: value }).catch(|| null));
+}
+
+fn enhanceExtDom(sess: JsAny) -> () @ts(private) {
+    ({
+        let root: JsAny = document.querySelector(".af-shell");
+        if (not root) { return; }
+
+        // 1. Attach 1-click Copy button to every fenced code block.
+        let blocks = root.querySelectorAll(".af-ext-codeblock");
+        for blk in blocks {
+            if (blk.getAttribute("data-copy-wired") == "1") {
+                continue;
+            }
+            blk.setAttribute("data-copy-wired", "1");
+            let codeText = str_of(blk.textContent ?? "");
+            let btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "af-ext-copy-btn";
+            btn.textContent = "Copy";
+            btn.setAttribute("aria-label", "Copy code");
+            btn.addEventListener("click", |ev: JsAny| {
+                ev.stopPropagation();
+                ({
+                    if (navigator.clipboard and navigator.clipboard.writeText) {
+                        let _ = navigator.clipboard.writeText(codeText).catch(|| null);
+                    }
+                }) absolve |_e| {}
+                btn.textContent = "Copied";
+                setTimeout(|| {
+                    btn.textContent = "Copy";
+                }, 1500);
+            });
+            blk.appendChild(btn);
+        }
+
+        // 2. Render inline images and sandboxed HTML embeds from active chat messages.
+        let embedHost: JsAny = root.querySelector(".af-ext-embeds-host");
+        if embedHost {
+            let embeds: [JsAny] = [];
+            for m in (sess.messages ?? []) {
+                for em in (js_at(m, "embeds") ?? []) {
+                    embeds.push(em);
+                }
+            }
+            let sig = json_stringify(embeds);
+            if (embedHost.getAttribute("data-embed-sig") != sig) {
+                embedHost.setAttribute("data-embed-sig", sig);
+                embedHost.replaceChildren();
+                for em in embeds {
+                    let kind = str_of(js_at(em, "kind") ?? "image");
+                    let title = str_of(js_at(em, "title") ?? "Visual");
+                    let card = document.createElement("div");
+                    card.className = "af-ext-embed-card";
+                    let cap = document.createElement("div");
+                    cap.className = "af-ext-embed-title";
+                    cap.textContent = title;
+                    card.appendChild(cap);
+                    if (kind == "html_embed") {
+                        let iframe = document.createElement("iframe");
+                        iframe.className = "af-ext-embed-frame";
+                        iframe.setAttribute("sandbox", "");
+                        iframe.setAttribute("title", title);
+                        iframe.setAttribute("srcdoc", str_of(js_at(em, "html") ?? ""));
+                        card.appendChild(iframe);
+                    } else {
+                        let img = document.createElement("img");
+                        img.className = "af-ext-embed-img";
+                        img.setAttribute("alt", title);
+                        img.src = str_of(js_at(em, "src") ?? "");
+                        card.appendChild(img);
+                    }
+                    embedHost.appendChild(card);
+                }
+            }
+        }
+    }) absolve |_err| {}
+}
+
+fn installExtKeyboard(sess: JsAny) -> () @ts(private) {
+    if (sess.keyWired == true) {
+        return;
+    }
+    sess.keyWired = true;
+    ({
+        let handler = |ev: JsAny| {
+            let root: JsAny = document.querySelector(".af-ext-root");
+            if (not root) { return; }
+            let key = str_of(ev.key ?? "");
+            let meta = (ev.metaKey == true) or (ev.ctrlKey == true);
+            let target: JsAny = ev.target;
+            let tag = str_of(target?.tagName ?? "").to_upper();
+            let inInput = (tag == "INPUT") or (tag == "TEXTAREA") or (tag == "SELECT") or (target?.isContentEditable == true);
+
+            // Cmd+K / Ctrl+K toggles global Quick Jump switcher.
+            if (meta and ((key == "k") or (key == "K"))) {
+                ev.preventDefault();
+                let btn: JsAny = document.querySelector("button[aria-label=\"Cmd+K\"]");
+                if btn { btn.click(); }
+                return;
+            }
+            // Never intercept native Cmd+A/C/V/X/Z OS editing shortcuts.
+            if meta {
+                return;
+            }
+            // Inside external composer: Enter sends, Shift+Enter inserts newline.
+            if (inInput and (tag == "TEXTAREA") and (key == "Enter") and (not ev.shiftKey) and (not ev.isComposing)) {
+                let inComposer = target?.closest and (target.closest(".af-ext-composer") != null);
+                if inComposer {
+                    ev.preventDefault();
+                    let sendBtn: JsAny = document.querySelector(".af-ext-composer .af-ext-send-btn");
+                    if sendBtn { sendBtn.click(); }
+                }
+                return;
+            }
+            if inInput {
+                return;
+            }
+            // Vim navigation outside focused inputs: j/k row step, / quick jump, Escape close.
+            if (key == "/") {
+                ev.preventDefault();
+                let btn: JsAny = document.querySelector("button[aria-label=\"Cmd+K\"]");
+                if btn { btn.click(); }
+            } else if (key == "Escape") {
+                let closeBtn: JsAny = document.querySelector(".af-ext-qj-close");
+                if closeBtn { closeBtn.click(); }
+            } else if ((key == "j") or (key == "k")) {
+                let rows = [...document.querySelectorAll(".af-ext-rail .af-agent-item")];
+                if (rows.len() > 0) {
+                    let cur = -1;
+                    let idx = 0;
+                    for el in rows {
+                        if (str_of(el.className ?? "").contains("selected") and (cur < 0)) {
+                            cur = idx;
+                        }
+                        idx = idx + 1;
+                    }
+                    let next = if key == "j" {
+                        Math.min(rows.len() - 1, if cur < 0 { 0 } else { cur + 1 })
+                    } else {
+                        Math.max(0, if cur < 0 { 0 } else { cur - 1 })
+                    };
+                    let el: JsAny = js_at(rows, next);
+                    if el { el.click(); }
+                }
+            }
+        };
+        sess.keyHandler = handler;
+        window.addEventListener("keydown", handler);
+    }) absolve |_err| {}
+}
+
+fn extSnapshotPayload(sess: JsAny) -> str @ts(private) {
+    return json_stringify({
+        conn: str_of(sess.conn ?? "disconnected"),
+        conn_detail: str_of(sess.connDetail ?? "External daemon adapter offline."),
+        backoff_ms: num_of(sess.backoffMs ?? 1000),
+        active_bot: str_of(sess.activeBot ?? ""),
+        bots: (sess.bots ?? []),
+        chats: (sess.chats ?? []),
+        active_chat_id: str_of(sess.activeChatId ?? ""),
+        messages: (sess.messages ?? []),
+        items: (sess.items ?? []),
+        needs_you_count: num_of(sess.needsYouCount ?? 0),
+        item_detail: (sess.itemDetail ?? null),
+        item_conflict: str_of(sess.itemConflict ?? ""),
+        workers: (sess.workers ?? []),
+        host_scope: (sess.hostScope ?? { covered: [], not_covered: [] }),
+        term_handle: str_of(sess.termHandle ?? ""),
+        term_output: str_of(sess.termOutput ?? ""),
+        term_screen: (sess.termScreen != false),
+        diff: (sess.diff ?? null),
+        automations: (sess.automations ?? []),
+        note: str_of(sess.note ?? ""),
+    });
+}
+
+async fn pushExtSnapshot(cardId: str, sess: JsAny) -> () @ts(private) {
+    let cmdsMod = (await js_import("./state/cmds.svelte"));
+    let field = extFieldOf(cmdsMod.cmds, cardId, "af-ext-sync-input");
+    if field == "" {
+        return;
+    }
+    (await dispatchExtInput(cardId, field, extSnapshotPayload(sess)));
+    setTimeout(|| enhanceExtDom(sess), 45);
+}
+
+fn scheduleExtPush(cardId: str, sess: JsAny, immediate: bool) -> () @ts(private) {
+    if immediate {
+        if (sess.pushTimer != null) {
+            clearTimeout(sess.pushTimer);
+            sess.pushTimer = null;
+        }
+        let _ = pushExtSnapshot(cardId, sess);
+        return;
+    }
+    if (sess.pushTimer != null) {
+        return;
+    }
+    sess.pushTimer = setTimeout(|| {
+        sess.pushTimer = null;
+        let _ = pushExtSnapshot(cardId, sess);
+    }, 50);
+}
+
+fn closeExtStream(sess: JsAny) -> () @ts(private) {
+    if (sess.es != null) {
+        ({ sess.es.close(); }) absolve |_e| {}
+        sess.es = null;
+    }
+    if (sess.retryTimer != null) {
+        clearTimeout(sess.retryTimer);
+        sess.retryTimer = null;
+    }
+}
+
+fn scheduleReconnect(cardId: str, sess: JsAny) -> () @ts(private) {
+    if (sess.retryTimer != null) {
+        return;
+    }
+    let attempt = num_of(sess.attempt ?? 0);
+    let delay = extBackoffMs(attempt);
+    sess.attempt = attempt + 1;
+    sess.backoffMs = delay;
+    sess.conn = "disconnected";
+    let baseDetail = str_of(sess.connDetail ?? "External daemon unreachable");
+    if (not baseDetail.contains("retrying")) {
+        sess.connDetail = baseDetail + " — retrying in " + str_of(delay) + "ms";
+    }
+    scheduleExtPush(cardId, sess, true);
+    sess.retryTimer = setTimeout(|| {
+        sess.retryTimer = null;
+        let _ = hydrateExtWorkspace(cardId, sess, false);
+    }, delay);
+}
+
+fn openExtStream(cardId: str, sess: JsAny) -> () @ts(private) {
+    let url = readConfiguredAdapterUrl();
+    if ((url == "") or (js_typeof(EventSource) == "undefined")) {
+        return;
+    }
+    if (sess.es != null) {
+        ({ sess.es.close(); }) absolve |_e| {}
+        sess.es = null;
+    }
+    let tok = readAdapterToken();
+    let afterSeq = str_of(num_of(sess.lastSeq ?? 0));
+    let streamUrl = url + "/v1/ext/stream?after_seq=" + afterSeq;
+    if tok != "" {
+        streamUrl = streamUrl + "&token=" + encodeURIComponent(tok);
+    }
+    ({
+        let es = EventSource::new(streamUrl);
+        sess.es = es;
+        es.addEventListener("ext_event", |msg: JsAny| {
+            ({
+                let ev = json_parse(str_of(js_at(msg, "data") ?? "{}"));
+                let seq = num_of(js_at(ev, "seq") ?? 0);
+                if (seq <= num_of(sess.lastSeq ?? 0)) {
+                    return;
+                }
+                sess.lastSeq = seq;
+                let kind = str_of(js_at(ev, "kind") ?? "");
+                let payload = (js_at(ev, "payload") ?? dict::new());
+                if (kind == "user_message") {
+                    let cid = str_of(js_at(payload, "chat_id") ?? "");
+                    if (cid == str_of(sess.activeChatId ?? "")) {
+                        let mid = str_of(js_at(payload, "id") ?? ("u-" + str_of(seq)));
+                        let exists = (sess.messages ?? []).any(|m: JsAny| str_of(js_at(m, "id")) == mid);
+                        if (not exists) {
+                            sess.messages.push(payload);
+                        }
+                        scheduleExtPush(cardId, sess, true);
+                    }
+                } else if (kind == "turn_start") {
+                    let cid = str_of(js_at(payload, "chat_id") ?? "");
+                    let mid = str_of(js_at(payload, "message_id") ?? ("a-" + str_of(seq)));
+                    if (cid == str_of(sess.activeChatId ?? "")) {
+                        sess.messages.push({
+                            id: mid,
+                            chat_id: cid,
+                            role: "agent",
+                            markdown: "",
+                            ts_ms: Date.now(),
+                            streaming: true,
+                            tool_calls: [],
+                            embeds: [],
+                        });
+                        sess.note = "Streaming live reply…";
+                        scheduleExtPush(cardId, sess, true);
+                    }
+                } else if (kind == "tool_call") {
+                    let cid = str_of(js_at(payload, "chat_id") ?? "");
+                    let mid = str_of(js_at(payload, "message_id") ?? "");
+                    let tc = js_at(payload, "tool_call");
+                    if ((cid == str_of(sess.activeChatId ?? "")) and tc) {
+                        let target = (sess.messages ?? []).find(|m: JsAny| str_of(js_at(m, "id")) == mid);
+                        if target {
+                            target.tool_calls = [...(target.tool_calls ?? []), tc];
+                            scheduleExtPush(cardId, sess, false);
+                        }
+                    }
+                } else if (kind == "text_delta") {
+                    let cid = str_of(js_at(payload, "chat_id") ?? "");
+                    let mid = str_of(js_at(payload, "message_id") ?? "");
+                    let delta = str_of(js_at(payload, "delta") ?? "");
+                    if (cid == str_of(sess.activeChatId ?? "")) {
+                        let target = (sess.messages ?? []).find(|m: JsAny| str_of(js_at(m, "id")) == mid);
+                        if target {
+                            target.markdown = str_of(target.markdown ?? "") + delta;
+                            target.streaming = true;
+                        } else {
+                            sess.messages.push({
+                                id: mid,
+                                chat_id: cid,
+                                role: "agent",
+                                markdown: delta,
+                                ts_ms: Date.now(),
+                                streaming: true,
+                                tool_calls: [],
+                                embeds: [],
+                            });
+                        }
+                        scheduleExtPush(cardId, sess, false);
+                    }
+                } else if (kind == "turn_end") {
+                    let cid = str_of(js_at(payload, "chat_id") ?? "");
+                    let mid = str_of(js_at(payload, "message_id") ?? "");
+                    if (cid == str_of(sess.activeChatId ?? "")) {
+                        let target = (sess.messages ?? []).find(|m: JsAny| str_of(js_at(m, "id")) == mid);
+                        if target {
+                            target.streaming = false;
+                        }
+                        sess.note = "Stream turn complete.";
+                        scheduleExtPush(cardId, sess, true);
+                    }
+                } else if (kind == "item_updated") {
+                    let _ = hydrateExtWorkspace(cardId, sess, true);
+                }
+            }) absolve |_e| {}
+        });
+        es.onerror = || {
+            if (sess.es != null) {
+                ({ sess.es.close(); }) absolve |_e| {}
+                sess.es = null;
+            }
+            scheduleReconnect(cardId, sess);
+        };
+    }) absolve |_e| {}
+}
+
+async fn hydrateExtWorkspace(cardId: str, sess: JsAny, keepSelection: bool) -> () @ts(private) {
+    let health = (await pollExtAdapterHealth());
+    if (health.mode != "LIVE") {
+        sess.conn = "disconnected";
+        sess.connDetail = health.detail;
+        sess.hostScope = { covered: health.covered_hosts, not_covered: health.uncovered_hosts };
+        scheduleReconnect(cardId, sess);
+        return;
+    }
+
+    let snapRes = (await fetchExtSnapshot(str_of(sess.activeBot ?? ""), sess.includeAllChats == true));
+    if (not snapRes?.ok) {
+        sess.conn = "disconnected";
+        sess.connDetail = str_of(js_at(snapRes, "error") ?? "Snapshot fetch failed");
+        scheduleReconnect(cardId, sess);
+        return;
+    }
+
+    let data = js_at(snapRes, "data") ?? dict::new();
+    sess.conn = "live";
+    sess.attempt = 0;
+    sess.backoffMs = 1000;
+    sess.connDetail = health.detail;
+    sess.activeBot = str_of(js_at(data, "active_bot") ?? "");
+    let rawBots = (js_at(data, "bots") ?? []);
+    sess.bots = rawBots.map(|b: JsAny| str_of(js_at(b, "name") ?? "")).filter(|s: str| s != "");
+    sess.chats = (js_at(data, "chats") ?? []);
+    sess.items = (js_at(data, "items") ?? []);
+    sess.needsYouCount = num_of(js_at(data, "needs_you_count") ?? 0);
+    sess.workers = (js_at(data, "workers") ?? []);
+    sess.hostScope = (js_at(data, "host_scope") ?? { covered: health.covered_hosts, not_covered: health.uncovered_hosts });
+    sess.automations = (js_at(data, "automations") ?? []);
+
+    if ((not keepSelection) or (str_of(sess.activeChatId ?? "") == "")) {
+        if ((sess.chats ?? []).len() > 0) {
+            sess.activeChatId = str_of(js_at(js_at(sess.chats, 0), "id") ?? "");
+        }
+    }
+    if (str_of(sess.activeChatId ?? "") != "") {
+        let msgRes = (await fetchExtChatMessages(str_of(sess.activeChatId), str_of(sess.activeBot ?? "")));
+        if msgRes?.ok {
+            sess.messages = (js_at(js_at(msgRes, "data"), "messages") ?? []);
+        }
+    }
+
+    // Hydrate selected item detail if an item is open or default to first needs-you item.
+    let selItemId = num_of(sess.selectedItemId ?? 0);
+    if ((selItemId <= 0) and ((sess.items ?? []).len() > 0)) {
+        let ny = (sess.items ?? []).find(|it: JsAny| str_of(js_at(it, "status")) == "needs-you");
+        let pick = ny ?? js_at(sess.items, 0);
+        selItemId = num_of(js_at(pick, "id") ?? 0);
+        sess.selectedItemId = selItemId;
+    }
+    if (selItemId > 0) {
+        let detRes = (await fetchExtItemDetail(selItemId));
+        if detRes?.ok {
+            sess.itemDetail = js_at(js_at(detRes, "data"), "item") ?? null;
+        }
+    }
+
+    // Hydrate default terminal handle if present on any worker.
+    if (str_of(sess.termHandle ?? "") == "") {
+        let withTerm = (sess.workers ?? []).find(|w: JsAny| str_of(js_at(w, "terminal_handle") ?? "") != "");
+        if withTerm {
+            sess.termHandle = str_of(js_at(withTerm, "terminal_handle") ?? "");
+        }
+    }
+
+    if (sess.es == null) {
+        openExtStream(cardId, sess);
+    }
+    sess.note = "LIVE · " + str_of((sess.chats ?? []).len()) + " chats · " + str_of((sess.items ?? []).len()) + " items";
+    (await pushExtSnapshot(cardId, sess));
+}
+
+async fn executeExtOutboxCommand(cardId: str, sess: JsAny, cmd: JsAny) -> () @ts(private) {
+    let op = str_of(js_at(cmd, "op") ?? "");
+    let seq = num_of(js_at(cmd, "seq") ?? 0);
+    let prevSeq = num_of(js_get(handledExtOutboxSeq, cardId) ?? 0);
+    if ((op == "") or (seq <= prevSeq)) {
+        return;
+    }
+    handledExtOutboxSeq.set(cardId, seq);
+
+    if ((op == "ext_connect") or (op == "ext_refresh")) {
+        sess.includeAllChats = (js_at(cmd, "all") == true);
+        let reqBot = str_of(js_at(cmd, "bot") ?? "");
+        if reqBot != "" { sess.activeBot = reqBot; }
+        (await hydrateExtWorkspace(cardId, sess, op == "ext_refresh"));
+        return;
+    }
+
+    if (op == "ext_select_bot") {
+        sess.activeBot = str_of(js_at(cmd, "bot") ?? "");
+        sess.activeChatId = "";
+        (await hydrateExtWorkspace(cardId, sess, false));
+        return;
+    }
+
+    if (op == "ext_select_chat") {
+        let cid = str_of(js_at(cmd, "chat_id") ?? "");
+        if cid != "" {
+            sess.activeChatId = cid;
+            let msgRes = (await fetchExtChatMessages(cid, str_of(sess.activeBot ?? "")));
+            if msgRes?.ok {
+                sess.messages = (js_at(js_at(msgRes, "data"), "messages") ?? []);
+            }
+            (await pushExtSnapshot(cardId, sess));
+        }
+        return;
+    }
+
+    if (op == "ext_send_message") {
+        let cid = str_of(js_at(cmd, "chat_id") ?? sess.activeChatId ?? "");
+        let body = str_of(js_at(cmd, "body") ?? "");
+        let isNew = (js_at(cmd, "create_new_chat") == true);
+        let res = (await postExtChatMessage(json_stringify({
+            bot: str_of(sess.activeBot ?? ""),
+            chat_id: cid,
+            body: body,
+            create_new_chat: isNew,
+            sandbox: (cid == "sandbox-preview"),
+        })));
+        if res?.ok {
+            sess.note = if cid == "sandbox-preview" { "Streaming live SSE reply…" } else { "Sent message to external daemon." };
+        } else {
+            sess.note = "Send error: " + str_of(js_at(res, "error") ?? "failed");
+        }
+        (await pushExtSnapshot(cardId, sess));
+        return;
+    }
+
+    if (op == "ext_open_backup") {
+        let cid = str_of(js_at(cmd, "chat_id") ?? sess.activeChatId ?? "");
+        let res = (await postExtChatOpen(str_of(sess.activeBot ?? ""), cid));
+        sess.note = if res?.ok { "Opened chat in backup client." } else { "Open backup error: " + str_of(js_at(res, "error") ?? "failed") };
+        (await pushExtSnapshot(cardId, sess));
+        return;
+    }
+
+    if (op == "ext_select_item") {
+        let iid = num_of(js_at(cmd, "item_id") ?? 0);
+        if (iid > 0) {
+            sess.selectedItemId = iid;
+            sess.itemConflict = "";
+            let detRes = (await fetchExtItemDetail(iid));
+            if detRes?.ok {
+                sess.itemDetail = js_at(js_at(detRes, "data"), "item") ?? null;
+                sess.note = "Loaded item:" + str_of(iid);
+            } else {
+                sess.note = "Item load error: " + str_of(js_at(detRes, "error") ?? "failed");
+            }
+            (await pushExtSnapshot(cardId, sess));
+        }
+        return;
+    }
+
+    if (op == "ext_reply_item") {
+        let iid = num_of(js_at(cmd, "item_id") ?? 0);
+        if (iid > 0) {
+            sess.itemConflict = "";
+            let res = (await postExtItemReply(iid, json_stringify(cmd)));
+            if res?.ok {
+                sess.note = "Updated item:" + str_of(iid);
+                let detRes = (await fetchExtItemDetail(iid));
+                if detRes?.ok {
+                    sess.itemDetail = js_at(js_at(detRes, "data"), "item") ?? null;
+                }
+                let listRes = (await fetchExtItems("", str_of(sess.activeBot ?? "")));
+                if listRes?.ok {
+                    let ld = js_at(listRes, "data") ?? dict::new();
+                    sess.items = (js_at(ld, "items") ?? sess.items);
+                    sess.needsYouCount = num_of(js_at(ld, "needs_you_count") ?? 0);
+                }
+            } else if (js_at(res, "conflict") == true) {
+                sess.itemConflict = "Version conflict on item:" + str_of(iid) + " — " + str_of(js_at(res, "error") ?? "item changed remotely. Reload latest to resolve.");
+                sess.note = "Version conflict detected.";
+            } else {
+                sess.note = "Item update error: " + str_of(js_at(res, "error") ?? "failed");
+            }
+            (await pushExtSnapshot(cardId, sess));
+        }
+        return;
+    }
+
+    if (op == "ext_read_terminal") {
+        let handle = str_of(js_at(cmd, "handle") ?? sess.termHandle ?? "");
+        let screen = (js_at(cmd, "screen") != false);
+        if handle != "" {
+            sess.termHandle = handle;
+            sess.termScreen = screen;
+            let res = (await readExtTerminal(handle, screen));
+            if res?.ok {
+                sess.termOutput = str_of(js_at(js_at(res, "data"), "text") ?? "");
+                sess.note = "Terminal " + handle + " (" + (if screen { "screen" } else { "stream" }) + ")";
+            } else {
+                sess.termOutput = "Terminal read error: " + str_of(js_at(res, "error") ?? "failed");
+            }
+            (await pushExtSnapshot(cardId, sess));
+        }
+        return;
+    }
+
+    if (op == "ext_send_terminal") {
+        let handle = str_of(js_at(cmd, "handle") ?? sess.termHandle ?? "");
+        let text = str_of(js_at(cmd, "text") ?? "");
+        if ((handle != "") and (text != "")) {
+            let res = (await sendExtTerminal(handle, text));
+            if res?.ok {
+                sess.note = "Sent command to terminal " + handle;
+                let r2 = (await readExtTerminal(handle, sess.termScreen != false));
+                if r2?.ok {
+                    sess.termOutput = str_of(js_at(js_at(r2, "data"), "text") ?? "");
+                }
+            } else {
+                sess.note = "Terminal send error: " + str_of(js_at(res, "error") ?? "failed");
+            }
+            (await pushExtSnapshot(cardId, sess));
+        }
+        return;
+    }
+
+    if (op == "ext_load_diff") {
+        let wtid = str_of(js_at(cmd, "worktree_id") ?? "");
+        if wtid != "" {
+            let res = (await fetchExtWorktreeDiff(wtid));
+            if res?.ok {
+                sess.diff = js_at(res, "data") ?? null;
+                sess.note = "Loaded git diff for " + wtid;
+            } else {
+                sess.note = "Diff error: " + str_of(js_at(res, "error") ?? "failed");
+            }
+            (await pushExtSnapshot(cardId, sess));
+        }
+        return;
+    }
+
+    if (op == "ext_stop_worker") {
+        let did = str_of(js_at(cmd, "dispatch_id") ?? "");
+        if did != "" {
+            let res = (await stopExtWorker(did));
+            sess.note = if res?.ok { "Stopped worker " + did } else { "Stop error: " + str_of(js_at(res, "error") ?? "failed") };
+            (await hydrateExtWorkspace(cardId, sess, true));
+        }
+        return;
+    }
+
+    if (op == "ext_toggle_doc_chrome") {
+        ({
+            let uiMod = (await js_import("./state/ui.svelte"));
+            uiMod.ui.toggleOsAppChrome();
+        }) absolve |_e| {}
+        return;
+    }
+
+    if (op == "ext_toggle_voice") {
+        let active = (js_at(cmd, "active") == true);
+        ({
+            if (active and (sess.speechRec == null) and (js_typeof(window) != "undefined")) {
+                let w = js_as(window, "any");
+                let SR = (w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null);
+                if (SR != null) {
+                    let rec: JsAny = Reflect.construct(SR, []);
+                    rec.continuous = true;
+                    rec.interimResults = true;
+                    rec.onresult = |ev: JsAny| {
+                        let out = "";
+                        let results = (js_at(ev, "results") ?? []);
+                        for r in results {
+                            let alt = js_at(r, 0);
+                            if alt { out = out + str_of(js_at(alt, "transcript") ?? ""); }
+                        }
+                        if (out.trim() != "") {
+                            let ta: JsAny = document.querySelector(".af-ext-composer textarea");
+                            if ta {
+                                ta.value = out.trim();
+                                ta.dispatchEvent(Event::new("input", { bubbles: true }));
+                            }
+                        }
+                    };
+                    sess.speechRec = rec;
+                    rec.start();
+                }
+            } else if ((not active) and (sess.speechRec != null)) {
+                sess.speechRec.stop();
+                sess.speechRec = null;
+            }
+        }) absolve |_e| {}
+        return;
+    }
+
+    if (op == "ext_message_worker") {
+        let did = str_of(js_at(cmd, "dispatch_id") ?? "");
+        let text = str_of(js_at(cmd, "body") ?? "");
+        let interrupt = (js_at(cmd, "interrupt") == true);
+        if ((did != "") and (text != "")) {
+            let res = (await messageExtWorker(did, text, interrupt));
+            sess.note = if res?.ok { "Messaged worker " + did } else { "Message error: " + str_of(js_at(res, "error") ?? "failed") };
+            (await pushExtSnapshot(cardId, sess));
+        }
+    }
+}
+
+fn bytesToBase64Chunked(bytes: Bytes) -> str @ts(private) {
+    let bin = "";
+    let chunk = 8192;
+    let i = 0;
+    let total = bytes.byteLength;
+    while (i < total) {
+        let end = Math.min(total, i + chunk);
+        let sub = bytes.subarray(i, end);
+        let parts: [str] = [];
+        for b in sub {
+            parts.push(String.fromCharCode(b));
+        }
+        bin = bin + parts.join("");
+        i = end;
+    }
+    return btoa(bin);
+}
+
+fn base64ToBytes(b64: str) -> Bytes @ts(private) {
+    let bin = atob(b64);
+    let out = bytes_new(bin.length);
+    let i = 0;
+    while (i < bin.length) {
+        out[i] = bin.charCodeAt(i);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn installExtLitHelpers() -> () @ts(private) {
+    ({
+        if (js_typeof(globalThis) == "undefined") { return; }
+        let g = js_as(globalThis, "any");
+        if (not g.__lit) { return; }
+        g.__lit.extConfig = {
+            set: |url: str, token: str| {
+                g.__memexExtAdapterUrl = url;
+                g.__memexExtAdapterToken = token;
+                if (js_typeof(localStorage) != "undefined") {
+                    localStorage.setItem("memex.ext_adapter.url", url);
+                    localStorage.setItem("memex.ext_adapter.token", token);
+                }
+                return true;
+            },
+            clear: || {
+                g.__memexExtAdapterUrl = "";
+                g.__memexExtAdapterToken = "";
+                if (js_typeof(localStorage) != "undefined") {
+                    localStorage.removeItem("memex.ext_adapter.url");
+                    localStorage.removeItem("memex.ext_adapter.token");
+                }
+                return true;
+            },
+        };
+        g.__lit.extScreenrec = {
+            start: async |fps: float| {
+                let sr = (await js_import("./screenrec"));
+                return (await sr.startScreenRecording(if fps > 0 { fps } else { 24 }));
+            },
+            startFrames: async |width: float, height: float, fps: float| {
+                let sr = (await js_import("./screenrec"));
+                return sr.startCanvasFrameRecording(width, height, if fps > 0 { fps } else { 12 });
+            },
+            pushFrame: async |b64: str, mime: str| {
+                let sr = (await js_import("./screenrec"));
+                return (await sr.pushCanvasFrameBase64(b64, if mime != "" { mime } else { "image/jpeg" }));
+            },
+            stop: async || {
+                let sr = (await js_import("./screenrec"));
+                let clip = (await sr.stopScreenRecording());
+                if clip?.ok {
+                    return {
+                        ok: true,
+                        cas_hash: str_of(clip.cas_hash ?? ""),
+                        blob_token: str_of(clip.blob_token ?? ""),
+                        mime_type: str_of(clip.mime_type ?? "video/webm"),
+                        byte_len: num_of(clip.byte_len ?? 0),
+                        duration_ms: num_of(clip.duration_ms ?? 0),
+                    };
+                }
+                return clip;
+            },
+            lastClipBase64: || -> str {
+                let raw = g.__memexLastClipBytes;
+                if (not raw) { return ""; }
+                return bytesToBase64Chunked(raw);
+            },
+            playBase64: async |b64: str, seekSec: float| {
+                let sr = (await js_import("./screenrec"));
+                let bytes = base64ToBytes(b64);
+                let blob = Blob::new([js_as(bytes, "BlobPart")], { "type": "video/webm" });
+                let url = URL.createObjectURL(blob);
+                let host: JsAny = document.querySelector("#memex-ext-playback-stage");
+                if (not host) {
+                    host = document.createElement("div");
+                    host.id = "memex-ext-playback-stage";
+                    host.setAttribute("style", "position:fixed;inset:0;z-index:99999;background:#0b0f17;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;");
+                    document.body.appendChild(host);
+                }
+                let vid = sr.mountClipPlayer(host, {
+                    ok: true,
+                    cas_hash: str_of(g.__memexLastClip?.cas_hash ?? "playback"),
+                    mime_type: "video/webm",
+                    byte_len: bytes.byteLength,
+                    url: url,
+                });
+                if (not vid) { return { ok: false, error: "mount failed" }; }
+                vid.setAttribute("style", "max-width:100%;max-height:85vh;width:auto;height:auto;border-radius:10px;background:#000;");
+                (await Promise::new(|res: JsAny| {
+                    let done = false;
+                    let finish = || {
+                        if done { return; }
+                        done = true;
+                        res(true);
+                    };
+                    vid.onloadedmetadata = || {
+                        let dur = num_of(vid.duration ?? 0);
+                        let target = if (dur > 0 and Number.isFinite(dur)) { Math.min(Math.max(0.1, seekSec), Math.max(0.1, dur - 0.1)) } else { seekSec };
+                        vid.onseeked = || finish();
+                        vid.currentTime = target;
+                    };
+                    setTimeout(finish, 2500);
+                }));
+                return {
+                    ok: true,
+                    width: num_of(vid.videoWidth ?? 0),
+                    height: num_of(vid.videoHeight ?? 0),
+                    duration: num_of(vid.duration ?? 0),
+                    current_time: num_of(vid.currentTime ?? 0),
+                };
+            },
+            closePlayback: || {
+                let host: JsAny = document.querySelector("#memex-ext-playback-stage");
+                if host { host.remove(); }
+                return true;
+            },
+        };
+    }) absolve |_e| {}
+}
+
+/// Mount hook invoked lazily from `app/agentsbridge.lina`.
+async fn onExtAdapterMount(card: JsAny) -> () {
+    installExtLitHelpers();
+    let cardId = str_of(js_at(card, "id") ?? "");
+    if ((cardId == "") or mountedExtCards.has(cardId)) {
+        return;
+    }
+    let sess: JsAny = {
+        cardId: cardId,
+        conn: "disconnected",
+        connDetail: "External daemon adapter idle.",
+        backoffMs: 1000,
+        attempt: 0,
+        activeBot: "",
+        bots: [],
+        chats: [],
+        activeChatId: "",
+        messages: [],
+        items: [],
+        needsYouCount: 0,
+        selectedItemId: 0,
+        itemDetail: null,
+        itemConflict: "",
+        workers: [],
+        hostScope: { covered: [], not_covered: [] },
+        termHandle: "",
+        termOutput: "",
+        termScreen: true,
+        diff: null,
+        automations: [],
+        includeAllChats: false,
+        lastSeq: 0,
+        note: "",
+        es: null,
+        pushTimer: null,
+        retryTimer: null,
+        outboxTimer: null,
+        keyWired: false,
+        keyHandler: null,
+    };
+    mountedExtCards.set(cardId, sess);
+    installExtKeyboard(sess);
+
+    if (sess.outboxTimer == null) {
+        sess.outboxTimer = setInterval(|| {
+            if (not busyExtCards.has(cardId)) {
+                let _ = onExtAdapterEvent(card, "", "");
+            }
+            enhanceExtDom(sess);
+        }, 160);
+    }
+
+    // Only auto-connect on mount if an explicit URL or token was configured,
+    // so offline Local Agents mode produces zero connection-refused noise.
+    if ((readExplicitAdapterUrl() != "") or (readAdapterToken() != "")) {
+        (await hydrateExtWorkspace(cardId, sess, false));
+    }
+}
+
+/// Unmount hook invoked lazily from `app/agentsbridge.lina`.
+fn onExtAdapterUnmount(card: JsAny) -> () {
+    let cardId = str_of(js_at(card, "id") ?? "");
+    setTimeout(|| {
+        let stillMounted = false;
+        ({ stillMounted = (document.querySelector(".af-shell") != null); }) absolve |_e| { stillMounted = false; }
+        if stillMounted { return; }
+        let sess = js_get(mountedExtCards, cardId);
+        if (sess != null) {
+            closeExtStream(sess);
+            if (sess.pushTimer != null) { clearTimeout(sess.pushTimer); sess.pushTimer = null; }
+            if (sess.outboxTimer != null) { clearInterval(sess.outboxTimer); sess.outboxTimer = null; }
+            if (sess.keyHandler != null) {
+                ({ window.removeEventListener("keydown", sess.keyHandler); }) absolve |_e| {}
+                sess.keyHandler = null;
+            }
+            mountedExtCards.delete(cardId);
+        }
+    }, 260);
+}
+
+/// Event hook invoked lazily from `app/agentsbridge.lina` after UI actions.
+async fn onExtAdapterEvent(card: JsAny, _address: str, _value: str) -> () {
+    let cardId = str_of(js_at(card, "id") ?? "");
+    if cardId == "" { return; }
+    if busyExtCards.has(cardId) {
+        pendingExtRescan.add(cardId);
+        return;
+    }
+    busyExtCards.add(cardId);
+    ({
+        let sess = js_get(mountedExtCards, cardId);
+        if (sess == null) {
+            (await onExtAdapterMount(card));
+            sess = js_get(mountedExtCards, cardId);
+        }
+        if (sess != null) {
+            let cmdsMod = (await js_import("./state/cmds.svelte"));
+            let readCmd = || -> JsAny {
+                let raw = extValueOf(cmdsMod.cmds, cardId, "af-ext-outbox-input").trim();
+                if raw == "" {
+                    ({
+                        let el: JsAny = document.querySelector(".af-ext-outbox-input");
+                        if el { raw = str_of(el.value ?? "").trim(); }
+                    }) absolve |_e| {}
+                }
+                if raw == "" { return null; }
+                let parsed: JsAny = null;
+                ({ parsed = json_parse(raw); }) absolve |_e| { parsed = null; }
+                return parsed;
+            };
+            let prevSeq = num_of(js_get(handledExtOutboxSeq, cardId) ?? 0);
+            let cmd = readCmd();
+            if ((cmd == null) or (num_of(js_at(cmd, "seq") ?? 0) <= prevSeq)) {
+                (await Promise::new(|res: JsAny| setTimeout(res, 25)));
+                cmd = readCmd();
+            }
+            if (cmd != null) {
+                let seq = num_of(js_at(cmd, "seq") ?? 0);
+                if (seq > prevSeq) {
+                    (await executeExtOutboxCommand(cardId, sess, cmd));
+                }
+            }
+            enhanceExtDom(sess);
+        }
+    }) absolve |err| {
+        let sess = js_get(mountedExtCards, cardId);
+        if (sess != null) {
+            sess.note = "External bridge error: " + str_of(err);
+            let _ = pushExtSnapshot(cardId, sess);
+        }
+    }
+    busyExtCards.delete(cardId);
+    if pendingExtRescan.has(cardId) {
+        pendingExtRescan.delete(cardId);
+        let _ = onExtAdapterEvent(card, "", "");
+    }
+}
+
+// r[verify agents.ext-adapter.contract]
+check EXT_ADAPTER_PROTOCOL == "memex.ext_adapter.v1"
+check isLoopbackAdapterUrl("http://127.0.0.1:8793")
+check isLoopbackAdapterUrl("http://localhost:8793")
+check isLoopbackAdapterUrl("http://[::1]:8793")
+check not isLoopbackAdapterUrl("http://0.0.0.0:8793")
+check not isLoopbackAdapterUrl("https://example.com:8793")
+check extBackoffMs(0) == 1000
+check extBackoffMs(4) == 15000

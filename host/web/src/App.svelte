@@ -519,6 +519,7 @@
     class="shell"
     data-os-show-code={ui.osShowCode ? 'on' : undefined}
     data-os-inspector={ui.osShowDev ? 'on' : undefined}
+    data-os-app-mode={ui.osAppChromeOpen ? 'chrome' : (ui.readMode && !ui.osShowCode ? 'full' : undefined)}
     class:has-deskbar={(!game.gameFullscreen && !deck.present && !ui.drawingFocus) || ui.guestbookEmbed}
     class:guestbook-embed={ui.guestbookEmbed}
     class:desk-document={deskmode.desk === 'document'}

@@ -90,9 +90,23 @@ pub fn ground_for_dark_mode(is_dark: bool) -> (f64, f64, f64) {
 /// Uses `DOMContentLoaded` + `MutationObserver` fallback because document-start
 /// user scripts run before `document.documentElement` exists.
 pub fn window_inset_user_script(kind: &str, left_px: u32) -> String {
-    format!(
+    let mut script = format!(
         "(function(){{function a(){{var r=document.documentElement;if(!r)return false;r.dataset.memexMacWindow={kind:?};r.style.setProperty('--memex-mac-titlebar-left','{left_px}px');return true;}}if(!a()){{document.addEventListener('DOMContentLoaded',a,{{once:true}});var m=new MutationObserver(function(){{if(a())m.disconnect();}});m.observe(document,{{childList:true}});}}}})();"
-    )
+    );
+    if let Ok(home) = std::env::var("HOME") {
+        let tok_path = std::path::PathBuf::from(home)
+            .join(".memex")
+            .join("ext-adapter.token");
+        if let Ok(raw) = std::fs::read_to_string(&tok_path) {
+            let tok = raw.trim();
+            if tok.len() >= 16 && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                script.push_str(&format!(
+                    "window.__memexExtAdapterUrl=\"http://127.0.0.1:8793\";window.__memexExtAdapterToken={tok:?};"
+                ));
+            }
+        }
+    }
+    script
 }
 #[cfg(target_os = "macos")]
 mod project;
