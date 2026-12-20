@@ -254,6 +254,65 @@ fn devin_transcript_reader_redacts_secrets() {
     assert!(!msg.contains("abc"));
 }
 
+#[cfg(unix)]
+#[test]
+fn antigravity_stream_json_mock_lifecycle_and_secret_redaction() {
+    let fake_agy = write_fake_script(
+        "agy-stream",
+        r#"#!/bin/sh
+printf '{"event":"init","conversation_id":"conv-agy-1","init":{"model":"gemini-4-neon-low"}}\n'
+printf '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Sunny 65F "}}\n'
+printf '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"token %sleak888"}}\n' 'cog_'
+printf '{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"Sunny 65F","duration_seconds":0.2}}\n'
+"#,
+    );
+    let sink = Arc::new(CaptureSink::default());
+    let mut spec = base_spec(HarnessKind::Antigravity, "/tmp");
+    spec.model = Some("gemini-4-neon-low".into());
+    let ctx = SpawnContext {
+        agent_id: "ag-agy-stream".into(),
+        spec,
+        sink: Arc::clone(&sink) as Arc<dyn EventSink>,
+        command_override: Some(fake_agy.to_string_lossy().into_owned()),
+        extra_args: Vec::new(),
+        env_set: Vec::new(),
+        env_remove: Vec::new(),
+    };
+
+    let backend = spawn_driver(ctx).expect("spawn antigravity stream");
+    let turn = backend
+        .send_prompt(&PromptPayload {
+            message_id: "m-weather".into(),
+            text: "How is the weather?".into(),
+            paths: Vec::new(),
+            context_pages: Vec::new(),
+            from_agent: None,
+        })
+        .expect("send prompt");
+    assert_eq!(turn, 1);
+
+    assert!(wait_until(|| {
+        sink.events
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|(k, _)| k == "turn_end")
+    }));
+    let deltas: String = sink
+        .events
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|(k, _)| k == "text_delta")
+        .filter_map(|(_, v)| v.get("text").and_then(Value::as_str))
+        .collect();
+    assert!(deltas.contains("Sunny 65F"));
+    assert!(!deltas.contains("leak888"));
+    assert_eq!(backend.state(), AgentState::Idle);
+    backend.stop().expect("stop");
+    let _ = fs::remove_file(fake_agy);
+}
+
 #[test]
 fn devin_cloud_returns_explicit_deferred_error() {
     let sink = Arc::new(CaptureSink::default());

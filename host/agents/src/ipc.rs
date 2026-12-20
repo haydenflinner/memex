@@ -7,30 +7,35 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::broadcast;
 
 use crate::accounts::AccountStore;
 use crate::auth::{self, AgentTarget, GateConfig};
-use crate::driver::EventSink;
+use crate::driver::{Backend, EventSink, SpawnContext};
+use crate::drivers::spawn_driver;
 use crate::guard::redact_secrets;
 use crate::protocol::{
-    encode_cbor, now_ms, AccountQuota, AgentEvent, AgentHandle, AgentState, ApprovalRequest,
-    HarnessKind, LaunchSpec, PermissionMode, PromptPayload, RpcRequest, RpcResponse, SteerOutcome,
-    ViewMode, AGENTS_PROTOCOL,
+    decode_cbor, encode_cbor, now_ms, AccountQuota, AgentEvent, AgentHandle, AgentState,
+    ApprovalRequest, HarnessKind, LaunchSpec, PermissionMode, PromptPayload, RpcRequest,
+    RpcResponse, SteerOutcome, ViewMode, AGENTS_PROTOCOL,
 };
 use crate::pty_bridge::PtySessionMap;
 
 const MAX_EVENT_RING: usize = 4096;
 
-/// Shared daemon state served over the `0600` Unix domain socket.
+/// Shared daemon state served over the `0600` Unix domain socket and optional loopback HTTP bridge.
 pub struct DaemonState {
     pub host_id: String,
     pub gate: GateConfig,
     pub accounts: AccountStore,
+    live_drivers: bool,
+    self_weak: Weak<DaemonState>,
+    events_tx: broadcast::Sender<AgentEvent>,
     inner: Mutex<Inner>,
 }
 
@@ -38,6 +43,7 @@ struct Inner {
     next_seq: u64,
     user_seq: u64,
     agents: BTreeMap<String, AgentHandle>,
+    backends: BTreeMap<String, Arc<dyn Backend>>,
     approvals: BTreeMap<String, ApprovalRequest>,
     quotas: BTreeMap<String, AccountQuota>,
     events: VecDeque<AgentEvent>,
@@ -46,20 +52,86 @@ struct Inner {
 
 impl DaemonState {
     pub fn new(host_id: impl Into<String>, gate: GateConfig, accounts: AccountStore) -> Arc<Self> {
-        Arc::new(Self {
-            host_id: host_id.into(),
+        Self::build(host_id, gate, accounts, false)
+    }
+
+    pub fn new_live(
+        host_id: impl Into<String>,
+        gate: GateConfig,
+        accounts: AccountStore,
+    ) -> Arc<Self> {
+        Self::build(host_id, gate, accounts, true)
+    }
+
+    fn build(
+        host_id: impl Into<String>,
+        gate: GateConfig,
+        accounts: AccountStore,
+        live_drivers: bool,
+    ) -> Arc<Self> {
+        let host_id = host_id.into();
+        let (events_tx, _) = broadcast::channel(512);
+        Arc::new_cyclic(|weak| Self {
+            host_id,
             gate,
             accounts,
+            live_drivers,
+            self_weak: weak.clone(),
+            events_tx,
             inner: Mutex::new(Inner {
                 next_seq: 1,
                 user_seq: 1,
                 agents: BTreeMap::new(),
+                backends: BTreeMap::new(),
                 approvals: BTreeMap::new(),
                 quotas: BTreeMap::new(),
                 events: VecDeque::with_capacity(256),
                 pty_sessions: PtySessionMap::new(),
             }),
         })
+    }
+
+    pub fn subscribe_broadcast(&self) -> broadcast::Receiver<AgentEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn live_drivers_enabled(&self) -> bool {
+        self.live_drivers
+    }
+
+    pub fn approvals(&self) -> Vec<ApprovalRequest> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.approvals.values().cloned().collect()
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.next_seq
+    }
+
+    /// Encode one `AgentEvent` as a JSON envelope carrying both canonical
+    /// `payload_cbor_b64` and decoded `payload` for loopback HTTP/SSE bridges.
+    pub fn event_to_json(ev: &AgentEvent) -> Value {
+        let payload = decode_cbor::<Value>(&ev.payload_cbor).unwrap_or(Value::Null);
+        json!({
+            "seq": ev.seq,
+            "agent_id": ev.agent_id,
+            "ts_ms": ev.ts_ms,
+            "kind": ev.kind,
+            "payload": payload,
+            "payload_cbor_b64": data_encoding::BASE64URL_NOPAD.encode(&ev.payload_cbor),
+        })
+    }
+
+    /// Cleanly stop every active live backend child process on daemon exit.
+    pub fn shutdown_all(&self) {
+        let backends: Vec<Arc<dyn Backend>> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut guard.backends).into_values().collect()
+        };
+        for backend in backends {
+            let _ = backend.stop();
+        }
     }
 
     /// Push a CBOR-encoded event into the bounded `after_seq` ring buffer.
@@ -80,6 +152,8 @@ impl DaemonState {
             guard.events.pop_front();
         }
         guard.events.push_back(ev.clone());
+        drop(guard);
+        let _ = self.events_tx.send(ev.clone());
         ev
     }
 
@@ -215,6 +289,9 @@ impl DaemonState {
             "prompt" => self.rpc_prompt(req, now),
             "steer" => self.rpc_steer(req, now),
             "cancel" => self.rpc_cancel(req, now),
+            "stop" => self.rpc_stop(req, now),
+            "freeze_all" => self.rpc_freeze_all(req, now),
+            "set_model" => self.rpc_set_model(req, now),
             "answer_approval" => self.rpc_answer_approval(req, now),
             "set_permission_mode" => self.rpc_set_permission_mode(req, now),
             "toggle_view" => self.rpc_toggle_view(req, now),
@@ -254,6 +331,22 @@ impl DaemonState {
                 return RpcResponse::err(req.id, "forbidden", e.to_string());
             }
         }
+        let default_model = match spec.harness {
+            HarnessKind::Antigravity => crate::drivers::antigravity::DEFAULT_AGY_MODEL.to_owned(),
+            _ => "default".to_owned(),
+        };
+        let resolved_model = spec
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty() && m != "default")
+            .unwrap_or(default_model);
+        let resolved_cwd = if spec.cwd.trim().is_empty() {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".into())
+        } else {
+            spec.cwd.clone()
+        };
         let account = crate::protocol::AccountRef {
             id: spec.account_id.clone(),
             harness: spec.harness.clone(),
@@ -267,20 +360,60 @@ impl DaemonState {
             account,
             session_id: spec
                 .resume_session_id
+                .clone()
                 .unwrap_or_else(|| format!("sess-{}", uuid::Uuid::new_v4().simple())),
-            cwd: spec.cwd,
+            cwd: resolved_cwd.clone(),
             worktree_branch: None,
             view_mode: ViewMode::Chat,
             permission_mode: spec.permission_mode,
             state: AgentState::Idle,
-            model: spec.model.unwrap_or_else(|| "default".into()),
-            effort: spec.effort,
+            model: resolved_model.clone(),
+            effort: spec.effort.clone(),
         };
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.agents.insert(agent_id.clone(), handle.clone());
         }
-        self.push_event(&agent_id, "state", &json!({ "state": "idle" }));
+        if self.live_drivers {
+            if let Some(sink_arc) = self.self_weak.upgrade() {
+                let (env_set, env_remove) = match self
+                    .accounts
+                    .env_for_account(&spec.harness, &spec.account_id)
+                {
+                    Ok((set, rem)) => (
+                        set.into_iter().collect::<Vec<_>>(),
+                        rem.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                    ),
+                    Err(_) => (Vec::new(), Vec::new()),
+                };
+                let mut launch_spec = spec.clone();
+                launch_spec.cwd = resolved_cwd;
+                launch_spec.model = Some(resolved_model);
+                let ctx = SpawnContext {
+                    agent_id: agent_id.clone(),
+                    spec: launch_spec,
+                    sink: sink_arc as Arc<dyn EventSink>,
+                    command_override: None,
+                    extra_args: Vec::new(),
+                    env_set,
+                    env_remove,
+                };
+                match spawn_driver(ctx) {
+                    Ok(backend) => {
+                        let backend_arc: Arc<dyn Backend> = Arc::from(backend);
+                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.backends.insert(agent_id.clone(), backend_arc);
+                    }
+                    Err(e) => {
+                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.agents.remove(&agent_id);
+                        return RpcResponse::err(req.id, "spawn_failed", e.to_string());
+                    }
+                }
+            }
+        } else {
+            self.push_event(&agent_id, "state", &json!({ "state": "idle" }));
+        }
         RpcResponse::ok(req.id, json!({ "agent": handle }))
     }
 
@@ -295,32 +428,74 @@ impl DaemonState {
             },
             None => return RpcResponse::err(req.id, "bad_params", "missing payload"),
         };
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(handle) = guard.agents.get_mut(agent_id) else {
-            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        let optional_model = req
+            .params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        let (backend_opt, next_turn) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.agents.get_mut(agent_id) else {
+                return RpcResponse::err(
+                    req.id,
+                    "not_found",
+                    format!("agent '{agent_id}' not found"),
+                );
+            };
+            let target = AgentTarget {
+                agent_id,
+                harness: &handle.harness,
+                worktree: None,
+            };
+            if let Err(e) =
+                auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+            {
+                return RpcResponse::err(req.id, "forbidden", e.to_string());
+            }
+            if let Some(ref m) = optional_model {
+                handle.model = m.clone();
+            }
+            let next_turn = match handle.state {
+                AgentState::Working { turn } => turn + 1,
+                _ => 1,
+            };
+            handle.state = AgentState::Working { turn: next_turn };
+            let backend_opt = guard.backends.get(agent_id).cloned();
+            (backend_opt, next_turn)
         };
-        let target = AgentTarget {
-            agent_id,
-            harness: &handle.harness,
-            worktree: None,
-        };
-        if let Err(e) =
-            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
-        {
-            return RpcResponse::err(req.id, "forbidden", e.to_string());
+
+        if let Some(backend) = backend_opt {
+            if let Some(ref m) = optional_model {
+                let _ = backend.set_model(m);
+            }
+            self.push_event(
+                agent_id,
+                "user_message",
+                &json!({
+                    "message_id": payload.message_id,
+                    "role": "user",
+                    "text": redact_secrets(&payload.text),
+                    "turn": next_turn,
+                }),
+            );
+            match backend.send_prompt(&payload) {
+                Ok(turn) => RpcResponse::ok(req.id, json!({ "turn": turn })),
+                Err(e) => RpcResponse::err(req.id, "driver_error", e.to_string()),
+            }
+        } else {
+            self.push_event(
+                agent_id,
+                "text_delta",
+                &json!({
+                    "message_id": payload.message_id,
+                    "text": redact_secrets(&payload.text),
+                    "turn": next_turn,
+                }),
+            );
+            RpcResponse::ok(req.id, json!({ "turn": next_turn }))
         }
-        let next_turn = match handle.state {
-            AgentState::Working { turn } => turn + 1,
-            _ => 1,
-        };
-        handle.state = AgentState::Working { turn: next_turn };
-        drop(guard);
-        self.push_event(
-            agent_id,
-            "text_delta",
-            &json!({ "message_id": payload.message_id, "text": redact_secrets(&payload.text), "turn": next_turn }),
-        );
-        RpcResponse::ok(req.id, json!({ "turn": next_turn }))
     }
 
     fn rpc_steer(&self, req: RpcRequest, now: u64) -> RpcResponse {
@@ -367,9 +542,116 @@ impl DaemonState {
             return RpcResponse::err(req.id, "forbidden", e.to_string());
         }
         handle.state = AgentState::Idle;
+        let backend_opt = guard.backends.get(agent_id).cloned();
         drop(guard);
-        self.push_event(agent_id, "turn_end", &json!({ "cancelled": true }));
+        if let Some(backend) = backend_opt {
+            let _ = backend.cancel();
+        } else {
+            self.push_event(agent_id, "turn_end", &json!({ "cancelled": true }));
+        }
         RpcResponse::ok(req.id, json!({ "cancelled": true }))
+    }
+
+    fn rpc_stop(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing agent_id");
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = guard.agents.get_mut(agent_id) else {
+            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        };
+        let target = AgentTarget {
+            agent_id,
+            harness: &handle.harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        handle.state = AgentState::Stopped;
+        let backend_opt = guard.backends.remove(agent_id);
+        drop(guard);
+        if let Some(backend) = backend_opt {
+            let _ = backend.stop();
+        } else {
+            self.push_event(agent_id, "state", &json!({ "state": "stopped" }));
+        }
+        RpcResponse::ok(req.id, json!({ "stopped": true }))
+    }
+
+    fn rpc_freeze_all(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let mut frozen = 0usize;
+        let mut to_cancel: Vec<Arc<dyn Backend>> = Vec::new();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids = Vec::new();
+            for (id, handle) in guard.agents.iter_mut() {
+                if matches!(
+                    handle.state,
+                    AgentState::Starting
+                        | AgentState::Working { .. }
+                        | AgentState::WaitingApproval { .. }
+                        | AgentState::WaitingInput { .. }
+                ) {
+                    frozen += 1;
+                    handle.state = AgentState::Sleeping { acu_paused: true };
+                    ids.push(id.clone());
+                }
+            }
+            for id in ids {
+                if let Some(b) = guard.backends.get(&id).cloned() {
+                    to_cancel.push(b);
+                }
+            }
+        }
+        for b in to_cancel {
+            let _ = b.cancel();
+        }
+        self.push_event("*", "freeze_all", &json!({ "frozen": frozen }));
+        RpcResponse::ok(req.id, json!({ "frozen": frozen }))
+    }
+
+    fn rpc_set_model(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing agent_id");
+        };
+        let Some(model) = req.params.get("model").and_then(Value::as_str) else {
+            return RpcResponse::err(req.id, "bad_params", "missing model");
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = guard.agents.get_mut(agent_id) else {
+            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        };
+        let target = AgentTarget {
+            agent_id,
+            harness: &handle.harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        handle.model = model.to_owned();
+        let backend_opt = guard.backends.get(agent_id).cloned();
+        drop(guard);
+        if let Some(backend) = backend_opt {
+            let _ = backend.set_model(model);
+        }
+        self.push_event(agent_id, "state", &json!({ "model": model }));
+        RpcResponse::ok(req.id, json!({ "model": model }))
     }
 
     fn rpc_answer_approval(&self, req: RpcRequest, now: u64) -> RpcResponse {
@@ -613,8 +895,9 @@ impl EventSink for DaemonState {
             if guard.events.len() >= MAX_EVENT_RING {
                 guard.events.pop_front();
             }
-            guard.events.push_back(event);
+            guard.events.push_back(event.clone());
         }
+        let _ = self.events_tx.send(event);
     }
 }
 

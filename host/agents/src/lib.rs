@@ -10,6 +10,7 @@ pub mod auth;
 pub mod driver;
 pub mod drivers;
 pub mod guard;
+pub mod http;
 pub mod ipc;
 pub mod otel;
 pub mod protocol;
