@@ -317,6 +317,7 @@
     @import "./app/styles/desks/requests-tray.css";
     @import "./app/styles/desks/vidscram.css";
     @import "./app/styles/desks/win98.css";
+    @import "./app/styles/desks/classic-mac.css";
     @import "./app/styles/desks/tunnel.css";
     @import "./app/styles/desks/office-interop.css";
     @import "./app/styles/desks/shared-folders.css";
