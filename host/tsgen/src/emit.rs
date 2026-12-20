@@ -477,7 +477,15 @@ impl<'a> Gen<'a> {
             // scan from a cursor); it has no runtime meaning, so it ejects to nothing.
             if !matches!(
                 attr.name.lexeme.as_str(),
-                "ts" | "svelte" | "effects" | "scans" | "never_panics" | "total" | "refines" | "linear"
+                "ts" | "svelte"
+                    | "effects"
+                    | "scans"
+                    | "never_panics"
+                    | "total"
+                    | "refines"
+                    | "linear"
+                    | "opaque"
+                    | "external"
             ) {
                 return self.refuse(
                     at,
