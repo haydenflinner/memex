@@ -298,7 +298,7 @@ fn query_ro_mount_blocking(
     let effective_max_bytes = cfg.max_bytes.clamp(1, HARD_RO_MAX_BYTES);
     let deadline = Instant::now() + Duration::from_millis(effective_timeout_ms);
 
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         &cfg.path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -367,9 +367,11 @@ fn query_ro_mount_blocking(
             }
         }
         _ => Authorization::Deny,
-    }));
+    }))
+    .map_err(|e| format!("ro mount authorizer: {e}"))?;
 
-    conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+    conn.progress_handler(1000, Some(move || Instant::now() >= deadline))
+        .map_err(|e| format!("ro mount progress_handler: {e}"))?;
 
     let mut stmt = conn
         .prepare(sql)

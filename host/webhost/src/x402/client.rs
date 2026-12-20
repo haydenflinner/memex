@@ -21,10 +21,12 @@ fn reserve(db: &mut Connection, card: &keycard::Keycard, price: &Price) -> Resul
         {
             return Err("outside +Pay grant".into());
         }
+        let amount_i64 = i64::try_from(amount).map_err(|_| "+Pay amount out of range")?;
+        let room_i64 = i64::try_from(cap.total - amount).map_err(|_| "+Pay budget out of range")?;
         let changed = tx.execute(
             "INSERT INTO spend VALUES (?1,?2)
             ON CONFLICT(id) DO UPDATE SET used=used+?2 WHERE used<=?3",
-            params![g.id, amount, cap.total - amount],
+            params![g.id, amount_i64, room_i64],
         )?;
         if changed != 1 {
             return Err("+Pay budget exhausted".into());

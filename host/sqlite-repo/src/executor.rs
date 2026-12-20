@@ -377,7 +377,7 @@ fn open_hardened_ro(
     let uri = sqlite_ro_uri(path);
     let flags =
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-    let conn = Connection::open_with_flags(&uri, flags).map_err(map_rusqlite_err)?;
+    let mut conn = Connection::open_with_flags(&uri, flags).map_err(map_rusqlite_err)?;
 
     conn.busy_timeout(Duration::from_millis(2000))
         .map_err(map_rusqlite_err)?;
@@ -441,10 +441,12 @@ fn open_hardened_ro(
             // CreateVtable, DropVtable, Recursive, Unknown.
             _ => Authorization::Deny,
         }
-    }));
+    }))
+    .map_err(map_rusqlite_err)?;
 
     // Enforce wall-clock deadline via progress handler (checked every 1,000 VM ops).
-    conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+    conn.progress_handler(1000, Some(move || Instant::now() >= deadline))
+        .map_err(map_rusqlite_err)?;
 
     Ok(conn)
 }

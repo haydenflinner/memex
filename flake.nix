@@ -13,7 +13,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     lina-src = {
-      url = "github:haydenflinner/lina/831a59fb4ac21f0010dbdfbab9c9d0ce4c8bf78a";
+      url = "github:haydenflinner/lina/6d9c2c0ea7e2a264e7e8737856615c9473f12d02";
       flake = false;
     };
     polars-src = {

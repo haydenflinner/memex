@@ -368,7 +368,7 @@ pub fn append_handshake(
     }
     tx.execute(
         "INSERT INTO mls_handshakes (group_id, seq, kind, epoch, sender, body, hash, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![group_id, next_seq, kind, declared_epoch, person, body, hash, now_ms],
+        params![group_id, next_seq, kind, current_epoch, person, body, hash, now_ms],
     )
     .map_err(|e| e.to_string())?;
     let new_epoch = if info.kind == HandshakeKind::Commit {

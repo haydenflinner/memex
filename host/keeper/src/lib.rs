@@ -1945,7 +1945,7 @@ impl World {
                 mls::insert_keypackage(&tx, person, package, &hash, &binding_json, now)?;
                 tx.execute(
                     "INSERT INTO keytrans (seq, prev, payload, at, hash, person, objid, objseq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    rusqlite::params![entry.seq, entry.prev, entry.payload, entry.at, entry.hash, person, objid, 1],
+                    rusqlite::params![entry.seq as i64, entry.prev, entry.payload, entry.at, entry.hash, person, objid, 1],
                 )?;
                 tx.commit()
             })()
@@ -4527,7 +4527,7 @@ impl World {
                 .db
                 .query_row(
                     "SELECT 1 FROM keytrans WHERE person = ?1 AND objid = ?2 AND objseq = ?3",
-                    rusqlite::params![rec.person, rec.id, rec.seq],
+                    rusqlite::params![rec.person, rec.id, rec.seq as i64],
                     |_| Ok(()),
                 )
                 .is_ok();
@@ -4562,7 +4562,7 @@ impl World {
         let e = self.keytrans_entry(rec, at);
         self.db.execute(
             "INSERT INTO keytrans (seq, prev, payload, at, hash, person, objid, objseq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            rusqlite::params![e.seq, e.prev, e.payload, e.at, e.hash, rec.person, rec.id, rec.seq],
+            rusqlite::params![e.seq as i64, e.prev, e.payload, e.at, e.hash, rec.person, rec.id, rec.seq as i64],
         )?;
         self.note_keytrans_entry(&e);
         Ok(e)
@@ -4580,7 +4580,7 @@ impl World {
             .db
             .query_row(
                 "SELECT seq, prev, payload, at, hash FROM keytrans WHERE person = ?1 AND objid = ?2 AND objseq = ?3",
-                rusqlite::params![person, objid, objseq],
+                rusqlite::params![person, objid, i64::try_from(objseq).ok()?],
                 |r| {
                     Ok(keytrans::KeyEntry {
                         seq: r.get::<_, i64>(0)?.max(0) as u64,
@@ -4621,7 +4621,8 @@ impl World {
             let mut st = self.db.prepare(
                 "SELECT seq, prev, payload, at, hash FROM keytrans WHERE seq > ?1 ORDER BY seq LIMIT ?2",
             )?;
-            let rows = st.query_map(rusqlite::params![since, keytrans::TAIL_PAGE + 1], |r| {
+            let since_i64 = i64::try_from(since).unwrap_or(i64::MAX);
+            let rows = st.query_map(rusqlite::params![since_i64, (keytrans::TAIL_PAGE + 1) as i64], |r| {
                 Ok(keytrans::KeyEntry {
                     seq: r.get::<_, i64>(0)?.max(0) as u64,
                     prev: r.get(1)?,
@@ -4799,7 +4800,7 @@ impl World {
                 let tx = db.transaction()?;
                 tx.execute(
                     "INSERT OR REPLACE INTO objects (person, id, seq, at, gone, rec) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![rec.person, rec.id, rec.seq, rec.at, rec.gone, json],
+                    rusqlite::params![rec.person, rec.id, rec.seq as i64, rec.at, rec.gone, json],
                 )?;
                 tx.execute(
                     "DELETE FROM obj_chans WHERE person = ?1 AND id = ?2",
@@ -4814,7 +4815,7 @@ impl World {
                 if let Some(e) = &key_entry {
                     tx.execute(
                         "INSERT INTO keytrans (seq, prev, payload, at, hash, person, objid, objseq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        rusqlite::params![e.seq, e.prev, e.payload, e.at, e.hash, rec.person, rec.id, rec.seq],
+                        rusqlite::params![e.seq as i64, e.prev, e.payload, e.at, e.hash, rec.person, rec.id, rec.seq as i64],
                     )?;
                 }
                 tx.commit()

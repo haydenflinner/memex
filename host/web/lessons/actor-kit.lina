@@ -841,3 +841,578 @@ check {
     ok_p && ok_w && h1.kind == "subject" && h1.payload == "pong" && term == "terminated" && h2.kind == "down" && h3.kind == "timer" && rt.actors[iso_actor_idx(rt, p)].heap_bytes == 64 && rt.actors[iso_actor_idx(rt, w)].heap_bytes == 0
 }
 check ISO_BACKEND_NAMES.len() == 10
+
+// ── OTP supervision trees, links, bounded dbg tracing, and :observer ─────────
+// r[impl lina.otp.supervision-tree]
+// r[impl lina.otp.restart-intensity]
+// r[impl lina.otp.link-monitor]
+// r[impl lina.otp.dbg-trace]
+// r[impl lina.otp.observer-snapshot]
+// r[impl lina.otp.backend-parity]
+
+/// Declarative child spec inside a pure-Lina `SupTree`.
+struct SupChild {
+    id: str,
+    actor: int,
+    policy: str,
+    start_order: int,
+    restarts: int,
+    alive: bool,
+    permanently_stopped: bool,
+    schema_version: int,
+    last_exit: str,
+}
+
+/// One supervisor node inside a `SupTree`.
+struct SupNode {
+    id: int,
+    name: str,
+    actor: int,
+    parent: int,
+    strategy: str,
+    max_restarts: int,
+    within_ms: int,
+    restart_times: [int],
+    escalated: bool,
+    children: [SupChild],
+    sub_sups: [int],
+}
+
+/// Bidirectional link between two actors inside a `SupTree`.
+struct SupLink {
+    id: int,
+    a: int,
+    b: int,
+    active: bool,
+}
+
+/// Exit signal emitted when a linked peer terminates.
+struct SupLinkSignal {
+    link: int,
+    from: int,
+    to: int,
+    reason: str,
+    at_ms: int,
+    trapped: bool,
+}
+
+/// Immutable restart/escalation audit entry.
+struct SupRestartEvent {
+    seq: int,
+    at_ms: int,
+    sup: int,
+    child_id: str,
+    old_actor: int,
+    new_actor: int,
+    reason: str,
+    strategy: str,
+    escalated: bool,
+}
+
+/// Declarative supervision tree layered over `IsoRuntime`.
+struct SupTree {
+    next_sup: int,
+    next_link: int,
+    next_seq: int,
+    sups: [SupNode],
+    links: [SupLink],
+    trapping: [int],
+    trapped_signals: [SupLinkSignal],
+    history: [SupRestartEvent],
+}
+
+/// Result summary of handling one child exit.
+struct SupExitOutcome {
+    kind: str,
+    stopped_count: int,
+    restarted_count: int,
+    escalated: bool,
+    window_count: int,
+}
+
+/// One bounded M:F/A trace event formatted for `prof-kit` (`MXPF/1`).
+struct DbgEntry {
+    seq: int,
+    ts_ms: int,
+    actor: int,
+    mfa: str,
+    kind: str,
+    detail: str,
+    prof_lane: str,
+    prof_cat: str,
+}
+
+/// Fixed-capacity `dbg` trace ring with explicit `max_events` auto-cutoff.
+struct DbgRing {
+    max_events: int,
+    ring_cap: int,
+    active: bool,
+    cutoff: bool,
+    next_seq: int,
+    captured: int,
+    overwritten: int,
+    suppressed: int,
+    filtered_out: int,
+    filter_module: str,
+    events: [DbgEntry],
+}
+
+/// Read-only `:observer` snapshot pairing DAG edges, queues, reductions,
+/// restart history, and bounded `dbg` trace counts.
+struct ObserverSnap {
+    at_ms: int,
+    sup_count: int,
+    edge_count: int,
+    edges: [str],
+    actor_count: int,
+    max_mailbox: int,
+    total_reductions: int,
+    restart_count: int,
+    dbg_active: bool,
+    dbg_cutoff: bool,
+    dbg_captured: int,
+    dbg_max: int,
+    dbg_suppressed: int,
+}
+
+/// Exhaustive backend list matching `vm::observer::OTP_BACKEND_PARITY_TABLE`.
+const OTP_BACKEND_NAMES = [
+    "solve", "compile", "vm", "jit", "plgen",
+    "plwasm", "wasmgen", "bcgen", "rsgen", "cpp",
+];
+
+fn sup_tree() -> SupTree {
+    SupTree {
+        next_sup = 1,
+        next_link = 1,
+        next_seq = 1,
+        sups = [],
+        links = [],
+        trapping = [],
+        trapped_signals = [],
+        history = [],
+    }
+}
+
+fn sup_idx(tree: SupTree, sid: int) -> int @scans {
+    for i in 0..tree.sups.len() {
+        if tree.sups[i].id == sid { return i; }
+    }
+    -1
+}
+
+fn sup_contains_int(xs: [int], target: int) -> bool @scans {
+    for x in xs {
+        if x == target { return true; }
+    }
+    false
+}
+
+fn sup_should_restart(policy: str, reason: str) -> bool {
+    if policy == "permanent" { return true; }
+    if policy == "transient" { return reason != "normal"; }
+    false
+}
+
+fn sup_add(tree: SupTree, rt: IsoRuntime, name: str, strategy: str, max_restarts: int, within_ms: int, parent: int) -> int {
+    let actor = iso_spawn(rt, name, 200, 0, 16384);
+    let sid = tree.next_sup;
+    tree.next_sup += 1;
+    tree.sups.push(SupNode {
+        id = sid,
+        name,
+        actor,
+        parent,
+        strategy,
+        max_restarts,
+        within_ms,
+        restart_times = [],
+        escalated = false,
+        children = [],
+        sub_sups = [],
+    });
+    if parent > 0 {
+        let pidx = sup_idx(tree, parent);
+        if pidx >= 0 {
+            tree.sups[pidx].sub_sups.push(sid);
+        }
+    }
+    sid
+}
+
+fn sup_start_child(tree: SupTree, rt: IsoRuntime, sid: int, child_id: str, policy: str, schema_version: int) -> int {
+    let idx = sup_idx(tree, sid);
+    if idx < 0 { return -1; }
+    let actor = iso_spawn(rt, child_id, 25, 0, 4096);
+    let _mon = iso_monitor(rt, tree.sups[idx].actor, actor);
+    let order = tree.sups[idx].children.len();
+    tree.sups[idx].children.push(SupChild {
+        id = child_id,
+        actor,
+        policy,
+        start_order = order,
+        restarts = 0,
+        alive = true,
+        permanently_stopped = false,
+        schema_version,
+        last_exit = "",
+    });
+    actor
+}
+
+fn sup_child_actor(tree: SupTree, sid: int, child_id: str) -> int @scans {
+    let idx = sup_idx(tree, sid);
+    if idx < 0 { return -1; }
+    for c in tree.sups[idx].children {
+        if c.id == child_id { return c.actor; }
+    }
+    -1
+}
+
+fn sup_upgrade_child_schema(tree: SupTree, sid: int, child_id: str, next_version: int) -> int @scans {
+    let idx = sup_idx(tree, sid);
+    if idx < 0 { return -1; }
+    for i in 0..tree.sups[idx].children.len() {
+        if tree.sups[idx].children[i].id == child_id {
+            let old = tree.sups[idx].children[i].schema_version;
+            tree.sups[idx].children[i].schema_version = next_version;
+            return old;
+        }
+    }
+    -1
+}
+
+fn sup_record_event(tree: SupTree, at_ms: int, sid: int, child_id: str, old_actor: int, new_actor: int, reason: str, strategy: str, escalated: bool) -> int {
+    let seq = tree.next_seq;
+    tree.next_seq += 1;
+    tree.history.push(SupRestartEvent {
+        seq,
+        at_ms,
+        sup = sid,
+        child_id,
+        old_actor,
+        new_actor,
+        reason,
+        strategy,
+        escalated,
+    });
+    seq
+}
+
+fn sup_prune_window(times: [int], now_ms: int, within_ms: int) -> [int] @scans {
+    let kept: [int] = [];
+    for ts in times {
+        if now_ms - ts <= within_ms {
+            kept.push(ts);
+        }
+    }
+    kept
+}
+
+fn sup_escalate_subtree(tree: SupTree, rt: IsoRuntime, sid: int) -> int @scans {
+    let idx = sup_idx(tree, sid);
+    if idx < 0 { return 0; }
+    tree.sups[idx].escalated = true;
+    let stopped = 0;
+    let n = tree.sups[idx].children.len();
+    for step in 0..n {
+        let ci = n - 1 - step;
+        let aid = tree.sups[idx].children[ci].actor;
+        if tree.sups[idx].children[ci].alive {
+            let _f = iso_crash(rt, aid, "supervisor escalation");
+            tree.sups[idx].children[ci].alive = false;
+            stopped += 1;
+        }
+    }
+    let _sf = iso_crash(rt, tree.sups[idx].actor, "supervisor escalated");
+    stopped + 1
+}
+
+fn sup_handle_exit(tree: SupTree, rt: IsoRuntime, sid: int, exited_actor: int, reason: str) -> SupExitOutcome @scans {
+    let idx = sup_idx(tree, sid);
+    if idx < 0 || tree.sups[idx].escalated {
+        return SupExitOutcome { kind = "ignored", stopped_count = 0, restarted_count = 0, escalated = false, window_count = 0 };
+    }
+    let cidx = -1;
+    for i in 0..tree.sups[idx].children.len() {
+        if tree.sups[idx].children[i].actor == exited_actor { cidx = i; }
+    }
+    if cidx < 0 || (!tree.sups[idx].children[cidx].alive && tree.sups[idx].children[cidx].permanently_stopped) {
+        return SupExitOutcome { kind = "ignored", stopped_count = 0, restarted_count = 0, escalated = false, window_count = tree.sups[idx].restart_times.len() };
+    }
+    let _fr = iso_crash(rt, exited_actor, reason);
+    tree.sups[idx].children[cidx].alive = false;
+    tree.sups[idx].children[cidx].last_exit = reason;
+    let cid = tree.sups[idx].children[cidx].id;
+    let policy = tree.sups[idx].children[cidx].policy;
+    let strategy = tree.sups[idx].strategy;
+
+    if !sup_should_restart(policy, reason) {
+        tree.sups[idx].children[cidx].permanently_stopped = true;
+        let _ev = sup_record_event(tree, rt.now_ms, sid, cid, exited_actor, -1, reason, strategy, false);
+        return SupExitOutcome { kind = "ignored", stopped_count = 0, restarted_count = 0, escalated = false, window_count = tree.sups[idx].restart_times.len() };
+    }
+
+    let kept = sup_prune_window(tree.sups[idx].restart_times, rt.now_ms, tree.sups[idx].within_ms);
+    kept.push(rt.now_ms);
+    tree.sups[idx].restart_times = kept;
+    let wcount = kept.len();
+    if wcount > tree.sups[idx].max_restarts {
+        let stopped = sup_escalate_subtree(tree, rt, sid);
+        let _ev = sup_record_event(tree, rt.now_ms, sid, cid, exited_actor, -1, reason, strategy, true);
+        let parent_id = tree.sups[idx].parent;
+        if parent_id > 0 {
+            let pidx = sup_idx(tree, parent_id);
+            if pidx >= 0 && !tree.sups[pidx].escalated {
+                let pkept = sup_prune_window(tree.sups[pidx].restart_times, rt.now_ms, tree.sups[pidx].within_ms);
+                pkept.push(rt.now_ms);
+                tree.sups[pidx].restart_times = pkept;
+                let breached_parent = pkept.len() > tree.sups[pidx].max_restarts;
+                let _pev = sup_record_event(tree, rt.now_ms, parent_id, f"sup#{sid}", tree.sups[idx].actor, -1, reason, tree.sups[pidx].strategy, breached_parent);
+                if breached_parent {
+                    let _ps = sup_escalate_subtree(tree, rt, parent_id);
+                }
+            }
+        }
+        return SupExitOutcome { kind = "escalated", stopped_count = stopped, restarted_count = 0, escalated = true, window_count = wcount };
+    }
+
+    let trigger_order = tree.sups[idx].children[cidx].start_order;
+    let n = tree.sups[idx].children.len();
+    let stopped_count = 0;
+    if strategy == "one_for_all" || strategy == "rest_for_one" {
+        for step in 0..n {
+            let ci = n - 1 - step;
+            let ch = tree.sups[idx].children[ci];
+            let in_scope = if strategy == "one_for_all" { ci != cidx } else { ch.start_order > trigger_order };
+            if in_scope && !ch.permanently_stopped && ch.alive {
+                let _f = iso_crash(rt, ch.actor, f"cascade:{strategy}");
+                tree.sups[idx].children[ci].alive = false;
+                stopped_count += 1;
+            }
+        }
+    }
+
+    let restarted_count = 0;
+    let trigger_new = -1;
+    for ci in 0..n {
+        let ch = tree.sups[idx].children[ci];
+        let should_start = if strategy == "one_for_one" {
+            ci == cidx
+        } else if strategy == "one_for_all" {
+            !ch.permanently_stopped
+        } else {
+            !ch.permanently_stopped && ch.start_order >= trigger_order
+        };
+        if should_start {
+            let fresh = iso_spawn(rt, ch.id, 25, 0, 4096);
+            let _mon = iso_monitor(rt, tree.sups[idx].actor, fresh);
+            tree.sups[idx].children[ci].actor = fresh;
+            tree.sups[idx].children[ci].alive = true;
+            tree.sups[idx].children[ci].restarts += 1;
+            restarted_count += 1;
+            if ci == cidx { trigger_new = fresh; }
+        }
+    }
+    let _ev = sup_record_event(tree, rt.now_ms, sid, cid, exited_actor, trigger_new, reason, strategy, false);
+    SupExitOutcome { kind = "restarted", stopped_count, restarted_count, escalated = false, window_count = wcount }
+}
+
+fn sup_set_trap_exit(tree: SupTree, actor: int, trap: bool) -> bool @scans {
+    let next: [int] = [];
+    for a in tree.trapping {
+        if a != actor { next.push(a); }
+    }
+    if trap { next.push(actor); }
+    tree.trapping = next;
+    trap
+}
+
+fn sup_link(tree: SupTree, a: int, b: int) -> int {
+    let lid = tree.next_link;
+    tree.next_link += 1;
+    tree.links.push(SupLink { id = lid, a, b, active = true });
+    lid
+}
+
+fn sup_propagate_exit(tree: SupTree, rt: IsoRuntime, exited: int, reason: str) -> int @scans {
+    let emitted = 0;
+    let queue: [int] = [exited];
+    let visited: [int] = [exited];
+    let cursor = 0;
+    let max_steps = tree.links.len() + 1;
+    for _step in 0..max_steps {
+        if cursor >= queue.len() { break; }
+        let cur = queue[cursor];
+        cursor += 1;
+        for i in 0..tree.links.len() {
+            let lk = tree.links[i];
+            if !lk.active { continue; }
+            let peer = if lk.a == cur { lk.b } else if lk.b == cur { lk.a } else { -1 };
+            if peer < 0 { continue; }
+            tree.links[i].active = false;
+            if sup_contains_int(tree.trapping, peer) {
+                tree.trapped_signals.push(SupLinkSignal {
+                    link = lk.id,
+                    from = cur,
+                    to = peer,
+                    reason,
+                    at_ms = rt.now_ms,
+                    trapped = true,
+                });
+                emitted += 1;
+            } else if reason != "normal" {
+                let _f = iso_crash(rt, peer, f"linked exit: {reason}");
+                tree.trapped_signals.push(SupLinkSignal {
+                    link = lk.id,
+                    from = cur,
+                    to = peer,
+                    reason,
+                    at_ms = rt.now_ms,
+                    trapped = false,
+                });
+                emitted += 1;
+                if !sup_contains_int(visited, peer) {
+                    visited.push(peer);
+                    queue.push(peer);
+                }
+            }
+        }
+    }
+    emitted
+}
+
+fn sup_shutdown(tree: SupTree, rt: IsoRuntime, sid: int) -> [str] @scans {
+    let idx = sup_idx(tree, sid);
+    if idx < 0 { return []; }
+    let order: [str] = [];
+    tree.sups[idx].escalated = true;
+    let n = tree.sups[idx].children.len();
+    for step in 0..n {
+        let ci = n - 1 - step;
+        let ch = tree.sups[idx].children[ci];
+        let _f = iso_crash(rt, ch.actor, "shutdown");
+        tree.sups[idx].children[ci].alive = false;
+        tree.sups[idx].children[ci].permanently_stopped = true;
+        order.push(ch.id);
+    }
+    let _sf = iso_crash(rt, tree.sups[idx].actor, "supervisor shutdown");
+    order
+}
+
+fn dbg_ring(max_events: int, ring_cap: int, filter_module: str) -> DbgRing {
+    let cap = if max_events <= 0 {
+        0
+    } else if ring_cap < 1 {
+        1
+    } else if ring_cap > max_events {
+        max_events
+    } else {
+        ring_cap
+    };
+    let capped = max_events <= 0;
+    DbgRing {
+        max_events,
+        ring_cap = cap,
+        active = !capped,
+        cutoff = capped,
+        next_seq = 1,
+        captured = 0,
+        overwritten = 0,
+        suppressed = 0,
+        filtered_out = 0,
+        filter_module,
+        events = [],
+    }
+}
+
+fn dbg_record(ring: DbgRing, ts_ms: int, actor: int, module_name: str, fn_name: str, arity: int, kind: str, detail: str) -> str {
+    if ring.cutoff || ring.captured >= ring.max_events {
+        ring.active = false;
+        ring.cutoff = true;
+        ring.suppressed += 1;
+        return "cutoff";
+    }
+    if !ring.active { return "disabled"; }
+    if ring.filter_module != "" && ring.filter_module != module_name {
+        ring.filtered_out += 1;
+        return "filtered";
+    }
+    let seq = ring.next_seq;
+    ring.next_seq += 1;
+    ring.captured += 1;
+    if ring.events.len() >= ring.ring_cap {
+        let trimmed = [ring.events[i] for i in 1..ring.events.len()];
+        ring.events = trimmed;
+        ring.overwritten += 1;
+    }
+    ring.events.push(DbgEntry {
+        seq,
+        ts_ms,
+        actor,
+        mfa = f"{module_name}:{fn_name}/{arity}",
+        kind,
+        detail,
+        prof_lane = "vm",
+        prof_cat = "vm",
+    });
+    if ring.captured >= ring.max_events {
+        ring.active = false;
+        ring.cutoff = true;
+    }
+    "recorded"
+}
+
+fn observer_snapshot(tree: SupTree, rt: IsoRuntime, ring: DbgRing) -> ObserverSnap @scans {
+    let edges: [str] = [];
+    for s in tree.sups {
+        for sub_id in s.sub_sups {
+            edges.push(f"sup#{s.id} -> sup#{sub_id}");
+        }
+        for c in s.children {
+            let state = if c.alive { "alive" } else { "exited" };
+            edges.push(f"{s.name} -> {c.id} (v{c.schema_version}, {state}, r={c.restarts})");
+        }
+    }
+    let max_mb = 0;
+    for sub in rt.subjects {
+        if sub.queue.len() > max_mb { max_mb = sub.queue.len(); }
+    }
+    let total_red = 0;
+    for a in rt.actors {
+        total_red += a.consumed;
+    }
+    ObserverSnap {
+        at_ms = rt.now_ms,
+        sup_count = tree.sups.len(),
+        edge_count = edges.len(),
+        edges,
+        actor_count = rt.actors.len(),
+        max_mailbox = max_mb,
+        total_reductions = total_red,
+        restart_count = tree.history.len(),
+        dbg_active = ring.active,
+        dbg_cutoff = ring.cutoff,
+        dbg_captured = ring.captured,
+        dbg_max = ring.max_events,
+        dbg_suppressed = ring.suppressed,
+    }
+}
+
+check {
+    let rt = iso_runtime(0);
+    let tree = sup_tree();
+    let root = sup_add(tree, rt, "root", "one_for_one", 2, 1000, 0);
+    let a = sup_start_child(tree, rt, root, "a", "permanent", 1);
+    let b = sup_start_child(tree, rt, root, "b", "permanent", 1);
+    let o1 = sup_handle_exit(tree, rt, root, a, "boom");
+    let a2 = sup_child_actor(tree, root, "a");
+    let b_kept = sup_child_actor(tree, root, "b") == b;
+    let ring = dbg_ring(2, 2, "kv");
+    let _d1 = dbg_record(ring, 1, a2, "kv", "put", 2, "call", "k");
+    let _d2 = dbg_record(ring, 2, a2, "kv", "put", 2, "return", "ok");
+    let d3 = dbg_record(ring, 3, a2, "kv", "put", 2, "call", "drop");
+    let snap = observer_snapshot(tree, rt, ring);
+    o1.kind == "restarted" && a2 != a && b_kept && d3 == "cutoff" && snap.dbg_cutoff && snap.dbg_suppressed == 1 && snap.restart_count == 1
+}
+check OTP_BACKEND_NAMES.len() == 10
