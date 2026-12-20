@@ -2,11 +2,14 @@
 #[cfg(target_os = "macos")]
 fn main() {
     use objc2::{class, msg_send, runtime::AnyObject};
+    let mut agent_mode = false;
     let mut quick_mode = false;
     let mut daily_mode = false;
     let mut first_arg: Option<std::path::PathBuf> = None;
     for arg in std::env::args_os().skip(1) {
-        if arg == "--quick" {
+        if arg == "--agent" || arg == "--background" {
+            agent_mode = true;
+        } else if arg == "--quick" {
             quick_mode = true;
         } else if arg == "--daily-note" {
             daily_mode = true;
@@ -35,6 +38,9 @@ fn main() {
     let url = std::env::var("MEMEX_MAC_URL").unwrap_or(url);
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if agent_mode {
+            memex_mac::start_agent(&url);
+        }
         if quick_mode || daily_mode {
             let mut state = memex_mac::quick_panel::QuickPanelState::default();
             if quick_mode {
@@ -48,7 +54,7 @@ fn main() {
                 memex_mac::summon_daily(&daily_url, &daily.home, daily.pinned, (1., 1., 1.))
                     .expect("open Daily Note panel");
             }
-        } else {
+        } else if !agent_mode {
             memex_mac::show(&url, false, "Memex", (1., 1., 1.)).expect("open Memex");
         }
         let _: () = msg_send![app, run];

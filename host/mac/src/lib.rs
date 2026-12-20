@@ -113,8 +113,9 @@ pub fn choose_base(base: &str) {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    hide_daily, hide_quick, hide_slot, is_slot_visible, navigate_slot, set_slot_pinned,
-    settle_activation, show, summon_daily, summon_quick, summon_slot,
+    accessibility_trusted, hide_daily, hide_quick, hide_slot, is_slot_visible, navigate_slot,
+    register_hotkeys, set_slot_pinned, settle_activation, show, start_agent, summon_daily,
+    summon_quick, summon_slot,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -172,18 +173,42 @@ pub fn is_slot_visible(_slot_id: &str) -> bool {
 pub fn navigate_slot(_slot_id: &str, _url: &str) -> Result<(), String> {
     Ok(())
 }
+#[cfg(not(target_os = "macos"))]
+pub fn accessibility_trusted() -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
+pub fn start_agent(_url: &str) {}
 
 #[cfg(target_os = "macos")]
 mod mac {
     mod bridge;
+    pub(crate) mod hotkeys;
     mod panel;
     pub use bridge::select;
+    pub use hotkeys::{accessibility_trusted, register_default_hotkeys as register_hotkeys};
     pub use panel::{
         hide_daily, hide_quick, hide_slot, is_slot_visible, navigate_slot, set_slot_pinned,
         summon_daily, summon_quick, summon_slot,
     };
     use std::cell::RefCell;
     use std::ffi::CString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    static AGENT_MODE: AtomicBool = AtomicBool::new(false);
+    static AGENT_URL: OnceLock<String> = OnceLock::new();
+
+    pub(super) fn is_agent_mode() -> bool {
+        AGENT_MODE.load(Ordering::Acquire)
+    }
+
+    pub(super) fn agent_base_url() -> String {
+        AGENT_URL
+            .get()
+            .cloned()
+            .unwrap_or_else(|| crate::HOSTED.to_string())
+    }
 
     use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
     use objc2::{class, msg_send, sel, Encode, Encoding};
@@ -353,9 +378,26 @@ mod mac {
     }
 
     extern "C-unwind" fn standalone_closed(_: &AnyObject, _: Sel, _: *mut AnyObject) {
+        if is_agent_mode() {
+            settle_activation();
+            return;
+        }
         unsafe {
             let _: () = msg_send![app(), terminate: std::ptr::null_mut::<AnyObject>()];
         }
+    }
+
+    extern "C-unwind" fn reopen_app(
+        _: &AnyObject,
+        _: Sel,
+        _: *mut AnyObject,
+        has_visible: objc2::runtime::Bool,
+    ) -> objc2::runtime::Bool {
+        if !has_visible.as_bool() {
+            let url = agent_base_url();
+            let _ = show(&url, false, "Memex", (1., 1., 1.));
+        }
+        objc2::runtime::Bool::new(true)
     }
 
     fn delegate_class() -> &'static AnyClass {
@@ -369,6 +411,10 @@ mod mac {
                 builder.add_method(
                     sel!(windowWillClose:),
                     standalone_closed as extern "C-unwind" fn(_, _, _),
+                );
+                builder.add_method(
+                    sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+                    reopen_app as extern "C-unwind" fn(_, _, _, _) -> _,
                 );
                 builder.add_method(
                     sel!(_webCryptoMasterKeyForWebView:),
@@ -387,6 +433,32 @@ mod mac {
         // AppKit objects belong to the main thread, which is GPUI's UI
         // thread on the Mac; every entry point runs there.
         static MEMEX: RefCell<Option<Memex>> = const { RefCell::new(None) };
+        static AGENT_DELEGATE: RefCell<Option<*mut AnyObject>> = const { RefCell::new(None) };
+    }
+
+    /// Boot the unified thin `Memex.app` LaunchAgent in Accessory mode:
+    /// attaches to `~/.memex/agents.sock`, registers `Option+Space` (Memex Quick)
+    /// and `Option+N` (Floating Daily Note) global hotkeys, and keeps the process
+    /// alive when windows close.
+    pub fn start_agent(url: &str) {
+        AGENT_MODE.store(true, Ordering::Release);
+        let _ = AGENT_URL.set(url.to_string());
+        crate::choose_base(url);
+        unsafe {
+            let application = app();
+            let _: bool = msg_send![application, setActivationPolicy: ACCESSORY];
+            let delegate: *mut AnyObject = msg_send![delegate_class(), new];
+            let _: () = msg_send![application, setDelegate: delegate];
+            AGENT_DELEGATE.with(|slot| *slot.borrow_mut() = Some(delegate));
+        }
+        let attach = bridge::ensure_agents_attached();
+        eprintln!(
+            "memex-mac: started unified agent (url={}, agents_attached={}, socket={})",
+            url,
+            attach.attached,
+            attach.socket_path.display()
+        );
+        let _ = hotkeys::register_default_hotkeys(url);
     }
 
     unsafe fn ns_string(s: &str) -> *mut AnyObject {
@@ -447,6 +519,9 @@ mod mac {
             let config: *mut AnyObject = msg_send![class!(WKWebViewConfiguration), new];
             let delegate: *mut AnyObject = msg_send![delegate_class(), new];
             if let Some(base) = super::chosen_base() {
+                if is_agent_mode() {
+                    let _: () = msg_send![window, setDelegate: delegate];
+                }
                 bridge::attach(config, delegate, &base);
             } else {
                 // Quick keeps a hidden window. The standalone app has no
@@ -679,6 +754,24 @@ mod tests {
         std::fs::write(dir.join("memex-webcrypto.key"), b"short").unwrap();
         assert!(mac::key_in(&dir).is_err(), "a damaged key is refused, not replaced");
         _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn carbon_modifier_masks_match_hitoolbox_bits() {
+        let quick = quick_panel::HotkeyBinding::quick_default();
+        assert_eq!(quick.key_code, quick_panel::KEYCODE_SPACE);
+        assert_eq!(mac::hotkeys::carbon_modifiers(&quick), 1 << 11);
+
+        let daily = quick_panel::HotkeyBinding::daily_default();
+        assert_eq!(daily.key_code, quick_panel::KEYCODE_N);
+        assert_eq!(mac::hotkeys::carbon_modifiers(&daily), 1 << 11);
+
+        let combo = quick_panel::HotkeyBinding::parse("Ctrl+Option+Shift+Cmd+J").unwrap();
+        assert_eq!(
+            mac::hotkeys::carbon_modifiers(&combo),
+            (1 << 8) | (1 << 9) | (1 << 11) | (1 << 12)
+        );
     }
 
     #[test]

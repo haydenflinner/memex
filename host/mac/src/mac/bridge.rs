@@ -24,6 +24,14 @@ fn host_bridge() -> Arc<HostBridge> {
     Arc::clone(HOST_BRIDGE.get_or_init(|| Arc::new(HostBridge::new())))
 }
 
+pub(super) fn shared_host_bridge() -> Arc<HostBridge> {
+    host_bridge()
+}
+
+pub(super) fn ensure_agents_attached() -> crate::agents_sock::AttachStatus {
+    host_bridge().agents().ensure_attached()
+}
+
 /// Mirror `panel.daily_*` bridge actions onto the live AppKit `NSPanel`.
 fn sync_daily_native_panel(request: &Value, reply: &Value) {
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -83,6 +91,15 @@ fn sync_daily_native_panel(request: &Value, reply: &Value) {
                 let url = crate::url::page_url(&base, page);
                 let title = crate::title_for(Some(page));
                 let _ = super::show(&url, true, &title, (1., 1., 1.));
+            }
+        }
+        "panel.daily_hotkey" => {
+            if let Some(shortcut) = reply.get("shortcut").and_then(Value::as_str) {
+                if let Ok(binding) = crate::quick_panel::HotkeyBinding::parse(shortcut) {
+                    if let Err(err) = hotkeys::update_daily_hotkey(&binding) {
+                        eprintln!("memex-mac: {err}");
+                    }
+                }
             }
         }
         _ => {}
@@ -183,11 +200,18 @@ fn document(path: String) -> bool {
         return false;
     }
     select(path);
-    MEMEX.with(|slot| {
+    let has_window = MEMEX.with(|slot| {
         if let Some(m) = slot.borrow().as_ref() {
             unsafe { front(m.window) };
+            true
+        } else {
+            false
         }
     });
+    if !has_window && super::is_agent_mode() {
+        let base = super::agent_base_url();
+        let _ = super::show(&base, false, "Memex", (1., 1., 1.));
+    }
     true
 }
 
