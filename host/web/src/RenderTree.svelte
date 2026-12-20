@@ -12,9 +12,23 @@
 
     let { tree, card, face }: { tree: any; card: any; face: any } = $props();
 
+    const INPUT_DEBOUNCE_MS = 110;
+    let pendingInput: { field: any; value: string; event: Event; timer: ReturnType<typeof setTimeout> } | null = null;
+
+    const flushPendingInput = () => {
+        if (!pendingInput) return;
+        const p = pendingInput;
+        clearTimeout(p.timer);
+        pendingInput = null;
+        send({ type: 'input', field: p.field, value: p.value, event: p.event, phase: 'input' });
+    };
+
     $effect(() => {
         renderTreeMount(card, face);
-        return () => renderTreeUnmount(card, face);
+        return () => {
+            flushPendingInput();
+            renderTreeUnmount(card, face);
+        };
     });
 
     const cls = (n: any) => {
@@ -54,9 +68,39 @@
             },
         };
     };
-    const press = (e: Event, n: any) => send({ type: 'click', action: n.action, payload: n.payload, event: e, phase: 'click' });
-    const inp = (e: Event, n: any, phase: string) =>
-        send({ type: 'input', field: n.field, value: (e.currentTarget as HTMLInputElement).value, event: e, phase });
+    const press = (e: Event, n: any) => {
+        flushPendingInput();
+        send({ type: 'click', action: n.action, payload: n.payload, event: e, phase: 'click' });
+    };
+    const inpDebounced = (e: Event, n: any) => {
+        const value = (e.currentTarget as HTMLInputElement).value;
+        if (pendingInput && pendingInput.field !== n.field) {
+            flushPendingInput();
+        } else if (pendingInput) {
+            clearTimeout(pendingInput.timer);
+            pendingInput = null;
+        }
+        const field = n.field;
+        const timer = setTimeout(() => {
+            if (pendingInput && pendingInput.timer === timer) {
+                pendingInput = null;
+                send({ type: 'input', field, value, event: e, phase: 'input' });
+            }
+        }, INPUT_DEBOUNCE_MS);
+        pendingInput = { field, value, event: e, timer };
+    };
+    const inpCommit = (e: Event, n: any) => {
+        flushPendingInput();
+        send({ type: 'input', field: n.field, value: (e.currentTarget as HTMLInputElement).value, event: e, phase: 'change' });
+    };
+    const inpKey = (e: KeyboardEvent, n: any) => {
+        if (e.key === 'Enter') flushPendingInput();
+        send({ type: 'key', key: e.key, field: n.field, event: e });
+    };
+    const inpBlur = (e: FocusEvent, n: any) => {
+        flushPendingInput();
+        send({ type: 'blur', field: n.field, event: e });
+    };
 </script>
 
 {#snippet kids(n: any)}
@@ -86,7 +130,10 @@
             onpointerdown={(e) => e.stopPropagation()}
             onmousedown={(e) => {
                 if (n.prevent) e.preventDefault();
-                if (n.down) send({ type: 'click', action: n.action, payload: n.payload, event: e, phase: 'down' });
+                if (n.down) {
+                    flushPendingInput();
+                    send({ type: 'click', action: n.action, payload: n.payload, event: e, phase: 'down' });
+                }
             }}
             onclick={(e) => {
                 if (!n.down) press(e, n);
@@ -105,7 +152,10 @@
             onpointerdown={(e) => e.stopPropagation()}
             onmousedown={(e) => {
                 if (n.prevent) e.preventDefault();
-                if (n.down) send({ type: 'click', action: n.action, payload: n.payload, event: e, phase: 'down' });
+                if (n.down) {
+                    flushPendingInput();
+                    send({ type: 'click', action: n.action, payload: n.payload, event: e, phase: 'down' });
+                }
             }}
             onclick={(e) => {
                 if (!n.down) press(e, n);
@@ -129,7 +179,7 @@
                 aria-label={n.aria ?? n.field ?? null}
                 data-testid={n.testid ?? null}
                 onpointerdown={(e) => e.stopPropagation()}
-                onchange={(e) => inp(e, n, 'change')}
+                onchange={(e) => inpCommit(e, n)}
             >
                 {#each n.options as o ((o?.value ?? o))}
                     <option value={o?.value ?? o}>{o?.label ?? o?.value ?? o}</option>
@@ -147,10 +197,10 @@
                 data-testid={n.testid ?? null}
                 spellcheck="false"
                 onpointerdown={(e) => e.stopPropagation()}
-                oninput={(e) => inp(e, n, 'input')}
-                onchange={(e) => inp(e, n, 'change')}
-                onkeydown={(e) => send({ type: 'key', key: e.key, field: n.field, event: e })}
-                onblur={(e) => send({ type: 'blur', field: n.field, event: e })}
+                oninput={(e) => inpDebounced(e, n)}
+                onchange={(e) => inpCommit(e, n)}
+                onkeydown={(e) => inpKey(e, n)}
+                onblur={(e) => inpBlur(e, n)}
             ></textarea>
         {:else}
             <input
@@ -167,10 +217,10 @@
                 step={n.step ?? null}
                 spellcheck="false"
                 onpointerdown={(e) => e.stopPropagation()}
-                oninput={(e) => inp(e, n, 'input')}
-                onchange={(e) => inp(e, n, 'change')}
-                onkeydown={(e) => send({ type: 'key', key: e.key, field: n.field, event: e })}
-                onblur={(e) => send({ type: 'blur', field: n.field, event: e })}
+                oninput={(e) => inpDebounced(e, n)}
+                onchange={(e) => inpCommit(e, n)}
+                onkeydown={(e) => inpKey(e, n)}
+                onblur={(e) => inpBlur(e, n)}
             />
         {/if}
     {:else if n.el === 'toggle'}

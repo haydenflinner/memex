@@ -314,6 +314,42 @@
         }
     }
 
+    function onPageContextMenu(e: MouseEvent) {
+        if (e.defaultPrevented || m.snapshotCapture || game.gameOn || ui.worldMode || deck.present) {
+            return;
+        }
+        const t = e.target as HTMLElement | null;
+        // Strictly pass through native browser right-click inside editable inputs,
+        // CodeMirror editors, and SheetGrid so Copy/Paste/Spellcheck and grid menus stay intact.
+        if (t && (t.isContentEditable || t.closest('input, textarea, [contenteditable], .cm-editor, .sheetgrid'))) {
+            ui.pageCtxMenu = null;
+            return;
+        }
+        e.preventDefault();
+        const menuW = 248;
+        const menuH = 176;
+        const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+        const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+        ui.pageCtxMenu = { x, y };
+    }
+
+    function copyCurrentPageLink() {
+        ui.pageCtxMenu = null;
+        const rel = viewUrl();
+        const full = typeof location !== 'undefined' ? (rel ? new URL(rel, location.href).href : location.href) : rel;
+        if (full) {
+            void navigator.clipboard?.writeText(full).catch((err) => swallowLog('clipboard', err));
+            app.status = 'Copied page link';
+        }
+    }
+
+    function openPageInNewWindow() {
+        ui.pageCtxMenu = null;
+        if (typeof location !== 'undefined') {
+            window.open(location.href, '_blank', 'noopener');
+        }
+    }
+
     $effect(() => {
         const onOpen = (ev: Event) => {
             const detail = (ev as CustomEvent<{ number?: string; ownerPreview?: boolean; modeOverride?: ParsedDialRoute['modeOverride'] }>).detail;
@@ -481,6 +517,8 @@
 
 <div
     class="shell"
+    data-os-show-code={ui.osShowCode ? 'on' : undefined}
+    data-os-inspector={ui.osShowDev ? 'on' : undefined}
     class:has-deskbar={(!game.gameFullscreen && !deck.present && !ui.drawingFocus) || ui.guestbookEmbed}
     class:guestbook-embed={ui.guestbookEmbed}
     class:desk-document={deskmode.desk === 'document'}
@@ -668,6 +706,7 @@
         ondrop={onDrop}
         onpointermovecapture={onPresenceMove}
         onwheel={onWrapWheel}
+        oncontextmenu={onPageContextMenu}
     >
         <!-- The page's ink and paper: the cards' DOM twins and the
              page-links nav carry what a screen reader reads. -->
@@ -1443,6 +1482,8 @@
                     class:mergeconflict={hist.mergeConflicts.includes(card.id)}
                     class:offsheet={!vp.infinite && cardOffSheet(card, pageCardH(card), vp.paperW, vp.paperH, vp.sheetStride, vp.docPaged, vp.pageCount)}
                     class:sel={crd.cardSel.includes(card.id)}
+                    class:focused={crd.focusCardId === card.id || crd.focusedCardId === card.id || crd.editCardId === card.id}
+                    class:scriptopen={cmds.scriptCard === card.id}
                     class:flowhide={!!ui.flowRank && !ui.flowRank.has(card.id)}
                     class:flowface={!!ui.flowRank && ui.flowFaces.has(card.id)}
                     style:order={ui.flowRank?.get(card.id)}
@@ -8531,6 +8572,97 @@
     <div class="call-capture-border" aria-hidden="true"></div>
 {/if}
 
+{#if ui.pageCtxMenu}
+    <div
+        class="pagectx-scrim"
+        role="presentation"
+        onclick={() => (ui.pageCtxMenu = null)}
+        oncontextmenu={(e) => { e.preventDefault(); ui.pageCtxMenu = null; }}
+    ></div>
+    <div
+        class="pagectx-menu"
+        data-testid="page-context-menu"
+        role="menu"
+        aria-label="Page actions"
+        style:left="{ui.pageCtxMenu.x}px"
+        style:top="{ui.pageCtxMenu.y}px"
+    >
+        <button
+            type="button"
+            class="pagectx-item"
+            role="menuitem"
+            data-testid="ctx-share"
+            onclick={() => { ui.pageCtxMenu = null; openShareSheet(); }}
+        ><span>Share…</span></button>
+        <button
+            type="button"
+            class="pagectx-item"
+            role="menuitem"
+            data-testid="ctx-copy-link"
+            onclick={copyCurrentPageLink}
+        ><span>Copy Page Link</span></button>
+        <div class="pagectx-sep" role="separator"></div>
+        <button
+            type="button"
+            class="pagectx-item"
+            role="menuitem"
+            data-testid="ctx-toggle-inspector"
+            onclick={() => { ui.pageCtxMenu = null; ui.toggleOsInspector(); }}
+        ><span>Toggle Inspector</span><kbd>⌘⇧I</kbd></button>
+        <button
+            type="button"
+            class="pagectx-item"
+            role="menuitem"
+            data-testid="ctx-open-new-window"
+            onclick={openPageInNewWindow}
+        ><span>Open in New Window</span></button>
+    </div>
+{/if}
+
+{#if ui.osInspectorOpen}
+    <aside
+        class="os-inspector-drawer os-global-inspector"
+        data-testid="os-inspector-drawer"
+        role="region"
+        aria-label="Read-mode Inspector"
+    >
+        <div class="os-insp-head">
+            <span class="os-insp-title">Inspector <kbd>⌘⇧I</kbd></span>
+            <span class="os-insp-page">{desk.pageName || desk.pageLabelCur || 'Untitled'}</span>
+            <button
+                type="button"
+                class="os-insp-close"
+                aria-label="Close Inspector"
+                title="Close Inspector (Cmd+Shift+I)"
+                onclick={() => (ui.osInspectorOpen = false)}
+            >×</button>
+        </div>
+        <div class="os-insp-meta">
+            {app.cards.length} {app.cards.length === 1 ? 'card' : 'cards'} · {ui.readMode ? 'Read' : 'Edit'} mode
+        </div>
+        <div class="os-insp-toggles">
+            <label class="os-insp-opt">
+                <input
+                    type="checkbox"
+                    data-testid="os-opt-in-code"
+                    checked={ui.osFileShowCode()}
+                    onchange={(e) => ui.setOsFileShowCode(e.currentTarget.checked)}
+                />
+                <span>Always show folded Lina source on this File in Read mode</span>
+            </label>
+            <label class="os-insp-opt">
+                <input
+                    type="checkbox"
+                    data-testid="os-opt-in-dev"
+                    checked={ui.osFileShowDev()}
+                    onchange={(e) => ui.setOsFileShowDev(e.currentTarget.checked)}
+                />
+                <span>Always show dev telemetry on this File in Read mode</span>
+            </label>
+        </div>
+    </aside>
+{/if}
+
 <HoverEditor />
 
 <style>
@@ -8821,6 +8953,136 @@
         height: 8px;
         border-radius: 50%;
         flex-shrink: 0;
+    }
+
+    .pagectx-scrim {
+        position: fixed;
+        inset: 0;
+        z-index: 4690;
+    }
+    .pagectx-menu {
+        position: fixed;
+        z-index: 4700;
+        min-width: 224px;
+        padding: 5px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: color-mix(in srgb, var(--panel2, var(--bg)) 94%, transparent);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        box-shadow: 0 10px 30px color-mix(in srgb, var(--text) 16%, transparent);
+        color: var(--text);
+        font: 13px/1.3 -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+    .pagectx-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        width: 100%;
+        padding: 7px 10px;
+        border: 0;
+        border-radius: 7px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+    }
+    .pagectx-item:hover,
+    .pagectx-item:focus-visible {
+        background: var(--accent-soft, color-mix(in srgb, var(--text) 8%, transparent));
+        outline: none;
+    }
+    .pagectx-item kbd {
+        font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--dim);
+    }
+    .pagectx-sep {
+        height: 1px;
+        margin: 3px 6px;
+        background: var(--border2);
+    }
+    .os-global-inspector {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        z-index: 4600;
+        width: min(360px, calc(100vw - 32px));
+        padding: 12px 14px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: color-mix(in srgb, var(--panel2, var(--bg)) 94%, transparent);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        box-shadow: 0 10px 28px color-mix(in srgb, var(--text) 14%, transparent);
+        color: var(--text);
+        font: 12.5px/1.4 -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+    }
+    .os-insp-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 6px;
+    }
+    .os-insp-title {
+        font-weight: 600;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+    }
+    .os-insp-title kbd {
+        font: 10.5px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+        padding: 1px 5px;
+        border: 1px solid var(--border2);
+        border-radius: 4px;
+        background: var(--panel);
+        color: var(--dim);
+    }
+    .os-insp-page {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--dim);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+    }
+    .os-insp-close {
+        border: 0;
+        background: transparent;
+        color: var(--dim);
+        font-size: 16px;
+        line-height: 1;
+        padding: 2px 6px;
+        border-radius: 5px;
+        cursor: pointer;
+    }
+    .os-insp-close:hover {
+        background: var(--panel);
+        color: var(--text);
+    }
+    .os-insp-meta {
+        font-size: 11.5px;
+        color: var(--dim);
+        margin-bottom: 8px;
+    }
+    .os-insp-toggles {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+    }
+    .os-insp-opt {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        cursor: pointer;
+        color: var(--text);
+        font-size: 12px;
     }
 
 </style>

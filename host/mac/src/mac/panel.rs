@@ -80,6 +80,38 @@ unsafe fn activate_for_dictation() {
     }
 }
 
+extern "C-unwind" fn editable_panel_perform_key_equivalent(
+    this: &AnyObject,
+    _sel: Sel,
+    event: *mut AnyObject,
+) -> objc2::runtime::Bool {
+    unsafe {
+        if dispatch_edit_key_equivalent(this, event) {
+            return objc2::runtime::Bool::YES;
+        }
+        msg_send![super(this, class!(NSPanel)), performKeyEquivalent: event]
+    }
+}
+
+fn editable_panel_class() -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        let name = c"MemexEditablePanel";
+        if let Some(existing) = AnyClass::get(name) {
+            return existing;
+        }
+        let mut builder = ClassBuilder::new(name, class!(NSPanel))
+            .expect("register MemexEditablePanel subclass");
+        unsafe {
+            builder.add_method(
+                sel!(performKeyEquivalent:),
+                editable_panel_perform_key_equivalent as extern "C-unwind" fn(_, _, _) -> _,
+            );
+        }
+        builder.register()
+    })
+}
+
 unsafe fn make_panel(
     url: &str,
     title: &str,
@@ -99,7 +131,7 @@ unsafe fn make_panel(
                 h: bounds.h,
             },
         };
-        let panel: *mut AnyObject = msg_send![class!(NSPanel), alloc];
+        let panel: *mut AnyObject = msg_send![editable_panel_class(), alloc];
         let panel: *mut AnyObject = msg_send![panel,
             initWithContentRect: frame,
             styleMask: QUICK_PANEL_STYLE,

@@ -37,6 +37,44 @@ pub const QUICK_PANEL_STYLE: usize = 1 | 2 | 8 | (1 << 4) | NS_WINDOW_STYLE_FULL
 /// AppKit `NSWindowTitleHidden` enum value (`1`).
 pub const NS_WINDOW_TITLE_HIDDEN: isize = 1;
 
+/// AppKit `NSEventModifierFlagShift` (`1 << 17`).
+pub const NS_EVENT_MODIFIER_SHIFT: usize = 1 << 17;
+/// AppKit `NSEventModifierFlagControl` (`1 << 18`).
+pub const NS_EVENT_MODIFIER_CONTROL: usize = 1 << 18;
+/// AppKit `NSEventModifierFlagOption` (`1 << 19`).
+pub const NS_EVENT_MODIFIER_OPTION: usize = 1 << 19;
+/// AppKit `NSEventModifierFlagCommand` (`1 << 20`).
+pub const NS_EVENT_MODIFIER_COMMAND: usize = 1 << 20;
+/// Device-independent modifier flags mask (`Shift | Control | Option | Command`).
+pub const NS_EVENT_MODIFIER_MASK: usize = NS_EVENT_MODIFIER_SHIFT
+    | NS_EVENT_MODIFIER_CONTROL
+    | NS_EVENT_MODIFIER_OPTION
+    | NS_EVENT_MODIFIER_COMMAND;
+
+/// Map standard macOS Command editing shortcuts (`Cmd+A/C/V/X/Z`, `Cmd+Shift+Z`)
+/// to their AppKit responder-chain selector names so floating Accessory-mode
+/// `NSPanel`s and `NSWindow`s always forward them to the key `WKWebView`.
+pub fn edit_selector_for_key_equivalent(chars: &str, modifier_flags: usize) -> Option<&'static str> {
+    let mods = modifier_flags & NS_EVENT_MODIFIER_MASK;
+    if mods == NS_EVENT_MODIFIER_COMMAND {
+        match chars.to_ascii_lowercase().as_str() {
+            "a" => Some("selectAll:"),
+            "c" => Some("copy:"),
+            "v" => Some("paste:"),
+            "x" => Some("cut:"),
+            "z" => Some("undo:"),
+            _ => None,
+        }
+    } else if mods == (NS_EVENT_MODIFIER_COMMAND | NS_EVENT_MODIFIER_SHIFT) {
+        match chars.to_ascii_lowercase().as_str() {
+            "z" => Some("redo:"),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 /// Memex dark-plum canvas ground (`--bg: #170712` in `host/web/src/app/styles/theme.css`).
 pub const DARK_GROUND: (f64, f64, f64) = (23.0 / 255.0, 7.0 / 255.0, 18.0 / 255.0);
 /// Memex light canvas ground (`--bg: #e3e5ea` in `host/web/src/app/styles/theme.css`).
@@ -535,10 +573,102 @@ mod mac {
         static AGENT_DELEGATE: RefCell<Option<*mut AnyObject>> = const { RefCell::new(None) };
     }
 
+    pub(super) unsafe fn dispatch_edit_key_equivalent(
+        window: &AnyObject,
+        event: *mut AnyObject,
+    ) -> bool {
+        if event.is_null() {
+            return false;
+        }
+        unsafe {
+            // NSEventTypeKeyDown = 10
+            let ev_type: usize = msg_send![event, type];
+            if ev_type != 10 {
+                return false;
+            }
+            let flags: usize = msg_send![event, modifierFlags];
+            let chars_ns: *mut AnyObject = msg_send![event, charactersIgnoringModifiers];
+            if chars_ns.is_null() {
+                return false;
+            }
+            let bytes: *const std::ffi::c_char = msg_send![chars_ns, UTF8String];
+            if bytes.is_null() {
+                return false;
+            }
+            let chars = std::ffi::CStr::from_ptr(bytes).to_string_lossy();
+            let Some(sel_name) = crate::edit_selector_for_key_equivalent(&chars, flags) else {
+                return false;
+            };
+            let action = match sel_name {
+                "selectAll:" => sel!(selectAll:),
+                "copy:" => sel!(copy:),
+                "paste:" => sel!(paste:),
+                "cut:" => sel!(cut:),
+                "undo:" => sel!(undo:),
+                "redo:" => sel!(redo:),
+                _ => return false,
+            };
+            let application = app();
+            let handled: bool = msg_send![
+                application,
+                sendAction: action,
+                to: std::ptr::null_mut::<AnyObject>(),
+                from: window
+            ];
+            if handled {
+                return true;
+            }
+            let responder: *mut AnyObject = msg_send![window, firstResponder];
+            if !responder.is_null() && responds(responder, action) {
+                let direct: bool = msg_send![
+                    application,
+                    sendAction: action,
+                    to: responder,
+                    from: window
+                ];
+                return direct;
+            }
+            false
+        }
+    }
+
+    extern "C-unwind" fn editable_window_perform_key_equivalent(
+        this: &AnyObject,
+        _sel: Sel,
+        event: *mut AnyObject,
+    ) -> objc2::runtime::Bool {
+        unsafe {
+            if dispatch_edit_key_equivalent(this, event) {
+                return objc2::runtime::Bool::YES;
+            }
+            msg_send![super(this, class!(NSWindow)), performKeyEquivalent: event]
+        }
+    }
+
+    fn editable_window_class() -> &'static AnyClass {
+        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            let name = c"MemexEditableWindow";
+            if let Some(existing) = AnyClass::get(name) {
+                return existing;
+            }
+            let mut builder = ClassBuilder::new(name, class!(NSWindow))
+                .expect("register MemexEditableWindow subclass");
+            unsafe {
+                builder.add_method(
+                    sel!(performKeyEquivalent:),
+                    editable_window_perform_key_equivalent as extern "C-unwind" fn(_, _, _) -> _,
+                );
+            }
+            builder.register()
+        })
+    }
+
     /// Boot the unified thin `Memex.app` LaunchAgent in Accessory mode:
     /// attaches to `~/.memex/agents.sock`, registers `Option+Space` (Memex Quick)
-    /// and `Option+N` (Floating Daily Note) global hotkeys, and keeps the process
-    /// alive when windows close.
+    /// and `Option+N` (Floating Daily Note) global hotkeys, installs the Cocoa
+    /// Edit menu so `Cmd+A/C/V/X/Z` work in floating panels before any main
+    /// window opens, and keeps the process alive when windows close.
     pub fn start_agent(url: &str) {
         AGENT_MODE.store(true, Ordering::Release);
         let _ = AGENT_URL.set(url.to_string());
@@ -548,6 +678,7 @@ mod mac {
             let _: bool = msg_send![application, setActivationPolicy: ACCESSORY];
             let delegate: *mut AnyObject = msg_send![delegate_class(), new];
             let _: () = msg_send![application, setDelegate: delegate];
+            install_menu(delegate);
             AGENT_DELEGATE.with(|slot| *slot.borrow_mut() = Some(delegate));
         }
         let attach = bridge::ensure_agents_attached();
@@ -592,7 +723,7 @@ mod mac {
     unsafe fn make(url: &str, title: &str, ground: (f64, f64, f64)) -> Result<Memex, String> {
         unsafe {
             let frame = Rect { origin: Point { x: 0.0, y: 0.0 }, size: DEFAULT };
-            let window: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+            let window: *mut AnyObject = msg_send![editable_window_class(), alloc];
             let window: *mut AnyObject = msg_send![window,
                 initWithContentRect: frame,
                 styleMask: STYLE,
@@ -909,5 +1040,26 @@ mod tests {
         assert!(script.contains("memexMacWindow"));
         assert!(script.contains("--memex-mac-titlebar-left"));
         assert!(script.contains("78px"));
+    }
+
+    #[test]
+    fn edit_key_equivalents_map_standard_cocoa_selectors() {
+        let cmd = NS_EVENT_MODIFIER_COMMAND;
+        let cmd_shift = NS_EVENT_MODIFIER_COMMAND | NS_EVENT_MODIFIER_SHIFT;
+        assert_eq!(edit_selector_for_key_equivalent("a", cmd), Some("selectAll:"));
+        assert_eq!(edit_selector_for_key_equivalent("A", cmd), Some("selectAll:"));
+        assert_eq!(edit_selector_for_key_equivalent("c", cmd), Some("copy:"));
+        assert_eq!(edit_selector_for_key_equivalent("v", cmd), Some("paste:"));
+        assert_eq!(edit_selector_for_key_equivalent("x", cmd), Some("cut:"));
+        assert_eq!(edit_selector_for_key_equivalent("z", cmd), Some("undo:"));
+        assert_eq!(edit_selector_for_key_equivalent("z", cmd_shift), Some("redo:"));
+        assert_eq!(edit_selector_for_key_equivalent("Z", cmd_shift), Some("redo:"));
+        // Non-edit or extra-modifier combos must pass through untouched.
+        assert_eq!(edit_selector_for_key_equivalent("a", 0), None);
+        assert_eq!(edit_selector_for_key_equivalent("a", NS_EVENT_MODIFIER_CONTROL), None);
+        assert_eq!(edit_selector_for_key_equivalent("a", cmd | NS_EVENT_MODIFIER_OPTION), None);
+        assert_eq!(edit_selector_for_key_equivalent("i", cmd_shift), None);
+        // Device-dependent lower bits (e.g. numeric pad / caps lock) are masked off cleanly.
+        assert_eq!(edit_selector_for_key_equivalent("a", cmd | 0x100), Some("selectAll:"));
     }
 }

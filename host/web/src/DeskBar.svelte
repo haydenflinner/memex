@@ -330,7 +330,7 @@
         <AnnoLayers from="desk" />
         <Plan9Desk from="desk" />
 
-        <!-- Clean Beam QR / Share button -->
+        <!-- Clean Share button (box with upward share arrow; QR lives inside the Share sheet) -->
         <button
             class="db-pill db-share-btn"
             data-testid="share-qr-btn"
@@ -338,11 +338,9 @@
             aria-label="Share"
             onclick={() => openShareSheet()}
         >
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-                <rect x="2.2" y="2.2" width="4.4" height="4.4" rx="0.8" />
-                <rect x="9.4" y="2.2" width="4.4" height="4.4" rx="0.8" />
-                <rect x="2.2" y="9.4" width="4.4" height="4.4" rx="0.8" />
-                <path d="M9.6 9.6 H11.4 V11.4 H9.6 Z M12.2 12.2 H13.8 V13.8 H12.2 Z M12.2 9.6 H13.8 M9.6 13.2 H11.2" />
+            <svg viewBox="0 0 16 16" aria-hidden="true" data-icon="share-arrow">
+                <path d="M8 10.5 V2.2 M4.8 5.2 L8 2 L11.2 5.2" />
+                <path d="M3.2 7.8 V13.2 A1 1 0 0 0 4.2 14.2 H11.8 A1 1 0 0 0 12.8 13.2 V7.8" />
             </svg>
             <span class="db-btn-label">Share</span>
         </button>
