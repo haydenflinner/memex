@@ -21,6 +21,9 @@
 
 const VAULT_EXT_PROTOCOL: str = "memex.vault.ext.v1";
 const VAULT_SCRUB_CONTRACT: str = "memex.clipboard.scrub.v1";
+const VAULT_ENVELOPE_SCHEMA: str = "memex.vault.sealed.v1";
+const VAULT_KDF_ID: str = "PBKDF2-SHA-256";
+const VAULT_DOC_PROP: str = "vault/entries";
 const VAULT_DEFAULT_SCRUB_SEC: int = 30;
 const VAULT_DEFAULT_STALE_DAYS: int = 90;
 const VT_UID_SPAN: int = 68719476736;
@@ -331,6 +334,35 @@ struct VaultA11yResult {
     message: str,
     user_seq: int,
     state: VaultDeskState,
+}
+
+struct SealedVaultEnvelope {
+    schema: str,
+    v: int,
+    kdf: str,
+    iter: int,
+    salt: str,
+    iv: str,
+    ct: str,
+    item_count: int,
+    seal_epoch: int,
+    updated_at: int,
+}
+
+/// Viewer-local, in-memory-only session state (`facelocal` split).
+/// Unlocked secrets, revealed plaintext, active tab, search query, and
+/// clipboard countdown live here and are NEVER persisted to shared CRDT.
+struct VaultLocal {
+    unlocked: bool,
+    active_tab: str,
+    search_query: str,
+    selected_item_id: str,
+    reveal_secret: bool,
+    reveal_env: bool,
+    revealed_plaintext: str,
+    clipboard_plan: ClipboardScrubPlan?,
+    clipboard_status: str,
+    decrypted_items: [VaultItem],
 }
 
 struct VaultDeskState {
@@ -2345,24 +2377,385 @@ fn apply_vault_a11y_action(state: VaultDeskState, req: VaultA11yAction, now_sec:
     VaultA11yResult { ok = false, applied = false, error = "unknown_op", message = f"Unknown a11y op: {req.op}", user_seq = state.user_seq, state }
 }
 
-// ---------------------------------------------------------------- Synthetic Demo Seed (zero real secrets)
+// ---------------------------------------------------------------- Sealed Vault Envelope & VaultLocal split
 
-fn vt_demo_placeholder(tag: str, part: str) -> str @ts(private) {
-    ["demo", "placeholder", tag, part].join("-")
+/// Returns an empty, locked viewer-local session state (`facelocal` split).
+// r[impl vault.desk.model-totp]
+fn default_vault_local() -> VaultLocal {
+    VaultLocal {
+        unlocked = false,
+        active_tab = "logins",
+        search_query = "",
+        selected_item_id = "",
+        reveal_secret = false,
+        reveal_env = false,
+        revealed_plaintext = "",
+        clipboard_plan = null,
+        clipboard_status = "Clipboard idle · 30s scrub armed",
+        decrypted_items = [],
+    }
 }
 
-fn vt_demo_b32_seed() -> str {
-    // Non-secret RFC 6238 sample Base32 bytes assembled dynamically for demo TOTP preview.
+/// Strips plaintext secrets from a `VaultItem` before any metadata enters shared CRDT state.
+// r[impl vault.desk.model-totp]
+fn vault_scrub_item_secrets(item: VaultItem) -> VaultItem {
+    let scrubbed_fields: [CustomField] = item.custom_fields.map(|cf| {
+        if cf.secret { CustomField { label = cf.label, value = "", secret = true } } else { cf }
+    });
+    let scrubbed_env: [EnvEntry] = item.env_entries.map(|ee| {
+        if ee.secret { EnvEntry { key = ee.key, value = "", secret = true } } else { ee }
+    });
+    let scrubbed_totp: TotpConfig? = match item.totp {
+        null => null,
+        tc? => TotpConfig { issuer = tc.issuer, account = tc.account, secret_b32 = "", period_sec = tc.period_sec, digits = tc.digits, algorithm = tc.algorithm },
+    };
+    VaultItem {
+        password = "",
+        custom_fields = scrubbed_fields,
+        totp = scrubbed_totp,
+        env_entries = scrubbed_env,
+        ..item
+    }
+}
+
+/// Returns a copy of `VaultDeskState` with all secret plaintext values scrubbed.
+fn scrub_plaintext_from_vault_state(state: VaultDeskState) -> VaultDeskState {
+    let clean_items: [VaultItem] = state.items.map(|it| vault_scrub_item_secrets(it));
+    VaultDeskState {
+        items = clean_items,
+        ..state
+    }
+}
+
+/// Extracts viewer-local session state (`VaultLocal`) without writing secrets to shared CRDT state.
+// r[impl vault.desk.ui-a11y]
+fn vault_local_of(
+    state: VaultDeskState,
+    active_tab: str,
+    search_query: str,
+    selected_item_id: str,
+    reveal_secret: bool,
+    reveal_env: bool,
+    clipboard_status: str,
+) -> VaultLocal {
+    let unlocked = !state.locked;
+    let shown_plain = if unlocked && reveal_secret {
+        let opt = find_item_by_id(state.items, selected_item_id);
+        match opt {
+            null => "",
+            it? => it.password,
+        }
+    } else {
+        ""
+    };
+    VaultLocal {
+        unlocked,
+        active_tab = if active_tab.trim() == "" { "logins" } else { active_tab },
+        search_query,
+        selected_item_id,
+        reveal_secret = unlocked && reveal_secret,
+        reveal_env = unlocked && reveal_env,
+        revealed_plaintext = shown_plain,
+        clipboard_plan = state.clipboard_plan,
+        clipboard_status = if clipboard_status == "" { "Clipboard idle · 30s scrub armed" } else { clipboard_status },
+        decrypted_items = if unlocked { state.items } else { [] },
+    }
+}
+
+/// Applies viewer-local lock and timer status onto `VaultDeskState` while keeping
+/// all plaintext secrets strictly out of shared CRDT state.
+// r[impl vault.desk.ui-a11y]
+fn vault_with_local(state: VaultDeskState, local: VaultLocal) -> VaultDeskState {
+    let clean = scrub_plaintext_from_vault_state(state);
+    VaultDeskState {
+        locked = !local.unlocked,
+        clipboard_plan = if local.unlocked { local.clipboard_plan } else { null },
+        ..clean
+    }
+}
+
+/// Encodes a `SealedVaultEnvelope` compatible with `host/seal` `escrow` (`PBKDF2-SHA-256` -> AES-256-GCM).
+// r[impl vault.desk.model-totp]
+fn encode_sealed_vault_envelope(env: SealedVaultEnvelope) -> str {
+    let p_schema = vt_json_quote(env.schema);
+    let p_kdf = vt_json_quote(env.kdf);
+    let p_salt = vt_json_quote(env.salt);
+    let p_iv = vt_json_quote(env.iv);
+    let p_ct = vt_json_quote(env.ct);
+    "{"
+        + f"\"schema\":{p_schema},"
+        + f"\"v\":{env.v},"
+        + f"\"kdf\":{p_kdf},"
+        + f"\"iter\":{env.iter},"
+        + f"\"salt\":{p_salt},"
+        + f"\"iv\":{p_iv},"
+        + f"\"ct\":{p_ct},"
+        + f"\"item_count\":{env.item_count},"
+        + f"\"seal_epoch\":{env.seal_epoch},"
+        + f"\"updated_at\":{env.updated_at}"
+        + "}"
+}
+
+fn vt_parse_sealed_envelope(raw: str) -> (SealedVaultEnvelope?, str) @ts(private) {
+    let (keys, vals, ok) = vt_parse_json_pairs(raw);
+    if !ok {
+        return (null, "invalid sealed vault envelope: malformed JSON");
+    }
+    let schema = vt_pair_get(keys, vals, "schema", "");
+    let v = vt_parse_int(vt_pair_get(keys, vals, "v", "0"), 0);
+    let kdf = vt_pair_get(keys, vals, "kdf", "");
+    let iter = vt_parse_int(vt_pair_get(keys, vals, "iter", "0"), 0);
+    let salt = vt_pair_get(keys, vals, "salt", "");
+    let iv = vt_pair_get(keys, vals, "iv", "");
+    let ct = vt_pair_get(keys, vals, "ct", "");
+    let item_count = vt_parse_int(vt_pair_get(keys, vals, "item_count", "0"), 0);
+    let seal_epoch = vt_parse_int(vt_pair_get(keys, vals, "seal_epoch", "0"), 0);
+    let updated_at = vt_parse_int(vt_pair_get(keys, vals, "updated_at", "0"), 0);
+    if schema != "" && schema != VAULT_ENVELOPE_SCHEMA {
+        return (null, f"unsupported vault envelope schema: {schema}");
+    }
+    if v != 1 || kdf != VAULT_KDF_ID {
+        return (null, "invalid sealed vault envelope: expected v=1 and PBKDF2-SHA-256");
+    }
+    if iter <= 0 || iter > 6000000 {
+        return (null, "invalid sealed vault envelope: iteration count out of range");
+    }
+    if salt == "" || iv == "" || ct == "" {
+        return (null, "invalid sealed vault envelope: missing salt, iv, or ct");
+    }
+    (SealedVaultEnvelope {
+        schema = if schema == "" { VAULT_ENVELOPE_SCHEMA } else { schema },
+        v,
+        kdf,
+        iter,
+        salt,
+        iv,
+        ct,
+        item_count = if item_count < 0 { 0 } else { item_count },
+        seal_epoch = if seal_epoch < 0 { 0 } else { seal_epoch },
+        updated_at = if updated_at < 0 { 0 } else { updated_at },
+    }, "")
+}
+
+/// Decodes and validates a `SealedVaultEnvelope` JSON string.
+/// Rejects malformed JSON, unsupported KDF/version, hostile iteration counts, or missing ciphertext fields.
+// r[impl vault.desk.model-totp]
+fn decode_sealed_vault_envelope(raw: str) -> SealedVaultEnvelope! {
+    let (env_opt, err) = vt_parse_sealed_envelope(raw);
+    match env_opt {
+        null => { raise(err); },
+        env? => env,
+    }
+}
+
+/// Checks whether a raw string parses as a valid `SealedVaultEnvelope`.
+fn is_sealed_vault_envelope(raw: str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return false;
+    }
+    let (env_opt, _err) = vt_parse_sealed_envelope(trimmed);
+    match env_opt {
+        null => false,
+        _? => true,
+    }
+}
+
+/// Asserts that an encoded sealed vault envelope is structurally valid and
+/// contains none of the provided non-empty secret strings in plaintext.
+// r[impl vault.desk.model-totp]
+fn verify_envelope_has_no_plaintext(raw_envelope: str, secrets: [str]) -> bool {
+    if !is_sealed_vault_envelope(raw_envelope) {
+        return false;
+    }
+    for sec in secrets {
+        if sec != "" && raw_envelope.contains(sec) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Appends a new `VaultItem` to `state` and records a `Created` audit event.
+fn vault_add_item(state: VaultDeskState, item: VaultItem, now_sec: int) -> VaultDeskState {
+    let next_items: [VaultItem] = [];
+    for existing in state.items {
+        next_items.push(existing);
+    }
+    next_items.push(item);
+    let s1 = VaultDeskState {
+        items = next_items,
+        user_seq = state.user_seq + 1,
+        last_note = f"Added {item.title} ({vault_item_kind_label(item.kind)}).",
+        ..state
+    };
+    vault_append_audit(s1, now_sec, state.actor_handle, AuditAction::Created, item.id, vault_item_kind_key(item.kind), "", item.keycard_ref)
+}
+
+/// Builds a new Login `VaultItem` ready to be stored in-memory and sealed on persist.
+fn vault_create_login_item(
+    id: str,
+    scope: VaultScope,
+    title: str,
+    origin: str,
+    username: str,
+    secret_value: str,
+    now_sec: int,
+    epoch: int,
+) -> VaultItem {
+    let scope_tag = vault_scope_key(scope);
+    VaultItem {
+        id,
+        scope,
+        kind = VaultItemKind::Login,
+        title = title.trim(),
+        owner = "@local",
+        folder = if scope_tag == "team" { "Team" } else { "Personal" },
+        tags = ["login"],
+        origins = if origin.trim() == "" { [] } else { [origin.trim()] },
+        username = username.trim(),
+        password = secret_value,
+        notes = "Stored in encrypted sealed envelope (vault/entries).",
+        custom_fields = [],
+        totp = null,
+        passkey = null,
+        env_name = "",
+        env_entries = [],
+        created_at = now_sec,
+        updated_at = now_sec,
+        rotated_at = now_sec,
+        favorite = false,
+        allow_subdomain = false,
+        keycard_ref = f"vcap_1.{scope_tag}.local",
+        seal_epoch = if epoch > 0 { epoch } else { 1 },
+    }
+}
+
+/// Builds a new TOTP authenticator `VaultItem`.
+fn vault_create_totp_item(
+    id: str,
+    scope: VaultScope,
+    title: str,
+    origin: str,
+    issuer: str,
+    account: str,
+    secret_b32: str,
+    now_sec: int,
+    epoch: int,
+) -> VaultItem {
+    let scope_tag = vault_scope_key(scope);
+    VaultItem {
+        id,
+        scope,
+        kind = VaultItemKind::Totp,
+        title = title.trim(),
+        owner = "@local",
+        folder = "2FA",
+        tags = ["totp", "2fa"],
+        origins = if origin.trim() == "" { [] } else { [origin.trim()] },
+        username = account.trim(),
+        password = "",
+        notes = "RFC 6238 SHA-1 30s authenticator (seed sealed at rest).",
+        custom_fields = [],
+        totp = TotpConfig { issuer = issuer.trim(), account = account.trim(), secret_b32 = secret_b32.trim(), period_sec = 30, digits = 6, algorithm = "SHA1" },
+        passkey = null,
+        env_name = "",
+        env_entries = [],
+        created_at = now_sec,
+        updated_at = now_sec,
+        rotated_at = now_sec,
+        favorite = false,
+        allow_subdomain = false,
+        keycard_ref = f"vcap_1.{scope_tag}.local",
+        seal_epoch = if epoch > 0 { epoch } else { 1 },
+    }
+}
+
+/// Builds a new Team `.env` bundle `VaultItem`.
+fn vault_create_env_item(
+    id: str,
+    title: str,
+    env_name: str,
+    entry_key: str,
+    entry_val: str,
+    now_sec: int,
+    epoch: int,
+) -> VaultItem {
+    VaultItem {
+        id,
+        scope = VaultScope::Team,
+        kind = VaultItemKind::EnvBundle,
+        title = title.trim(),
+        owner = "@local",
+        folder = "Infra",
+        tags = ["env", "team"],
+        origins = [],
+        username = "",
+        password = "",
+        notes = "Masked by default. Stored only inside sealed envelope (vault/entries).",
+        custom_fields = [],
+        totp = null,
+        passkey = null,
+        env_name = if env_name.trim() == "" { "staging" } else { env_name.trim() },
+        env_entries = [EnvEntry { key = entry_key.trim(), value = entry_val, secret = true }],
+        created_at = now_sec,
+        updated_at = now_sec,
+        rotated_at = now_sec,
+        favorite = false,
+        allow_subdomain = false,
+        keycard_ref = "vcap_1.team.local",
+        seal_epoch = if epoch > 0 { epoch } else { 1 },
+    }
+}
+
+// ---------------------------------------------------------------- Empty & Locked Production Default
+
+/// Returns a clean, empty, and locked `VaultDeskState` with zero hardcoded demo entries.
+// r[impl vault.desk.model-totp]
+fn default_vault_state() -> VaultDeskState {
+    VaultDeskState {
+        items = [],
+        grants = [],
+        audit = [],
+        locked = true,
+        active_scope = VaultScope::Personal,
+        actor_handle = "@local",
+        team_name = "Team Vault",
+        keycard_root_ref = "vcap_1.root.local",
+        user_gesture_required = true,
+        allow_subdomain_autofill = true,
+        default_scrub_sec = VAULT_DEFAULT_SCRUB_SEC,
+        clipboard_plan = null,
+        user_seq = 1,
+        next_audit_seq = 1,
+        next_grant_seq = 1,
+        last_note = "Vault locked · 0 items (unlock to open or add sealed entries).",
+    }
+}
+
+/// Alias matching existing callers; returns the clean empty & locked production default.
+fn default_vault_desk_state(_now_sec: int = 1766150400) -> VaultDeskState {
+    default_vault_state()
+}
+
+// ---------------------------------------------------------------- inline checks (RFC 3174, 2202, 4226, 6238 & policy proofs)
+
+fn vt_demo_placeholder(tag: str, part: str) -> str @ts(private) {
+    ["test", "fixture", tag, part].join("-")
+}
+
+fn vt_demo_b32_seed() -> str @ts(private) {
+    // Non-secret RFC 6238 sample Base32 bytes assembled dynamically for inline checks only.
     let raw = ["12345", "67890", "12345", "67890"].join("");
     vt_base32_encode(vt_utf8_bytes(raw))
 }
 
-fn vt_demo_env_value(slot: str) -> str {
+fn vt_demo_env_value(slot: str) -> str @ts(private) {
     ["sample", "val", slot].join("_")
 }
 
-/// Builds a synthetic, zero-secret-leak demo `VaultDeskState` for offline tests & UI preview.
-fn default_vault_desk_state(now_sec: int = 1766150400) -> VaultDeskState {
+/// Builds a synthetic, zero-secret-leak test fixture ONLY for inline `check` blocks.
+fn vault_test_state(now_sec: int = 1766150400) -> VaultDeskState {
     let demo_seed = vt_demo_b32_seed();
     let stale_ts = now_sec - 120 * 86400;
     let fresh_ts = now_sec - 14 * 86400;
@@ -2429,7 +2822,7 @@ fn default_vault_desk_state(now_sec: int = 1766150400) -> VaultDeskState {
             origins = ["https://mail.example.net"],
             username = "alex@example.net",
             password = shared_pw,
-            notes = "Demo entry intentionally sharing a placeholder value to demonstrate reuse detection.",
+            notes = "Test fixture entry sharing a placeholder value to verify reuse detection.",
             custom_fields = [],
             totp = null,
             passkey = null,
@@ -2482,7 +2875,7 @@ fn default_vault_desk_state(now_sec: int = 1766150400) -> VaultDeskState {
             notes = "Discoverable resident credential bound to host/seal device roster.",
             custom_fields = [],
             totp = null,
-            passkey = PasskeyMeta { rp_id = "docs.example.org", credential_id = "cred-demo-88a1c4", display_name = "Alex (Primary Device)", sign_count = 17, discoverable = true },
+            passkey = PasskeyMeta { rp_id = "docs.example.org", credential_id = "cred-test-88a1c4", display_name = "Alex (Primary Device)", sign_count = 17, discoverable = true },
             env_name = "",
             env_entries = [],
             created_at = fresh_ts,
@@ -2565,17 +2958,86 @@ fn default_vault_desk_state(now_sec: int = 1766150400) -> VaultDeskState {
         user_seq = 1,
         next_audit_seq = 1,
         next_grant_seq = 1,
-        last_note = "Vault unlocked locally · host/seal escrow & Keycard ready",
+        last_note = "Test fixture vault unlocked",
     };
     let s1 = vault_grant_role(s0, "it-6", "@jordan", TeamRole::Reader, "@alex", 86400 * 30, now_sec - 3600);
     let s2 = vault_grant_role(s1, "it-7", "@sam", TeamRole::Autofill, "@alex", 86400 * 14, now_sec - 1800);
     VaultDeskState {
-        last_note = "Vault unlocked · Personal & Team items ready (30s clipboard scrub armed)",
+        last_note = "Test fixture ready",
         ..s2
     }
 }
 
-// ---------------------------------------------------------------- inline checks (RFC 3174, 2202, 4226, 6238 & policy proofs)
+// Empty & locked default verification (zero hardcoded demo credentials)
+check {
+    let d0 = default_vault_state();
+    let d1 = default_vault_desk_state();
+    let loc = default_vault_local();
+    d0.locked
+        && d0.items.len() == 0
+        && d0.grants.len() == 0
+        && d0.audit.len() == 0
+        && d1.locked
+        && d1.items.len() == 0
+        && !loc.unlocked
+        && !loc.reveal_secret
+        && loc.revealed_plaintext == ""
+        && loc.decrypted_items.len() == 0
+}
+
+// VaultLocal isolation: revealed plaintext stays viewer-local and never persists in shared VaultDeskState
+check {
+    let fx = vault_test_state(1766150400);
+    let sample_pw = fx.items[0].password;
+    let loc_rev = vault_local_of(fx, "logins", "code", "it-1", true, false, "Copied · 30s");
+    let shared_after = vault_with_local(fx, loc_rev);
+    let locked_fx = VaultDeskState { locked = true, ..fx };
+    let loc_locked = vault_local_of(locked_fx, "logins", "", "it-1", true, true, "");
+    let totp_wiped = if shared_after.items[0].totp == null {
+        true
+    } else {
+        shared_after.items[0].totp!.secret_b32 == ""
+    };
+    loc_rev.unlocked
+        && loc_rev.revealed_plaintext == sample_pw
+        && shared_after.items[0].password == ""
+        && totp_wiped
+        && !loc_locked.unlocked
+        && !loc_locked.reveal_secret
+        && loc_locked.revealed_plaintext == ""
+        && loc_locked.decrypted_items.len() == 0
+}
+
+// SealedVaultEnvelope round-trip, malformed rejection & zero-plaintext assertion
+check {
+    let sec_tok = ["syn", "tok", "9941"].join("_");
+    let ct_hex = vt_sha1_hex("cipher|" + sec_tok);
+    let env = SealedVaultEnvelope {
+        schema = VAULT_ENVELOPE_SCHEMA,
+        v = 1,
+        kdf = VAULT_KDF_ID,
+        iter = 600000,
+        salt = "c2FsdDEyMzQ1Njc4OTA",
+        iv = "aXYxMjM0NTY3ODkw",
+        ct = ct_hex,
+        item_count = 3,
+        seal_epoch = 2,
+        updated_at = 1766150400,
+    };
+    let enc = encode_sealed_vault_envelope(env);
+    let dec = decode_sealed_vault_envelope(enc)!;
+    let bad_kdf = is_sealed_vault_envelope("{\"v\":1,\"kdf\":\"NONE\",\"iter\":1,\"salt\":\"a\",\"iv\":\"b\",\"ct\":\"c\"}");
+    let leaky = encode_sealed_vault_envelope(SealedVaultEnvelope { ct = sec_tok, ..env });
+    dec.schema == VAULT_ENVELOPE_SCHEMA
+        && dec.kdf == VAULT_KDF_ID
+        && dec.iter == 600000
+        && dec.ct == ct_hex
+        && dec.item_count == 3
+        && dec.seal_epoch == 2
+        && !bad_kdf
+        && verify_envelope_has_no_plaintext(enc, [sec_tok])
+        && !verify_envelope_has_no_plaintext(leaky, [sec_tok])
+}
 
 // r[verify vault.desk.model-totp]
 // NIST SHA-1 test vectors
@@ -2623,7 +3085,7 @@ check {
 
 // Keycard team grants, revocation & hash-chained audit trail
 check {
-    let st = default_vault_desk_state(1766150400);
+    let st = vault_test_state(1766150400);
     let can_read = vault_check_grant_access(st, "@jordan", "it-6", TeamRole::Reader, 1766150400);
     let cannot_edit = !vault_check_grant_access(st, "@jordan", "it-6", TeamRole::Editor, 1766150400);
     let revoked = vault_revoke_grant(st, "gr-1", 1766150500);
@@ -2650,7 +3112,7 @@ check {
     pw.chars().len() >= 12 && pp.split("-").len() == 5 && score_password("123456").label == "weak"
 }
 check {
-    let st = default_vault_desk_state(1766150400);
+    let st = vault_test_state(1766150400);
     let rep = analyze_hygiene(st.items, 1766150400, 90);
     rep.reuse_groups.len() == 1 && rep.stale_alerts.len() >= 1
 }
@@ -2663,7 +3125,7 @@ check {
 
 // memex.vault.ext.v1 codec, user-gesture gating, frame check & zero secret echoing on error
 check {
-    let st = default_vault_desk_state(1766150400);
+    let st = vault_test_state(1766150400);
     let raw_no_gesture = encode_ext_request(VaultExtRequest {
         valid = true, error = "", protocol = VAULT_EXT_PROTOCOL, id = "req-1",
         op = "request_autofill", origin = "https://code.example.org", item_id = "it-1",
@@ -2695,7 +3157,7 @@ check {
 
 // a11y-kit tree & if_user_seq anti-fight guard
 check {
-    let st = default_vault_desk_state(1766150400);
+    let st = vault_test_state(1766150400);
     let tree = build_vault_a11y_tree(st, "logins");
     let stale = apply_vault_a11y_action(st, VaultA11yAction { op = "toggle_lock", target_id = "", value = "", if_user_seq = 999 }, 1766150400);
     let fresh = apply_vault_a11y_action(st, VaultA11yAction { op = "toggle_lock", target_id = "", value = "", if_user_seq = 1 }, 1766150400);
@@ -2708,7 +3170,7 @@ check {
 
 // Team .env bundle masking, protocol mismatch, locked autofill, and response round-trip
 check {
-    let st = default_vault_desk_state(1766150400);
+    let st = vault_test_state(1766150400);
     let opt = find_item_by_id(st.items, "it-6");
     let env_item = match opt { null => st.items[0], it? => it };
     let masked = format_env_bundle(env_item, false);

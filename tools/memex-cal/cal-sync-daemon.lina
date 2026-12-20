@@ -1,0 +1,779 @@
+// cal-sync-daemon.lina — Pure-Lina CalDAV sync, cron/alarm scheduler tick, and
+// Keycard-gated buddy-ping / native notification dispatch daemon for Item 330.
+//
+// Zero external dependencies. Speaks:
+// - `PUT` (with `If-Match` ETag guard) over `std::http::request_bytes`
+// - `PROPFIND` and `REPORT calendar-query` over loopback/HTTP (`curl` fallback
+//   matching `tools/memex-job/memex-job.lina` because `std::http::request_bytes`
+//   currently rejects WebDAV extension method verbs)
+// - TCP reachability preflight via `std::net::tcp_reachable`
+//
+// Optional Google Calendar OAuth remains deferred to backlog Item 338.
+//
+// Run self-checks:
+//   tools/lina check tools/memex-cal/cal-sync-daemon.lina
+//   tools/lina run tools/memex-cal/cal-sync-daemon.lina
+//
+// Run one live sync + tick pass against a CalDAV endpoint:
+//   tools/lina run tools/memex-cal/cal-sync-daemon.lina -- --endpoint http://127.0.0.1:8080/cal/ --state cal-state.json --once
+
+// r[impl cal.ics-caldav]
+// r[impl cal.cron]
+// r[impl cal.buddy-alarm]
+
+use "../../host/web/memex/cal-kit";
+use std::bytes;
+use std::fs;
+use std::http;
+use std::net;
+use std::process;
+use std::sys;
+use std::time;
+
+struct CalHttpResponse {
+    ok: bool,
+    status: int,
+    etag: str,
+    body: str,
+    error: str,
+}
+
+struct CalDispatchEnvelope {
+    envelope_id: str,
+    kind: str,              // "local_notify", "buddy_ping", "cron_trigger"
+    target: str,            // "local", buddy_id, or "<target_kind>:<target_ref>"
+    title: str,
+    body: str,
+    fire_key: str,
+    occurred_at_utc: int,
+    keycard_permit_id: str,
+    status: str,            // "dispatched", "denied", "deduped"
+}
+
+struct CalTickResult {
+    state: CalDeskState,
+    envelopes: [CalDispatchEnvelope],
+    dispatched: int,
+    denied: int,
+    deduped: int,
+    cron_fired: int,
+}
+
+struct CalSyncResult {
+    ok: bool,
+    status: str,            // "LIVE" or "DISCONNECTED"
+    detail: str,
+    state: CalDeskState,
+    reconcile: CalDavReconcileResult,
+    pushed_uids: [str],
+    push_conflicts: [CalDavConflict],
+}
+
+struct CalEndpointAddr {
+    scheme: str,
+    host: str,
+    port: int,
+    path: str,
+}
+
+// ---------------------------------------------------------------- URL & HTTP wire helpers
+
+fn cd_parse_endpoint(url: str) -> CalEndpointAddr {
+    let t = url.trim();
+    let scheme = "http";
+    let rest = t;
+    if t.starts_with("https://") {
+        scheme = "https";
+        rest = cal_drop_chars(t, 8);
+    } else if t.starts_with("http://") {
+        scheme = "http";
+        rest = cal_drop_chars(t, 7);
+    }
+    let slash = cal_index_of(rest, "/");
+    let authority = if slash >= 0 { cal_take_chars(rest, slash) } else { rest };
+    let path = if slash >= 0 { cal_drop_chars(rest, slash) } else { "/" };
+    let colon = cal_index_of(authority, ":");
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if colon >= 0 {
+        let host = cal_take_chars(authority, colon);
+        let port_opt = cal_parse_int(cal_drop_chars(authority, colon + 1));
+        let port: int = port_opt ?? default_port;
+        return CalEndpointAddr { scheme, host, port, path };
+    }
+    CalEndpointAddr { scheme, host = authority, port = default_port, path }
+}
+
+fn cd_join_event_url(base_url: str, uid: str) -> str {
+    let b = base_url.trim();
+    if b.ends_with("/") {
+        return b + uid + ".ics";
+    }
+    b + "/" + uid + ".ics"
+}
+
+fn cd_xml_unescape(s: str) -> str {
+    let a = cal_replace_all(s, "&lt;", "<");
+    let b = cal_replace_all(a, "&gt;", ">");
+    let c = cal_replace_all(b, "&quot;", "\"");
+    let d = cal_replace_all(c, "&apos;", "'");
+    cal_replace_all(d, "&amp;", "&")
+}
+
+fn cd_extract_xml_tag_body(xml: str, tag_names: [str]) -> str @scans {
+    let lower = xml.to_lower();
+    for tag in tag_names {
+        let open_tok = "<" + tag.to_lower() + ">";
+        let close_tok = "</" + tag.to_lower() + ">";
+        let s_idx = cal_index_of(lower, open_tok);
+        if s_idx >= 0 {
+            let start = s_idx + open_tok.chars().len();
+            let rest_lower = cal_drop_chars(lower, start);
+            let e_rel = cal_index_of(rest_lower, close_tok);
+            if e_rel >= 0 {
+                let raw_body = cal_char_range(xml.chars(), start, start + e_rel);
+                return cd_xml_unescape(raw_body).trim();
+            }
+        }
+    }
+    ""
+}
+
+fn cd_parse_http_status_line(line: str) -> int {
+    let parts = line.trim().split(" ");
+    if parts.len() >= 2 {
+        let code_opt = cal_parse_int(parts.get(1) ?? "");
+        let code: int = code_opt ?? 0;
+        return code;
+    }
+    0
+}
+
+fn cd_parse_etag_from_headers(raw_headers: str) -> str {
+    for line in cal_split_lines(raw_headers) {
+        let colon = cal_index_of(line, ":");
+        if colon > 0 {
+            let lc = line.chars();
+            let name = cal_char_range(lc, 0, colon).trim().to_lower();
+            if name == "etag" {
+                return cal_char_range(lc, colon + 1, lc.len()).trim();
+            }
+        }
+    }
+    ""
+}
+
+/// Formats a raw HTTP/1.1 CalDAV request frame (for diagnostics and wire tests).
+fn cal_format_http_request(req: CalDavRequest) -> str {
+    let ep = cd_parse_endpoint(req.url);
+    let body_len = req.body.chars().len();
+    let lines: [str] = [
+        req.method + " " + ep.path + " HTTP/1.1",
+        "Host: " + ep.host + ":" + f"{ep.port}",
+        "Content-Type: " + req.content_type,
+        "Depth: " + req.depth,
+    ];
+    if req.if_match.trim() != "" {
+        lines.push("If-Match: " + req.if_match.trim());
+    }
+    lines.push("Content-Length: " + f"{body_len}");
+    lines.push("Connection: close");
+    lines.push("");
+    lines.push(req.body);
+    lines.join("\r\n")
+}
+
+/// Parses a CalDAV 207 Multi-Status XML response into `CalDavRemoteItem` entries.
+fn cal_parse_multistatus_xml(xml: str) -> [CalDavRemoteItem] {
+    let items: [CalDavRemoteItem] = [];
+    let remaining = xml;
+    let guard = 0;
+    while guard < 500 {
+        let rem_lower = remaining.to_lower();
+        let start_d = cal_index_of(rem_lower, "<d:response");
+        let start_plain = cal_index_of(rem_lower, "<response");
+        let start_idx = if start_d >= 0 && (start_plain < 0 || start_d < start_plain) {
+            start_d
+        } else {
+            start_plain
+        };
+        if start_idx < 0 {
+            break;
+        }
+        let open_end = cal_index_of(cal_drop_chars(remaining, start_idx), ">");
+        if open_end < 0 {
+            break;
+        }
+        let body_start = start_idx + open_end + 1;
+        let after_open = cal_drop_chars(remaining, body_start);
+        let after_lower = after_open.to_lower();
+        let end_d = cal_index_of(after_lower, "</d:response>");
+        let end_plain = cal_index_of(after_lower, "</response>");
+        let end_rel = if end_d >= 0 && (end_plain < 0 || end_d < end_plain) {
+            end_d
+        } else {
+            end_plain
+        };
+        let end_tag_len = if end_d >= 0 && (end_plain < 0 || end_d < end_plain) { 13 } else { 11 };
+        if end_rel < 0 {
+            break;
+        }
+        let block = cal_take_chars(after_open, end_rel);
+        remaining = cal_drop_chars(after_open, end_rel + end_tag_len);
+
+        let href = cd_extract_xml_tag_body(block, ["d:href", "href"]);
+        let etag = cd_extract_xml_tag_body(block, ["d:getetag", "getetag"]);
+        let ics_body = cd_extract_xml_tag_body(block, ["c:calendar-data", "cal:calendar-data", "calendar-data"]);
+        let status_line = cd_extract_xml_tag_body(block, ["d:status", "status"]);
+        let code = if status_line != "" { cd_parse_http_status_line(status_line) } else { 200 };
+        let deleted = code == 404 || code == 410;
+        if href != "" || ics_body != "" {
+            items.push(CalDavRemoteItem {
+                href,
+                etag,
+                ics_body,
+                deleted,
+                http_status = if code == 0 { 200 } else { code },
+            });
+        }
+        guard = guard + 1;
+    }
+    items
+}
+
+// ---------------------------------------------------------------- Live transport (std::net + std::http + curl WebDAV verb fallback)
+
+fn cd_http_put_live(req: CalDavRequest, timeout_ms: int) -> CalHttpResponse {
+    let headers: [str] = ["Content-Type: " + req.content_type];
+    if req.if_match.trim() != "" {
+        headers.push("If-Match: " + req.if_match.trim());
+    }
+    let err = "";
+    let payload = bytes::from_utf8(req.body);
+    let res = http::request_bytes("PUT", req.url, payload, headers, timeout_ms) absolve |e| {
+        err = f"{e}";
+        http::HttpResponse { status = 0, headers = dict::new(), body = bytes::from_utf8("") }
+    };
+    if err != "" {
+        return CalHttpResponse { ok = false, status = 0, etag = "", body = "", error = err };
+    }
+    let etag = res.headers.get("etag") ?? "";
+    let body = bytes::to_utf8_lossy(res.body);
+    let ok = res.status >= 200 && res.status < 300;
+    CalHttpResponse { ok, status = res.status, etag, body, error = if ok { "" } else { f"HTTP {res.status}" } }
+}
+
+/// Sends `PROPFIND` or `REPORT` using curl (matching `tools/memex-job/memex-job.lina`
+/// since `std::http::request_bytes` currently rejects WebDAV extension verbs).
+fn cd_webdav_curl_live(req: CalDavRequest, timeout_ms: int) -> CalHttpResponse {
+    let secs = (timeout_ms ~/ 1000);
+    let max_t = if secs < 1 { 1 } else { secs };
+    let args: [str] = [
+        "--noproxy", "*",
+        "-sS",
+        "-i",
+        "--max-time", f"{max_t}",
+        "-X", req.method,
+        "-H", "Content-Type: " + req.content_type,
+        "-H", "Depth: " + req.depth,
+    ];
+    if req.if_match.trim() != "" {
+        args.push("-H");
+        args.push("If-Match: " + req.if_match.trim());
+    }
+    if req.body != "" {
+        args.push("--data-binary");
+        args.push(req.body);
+    }
+    args.push(req.url);
+    let err = "";
+    let raw = process::run("curl", args, null, null) absolve |e| {
+        err = f"{e}";
+        ""
+    };
+    if err != "" {
+        return CalHttpResponse { ok = false, status = 0, etag = "", body = "", error = err };
+    }
+    let sep = cal_index_of(raw, "\r\n\r\n");
+    let sep_len = 4;
+    if sep < 0 {
+        sep = cal_index_of(raw, "\n\n");
+        sep_len = 2;
+    }
+    let head = if sep >= 0 { cal_take_chars(raw, sep) } else { "" };
+    let body = if sep >= 0 { cal_drop_chars(raw, sep + sep_len) } else { raw };
+    let lines = cal_split_lines(head);
+    let status = if lines.len() > 0 { cd_parse_http_status_line(lines.get(0) ?? "") } else { 0 };
+    let etag = cd_parse_etag_from_headers(head);
+    let ok = status >= 200 && status < 300;
+    CalHttpResponse { ok, status, etag, body, error = if ok { "" } else { f"HTTP {status}" } }
+}
+
+fn cd_send_caldav(req: CalDavRequest, timeout_ms: int) -> CalHttpResponse {
+    if req.method == "PUT" {
+        return cd_http_put_live(req, timeout_ms);
+    }
+    cd_webdav_curl_live(req, timeout_ms)
+}
+
+// ---------------------------------------------------------------- Dispatch envelope JSON
+
+fn cal_dispatch_envelope_to_json(env: CalDispatchEnvelope) -> str {
+    let parts: [str] = [
+        "\"envelope_id\":" + cal_json_escape(env.envelope_id),
+        "\"kind\":" + cal_json_escape(env.kind),
+        "\"target\":" + cal_json_escape(env.target),
+        "\"title\":" + cal_json_escape(env.title),
+        "\"body\":" + cal_json_escape(env.body),
+        "\"fire_key\":" + cal_json_escape(env.fire_key),
+        "\"occurred_at_utc\":" + f"{env.occurred_at_utc}",
+        "\"keycard_permit_id\":" + cal_json_escape(env.keycard_permit_id),
+        "\"status\":" + cal_json_escape(env.status),
+    ];
+    "{" + parts.join(",") + "}"
+}
+
+// ---------------------------------------------------------------- Alarm & Cron scheduler tick
+
+fn cal_daemon_eval_tick(state: CalDeskState, now_utc: int, lookahead_sec: int) -> CalTickResult {
+    let tick_state = CalDeskState { now_utc_sec = now_utc, ..state };
+    let occs = cal_desk_window_occurrences(tick_state, 2);
+    let batch = plan_alarm_dispatches(
+        occs,
+        tick_state.permits,
+        tick_state.trusted_issuers,
+        tick_state.ledger,
+        now_utc,
+        lookahead_sec,
+    );
+
+    let envelopes: [CalDispatchEnvelope] = [];
+    let dispatched = 0;
+    let denied = 0;
+    let deduped = 0;
+
+    let buddy_permit_id = "";
+    let bp_opt = cal_find_permit(tick_state.permits, "buddy.warn");
+    match bp_opt {
+        null => {},
+        bp? => { buddy_permit_id = bp.permit_id; },
+    }
+    for pl in batch.plans {
+        let permit_id = if pl.channel == "buddy_ping" { buddy_permit_id } else { "" };
+        let st_label = if pl.deduped {
+            deduped = deduped + 1;
+            "deduped"
+        } else if pl.allowed {
+            dispatched = dispatched + 1;
+            "dispatched"
+        } else {
+            denied = denied + 1;
+            "denied"
+        };
+        envelopes.push(CalDispatchEnvelope {
+            envelope_id = "env-" + cal_node_id(pl.fire_key),
+            kind = pl.channel,
+            target = pl.target,
+            title = pl.title,
+            body = pl.body,
+            fire_key = pl.fire_key,
+            occurred_at_utc = now_utc,
+            keycard_permit_id = permit_id,
+            status = st_label,
+        });
+    }
+
+    // Evaluate enabled 5-field cron rules at the current minute bucket.
+    let next_ledger = batch.ledger;
+    let cron_fired = 0;
+    let minute_bucket = cal_floor_div(now_utc, 60) * 60;
+    for c in tick_state.crons {
+        if !c.enabled {
+            continue;
+        }
+        let parsed = parse_cron(c.expr);
+        if !parsed.ok {
+            continue;
+        }
+        let sched_opt = parsed.schedule;
+        match sched_opt {
+            null => {},
+            sched? => {
+                let loc = cal_utc_sec_to_local(minute_bucket, c.tz_id);
+                if cron_matches_local(sched, loc) {
+                    let tgt = if c.target_ref.starts_with(c.target_kind + ":") { c.target_ref } else { c.target_kind + ":" + c.target_ref };
+                    let fire_key = "cron|" + c.id + "|" + f"{minute_bucket}";
+                    if cal_ledger_has_key(next_ledger, fire_key) {
+                        deduped = deduped + 1;
+                        envelopes.push(CalDispatchEnvelope {
+                            envelope_id = "env-" + cal_node_id(fire_key),
+                            kind = "cron_trigger",
+                            target = tgt,
+                            title = c.label,
+                            body = "Already fired for this minute bucket.",
+                            fire_key,
+                            occurred_at_utc = now_utc,
+                            keycard_permit_id = "",
+                            status = "deduped",
+                        });
+                    } else {
+                        cron_fired = cron_fired + 1;
+                        dispatched = dispatched + 1;
+                        next_ledger.push(AlarmFireRecord {
+                            fire_key,
+                            occ_id = fire_key,
+                            offset_min = 0,
+                            kind = "cron",
+                            target = tgt,
+                            fired_at_utc = now_utc,
+                            status = "dispatched",
+                        });
+                        envelopes.push(CalDispatchEnvelope {
+                            envelope_id = "env-" + cal_node_id(fire_key),
+                            kind = "cron_trigger",
+                            target = tgt,
+                            title = c.label,
+                            body = "Triggered " + c.expr + " (" + c.tz_id + ")",
+                            fire_key,
+                            occurred_at_utc = now_utc,
+                            keycard_permit_id = "",
+                            status = "dispatched",
+                        });
+                    }
+                }
+            },
+        }
+    }
+
+    let detail = f"Tick @{now_utc}: {dispatched} dispatched · {cron_fired} cron · {deduped} deduped · {denied} denied";
+    let next_state = CalDeskState {
+        now_utc_sec = now_utc,
+        ledger = next_ledger,
+        scheduler_status = "LIVE",
+        scheduler_detail = detail,
+        last_note = detail,
+        ..tick_state
+    };
+    CalTickResult { state = next_state, envelopes, dispatched, denied, deduped, cron_fired }
+}
+
+// ---------------------------------------------------------------- Live CalDAV sync pass
+
+fn cal_daemon_sync_caldav(
+    state: CalDeskState,
+    endpoint_url: str,
+    dirty_local_uids: [str],
+    calendar_id: str,
+    now_utc: int,
+    timeout_ms: int,
+) -> CalSyncResult {
+    let empty_rec = CalDavReconcileResult {
+        events = state.events,
+        created = [],
+        updated = [],
+        deleted = [],
+        unchanged = [],
+        conflicts = [],
+    };
+    let ep_url = endpoint_url.trim();
+    if ep_url == "" {
+        let ns = CalDeskState {
+            caldav_status = "DISCONNECTED",
+            caldav_detail = "No CalDAV endpoint configured.",
+            caldav_endpoint = "",
+            ..state
+        };
+        return CalSyncResult {
+            ok = false,
+            status = "DISCONNECTED",
+            detail = ns.caldav_detail,
+            state = ns,
+            reconcile = empty_rec,
+            pushed_uids = [],
+            push_conflicts = [],
+        };
+    }
+
+    let addr = cd_parse_endpoint(ep_url);
+    if !net::tcp_reachable(addr.host, addr.port, if timeout_ms < 200 { 200 } else { timeout_ms }) {
+        let detail = f"CalDAV unreachable at {addr.host}:{addr.port}";
+        let ns = CalDeskState {
+            caldav_status = "DISCONNECTED",
+            caldav_detail = detail,
+            caldav_endpoint = ep_url,
+            ..state
+        };
+        return CalSyncResult {
+            ok = false,
+            status = "DISCONNECTED",
+            detail,
+            state = ns,
+            reconcile = empty_rec,
+            pushed_uids = [],
+            push_conflicts = [],
+        };
+    }
+
+    // 1. PROPFIND collection discovery
+    let pf_resp = cd_send_caldav(caldav_propfind_req(ep_url), timeout_ms);
+    if !pf_resp.ok {
+        let detail = f"PROPFIND failed: {pf_resp.error}";
+        let ns = CalDeskState {
+            caldav_status = "DISCONNECTED",
+            caldav_detail = detail,
+            caldav_endpoint = ep_url,
+            ..state
+        };
+        return CalSyncResult {
+            ok = false,
+            status = "DISCONNECTED",
+            detail,
+            state = ns,
+            reconcile = empty_rec,
+            pushed_uids = [],
+            push_conflicts = [],
+        };
+    }
+
+    // 2. REPORT calendar-query over [now - 1d, now + 30d]
+    let rep_req = caldav_calendar_query_req(ep_url, now_utc - CAL_SEC_PER_DAY, now_utc + 30 * CAL_SEC_PER_DAY);
+    let rep_resp = cd_send_caldav(rep_req, timeout_ms);
+    if !rep_resp.ok {
+        let detail = f"REPORT calendar-query failed: {rep_resp.error}";
+        let ns = CalDeskState {
+            caldav_status = "DISCONNECTED",
+            caldav_detail = detail,
+            caldav_endpoint = ep_url,
+            ..state
+        };
+        return CalSyncResult {
+            ok = false,
+            status = "DISCONNECTED",
+            detail,
+            state = ns,
+            reconcile = empty_rec,
+            pushed_uids = [],
+            push_conflicts = [],
+        };
+    }
+
+    let remote_items = cal_parse_multistatus_xml(rep_resp.body);
+    let rec = cal_reconcile_caldav_report(state.events, remote_items, dirty_local_uids, calendar_id);
+
+    // 3. PUT dirty local events guarded by If-Match ETag
+    let next_events = rec.events;
+    let pushed_uids: [str] = [];
+    let push_conflicts: [CalDavConflict] = [];
+    for c in rec.conflicts {
+        push_conflicts.push(c);
+    }
+
+    for uid in dirty_local_uids {
+        let idx = cal_find_event_idx_by_uid(next_events, uid);
+        if idx < 0 {
+            continue;
+        }
+        let ev = next_events[idx];
+        let ev_url = cd_join_event_url(ep_url, ev.uid);
+        let put_req = caldav_put_event_req(ev_url, ev, ev.etag);
+        let put_resp = cd_send_caldav(put_req, timeout_ms);
+        if put_resp.status == 412 {
+            push_conflicts.push(CalDavConflict {
+                uid = ev.uid,
+                href = ev_url,
+                local_etag = ev.etag,
+                remote_etag = put_resp.etag,
+                status_code = 412,
+                reason = "412 Precondition Failed on PUT If-Match.",
+                local_event = ev,
+                remote_event = null,
+            });
+        } else if put_resp.ok {
+            let next_etag = if put_resp.etag != "" { put_resp.etag } else { ev.etag };
+            next_events[idx] = CalEvent { etag = next_etag, ..ev };
+            pushed_uids.push(ev.uid);
+        }
+    }
+
+    let detail = f"LIVE sync: +{rec.created.len()} ~{rec.updated.len()} -{rec.deleted.len()} ↑{pushed_uids.len()} !{push_conflicts.len()}";
+    let ns = CalDeskState {
+        now_utc_sec = now_utc,
+        events = next_events,
+        caldav_status = "LIVE",
+        caldav_detail = detail,
+        caldav_endpoint = ep_url,
+        caldav_last_sync_utc = now_utc,
+        sync_conflicts = push_conflicts,
+        last_note = detail,
+        ..state
+    };
+    CalSyncResult {
+        ok = true,
+        status = "LIVE",
+        detail,
+        state = ns,
+        reconcile = rec,
+        pushed_uids,
+        push_conflicts,
+    }
+}
+
+// ---------------------------------------------------------------- CLI entry
+
+fn cd_cli_arg_value(args: [str], flag: str, fallback: str) -> str @scans {
+    let i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return args[i + 1];
+        }
+        i = i + 1;
+    }
+    fallback
+}
+
+fn cd_cli_has_flag(args: [str], flag: str) -> bool @scans {
+    for a in args {
+        if a == flag {
+            return true;
+        }
+    }
+    false
+}
+
+fn cd_run_cli(args: [str]) -> () {
+    let state_path = cd_cli_arg_value(args, "--state", "");
+    let endpoint = cd_cli_arg_value(args, "--endpoint", "");
+    let now_utc = time::now_ms() ~/ 1000;
+    let st = if state_path != "" && fs::exists(state_path) {
+        let raw = fs::read(state_path) absolve |_| "";
+        cal_state_from_json(raw)
+    } else {
+        default_cal_desk_state()
+    };
+
+    let tick = cal_daemon_eval_tick(st, now_utc, 900);
+    let final_st = tick.state;
+    if endpoint != "" {
+        let sync = cal_daemon_sync_caldav(final_st, endpoint, [], "caldav-work", now_utc, 5000);
+        final_st = sync.state;
+    }
+    if state_path != "" {
+        fs::write(state_path, cal_state_to_json(final_st)) absolve |e| {
+            print(f"cal-sync-daemon: failed writing {state_path}: {e}");
+        };
+    }
+    let env_json: [str] = [];
+    for e in tick.envelopes {
+        env_json.push(cal_dispatch_envelope_to_json(e));
+    }
+    print("{\"status\":" + cal_json_escape(final_st.caldav_status)
+        + ",\"scheduler\":" + cal_json_escape(final_st.scheduler_status)
+        + ",\"dispatched\":" + f"{tick.dispatched}"
+        + ",\"envelopes\":[" + env_json.join(",") + "]}");
+}
+
+// ---------------------------------------------------------------- inline checks
+
+// 1. Endpoint parsing & HTTP wire formatting for PROPFIND / REPORT / PUT If-Match
+// r[verify cal.ics-caldav]
+check {
+    let ep = cd_parse_endpoint("http://127.0.0.1:8443/calendars/work/");
+    let pf = caldav_propfind_req("http://127.0.0.1:8443/calendars/work/");
+    let wire = cal_format_http_request(pf);
+    ep.scheme == "http"
+        && ep.host == "127.0.0.1"
+        && ep.port == 8443
+        && ep.path == "/calendars/work/"
+        && wire.starts_with("PROPFIND /calendars/work/ HTTP/1.1\r\n")
+        && wire.contains("Depth: 1")
+}
+
+// 2. 207 Multi-Status XML parsing + CalDAV ETag reconciliation
+// r[verify cal.ics-caldav]
+check {
+    let sample_xml = [
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+        "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">",
+        "  <d:response>",
+        "    <d:href>/cal/alpha.ics</d:href>",
+        "    <d:propstat><d:prop><d:getetag>\"e1\"</d:getetag>",
+        "      <c:calendar-data>BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:alpha\r\nDTSTART:20261221T150000Z\r\nDTEND:20261221T153000Z\r\nSUMMARY:Alpha Sync\r\nEND:VEVENT\r\nEND:VCALENDAR</c:calendar-data>",
+        "    </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>",
+        "  </d:response>",
+        "  <d:response>",
+        "    <d:href>/cal/gone.ics</d:href>",
+        "    <d:status>HTTP/1.1 404 Not Found</d:status>",
+        "  </d:response>",
+        "</d:multistatus>",
+    ].join("\n");
+    let items = cal_parse_multistatus_xml(sample_xml);
+    let rec = cal_reconcile_caldav_report([], items, [], "caldav-work");
+    items.len() == 2
+        && items[0].etag == "\"e1\""
+        && items[1].deleted
+        && rec.created.len() == 1
+        && rec.events[0].title == "Alpha Sync"
+}
+
+// 3. Scheduler tick evaluates -10m buddy ping (Keycard allow/dedupe) + cron minute match
+// r[verify cal.cron]
+// r[verify cal.buddy-alarm]
+check {
+    let tz = "America/New_York";
+    let now_utc = cal_utc_naive_sec(2026, 12, 21, 13, 50, 0); // Mon 08:50 EST
+    let ev = CalEvent {
+        id = "ev-1", uid = "ev-1@memex.example.invalid", calendar_id = "local",
+        title = "Design Sync", description = "", location = "Room 1",
+        start_local = CalDateTime { year = 2026, month = 12, day = 21, hour = 9, minute = 0, second = 0, tz_id = tz },
+        duration_min = 30, tz_id = tz, rrule = null, exdates_utc_sec = [],
+        transp = "OPAQUE", status = "CONFIRMED",
+        alarms = [
+            CalAlarmSpec { offset_min = -10, kind = "buddy", buddy_id = "buddy-sam", label = "10m heads-up" },
+            CalAlarmSpec { offset_min = -10, kind = "local", buddy_id = "", label = "Starts in 10m" },
+        ],
+        is_private = false, etag = "\"ev1\"",
+    };
+    let permit = BuddyKeycardPermit {
+        permit_id = "kc-buddy-1", issuer = "home-root", subject_buddy = "buddy-sam",
+        event_id = "ev-1", scope = "buddy.warn",
+        issued_at_utc = now_utc - 3600, expires_at_utc = now_utc + 3600, revoked = false,
+    };
+    let cron = CronTriggerItem {
+        id = "cron-850", label = "Standup Prep", expr = "50 8 * * 1-5",
+        tz_id = tz, target_kind = "agent", target_ref = "agent:prep", enabled = true,
+    };
+    let st0 = CalDeskState {
+        now_utc_sec = now_utc,
+        events = [ev],
+        permits = [permit],
+        crons = [cron],
+        ..default_cal_desk_state()
+    };
+    let t1 = cal_daemon_eval_tick(st0, now_utc, 600);
+    let t2 = cal_daemon_eval_tick(t1.state, now_utc, 600);
+    let has_buddy = t1.envelopes.any(|e| e.kind == "buddy_ping" && e.status == "dispatched" && e.keycard_permit_id == "kc-buddy-1");
+    let has_cron = t1.envelopes.any(|e| e.kind == "cron_trigger" && e.target == "agent:prep" && e.status == "dispatched");
+    let env_json = cal_dispatch_envelope_to_json(t1.envelopes[0]);
+    has_buddy
+        && has_cron
+        && t1.state.scheduler_status == "LIVE"
+        && t2.dispatched == 0
+        && t2.deduped >= 3
+        && env_json.contains("\"fire_key\":")
+}
+
+// 4. Honest DISCONNECTED verdict when loopback CalDAV endpoint is closed or empty
+check {
+    let empty_res = cal_daemon_sync_caldav(default_cal_desk_state(), "", [], "caldav-work", 1700000000, 200);
+    let closed_port = net::free_port() absolve |_| 0;
+    let closed_url = f"http://127.0.0.1:{closed_port}/cal/";
+    let closed_res = cal_daemon_sync_caldav(default_cal_desk_state(), closed_url, [], "caldav-work", 1700000000, 200);
+    !empty_res.ok
+        && empty_res.status == "DISCONNECTED"
+        && !closed_res.ok
+        && closed_res.status == "DISCONNECTED"
+}
+
+let _cli_args = sys::args();
+if cd_cli_has_flag(_cli_args, "--once") {
+    cd_run_cli(_cli_args);
+}

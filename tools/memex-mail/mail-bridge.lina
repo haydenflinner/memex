@@ -1,0 +1,387 @@
+/// tools/memex-mail/mail-bridge.lina — loopback TCP/HTTP JSON-RPC wire bridge
+/// for IMAP4rev2, SMTP, and JMAP framing over Lina's `std::http` & `std::net`.
+///
+/// Serves local loopback endpoints on `127.0.0.1:<port>`:
+///   GET  /health — returns bridge status (`live`), mode, and supported protocols
+///   POST /rpc    — JSON-RPC dispatch (`mail.status`, `imap.select`,
+///                  `imap.fetch_since`, `smtp.send`, `jmap.changes`, `mail.downgrade`)
+///   POST /imap   — framed IMAP4rev2 command handler (`LOGIN`, `SELECT`, `UID FETCH`)
+///   POST /smtp   — framed SMTP session handler (RFC 5321 replies + dot-stuffing)
+///   POST /jmap   — RFC 8620/8621 `Email/changes` JSON round-trip handler
+///
+/// Usage (Phase 2 live loopback):
+///   tools/lina run tools/memex-mail/mail-bridge.lina -- --serve 4188
+///
+/// Zero external deps, zero seeded fake emails, zero private data.
+
+use "../../host/web/memex/mail-kit";
+use std::http;
+use std::http::HttpListener;
+use std::net;
+use std::parse;
+use std::sys;
+
+struct BridgeStore {
+    mailbox: str,
+    uidvalidity: int,
+    highest_modseq: int,
+    jmap_state: str,
+    messages: [MailMessage],
+    accepted_smtp: [str],
+}
+
+fn empty_bridge_store() -> BridgeStore {
+    BridgeStore {
+        mailbox = "INBOX",
+        uidvalidity = 20261219,
+        highest_modseq = 0,
+        jmap_state = "s0",
+        messages = [],
+        accepted_smtp = [],
+    }
+}
+
+fn bridge_select_response(st: BridgeStore, tag: str) -> str {
+    let exists = st.messages.len();
+    let max_uid = 0;
+    for m in st.messages {
+        if m.uid > max_uid { max_uid = m.uid; }
+    }
+    let next_uid = max_uid + 1;
+    let lines: [str] = [
+        f"* {exists} EXISTS",
+        f"* OK [UIDVALIDITY {st.uidvalidity}]",
+        f"* OK [UIDNEXT {next_uid}]",
+        f"* OK [HIGHESTMODSEQ {st.highest_modseq}]",
+        f"{tag} OK SELECT completed",
+    ];
+    lines.join("\r\n")
+}
+
+fn bridge_imap_fetch_response(st: BridgeStore, tag: str, min_uid: int, changed_since: int) -> str {
+    let lines: [str] = [];
+    let idx = 1;
+    for m in st.messages {
+        let include = if changed_since > 0 {
+            m.modseq > changed_since || (min_uid > 0 && m.uid > min_uid)
+        } else if min_uid > 0 {
+            m.uid > min_uid
+        } else {
+            true
+        };
+        if include {
+            lines.push(f"* {idx} FETCH (UID {m.uid} MODSEQ ({m.modseq}))");
+        }
+        idx = idx + 1;
+    }
+    lines.push(f"{tag} OK UID FETCH completed");
+    lines.join("\r\n")
+}
+
+fn bridge_handle_imap_wire(st: BridgeStore, raw_cmd: str) -> (BridgeStore, str) {
+    let norm = ml_normalize_crlf(raw_cmd).trim();
+    if norm == "" {
+        return (st, "* BAD empty command");
+    }
+    let first_line = norm.split("\n")[0].trim();
+    let parts = first_line.split(" ");
+    let tag = if parts.len() > 0 { parts[0] } else { "A0" };
+    let upper = first_line.to_upper();
+    if upper.contains(" LOGIN ") {
+        return (st, f"{tag} OK LOGIN completed");
+    }
+    if upper.contains(" SELECT ") {
+        return (st, bridge_select_response(st, tag));
+    }
+    if upper.contains(" UID FETCH ") {
+        let min_uid = 0;
+        let changed = 0;
+        let cs_idx = ml_find_sub(upper, "CHANGEDSINCE ", 0);
+        if cs_idx >= 0 {
+            let tail = ml_substr(upper, cs_idx + 13, upper.chars().len()).split(")")[0].split(" ")[0];
+            changed = ml_parse_int_safe(tail, 0);
+        }
+        return (st, bridge_imap_fetch_response(st, tag, min_uid, changed));
+    }
+    if upper.contains(" NOOP") {
+        return (st, f"{tag} OK NOOP completed");
+    }
+    if upper.contains(" LOGOUT") {
+        return (st, "* BYE closing loopback session" + "\r\n" + f"{tag} OK LOGOUT completed");
+    }
+    (st, f"{tag} BAD unrecognized command")
+}
+
+fn bridge_handle_smtp_wire(st: BridgeStore, raw_session: str) -> (BridgeStore, str) {
+    let norm = ml_normalize_crlf(raw_session);
+    let lines = norm.split("\n");
+    let replies: [str] = [];
+    let in_data = false;
+    let data_buf: [str] = [];
+    let next_accepted = st.accepted_smtp;
+    for raw in lines {
+        let line = raw.trim();
+        if in_data {
+            if line == "." {
+                let raw_msg = smtp_dot_unstuff(data_buf.join("\n"));
+                let qid = f"loopback-{next_accepted.len() + 1}";
+                next_accepted.push(raw_msg);
+                replies.push(f"250 Queued id={qid}");
+                data_buf = [];
+                in_data = false;
+            } else {
+                data_buf.push(raw);
+            }
+        } else if line != "" {
+            if line.to_upper().starts_with("EHLO ") || line.to_upper().starts_with("HELO ") {
+                replies.push("250-memex-mail-bridge.local ready");
+            } else if line.to_upper().starts_with("MAIL FROM:") {
+                replies.push("250 Sender ok");
+            } else if line.to_upper().starts_with("RCPT TO:") {
+                replies.push("250 Recipient ok");
+            } else if line.to_upper() == "DATA" {
+                replies.push("354 End data with <CR><LF>.<CR><LF>");
+                in_data = true;
+            } else if line.to_upper() == "QUIT" {
+                replies.push("221 Bye");
+            } else {
+                replies.push("500 Unrecognized command");
+            }
+        }
+    }
+    (BridgeStore { accepted_smtp = next_accepted, ..st }, replies.join("\r\n"))
+}
+
+fn bridge_jmap_changes_json(st: BridgeStore, since_state: str) -> str {
+    let q = "\"";
+    let ids = st.messages.map(|m| "\"" + ml_json_esc(m.id) + "\"").join(",");
+    let old_s = ml_json_esc(since_state);
+    let new_s = ml_json_esc(st.jmap_state);
+    f"{{{q}oldState{q}:{q}{old_s}{q},{q}newState{q}:{q}{new_s}{q},{q}hasMoreChanges{q}:false,{q}created{q}:[{ids}],{q}updated{q}:[],{q}destroyed{q}:[]}}"
+}
+
+fn bridge_health_json(st: BridgeStore) -> str {
+    let q = "\"";
+    let count = st.messages.len();
+    let queued = st.accepted_smtp.len();
+    f"{{{q}ok{q}:true,{q}status{q}:{q}live{q},{q}service{q}:{q}memex-mail-bridge{q},{q}mode{q}:{q}loopback{q},{q}protocols{q}:[{q}imap4rev2{q},{q}smtp{q},{q}jmap{q},{q}jsonrpc{q}],{q}messages{q}:{count},{q}accepted_smtp{q}:{queued}}}"
+}
+
+struct RpcReq {
+    method: str,
+    since_state: str,
+    tag: str,
+    cmd: str,
+    body: str,
+    base_url: str,
+    handle: str,
+    subject: str,
+}
+
+fn bridge_parse_rpc(raw: str) -> RpcReq! {
+    let doc = parse::from_json(raw)?;
+    let params = doc.get("params");
+    RpcReq {
+        method = doc.get("method").str_or(""),
+        since_state = params.get("sinceState").str_or("s0"),
+        tag = params.get("tag").str_or("A1"),
+        cmd = params.get("cmd").str_or(""),
+        body = params.get("body").str_or(""),
+        base_url = params.get("baseUrl").str_or("https://memex.local"),
+        handle = params.get("handle").str_or("member"),
+        subject = params.get("subject").str_or("Memex Letter"),
+    }
+}
+
+fn bridge_dispatch_rpc(st: BridgeStore, body: str) -> (BridgeStore, int, str) {
+    let parsed_ok = true;
+    let req = bridge_parse_rpc(body) absolve |_| {
+        parsed_ok = false;
+        RpcReq { method = "", since_state = "s0", tag = "A1", cmd = "", body = "", base_url = "https://memex.local", handle = "member", subject = "Memex Letter" }
+    };
+    if !parsed_ok {
+        return (st, 400, "{\"ok\":false,\"error\":\"invalid_json\"}");
+    }
+    let method = req.method;
+    let params_since = req.since_state;
+    let params_tag = req.tag;
+    let params_cmd = req.cmd;
+    let params_body = req.body;
+    let params_base = req.base_url;
+    let params_handle = req.handle;
+    let params_subject = req.subject;
+    let q = "\"";
+    if method == "mail.status" {
+        return (st, 200, bridge_health_json(st));
+    }
+    if method == "imap.select" {
+        let wire = bridge_select_response(st, params_tag);
+        let esc = ml_json_esc(ml_replace_all(wire, "\r\n", "\n"));
+        return (st, 200, f"{{{q}ok{q}:true,{q}wire{q}:{q}{esc}{q}}}");
+    }
+    if method == "imap.fetch_since" {
+        let res = bridge_handle_imap_wire(st, params_cmd);
+        let esc = ml_json_esc(ml_replace_all(res.1, "\r\n", "\n"));
+        return (res.0, 200, f"{{{q}ok{q}:true,{q}wire{q}:{q}{esc}{q}}}");
+    }
+    if method == "smtp.send" {
+        let res = bridge_handle_smtp_wire(st, params_cmd);
+        let esc = ml_json_esc(ml_replace_all(res.1, "\r\n", "\n"));
+        let queued = res.0.accepted_smtp.len();
+        return (res.0, 200, f"{{{q}ok{q}:true,{q}queued{q}:{queued},{q}wire{q}:{q}{esc}{q}}}");
+    }
+    if method == "jmap.changes" {
+        return (st, 200, bridge_jmap_changes_json(st, params_since));
+    }
+    if method == "mail.downgrade" {
+        let letter = memex_letter_to_mail("rpc-dg", "@" + params_handle, "external@example.org", params_subject, params_body, "2026-12-19 10:00", "", false);
+        let dg = ml_downgrade_letter_for_smtp(letter, params_base, params_handle);
+        let esc_body = ml_json_esc(dg.plain_body);
+        let links_json = dg.share_links.map(|u| "\"" + ml_json_esc(u) + "\"").join(",");
+        return (st, 200, f"{{{q}ok{q}:true,{q}embed_count{q}:{dg.embed_count},{q}wikilink_count{q}:{dg.wikilink_count},{q}share_links{q}:[{links_json}],{q}plain_body{q}:{q}{esc_body}{q}}}");
+    }
+    (st, 404, "{\"ok\":false,\"error\":\"unknown_method\"}")
+}
+
+fn bridge_route_http(st: BridgeStore, method: str, path: str, body: str) -> (BridgeStore, int, str, str) @scans {
+    if method == "GET" && path == "/health" {
+        return (st, 200, "application/json", bridge_health_json(st));
+    }
+    if method == "POST" && path == "/rpc" {
+        let res = bridge_dispatch_rpc(st, body);
+        return (res.0, res.1, "application/json", res.2);
+    }
+    if method == "POST" && path == "/imap" {
+        let res = bridge_handle_imap_wire(st, body);
+        return (res.0, 200, "text/plain; charset=utf-8", res.1);
+    }
+    if method == "POST" && path == "/smtp" {
+        let res = bridge_handle_smtp_wire(st, body);
+        return (res.0, 200, "text/plain; charset=utf-8", res.1);
+    }
+    if method == "POST" && path == "/jmap" {
+        let since = ml_json_str_field(body, "sinceState");
+        return (st, 200, "application/json", bridge_jmap_changes_json(st, if since != "" { since } else { "s0" }));
+    }
+    (st, 404, "application/json", "{\"ok\":false,\"error\":\"not_found\"}")
+}
+
+/// Bind a real loopback HTTP JSON-RPC / IMAP / SMTP / JMAP socket on `127.0.0.1:port`.
+fn serve_loopback(port: int, max_requests: int) -> ()! {
+    let listener: HttpListener = http::listen(port)?;
+    print(f"memex-mail-bridge listening on {listener.url}");
+    let st = empty_bridge_store();
+    let handled = 0;
+    while max_requests <= 0 || handled < max_requests {
+        let req_opt = http::accept(listener, 60000);
+        match req_opt {
+            req? => {
+                let res = bridge_route_http(st, req.method, req.path, req.body);
+                st = res.0;
+                http::reply(req, res.1, res.3, res.2, null)?;
+                handled = handled + 1;
+            }
+            null => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- inline checks
+
+// Empty default bridge store reports live with zero fake messages.
+check {
+    let st = empty_bridge_store();
+    let r = bridge_route_http(st, "GET", "/health", "");
+    r.1 == 200 && r.3.contains("\"status\":\"live\"") && r.3.contains("\"messages\":0")
+}
+
+// IMAP4rev2 loopback framing: LOGIN, SELECT, UID FETCH delta.
+check {
+    let t = mail_test_state();
+    let st = BridgeStore {
+        mailbox = "INBOX",
+        uidvalidity = 20261201,
+        highest_modseq = 881,
+        jmap_state = "s104",
+        messages = t.messages.filter(|m| m.account_id == "acct-work"),
+        accepted_smtp = [],
+    };
+    let r_login = bridge_route_http(st, "POST", "/imap", "A1 LOGIN \"alex\" \"tok\"");
+    let r_sel = bridge_route_http(r_login.0, "POST", "/imap", "A2 SELECT \"INBOX\"");
+    let meta = imap_parse_select_meta(imap_parse_response(r_sel.3));
+    let r_fetch = bridge_route_http(r_sel.0, "POST", "/imap", "A3 UID FETCH 1:* (UID MODSEQ) (CHANGEDSINCE 880)");
+    let uids = imap_parse_fetch_uids(imap_parse_response(r_fetch.3));
+    r_login.3.contains("A1 OK LOGIN") && meta.ok && meta.uidvalidity == 20261201 && uids.len() == 1 && uids[0] == 42
+}
+
+// SMTP dot-stuffed loopback wire submission.
+check {
+    let st = empty_bridge_store();
+    let session = [
+        "EHLO memex.local",
+        "MAIL FROM:<alex@memex.local>",
+        "RCPT TO:<team@example.org>",
+        "DATA",
+        "Subject: Loopback Test",
+        "",
+        "..leading-dot line",
+        ".",
+        "QUIT",
+    ].join("\r\n");
+    let r = bridge_route_http(st, "POST", "/smtp", session);
+    let reply_lines = r.3.split("\r\n").map(|l| smtp_parse_reply(l));
+    r.1 == 200
+        && r.0.accepted_smtp.len() == 1
+        && r.0.accepted_smtp[0].contains(".leading-dot line")
+        && reply_lines.all(|sr| sr.ok)
+}
+
+// JMAP Email/changes JSON round-trip over /jmap and /rpc.
+check {
+    let st = BridgeStore { jmap_state = "s105", messages = [mail_test_state().messages[2]], ..empty_bridge_store() };
+    let r_j = bridge_route_http(st, "POST", "/jmap", "{\"sinceState\":\"s104\"}");
+    let ch = jmap_parse_changes_response(r_j.3);
+    let r_rpc = bridge_route_http(st, "POST", "/rpc", "{\"method\":\"mail.downgrade\",\"params\":{\"handle\":\"alex\",\"baseUrl\":\"https://memex.example\",\"subject\":\"Seeds\",\"body\":\"See [[winter-seed-chart|chart]] and ![[winter-seed-chart#main]].\"}}");
+    ch.old_state == "s104" && ch.new_state == "s105" && ch.created.len() == 1
+        && r_rpc.1 == 200 && r_rpc.3.contains("/~alex/winter-seed-chart#main")
+}
+
+fn bridge_try_listen(port: int) -> str! {
+    let l: HttpListener = http::listen(port)?;
+    l.url
+}
+
+// Real std::http loopback socket bind check (zero hanging accept).
+check {
+    let p = net::free_port() absolve |_| 0;
+    let url = bridge_try_listen(p) absolve |_| "";
+    url.starts_with("http://127.0.0.1:")
+}
+
+fn main() {
+    let args = sys::args();
+    let do_serve = false;
+    let port_raw = "";
+    let i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--serve" {
+            do_serve = true;
+            if i + 1 < args.len() {
+                port_raw = args[i + 1];
+            }
+        }
+        i = i + 1;
+    }
+    let port = if port_raw != "" { ml_parse_int_safe(port_raw, 4188) } else { 4188 };
+    if do_serve {
+        serve_loopback(port, 0) absolve |e| {
+            print(f"mail-bridge error: {e}");
+            sys::exit(1);
+        };
+    } else {
+        print("mail-bridge: ok (loopback endpoints ready; pass --serve <port> to listen)");
+    }
+}
+
+main();

@@ -28,6 +28,7 @@ pub mod atproto;
 pub mod billing;
 pub mod dial;
 pub mod erase;
+pub mod federation;
 pub mod http;
 pub mod keytrans;
 pub mod link;
@@ -1117,6 +1118,7 @@ impl World {
         admin::create(&db).map_err(to_io)?;
         push::create(&db).map_err(to_io)?;
         mls::create(&db).map_err(to_io)?;
+        federation::create(&db).map_err(to_io)?;
         // Pre-v5 databases: the post idempotency key (CREATE TABLE above
         // only shapes a fresh world).
         let _ = db.execute(

@@ -7,8 +7,8 @@
 /// `jmap`, `memex_letter`), cross-links to Tasks, Calendar events, and Pages,
 /// and an `a11y-kit` semantic tree adapter with `if_user_seq` anti-fight guard.
 ///
-/// Reserved seam: optional Gmail OAuth (`item:338`) is intentionally NOT
-/// implemented here. External providers connect over standard IMAP/SMTP or JMAP.
+/// Reserved seam: optional Gmail OAuth arrives in a later connector.
+/// External providers connect over standard IMAP/SMTP or JMAP.
 ///
 /// Pure Lina: zero raw JS strings, zero external deps, zero private data.
 
@@ -857,13 +857,413 @@ fn mime_extract_attachments(parts: [MimePart]) -> [MailAttachment] {
     out
 }
 
+// ---------------------------------------------------------------- wikilinks, cardaddr embeds & SMTP downgrade
+
+struct MailWikiLink {
+    raw: str,
+    target: str,    // page slug (trimmed)
+    label: str,     // display text (defaults to target)
+    card_id: str,   // optional card id (#card or :card)
+    pin: str,       // optional heads snapshot pin (@pin)
+    is_embed: bool, // true for ![[...]], false for [[...]]
+}
+
+struct MailEmbedRef {
+    raw: str,
+    page_id: str,
+    card_id: str,
+    pin: str,
+    card_addr: str, // canonical cardaddr text: page | page:card | page@pin | page:card@pin
+    label: str,
+}
+
+struct MailLetterPart {
+    kind: str,      // "text" | "wikilink" | "embed"
+    text: str,
+    target: str,
+    card_addr: str,
+    label: str,
+}
+
+struct SmtpDowngradeResult {
+    subject: str,
+    plain_body: str,
+    share_links: [str],
+    embed_count: int,
+    wikilink_count: int,
+    rfc5322_text: str,
+}
+
+fn ml_clean_handle(handle: str) -> str {
+    let t = handle.trim().to_lower();
+    if t.starts_with("@") {
+        let chars = t.chars();
+        return ml_char_range(chars, 1, chars.len()).trim();
+    }
+    t
+}
+
+fn ml_format_cardaddr(page_id: str, card_id: str, pin: str) -> str {
+    let base = if card_id != "" { page_id + ":" + card_id } else { page_id };
+    if pin != "" { base + "@" + pin } else { base }
+}
+
+/// Parse a `cardaddr` (`page`, `page:card`, `page@pin`, `page:card@pin`) or
+/// Obsidian-style `page#card`, `![[page#card|label]]`, `[[page:card@pin|label]]`.
+/// Preserves `@` inside `lamport@peer` pins just like `cardaddr.lina`.
+fn ml_parse_cardaddr_spec(raw_spec: str) -> MailEmbedRef? {
+    let s = raw_spec.trim();
+    if s == "" { return null; }
+    let inner = s;
+    if inner.starts_with("![[") && inner.ends_with("]]") {
+        let cs = inner.chars();
+        inner = ml_char_range(cs, 3, cs.len() - 2).trim();
+    } else if inner.starts_with("[[") && inner.ends_with("]]") {
+        let cs = inner.chars();
+        inner = ml_char_range(cs, 2, cs.len() - 2).trim();
+    }
+    if inner == "" { return null; }
+    let label = "";
+    let addr_part = inner;
+    let pipe_idx = ml_find_char(inner.chars(), "|", 0);
+    if pipe_idx >= 0 {
+        let cs = inner.chars();
+        addr_part = ml_char_range(cs, 0, pipe_idx).trim();
+        label = ml_char_range(cs, pipe_idx + 1, cs.len()).trim();
+    }
+    if addr_part == "" { return null; }
+    let at_idx = ml_find_char(addr_part.chars(), "@", 0);
+    let pin = "";
+    let rest = addr_part;
+    if at_idx >= 0 {
+        let cs = addr_part.chars();
+        pin = ml_char_range(cs, at_idx + 1, cs.len()).trim();
+        rest = ml_char_range(cs, 0, at_idx).trim();
+        if pin == "" { return null; }
+    }
+    let rest_chars = rest.chars();
+    let colon_idx = ml_find_char(rest_chars, ":", 0);
+    let hash_idx = ml_find_char(rest_chars, "#", 0);
+    let sep_idx = if colon_idx >= 0 && hash_idx >= 0 {
+        if colon_idx < hash_idx { colon_idx } else { hash_idx }
+    } else if colon_idx >= 0 {
+        colon_idx
+    } else {
+        hash_idx
+    };
+    let page_id = if sep_idx >= 0 { ml_char_range(rest_chars, 0, sep_idx).trim() } else { rest };
+    let card_id = if sep_idx >= 0 { ml_char_range(rest_chars, sep_idx + 1, rest_chars.len()).trim() } else { "" };
+    if page_id == "" { return null; }
+    if sep_idx >= 0 && card_id == "" { return null; }
+    let canon = ml_format_cardaddr(page_id, card_id, pin);
+    let disp = if label != "" { label } else { canon };
+    MailEmbedRef {
+        raw = s,
+        page_id,
+        card_id,
+        pin,
+        card_addr = canon,
+        label = disp,
+    }
+}
+
+fn ml_parse_link_inner(raw: str, inner: str, is_embed: bool) -> MailWikiLink? {
+    let ref_opt = ml_parse_cardaddr_spec(inner);
+    match ref_opt {
+        r? => {
+            let has_pipe = ml_find_char(inner.chars(), "|", 0) >= 0;
+            let disp = if has_pipe { r.label } else { r.page_id };
+            MailWikiLink {
+                raw,
+                target = r.page_id,
+                label = if disp != "" { disp } else { r.page_id },
+                card_id = r.card_id,
+                pin = r.pin,
+                is_embed,
+            }
+        }
+        null => null,
+    }
+}
+
+/// Split a Memex Letter body into ordered `"text"`, `"wikilink"`, and `"embed"` parts.
+fn ml_split_letter_parts(body: str) -> [MailLetterPart] {
+    let parts: [MailLetterPart] = [];
+    let chars = body.chars();
+    let n = chars.len();
+    let buf = "";
+    let i = 0;
+    while i < n {
+        let ch = chars.get(i) ?? "";
+        let ch1 = if i + 1 < n { chars.get(i + 1) ?? "" } else { "" };
+        let ch2 = if i + 2 < n { chars.get(i + 2) ?? "" } else { "" };
+        let is_embed = ch == "!" && ch1 == "[" && ch2 == "[";
+        let is_link = ch == "[" && ch1 == "[";
+        if is_embed || is_link {
+            let open_len = if is_embed { 3 } else { 2 };
+            let start_inner = i + open_len;
+            let close = -1;
+            let j = start_inner;
+            while j + 1 < n {
+                if (chars.get(j) ?? "") == "]" && (chars.get(j + 1) ?? "") == "]" {
+                    close = j;
+                    j = n;
+                } else {
+                    j = j + 1;
+                }
+            }
+            if close >= 0 {
+                let inner = ml_char_range(chars, start_inner, close);
+                let raw = ml_char_range(chars, i, close + 2);
+                let parsed_opt = ml_parse_link_inner(raw, inner, is_embed);
+                match parsed_opt {
+                    lk? => {
+                        if buf != "" {
+                            parts.push(MailLetterPart { kind = "text", text = buf, target = "", card_addr = "", label = "" });
+                            buf = "";
+                        }
+                        let caddr = ml_format_cardaddr(lk.target, lk.card_id, lk.pin);
+                        let pkind = if is_embed { "embed" } else { "wikilink" };
+                        parts.push(MailLetterPart {
+                            kind = pkind,
+                            text = raw,
+                            target = lk.target,
+                            card_addr = caddr,
+                            label = lk.label,
+                        });
+                        i = close + 2;
+                    }
+                    null => {
+                        buf = buf + ch;
+                        i = i + 1;
+                    }
+                }
+            } else {
+                buf = buf + ch;
+                i = i + 1;
+            }
+        } else {
+            buf = buf + ch;
+            i = i + 1;
+        }
+    }
+    if buf != "" {
+        parts.push(MailLetterPart { kind = "text", text = buf, target = "", card_addr = "", label = "" });
+    }
+    parts
+}
+
+/// Extract all Obsidian/Notion-style `[[page]]`, `[[page|label]]`, and `![[page#card]]` links.
+fn ml_parse_wikilinks(body: str) -> [MailWikiLink] {
+    let out: [MailWikiLink] = [];
+    let parts = ml_split_letter_parts(body);
+    for p in parts {
+        if p.kind == "wikilink" || p.kind == "embed" {
+            let ref_opt = ml_parse_cardaddr_spec(p.text);
+            match ref_opt {
+                r? => {
+                    out.push(MailWikiLink {
+                        raw = p.text,
+                        target = r.page_id,
+                        label = p.label,
+                        card_id = r.card_id,
+                        pin = r.pin,
+                        is_embed = p.kind == "embed",
+                    });
+                }
+                null => {}
+            }
+        }
+    }
+    out
+}
+
+fn ml_has_embed_addr(xs: [MailEmbedRef], addr: str) -> bool @scans {
+    for x in xs {
+        if x.card_addr == addr { return true; }
+    }
+    false
+}
+
+/// Extract inline `![[page#card@pin]]` embeds as deduplicated `MailEmbedRef` entries.
+fn ml_extract_embed_refs(body: str) -> [MailEmbedRef] {
+    let out: [MailEmbedRef] = [];
+    let links = ml_parse_wikilinks(body);
+    for lk in links {
+        if lk.is_embed {
+            let canon = ml_format_cardaddr(lk.target, lk.card_id, lk.pin);
+            if !ml_has_embed_addr(out, canon) {
+                out.push(MailEmbedRef {
+                    raw = lk.raw,
+                    page_id = lk.target,
+                    card_id = lk.card_id,
+                    pin = lk.pin,
+                    card_addr = canon,
+                    label = lk.label,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn ml_parse_embed_list(spec_text: str) -> [MailEmbedRef] {
+    let out: [MailEmbedRef] = [];
+    let norm = ml_replace_all(ml_normalize_crlf(spec_text), ",", "\n");
+    for line in norm.split("\n") {
+        let t = line.trim();
+        if t != "" {
+            let parsed_opt = ml_parse_cardaddr_spec(t);
+            match parsed_opt {
+                r? => {
+                    if !ml_has_embed_addr(out, r.card_addr) {
+                        out.push(r);
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+    out
+}
+
+fn ml_norm_base_url(base_url: str) -> str {
+    let clean_base = base_url.trim();
+    while clean_base.ends_with("/") {
+        let cs = clean_base.chars();
+        clean_base = ml_char_range(cs, 0, cs.len() - 1);
+    }
+    if clean_base == "" { "https://memex.local" } else { clean_base }
+}
+
+fn ml_format_share_url(clean_base: str, h_seg: str, page_slug: str, card_id: str, pin: str) -> str {
+    let slug = page_slug.trim();
+    if slug.starts_with("/") {
+        let cs = slug.chars();
+        slug = ml_char_range(cs, 1, cs.len());
+    }
+    let url = clean_base + "/~" + h_seg + "/" + slug;
+    if card_id != "" {
+        url = url + "#" + card_id;
+    }
+    if pin != "" {
+        url = url + "@" + pin;
+    }
+    url
+}
+
+fn ml_share_url(base_url: str, handle: str, page_slug: str, card_id: str, pin: str) -> str {
+    let clean_base = ml_norm_base_url(base_url);
+    let clean_h = ml_clean_handle(handle);
+    let h_seg = if clean_h != "" { clean_h } else { "member" };
+    ml_format_share_url(clean_base, h_seg, page_slug, card_id, pin)
+}
+
+/// Downgrade a Memex Letter for external IMAP/SMTP/JMAP delivery by turning
+/// embedded `cardaddr` Portals and `[[wikilinks]]` into `/~<handle>/<slug>` share
+/// links plus a plain-text summary footer.
+fn ml_downgrade_letter_for_smtp(letter: MailMessage, base_url: str, handle: str) -> SmtpDowngradeResult {
+    let clean_base = ml_norm_base_url(base_url);
+    let clean_h = ml_clean_handle(handle);
+    let h_seg = if clean_h != "" { clean_h } else { "member" };
+    let parts = ml_split_letter_parts(letter.body_text);
+    let out_body = "";
+    let links: [str] = [];
+    let summary_lines: [str] = [];
+    let embed_count = 0;
+    let wikilink_count = 0;
+    let seen_addrs: [str] = [];
+
+    for p in parts {
+        if p.kind == "text" {
+            out_body = out_body + p.text;
+        } else if p.kind == "embed" {
+            let ref_opt = ml_parse_cardaddr_spec(p.card_addr);
+            match ref_opt {
+                r? => {
+                    let url = ml_format_share_url(clean_base, h_seg, r.page_id, r.card_id, r.pin);
+                    out_body = out_body + f"[Embedded card: {p.label} -> {url}]";
+                    embed_count = embed_count + 1;
+                    if !ml_has_str(links, url) {
+                        links.push(url);
+                    }
+                    if !ml_has_str(seen_addrs, r.card_addr) {
+                        seen_addrs.push(r.card_addr);
+                        summary_lines.push(f"- Card {r.card_addr}: {url}");
+                    }
+                }
+                null => {
+                    out_body = out_body + p.text;
+                }
+            }
+        } else {
+            let ref_opt = ml_parse_cardaddr_spec(p.card_addr);
+            match ref_opt {
+                r? => {
+                    let url = ml_format_share_url(clean_base, h_seg, r.page_id, r.card_id, r.pin);
+                    out_body = out_body + f"{p.label} ({url})";
+                    wikilink_count = wikilink_count + 1;
+                    if !ml_has_str(links, url) {
+                        links.push(url);
+                    }
+                    if !ml_has_str(seen_addrs, r.card_addr) {
+                        seen_addrs.push(r.card_addr);
+                        summary_lines.push(f"- Link {r.page_id}: {url}");
+                    }
+                }
+                null => {
+                    out_body = out_body + p.text;
+                }
+            }
+        }
+    }
+
+    for emb in letter.embed_cards {
+        if !ml_has_str(seen_addrs, emb.card_addr) {
+            let url = ml_format_share_url(clean_base, h_seg, emb.page_id, emb.card_id, emb.pin);
+            seen_addrs.push(emb.card_addr);
+            embed_count = embed_count + 1;
+            if !ml_has_str(links, url) {
+                links.push(url);
+            }
+            summary_lines.push(f"- Card {emb.card_addr}: {url}");
+        }
+    }
+
+    let plain_body = if summary_lines.len() > 0 {
+        let header_lines: [str] = [
+            out_body.trim(),
+            "",
+            "---",
+            "Shared Memex links (plain-text summary):",
+        ];
+        for sl in summary_lines {
+            header_lines.push(sl);
+        }
+        header_lines.join("\n")
+    } else {
+        out_body.trim()
+    };
+
+    let downgraded_msg = MailMessage { body_text = plain_body, ..letter };
+    let rfc_text = serialize_rfc5322_message(downgraded_msg);
+    SmtpDowngradeResult {
+        subject = letter.subject,
+        plain_body,
+        share_links = links,
+        embed_count,
+        wikilink_count,
+        rfc5322_text = rfc_text,
+    }
+}
+
 // ---------------------------------------------------------------- core unified mail model & Memex letters
 
 struct MailAccount {
     id: str,
     label: str,
     email: str,
-    provider_kind: str, // "imap_smtp" | "jmap" | "memex_letter" (Gmail OAuth deferred to Item 338)
+    provider_kind: str, // "imap_smtp" | "jmap" | "memex_letter" (optional Gmail OAuth in later connector)
     host: str,
     port: int,
     keycard_id: str,
@@ -889,6 +1289,7 @@ struct MailMessage {
     date_rfc: str,
     body_text: str,
     attachments: [MailAttachment],
+    embed_cards: [MailEmbedRef],
     labels: [str],
     unread: bool,
     starred: bool,
@@ -957,6 +1358,7 @@ fn parse_rfc5322_message(raw: str, msg_id_local: str, account_id: str, source_ki
         date_rfc = date_raw,
         body_text,
         attachments,
+        embed_cards = [],
         labels = ["inbox"],
         unread = true,
         starred = false,
@@ -1024,6 +1426,7 @@ fn memex_letter_to_mail(
         date_rfc = sent_iso,
         body_text = body.trim(),
         attachments = [],
+        embed_cards = ml_extract_embed_refs(body),
         labels = ["letter", "inbox"],
         unread,
         starred = false,
@@ -1720,8 +2123,8 @@ fn sync_apply_jmap_changes(
 // ---------------------------------------------------------------- Keycard credential guard & MailProvider seam
 
 // r[impl mail.keycard-bridge]
-// Reserved seam: optional Gmail OAuth belongs to backlog Item 338.
-// Item 331 intentionally ships standard IMAP/SMTP, JMAP, and Memex-to-Memex letters only.
+// Reserved seam: optional Gmail OAuth arrives in a later connector.
+// Unified Mail ships standard IMAP/SMTP, JMAP, and Memex-to-Memex letters only.
 
 struct KeycardPermit {
     token_id: str,
@@ -1975,7 +2378,48 @@ fn mail_to_page_link(m: MailMessage, thread_id: str, page_slug: str) -> PageCita
     }
 }
 
-// ---------------------------------------------------------------- workspace state & a11y-kit tree adapter
+// ---------------------------------------------------------------- workspace state, facelocal split & a11y-kit tree adapter
+
+/// Per-viewer UI state isolated from CRDT writes (`facelocal` split).
+struct MailLocal {
+    active_tab: str,        // "inbox" | "compose" | "accounts" | "links"
+    search_query: str,
+    quick_filter: str,      // "all" | "unread" | "starred" | "letter"
+    selected_thread_id: str,
+    compose_account_id: str,
+    compose_to: str,
+    compose_cc: str,
+    compose_subject: str,
+    compose_body: str,
+    compose_embeds: str,
+    compose_attach: bool,
+    cite_target_page: str,
+    bridge_url: str,
+    sender_handle: str,
+    smtp_preview: str,
+    a11y_log: str,
+}
+
+fn default_mail_local() -> MailLocal {
+    MailLocal {
+        active_tab = "inbox",
+        search_query = "",
+        quick_filter = "all",
+        selected_thread_id = "",
+        compose_account_id = "acct-memex",
+        compose_to = "",
+        compose_cc = "",
+        compose_subject = "",
+        compose_body = "",
+        compose_embeds = "",
+        compose_attach = false,
+        cite_target_page = "project-notes",
+        bridge_url = "http://127.0.0.1:4188",
+        sender_handle = "alex",
+        smtp_preview = "",
+        a11y_log = "a11y-kit tree ready · user_seq=1",
+    }
+}
 
 struct MailDeskState {
     accounts: [MailAccount],
@@ -1991,30 +2435,33 @@ struct MailDeskState {
     last_note: str,
 }
 
+struct MailView {
+    core: MailDeskState,
+    local: MailLocal,
+}
+
+fn mail_local_of(v: MailView) -> MailLocal {
+    v.local
+}
+
+fn mail_with_local(v: MailView, loc: MailLocal) -> MailView {
+    MailView { local = loc, ..v }
+}
+
+fn mail_shared_unchanged(a: MailDeskState, b: MailDeskState) -> bool {
+    a.messages.len() == b.messages.len()
+        && a.outbox.len() == b.outbox.len()
+        && a.tasks_linked.len() == b.tasks_linked.len()
+        && a.events_linked.len() == b.events_linked.len()
+        && a.page_links.len() == b.page_links.len()
+        && a.user_seq == b.user_seq
+        && a.last_note == b.last_note
+}
+
+/// Clean empty default state: zero seeded demo emails or letters.
+/// Memex Letters start `live`; external IMAP/SMTP and JMAP accounts start `disconnected`.
 fn default_mail_desk_state() -> MailDeskState {
     let accounts: [MailAccount] = [
-        MailAccount {
-            id = "acct-fastmail",
-            label = "Fastmail Personal",
-            email = "alex@example.org",
-            provider_kind = "jmap",
-            host = "api.fastmail.com",
-            port = 443,
-            keycard_id = "kc-jmap-01",
-            enabled = true,
-            sync_status = "up_to_date",
-        },
-        MailAccount {
-            id = "acct-work",
-            label = "Work IMAP",
-            email = "alex@studio.example",
-            provider_kind = "imap_smtp",
-            host = "imap.studio.example",
-            port = 993,
-            keycard_id = "kc-imap-02",
-            enabled = true,
-            sync_status = "up_to_date",
-        },
         MailAccount {
             id = "acct-memex",
             label = "Memex Letters",
@@ -2024,10 +2471,41 @@ fn default_mail_desk_state() -> MailDeskState {
             port = 0,
             keycard_id = "kc-letter-03",
             enabled = true,
-            sync_status = "unified",
+            sync_status = "live",
+        },
+        MailAccount {
+            id = "acct-fastmail",
+            label = "Fastmail JMAP",
+            email = "",
+            provider_kind = "jmap",
+            host = "api.fastmail.com",
+            port = 443,
+            keycard_id = "kc-jmap-01",
+            enabled = false,
+            sync_status = "disconnected",
+        },
+        MailAccount {
+            id = "acct-work",
+            label = "Work IMAP",
+            email = "",
+            provider_kind = "imap_smtp",
+            host = "imap.studio.example",
+            port = 993,
+            keycard_id = "kc-imap-02",
+            enabled = false,
+            sync_status = "disconnected",
         },
     ];
     let permits: [KeycardPermit] = [
+        KeycardPermit {
+            token_id = "kc-letter-03",
+            issuer = "memex:owner",
+            account_id = "acct-memex",
+            scopes = ["mail:read", "mail:send"],
+            allowed_hosts = ["memex.local"],
+            expires_epoch = 1893456000,
+            revoked = false,
+        },
         KeycardPermit {
             token_id = "kc-jmap-01",
             issuer = "memex:owner",
@@ -2046,15 +2524,6 @@ fn default_mail_desk_state() -> MailDeskState {
             expires_epoch = 1893456000,
             revoked = false,
         },
-        KeycardPermit {
-            token_id = "kc-letter-03",
-            issuer = "memex:owner",
-            account_id = "acct-memex",
-            scopes = ["mail:read", "mail:send"],
-            allowed_hosts = ["memex.local"],
-            expires_epoch = 1893456000,
-            revoked = false,
-        },
     ];
     let cursors: [SyncCursor] = [
         SyncCursor {
@@ -2063,122 +2532,97 @@ fn default_mail_desk_state() -> MailDeskState {
             uidvalidity = 0,
             last_uid = 0,
             highest_modseq = 0,
-            jmap_state = "s104",
-            synced_count = 2,
+            jmap_state = "",
+            synced_count = 0,
             resets = 0,
         },
         SyncCursor {
             account_id = "acct-work",
             folder = "INBOX",
-            uidvalidity = 20261201,
-            last_uid = 42,
-            highest_modseq = 881,
+            uidvalidity = 0,
+            last_uid = 0,
+            highest_modseq = 0,
             jmap_state = "",
-            synced_count = 2,
+            synced_count = 0,
             resets = 0,
         },
-    ];
-    let att_pdf = MailAttachment {
-        filename = "q4-budget-notes.pdf",
-        mime_type = "application/pdf",
-        size_bytes = 48210,
-        digest_hex = mail_digest_hex("q4-budget-notes"),
-        content_id = "",
-        inline_part = false,
-    };
-    let messages: [MailMessage] = [
-        MailMessage {
-            id = "m1",
-            account_id = "acct-work",
-            source_kind = "imap_smtp",
-            folder = "INBOX",
-            uid = 41,
-            modseq = 879,
-            message_id = "<budget-1@studio.example>",
-            in_reply_to = "",
-            references = [],
-            from_addr = MailAddress { name = "Samira Patel", addr = "samira@studio.example" },
-            to_addrs = [MailAddress { name = "Alex Morgan", addr = "alex@studio.example" }],
-            cc_addrs = [],
-            subject = "Q4 Print Budget Review",
-            date_iso = "2026-12-18 09:15",
-            date_rfc = "Fri, 18 Dec 2026 09:15:00 -0500",
-            body_text = "Attached are the Q4 print estimates. Can we confirm the binder count before Friday noon?",
-            attachments = [att_pdf],
-            labels = ["inbox", "work", "finance"],
-            unread = false,
-            starred = true,
-            draft = false,
-        },
-        MailMessage {
-            id = "m2",
-            account_id = "acct-work",
-            source_kind = "imap_smtp",
-            folder = "INBOX",
-            uid = 42,
-            modseq = 881,
-            message_id = "<budget-2@studio.example>",
-            in_reply_to = "<budget-1@studio.example>",
-            references = ["<budget-1@studio.example>"],
-            from_addr = MailAddress { name = "Devon Brooks", addr = "devon@studio.example" },
-            to_addrs = [MailAddress { name = "Alex Morgan", addr = "alex@studio.example" }],
-            cc_addrs = [MailAddress { name = "Samira Patel", addr = "samira@studio.example" }],
-            subject = "Re: Q4 Print Budget Review",
-            date_iso = "2026-12-18 14:40",
-            date_rfc = "Fri, 18 Dec 2026 14:40:00 -0500",
-            body_text = "Let us meet Thursday at 10:00 to finalize the 250-copy print run and approve shipping.",
-            attachments = [],
-            labels = ["inbox", "work", "action"],
-            unread = true,
-            starred = true,
-            draft = false,
-        },
-        MailMessage {
-            id = "m3",
-            account_id = "acct-fastmail",
-            source_kind = "jmap",
-            folder = "INBOX",
-            uid = 0,
-            modseq = 0,
-            message_id = "<workshop-1@example.org>",
-            in_reply_to = "",
-            references = [],
-            from_addr = MailAddress { name = "Jordan Lee", addr = "jordan@example.org" },
-            to_addrs = [MailAddress { name = "Alex Morgan", addr = "alex@example.org" }],
-            cc_addrs = [],
-            subject = "Winter Workshop Schedule",
-            date_iso = "2026-12-19 08:05",
-            date_rfc = "Sat, 19 Dec 2026 08:05:00 -0500",
-            body_text = "Room 4B is booked for Saturday at 13:30. Bringing demo tablets and spare power strips.",
-            attachments = [],
-            labels = ["inbox", "events"],
-            unread = true,
-            starred = false,
-            draft = false,
-        },
-        memex_letter_to_mail(
-            "l1",
-            "@rowan",
-            "@alex",
-            "Field notes from the greenhouse",
-            "Dear Alex,\n\nI pinned the winter seed chart to our shared notebook. Write back when you review the labels.",
-            "2026-12-19 08:30",
-            "",
-            true,
-        ),
     ];
     MailDeskState {
         accounts,
         permits,
         cursors,
-        messages,
+        messages = [],
         outbox = [],
         tasks_linked = [],
         events_linked = [],
         page_links = [],
         now_epoch = 1797600000,
         user_seq = 1,
-        last_note = "Unified inbox ready: 3 accounts (IMAP/SMTP, JMAP, Memex Letters). Gmail OAuth deferred to Item 338.",
+        last_note = "Inbox ready (0 messages). Memex Letters are live; external IMAP/SMTP and JMAP accounts are disconnected. Optional Gmail OAuth arrives in a later connector.",
+    }
+}
+
+fn default_mail_state() -> MailDeskState {
+    default_mail_desk_state()
+}
+
+/// Compose and append a real Memex Letter into the unified store, parsing inline
+/// `![[page#card@pin]]` embeds plus any structured `extra_embeds` specifications.
+fn mail_send_letter(
+    st: MailDeskState,
+    id: str,
+    from_handle: str,
+    to_handle: str,
+    subject: str,
+    body: str,
+    sent_iso: str,
+    reply_to_id: str,
+    extra_embeds: str,
+) -> MailDeskState {
+    let base = memex_letter_to_mail(id, from_handle, to_handle, subject, body, sent_iso, reply_to_id, false);
+    let embeds = base.embed_cards;
+    for extra in ml_parse_embed_list(extra_embeds) {
+        if !ml_has_embed_addr(embeds, extra.card_addr) {
+            embeds.push(extra);
+        }
+    }
+    let letter = MailMessage { embed_cards = embeds, ..base };
+    let next_msgs = st.messages;
+    next_msgs.push(letter);
+    let next_ob = st.outbox;
+    next_ob.push(OutboxEntry {
+        id = "ob-" + id,
+        account_id = "acct-memex",
+        message_id = letter.message_id,
+        to_addr = to_handle.trim(),
+        subject = letter.subject,
+        body = letter.body_text,
+        attachments = [],
+        attempts = 1,
+        status = "sent",
+        last_error = "",
+    });
+    MailDeskState {
+        messages = next_msgs,
+        outbox = next_ob,
+        user_seq = st.user_seq + 1,
+        last_note = f"Sent Memex Letter '{letter.subject}' with {embeds.len()} embedded card(s).",
+        ..st
+    }
+}
+
+fn mail_set_account_status(st: MailDeskState, account_id: str, status: str, note: str) -> MailDeskState {
+    let next_accts = st.accounts.map(|a| {
+        if a.id == account_id {
+            MailAccount { sync_status = status, enabled = status == "live", ..a }
+        } else {
+            a
+        }
+    });
+    MailDeskState {
+        accounts = next_accts,
+        last_note = note,
+        ..st
     }
 }
 
@@ -2262,82 +2706,23 @@ fn mail_trigger_sync(st: MailDeskState, account_id: str) -> MailDeskState {
             ..st
         };
     }
-    if acct.provider_kind == "imap_smtp" {
-        let cur = st.cursors[1];
-        let resp = imap_parse_response("* 43 EXISTS\r\n* OK [UIDVALIDITY 20261201]\r\n* OK [UIDNEXT 44]\r\n* OK [HIGHESTMODSEQ 892]\r\nA2 OK SELECT completed");
-        let meta = imap_parse_select_meta(resp);
-        let delta_msg = MailMessage {
-            id = "m-sync-imap-43",
-            account_id = acct.id,
-            source_kind = "imap_smtp",
-            folder = "INBOX",
-            uid = 43,
-            modseq = 892,
-            message_id = "<budget-3@studio.example>",
-            in_reply_to = "<budget-2@studio.example>",
-            references = ["<budget-1@studio.example>", "<budget-2@studio.example>"],
-            from_addr = MailAddress { name = "Samira Patel", addr = "samira@studio.example" },
-            to_addrs = [MailAddress { name = "Alex Morgan", addr = "alex@studio.example" }],
-            cc_addrs = [],
-            subject = "Re: Q4 Print Budget Review",
-            date_iso = "2026-12-19 08:45",
-            date_rfc = "Sat, 19 Dec 2026 08:45:00 -0500",
-            body_text = "Confirmed! Shipping quote lowered by 8 percent with standard ground delivery.",
-            attachments = [],
-            labels = ["inbox", "work", "finance"],
-            unread = true,
-            starred = false,
-            draft = false,
-        };
-        let res = sync_apply_imap_delta(cur, st.messages, meta, [delta_msg]);
-        let next_cursors = st.cursors.map(|c| if c.account_id == cur.account_id { res.cursor } else { c });
+    if acct.provider_kind == "memex_letter" {
         return MailDeskState {
-            cursors = next_cursors,
-            messages = res.messages,
             user_seq = st.user_seq + 1,
-            last_note = res.note,
+            last_note = "Memex Letters are live in the local CRDT store.",
             ..st
         };
     }
-    if acct.provider_kind == "jmap" {
-        let cur = st.cursors[0];
-        let raw_j = "{\"oldState\":\"s104\",\"newState\":\"s105\",\"hasMoreChanges\":false,\"created\":[\"jm-99\"],\"updated\":[],\"destroyed\":[]}";
-        let ch = jmap_parse_changes_response(raw_j);
-        let delta_msg = MailMessage {
-            id = "m-sync-jmap-99",
-            account_id = acct.id,
-            source_kind = "jmap",
-            folder = "INBOX",
-            uid = 0,
-            modseq = 0,
-            message_id = "<digest-s105@example.org>",
-            in_reply_to = "",
-            references = [],
-            from_addr = MailAddress { name = "Rivera Labs", addr = "updates@example.org" },
-            to_addrs = [MailAddress { name = "Alex Morgan", addr = "alex@example.org" }],
-            cc_addrs = [],
-            subject = "December Release Notes",
-            date_iso = "2026-12-19 08:50",
-            date_rfc = "Sat, 19 Dec 2026 08:50:00 -0500",
-            body_text = "JMAP delta sync fetched one new message cleanly with zero duplicate ids.",
-            attachments = [],
-            labels = ["inbox", "updates"],
-            unread = true,
-            starred = false,
-            draft = false,
-        };
-        let res = sync_apply_jmap_changes(cur, st.messages, ch, [delta_msg]);
-        let next_cursors = st.cursors.map(|c| if c.account_id == cur.account_id { res.cursor } else { c });
+    if acct.sync_status != "live" {
         return MailDeskState {
-            cursors = next_cursors,
-            messages = res.messages,
             user_seq = st.user_seq + 1,
-            last_note = res.note,
+            last_note = f"{acct.label} is disconnected. Start the loopback mail bridge to sync live.",
             ..st
         };
     }
     MailDeskState {
-        last_note = "Memex Letters stay live and unified in real time.",
+        user_seq = st.user_seq + 1,
+        last_note = f"{acct.label} is live and waiting for bridge delta.",
         ..st
     }
 }
@@ -2445,7 +2830,189 @@ fn apply_mail_a11y_action(st: MailDeskState, req: MailA11yAction) -> MailA11yRes
     }
 }
 
-// ---------------------------------------------------------------- inline checks
+// ---------------------------------------------------------------- test fixtures & inline checks
+
+/// Synthetic fixtures used strictly by inline checks and offline bridge tests.
+/// Never returned by `default_mail_desk_state()`.
+fn mail_test_state() -> MailDeskState {
+    let base = default_mail_desk_state();
+    let cursors: [SyncCursor] = [
+        SyncCursor {
+            account_id = "acct-fastmail",
+            folder = "INBOX",
+            uidvalidity = 0,
+            last_uid = 0,
+            highest_modseq = 0,
+            jmap_state = "s104",
+            synced_count = 1,
+            resets = 0,
+        },
+        SyncCursor {
+            account_id = "acct-work",
+            folder = "INBOX",
+            uidvalidity = 20261201,
+            last_uid = 42,
+            highest_modseq = 881,
+            jmap_state = "",
+            synced_count = 2,
+            resets = 0,
+        },
+    ];
+    let att_pdf = MailAttachment {
+        filename = "q4-budget-notes.pdf",
+        mime_type = "application/pdf",
+        size_bytes = 48210,
+        digest_hex = mail_digest_hex("q4-budget-notes"),
+        content_id = "",
+        inline_part = false,
+    };
+    let messages: [MailMessage] = [
+        MailMessage {
+            id = "m1",
+            account_id = "acct-work",
+            source_kind = "imap_smtp",
+            folder = "INBOX",
+            uid = 41,
+            modseq = 879,
+            message_id = "<budget-1@studio.example>",
+            in_reply_to = "",
+            references = [],
+            from_addr = MailAddress { name = "Samira Patel", addr = "samira@studio.example" },
+            to_addrs = [MailAddress { name = "Alex Morgan", addr = "alex@studio.example" }],
+            cc_addrs = [],
+            subject = "Q4 Print Budget Review",
+            date_iso = "2026-12-18 09:15",
+            date_rfc = "Fri, 18 Dec 2026 09:15:00 -0500",
+            body_text = "Attached are the Q4 print estimates. Can we confirm the binder count before Friday noon?",
+            attachments = [att_pdf],
+            embed_cards = [],
+            labels = ["inbox", "work", "finance"],
+            unread = false,
+            starred = true,
+            draft = false,
+        },
+        MailMessage {
+            id = "m2",
+            account_id = "acct-work",
+            source_kind = "imap_smtp",
+            folder = "INBOX",
+            uid = 42,
+            modseq = 881,
+            message_id = "<budget-2@studio.example>",
+            in_reply_to = "<budget-1@studio.example>",
+            references = ["<budget-1@studio.example>"],
+            from_addr = MailAddress { name = "Devon Brooks", addr = "devon@studio.example" },
+            to_addrs = [MailAddress { name = "Alex Morgan", addr = "alex@studio.example" }],
+            cc_addrs = [MailAddress { name = "Samira Patel", addr = "samira@studio.example" }],
+            subject = "Re: Q4 Print Budget Review",
+            date_iso = "2026-12-18 14:40",
+            date_rfc = "Fri, 18 Dec 2026 14:40:00 -0500",
+            body_text = "Let us meet Thursday at 10:00 to finalize the 250-copy print run and approve shipping.",
+            attachments = [],
+            embed_cards = [],
+            labels = ["inbox", "work", "action"],
+            unread = true,
+            starred = true,
+            draft = false,
+        },
+        MailMessage {
+            id = "m3",
+            account_id = "acct-fastmail",
+            source_kind = "jmap",
+            folder = "INBOX",
+            uid = 0,
+            modseq = 0,
+            message_id = "<workshop-1@example.org>",
+            in_reply_to = "",
+            references = [],
+            from_addr = MailAddress { name = "Jordan Lee", addr = "jordan@example.org" },
+            to_addrs = [MailAddress { name = "Alex Morgan", addr = "alex@example.org" }],
+            cc_addrs = [],
+            subject = "Winter Workshop Schedule",
+            date_iso = "2026-12-19 08:05",
+            date_rfc = "Sat, 19 Dec 2026 08:05:00 -0500",
+            body_text = "Room 4B is booked for Saturday at 13:30. Bringing demo tablets and spare power strips.",
+            attachments = [],
+            embed_cards = [],
+            labels = ["inbox", "events"],
+            unread = true,
+            starred = false,
+            draft = false,
+        },
+        memex_letter_to_mail(
+            "l1",
+            "@fixture",
+            "@alex",
+            "Field notes from the greenhouse",
+            "See [[winter-seed-chart|winter seed chart]] and ![[winter-seed-chart#main|Seed Chart]].",
+            "2026-12-19 08:30",
+            "",
+            true,
+        ),
+    ];
+    MailDeskState { cursors, messages, ..base }
+}
+
+// Empty default state check (zero seeded demo messages, honest status, no internal IDs).
+check {
+    let st = default_mail_desk_state();
+    st.messages.len() == 0
+        && st.outbox.len() == 0
+        && st.accounts[0].sync_status == "live"
+        && st.accounts[1].sync_status == "disconnected"
+        && st.accounts[2].sync_status == "disconnected"
+        && !st.last_note.contains("338")
+}
+
+// MailLocal facelocal isolation check: local edits leave shared CRDT state unchanged.
+check {
+    let v0 = MailView { core = default_mail_desk_state(), local = default_mail_local() };
+    let loc1 = MailLocal { search_query = "from:alex", quick_filter = "letter", compose_body = "draft", ..mail_local_of(v0) };
+    let v1 = mail_with_local(v0, loc1);
+    mail_shared_unchanged(v0.core, v1.core)
+        && mail_local_of(v1).search_query == "from:alex"
+        && mail_local_of(v1).compose_body == "draft"
+}
+
+// Wikilink + cardaddr embed parsing and SMTP /~<handle> downgrade checks.
+check {
+    let links = ml_parse_wikilinks("Open [[notes]] or [[winter-seed-chart|winter seed chart]] and ![[winter-seed-chart#main@9@7|Seed Chart]].");
+    links.len() == 3
+        && links[0].target == "notes" && links[0].label == "notes" && !links[0].is_embed
+        && links[1].target == "winter-seed-chart" && links[1].label == "winter seed chart" && !links[1].is_embed
+        && links[2].target == "winter-seed-chart" && links[2].card_id == "main" && links[2].pin == "9@7" && links[2].is_embed
+}
+check {
+    let emb_opt = ml_parse_cardaddr_spec("winter-seed-chart:main@9@7");
+    let bad_empty = ml_parse_cardaddr_spec("");
+    let bad_trail = ml_parse_cardaddr_spec("winter-seed-chart:");
+    let ok = match emb_opt {
+        e? => e.page_id == "winter-seed-chart" && e.card_id == "main" && e.pin == "9@7" && e.card_addr == "winter-seed-chart:main@9@7",
+        null => false,
+    };
+    ok && bad_empty == null && bad_trail == null
+}
+check {
+    let letter = memex_letter_to_mail(
+        "lx-downgrade",
+        "@alex",
+        "team@example.org",
+        "Greenhouse Plan",
+        "Review [[winter-seed-chart|winter seed chart]] and ![[winter-seed-chart#main|Seed Chart]].",
+        "2026-12-19 10:00",
+        "",
+        false,
+    );
+    let dg = ml_downgrade_letter_for_smtp(letter, "https://memex.example/", "@alex");
+    letter.embed_cards.len() == 1
+        && dg.embed_count == 1
+        && dg.wikilink_count == 1
+        && dg.share_links.len() == 2
+        && dg.plain_body.contains("https://memex.example/~alex/winter-seed-chart")
+        && dg.plain_body.contains("https://memex.example/~alex/winter-seed-chart#main")
+        && dg.plain_body.contains("plain-text summary")
+        && !dg.plain_body.contains("![[")
+}
 
 // r[verify mail.rfc5322-mime]
 check {
@@ -2496,24 +3063,24 @@ check {
 
 // r[verify mail.threading-search]
 check {
-    let st = default_mail_desk_state();
+    let st = mail_test_state();
     let threads = build_threads(st.messages);
     threads.len() == 3
 }
 check {
-    let st = default_mail_desk_state();
+    let st = mail_test_state();
     let threads = build_threads(st.messages);
     let hits = filter_threads(threads, st.messages, "from:samira has:attachment is:starred");
     hits.len() == 1 && hits[0].subject == "Q4 Print Budget Review"
 }
 check {
-    let st = default_mail_desk_state();
+    let st = mail_test_state();
     let threads = build_threads(st.messages);
     let letters = filter_threads(threads, st.messages, "source:memex_letter is:unread");
     letters.len() == 1 && letters[0].subject == "Field notes from the greenhouse"
 }
 check {
-    let st = default_mail_desk_state();
+    let st = mail_test_state();
     let threads = build_threads(st.messages);
     let neg = filter_threads(threads, st.messages, "is:unread -label:work");
     neg.len() == 2
@@ -2524,7 +3091,7 @@ check imap_cmd_uid_fetch("A3", "43:*", "UID FLAGS BODY.PEEK[]", 881) == "A3 UID 
 check smtp_dot_unstuff(smtp_dot_stuff(".leading\nnormal")) == ".leading\nnormal"
 check smtp_parse_reply("250 OK queued").ok && !smtp_parse_reply("550 Denied").ok
 check {
-    let st = default_mail_desk_state();
+    let st = mail_test_state();
     let cur = st.cursors[1];
     let resp = imap_parse_response("* 1 EXISTS\r\n* OK [UIDVALIDITY 999999]\r\n* OK [UIDNEXT 2]\r\n* OK [HIGHESTMODSEQ 5]\r\nA1 OK SELECT");
     let meta = imap_parse_select_meta(resp);
@@ -2539,8 +3106,8 @@ check {
 
 // r[verify mail.keycard-bridge]
 check {
-    let st = default_mail_desk_state();
-    let read_only = st.permits[1];
+    let st = mail_test_state();
+    let read_only = st.permits[2];
     let allow_r = check_keycard_permit(read_only, st.now_epoch, "mail:read", "imap.studio.example");
     let deny_s = check_keycard_permit(read_only, st.now_epoch, "mail:send", "imap.studio.example");
     let deny_h = check_keycard_permit(read_only, st.now_epoch, "mail:read", "evil.example");
@@ -2565,7 +3132,7 @@ check {
 
 // r[verify mail.crosslinks]
 check {
-    let st = default_mail_desk_state();
+    let st = mail_test_state();
     let m = st.messages[1];
     let t = mail_to_task_draft(m, "thr-1", 101);
     let e = mail_to_calendar_draft(m, "2026-12-24 10:00", 45);
@@ -2573,7 +3140,7 @@ check {
     t.key == "MAIL-101" && t.title == "Q4 Print Budget Review" && e.duration_min == 45 && e.attendees.len() == 2 && p.typst_snippet.contains("parts/mail")
 }
 check {
-    let st = default_mail_desk_state();
+    let st = mail_test_state();
     let req_stale = MailA11yAction { target_id = mail_node_id("mail:root"), action = "sync", value = "acct-work", if_user_seq = 0 };
     let r_stale = apply_mail_a11y_action(st, req_stale);
     !r_stale.applied && r_stale.error == "user_intervened"

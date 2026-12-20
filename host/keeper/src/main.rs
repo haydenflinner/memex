@@ -1491,7 +1491,7 @@ async fn serve_http(
         }
     };
     println!(
-        "keeper: http   http://{addr}/ — POST /__feedback, GET /__keytrans/head, GET /__keytrans/log, GET /__push/vapid, POST /__push/subscribe, /__mls/keypackage, GET /.well-known/site.standard.publication/p/HANDLE, GET /p/HANDLE[/NAME]{}{}",
+        "keeper: http   http://{addr}/ — POST /__feedback, GET /__keytrans/head, GET /__keytrans/log, GET /__push/vapid, POST /__push/subscribe, /__mls/keypackage, /v1/fed/*, GET /.well-known/site.standard.publication/p/HANDLE, GET /p/HANDLE[/NAME]{}{}",
         if admtok.is_some() {
             ", /__admin/seize, /__admin/mint, /__admin/activity"
         } else {
@@ -1883,6 +1883,83 @@ async fn serve_http(
                             b"{\"ok\":true,\"ignored\":true}".to_vec(),
                         ),
                     }
+                }
+                ("OPTIONS", r) if r.starts_with("/v1/fed/") => {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\naccess-control-allow-origin: *\r\n\
+                              access-control-allow-methods: GET, POST, OPTIONS\r\n\
+                              access-control-allow-headers: content-type\r\n\
+                              content-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                ("GET", "/v1/fed/status") => {
+                    let out = world.lock().await.fed_status();
+                    ("application/json", serde_json::to_vec(&out).unwrap_or_default())
+                }
+                ("GET", "/v1/fed/account") => {
+                    let acct = query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("account_id="));
+                    let out = world.lock().await.fed_list_accounts(acct);
+                    ("application/json", serde_json::to_vec(&out).unwrap_or_default())
+                }
+                ("POST", "/v1/fed/account") => {
+                    let parsed = serde_json::from_slice::<literate_keeper::federation::AccountRecord>(body_bytes);
+                    let out = match parsed {
+                        Ok(rec) => serde_json::to_value(world.lock().await.fed_apply_account_record(&rec))
+                            .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "encode_error" })),
+                        Err(e) => serde_json::json!({ "ok": false, "error": format!("bad account record JSON: {e}") }),
+                    };
+                    ("application/json", serde_json::to_vec(&out).unwrap_or_default())
+                }
+                ("GET", "/v1/fed/permit") => {
+                    let out = world.lock().await.fed_list_permits();
+                    ("application/json", serde_json::to_vec(&out).unwrap_or_default())
+                }
+                ("POST", "/v1/fed/permit") => {
+                    let raw_val = serde_json::from_slice::<serde_json::Value>(body_bytes).unwrap_or_default();
+                    let out = if raw_val["action"].as_str() == Some("revoke") {
+                        let pid = raw_val["permit_id"].as_str().unwrap_or("");
+                        match world.lock().await.fed_revoke_permit(pid) {
+                            Ok(revoked) => serde_json::json!({ "ok": revoked, "permit_id": pid }),
+                            Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                        }
+                    } else {
+                        match serde_json::from_slice::<literate_keeper::federation::HostPermit>(body_bytes) {
+                            Ok(permit) => match world.lock().await.fed_store_permit(&permit) {
+                                Ok(()) => serde_json::json!({ "ok": true, "permit_id": permit.permit_id }),
+                                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                            },
+                            Err(e) => serde_json::json!({ "ok": false, "error": format!("bad permit JSON: {e}") }),
+                        }
+                    };
+                    ("application/json", serde_json::to_vec(&out).unwrap_or_default())
+                }
+                ("GET", "/v1/fed/peering") => {
+                    let out = world.lock().await.fed_get_peering();
+                    ("application/json", serde_json::to_vec(&out).unwrap_or_default())
+                }
+                ("POST", "/v1/fed/peering") => {
+                    let parsed = serde_json::from_slice::<literate_keeper::federation::PeeringUpdate>(body_bytes);
+                    let out = match parsed {
+                        Ok(upd) => world.lock().await.fed_update_peering(&upd),
+                        Err(e) => serde_json::json!({ "ok": false, "error": format!("bad peering JSON: {e}") }),
+                    };
+                    ("application/json", serde_json::to_vec(&out).unwrap_or_default())
+                }
+                ("POST", "/v1/fed/deliver") => {
+                    let parsed = serde_json::from_slice::<literate_keeper::federation::DeliveryRequest>(body_bytes);
+                    let out = match parsed {
+                        Ok(req) => match world.lock().await.fed_deliver(&req) {
+                            Ok(receipt) => serde_json::json!({ "ok": true, "receipt": receipt }),
+                            Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                        },
+                        Err(e) => serde_json::json!({ "ok": false, "error": format!("bad delivery JSON: {e}") }),
+                    };
+                    ("application/json", serde_json::to_vec(&out).unwrap_or_default())
                 }
                 (m, _) if m != "GET" => {
                     let _ = sock

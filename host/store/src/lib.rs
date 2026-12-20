@@ -5,6 +5,8 @@
 //! update-callers UI, not a silent last-write-win.
 
 pub mod blobs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod deletion_guard;
 pub mod identity;
 pub mod namespace;
 pub mod workspace;
@@ -15,6 +17,8 @@ pub mod workspace;
 pub use hash as extract;
 
 pub use blobs::{is_blob_hash, BlobDir};
+#[cfg(not(target_arch = "wasm32"))]
+pub use deletion_guard::{DeletionGuardError, DeletionGuardKeyStore};
 pub use extract::{
     apply_item, apply_item_span, at_byte, at_line, caller_count, callers, callers_counts_overlay,
     callers_overlay, callers_page_overlay, extract, fn_count, fn_counts_overlay, hash_item,

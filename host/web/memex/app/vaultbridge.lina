@@ -1,0 +1,321 @@
+// Lazy browser host bridge for `parts/vault` (`@card(vaultdesk)`).
+//
+// Loaded strictly via dynamic `js_import("./vaultbridge")` from
+// `app/rendertree.lina` so `bundlemanifest.lina` and the eager chunk budget
+// stay completely flat. Composes over existing `host/web/memex/secrets.lina`
+// (`wrapSecret` / `unwrapSecret` / `isWrappedSecret`, byte-compatible with
+// `host/seal/src/escrow.rs` PBKDF2-SHA-256 -> AES-256-GCM), `../page` Loro
+// `Doc`, `./bakes`, `./vault`, `./state/desk.svelte`, `./state/net.svelte`,
+// and `./pages`.
+//
+// Only encrypted sealed envelopes (`vault/entries` card prop) ever touch the
+// shared Loro `Doc`. Plaintext secrets stay in viewer-local memory and the
+// `30s` TTL clipboard scrub timer clears `navigator.clipboard` when due.
+
+/// Card prop key holding the encrypted `SealedVaultEnvelope` JSON string.
+const VAULT_ENTRIES_PROP: str = "vault/entries";
+
+/// Envelope schema tag matching `vault-desk-kit.lina`.
+const VAULT_ENVELOPE_SCHEMA: str = "memex.vault.sealed.v1";
+
+/// Clipboard scrub contract identifier matching `vault-desk-kit.lina`.
+const VAULT_SCRUB_CONTRACT: str = "memex.clipboard.scrub.v1";
+
+/// Default clipboard auto-clear delay in seconds.
+const VAULT_DEFAULT_SCRUB_SEC: float = 30.0;
+
+struct VaultClipboardStatus {
+    ok: bool,
+    scrubbed: bool,
+    status: str,
+    token: str,
+    ttl_sec: float,
+    contract: str,
+}
+
+const activeScrubTimer: JsAny? @ts(private) @ts(mutable) = null;
+const activeScrubToken: str @ts(private) @ts(mutable) = "";
+
+fn nextScrubToken() -> str @ts(private) {
+    return "scrub-" + str_of(Math::floor(Date::now())) + "-" + str_of(Math::floor(Math::random() * 100000));
+}
+
+async fn loadSecretsMod() -> JsAny @ts(private) {
+    return (await js_import("../secrets"));
+}
+
+async fn loadPageMod() -> JsAny @ts(private) {
+    return (await js_import("../page"));
+}
+
+async fn loadVaultMod() -> JsAny @ts(private) {
+    return (await js_import("./vault"));
+}
+
+async fn loadBakesMod() -> JsAny @ts(private) {
+    return (await js_import("./bakes"));
+}
+
+async fn loadDeskMod() -> JsAny @ts(private) {
+    return (await js_import("./state/desk.svelte"));
+}
+
+async fn loadNetMod() -> JsAny @ts(private) {
+    return (await js_import("./state/net.svelte"));
+}
+
+async fn loadPagesMod() -> JsAny @ts(private) {
+    return (await js_import("./pages"));
+}
+
+/// Checks whether a candidate string looks like an encrypted `WrappedSecret` /
+/// `SealedVaultEnvelope` JSON object (never raw plaintext).
+// r[impl vault.desk.model-totp]
+async fn isSealedVaultJson(raw: str) -> bool {
+    if (not raw) {
+        return false;
+    }
+    let sec = (await loadSecretsMod());
+    return sec.isWrappedSecret(raw);
+}
+
+/// Encrypts serialized vault entries under `passphrase` using OWASP
+/// PBKDF2-SHA-256 -> AES-256-GCM (`host/seal` `escrow` wire format).
+// r[impl vault.desk.model-totp]
+async fn sealVaultEntries(passphrase: str, plaintextJson: str, itemCount: float, epoch: float) -> str {
+    let sec = (await loadSecretsMod());
+    let bytes = TextEncoder::new().encode(plaintextJson);
+    let wrapped = (await sec.wrapSecret(passphrase, bytes));
+    let envelope = {
+        schema: VAULT_ENVELOPE_SCHEMA,
+        v: wrapped.v,
+        kdf: wrapped.kdf,
+        iter: wrapped.iter,
+        salt: wrapped.salt,
+        iv: wrapped.iv,
+        ct: wrapped.ct,
+        item_count: itemCount,
+        seal_epoch: epoch,
+        updated_at: Math::floor(Date::now() / 1000),
+    };
+    return json_stringify(envelope);
+}
+
+/// Decrypts a `SealedVaultEnvelope` JSON string into memory only. Returns
+/// `null` on wrong passphrase, tamper, or invalid envelope format.
+// r[impl vault.desk.model-totp]
+async fn openVaultEntries(passphrase: str, envelopeJson: str) -> str? {
+    if ((not passphrase) or (not envelopeJson)) {
+        return null;
+    }
+    ({
+        let sec = (await loadSecretsMod());
+        if (not sec.isWrappedSecret(envelopeJson)) {
+            return null;
+        }
+        let plainBytes = (await sec.unwrapSecret(passphrase, envelopeJson));
+        return TextDecoder::new().decode(plainBytes);
+    }) absolve |_err| {
+        return null;
+    }
+}
+
+/// Persists ONLY an encrypted `SealedVaultEnvelope` onto the vault card's
+/// `vault/entries` Loro `Doc` prop. Plaintext payloads are strictly refused.
+// r[impl vault.desk.model-totp]
+async fn persistVaultEnvelope(doc: JsAny?, cardId: str, envelopeJson: str) -> bool {
+    if ((not doc) or (not cardId)) {
+        return false;
+    }
+    let valid = (await isSealedVaultJson(envelopeJson));
+    if (not valid) {
+        return false;
+    }
+    doc.setCardProp(cardId, VAULT_ENTRIES_PROP, envelopeJson);
+    doc.dirty();
+    doc.flush();
+    let pageMod = (await loadPageMod());
+    (await pageMod.Doc.drain());
+    let netMod = (await loadNetMod());
+    let pageId = str_of(doc.id ?? "");
+    if pageId {
+        (await netMod.net.session?.ensureRoster(pageId).catch(|| ""));
+    }
+    return true;
+}
+
+/// Reads the persisted encrypted `vault/entries` envelope from a card object.
+fn readVaultEnvelope(card: JsAny?) -> str? {
+    if (not card) {
+        return null;
+    }
+    let props = js_at(card, "props");
+    if (not props) {
+        return null;
+    }
+    let raw = js_at(props, VAULT_ENTRIES_PROP);
+    if (not raw) {
+        return null;
+    }
+    return str_of(raw);
+}
+
+/// Returns basic workspace metadata from the lazy host modules (`./bakes`,
+/// `./vault`, `./state/desk.svelte`, `./pages`) without eager imports.
+async fn vaultWorkspaceInfo(pageName: str) -> JsAny {
+    let bakesMod = (await loadBakesMod());
+    let deskMod = (await loadDeskMod());
+    let _vaultMod = (await loadVaultMod());
+    let _pagesMod = (await loadPagesMod());
+    let id = bakesMod.pageIdFor(pageName);
+    return {
+        page: pageName,
+        page_id: id ?? "",
+        active_page: str_of(deskMod.desk?.pageName ?? ""),
+        prop_key: VAULT_ENTRIES_PROP,
+    };
+}
+
+/// Clears the system clipboard immediately if `token` matches the active scrub
+/// slot (or when `token` is empty). Reports honest status.
+// r[impl vault.desk.scrub-hygiene]
+async fn clearClipboardNow(token: str) -> VaultClipboardStatus {
+    if (token != "") and (activeScrubToken != "") and (token != activeScrubToken) {
+        return {
+            ok: false,
+            scrubbed: false,
+            status: "Skipped scrub: newer clipboard copy is active",
+            token: activeScrubToken,
+            ttl_sec: 0,
+            contract: VAULT_SCRUB_CONTRACT,
+        };
+    }
+    if activeScrubTimer != null {
+        clearTimeout(activeScrubTimer);
+        activeScrubTimer = null;
+    }
+    activeScrubToken = "";
+    ({
+        let nav = js_as(globalThis, "any").navigator;
+        if nav?.clipboard?.writeText {
+            (await nav.clipboard.writeText(""));
+            return {
+                ok: true,
+                scrubbed: true,
+                status: "Clipboard cleared via " + VAULT_SCRUB_CONTRACT,
+                token: token,
+                ttl_sec: 0,
+                contract: VAULT_SCRUB_CONTRACT,
+            };
+        }
+        return {
+            ok: false,
+            scrubbed: false,
+            status: "Clipboard API unavailable in this context",
+            token: token,
+            ttl_sec: 0,
+            contract: VAULT_SCRUB_CONTRACT,
+        };
+    }) absolve |_err| {
+        return {
+            ok: false,
+            scrubbed: false,
+            status: "Clipboard clear denied by browser permissions",
+            token: token,
+            ttl_sec: 0,
+            contract: VAULT_SCRUB_CONTRACT,
+        };
+    }
+}
+
+/// Writes `secret` to the browser clipboard and schedules an automatic clear
+/// after `ttlSec` seconds (default `30s`) under `memex.clipboard.scrub.v1`.
+// r[impl vault.desk.scrub-hygiene]
+async fn copyWithTtlScrub(secret: str, ttlSec: float = VAULT_DEFAULT_SCRUB_SEC) -> VaultClipboardStatus {
+    let ttl = if ttlSec > 0 { ttlSec } else { VAULT_DEFAULT_SCRUB_SEC };
+    let tok = nextScrubToken();
+    if activeScrubTimer != null {
+        clearTimeout(activeScrubTimer);
+        activeScrubTimer = null;
+    }
+    activeScrubToken = tok;
+    ({
+        let nav = js_as(globalThis, "any").navigator;
+        if (not nav?.clipboard?.writeText) {
+            return {
+                ok: false,
+                scrubbed: false,
+                status: "Clipboard API unavailable (manual copy required)",
+                token: tok,
+                ttl_sec: ttl,
+                contract: VAULT_SCRUB_CONTRACT,
+            };
+        }
+        (await nav.clipboard.writeText(secret));
+        activeScrubTimer = setTimeout(|| {
+            if activeScrubToken == tok {
+                let _ = clearClipboardNow(tok);
+            }
+        }, ttl * 1000);
+        return {
+            ok: true,
+            scrubbed: false,
+            status: "Copied · auto-clear scheduled in " + str_of(ttl) + "s",
+            token: tok,
+            ttl_sec: ttl,
+            contract: VAULT_SCRUB_CONTRACT,
+        };
+    }) absolve |_err| {
+        return {
+            ok: false,
+            scrubbed: false,
+            status: "Clipboard write denied by browser permissions",
+            token: tok,
+            ttl_sec: ttl,
+            contract: VAULT_SCRUB_CONTRACT,
+        };
+    }
+}
+
+/// Minimal event observer invoked lazily by `rendertree.lina` when a
+/// `vaultdesk` card dispatches a UI action (copy/scrub/lock).
+// r[impl vault.desk.ui-a11y]
+fn handleVaultCardEvent(card: JsAny, ev: JsAny) -> () {
+    let evTarget = js_at(js_at(ev, "event"), "currentTarget");
+    let ariaLabel = "";
+    if (evTarget and evTarget.getAttribute) {
+        ariaLabel = str_of(evTarget.getAttribute("aria-label") ?? "");
+    }
+    let action = (if ariaLabel != "" { ariaLabel } else { str_of(js_at(ev, "action") ?? js_at(ev, "label") ?? "") });
+    if action == "" {
+        return;
+    }
+    let lowered = action.to_lower();
+    if lowered.contains("scrub now") or lowered.contains("lock") {
+        let _ = clearClipboardNow("");
+        return;
+    }
+    if (lowered.contains("copy") and lowered.contains("30s")) {
+        let local = js_at(card, "local");
+        let revealed = "";
+        if local {
+            let direct = js_at(local, "revealed_plaintext");
+            if direct {
+                revealed = str_of(direct);
+            } else {
+                let rawLocal = js_at(local, "ui.vault_desk");
+                if (rawLocal and json_is_str(rawLocal)) {
+                    ({
+                        let parsed = json_parse(rawLocal);
+                        revealed = str_of(js_at(parsed, "revealed_plaintext") ?? "");
+                    }) absolve |_err| {
+                        revealed = "";
+                    }
+                }
+            }
+        }
+        if revealed != "" {
+            let _ = copyWithTtlScrub(revealed, VAULT_DEFAULT_SCRUB_SEC);
+        }
+    }
+}
