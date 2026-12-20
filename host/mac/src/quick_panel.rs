@@ -21,7 +21,7 @@ pub const DAILY_PANEL_SLOT_ID: &str = "win-mac-daily";
 pub const DAILY_PANEL_TITLE: &str = "Daily Note";
 pub const DAILY_PANEL_AUTOSAVE: &str = "MemexDailyPanel";
 pub const DAILY_PANEL_PAGE: &str = "parts/daily-note";
-pub const DAILY_DEFAULT_HOTKEY: &str = "Option+Shift+D";
+pub const DAILY_DEFAULT_HOTKEY: &str = "Option+N";
 
 pub const MIN_QUICK_W: f64 = 360.0;
 pub const MIN_QUICK_H: f64 = 240.0;
@@ -33,6 +33,7 @@ pub const DEFAULT_DAILY_H: f64 = 520.0;
 /// macOS virtual key codes for global summon/hide hotkeys.
 pub const KEYCODE_A: u32 = 0;
 pub const KEYCODE_D: u32 = 2;
+pub const KEYCODE_N: u32 = 45;
 pub const KEYCODE_SPACE: u32 = 49;
 pub const KEYCODE_ESCAPE: u32 = 53;
 
@@ -85,19 +86,19 @@ impl HotkeyBinding {
         }
     }
 
-    /// Default Floating Daily Note chord (`Option+Shift+D`).
+    /// Default Floating Daily Note chord (`Option+N` / `Alt+N`).
     pub fn daily_default() -> Self {
         Self {
-            key_code: KEYCODE_D,
+            key_code: KEYCODE_N,
             option: true,
             cmd: false,
             ctrl: false,
-            shift: true,
+            shift: false,
             label: DAILY_DEFAULT_HOTKEY.to_string(),
         }
     }
 
-    /// Parse a human-readable hotkey like `"Option+Shift+D"` or `"Alt-Shift-N"`.
+    /// Parse a human-readable hotkey like `"Option+N"` or `"Alt-N"`.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -146,7 +147,7 @@ impl HotkeyBinding {
             "k" => (40, "K"),
             "l" => (37, "L"),
             "m" => (46, "M"),
-            "n" => (45, "N"),
+            "n" => (KEYCODE_N, "N"),
             "o" => (31, "O"),
             "p" => (35, "P"),
             "q" => (12, "Q"),
@@ -766,7 +767,7 @@ pub fn route_hotkey(
 }
 
 /// Route a pressed key event across Memex Quick (`Option+Space`), scoped
-/// Escape, and the configurable Floating Daily Note hotkey (`Option+Shift+D`).
+/// Escape, and the configurable Floating Daily Note hotkey (`Option+N` / `Alt+N`).
 /// `Option+A` always returns `Ignore` so it never collides with quick-input.
 pub fn route_hotkey_with_daily(
     key_code: u32,
@@ -2262,15 +2263,42 @@ mod tests {
     fn daily_hotkey_rejects_option_space_and_option_a_conflicts() {
         let mut state = QuickPanelState::new(None);
         assert_eq!(state.daily_hotkey.label, DAILY_DEFAULT_HOTKEY);
+        assert_eq!(state.daily_hotkey.label, "Option+N");
+        assert_eq!(state.daily_hotkey.key_code, KEYCODE_N);
+        assert!(state.daily_hotkey.option && !state.daily_hotkey.shift);
+        assert_eq!(
+            HotkeyBinding::parse("Option+N").unwrap(),
+            HotkeyBinding::daily_default()
+        );
+        assert_eq!(
+            HotkeyBinding::parse("Alt+N").unwrap(),
+            HotkeyBinding::daily_default()
+        );
+        assert_eq!(
+            HotkeyBinding::parse("alt-n").unwrap(),
+            HotkeyBinding::daily_default()
+        );
         assert!(state.set_daily_hotkey("Option+Space").is_err());
         assert!(state.set_daily_hotkey("Alt-Space").is_err());
         assert!(state.set_daily_hotkey("Option+A").is_err());
         assert!(state.set_daily_hotkey("alt+a").is_err());
-        assert!(state.set_daily_hotkey("D").is_err());
+        assert!(state.set_daily_hotkey("N").is_err());
         assert!(state.set_daily_hotkey("").is_err());
         assert!(state.set_daily_hotkey("Option+UnknownKey").is_err());
         assert_eq!(state.daily_hotkey.label, DAILY_DEFAULT_HOTKEY);
 
+        assert_eq!(
+            route_hotkey_with_daily(
+                KEYCODE_N,
+                true,
+                false,
+                false,
+                false,
+                false,
+                &state.daily_hotkey
+            ),
+            HotkeyAction::ToggleDaily
+        );
         assert_eq!(
             route_hotkey_with_daily(
                 KEYCODE_D,
@@ -2281,7 +2309,7 @@ mod tests {
                 false,
                 &state.daily_hotkey
             ),
-            HotkeyAction::ToggleDaily
+            HotkeyAction::Ignore
         );
         assert_eq!(
             route_hotkey_with_daily(
@@ -2311,12 +2339,8 @@ mod tests {
         let updated = state.set_daily_hotkey("alt-shift-n").unwrap();
         assert_eq!(updated.label, "Option+Shift+N");
         assert_eq!(
-            route_hotkey_with_daily(45, true, false, false, true, false, &state.daily_hotkey),
-            HotkeyAction::ToggleDaily
-        );
-        assert_eq!(
             route_hotkey_with_daily(
-                KEYCODE_D,
+                KEYCODE_N,
                 true,
                 false,
                 false,
@@ -2324,8 +2348,23 @@ mod tests {
                 false,
                 &state.daily_hotkey
             ),
+            HotkeyAction::ToggleDaily
+        );
+        assert_eq!(
+            route_hotkey_with_daily(
+                KEYCODE_N,
+                true,
+                false,
+                false,
+                false,
+                false,
+                &state.daily_hotkey
+            ),
             HotkeyAction::Ignore
         );
+
+        let restored = state.set_daily_hotkey("Alt+N").unwrap();
+        assert_eq!(restored, HotkeyBinding::daily_default());
     }
 
     // r[verify daily.mac-panel]

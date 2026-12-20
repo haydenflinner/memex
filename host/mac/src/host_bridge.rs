@@ -1348,7 +1348,7 @@ mod tests {
             .unwrap();
         assert_eq!(shown["ok"], true);
         assert_eq!(shown["title"], "Daily Note");
-        assert_eq!(shown["shortcut"], "Option+Shift+D");
+        assert_eq!(shown["shortcut"], "Option+N");
         assert_eq!(shown["pinned"], true);
         assert_eq!(shown["visible"], true);
         assert_eq!(shown["bounds"]["w"], 400.0);
@@ -1374,6 +1374,12 @@ mod tests {
             .unwrap();
         assert_eq!(ok_hotkey["ok"], true);
         assert_eq!(ok_hotkey["shortcut"], "Option+Shift+J");
+
+        let alt_n = bridge
+            .handle(&json!({ "op": "panel.daily_hotkey", "shortcut": "Alt+N" }))
+            .unwrap();
+        assert_eq!(alt_n["ok"], true);
+        assert_eq!(alt_n["shortcut"], "Option+N");
 
         let hidden = bridge.handle(&json!({ "op": "panel.daily_hide" })).unwrap();
         assert_eq!(hidden["visible"], false);
