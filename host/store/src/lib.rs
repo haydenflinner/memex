@@ -9,6 +9,8 @@ pub mod blobs;
 pub mod deletion_guard;
 pub mod identity;
 pub mod namespace;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod shared_folder;
 pub mod workspace;
 
 /// Extraction/canonicalization/hashing machinery lives in `mimas-hash`
@@ -26,6 +28,13 @@ pub use extract::{
 };
 pub use identity::{claim_bytes, verify_claim, Identity};
 pub use namespace::{Binding, Namespace, KIND as NAMESPACE_KIND};
+#[cfg(not(target_arch = "wasm32"))]
+pub use shared_folder::{
+    apply_mirror_plan, decode_manifest, encode_manifest, format_conflict_copy_path, list_snapshots,
+    load_snapshot, manifest_snapshot_hash, plan_reconcile, resolve_under_root, scan_root,
+    snapshot_dir, validate_rel_path, validate_scope_id, write_snapshot, FolderManifest,
+    ManifestEntry, MirrorReport, ReconcileOp, ReconcilePlan, SharedFolderError, SyncBinding,
+};
 pub use workspace::{InstanceEntry, PageEntry, Workspace, KIND as WORKSPACE_KIND};
 
 /// Hash every top-level function, store the bytes, bind the names.

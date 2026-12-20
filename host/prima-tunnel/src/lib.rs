@@ -40,6 +40,7 @@ pub mod mesh;
 pub mod registry;
 pub mod route;
 pub mod socks;
+pub mod split_dns;
 #[cfg(feature = "ticket")]
 pub mod ticket;
 pub mod url;

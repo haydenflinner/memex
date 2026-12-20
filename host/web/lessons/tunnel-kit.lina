@@ -1089,3 +1089,245 @@ check {
         && after_close.status_code == 410
         && verify_tunnel_state_has_no_bearer_secret(encoded_state)
 }
+
+// ---------------------------------------------------------------- opt-in Tier 2 Split-DNS
+
+const SPLIT_DNS_DEFAULT_LISTEN: str = "127.0.0.1:5354";
+const SPLIT_DNS_DEFAULT_UPSTREAM: str = "1.1.1.1:53";
+const SPLIT_DNS_DEFAULT_CIDR: str = "10.99.0.0/16";
+const SPLIT_DNS_MACOS_LABEL: str = "tech.vannevar.prima-tunnel.dns";
+
+struct SplitDnsPeer {
+    slug: str,
+    vip: str,
+    endpoint_id: str,
+    grant_basis: str,
+    rebind_count: int,
+    revoked: bool,
+}
+
+struct SplitDnsConfig {
+    enabled: bool,
+    domain: str,
+    listen: str,
+    upstream: str,
+    vip_cidr: str,
+    platform: str,
+    peers: [SplitDnsPeer],
+}
+
+fn default_split_dns_config() -> SplitDnsConfig {
+    SplitDnsConfig {
+        enabled = false,
+        domain = "",
+        listen = SPLIT_DNS_DEFAULT_LISTEN,
+        upstream = SPLIT_DNS_DEFAULT_UPSTREAM,
+        vip_cidr = SPLIT_DNS_DEFAULT_CIDR,
+        platform = "macos",
+        peers = [],
+    }
+}
+
+fn normalize_dns_suffix(raw: str) -> str {
+    let s = raw.trim().to_lower();
+    let trimmed = if s.ends_with(".") { s.slice(0, s.len() - 1) } else { s };
+    if trimmed == "" || trimmed.len() > 253 || trimmed.starts_with(".") {
+        return "";
+    }
+    for label in trimmed.split(".") {
+        if !is_valid_tunnel_slug(label) {
+            return "";
+        }
+    }
+    trimmed
+}
+
+fn is_valid_dns_suffix(raw: str) -> bool {
+    normalize_dns_suffix(raw) != ""
+}
+
+fn split_dns_matches_suffix(qname: str, suffix: str) -> bool {
+    let norm_suffix = normalize_dns_suffix(suffix);
+    if norm_suffix == "" {
+        return false;
+    }
+    let norm_q = qname.trim().to_lower();
+    let q = if norm_q.ends_with(".") { norm_q.slice(0, norm_q.len() - 1) } else { norm_q };
+    let dot_suffix = f".{norm_suffix}";
+    if !q.ends_with(dot_suffix) {
+        return false;
+    }
+    let stem = q.slice(0, q.len() - dot_suffix.len());
+    let labels = stem.split(".");
+    if labels.len() == 1 {
+        return is_valid_tunnel_slug(labels[0]);
+    }
+    if labels.len() == 2 {
+        return is_valid_tunnel_slug(labels[0]) && is_valid_tunnel_slug(labels[1]);
+    }
+    false
+}
+
+fn sd_hash_32(input: str) -> int {
+    let h = 2166136261;
+    let m = 2147483647;
+    for ch in input.chars() {
+        h = (h * 131 + tn_char_code(ch)) mod m;
+    }
+    if h < 0 { -h } else { h }
+}
+
+/// Deterministic virtual IPv4 allocator inside `10.99.0.0/16` (`10.99.0.2..254.254`).
+// r[impl tunnel.split-dns.vip]
+fn split_dns_allocate_vip(slug: str, existing: [SplitDnsPeer]) -> str {
+    let used: {str: bool} = {:};
+    for p in existing {
+        if p.slug == slug {
+            return p.vip;
+        }
+        used[p.vip] = true;
+    }
+    let span = 65533;
+    let start = sd_hash_32(slug) mod span;
+    for offset in 0..128 {
+        let host_id = 2 + ((start + offset) mod span);
+        let hi = host_id / 256;
+        let lo = host_id mod 256;
+        let hi_int = hi.floor();
+        let cand = f"10.99.{hi_int}.{lo}";
+        if !(used.get(cand) ?? false) {
+            return cand;
+        }
+    }
+    "10.99.0.2"
+}
+
+/// Register or refresh an authorized Contacts/Circles or Keycard peer VIP.
+/// Unauthorized peers or missing `+net` grants are refused.
+// r[impl tunnel.split-dns.vip]
+fn split_dns_register_peer(
+    cfg: SplitDnsConfig,
+    slug_raw: str,
+    endpoint_id: str,
+    grant_basis: str,
+    has_net_effect: bool,
+    scope_allowed: bool,
+) -> SplitDnsConfig {
+    let slug = slug_raw.trim().to_lower();
+    if !is_valid_tunnel_slug(slug) || endpoint_id.trim() == "" {
+        return cfg;
+    }
+    if grant_basis.trim() == "" || !has_net_effect || !scope_allowed {
+        return cfg;
+    }
+    for p in cfg.peers {
+        if p.slug == slug && p.revoked {
+            return cfg;
+        }
+    }
+    let vip = split_dns_allocate_vip(slug, cfg.peers);
+    let next_peers: [SplitDnsPeer] = [];
+    let replaced = false;
+    for p in cfg.peers {
+        if p.slug == slug {
+            next_peers.push(SplitDnsPeer {
+                slug,
+                vip,
+                endpoint_id,
+                grant_basis,
+                rebind_count = p.rebind_count + 1,
+                revoked = false,
+            });
+            replaced = true;
+        } else {
+            next_peers.push(p);
+        }
+    }
+    if !replaced {
+        next_peers.push(SplitDnsPeer {
+            slug,
+            vip,
+            endpoint_id,
+            grant_basis,
+            rebind_count = 0,
+            revoked = false,
+        });
+    }
+    SplitDnsConfig { peers = next_peers, ..cfg }
+}
+
+fn split_dns_revoke_peer(cfg: SplitDnsConfig, slug_raw: str) -> SplitDnsConfig {
+    let slug = slug_raw.trim().to_lower();
+    let next_peers: [SplitDnsPeer] = [];
+    for p in cfg.peers {
+        if p.slug == slug {
+            next_peers.push(SplitDnsPeer { revoked = true, ..p });
+        } else {
+            next_peers.push(p);
+        }
+    }
+    SplitDnsConfig { peers = next_peers, ..cfg }
+}
+
+fn split_dns_preview_command(cfg: SplitDnsConfig, action: str) -> str {
+    let dom = normalize_dns_suffix(cfg.domain);
+    let shown_dom = if dom != "" { dom } else { "<suffix>" };
+    f"tools/memex mesh dns {action} --domain {shown_dom} --listen {cfg.listen} --upstream {cfg.upstream} --platform {cfg.platform}"
+}
+
+fn split_dns_resolver_preview(cfg: SplitDnsConfig) -> str {
+    let dom = normalize_dns_suffix(cfg.domain);
+    if dom == "" {
+        return "Set a user-configured DNS suffix (e.g. mesh.example) to preview resolver config.";
+    }
+    if cfg.platform == "linux" {
+        return [
+            f"# /etc/systemd/resolved.conf.d/prima-tunnel-{dom.replace(".", "-")}.conf",
+            "[Resolve]",
+            f"DNS={cfg.listen}",
+            f"Domains=~{dom}",
+            "DNSSEC=no",
+            "DNSOverTLS=no",
+        ].join("\n");
+    }
+    let parts = cfg.listen.split(":");
+    let port = if parts.len() >= 2 { parts[parts.len() - 1] } else { "5354" };
+    let host = if parts.len() >= 2 { parts[0] } else { "127.0.0.1" };
+    [
+        f"# /etc/resolver/{dom} ({SPLIT_DNS_MACOS_LABEL})",
+        f"nameserver {host}",
+        f"port {port}",
+        "search_order 1",
+        "timeout 2",
+    ].join("\n")
+}
+
+// r[verify tunnel.split-dns.resolver]
+// r[verify tunnel.split-dns.vip]
+// r[verify tunnel.split-dns.install]
+check !default_split_dns_config().enabled
+check default_split_dns_config().domain == ""
+check normalize_dns_suffix("Mesh.Example.") == "mesh.example"
+check !is_valid_dns_suffix("") && !is_valid_dns_suffix("-bad.example")
+check split_dns_matches_suffix("laptop.mesh.example", "mesh.example")
+check split_dns_matches_suffix("postgres.laptop.mesh.example", "mesh.example")
+check !split_dns_matches_suffix("app.vannevar.tech", "mesh.example")
+check {
+    let c0 = SplitDnsConfig { domain = "mesh.example", ..default_split_dns_config() };
+    let denied = split_dns_register_peer(c0, "laptop", "ep-1", "keycard:k1", false, true);
+    let c1 = split_dns_register_peer(c0, "laptop", "ep-1", "circle:team", true, true);
+    let c2 = split_dns_register_peer(c1, "laptop", "ep-2", "circle:team", true, true);
+    let c3 = split_dns_revoke_peer(c2, "laptop");
+    let c4 = split_dns_register_peer(c3, "laptop", "ep-3", "circle:team", true, true);
+    let preview = split_dns_resolver_preview(c1);
+    let cmd = split_dns_preview_command(c1, "install");
+    denied.peers.len() == 0
+        && c1.peers.len() == 1
+        && c1.peers[0].vip.starts_with("10.99.")
+        && c2.peers[0].vip == c1.peers[0].vip
+        && c2.peers[0].rebind_count == 1
+        && c3.peers[0].revoked
+        && c4.peers[0].revoked
+        && preview.contains("/etc/resolver/mesh.example")
+        && cmd.contains("mesh dns install --domain mesh.example")
+}

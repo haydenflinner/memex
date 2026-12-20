@@ -42,7 +42,7 @@ const ALPN: &[u8] = b"nina/prima-tunnel/0";
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  prima-tunnel mesh-host --relay <url> --registry <page.memex> --page <shelf/page> [--rosters <dir>]\n  prima-tunnel mesh-dial --relay <url> --peers <page.memex> [--default-peer <name>] [--socks <addr>] [--http <addr>] [--forward <spec>]...\n  prima-tunnel invite --as <name> --page <shelf/page> [--ttl-sec <1..300>] [--qr]\n  prima-tunnel listen --relay <url> --target <host:port>\n  prima-tunnel connect --relay <url> --ticket <ticket> --listen <host:port>"
+        "usage:\n  prima-tunnel mesh-host --relay <url> --registry <page.memex> --page <shelf/page> [--rosters <dir>]\n  prima-tunnel mesh-dial --relay <url> --peers <page.memex> [--default-peer <name>] [--socks <addr>] [--http <addr>] [--forward <spec>]... [--tun --domain <suffix> [--dns-listen <addr>] [--dns-upstream <addr>]]\n  prima-tunnel dns <install|uninstall|status> --domain <suffix> [--listen <addr>] [--upstream <addr>] [--tun-cidr <cidr>] [--platform macos|linux|all] [--output-dir <dir>] [--dry-run]\n  prima-tunnel invite --as <name> --page <shelf/page> [--ttl-sec <1..300>] [--qr]\n  prima-tunnel listen --relay <url> --target <host:port>\n  prima-tunnel connect --relay <url> --ticket <ticket> --listen <host:port>"
     );
     std::process::exit(2);
 }
@@ -414,8 +414,55 @@ async fn mesh_dial(relay: String, args: &[String]) -> Result<(), String> {
             }
         }
     }
+    let tun_enabled = args.iter().any(|a| a == "--tun");
+    if tun_enabled {
+        use prima_tunnel::split_dns::{
+            self, server as dns_server, DEFAULT_DNS_LISTEN, DEFAULT_DNS_UPSTREAM,
+        };
+        use std::sync::{Arc, RwLock};
+        let domain = arg(args, "--domain").unwrap_or_else(|| {
+            eprintln!("prima-tunnel: --tun requires --domain <suffix> (no private default)");
+            std::process::exit(2);
+        });
+        let dns_listen = parse_addr(
+            &arg(args, "--dns-listen").unwrap_or_else(|| DEFAULT_DNS_LISTEN.into()),
+            "--dns-listen",
+        );
+        let dns_upstream = parse_addr(
+            &arg(args, "--dns-upstream").unwrap_or_else(|| DEFAULT_DNS_UPSTREAM.into()),
+            "--dns-upstream",
+        );
+        let now = prima_tunnel::mesh::now_ms();
+        let salt = std::env::var("MEMEX_MESH_SECRET").unwrap_or_else(|_| format!("tun-{now}"));
+        let engine = Arc::new(RwLock::new(
+            split_dns::SplitDnsEngine::new(&domain, salt).map_err(|e| e.to_string())?,
+        ));
+        let udp = Arc::new(
+            tokio::net::UdpSocket::bind(dns_listen)
+                .await
+                .map_err(|e| format!("--dns-listen udp {dns_listen}: {e}"))?,
+        );
+        let tcp = TcpListener::bind(dns_listen)
+            .await
+            .map_err(|e| format!("--dns-listen tcp {dns_listen}: {e}"))?;
+        println!(
+            "prima-tunnel: tier2-split-dns domain={} listen={dns_listen} upstream={dns_upstream} cidr={}",
+            split_dns::normalize_suffix(&domain).map_err(|e| e.to_string())?,
+            split_dns::VIP_CIDR
+        );
+        tasks.push(tokio::spawn(dns_server::serve_udp(
+            udp,
+            engine.clone(),
+            dns_upstream,
+        )));
+        tasks.push(tokio::spawn(dns_server::serve_tcp(
+            tcp,
+            engine,
+            dns_upstream,
+        )));
+    }
     if tasks.is_empty() {
-        return Err("give --socks, --http or --forward".into());
+        return Err("give --socks, --http, --forward, or opt-in --tun --domain <suffix>".into());
     }
     for t in tasks {
         let _ = t.await;
@@ -424,9 +471,7 @@ async fn mesh_dial(relay: String, args: &[String]) -> Result<(), String> {
 }
 
 fn invite_mode(args: &[String]) -> Result<(), String> {
-    use prima_tunnel::ephemeral::{
-        render_ascii_qr_card, ReverseInviteStore, ONE_TIME_QR_TTL_MS,
-    };
+    use prima_tunnel::ephemeral::{render_ascii_qr_card, ReverseInviteStore, ONE_TIME_QR_TTL_MS};
     let name = arg(args, "--as").unwrap_or_else(|| usage());
     let page = arg(args, "--page").unwrap_or_else(|| "parts/tunnel".into());
     let ttl_ms = match arg(args, "--ttl-sec") {
@@ -458,6 +503,98 @@ fn invite_mode(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn dns_mode(args: &[String]) -> Result<(), String> {
+    use prima_tunnel::split_dns::{
+        generate_install_files, inspect_install_status, install_configs, uninstall_configs,
+        InstallPlatform, SplitDnsInstallConfig, DEFAULT_DNS_LISTEN, DEFAULT_DNS_UPSTREAM, VIP_CIDR,
+    };
+    let action = args.get(1).map(String::as_str).unwrap_or("");
+    let domain = arg(args, "--domain").unwrap_or_else(|| usage());
+    let listen = parse_addr(
+        &arg(args, "--listen").unwrap_or_else(|| DEFAULT_DNS_LISTEN.into()),
+        "--listen",
+    );
+    let upstream = parse_addr(
+        &arg(args, "--upstream").unwrap_or_else(|| DEFAULT_DNS_UPSTREAM.into()),
+        "--upstream",
+    );
+    let tun_cidr = arg(args, "--tun-cidr").unwrap_or_else(|| VIP_CIDR.into());
+    let output_dir = arg(args, "--output-dir").map(std::path::PathBuf::from);
+    let platform = match arg(args, "--platform") {
+        Some(raw) => InstallPlatform::parse(&raw).map_err(|e| e.to_string())?,
+        None if output_dir.is_some() => InstallPlatform::All,
+        None => InstallPlatform::host_default(),
+    };
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let binary_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_else(|| "prima-tunnel".into());
+    let cfg = SplitDnsInstallConfig {
+        domain,
+        listen,
+        upstream,
+        tun_cidr,
+        binary_path,
+        platform,
+    }
+    .validate()
+    .map_err(|e| e.to_string())?;
+
+    match action {
+        "install" => {
+            if dry_run {
+                for f in generate_install_files(&cfg).map_err(|e| e.to_string())? {
+                    let target = match output_dir.as_deref() {
+                        Some(d) => d.join(&f.relative_path).display().to_string(),
+                        None => f.system_path.clone(),
+                    };
+                    println!("prima-tunnel: dns dry-run write [{0}] {target}", f.platform);
+                    print!("{}", f.content);
+                }
+                return Ok(());
+            }
+            let written =
+                install_configs(&cfg, output_dir.as_deref(), false).map_err(|e| e.to_string())?;
+            for p in written {
+                println!("prima-tunnel: dns installed {}", p.display());
+            }
+            Ok(())
+        }
+        "uninstall" => {
+            let removed = uninstall_configs(&cfg, output_dir.as_deref(), dry_run)
+                .map_err(|e| e.to_string())?;
+            if removed.is_empty() {
+                println!("prima-tunnel: dns nothing to remove for .{}", cfg.domain);
+            } else {
+                let verb = if dry_run {
+                    "dns dry-run remove"
+                } else {
+                    "dns removed"
+                };
+                for p in removed {
+                    println!("prima-tunnel: {verb} {}", p.display());
+                }
+            }
+            Ok(())
+        }
+        "status" => {
+            let entries =
+                inspect_install_status(&cfg, output_dir.as_deref()).map_err(|e| e.to_string())?;
+            for e in entries {
+                let state = if e.present { "present" } else { "absent" };
+                println!(
+                    "prima-tunnel: dns status [{}] {state} {}",
+                    e.platform,
+                    e.path.display()
+                );
+            }
+            Ok(())
+        }
+        _ => usage(),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -470,6 +607,7 @@ async fn main() {
             mesh_host(relay, registry, page, arg(&args, "--rosters")).await
         }
         "mesh-dial" => mesh_dial(relay, &args).await,
+        "dns" => dns_mode(&args),
         "invite" => invite_mode(&args),
         "listen" => {
             let target = parse_addr(

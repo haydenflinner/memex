@@ -304,5 +304,6 @@
     @import "./app/styles/desks/win98.css";
     @import "./app/styles/desks/tunnel.css";
     @import "./app/styles/desks/office-interop.css";
+    @import "./app/styles/desks/shared-folders.css";
     @import "./app/styles/cards-repl.css";
 </style>
