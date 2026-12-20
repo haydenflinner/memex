@@ -6,12 +6,12 @@
 
 use crate::agents_sock::AgentsSupervisor;
 use crate::quick_panel::{
-    CAP_CLIPBOARD, CAP_DAILY, CAP_FRONTMOST, CAP_OCR, CAP_SCREEN, PanelSlotKind, PanelSlotSpec,
-    QuickPanelState, ScreenFrame, check_surface_keycard, clamp_bounds_to_screen, clipboard_read,
-    clipboard_write, dictation_focus_status, format_daily_append_line, frontmost_url, notify_send,
-    ocr_recognize, scrub_secret_text, surface_clipboard_read_write, surface_frontmost_context,
-    surface_ocr_image, surface_screenshot_region, surface_selection_text, validate_daily_date,
-    validate_screenshot_region,
+    CAP_CLIPBOARD, CAP_DAILY, CAP_FRONTMOST, CAP_OCR, CAP_SCREEN, PanelShapeConfig, PanelSlotKind,
+    PanelSlotSpec, QuickPanelState, ScreenFrame, check_surface_keycard, clamp_bounds_to_screen,
+    clipboard_read, clipboard_write, dictation_focus_status, format_daily_append_line,
+    frontmost_url, notify_send, ocr_recognize, scrub_secret_text, surface_clipboard_read_write,
+    surface_frontmost_context, surface_ocr_image, surface_screenshot_region,
+    surface_selection_text, validate_daily_date, validate_screenshot_region,
 };
 use serde_json::{Value, json};
 use std::io;
@@ -272,6 +272,34 @@ pub fn mac_capabilities() -> Vec<CapDesc> {
             scope: "panel",
             params_schema: r#"{"page":"str"}"#,
             description: "Focus the full Memex window and open a daily/YYYY-MM-DD page.",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.shaped_summon",
+            scope: "panel",
+            params_schema: r#"{"screen":"WindowBounds?","shape":"PanelShapeConfig?"}"#,
+            description: "Summon the opt-in shaped transparent NSPanel (setOpaque:NO, NSColor.clearColor, setHasShadow:NO).",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.shaped_hide",
+            scope: "panel",
+            params_schema: "{}",
+            description: "Hide the shaped transparent NSPanel without dropping its web session.",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.shaped_toggle",
+            scope: "panel",
+            params_schema: r#"{"screen":"WindowBounds?"}"#,
+            description: "Toggle the shaped transparent NSPanel visibility.",
+            available: true,
+        },
+        CapDesc {
+            name: "panel.shaped_config",
+            scope: "panel",
+            params_schema: r#"{"transparent":"bool","has_shadow":"bool?","click_through_clear":"bool?","movable_by_background":"bool?","silhouette_svg":"str?"}"#,
+            description: "Update shaped transparent NSPanel opacity, shadow, and silhouette hit-through options.",
             available: true,
         },
         CapDesc {
@@ -818,6 +846,82 @@ impl HostBridge {
                     "focused": st.focused,
                 }))
             }
+            "panel.shaped_summon" => {
+                let screen = req
+                    .get("screen")
+                    .and_then(WindowBounds::from_json)
+                    .map(|s| ScreenFrame {
+                        x: s.x,
+                        y: s.y,
+                        w: s.w,
+                        h: s.h,
+                    });
+                let mut st = self.state.lock().expect("host bridge lock");
+                if let Some(shape_val) = req.get("shape") {
+                    let cfg = PanelShapeConfig::from_json(shape_val);
+                    st.quick.set_shaped_config(cfg);
+                }
+                let shaped = st.quick.summon_shaped(screen.as_ref()).clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": shaped.id,
+                    "title": shaped.title,
+                    "pinned": shaped.pinned,
+                    "floating": shaped.floating,
+                    "visible": shaped.visible,
+                    "focused": shaped.focused,
+                    "shape": shaped.shape.to_json(),
+                    "bounds": shaped.bounds.to_json(),
+                    "home": shaped.home.to_json(),
+                }))
+            }
+            "panel.shaped_hide" => {
+                let mut st = self.state.lock().expect("host bridge lock");
+                let shaped = st.quick.hide_shaped().clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": shaped.id,
+                    "title": shaped.title,
+                    "visible": shaped.visible,
+                    "focused": shaped.focused,
+                    "shape": shaped.shape.to_json(),
+                }))
+            }
+            "panel.shaped_toggle" => {
+                let screen = req
+                    .get("screen")
+                    .and_then(WindowBounds::from_json)
+                    .map(|s| ScreenFrame {
+                        x: s.x,
+                        y: s.y,
+                        w: s.w,
+                        h: s.h,
+                    });
+                let mut st = self.state.lock().expect("host bridge lock");
+                let shaped = st.quick.toggle_shaped(screen.as_ref()).clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": shaped.id,
+                    "title": shaped.title,
+                    "pinned": shaped.pinned,
+                    "floating": shaped.floating,
+                    "visible": shaped.visible,
+                    "focused": shaped.focused,
+                    "shape": shaped.shape.to_json(),
+                    "bounds": shaped.bounds.to_json(),
+                    "home": shaped.home.to_json(),
+                }))
+            }
+            "panel.shaped_config" => {
+                let cfg = PanelShapeConfig::from_json(req.get("shape").unwrap_or(req));
+                let mut st = self.state.lock().expect("host bridge lock");
+                let shaped = st.quick.set_shaped_config(cfg).clone();
+                Ok(json!({
+                    "ok": true,
+                    "window_id": shaped.id,
+                    "shape": shaped.shape.to_json(),
+                }))
+            }
             "panel.slot_register" => {
                 let id = req
                     .get("window_id")
@@ -828,9 +932,12 @@ impl HostBridge {
                 let kind_label = req.get("kind").and_then(Value::as_str).unwrap_or("custom");
                 let kind = PanelSlotKind::from_label(kind_label);
                 let home = req.get("home").and_then(WindowHome::from_json);
+                let shape = req.get("shape").map(PanelShapeConfig::from_json);
                 let mut st = self.state.lock().expect("host bridge lock");
                 let slot = if kind == PanelSlotKind::DailyNote || id == "win-mac-daily" {
                     st.quick.register_daily_slot(home, None).clone()
+                } else if kind == PanelSlotKind::ShapedPlayer || id == "win-mac-shaped" {
+                    st.quick.register_shaped_slot(home, shape, None).clone()
                 } else {
                     let title = req
                         .get("title")
@@ -855,6 +962,7 @@ impl HostBridge {
                         pinned: true,
                         all_spaces: true,
                         fullscreen_auxiliary: true,
+                        shape: shape.unwrap_or_default(),
                         home: slot_home,
                         bounds,
                         visible: false,

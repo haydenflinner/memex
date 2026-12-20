@@ -23,6 +23,18 @@ pub const DAILY_PANEL_AUTOSAVE: &str = "MemexDailyPanel";
 pub const DAILY_PANEL_PAGE: &str = "nina/parts/daily-note";
 pub const DAILY_DEFAULT_HOTKEY: &str = "Option+N";
 
+// r[impl ui.shaped.mac-nspanel]
+/// AppKit `NSWindowStyleMaskBorderless` (`0`), used for opt-in shaped transparent `NSPanel`s.
+pub const NS_WINDOW_STYLE_BORDERLESS: usize = 0;
+/// Opt-in borderless shaped transparent `NSPanel` mask (`setOpaque:NO`, `NSColor.clearColor`, `setHasShadow:NO`).
+pub const SHAPED_PANEL_STYLE: usize = NS_WINDOW_STYLE_BORDERLESS;
+pub const SHAPED_PANEL_SLOT_ID: &str = "win-mac-shaped";
+pub const SHAPED_PANEL_TITLE: &str = "Audion Pebble";
+pub const SHAPED_PANEL_AUTOSAVE: &str = "MemexShapedPanel";
+pub const SHAPED_PANEL_PAGE: &str = "parts/shaped-player";
+pub const DEFAULT_SHAPED_W: f64 = 520.0;
+pub const DEFAULT_SHAPED_H: f64 = 380.0;
+
 pub const MIN_QUICK_W: f64 = 360.0;
 pub const MIN_QUICK_H: f64 = 240.0;
 pub const DEFAULT_QUICK_W: f64 = 720.0;
@@ -342,12 +354,128 @@ pub fn clamp_bounds_to_screen(bounds: &WindowBounds, screen: &ScreenFrame) -> Wi
     }
 }
 
+/// Opt-in shaped transparent `NSPanel` chrome configuration (`setOpaque:NO`,
+/// `NSColor.clearColor`, `setHasShadow:NO`, and silhouette hit-through).
+// r[impl ui.shaped.mac-nspanel]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelShapeConfig {
+    pub transparent: bool,
+    pub has_shadow: bool,
+    pub click_through_clear: bool,
+    pub movable_by_background: bool,
+    pub silhouette_svg: Option<String>,
+}
+
+impl Default for PanelShapeConfig {
+    fn default() -> Self {
+        Self::rectangular()
+    }
+}
+
+impl PanelShapeConfig {
+    /// Standard opaque rectangular `NSPanel` (default for Quick and Daily Note).
+    pub fn rectangular() -> Self {
+        Self {
+            transparent: false,
+            has_shadow: true,
+            click_through_clear: false,
+            movable_by_background: false,
+            silhouette_svg: None,
+        }
+    }
+
+    /// Opt-in borderless transparent shaped `NSPanel` for organic skins like
+    /// Panic Audion `.face` players (`setOpaque:NO`, `NSColor.clearColor`,
+    /// `setHasShadow:NO`, silhouette click-through outside painted pixels).
+    pub fn shaped_transparent(silhouette_svg: Option<String>) -> Self {
+        Self {
+            transparent: true,
+            has_shadow: false,
+            click_through_clear: true,
+            movable_by_background: true,
+            silhouette_svg,
+        }
+    }
+
+    /// AppKit window style mask matching this shape configuration.
+    pub fn style_mask(&self) -> usize {
+        if self.transparent {
+            SHAPED_PANEL_STYLE
+        } else {
+            crate::QUICK_PANEL_STYLE
+        }
+    }
+
+    pub fn from_json(v: &Value) -> Self {
+        let transparent = v
+            .get("transparent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let default_shadow = !transparent;
+        let has_shadow = v
+            .get("has_shadow")
+            .and_then(Value::as_bool)
+            .unwrap_or(default_shadow);
+        let click_through_clear = v
+            .get("click_through_clear")
+            .and_then(Value::as_bool)
+            .unwrap_or(transparent);
+        let movable_by_background = v
+            .get("movable_by_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(transparent);
+        let silhouette_svg = v
+            .get("silhouette_svg")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Self {
+            transparent,
+            has_shadow,
+            click_through_clear,
+            movable_by_background,
+            silhouette_svg,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "transparent": self.transparent,
+            "has_shadow": self.has_shadow,
+            "click_through_clear": self.click_through_clear,
+            "movable_by_background": self.movable_by_background,
+            "style_mask": self.style_mask(),
+            "silhouette_svg": self.silhouette_svg,
+        })
+    }
+}
+
+/// Default durable `WindowHome` for the shaped floating player panel.
+pub fn default_shaped_home() -> WindowHome {
+    WindowHome {
+        page: SHAPED_PANEL_PAGE.to_string(),
+        x: 0.0,
+        y: 0.0,
+        zoom: 1.0,
+        mode: "shaped".to_string(),
+        bounds: Some(WindowBounds {
+            x: 460.0,
+            y: 260.0,
+            w: DEFAULT_SHAPED_W,
+            h: DEFAULT_SHAPED_H,
+        }),
+    }
+}
+
 /// Slot role for floating `NSPanel` windows managed by `host/mac`.
-/// `DailyNote` reserves a clean slot for floating sticky daily notes.
+/// `DailyNote` reserves a clean slot for floating sticky daily notes, and
+/// `ShapedPlayer` opts into a transparent borderless shaped `NSPanel`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanelSlotKind {
     Quick,
     DailyNote,
+    ShapedPlayer,
     Custom(String),
 }
 
@@ -356,6 +484,7 @@ impl PanelSlotKind {
         match self {
             Self::Quick => "quick",
             Self::DailyNote => "daily_note",
+            Self::ShapedPlayer => "shaped_player",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -364,6 +493,7 @@ impl PanelSlotKind {
         match s.trim() {
             "quick" => Self::Quick,
             "daily" | "daily_note" => Self::DailyNote,
+            "shaped" | "shaped_player" | "audion" => Self::ShapedPlayer,
             other => Self::Custom(other.to_string()),
         }
     }
@@ -380,6 +510,7 @@ pub struct PanelSlotSpec {
     pub pinned: bool,
     pub all_spaces: bool,
     pub fullscreen_auxiliary: bool,
+    pub shape: PanelShapeConfig,
     pub home: WindowHome,
     pub bounds: WindowBounds,
     pub visible: bool,
@@ -407,6 +538,7 @@ impl PanelSlotSpec {
             pinned: true,
             all_spaces: true,
             fullscreen_auxiliary: true,
+            shape: PanelShapeConfig::rectangular(),
             home,
             bounds,
             visible: false,
@@ -436,6 +568,41 @@ impl PanelSlotSpec {
             pinned: true,
             all_spaces: true,
             fullscreen_auxiliary: true,
+            shape: PanelShapeConfig::rectangular(),
+            home,
+            bounds,
+            visible: false,
+            focused: false,
+        }
+    }
+
+    /// Create the opt-in shaped transparent floating `NSPanel` slot for
+    /// non-rectangular faces such as the Audion Pebble player.
+    pub fn new_shaped_slot(
+        home: Option<WindowHome>,
+        shape: Option<PanelShapeConfig>,
+        screen: Option<&ScreenFrame>,
+    ) -> Self {
+        let home = home.unwrap_or_else(default_shaped_home);
+        let raw_bounds = home.bounds.clone().unwrap_or(WindowBounds {
+            x: 460.0,
+            y: 260.0,
+            w: DEFAULT_SHAPED_W,
+            h: DEFAULT_SHAPED_H,
+        });
+        let bounds = screen
+            .map(|s| clamp_bounds_to_screen(&raw_bounds, s))
+            .unwrap_or(raw_bounds);
+        Self {
+            id: SHAPED_PANEL_SLOT_ID.to_string(),
+            kind: PanelSlotKind::ShapedPlayer,
+            title: SHAPED_PANEL_TITLE.to_string(),
+            autosave_name: SHAPED_PANEL_AUTOSAVE.to_string(),
+            floating: true,
+            pinned: true,
+            all_spaces: true,
+            fullscreen_auxiliary: true,
+            shape: shape.unwrap_or_else(|| PanelShapeConfig::shaped_transparent(None)),
             home,
             bounds,
             visible: false,
@@ -454,6 +621,7 @@ impl PanelSlotSpec {
             "window_level": daily_window_level(self.pinned),
             "all_spaces": self.all_spaces,
             "fullscreen_auxiliary": self.fullscreen_auxiliary,
+            "shape": self.shape.to_json(),
             "home": self.home.to_json(),
             "bounds": self.bounds.to_json(),
             "visible": self.visible,
@@ -724,6 +892,84 @@ impl QuickPanelState {
         crate::url::page_url(base, page)
     }
 
+    /// Ensure the opt-in shaped transparent `NSPanel` slot exists.
+    fn ensure_shaped_mut(&mut self, screen: Option<&ScreenFrame>) -> &mut PanelSlotSpec {
+        if self.slot(SHAPED_PANEL_SLOT_ID).is_none() {
+            self.slots
+                .push(PanelSlotSpec::new_shaped_slot(None, None, screen));
+        }
+        self.slot_mut(SHAPED_PANEL_SLOT_ID)
+            .expect("shaped panel slot is registered")
+    }
+
+    /// Return the shaped transparent `NSPanel` slot if registered.
+    pub fn shaped(&self) -> Option<&PanelSlotSpec> {
+        self.slot(SHAPED_PANEL_SLOT_ID)
+    }
+
+    /// Register or replace the shaped transparent floating `NSPanel` slot.
+    pub fn register_shaped_slot(
+        &mut self,
+        home: Option<WindowHome>,
+        shape: Option<PanelShapeConfig>,
+        screen: Option<&ScreenFrame>,
+    ) -> &PanelSlotSpec {
+        self.register_slot(PanelSlotSpec::new_shaped_slot(home, shape, screen));
+        self.slot(SHAPED_PANEL_SLOT_ID)
+            .expect("shaped slot just inserted")
+    }
+
+    /// Summon the opt-in shaped transparent `NSPanel` at its durable `WindowHome`.
+    pub fn summon_shaped(&mut self, screen: Option<&ScreenFrame>) -> &PanelSlotSpec {
+        let slot = self.ensure_shaped_mut(screen);
+        let target = slot
+            .home
+            .bounds
+            .clone()
+            .unwrap_or_else(|| slot.bounds.clone());
+        slot.bounds = screen
+            .map(|s| clamp_bounds_to_screen(&target, s))
+            .unwrap_or(target);
+        slot.visible = true;
+        slot.focused = true;
+        self.slot(SHAPED_PANEL_SLOT_ID).expect("shaped slot exists")
+    }
+
+    /// Hide the shaped transparent `NSPanel` without destroying its web session.
+    pub fn hide_shaped(&mut self) -> &PanelSlotSpec {
+        let slot = self.ensure_shaped_mut(None);
+        slot.visible = false;
+        slot.focused = false;
+        self.slot(SHAPED_PANEL_SLOT_ID).expect("shaped slot exists")
+    }
+
+    /// Toggle the shaped transparent `NSPanel` between hidden and summoned.
+    pub fn toggle_shaped(&mut self, screen: Option<&ScreenFrame>) -> &PanelSlotSpec {
+        let is_vis = self.shaped().is_some_and(|s| s.visible);
+        if is_vis {
+            self.hide_shaped()
+        } else {
+            self.summon_shaped(screen)
+        }
+    }
+
+    /// Update the shaped transparent `NSPanel` chrome/silhouette config.
+    pub fn set_shaped_config(&mut self, config: PanelShapeConfig) -> &PanelSlotSpec {
+        let slot = self.ensure_shaped_mut(None);
+        slot.shape = config;
+        self.slot(SHAPED_PANEL_SLOT_ID).expect("shaped slot exists")
+    }
+
+    /// Build the URL loaded by the shaped `NSPanel`'s `WKWebView`.
+    pub fn shaped_url(&self, base: &str) -> String {
+        let page = self
+            .shaped()
+            .map(|s| s.home.page.trim())
+            .filter(|p| !p.is_empty())
+            .unwrap_or(SHAPED_PANEL_PAGE);
+        crate::url::page_url(base, page)
+    }
+
     pub fn to_json(&self) -> Value {
         let slots: Vec<Value> = self.slots.iter().map(PanelSlotSpec::to_json).collect();
         json!({
@@ -733,6 +979,7 @@ impl QuickPanelState {
             "daily_hotkey": self.daily_hotkey.to_json(),
             "quick": self.quick().to_json(),
             "daily": self.daily().map(PanelSlotSpec::to_json),
+            "shaped": self.shaped().map(PanelSlotSpec::to_json),
             "slots": slots,
         })
     }
@@ -2507,6 +2754,52 @@ mod tests {
         assert_eq!(
             format_daily_append_line("line1\nline2", true, Some("14:20")).unwrap(),
             "- [ ] [14:20] line1 line2"
+        );
+    }
+
+    // r[verify ui.shaped.mac-nspanel]
+    #[test]
+    fn shaped_transparent_nspanel_is_opt_in_and_preserves_rectangular_defaults() {
+        let rect = PanelShapeConfig::rectangular();
+        assert!(!rect.transparent);
+        assert!(rect.has_shadow);
+        assert!(!rect.click_through_clear);
+        assert_eq!(rect.style_mask(), crate::QUICK_PANEL_STYLE);
+
+        let shaped = PanelShapeConfig::shaped_transparent(Some(
+            "M 60 230 C 90 90 540 80 580 220 Z".to_string(),
+        ));
+        assert!(shaped.transparent);
+        assert!(!shaped.has_shadow);
+        assert!(shaped.click_through_clear);
+        assert!(shaped.movable_by_background);
+        assert_eq!(shaped.style_mask(), SHAPED_PANEL_STYLE);
+
+        let screen = ScreenFrame::default_desktop();
+        let mut state = QuickPanelState::new(Some(&screen));
+        assert!(!state.quick().shape.transparent);
+        assert!(state.shaped().is_none());
+
+        let shown = state.summon_shaped(Some(&screen)).clone();
+        assert_eq!(shown.id, SHAPED_PANEL_SLOT_ID);
+        assert_eq!(shown.kind, PanelSlotKind::ShapedPlayer);
+        assert!(shown.visible);
+        assert!(shown.shape.transparent);
+        assert!(!shown.shape.has_shadow);
+        assert!(shown.shape.click_through_clear);
+
+        let updated = state.set_shaped_config(shaped.clone()).clone();
+        assert_eq!(updated.shape, shaped);
+        assert_eq!(updated.to_json()["shape"]["transparent"], json!(true));
+        assert_eq!(updated.to_json()["shape"]["has_shadow"], json!(false));
+
+        let hidden = state.hide_shaped().clone();
+        assert!(!hidden.visible);
+        let toggled = state.toggle_shaped(Some(&screen)).clone();
+        assert!(toggled.visible);
+        assert_eq!(
+            state.shaped_url("https://app.vannevar.tech"),
+            "https://app.vannevar.tech/#/parts%2Fshaped-player"
         );
     }
 }

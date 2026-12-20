@@ -8,13 +8,15 @@ use super::*;
 use crate::host_bridge::{WindowBounds, WindowHome};
 use crate::quick_panel::{
     DAILY_PANEL_AUTOSAVE, DAILY_PANEL_SLOT_ID, DAILY_PANEL_TITLE, FLOATING_WINDOW_LEVEL,
-    NORMAL_WINDOW_LEVEL, QUICK_PANEL_AUTOSAVE, QUICK_PANEL_TITLE, ScreenFrame,
+    NORMAL_WINDOW_LEVEL, PanelShapeConfig, QUICK_PANEL_AUTOSAVE, QUICK_PANEL_TITLE,
+    SHAPED_PANEL_AUTOSAVE, SHAPED_PANEL_SLOT_ID, SHAPED_PANEL_TITLE, ScreenFrame,
     clamp_bounds_to_screen, daily_window_level,
 };
 use std::collections::HashMap;
 
 // r[impl host.mac.quick-panel]
 // r[impl daily.mac-panel]
+// r[impl ui.shaped.mac-nspanel]
 // NSWindowStyleMask: titled | closable | resizable | utilityWindow | fullSizeContentView.
 // Deliberately omits nonactivatingPanel so dictation apps find the focused text field.
 const QUICK_PANEL_STYLE: usize = crate::QUICK_PANEL_STYLE;
@@ -100,8 +102,8 @@ fn editable_panel_class() -> &'static AnyClass {
         if let Some(existing) = AnyClass::get(name) {
             return existing;
         }
-        let mut builder = ClassBuilder::new(name, class!(NSPanel))
-            .expect("register MemexEditablePanel subclass");
+        let mut builder =
+            ClassBuilder::new(name, class!(NSPanel)).expect("register MemexEditablePanel subclass");
         unsafe {
             builder.add_method(
                 sel!(performKeyEquivalent:),
@@ -112,12 +114,51 @@ fn editable_panel_class() -> &'static AnyClass {
     })
 }
 
+unsafe fn apply_panel_shape(
+    panel: *mut AnyObject,
+    web: *mut AnyObject,
+    shape: &PanelShapeConfig,
+    ground: (f64, f64, f64),
+) {
+    unsafe {
+        if shape.transparent {
+            let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+            let _: () = msg_send![panel, setOpaque: false];
+            let _: () = msg_send![panel, setBackgroundColor: clear];
+            let _: () = msg_send![panel, setHasShadow: shape.has_shadow];
+            let _: () = msg_send![panel, setMovableByWindowBackground: shape.movable_by_background];
+            let _: () =
+                msg_send![web, setValue: ns_bool(false), forKey: ns_string("drawsBackground")];
+            if responds(web, sel!(setUnderPageBackgroundColor:)) {
+                let _: () = msg_send![web, setUnderPageBackgroundColor: clear];
+            }
+            if shape.click_through_clear && responds(panel, sel!(setIgnoresMouseEvents:)) {
+                // Keep window interactive for painted SVG silhouette hits while
+                // transparent pixels pass through AppKit's alpha hit-test.
+                let _: () = msg_send![panel, setIgnoresMouseEvents: false];
+            }
+        } else {
+            let (r, g, b) = ground;
+            let bg: *mut AnyObject = msg_send![class!(NSColor),
+                colorWithSRGBRed: r, green: g, blue: b, alpha: 1.0f64];
+            let _: () = msg_send![panel, setOpaque: true];
+            let _: () = msg_send![panel, setBackgroundColor: bg];
+            let _: () = msg_send![panel, setHasShadow: shape.has_shadow];
+            let _: () = msg_send![panel, setMovableByWindowBackground: shape.movable_by_background];
+            if responds(web, sel!(setUnderPageBackgroundColor:)) {
+                let _: () = msg_send![web, setUnderPageBackgroundColor: bg];
+            }
+        }
+    }
+}
+
 unsafe fn make_panel(
     url: &str,
     title: &str,
     autosave_name: &str,
     bounds: &WindowBounds,
     pinned: bool,
+    shape: &PanelShapeConfig,
     ground: (f64, f64, f64),
 ) -> Result<PanelSlotHandle, String> {
     unsafe {
@@ -131,10 +172,15 @@ unsafe fn make_panel(
                 h: bounds.h,
             },
         };
+        let style_mask = if shape.transparent {
+            shape.style_mask()
+        } else {
+            QUICK_PANEL_STYLE
+        };
         let panel: *mut AnyObject = msg_send![editable_panel_class(), alloc];
         let panel: *mut AnyObject = msg_send![panel,
             initWithContentRect: frame,
-            styleMask: QUICK_PANEL_STYLE,
+            styleMask: style_mask,
             backing: BUFFERED,
             defer: false];
         if panel.is_null() {
@@ -146,23 +192,30 @@ unsafe fn make_panel(
         let _: () = msg_send![panel, setLevel: daily_window_level(pinned)];
         let _: () = msg_send![panel, setCollectionBehavior: QUICK_COLLECTION_BEHAVIOR];
         let _: () = msg_send![panel, setHidesOnDeactivate: false];
-        let _: () = msg_send![panel, setContentMinSize: Size { w: 360.0, h: 240.0 }];
-        apply_transparent_titlebar(panel);
-        // Hide unused miniaturize (1) and zoom (2) utility buttons for a sleek single-dot floating panel.
-        for button_kind in [1usize, 2usize] {
-            let btn: *mut AnyObject = msg_send![panel, standardWindowButton: button_kind];
-            if !btn.is_null() {
-                let _: () = msg_send![btn, setHidden: true];
+        let min_size = if shape.transparent {
+            Size { w: 280.0, h: 200.0 }
+        } else {
+            Size { w: 360.0, h: 240.0 }
+        };
+        let _: () = msg_send![panel, setContentMinSize: min_size];
+        if !shape.transparent {
+            apply_transparent_titlebar(panel);
+            // Hide unused miniaturize (1) and zoom (2) utility buttons for a sleek single-dot floating panel.
+            for button_kind in [1usize, 2usize] {
+                let btn: *mut AnyObject = msg_send![panel, standardWindowButton: button_kind];
+                if !btn.is_null() {
+                    let _: () = msg_send![btn, setHidden: true];
+                }
             }
         }
-        let (r, g, b) = ground;
-        let bg: *mut AnyObject = msg_send![class!(NSColor),
-            colorWithSRGBRed: r, green: g, blue: b, alpha: 1.0f64];
-        let _: () = msg_send![panel, setBackgroundColor: bg];
         let _: bool = msg_send![panel, setFrameAutosaveName: ns_string(autosave_name)];
 
         let config: *mut AnyObject = msg_send![class!(WKWebViewConfiguration), new];
-        inject_window_inset_script(config, "panel", 34);
+        inject_window_inset_script(
+            config,
+            if shape.transparent { "shaped" } else { "panel" },
+            if shape.transparent { 0 } else { 34 },
+        );
         let delegate: *mut AnyObject = msg_send![delegate_class(), new];
         bridge::attach(config, delegate, url);
         if ephemeral() {
@@ -181,9 +234,7 @@ unsafe fn make_panel(
         }
         let _: () = msg_send![web, setAutoresizingMask: FILL];
         let _: () = msg_send![web, setValue: ns_bool(false), forKey: ns_string("drawsBackground")];
-        if responds(web, sel!(setUnderPageBackgroundColor:)) {
-            let _: () = msg_send![web, setUnderPageBackgroundColor: bg];
-        }
+        apply_panel_shape(panel, web, shape, ground);
         if responds(web, sel!(setInspectable:)) {
             let _: () = msg_send![web, setInspectable: true];
         }
@@ -207,7 +258,16 @@ pub fn summon_slot(
     home: &WindowHome,
     ground: (f64, f64, f64),
 ) -> Result<WindowBounds, String> {
-    summon_slot_with_pin(slot_id, url, title, autosave_name, home, true, ground)
+    summon_slot_with_shape(
+        slot_id,
+        url,
+        title,
+        autosave_name,
+        home,
+        true,
+        &PanelShapeConfig::rectangular(),
+        ground,
+    )
 }
 
 /// Summon or create a floating `NSPanel` slot with explicit pin-on-top level.
@@ -218,6 +278,31 @@ pub fn summon_slot_with_pin(
     autosave_name: &str,
     home: &WindowHome,
     pinned: bool,
+    ground: (f64, f64, f64),
+) -> Result<WindowBounds, String> {
+    summon_slot_with_shape(
+        slot_id,
+        url,
+        title,
+        autosave_name,
+        home,
+        pinned,
+        &PanelShapeConfig::rectangular(),
+        ground,
+    )
+}
+
+/// Summon or create a floating `NSPanel` slot with opt-in shaped transparent
+/// chrome (`setOpaque:NO`, `NSColor.clearColor`, `setHasShadow:NO`).
+#[allow(clippy::too_many_arguments)]
+pub fn summon_slot_with_shape(
+    slot_id: &str,
+    url: &str,
+    title: &str,
+    autosave_name: &str,
+    home: &WindowHome,
+    pinned: bool,
+    shape: &PanelShapeConfig,
     ground: (f64, f64, f64),
 ) -> Result<WindowBounds, String> {
     let screen = unsafe { current_screen_frame() };
@@ -236,13 +321,15 @@ pub fn summon_slot_with_pin(
                 let _: () = msg_send![handle.panel, setTitle: ns_string(title)];
                 let _: () = msg_send![handle.panel, setFloatingPanel: pinned];
                 let _: () = msg_send![handle.panel, setLevel: daily_window_level(pinned)];
+                apply_panel_shape(handle.panel, handle.web, shape, ground);
                 apply_frame(handle.panel, &bounds);
                 let _: () = msg_send![handle.panel, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
                 activate_for_dictation();
             }
             return Ok(bounds);
         }
-        let handle = unsafe { make_panel(url, title, autosave_name, &bounds, pinned, ground)? };
+        let handle =
+            unsafe { make_panel(url, title, autosave_name, &bounds, pinned, shape, ground)? };
         unsafe {
             let _: () = msg_send![handle.panel, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
             activate_for_dictation();
@@ -250,6 +337,42 @@ pub fn summon_slot_with_pin(
         map.insert(slot_id.to_string(), handle);
         Ok(bounds)
     })
+}
+
+/// Summon the opt-in shaped transparent `NSPanel` (`win-mac-shaped`).
+pub fn summon_shaped(
+    url: &str,
+    home: &WindowHome,
+    pinned: bool,
+    shape: &PanelShapeConfig,
+    ground: (f64, f64, f64),
+) -> Result<WindowBounds, String> {
+    summon_slot_with_shape(
+        SHAPED_PANEL_SLOT_ID,
+        url,
+        SHAPED_PANEL_TITLE,
+        SHAPED_PANEL_AUTOSAVE,
+        home,
+        pinned,
+        shape,
+        ground,
+    )
+}
+
+/// Update live transparent/shaped chrome on an existing `NSPanel` slot.
+pub fn set_slot_shape(slot_id: &str, shape: &PanelShapeConfig, ground: (f64, f64, f64)) {
+    PANELS.with(|slots| {
+        if let Some(handle) = slots.borrow().get(slot_id) {
+            unsafe {
+                apply_panel_shape(handle.panel, handle.web, shape, ground);
+            }
+        }
+    });
+}
+
+/// Hide the shaped transparent `NSPanel` without dropping its web session.
+pub fn hide_shaped() {
+    hide_slot(SHAPED_PANEL_SLOT_ID);
 }
 
 /// Summon the unified Option-Space `"Memex"` quick-view floating `NSPanel`.

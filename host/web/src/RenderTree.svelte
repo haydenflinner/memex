@@ -116,18 +116,159 @@
         flushPendingInput();
         send({ type: 'blur', field: n.field, event: e });
     };
+
+    // r[impl ui.shaped.primitives]
+    // Free-form shaped GUI helpers (`stage`, `along`, `shape`, `surface`).
+    const stageDims = (n: any): [number, number] => {
+        const w = Number(n?.min) > 0 ? Number(n.min) : 640;
+        const h = Number(n?.max) > 0 ? Number(n.max) : 480;
+        return [w, h];
+    };
+    const stageSty = (n: any) => {
+        const [w, h] = stageDims(n);
+        const base = sty(n);
+        const parts = [`--rt-stage-w:${w}`, `--rt-stage-h:${h}`, `aspect-ratio:${w}/${h}`];
+        if (base) parts.push(base);
+        return parts.join(';');
+    };
+    const alongSty = (n: any, sw: number, sh: number) => {
+        const raw = String(n?.value ?? '0,0,0').split(',');
+        const x = Number(raw[0] ?? 0) || 0;
+        const y = Number(raw[1] ?? 0) || 0;
+        const ang = Number(raw[2] ?? 0) || 0;
+        const leftPct = sw > 0 ? (x / sw) * 100 : 0;
+        const topPct = sh > 0 ? (y / sh) * 100 : 0;
+        const rot = n?.summary === 'auto' && Math.abs(ang) > 0.01 ? ` rotate(${ang}deg)` : '';
+        return `left:${leftPct.toFixed(4)}%;top:${topPct.toFixed(4)}%;transform:translate(-50%,-50%)${rot}`;
+    };
+    const surfaceSty = (n: any) => {
+        const spec = String(n?.value ?? '').trim();
+        const parts: string[] = [];
+        if (spec.startsWith('css:')) {
+            parts.push(`background:${spec.slice(4).trim()}`);
+        }
+        const base = sty(n);
+        if (base) parts.push(base);
+        return parts.length ? parts.join(';') : null;
+    };
+    let shapeDrag: { id: number; field: any; startX: number; startY: number; moved: boolean } | null = null;
+    const shapeDown = (e: PointerEvent, n: any) => {
+        e.stopPropagation();
+        if (!n?.area || n?.disabled) return;
+        const el = e.currentTarget as Element;
+        if (el && 'setPointerCapture' in el) {
+            try { (el as HTMLElement).setPointerCapture(e.pointerId); } catch {}
+        }
+        shapeDrag = { id: e.pointerId, field: n.field, startX: e.clientX, startY: e.clientY, moved: false };
+    };
+    const shapeMove = (e: PointerEvent, n: any) => {
+        if (!shapeDrag || shapeDrag.id !== e.pointerId || shapeDrag.field !== n.field) return;
+        const dx = Math.round(e.clientX - shapeDrag.startX);
+        const dy = Math.round(e.clientY - shapeDrag.startY);
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) shapeDrag.moved = true;
+        if (!shapeDrag.moved) return;
+        send({
+            type: 'input',
+            field: n.field,
+            value: `drag:${dx},${dy},${Math.round(e.clientX)},${Math.round(e.clientY)}`,
+            event: e,
+            phase: 'input',
+        });
+    };
+    const shapeUp = (e: PointerEvent, n: any) => {
+        if (!shapeDrag || shapeDrag.id !== e.pointerId || shapeDrag.field !== n.field) return;
+        const d = shapeDrag;
+        shapeDrag = null;
+        if (d.moved) {
+            const dx = Math.round(e.clientX - d.startX);
+            const dy = Math.round(e.clientY - d.startY);
+            send({
+                type: 'input',
+                field: n.field,
+                value: `drag:${dx},${dy},${Math.round(e.clientX)},${Math.round(e.clientY)}`,
+                event: e,
+                phase: 'change',
+            });
+        }
+    };
 </script>
 
-{#snippet kids(n: any)}
+{#snippet kids(n: any, sw = 640, sh = 480)}
     <!-- index keys: a rebuilt tree must reuse DOM or a focused input
          loses focus on every rebuild -->
-    {#each n?.kids ?? [] as k, i (i)}{@render node(k)}{/each}
+    {#each n?.kids ?? [] as k, i (i)}{@render node(k, sw, sh)}{/each}
 {/snippet}
 
-{#snippet node(n: any)}
+{#snippet node(n: any, sw = 640, sh = 480)}
     {#if !n}
     {:else if n.el === 'vstack' || n.el === 'hstack' || n.el === 'card'}
-        <div class={cls(n)} style={sty(n)} role={n.role ?? null} title={n.title ?? null} data-testid={n.testid ?? null}>{@render kids(n)}</div>
+        <div class={cls(n)} style={sty(n)} role={n.role ?? null} title={n.title ?? null} data-testid={n.testid ?? null}>{@render kids(n, sw, sh)}</div>
+    {:else if n.el === 'stage'}
+        {@const dims = stageDims(n)}
+        <div
+            class={cls(n)}
+            style={stageSty(n)}
+            role={n.role ?? 'group'}
+            aria-label={n.aria ?? null}
+            title={n.title ?? null}
+            data-testid={n.testid ?? null}
+            data-stage-w={dims[0]}
+            data-stage-h={dims[1]}
+        >{@render kids(n, dims[0], dims[1])}</div>
+    {:else if n.el === 'along'}
+        <div
+            class={cls(n)}
+            style={alongSty(n, sw, sh)}
+            data-along-path={n.href ?? ''}
+            data-along-t={n.min ?? 0}
+            data-testid={n.testid ?? null}
+        >{@render kids(n, sw, sh)}</div>
+    {:else if n.el === 'surface'}
+        <div
+            class={cls(n)}
+            style={surfaceSty(n)}
+            data-surface={n.value ?? ''}
+            data-surface-kind={n.text ?? 'preset'}
+            aria-hidden="true"
+            data-testid={n.testid ?? null}
+        ></div>
+    {:else if n.el === 'shape'}
+        {@const interactive = !n.disabled}
+        <svg
+            class={`${cls(n)} rt-shape-svg`}
+            viewBox={`0 0 ${sw} ${sh}`}
+            preserveAspectRatio="xMidYMid meet"
+            aria-hidden={interactive ? null : 'true'}
+            data-testid={n.testid ?? null}
+        >
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <path
+                class="rt-shape-hit"
+                d={n.href ?? ''}
+                fill={n.value || 'transparent'}
+                stroke={n.summary || 'none'}
+                stroke-width={n.text || '1'}
+                role={interactive ? 'button' : null}
+                tabindex={interactive ? 0 : null}
+                aria-label={n.aria ?? null}
+                data-shape-drag={n.area ? '1' : null}
+                onpointerdown={(e) => shapeDown(e, n)}
+                onpointermove={(e) => shapeMove(e, n)}
+                onpointerup={(e) => shapeUp(e, n)}
+                onclick={(e) => {
+                    if (!interactive) return;
+                    e.stopPropagation();
+                    press(e, n);
+                }}
+                onkeydown={(e) => {
+                    if (!interactive) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        press(e, n);
+                    }
+                }}
+            ></path>
+        </svg>
     {:else if n.el === 'text'}
         {#if n.pre}<pre class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{#if n.ansi}{#each ansiRuns(n.text ?? "") as r}<span class={r.cls || null} style={r.style || null}>{r.text}</span>{/each}{:else}{n.text ?? ""}{/if}{@render kids(n)}</pre>{:else}<div class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}{@render kids(n)}</div>{/if}
     {:else if n.el === 'heading'}
@@ -318,6 +459,7 @@
     @import "./app/styles/desks/vidscram.css";
     @import "./app/styles/desks/win98.css";
     @import "./app/styles/desks/classic-mac.css";
+    @import "./app/styles/desks/audion.css";
     @import "./app/styles/desks/tunnel.css";
     @import "./app/styles/desks/office-interop.css";
     @import "./app/styles/desks/shared-folders.css";

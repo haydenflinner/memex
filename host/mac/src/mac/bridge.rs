@@ -102,6 +102,55 @@ fn sync_daily_native_panel(request: &Value, reply: &Value) {
                 }
             }
         }
+        "panel.shaped_summon" => {
+            if let Some(home) = reply
+                .get("home")
+                .and_then(crate::host_bridge::WindowHome::from_json)
+            {
+                let pinned = reply.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+                let shape = reply
+                    .get("shape")
+                    .map(crate::quick_panel::PanelShapeConfig::from_json)
+                    .unwrap_or_else(|| {
+                        crate::quick_panel::PanelShapeConfig::shaped_transparent(None)
+                    });
+                let url = crate::url::page_url(&base, &home.page);
+                let _ = panel::summon_shaped(&url, &home, pinned, &shape, super::system_ground());
+            }
+        }
+        "panel.shaped_hide" => panel::hide_shaped(),
+        "panel.shaped_toggle" => {
+            if reply.get("visible").and_then(Value::as_bool) == Some(true) {
+                if let Some(home) = reply
+                    .get("home")
+                    .and_then(crate::host_bridge::WindowHome::from_json)
+                {
+                    let pinned = reply.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+                    let shape = reply
+                        .get("shape")
+                        .map(crate::quick_panel::PanelShapeConfig::from_json)
+                        .unwrap_or_else(|| {
+                            crate::quick_panel::PanelShapeConfig::shaped_transparent(None)
+                        });
+                    let url = crate::url::page_url(&base, &home.page);
+                    let _ =
+                        panel::summon_shaped(&url, &home, pinned, &shape, super::system_ground());
+                }
+            } else {
+                panel::hide_shaped();
+            }
+        }
+        "panel.shaped_config" => {
+            let shape = reply
+                .get("shape")
+                .map(crate::quick_panel::PanelShapeConfig::from_json)
+                .unwrap_or_else(|| crate::quick_panel::PanelShapeConfig::shaped_transparent(None));
+            panel::set_slot_shape(
+                crate::quick_panel::SHAPED_PANEL_SLOT_ID,
+                &shape,
+                super::system_ground(),
+            );
+        }
         _ => {}
     }
 }
