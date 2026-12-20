@@ -477,7 +477,7 @@ impl<'a> Gen<'a> {
             // scan from a cursor); it has no runtime meaning, so it ejects to nothing.
             if !matches!(
                 attr.name.lexeme.as_str(),
-                "ts" | "svelte" | "effects" | "scans" | "never_panics" | "total" | "refines"
+                "ts" | "svelte" | "effects" | "scans" | "never_panics" | "total" | "refines" | "linear"
             ) {
                 return self.refuse(
                     at,
@@ -579,6 +579,13 @@ impl<'a> Gen<'a> {
             }
             ItemKind::Const(c) => self.const_item(c, at),
             ItemKind::Impl(imp) => {
+                if imp
+                    .pact
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.lexeme.as_str(), "Upgrade" | "FromList" | "FromMap"))
+                {
+                    return String::new();
+                }
                 if (self.decls.classes.contains(&imp.target.lexeme)
                     || self.decls.imported.contains_key(&imp.target.lexeme)
                     || self.decls.globals.contains_key(&imp.target.lexeme))
@@ -1886,6 +1893,53 @@ impl<'a> Gen<'a> {
             let kw = if any_mut { "let" } else { "const" };
             return vec![format!("{kw} [{}] = {value};", names_out.join(", "))];
         }
+        // Struct destructuring: `let Foo { a, b = x } = expr;`
+        if let PatKind::Struct(path, fields) = l.left.kind() {
+            let rhs_ty = l.annotation.as_ref().map_or_else(|| self.prove(&l.right), |a| self.decls.ty(a));
+            let struct_name = path
+                .as_ident()
+                .map(|i| i.lexeme.clone())
+                .or_else(|| match rhs_ty {
+                    Ty::Struct(s) => Some(s),
+                    _ => None,
+                });
+            let struct_decl = struct_name.as_deref().and_then(|sn| self.decls.structs.get(sn)).cloned();
+            let mut entries_out = Vec::new();
+            let mut any_mut = false;
+            for (fname, pat) in fields {
+                let Some(id) = pat.as_ident() else {
+                    return vec![self.refuse(pat.span().start(), "nested struct pattern", "bind flat names in struct destructuring")];
+                };
+                if id.lexeme == "_" {
+                    continue;
+                }
+                if self.mutated.contains(&id.lexeme) {
+                    any_mut = true;
+                }
+                let fty = struct_decl
+                    .as_ref()
+                    .and_then(|s| s.fields.iter().find(|f| field_name(f) == Some(fname.as_str())))
+                    .map(|f| self.decls.ty(&f.annotation))
+                    .unwrap_or(Ty::Unknown);
+                let ts_field = struct_name
+                    .as_deref()
+                    .and_then(|sn| self.decls.renamed_fields.get(sn))
+                    .and_then(|m| m.get(fname))
+                    .map(String::as_str)
+                    .unwrap_or(fname.as_str());
+                let ts_var = self.declare(id, fty);
+                if ts_field == ts_var {
+                    entries_out.push(ts_var);
+                } else {
+                    entries_out.push(format!("{ts_field}: {ts_var}"));
+                }
+            }
+            if entries_out.is_empty() {
+                return vec![format!("void ({value});")];
+            }
+            let kw = if any_mut { "let" } else { "const" };
+            return vec![format!("{kw} {{ {} }} = {value};", entries_out.join(", "))];
+        }
         let Some(name) = l.left.as_ident() else {
             return vec![self.refuse(at, "destructuring let", "bind one name or a flat tuple per let")];
         };
@@ -3180,6 +3234,21 @@ impl<'a> Gen<'a> {
     }
 
     fn call(&mut self, call: &Call, at: usize) -> (String, u8) {
+        if let Some(ident) = call.left.as_ident()
+            && ident.lexeme == "__cinch_with_fields"
+            && call.arguments.len() >= 3
+            && (call.arguments.len() - 1) % 2 == 0
+        {
+            let base = self.expr(&call.arguments[0].value);
+            let mut parts = vec![format!("...{base}")];
+            for pair in call.arguments[1..].chunks_exact(2) {
+                if let ExprKind::Literal(Literal::String(key)) = pair[0].value.kind() {
+                    let val = self.expr(&pair[1].value);
+                    parts.push(format!("{key}: {val}"));
+                }
+            }
+            return (format!("({{ {} }})", parts.join(", ")), P_PRIMARY);
+        }
         if let ExprKind::Access(Access::Dot { right, .. }) = call.left.kind()
             && let Some(error) = self.invalid_dot_member(right)
         {

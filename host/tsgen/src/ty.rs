@@ -189,6 +189,7 @@ impl Decls {
             Annotation::Option(inner) => Ty::Opt(Box::new(self.ty_depth(inner, depth + 1))),
             Annotation::Result(inner) => self.ty_depth(inner, depth + 1),
             Annotation::Graded(inner, _, _) => self.ty_depth(inner, depth + 1),
+            Annotation::Inout(_, inner) => self.ty_depth(inner, depth + 1),
             Annotation::Function(params, ret) => Ty::Fn(
                 params.iter().map(|p| self.ty_depth(p, depth + 1)).collect(),
                 Box::new(if **ret == Annotation::Unit { Ty::Null } else { self.ty_depth(ret, depth + 1) }),
@@ -373,7 +374,7 @@ impl Gen<'_> {
             Annotation::Quantity(_) => refuse(self, "unit type", "dimensions are outside the subset"),
             Annotation::Difference(..) => refuse(self, "difference type", "use a union or enum"),
             Annotation::Atom(_) => refuse(self, "atom type", "use an enum"),
-            Annotation::Inout(..) => refuse(self, "inout parameter", "pass a struct or return the updated value"),
+            Annotation::Inout(_, inner) => self.ts_type(inner, at),
             Annotation::Bounds(_) => refuse(self, "pact bound", "pacts are outside the subset"),
             Annotation::Poison(_) => refuse(self, "type", "it did not parse"),
         }
