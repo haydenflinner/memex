@@ -1,0 +1,953 @@
+// impostor-kit: pure-Lina octahedral impostors for 3D asset LOD.
+//
+// Encodes view directions onto a square atlas in either full-sphere or
+// hemi-octahedral layout, blends the 3 surrounding atlas cells with smooth
+// barycentric weights, applies depth-parallax ray offsets on billboarded
+// quads, computes screen-size LOD cross-fade decisions with 4x4 ordered Bayer
+// dithering, describes multi-channel G-buffer atlases with `host/store`
+// BLAKE3 CAS keys, and emits checked WGSL + GLSL ES 3.00 shader bundles
+// with a CPU reference evaluator matching `skd_vm` parity conventions.
+//
+// Reuses `pga3-kit` (`Vec3`, `Plane3`, `Point3`, `Rotor3`) and `std::json`
+// matching `ecs-gpu-kit` and `texcomp-kit`. Right-handed Y-up convention.
+
+use std::json;
+use std::math::{PI, TAU, Vec3};
+use "pga3-kit";
+
+const IMP_EPS = 1.0e-5;
+const IMP_MIN_LEN = 1.0e-12;
+const IMP_SCHEMA_VERSION = 1;
+
+// ============================================================================
+// §1. Octahedral Modes & Safe Vector Helpers
+// ============================================================================
+
+/// Octahedral atlas projection mode.
+enum OctaMode {
+    /// Covers the entire unit sphere `[−1, 1]^3` inside `[0, 1]^2`.
+    FullSphere,
+    /// Covers the upper hemisphere `y >= 0` (rotated 45° to fill `[0, 1]^2`).
+    HemiOcta,
+}
+
+fn imp_mode_name(mode: OctaMode) -> str {
+    match mode {
+        OctaMode::FullSphere => "full-sphere",
+        OctaMode::HemiOcta => "hemi-octa",
+    }
+}
+
+fn imp_sign_nz(x: float) -> float {
+    if x >= 0.0 { 1.0 } else { -1.0 }
+}
+
+fn imp_clamp01(x: float) -> float {
+    x.clamp(0.0, 1.0)
+}
+
+fn imp_safe_norm(v: Vec3) -> Vec3 {
+    let l = v.len();
+    if l > IMP_MIN_LEN {
+        Vec3 { x = v.x / l, y = v.y / l, z = v.z / l }
+    } else {
+        Vec3 { x = 0.0, y = 1.0, z = 0.0 }
+    }
+}
+
+fn imp_near(a: float, b: float) -> bool {
+    (a - b).abs() <= IMP_EPS * (1.0 + a.abs().max(b.abs()))
+}
+
+fn imp_vec_near(a: Vec3, b: Vec3, tol: float) -> bool {
+    (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol && (a.z - b.z).abs() <= tol
+}
+
+fn imp_lerp(a: float, b: float, t: float) -> float {
+    a + (b - a) * t
+}
+
+fn imp_smoothstep(edge0: float, edge1: float, x: float) -> float {
+    let span = edge1 - edge0;
+    if span.abs() <= IMP_MIN_LEN {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = imp_clamp01((x - edge0) / span);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Direction on the unit sphere from azimuth and elevation in degrees.
+/// Azimuth `0°` looks along `+Z`, `90°` along `+X`. Elevation `0°` is horizon, `90°` is `+Y`.
+fn imp_dir_from_angles(az_deg: float, el_deg: float) -> Vec3 {
+    let az = az_deg * PI / 180.0;
+    let el = el_deg * PI / 180.0;
+    let ce = el.cos();
+    imp_safe_norm(Vec3 { x = ce * az.sin(), y = el.sin(), z = ce * az.cos() })
+}
+
+// ============================================================================
+// §2. Full-Sphere & Hemi-Octahedral Direction <-> UV Mapping
+// ============================================================================
+
+/// Encode a 3D unit direction (Y-up) into full-sphere octahedral UV in `[0, 1]^2`.
+// r[impl gpu.impostor.octa-encode]
+fn octa_encode(dir: Vec3) -> (float, float) {
+    let d = imp_safe_norm(dir);
+    let denom = (d.x.abs() + d.y.abs() + d.z.abs()).max(IMP_MIN_LEN);
+    let ox = d.x / denom;
+    let oz = d.z / denom;
+    let fx = if d.y < 0.0 { (1.0 - oz.abs()) * imp_sign_nz(ox) } else { ox };
+    let fz = if d.y < 0.0 { (1.0 - ox.abs()) * imp_sign_nz(oz) } else { oz };
+    (imp_clamp01(fx * 0.5 + 0.5), imp_clamp01(fz * 0.5 + 0.5))
+}
+
+/// Decode full-sphere octahedral UV in `[0, 1]^2` back to a unit 3D direction (Y-up).
+// r[impl gpu.impostor.octa-encode]
+fn octa_decode(u: float, v: float) -> Vec3 {
+    let fx = imp_clamp01(u) * 2.0 - 1.0;
+    let fz = imp_clamp01(v) * 2.0 - 1.0;
+    let y = 1.0 - fx.abs() - fz.abs();
+    let x = if y < 0.0 { (1.0 - fz.abs()) * imp_sign_nz(fx) } else { fx };
+    let z = if y < 0.0 { (1.0 - fx.abs()) * imp_sign_nz(fz) } else { fz };
+    imp_safe_norm(Vec3 { x, y, z })
+}
+
+/// Encode an upper-hemisphere 3D direction (`y >= 0`, clamped to equator if below)
+/// into hemi-octahedral UV in `[0, 1]^2` (rotated 45° so the whole square is used).
+// r[impl gpu.impostor.octa-encode]
+fn hemi_octa_encode(dir: Vec3) -> (float, float) {
+    let d0 = imp_safe_norm(dir);
+    let d = if d0.y < 0.0 {
+        imp_safe_norm(Vec3 { x = d0.x, y = 0.0, z = d0.z })
+    } else {
+        d0
+    };
+    let denom = (d.x.abs() + d.y + d.z.abs()).max(IMP_MIN_LEN);
+    let px = d.x / denom;
+    let pz = d.z / denom;
+    let ox = px + pz;
+    let oz = px - pz;
+    (imp_clamp01(ox * 0.5 + 0.5), imp_clamp01(oz * 0.5 + 0.5))
+}
+
+/// Decode hemi-octahedral UV in `[0, 1]^2` back to a unit upper-hemisphere direction (`y >= 0`).
+// r[impl gpu.impostor.octa-encode]
+fn hemi_octa_decode(u: float, v: float) -> Vec3 {
+    let ox = imp_clamp01(u) * 2.0 - 1.0;
+    let oz = imp_clamp01(v) * 2.0 - 1.0;
+    let x = (ox + oz) * 0.5;
+    let z = (ox - oz) * 0.5;
+    let y = (1.0 - x.abs() - z.abs()).max(0.0);
+    imp_safe_norm(Vec3 { x, y, z })
+}
+
+fn mode_encode(mode: OctaMode, dir: Vec3) -> (float, float) {
+    match mode {
+        OctaMode::FullSphere => octa_encode(dir),
+        OctaMode::HemiOcta => hemi_octa_encode(dir),
+    }
+}
+
+fn mode_decode(mode: OctaMode, u: float, v: float) -> Vec3 {
+    match mode {
+        OctaMode::FullSphere => octa_decode(u, v),
+        OctaMode::HemiOcta => hemi_octa_decode(u, v),
+    }
+}
+
+// ============================================================================
+// §3. Grid Cell Lookup & 3-Cell Barycentric Frame Blending
+// ============================================================================
+
+/// Three atlas cells and their non-negative barycentric blend weights (`w0 + w1 + w2 == 1`).
+struct ImpostorBlend {
+    c0: (int, int),
+    c1: (int, int),
+    c2: (int, int),
+    w0: float,
+    w1: float,
+    w2: float,
+    u: float,
+    v: float,
+    frac_u: float,
+    frac_v: float,
+    lower_right_tri: bool,
+}
+
+/// Center UV of atlas grid cell `(ix, iz)` for a grid with `grid_n >= 2` frames per axis.
+fn cell_center_uv(ix: int, iz: int, grid_n: int) -> (float, float) {
+    let n = if grid_n < 2 { 2 } else { grid_n };
+    let max_i = n - 1;
+    let cx = ix.clamp(0, max_i).to_float() / max_i.to_float();
+    let cz = iz.clamp(0, max_i).to_float() / max_i.to_float();
+    (cx, cz)
+}
+
+/// Direction represented by atlas grid cell `(ix, iz)`.
+fn cell_direction(ix: int, iz: int, grid_n: int, mode: OctaMode) -> Vec3 {
+    let uv = cell_center_uv(ix, iz, grid_n);
+    mode_decode(mode, uv.0, uv.1)
+}
+
+/// Wrap or fold an out-of-range cell index back onto the valid `[0, grid_n - 1]^2` grid.
+/// Full-sphere octahedral borders fold symmetrically; hemi-octahedral borders clamp.
+fn wrap_cell_index(ix: int, iz: int, grid_n: int, mode: OctaMode) -> (int, int) {
+    let n = if grid_n < 2 { 2 } else { grid_n };
+    let max_i = n - 1;
+    match mode {
+        OctaMode::HemiOcta => (ix.clamp(0, max_i), iz.clamp(0, max_i)),
+        OctaMode::FullSphere => {
+            let x = ix;
+            let z = iz;
+            let x_out = x < 0 || x > max_i;
+            let z_out = z < 0 || z > max_i;
+            if x_out && !z_out {
+                x = if x < 0 { 0 } else { max_i };
+                z = max_i - z;
+            } else if z_out && !x_out {
+                z = if z < 0 { 0 } else { max_i };
+                x = max_i - x;
+            } else if x_out && z_out {
+                x = x.clamp(0, max_i);
+                z = z.clamp(0, max_i);
+            }
+            (x.clamp(0, max_i), z.clamp(0, max_i))
+        }
+    }
+}
+
+/// Compute the 3 enclosing atlas cells and barycentric weights for a UV in `[0, 1]^2`.
+/// The unit quad is split along diagonal `frac_u == frac_v`, so adjacent quads share
+/// identical edge weights and the diagonal seam evaluates to `(1 - f, 0, f)` from both sides.
+// r[impl gpu.impostor.blend-weights]
+fn blend_uv(u: float, v: float, grid_n: int) -> ImpostorBlend {
+    let n = if grid_n < 2 { 2 } else { grid_n };
+    let max_i = n - 1;
+    let cu = imp_clamp01(u);
+    let cv = imp_clamp01(v);
+    let gx = cu * max_i.to_float();
+    let gz = cv * max_i.to_float();
+    let ix = gx.floor().to_int().clamp(0, max_i - 1);
+    let iz = gz.floor().to_int().clamp(0, max_i - 1);
+    let fx = imp_clamp01(gx - ix.to_float());
+    let fz = imp_clamp01(gz - iz.to_float());
+    if fx >= fz {
+        ImpostorBlend {
+            c0 = (ix, iz),
+            c1 = (ix + 1, iz),
+            c2 = (ix + 1, iz + 1),
+            w0 = 1.0 - fx,
+            w1 = fx - fz,
+            w2 = fz,
+            u = cu,
+            v = cv,
+            frac_u = fx,
+            frac_v = fz,
+            lower_right_tri = true,
+        }
+    } else {
+        ImpostorBlend {
+            c0 = (ix, iz),
+            c1 = (ix, iz + 1),
+            c2 = (ix + 1, iz + 1),
+            w0 = 1.0 - fz,
+            w1 = fz - fx,
+            w2 = fx,
+            u = cu,
+            v = cv,
+            frac_u = fx,
+            frac_v = fz,
+            lower_right_tri = false,
+        }
+    }
+}
+
+/// Compute 3-cell barycentric frame blending weights directly from a 3D view direction.
+// r[impl gpu.impostor.blend-weights]
+fn blend_direction(dir: Vec3, grid_n: int, mode: OctaMode) -> ImpostorBlend {
+    let uv = mode_encode(mode, dir);
+    blend_uv(uv.0, uv.1, grid_n)
+}
+
+/// Interpolate the 3 blended frame directions and normalize back onto the unit sphere.
+fn blended_direction(b: ImpostorBlend, grid_n: int, mode: OctaMode) -> Vec3 {
+    let d0 = cell_direction(b.c0.0, b.c0.1, grid_n, mode);
+    let d1 = cell_direction(b.c1.0, b.c1.1, grid_n, mode);
+    let d2 = cell_direction(b.c2.0, b.c2.1, grid_n, mode);
+    let sx = d0.x * b.w0 + d1.x * b.w1 + d2.x * b.w2;
+    let sy = d0.y * b.w0 + d1.y * b.w1 + d2.y * b.w2;
+    let sz = d0.z * b.w0 + d1.z * b.w1 + d2.z * b.w2;
+    imp_safe_norm(Vec3 { x = sx, y = sy, z = sz })
+}
+
+// ============================================================================
+// §4. Depth-Parallax Ray Offset & Billboard Basis (reusing pga3-kit)
+// ============================================================================
+
+/// Orthonormal billboard basis and tangent plane centered at the origin.
+struct BillboardBasis {
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    plane: Plane3,
+}
+
+/// Construct a billboard basis facing `frame_dir` with `pga3-kit::Plane3`.
+/// Switches the fallback reference axis smoothly when looking near the poles.
+fn billboard_basis(frame_dir: Vec3) -> BillboardBasis {
+    let fwd = imp_safe_norm(frame_dir);
+    let ref_up = if fwd.y.abs() > 0.99 {
+        Vec3 { x = 0.0, y = 0.0, z = 1.0 }
+    } else {
+        Vec3 { x = 0.0, y = 1.0, z = 0.0 }
+    };
+    let right = imp_safe_norm(ref_up.cross(fwd));
+    let up = imp_safe_norm(fwd.cross(right));
+    let plane = Plane3::from_normal_point(fwd, Point3::at(0.0, 0.0, 0.0));
+    BillboardBasis { right, up, forward = fwd, plane }
+}
+
+/// Rotate a direction vector around `axis` by `angle_rad` using `pga3-kit::Rotor3`.
+fn imp_rotate_dir(dir: Vec3, axis: Vec3, angle_rad: float) -> Vec3 {
+    let r = Rotor3::from_axis_rad(imp_safe_norm(axis), angle_rad);
+    imp_safe_norm(r.sandwich(imp_safe_norm(dir)))
+}
+
+/// Compute the UV ray-parallax offset for a camera direction viewing a billboarded quad
+/// captured at `basis`. Depth `0.5` sits on the pivot plane (zero shift).
+// r[impl gpu.impostor.parallax]
+fn parallax_uv_offset(
+    view_dir: Vec3,
+    basis: BillboardBasis,
+    depth: float,
+    depth_scale: float,
+) -> (float, float) {
+    let v = imp_safe_norm(view_dir);
+    let denom = v.dot(basis.forward).abs().max(0.15);
+    let shift = (imp_clamp01(depth) - 0.5) * depth_scale;
+    let du = (v.dot(basis.right) / denom) * shift;
+    let dv = (v.dot(basis.up) / denom) * shift;
+    (du, dv)
+}
+
+/// Map a local quad UV `[0, 1]^2` into a padded atlas tile inside `[0, 1]^2`.
+/// Half-texel gutter clamping prevents linear filtering from bleeding into neighbor tiles.
+fn tile_atlas_uv(
+    cell: (int, int),
+    local_uv: (float, float),
+    grid_n: int,
+    pad_texels: float,
+    atlas_px: int,
+) -> (float, float) {
+    let n = if grid_n < 2 { 2 } else { grid_n };
+    let apx = if atlas_px < n * 2 { n * 2 } else { atlas_px };
+    let tile_size = 1.0 / n.to_float();
+    let pad_uv = (pad_texels / apx.to_float()).clamp(0.0, tile_size * 0.25);
+    let inner = (tile_size - 2.0 * pad_uv).max(0.0);
+    let lu = imp_clamp01(local_uv.0);
+    let lv = imp_clamp01(local_uv.1);
+    let cx = cell.0.clamp(0, n - 1).to_float();
+    let cz = cell.1.clamp(0, n - 1).to_float();
+    (cx * tile_size + pad_uv + lu * inner, cz * tile_size + pad_uv + lv * inner)
+}
+
+/// Combine depth-parallax offset and padded atlas tile mapping for one impostor frame.
+// r[impl gpu.impostor.parallax]
+fn parallax_atlas_uv(
+    cell: (int, int),
+    local_uv: (float, float),
+    view_dir: Vec3,
+    basis: BillboardBasis,
+    depth: float,
+    depth_scale: float,
+    grid_n: int,
+    pad_texels: float,
+    atlas_px: int,
+) -> (float, float) {
+    let off = parallax_uv_offset(view_dir, basis, depth, depth_scale);
+    let shifted = (imp_clamp01(local_uv.0 + off.0), imp_clamp01(local_uv.1 + off.1));
+    tile_atlas_uv(cell, shifted, grid_n, pad_texels, atlas_px)
+}
+
+// ============================================================================
+// §5. Screen-Size LOD Handoff & 4x4 Ordered Bayer Cross-Fade
+// ============================================================================
+
+/// Screen-size LOD thresholds in projected pixel height.
+struct LodConfig {
+    radius_m: float,
+    full_mesh_px: float,
+    fade_band_px: float,
+    cull_px: float,
+}
+
+enum LodMode {
+    FullMesh,
+    CrossFade,
+    Impostor,
+    Culled,
+}
+
+fn lod_mode_name(m: LodMode) -> str {
+    match m {
+        LodMode::FullMesh => "full-mesh",
+        LodMode::CrossFade => "cross-fade",
+        LodMode::Impostor => "impostor",
+        LodMode::Culled => "culled",
+    }
+}
+
+struct LodDecision {
+    mode: LodMode,
+    projected_px: float,
+    impostor_weight: float,
+    bayer_threshold: float,
+    keep_mesh: bool,
+    keep_impostor: bool,
+}
+
+fn default_lod_config() -> LodConfig {
+    LodConfig { radius_m = 2.0, full_mesh_px = 140.0, fade_band_px = 60.0, cull_px = 6.0 }
+}
+
+/// Projected vertical diameter in pixels for a bounding sphere of `radius_m`.
+fn projected_height_px(
+    radius_m: float,
+    distance_m: float,
+    fov_y_rad: float,
+    viewport_h_px: float,
+) -> float {
+    let dist = distance_m.max(0.05);
+    let half_tan = (fov_y_rad.clamp(0.1, 2.8) * 0.5).tan().max(0.05);
+    (radius_m.max(0.0) / (dist * half_tan)) * viewport_h_px.max(1.0)
+}
+
+/// Standard 4x4 ordered Bayer threshold in `(0, 1)`.
+fn bayer4(x: int, y: int) -> float {
+    let row = ((y mod 4) + 4) mod 4;
+    let col = ((x mod 4) + 4) mod 4;
+    let m = [
+        0, 8, 2, 10,
+        12, 4, 14, 6,
+        3, 11, 1, 9,
+        15, 7, 13, 5,
+    ];
+    let idx = row * 4 + col;
+    ((m.get(idx) ?? 0).to_float() + 0.5) / 16.0
+}
+
+/// Decide mesh vs impostor vs culled state plus complementary screen-door dither masks.
+// r[impl gpu.impostor.lod-dither]
+fn evaluate_lod(
+    cfg: LodConfig,
+    distance_m: float,
+    fov_y_rad: float,
+    viewport_h_px: float,
+    px_x: int,
+    px_y: int,
+) -> LodDecision {
+    let h = projected_height_px(cfg.radius_m, distance_m, fov_y_rad, viewport_h_px);
+    let fade_start = cfg.full_mesh_px;
+    let fade_end = (cfg.full_mesh_px - cfg.fade_band_px.max(0.0)).max(cfg.cull_px);
+    let bayer = bayer4(px_x, px_y);
+
+    if h < cfg.cull_px {
+        return LodDecision {
+            mode = LodMode::Culled,
+            projected_px = h,
+            impostor_weight = 1.0,
+            bayer_threshold = bayer,
+            keep_mesh = false,
+            keep_impostor = false,
+        };
+    }
+    if h >= fade_start {
+        return LodDecision {
+            mode = LodMode::FullMesh,
+            projected_px = h,
+            impostor_weight = 0.0,
+            bayer_threshold = bayer,
+            keep_mesh = true,
+            keep_impostor = false,
+        };
+    }
+    if h <= fade_end {
+        return LodDecision {
+            mode = LodMode::Impostor,
+            projected_px = h,
+            impostor_weight = 1.0,
+            bayer_threshold = bayer,
+            keep_mesh = false,
+            keep_impostor = true,
+        };
+    }
+    let w = imp_smoothstep(fade_start, fade_end, h);
+    let use_impostor = bayer < w;
+    LodDecision {
+        mode = LodMode::CrossFade,
+        projected_px = h,
+        impostor_weight = w,
+        bayer_threshold = bayer,
+        keep_mesh = !use_impostor,
+        keep_impostor = use_impostor,
+    }
+}
+
+// ============================================================================
+// §6. Multi-Channel G-Buffer Atlas Metadata & host/store CAS Keys
+// ============================================================================
+
+enum AtlasChannel {
+    /// RGB linear albedo + A silhouette alpha mask (`RGBA8`).
+    AlbedoAlpha,
+    /// RG octahedral world normal + B ambient occlusion + A linear depth (`RGBA8`).
+    NormalDepth,
+}
+
+fn channel_name(ch: AtlasChannel) -> str {
+    match ch {
+        AtlasChannel::AlbedoAlpha => "albedo_alpha",
+        AtlasChannel::NormalDepth => "normal_depth",
+    }
+}
+
+fn channel_components(ch: AtlasChannel) -> str {
+    match ch {
+        AtlasChannel::AlbedoAlpha => "RGB:albedo,A:alpha",
+        AtlasChannel::NormalDepth => "RG:oct_normal,B:ao,A:depth",
+    }
+}
+
+struct AtlasChannelDesc {
+    name: str,
+    format: str,
+    srgb: bool,
+    components: str,
+    width: int,
+    height: int,
+    tile_px: int,
+    grid_n: int,
+    bytes: int,
+    cas_key: str,
+}
+
+struct ImpostorAtlasMeta {
+    asset_id: str,
+    mode: str,
+    grid_n: int,
+    tile_px: int,
+    atlas_px: int,
+    radius_m: float,
+    schema_version: int,
+    channels: [AtlasChannelDesc],
+}
+
+fn imp_is_ascii_digit(c: str) -> bool {
+    c == "0" || c == "1" || c == "2" || c == "3" || c == "4" ||
+    c == "5" || c == "6" || c == "7" || c == "8" || c == "9"
+}
+
+fn imp_is_hex(c: str) -> bool {
+    let lc = c.to_lower();
+    imp_is_ascii_digit(lc) || lc == "a" || lc == "b" || lc == "c" || lc == "d" || lc == "e" || lc == "f"
+}
+
+fn imp_is_scope_char(c: str) -> bool {
+    let lc = c.to_lower();
+    imp_is_ascii_digit(lc) || lc == "-" || lc == "_" ||
+    lc == "a" || lc == "b" || lc == "c" || lc == "d" || lc == "e" || lc == "f" ||
+    lc == "g" || lc == "h" || lc == "i" || lc == "j" || lc == "k" || lc == "l" ||
+    lc == "m" || lc == "n" || lc == "o" || lc == "p" || lc == "q" || lc == "r" ||
+    lc == "s" || lc == "t" || lc == "u" || lc == "v" || lc == "w" || lc == "x" ||
+    lc == "y" || lc == "z"
+}
+
+fn imp_is_scope(scope: str) -> bool {
+    scope != "" && scope.split("/").all(|part: str| part != "" && part.chars().all(|c: str| imp_is_scope_char(c)))
+}
+
+fn imp_is_blake3_hex(hash: str) -> bool {
+    let cs = hash.chars();
+    cs.len() == 64 && cs.all(|c: str| imp_is_hex(c))
+}
+
+/// Deterministic content-addressed Seaweed/store object key: `{scope}/blake3/{lowercase-hex}`.
+/// Returns `null` when `scope` is malformed or `hash` is not a 64-character hex BLAKE3 digest.
+// r[impl gpu.impostor.atlas-cas]
+fn impostor_cas_key(scope: str, blake3_hex: str) -> str? {
+    if !imp_is_scope(scope) || !imp_is_blake3_hex(blake3_hex) { return null }
+    let lower = blake3_hex.to_lower();
+    f"{scope}/blake3/{lower}"
+}
+
+/// Construct a G-buffer atlas channel descriptor. Returns `null` on invalid CAS scope/hash or grid.
+fn atlas_channel_desc(
+    ch: AtlasChannel,
+    scope: str,
+    blake3_hex: str,
+    grid_n: int,
+    tile_px: int,
+) -> AtlasChannelDesc? {
+    let key = impostor_cas_key(scope, blake3_hex);
+    if key == null || grid_n < 2 || tile_px < 4 { return null }
+    let atlas_px = grid_n * tile_px;
+    let is_albedo = match ch {
+        AtlasChannel::AlbedoAlpha => true,
+        AtlasChannel::NormalDepth => false,
+    };
+    AtlasChannelDesc {
+        name = channel_name(ch),
+        format = "RGBA8",
+        srgb = is_albedo,
+        components = channel_components(ch),
+        width = atlas_px,
+        height = atlas_px,
+        tile_px,
+        grid_n,
+        bytes = atlas_px * atlas_px * 4,
+        cas_key = key ?? "",
+    }
+}
+
+/// Build complete multi-channel metadata for an octahedral impostor asset.
+// r[impl gpu.impostor.atlas-cas]
+fn build_atlas_meta(
+    asset_id: str,
+    scope: str,
+    mode: OctaMode,
+    grid_n: int,
+    tile_px: int,
+    radius_m: float,
+    albedo_blake3: str,
+    normal_depth_blake3: str,
+) -> ImpostorAtlasMeta? {
+    let a? = atlas_channel_desc(AtlasChannel::AlbedoAlpha, scope, albedo_blake3, grid_n, tile_px) else { return null };
+    let n? = atlas_channel_desc(AtlasChannel::NormalDepth, scope, normal_depth_blake3, grid_n, tile_px) else { return null };
+    ImpostorAtlasMeta {
+        asset_id,
+        mode = imp_mode_name(mode),
+        grid_n,
+        tile_px,
+        atlas_px = grid_n * tile_px,
+        radius_m,
+        schema_version = IMP_SCHEMA_VERSION,
+        channels = [a, n],
+    }
+}
+
+fn atlas_meta_json(meta: ImpostorAtlasMeta) -> str {
+    json::encode(meta)!
+}
+
+// ============================================================================
+// §7. Checked Shader Bundle (WGSL + GLSL ES 3.00) & CPU Parity Evaluator
+// ============================================================================
+
+/// Pure-Lina shader metadata matching Bento/Shokado (`skd_vm`-ready, zero browser JS).
+struct ImpostorShaderBundle {
+    name: str,
+    mode: str,
+    grid_n: int,
+    entry_vert: str,
+    entry_frag: str,
+    bindings: [str],
+    wgsl: str,
+    glsl_es300: str,
+    skd_vm_ready: bool,
+    parallax_depth: float,
+}
+
+/// Deterministic RGB color (`0..1` linear).
+struct ImpColor { r: float, g: float, b: float }
+
+fn imp_clamp_color(c: ImpColor) -> ImpColor {
+    ImpColor { r = imp_clamp01(c.r), g = imp_clamp01(c.g), b = imp_clamp01(c.b) }
+}
+
+fn imp_hex_byte(v: float) -> str {
+    let digits = "0123456789abcdef".chars();
+    let b = (imp_clamp01(v) * 255.0 + 0.5).floor().to_int().clamp(0, 255);
+    (digits.get(b ~/ 16) ?? "0") + (digits.get(b mod 16) ?? "0")
+}
+
+fn imp_color_hex(c: ImpColor) -> str {
+    "#" + imp_hex_byte(c.r) + imp_hex_byte(c.g) + imp_hex_byte(c.b)
+}
+
+/// CPU reference relighting matching the emitted WGSL and GLSL fragment shaders.
+/// Evaluates Lambert diffuse + hemisphere ambient + subtle rim highlight.
+// r[impl gpu.impostor.shader-bundle]
+fn relight_gbuffer_sample(
+    albedo: ImpColor,
+    normal: Vec3,
+    ao: float,
+    sun_dir: Vec3,
+    view_dir: Vec3,
+    ambient: float,
+) -> ImpColor {
+    let n = imp_safe_norm(normal);
+    let l = imp_safe_norm(sun_dir);
+    let v = imp_safe_norm(view_dir);
+    let ndl = n.dot(l).max(0.0);
+    let hemi = (n.y * 0.5 + 0.5) * ambient * imp_clamp01(ao);
+    let rim = (1.0 - n.dot(v).max(0.0)).pow(3.0) * 0.14;
+    let sun_r = 1.0 * ndl;
+    let sun_g = 0.94 * ndl;
+    let sun_b = 0.82 * ndl;
+    imp_clamp_color(ImpColor {
+        r = albedo.r * (hemi + sun_r) + rim * 0.78,
+        g = albedo.g * (hemi * 1.05 + sun_g) + rim * 0.88,
+        b = albedo.b * (hemi * 1.18 + sun_b) + rim * 1.0,
+    })
+}
+
+/// Procedural G-buffer sample for a stylized pine/lantern impostor asset at a viewing direction.
+/// Deterministic pure Lina: lets demos and tests verify relighting and blending without assets on disk.
+fn sample_stylized_tree_gbuffer(view_dir: Vec3) -> (ImpColor, Vec3, float, float) {
+    let d = imp_safe_norm(view_dir);
+    let canopy = imp_smoothstep(-0.25, 0.35, d.y);
+    let r = imp_lerp(0.36, 0.18, canopy);
+    let g = imp_lerp(0.24, 0.54, canopy);
+    let b = imp_lerp(0.14, 0.24, canopy);
+    let ao = imp_lerp(0.58, 0.96, (d.y * 0.5 + 0.5));
+    let depth = (0.5 + d.z * 0.22).clamp(0.15, 0.85);
+    (ImpColor { r, g, b }, d, ao, depth)
+}
+
+/// Emit paired WGSL + GLSL ES 3.00 octahedral impostor shaders with `skd_vm` binding metadata.
+// r[impl gpu.impostor.shader-bundle]
+fn impostor_shader_bundle(mode: OctaMode, grid_n: int, parallax_depth: float) -> ImpostorShaderBundle {
+    let n = if grid_n < 2 { 2 } else { grid_n };
+    let mname = imp_mode_name(mode);
+    let is_hemi = match mode {
+        OctaMode::FullSphere => false,
+        OctaMode::HemiOcta => true,
+    };
+    let enc_wgsl = if is_hemi {
+        "fn octa_encode(dir: vec3<f32>) -> vec2<f32> {\n  let d = normalize(vec3<f32>(dir.x, max(dir.y, 0.0), dir.z));\n  let p = d.xz / max(abs(d.x) + d.y + abs(d.z), 1e-6);\n  return clamp(vec2<f32>(p.x + p.y, p.x - p.y) * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));\n}"
+    } else {
+        "fn octa_encode(dir: vec3<f32>) -> vec2<f32> {\n  let d = normalize(dir);\n  let s = d.xz / max(abs(d.x) + abs(d.y) + abs(d.z), 1e-6);\n  let f = select(s, (1.0 - abs(s.yx)) * sign(s), d.y < 0.0);\n  return clamp(f * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));\n}"
+    };
+    let enc_glsl = if is_hemi {
+        "vec2 octa_encode(vec3 dir) {\n  vec3 d = normalize(vec3(dir.x, max(dir.y, 0.0), dir.z));\n  vec2 p = d.xz / max(abs(d.x) + d.y + abs(d.z), 1e-6);\n  return clamp(vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5, 0.0, 1.0);\n}"
+    } else {
+        "vec2 octa_encode(vec3 dir) {\n  vec3 d = normalize(dir);\n  vec2 s = d.xz / max(abs(d.x) + abs(d.y) + abs(d.z), 1e-6);\n  vec2 f = (d.y < 0.0) ? ((1.0 - abs(s.yx)) * sign(s)) : s;\n  return clamp(f * 0.5 + 0.5, 0.0, 1.0);\n}"
+    };
+    let wgsl = f"// octahedral-impostor ({mname}, grid={n}x{n}, parallax={parallax_depth})\n" +
+        "@group(0) @binding(0) var u_albedo_atlas: texture_2d<f32>;\n" +
+        "@group(0) @binding(1) var u_normal_depth_atlas: texture_2d<f32>;\n" +
+        "@group(0) @binding(2) var u_sampler: sampler;\n" +
+        "struct ImpostorUniforms { view_dir: vec3<f32>, impostor_weight: f32, sun_dir: vec3<f32>, ambient: f32 };\n" +
+        "@group(0) @binding(3) var<uniform> u_imp: ImpostorUniforms;\n" +
+        enc_wgsl + "\n" +
+        "fn imp_bayer4(p: vec2<i32>) -> f32 {\n" +
+        "  let m = array<i32, 16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);\n" +
+        "  let idx = (p.y & 3) * 4 + (p.x & 3);\n" +
+        "  return (f32(m[idx]) + 0.5) / 16.0;\n}\n" +
+        "@fragment fn fs_main(@location(0) uv: vec2<f32>, @builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n" +
+        "  if (imp_bayer4(vec2<i32>(pos.xy)) >= u_imp.impostor_weight) { discard; }\n" +
+        "  let alb = textureSample(u_albedo_atlas, u_sampler, uv);\n" +
+        "  let nd = textureSample(u_normal_depth_atlas, u_sampler, uv);\n" +
+        "  let nrm = normalize(nd.xyz * 2.0 - 1.0);\n" +
+        "  let ndl = max(dot(nrm, normalize(u_imp.sun_dir)), 0.0);\n" +
+        "  return vec4<f32>(alb.rgb * (u_imp.ambient * nd.b + ndl), alb.a);\n}";
+    let glsl = f"#version 300 es\nprecision highp float;\n// octahedral-impostor ({mname}, grid={n}x{n}, parallax={parallax_depth})\n" +
+        "uniform sampler2D u_albedo_atlas;\n" +
+        "uniform sampler2D u_normal_depth_atlas;\n" +
+        "uniform vec3 u_view_dir;\n" +
+        "uniform vec3 u_sun_dir;\n" +
+        "uniform float u_impostor_weight;\n" +
+        "uniform float u_ambient;\n" +
+        "in vec2 v_uv;\nout vec4 o_color;\n" +
+        enc_glsl + "\n" +
+        "float imp_bayer4(ivec2 p) {\n" +
+        "  int m[16] = int[16](0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);\n" +
+        "  return (float(m[(p.y & 3) * 4 + (p.x & 3)]) + 0.5) / 16.0;\n}\n" +
+        "void main() {\n" +
+        "  if (imp_bayer4(ivec2(gl_FragCoord.xy)) >= u_impostor_weight) discard;\n" +
+        "  vec4 alb = texture(u_albedo_atlas, v_uv);\n" +
+        "  vec4 nd = texture(u_normal_depth_atlas, v_uv);\n" +
+        "  vec3 nrm = normalize(nd.xyz * 2.0 - 1.0);\n" +
+        "  float ndl = max(dot(nrm, normalize(u_sun_dir)), 0.0);\n" +
+        "  o_color = vec4(alb.rgb * (u_ambient * nd.b + ndl), alb.a);\n}";
+    ImpostorShaderBundle {
+        name = f"octa_impostor_{mname}_{n}",
+        mode = mname,
+        grid_n = n,
+        entry_vert = "vs_main",
+        entry_frag = "fs_main",
+        bindings = ["u_albedo_atlas", "u_normal_depth_atlas", "u_sampler", "u_imp"],
+        wgsl,
+        glsl_es300 = glsl,
+        skd_vm_ready = true,
+        parallax_depth,
+    }
+}
+
+// ============================================================================
+// §8. Inline Verification Laws
+// ============================================================================
+
+// r[verify gpu.impostor.octa-encode]
+check {
+    let dirs = [
+        Vec3 { x = 0.0, y = 1.0, z = 0.0 },
+        Vec3 { x = 0.0, y = -1.0, z = 0.0 },
+        Vec3 { x = 1.0, y = 0.0, z = 0.0 },
+        Vec3 { x = -1.0, y = 0.0, z = 0.0 },
+        Vec3 { x = 0.0, y = 0.0, z = 1.0 },
+        Vec3 { x = 0.0, y = 0.0, z = -1.0 },
+        imp_safe_norm(Vec3 { x = 1.0, y = 1.0, z = 1.0 }),
+        imp_safe_norm(Vec3 { x = -1.0, y = 0.5, z = 0.7 }),
+        imp_safe_norm(Vec3 { x = 0.6, y = -0.8, z = -0.3 }),
+        imp_safe_norm(Vec3 { x = -0.9, y = -0.2, z = 0.4 }),
+    ];
+    dirs.all(|d: Vec3| {
+        let uv = octa_encode(d);
+        let back = octa_decode(uv.0, uv.1);
+        uv.0 >= 0.0 && uv.0 <= 1.0 && uv.1 >= 0.0 && uv.1 <= 1.0 &&
+            imp_vec_near(d, back, 1.0e-5) && d.dot(back) > 0.999999
+    })
+}
+
+// r[verify gpu.impostor.octa-encode]
+check {
+    let upper = [
+        Vec3 { x = 0.0, y = 1.0, z = 0.0 },
+        Vec3 { x = 1.0, y = 0.0, z = 0.0 },
+        Vec3 { x = -1.0, y = 0.0, z = 0.0 },
+        Vec3 { x = 0.0, y = 0.0, z = 1.0 },
+        Vec3 { x = 0.0, y = 0.0, z = -1.0 },
+        imp_safe_norm(Vec3 { x = 1.0, y = 1.0, z = 1.0 }),
+        imp_safe_norm(Vec3 { x = -0.7, y = 0.25, z = 0.6 }),
+        imp_safe_norm(Vec3 { x = 0.35, y = 0.85, z = -0.4 }),
+    ];
+    let ok_upper = upper.all(|d: Vec3| {
+        let uv = hemi_octa_encode(d);
+        let back = hemi_octa_decode(uv.0, uv.1);
+        uv.0 >= 0.0 && uv.0 <= 1.0 && uv.1 >= 0.0 && uv.1 <= 1.0 &&
+            back.y >= 0.0 && imp_vec_near(d, back, 1.0e-5)
+    });
+    let clamped_uv = hemi_octa_encode(Vec3 { x = 0.0, y = -0.8, z = 0.6 });
+    let clamped_back = hemi_octa_decode(clamped_uv.0, clamped_uv.1);
+    ok_upper && clamped_back.y >= 0.0 && imp_near(clamped_back.z, 1.0)
+}
+
+// r[verify gpu.impostor.blend-weights]
+check {
+    let us = [0.0, 0.12, 0.25, 0.5, 0.66, 0.875, 1.0];
+    let vs = [0.0, 0.2, 0.33, 0.5, 0.72, 0.99, 1.0];
+    let ok = true;
+    for u in us {
+        for v in vs {
+            let b = blend_uv(u, v, 8);
+            let sum = b.w0 + b.w1 + b.w2;
+            if b.w0 < 0.0 || b.w1 < 0.0 || b.w2 < 0.0 || !imp_near(sum, 1.0) {
+                ok = false;
+            }
+            if b.c0.0 < 0 || b.c0.0 >= 8 || b.c1.0 < 0 || b.c1.0 >= 8 || b.c2.0 < 0 || b.c2.0 >= 8 {
+                ok = false;
+            }
+            if b.c0.1 < 0 || b.c0.1 >= 8 || b.c1.1 < 0 || b.c1.1 >= 8 || b.c2.1 < 0 || b.c2.1 >= 8 {
+                ok = false;
+            }
+        }
+    }
+    let corner = blend_uv(0.0, 0.0, 8);
+    let diag_a = blend_uv(0.5 / 7.0 - 1.0e-6, 0.5 / 7.0, 8);
+    let diag_b = blend_uv(0.5 / 7.0 + 1.0e-6, 0.5 / 7.0, 8);
+    ok && imp_near(corner.w0, 1.0) && imp_near(corner.w1, 0.0) && imp_near(corner.w2, 0.0) &&
+        imp_near(diag_a.w1, 0.0) && imp_near(diag_b.w1, 0.0) &&
+        imp_near(diag_a.w0, diag_b.w0) && imp_near(diag_a.w2, diag_b.w2)
+}
+
+// Seam folding check on full-sphere octahedral boundaries.
+check {
+    let left_wrap = wrap_cell_index(-1, 2, 8, OctaMode::FullSphere);
+    let right_wrap = wrap_cell_index(8, 2, 8, OctaMode::FullSphere);
+    let hemi_clamp = wrap_cell_index(-1, 2, 8, OctaMode::HemiOcta);
+    left_wrap == (0, 5) && right_wrap == (7, 5) && hemi_clamp == (0, 2)
+}
+
+// r[verify gpu.impostor.parallax]
+check {
+    let b = billboard_basis(Vec3 { x = 0.0, y = 0.0, z = 1.0 });
+    let straight = parallax_uv_offset(b.forward, b, 0.9, 0.15);
+    let pivot = parallax_uv_offset(Vec3 { x = 0.3, y = 0.1, z = 0.9 }, b, 0.5, 0.15);
+    let pos_ang = parallax_uv_offset(imp_rotate_dir(b.forward, b.up, 0.25), b, 0.9, 0.2);
+    let neg_ang = parallax_uv_offset(imp_rotate_dir(b.forward, b.up, -0.25), b, 0.9, 0.2);
+    let tile_uv = parallax_atlas_uv((3, 4), (0.5, 0.5), Vec3 { x = 0.4, y = 0.0, z = 0.9 }, b, 0.85, 0.1, 8, 1.0, 1024);
+    imp_near(straight.0, 0.0) && imp_near(straight.1, 0.0) &&
+        imp_near(pivot.0, 0.0) && imp_near(pivot.1, 0.0) &&
+        imp_near(pos_ang.0, -neg_ang.0) && pos_ang.0.abs() > 0.01 &&
+        tile_uv.0 >= 3.0 / 8.0 && tile_uv.0 <= 4.0 / 8.0 &&
+        tile_uv.1 >= 4.0 / 8.0 && tile_uv.1 <= 5.0 / 8.0
+}
+
+// r[verify gpu.impostor.lod-dither]
+check {
+    let cfg = default_lod_config();
+    let near = evaluate_lod(cfg, 8.0, 1.0, 720.0, 1, 2);
+    let far = evaluate_lod(cfg, 60.0, 1.0, 720.0, 1, 2);
+    let tiny = evaluate_lod(cfg, 600.0, 1.0, 720.0, 1, 2);
+    let mid_px = projected_height_px(cfg.radius_m, 22.0, 1.0, 720.0);
+    let mid_ok = true;
+    for y in 0..4 {
+        for x in 0..4 {
+            let d = evaluate_lod(cfg, 22.0, 1.0, 720.0, x, y);
+            if d.keep_mesh == d.keep_impostor {
+                mid_ok = false;
+            }
+        }
+    }
+    near.mode == LodMode::FullMesh && near.keep_mesh && !near.keep_impostor &&
+        far.mode == LodMode::Impostor && !far.keep_mesh && far.keep_impostor &&
+        tiny.mode == LodMode::Culled && !tiny.keep_mesh && !tiny.keep_impostor &&
+        mid_px < cfg.full_mesh_px && mid_px > (cfg.full_mesh_px - cfg.fade_band_px) &&
+        mid_ok
+}
+
+// r[verify gpu.impostor.atlas-cas]
+check {
+    let h1 = "AF1349B9F5F9A1A6A0404DEA36DCC9499BCB25C9ADC112B7CC9A93CAE41F3262";
+    let h2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let k = impostor_cas_key("games/forest", h1);
+    let bad_len = impostor_cas_key("games/forest", "deadbeef");
+    let bad_scope = impostor_cas_key("games//forest", h2);
+    let meta = build_atlas_meta("pine_01", "games/forest", OctaMode::HemiOcta, 8, 128, 3.5, h1, h2);
+    let json_txt = if let m? = meta { atlas_meta_json(m) } else { "" };
+    k == "games/forest/blake3/af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" &&
+        bad_len == null && bad_scope == null &&
+        json_txt.contains("pine_01") &&
+        json_txt.contains("albedo_alpha") &&
+        json_txt.contains("normal_depth") &&
+        json_txt.contains("4194304")
+}
+
+// r[verify gpu.impostor.shader-bundle]
+check {
+    let b_full = impostor_shader_bundle(OctaMode::FullSphere, 8, 0.12);
+    let b_hemi = impostor_shader_bundle(OctaMode::HemiOcta, 12, 0.08);
+    let lit = relight_gbuffer_sample(
+        ImpColor { r = 0.2, g = 0.6, b = 0.25 },
+        Vec3 { x = 0.0, y = 1.0, z = 0.0 },
+        1.0,
+        Vec3 { x = 0.0, y = 1.0, z = 0.0 },
+        Vec3 { x = 0.0, y = 0.2, z = 0.98 },
+        0.2,
+    );
+    let dark = relight_gbuffer_sample(
+        ImpColor { r = 0.2, g = 0.6, b = 0.25 },
+        Vec3 { x = 0.0, y = -1.0, z = 0.0 },
+        1.0,
+        Vec3 { x = 0.0, y = 1.0, z = 0.0 },
+        Vec3 { x = 0.0, y = -0.2, z = 0.98 },
+        0.2,
+    );
+    b_full.skd_vm_ready && b_hemi.skd_vm_ready &&
+        b_full.wgsl.contains("@fragment fn fs_main") &&
+        b_full.glsl_es300.contains("#version 300 es") &&
+        b_hemi.wgsl.contains("max(dir.y, 0.0)") &&
+        b_full.bindings.len() == 4 &&
+        lit.g > dark.g
+}

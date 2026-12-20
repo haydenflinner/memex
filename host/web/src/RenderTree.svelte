@@ -305,5 +305,7 @@
     @import "./app/styles/desks/tunnel.css";
     @import "./app/styles/desks/office-interop.css";
     @import "./app/styles/desks/shared-folders.css";
+    @import "./app/styles/desks/impostor-demo.css";
+    @import "./app/styles/desks/google-oauth.css";
     @import "./app/styles/cards-repl.css";
 </style>
