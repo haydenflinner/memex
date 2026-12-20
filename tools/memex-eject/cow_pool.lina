@@ -296,9 +296,38 @@ fn pool_reap_stale(pool_root: str, now_ms: int) -> [int]! {
     reaped
 }
 
+linear struct SlotLockGuard {
+    path: str,
+}
+
+linear enum SlotLockAttempt {
+    Acquired(SlotLockGuard),
+    Contended,
+}
+
 fn try_mkdir_lock(path: str) -> bool {
     let res = process::output("mkdir", [path]) absolve |_| process::Output { code = 1, stdout = "", stderr = "" };
     res.code == 0
+}
+
+fn acquire_slot_lock(path: str) -> SlotLockAttempt {
+    if try_mkdir_lock(path) {
+        SlotLockAttempt::Acquired(SlotLockGuard { path })
+    } else {
+        SlotLockAttempt::Contended
+    }
+}
+
+fn release_slot_lock(guard: SlotLockGuard) -> () {
+    let path = match move guard {
+        SlotLockGuard { path } => path,
+    };
+    let _ = process::run("rm", ["-rf", path]) absolve |_| "";
+}
+
+fn commit_slot_lease(pool_root: str, slot_id: int, lease: SlotLease) -> ()! {
+    let text = parse::to_json(lease_to_json(lease))?;
+    let _ = write_atomic_str(slot_lease_path(pool_root, slot_id), text + "\n")?;
 }
 
 /// Atomically acquire the first available slot (reaping dead/expired leases first).
@@ -327,27 +356,40 @@ fn pool_acquire(
                 };
             }
             let lock_dir = slot_lock_mkdir_path(pool_root, s.slot_id);
-            if !try_mkdir_lock(lock_dir) {
-                continue;
-            }
-            // Re-check lease inside lock to prevent races.
-            let current = lease_load(pool_root, s.slot_id);
-            if classify_lease_state(current, now_ms) != "free" {
-                let _ = process::run("rm", ["-rf", lock_dir]) absolve |_| "";
-                continue;
-            }
-            let lease = SlotLease {
-                schema = LEASE_SCHEMA,
-                slot_id = s.slot_id,
-                holder,
-                item_id,
-                owner_pid,
-                acquired_ms = now_ms,
-                expires_ms = now_ms + (if ttl_ms > 0 { ttl_ms } else { DEFAULT_TTL_MS }),
+            let attempt = acquire_slot_lock(lock_dir);
+            let acquired_now = match move attempt {
+                SlotLockAttempt::Contended => false,
+                SlotLockAttempt::Acquired(guard) => {
+                    // Re-check lease inside the linear lock guard to prevent races.
+                    let current = lease_load(pool_root, s.slot_id);
+                    if classify_lease_state(current, now_ms) != "free" {
+                        release_slot_lock(move guard);
+                        false
+                    } else {
+                        let lease = SlotLease {
+                            schema = LEASE_SCHEMA,
+                            slot_id = s.slot_id,
+                            holder,
+                            item_id,
+                            owner_pid,
+                            acquired_ms = now_ms,
+                            expires_ms = now_ms + (if ttl_ms > 0 { ttl_ms } else { DEFAULT_TTL_MS }),
+                        };
+                        let write_err = "";
+                        let _ = commit_slot_lease(pool_root, s.slot_id, lease) absolve |e| {
+                            write_err = f"{e}";
+                        };
+                        release_slot_lock(move guard);
+                        if write_err != "" {
+                            raise write_err;
+                        }
+                        true
+                    }
+                },
             };
-            let text = parse::to_json(lease_to_json(lease))?;
-            let _ = write_atomic_str(slot_lease_path(pool_root, s.slot_id), text + "\n")?;
-            let _ = process::run("rm", ["-rf", lock_dir]) absolve |_| "";
+            if !acquired_now {
+                continue;
+            }
             return AcquireResult {
                 ok = true,
                 slot_id = s.slot_id,
@@ -459,6 +501,98 @@ fn pool_reset_slot(
         warm_target_preserved = fs::is_dir(wt),
         dry_run = false,
         reason = "reset complete",
+    }
+}
+
+// ── Bounded State-Machine Model Check ─────────────────────────────────────
+
+enum CowSlotPhase {
+    Free,
+    Locking,
+    Leased,
+    Expired,
+    StalePid,
+}
+
+struct CowSlotModel {
+    phase: CowSlotPhase,
+    lock_held: bool,
+    warm_target_intact: bool,
+    resets: int,
+}
+
+machine CowPoolSlotLifecycle {
+    state: CowSlotModel
+    max_states: 64
+    max_depth: 10
+
+    init {
+        CowSlotModel {
+            phase = CowSlotPhase::Free,
+            lock_held = false,
+            warm_target_intact = true,
+            resets = 0,
+        }
+    }
+
+    step enter_lock(s: CowSlotModel) -> CowSlotModel {
+        if s.phase == CowSlotPhase::Free && !s.lock_held {
+            CowSlotModel { phase = CowSlotPhase::Locking, lock_held = true, warm_target_intact = s.warm_target_intact, resets = s.resets }
+        } else { s }
+    }
+
+    step commit_lease(s: CowSlotModel) -> CowSlotModel {
+        if s.phase == CowSlotPhase::Locking && s.lock_held {
+            CowSlotModel { phase = CowSlotPhase::Leased, lock_held = false, warm_target_intact = s.warm_target_intact, resets = s.resets }
+        } else { s }
+    }
+
+    step abort_lock(s: CowSlotModel) -> CowSlotModel {
+        if s.phase == CowSlotPhase::Locking && s.lock_held {
+            CowSlotModel { phase = CowSlotPhase::Free, lock_held = false, warm_target_intact = s.warm_target_intact, resets = s.resets }
+        } else { s }
+    }
+
+    step release(s: CowSlotModel) -> CowSlotModel {
+        if s.phase == CowSlotPhase::Leased {
+            CowSlotModel { phase = CowSlotPhase::Free, lock_held = false, warm_target_intact = s.warm_target_intact, resets = s.resets }
+        } else { s }
+    }
+
+    step ttl_expire(s: CowSlotModel) -> CowSlotModel {
+        if s.phase == CowSlotPhase::Leased {
+            CowSlotModel { phase = CowSlotPhase::Expired, lock_held = false, warm_target_intact = s.warm_target_intact, resets = s.resets }
+        } else { s }
+    }
+
+    step holder_crash(s: CowSlotModel) -> CowSlotModel {
+        if s.phase == CowSlotPhase::Leased {
+            CowSlotModel { phase = CowSlotPhase::StalePid, lock_held = false, warm_target_intact = s.warm_target_intact, resets = s.resets }
+        } else { s }
+    }
+
+    step reap(s: CowSlotModel) -> CowSlotModel {
+        if s.phase == CowSlotPhase::Expired || s.phase == CowSlotPhase::StalePid {
+            CowSlotModel { phase = CowSlotPhase::Free, lock_held = false, warm_target_intact = s.warm_target_intact, resets = s.resets }
+        } else { s }
+    }
+
+    step reset_workspace(s: CowSlotModel) -> CowSlotModel {
+        if s.phase != CowSlotPhase::Leased && !s.lock_held && s.resets < 2 {
+            CowSlotModel { phase = s.phase, lock_held = false, warm_target_intact = s.warm_target_intact, resets = s.resets + 1 }
+        } else { s }
+    }
+
+    invariant lock_only_while_locking(s: CowSlotModel) -> bool {
+        !s.lock_held || s.phase == CowSlotPhase::Locking
+    }
+
+    invariant never_locked_while_leased(s: CowSlotModel) -> bool {
+        !(s.phase == CowSlotPhase::Leased && s.lock_held)
+    }
+
+    invariant warm_target_always_preserved(s: CowSlotModel) -> bool {
+        s.warm_target_intact
     }
 }
 
