@@ -13,7 +13,7 @@
     import { enterPresent, openSpeakerNotes } from './app/presentmode';
     import { openShareSheet } from './app/access';
     import Breadcrumbs from './Breadcrumbs.svelte';
-    import QuickdialDock from './QuickdialDock.gen.svelte';
+    import QuickdialTrigger from './QuickdialTrigger.svelte';
     import { openPageNamed } from './app/pages';
     import { ReadBarModel } from './ui/readbar.gen.svelte';
     import AnnoLayers from './AnnoLayers.svelte';
@@ -153,7 +153,7 @@
             <span class="edlabel">Edit</span>
         </button>
     {/if}
-    <QuickdialDock inline={true} />
+    <QuickdialTrigger inline={true} />
 </nav>
 
 <style>

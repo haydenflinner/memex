@@ -20,11 +20,10 @@
     import { enterAnnotate, enterEdit, enterRead } from './app/readmode';
     import { enterPresent } from './app/presentmode';
     import { doUndo, doRedo } from './app/undo';
-    import QuickdialDock from './QuickdialDock.gen.svelte';
+    import QuickdialTrigger from './QuickdialTrigger.svelte';
     import Breadcrumbs from './Breadcrumbs.svelte';
     import AnnoLayers from './AnnoLayers.svelte';
-    import Plan9Desk from './Plan9Desk.gen.svelte';
-    import SpriteLensOverlay from './SpriteLensOverlay.gen.svelte';
+    import Plan9Trigger from './Plan9Trigger.svelte';
     import { DeskBarModel } from './ui/deskbar.gen.svelte';
 
     const m = new DeskBarModel();
@@ -326,9 +325,13 @@
             {/if}
         </div>
 
-        <SpriteLensOverlay mode="chip" from="desk" />
+        {#if game.pageGame || app.doc?.page?.metaGet('spritelens')}
+            {#await import('./SpriteLensOverlay.gen.svelte') then { default: SpriteLensOverlay }}
+                <SpriteLensOverlay mode="chip" from="desk" />
+            {/await}
+        {/if}
         <AnnoLayers from="desk" />
-        <Plan9Desk from="desk" />
+        <Plan9Trigger from="desk" />
 
         <!-- Clean Share button (box with upward share arrow; QR lives inside the Share sheet) -->
         <button
@@ -362,7 +365,7 @@
         </button>
 
         <div class="db-qd">
-            <QuickdialDock inline={true} />
+            <QuickdialTrigger inline={true} />
         </div>
     </div>
 </header>

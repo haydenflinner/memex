@@ -9,7 +9,7 @@
     import { untrack } from 'svelte';
     import { renderTreeMount, renderTreeUnmount, treeDispatch, treeTimer } from './app/rendertree';
     import { ansiRuns } from "./ansikit";
-    import { followDest } from './app/plan9ux';
+    import { followDest } from './app/plan9lazy.gen';
 
     let { tree, card, face }: { tree: any; card: any; face: any } = $props();
 

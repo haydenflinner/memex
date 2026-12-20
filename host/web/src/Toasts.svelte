@@ -1,6 +1,6 @@
 <script lang="ts">
     import UiIcon from './UiIcon.svelte';
-    import { hueOf } from './social';
+    import { hueOf } from './app/callbase.gen';
     import { ToastsModel, type ToastsProps } from './ui/toasts.gen.svelte';
 
     let props: ToastsProps = $props();

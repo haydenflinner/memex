@@ -1,0 +1,319 @@
+/// chunk_evict_cls_try.lina — two-build service-worker eviction and zero-CLS
+/// lazy-card height hold checks in Chrome (pure Lina, zero raw JS).
+///
+/// Check A (app.load.warm.evict):
+///   1. Stage a built bundle in a temporary preview directory (Build A) and
+///      boot Chrome so the service worker warms Build A's tier-2 files into
+///      `nina-shell-v1`.
+///   2. Mutate the served directory in place to Build B (new entry filename,
+///      new tier-2 chunk filename, updated `warm-manifest.json`, updated
+///      `index.html`, bumped `vmedia-sw.js`) and reload in the same Chrome
+///      profile.
+///   3. Assert `nina-shell-v1` holds Build B's new tier-2 file, evicted Build
+///      A's stale tier-2 file, and kept unchanged tier-2 files.
+///
+/// Check B (app.load.lazy-card-hold):
+///   1. Launch a fresh Chrome tab with CDP `Fetch.enable` pausing
+///      `*AppDataImageCards*.js` and open `#/guide/words` (which places a
+///      `data` card directly above the `*Check.*` prose card).
+///   2. While the lazy card component is paused, measure `.lazyhold` height
+///      (must be >= 48 px) and `DOM.getBoxModel` `y` of the card immediately
+///      below it.
+///   3. Continue the paused request, wait for `.lazyhold` to disappear, and
+///      re-measure the card below: assert zero vertical layout shift
+///      (`|y_after - y_before| <= 1.0`).
+///
+/// Run:
+///     tools/lina run host/web/e2e/chunk_evict_cls_try.lina
+///     CHUNK_EVICT_DIST=host/web/dist-lit tools/lina run host/web/e2e/chunk_evict_cls_try.lina
+
+use "drive";
+use std::fs;
+use std::http;
+use std::parse;
+use std::parse::Value;
+use std::process;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+
+fn strs(v: Value) -> [str] {
+    (v.as_array() ?? []).map(|x| x.str_or(""))
+}
+
+fn origin_of(base: str) -> str {
+    let parts = base.split("/");
+    if parts.len() < 3 { return base; }
+    parts[0] + "//" + parts[2]
+}
+
+fn cache_urls(d: Drive, origin: str, name: str) -> [str]?! {
+    let p = cdp_obj();
+    p["securityOrigin"] = vstr(origin);
+    let names = d.send("CacheStorage.requestCacheNames", p)?;
+    let id = "";
+    for c in names.get("caches").as_array() ?? [] {
+        if c.get("cacheName").str_or("") == name { id = c.get("cacheId").str_or(""); }
+    }
+    if id == "" { return null; }
+    let q = cdp_obj();
+    q["cacheId"] = vstr(id);
+    q["skipCount"] = vnum(0);
+    q["pageSize"] = vnum(5000);
+    let got = d.send("CacheStorage.requestEntries", q)?;
+    (got.get("cacheDataEntries").as_array() ?? []).map(|e| e.get("requestURL").str_or(""))
+}
+
+fn resolve_dist(repo: str) -> str! {
+    let env_d = sys::env("CHUNK_EVICT_DIST") ?? "";
+    if env_d != "" {
+        let p = if env_d.starts_with("/") { env_d } else { repo + "/" + env_d };
+        if fs::is_file(p + "/warm-manifest.json") { return p; }
+        raise f"CHUNK_EVICT_DIST has no warm-manifest.json: {p}";
+    }
+    for rel in ["host/web/.devnet/dag-bundle-check", "host/web/dist-lit"] {
+        let p = repo + "/" + rel;
+        if fs::is_file(p + "/warm-manifest.json") { return p; }
+    }
+    raise "no built bundle with warm-manifest.json found (run `tools/memex web build` first)";
+}
+
+fn stage_bundle(src_dir: str, dst_dir: str) -> ()! {
+    let _ = process::run("rm", ["-rf", dst_dir]);
+    let _ = process::run("mkdir", ["-p", dst_dir + "/assets"])?;
+    let _ = process::run("sh", ["-c",
+        "for e in \"$1\"/*; do " +
+        "  b=$(basename \"$e\"); " +
+        "  case \"$b\" in " +
+        "    index.html|warm-manifest.json|vmedia-sw.js) cp \"$e\" \"$2/$b\" ;; " +
+        "    assets) ;; " +
+        "    *) ln -s \"$e\" \"$2/$b\" ;; " +
+        "  esac; " +
+        "done; " +
+        "for a in \"$1\"/assets/*; do " +
+        "  b=$(basename \"$a\"); " +
+        "  ln -s \"$a\" \"$2/assets/$b\"; " +
+        "done",
+        "--", src_dir, dst_dir,
+    ])?;
+    return;
+}
+
+fn wait_http_ready(url: str, timeout_ms: int) -> ()! {
+    let deadline = time::now_ms() + timeout_ms;
+    while time::now_ms() < deadline {
+        let body = http::get_text(url, [], 1500) absolve |_| "";
+        if body.len() > 2 { return; }
+        time::sleep_ms(120);
+    }
+    raise f"preview server did not answer at {url} within {timeout_ms}ms";
+}
+
+/// Replace the extension/hash suffix of `assets/foo-HASH.js` with `-EVICT002.js`.
+fn synth_build_b_name(rel: str) -> str {
+    let parts = rel.split("/");
+    let file = parts[parts.len() - 1];
+    let dir = parts.slice(0, parts.len() - 1).join("/");
+    let dot = file.split(".");
+    let ext = if dot.len() > 1 { "." + dot[dot.len() - 1] } else { ".js" };
+    let stem = dot.slice(0, dot.len() - 1).join(".");
+    let dash = stem.split("-");
+    let base = if dash.len() > 1 { dash.slice(0, dash.len() - 1).join("-") } else { stem };
+    let out = f"{base}-EVICT002{ext}";
+    if dir != "" { f"{dir}/{out}" } else { out }
+}
+
+/// Check A: two-build service-worker eviction of stale tier-2 files.
+// r[verify app.load.warm.evict]
+fn check_sw_eviction(t: Checks, stage_dir: str, base: str) -> ()! {
+    let man_a_raw = fs::read(stage_dir + "/warm-manifest.json")?;
+    let man_a = parse::from_json(man_a_raw)?;
+    let tier2_a = strs(man_a.get("tier2"));
+    let eager_a = strs(man_a.get("eager"));
+    t.expect("Build A manifest lists at least one tier-2 file", tier2_a.len() >= 1, f"{tier2_a.len()} tier2");
+    if tier2_a.len() == 0 { return; }
+
+    let old_t2 = tier2_a[0];
+    let keep_t2 = if tier2_a.len() >= 2 { tier2_a[1] } else { "" };
+    let build_str = man_a.get("build").str_or("");
+    let build_parts = build_str.split(",");
+    let old_entry = if build_parts.len() > 0 && build_parts[0] != "" { build_parts[0] } else { eager_a[0] };
+    let new_t2 = synth_build_b_name(old_t2);
+    let new_entry = synth_build_b_name(old_entry);
+
+    let opts = DriveOpts::default();
+    opts.args = ["--window-size=1280,960"];
+    let d = Drive::launch(opts)?;
+
+    // 1. Boot Build A and let the SW warm Build A's tier-2 files.
+    let run = (|| -> ()! {
+        let origin = origin_of(base);
+        d.boot(base, false, 120000)?;
+        d.wait_for_el("html[data-chunk-tier2='kept']", 120000)?;
+        let shell_a = cache_urls(d, origin, "nina-shell-v1")? ?? [];
+        t.expect("Build A warmed old_t2 into nina-shell-v1", shell_a.contains(base + old_t2), f"missing {old_t2}");
+        if keep_t2 != "" {
+            t.expect("Build A warmed keep_t2 into nina-shell-v1", shell_a.contains(base + keep_t2), f"missing {keep_t2}");
+        }
+
+        // 2. Mutate staged directory in-place to Build B.
+        let old_t2_bytes = fs::read(stage_dir + "/" + old_t2)?;
+        fs::write(stage_dir + "/" + new_t2, old_t2_bytes + "\n/* build-b */\n")?;
+        let old_entry_bytes = fs::read(stage_dir + "/" + old_entry)?;
+        fs::write(stage_dir + "/" + new_entry, old_entry_bytes + "\n/* build-b */\n")?;
+
+        let man_b_raw = man_a_raw.replace(old_t2, new_t2).replace(old_entry, new_entry);
+        fs::write(stage_dir + "/warm-manifest.json", man_b_raw)?;
+        let html_a = fs::read(stage_dir + "/index.html")?;
+        let html_b = html_a.replace(old_t2, new_t2).replace(old_entry, new_entry);
+        fs::write(stage_dir + "/index.html", html_b)?;
+        let sw_a = fs::read(stage_dir + "/vmedia-sw.js")?;
+        fs::write(stage_dir + "/vmedia-sw.js", sw_a + "\n// sw-evict-build-b\n")?;
+
+        // 3. Reload the same Chrome profile on Build B and wait for tier-2 warm.
+        d.boot(base, false, 120000)?;
+        d.wait_for_el("html[data-chunk-tier2='kept']", 120000)?;
+        let shell_b = cache_urls(d, origin, "nina-shell-v1")? ?? [];
+        t.expect("Build B warmed new_t2 into nina-shell-v1", shell_b.contains(base + new_t2), f"missing {new_t2}");
+        t.expect("Build B evicted stale Build A tier-2 file", !shell_b.contains(base + old_t2), f"stale still present: {old_t2}");
+        if keep_t2 != "" {
+            t.expect("Build B retained unchanged tier-2 file", shell_b.contains(base + keep_t2), f"lost {keep_t2}");
+        }
+        return;
+    })();
+    for ce in d.cdp.console_errors {
+        print(f"  [evict] console.error: {cdp_short(ce, 300)}");
+    }
+    t.expect("SW eviction check produced zero console errors", d.cdp.console_errors.len() == 0, f"{d.cdp.console_errors.len()} errors");
+    d.close();
+    run?;
+    return;
+}
+
+/// Check B: zero-CLS lazy-card height hold before and after component loads.
+// r[verify app.load.lazy-card-hold]
+fn check_lazy_card_cls(t: Checks, base: str) -> ()! {
+    let opts = DriveOpts::default();
+    opts.args = ["--window-size=1280,960"];
+    let d = Drive::launch(opts)?;
+
+    let run = (|| -> ()! {
+        // Boot lean (nomint) so AppDataImageCards is not yet loaded, then mint only guide/words.
+        d.boot(base, true, 120000)?;
+        d.publish_only(["guide/words"], 120000)?;
+
+        // Enable Network + bypass SW so Page-target Fetch.enable deterministically pauses the lazy card chunk.
+        d.send("Network.enable", cdp_obj())?;
+        let byp = cdp_obj();
+        byp["bypass"] = vbool(true);
+        d.send("Network.setBypassServiceWorker", byp)?;
+
+        let pat1 = cdp_obj();
+        pat1["urlPattern"] = vstr("*AppDataImageCards*");
+        let fp = cdp_obj();
+        fp["patterns"] = Value::Array([Value::Object(pat1)]);
+        d.send("Fetch.enable", fp)?;
+
+        let _ = d.lit_call("openPage", [vstr("guide/words")])?;
+
+        // Wait for the lazy chunk request to pause AND `.lazyhold` to appear in DOM.
+        let paused = d.wait_event("Fetch.requestPaused", 20000)?;
+        let req_id = paused.get("params").get("requestId").str_or("");
+        t.expect("Fetch paused the lazy card chunk", req_id != "", "empty requestId");
+
+        d.wait_for_el(".lazyhold", 30000)?;
+        let dom = d.dom();
+        let hold_box = dom.box(".lazyhold");
+        let hold_h = match hold_box { null => 0.0, r => r!.h };
+        t.expect("lazyHold renders a hold box >= 48px", hold_h >= 48.0, f"hold_h={hold_h}");
+
+        let holder_nid = dom.query("[data-card-id]:has(.lazyhold)")?;
+        let holder_id = if holder_nid > 0 { dom.attr(holder_nid, "data-card-id")? } else { "" };
+        let holder_box = dom.box_node(holder_nid);
+        let holder_y = match holder_box { null => -1.0, r => r!.y };
+        t.expect("found card wrapping .lazyhold", holder_id != "" && holder_y >= 0.0, f"holder={holder_id} y={holder_y}");
+
+        // Find the card directly below the lazy card by DOM.getBoxModel y coordinate.
+        let card_nids = dom.query_all("[data-card-id]")?;
+        let below_id = "";
+        let y_before = 1.0e9;
+        for nid in card_nids {
+            let cid = dom.attr(nid, "data-card-id") absolve |_| "";
+            if cid == "" || cid == holder_id { continue; }
+            match dom.box_node(nid) {
+                null => {},
+                r => {
+                    if r!.y > holder_y + 10.0 && r!.y < y_before {
+                        y_before = r!.y;
+                        below_id = cid;
+                    }
+                },
+            }
+        }
+        t.expect("found a card below the lazy card", below_id != "", f"cards={card_nids.len()}");
+
+        // Resume the paused lazy chunk and disable Fetch interception.
+        let cont = cdp_obj();
+        cont["requestId"] = vstr(req_id);
+        d.send("Fetch.continueRequest", cont)?;
+        d.send("Fetch.disable", cdp_obj())?;
+
+        // Wait for `.lazyhold` to be replaced by the mounted lazy card face.
+        d.wait_for_gone(".lazyhold", 30000)?;
+        time::sleep_ms(300);
+
+        let after_box = dom.box(f"[data-card-id='{below_id}']");
+        let y_after = match after_box { null => -1.0, r => r!.y };
+        let shift = (y_after - y_before).abs();
+        print(f"  lazyHold h={hold_h}px; card below ({below_id}) y_before={y_before} y_after={y_after} shift={shift}px");
+        t.expect("card below lazy card had zero vertical shift", y_after >= 0.0 && shift <= 1.0, f"y_before={y_before} y_after={y_after} shift={shift}");
+        return;
+    })();
+
+    for ce in d.cdp.console_errors {
+        print(f"  [cls] console.error: {cdp_short(ce, 300)}");
+    }
+    t.expect("lazyHold CLS check produced zero console errors", d.cdp.console_errors.len() == 0, f"{d.cdp.console_errors.len()} errors");
+    d.close();
+    run?;
+    return;
+}
+
+fn main() {
+    let t = Checks::new();
+    let repo = (process::run("git", ["rev-parse", "--show-toplevel"]) absolve |e| { print(f"chunk_evict_cls_try: {e}"); sys::exit(2); }).trim();
+    let dist_src = resolve_dist(repo) absolve |e| { print(f"chunk_evict_cls_try: {e}"); sys::exit(2); };
+    let port = 4187;
+    let stage_rel = ".devnet/sw-evict-tmp";
+    let stage_dir = repo + "/host/web/" + stage_rel;
+    let base = f"http://127.0.0.1:{port}/";
+
+    stage_bundle(dist_src, stage_dir) absolve |e| { print(f"chunk_evict_cls_try: {e}"); sys::exit(1); };
+
+    let web_dir = repo + "/host/web";
+    let srv_opts = SpawnOpts::new().cwd(web_dir).stdin("ignore").stdout("ignore").stderr("ignore");
+    let srv = process::spawn(
+        "node",
+        [web_dir + "/node_modules/vite/bin/vite.js", "preview", "--outDir", stage_rel, "--host", "127.0.0.1", "--port", f"{port}", "--strictPort"],
+        srv_opts,
+    ) absolve |e| {
+        let _ = process::run("rm", ["-rf", stage_dir]);
+        print(f"chunk_evict_cls_try: preview spawn failed: {e}");
+        sys::exit(1);
+    };
+
+    let run = (|| -> ()! {
+        wait_http_ready(base + "warm-manifest.json", 15000)?;
+        check_sw_eviction(t, stage_dir, base)?;
+        check_lazy_card_cls(t, base)?;
+        return;
+    })();
+    run absolve |e| { t.expect("suite ran to the end", false, f"{e}"); };
+
+    let _ = srv.kill();
+    let _ = srv.wait();
+    let _ = process::run("rm", ["-rf", stage_dir]);
+    sys::exit(if t.ok { 0 } else { 1 });
+}
+
+main()
