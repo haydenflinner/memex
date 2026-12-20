@@ -1,0 +1,1860 @@
+/// spam-filter-kit: pure-Lina zero-server on-device P2P spam filtering and
+/// calm Requests/Filtered quarantine engine.
+///
+/// Combines:
+///   1. Contact and Circle Keycard trust proofs (matching `fed-kit` / `circles`
+///      `vcap_1` HMAC-SHA256 containment conventions, fail-closed verification).
+///   2. Local per-peer token-bucket rate and burst limits (clamped `[0, burst]`).
+///   3. User-owned blocklists, mutelists, and trusted Contacts / Circles.
+///   4. Deterministic on-device heuristic scoring plus fail-closed optional
+///      local `memexLlm` verdict fusion.
+///   5. Split persisted state (`SpamFilterState`) and viewer-local UI state
+///      (`SpamFilterLocal`) with pure-Lina JSON codecs (zero raw JS strings).
+///
+/// 100% pure Lina with zero top-level imports and zero external dependencies.
+/// Runs identically under `tools/lina`, inside `.memex` pages
+/// (`use "spam-filter-kit";`), and after `tsgen`.
+
+// r[impl p2p.spam.trust-proof]
+// r[impl p2p.spam.rate-limit]
+// r[impl p2p.spam.scoring]
+// r[impl p2p.spam.quarantine]
+// r[impl p2p.spam.state-split]
+
+// ================================================================ 1. Constants
+
+const SPAM_STATE_SCHEMA: str = "memex.p2p.spam.state.v1";
+const SPAM_LOCAL_SCHEMA: str = "memex.p2p.spam.local.v1";
+const SPAM_PROP_KEY: str = "p2p.spam.state.v1";
+const SPAM_KEYCARD_VERSION: str = "vcap_1";
+
+const SPAM_TRAY_PRIMARY: str = "primary";
+const SPAM_TRAY_REQUESTS: str = "requests";
+const SPAM_TRAY_FILTERED: str = "filtered";
+const SPAM_TRAY_BLOCKED: str = "blocked";
+
+const SPAM_DEFAULT_RATE_PER_MIN: int = 6;
+const SPAM_DEFAULT_BURST_LIMIT: int = 3;
+const SPAM_DEFAULT_FILTER_THRESHOLD: int = 45;
+const SPAM_DEFAULT_MAX_BODY_CHARS: int = 2000;
+
+const SPAM_U32_MOD: int = 4294967296;
+const SPAM_M32: int = 4294967295;
+const SPAM_POW2: [int] = [
+    1, 2, 4, 8, 16, 32, 64, 128,
+    256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
+    65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608,
+    16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648,
+];
+const SPAM_HEX: [str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+const SPAM_SHA256_K: [int] = [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298,
+];
+
+// ================================================================ 2. Pure-Lina SHA-256 & HMAC
+
+fn spam_min(a: int, b: int) -> int { if a < b { a } else { b } }
+fn spam_max(a: int, b: int) -> int { if a > b { a } else { b } }
+fn spam_clamp(v: int, lo: int, hi: int) -> int { spam_max(lo, spam_min(hi, v)) }
+
+fn spam_str_has(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true; }
+    }
+    false
+}
+
+fn spam_str_add_unique(xs: [str], item: str) -> [str] {
+    let trimmed = item.trim();
+    if trimmed == "" or spam_str_has(xs, trimmed) { return xs; }
+    [...xs, trimmed]
+}
+
+fn spam_str_remove(xs: [str], target: str) -> [str] {
+    let out: [str] = [];
+    for x in xs {
+        if x != target { out.push(x); }
+    }
+    out
+}
+
+fn spam_char_ord(ch: str) -> int {
+    let point = ch.ord();
+    let code: int = point ?? 0;
+    code
+}
+
+fn spam_const_eq(a: str, b: str) -> bool {
+    let ac = a.chars();
+    let bc = b.chars();
+    if ac.len() != bc.len() { return false; }
+    let diff = 0;
+    let i = 0;
+    while i < ac.len() {
+        let ao = spam_char_ord(ac[i]);
+        let bo = spam_char_ord(bc[i]);
+        diff = diff | (ao xor bo);
+        i = i + 1;
+    }
+    diff == 0
+}
+
+fn spam_u32(x: int) -> int {
+    let r = x mod SPAM_U32_MOD;
+    if r < 0 { r + SPAM_U32_MOD } else { r }
+}
+
+fn spam_u32_add(a: int, b: int) -> int { spam_u32(spam_u32(a) + spam_u32(b)) }
+
+fn spam_u32_and(a: int, b: int) -> int {
+    let ua = spam_u32(a);
+    let ub = spam_u32(b);
+    ((ua mod 65536) & (ub mod 65536)) + (((ua ~/ 65536) & (ub ~/ 65536)) * 65536)
+}
+
+fn spam_u32_or(a: int, b: int) -> int {
+    let ua = spam_u32(a);
+    let ub = spam_u32(b);
+    ((ua mod 65536) | (ub mod 65536)) + (((ua ~/ 65536) | (ub ~/ 65536)) * 65536)
+}
+
+fn spam_u32_xor(a: int, b: int) -> int {
+    let ua = spam_u32(a);
+    let ub = spam_u32(b);
+    ((ua mod 65536) xor (ub mod 65536)) + (((ua ~/ 65536) xor (ub ~/ 65536)) * 65536)
+}
+
+fn spam_u32_not(a: int) -> int { SPAM_M32 - spam_u32(a) }
+
+fn spam_u32_shr(a: int, n: int) -> int {
+    let s = n mod 32;
+    if s == 0 { spam_u32(a) } else { spam_u32(a) ~/ SPAM_POW2[s] }
+}
+
+fn spam_u32_shl(a: int, n: int) -> int {
+    let s = n mod 32;
+    if s == 0 { spam_u32(a) } else { spam_u32(spam_u32(a) * SPAM_POW2[s]) }
+}
+
+fn spam_u32_rotr(a: int, n: int) -> int {
+    let s = n mod 32;
+    if s == 0 { spam_u32(a) } else { spam_u32_or(spam_u32_shr(a, s), spam_u32_shl(a, 32 - s)) }
+}
+
+fn spam_byte_hex(b: int) -> str {
+    let u = b mod 256;
+    let v = if u < 0 { u + 256 } else { u };
+    SPAM_HEX[v ~/ 16] + SPAM_HEX[v mod 16]
+}
+
+fn spam_bytes_to_hex(bs: [int]) -> str {
+    let out: [str] = [];
+    for b in bs { out.push(spam_byte_hex(b)); }
+    out.join("")
+}
+
+fn spam_str_to_bytes(s: str) -> [int] {
+    let out: [int] = [];
+    for ch in s.chars() {
+        let cp = spam_char_ord(ch);
+        if cp < 0x80 {
+            out.push(cp);
+        } else if cp < 0x800 {
+            out.push(0xc0 | (cp >> 6));
+            out.push(0x80 | (cp & 0x3f));
+        } else if cp < 0x10000 {
+            out.push(0xe0 | (cp >> 12));
+            out.push(0x80 | ((cp >> 6) & 0x3f));
+            out.push(0x80 | (cp & 0x3f));
+        } else {
+            out.push(0xf0 | (cp >> 18));
+            out.push(0x80 | ((cp >> 12) & 0x3f));
+            out.push(0x80 | ((cp >> 6) & 0x3f));
+            out.push(0x80 | (cp & 0x3f));
+        }
+    }
+    out
+}
+
+fn spam_sha256_bytes(msg: [int]) -> [int] {
+    let bit_len = msg.len() * 8;
+    let padded: [int] = [];
+    for b in msg { padded.push(b mod 256); }
+    padded.push(0x80);
+    while (padded.len() mod 64) != 56 { padded.push(0); }
+    let hi_bits = bit_len ~/ SPAM_U32_MOD;
+    let lo_bits = bit_len mod SPAM_U32_MOD;
+    padded.push((hi_bits ~/ 16777216) mod 256);
+    padded.push((hi_bits ~/ 65536) mod 256);
+    padded.push((hi_bits ~/ 256) mod 256);
+    padded.push(hi_bits mod 256);
+    padded.push((lo_bits ~/ 16777216) mod 256);
+    padded.push((lo_bits ~/ 65536) mod 256);
+    padded.push((lo_bits ~/ 256) mod 256);
+    padded.push(lo_bits mod 256);
+
+    let h0 = 1779033703;
+    let h1 = 3144134277;
+    let h2 = 1013904242;
+    let h3 = 2773480762;
+    let h4 = 1359893119;
+    let h5 = 2600822924;
+    let h6 = 528734635;
+    let h7 = 1541459225;
+
+    let off = 0;
+    while off < padded.len() {
+        let w: [int] = [];
+        let i = 0;
+        while i < 16 {
+            let j = off + i * 4;
+            w.push(padded[j] * 16777216 + padded[j + 1] * 65536 + padded[j + 2] * 256 + padded[j + 3]);
+            i = i + 1;
+        }
+        while i < 64 {
+            let s0 = spam_u32_xor(spam_u32_xor(spam_u32_rotr(w[i - 15], 7), spam_u32_rotr(w[i - 15], 18)), spam_u32_shr(w[i - 15], 3));
+            let s1 = spam_u32_xor(spam_u32_xor(spam_u32_rotr(w[i - 2], 17), spam_u32_rotr(w[i - 2], 19)), spam_u32_shr(w[i - 2], 10));
+            w.push(spam_u32_add(spam_u32_add(w[i - 16], s0), spam_u32_add(w[i - 7], s1)));
+            i = i + 1;
+        }
+        let a = h0;
+        let b = h1;
+        let c = h2;
+        let d = h3;
+        let e = h4;
+        let f = h5;
+        let g = h6;
+        let h = h7;
+        i = 0;
+        while i < 64 {
+            let S1 = spam_u32_xor(spam_u32_xor(spam_u32_rotr(e, 6), spam_u32_rotr(e, 11)), spam_u32_rotr(e, 25));
+            let ch = spam_u32_xor(spam_u32_and(e, f), spam_u32_and(spam_u32_not(e), g));
+            let t1 = spam_u32_add(spam_u32_add(spam_u32_add(h, S1), ch), spam_u32_add(SPAM_SHA256_K[i], w[i]));
+            let S0 = spam_u32_xor(spam_u32_xor(spam_u32_rotr(a, 2), spam_u32_rotr(a, 13)), spam_u32_rotr(a, 22));
+            let maj = spam_u32_xor(spam_u32_xor(spam_u32_and(a, b), spam_u32_and(a, c)), spam_u32_and(b, c));
+            let t2 = spam_u32_add(S0, maj);
+            h = g;
+            g = f;
+            f = e;
+            e = spam_u32_add(d, t1);
+            d = c;
+            c = b;
+            b = a;
+            a = spam_u32_add(t1, t2);
+            i = i + 1;
+        }
+        h0 = spam_u32_add(h0, a);
+        h1 = spam_u32_add(h1, b);
+        h2 = spam_u32_add(h2, c);
+        h3 = spam_u32_add(h3, d);
+        h4 = spam_u32_add(h4, e);
+        h5 = spam_u32_add(h5, f);
+        h6 = spam_u32_add(h6, g);
+        h7 = spam_u32_add(h7, h);
+        off = off + 64;
+    }
+
+    let words = [h0, h1, h2, h3, h4, h5, h6, h7];
+    let digest: [int] = [];
+    for word in words {
+        digest.push((word ~/ 16777216) mod 256);
+        digest.push((word ~/ 65536) mod 256);
+        digest.push((word ~/ 256) mod 256);
+        digest.push(word mod 256);
+    }
+    digest
+}
+
+fn spam_sha256_hex(s: str) -> str {
+    spam_bytes_to_hex(spam_sha256_bytes(spam_str_to_bytes(s)))
+}
+
+fn spam_hmac_sha256_hex(key: str, msg: str) -> str {
+    let kb = spam_str_to_bytes(key);
+    if kb.len() > 64 { kb = spam_sha256_bytes(kb); }
+    while kb.len() < 64 { kb.push(0); }
+    let ipad: [int] = [];
+    let opad: [int] = [];
+    for b in kb {
+        ipad.push(b xor 0x36);
+        opad.push(b xor 0x5c);
+    }
+    for b in spam_str_to_bytes(msg) { ipad.push(b); }
+    let inner = spam_sha256_bytes(ipad);
+    for b in inner { opad.push(b); }
+    spam_bytes_to_hex(spam_sha256_bytes(opad))
+}
+
+// ================================================================ 3. Data Structures
+
+struct SpamPolicy {
+    rate_per_min: int,
+    burst_limit: int,
+    filter_threshold: int,
+    max_body_chars: int,
+    require_keycard_for_bypass: bool,
+    fail_closed_llm: bool,
+}
+
+struct ContactKeycardProof {
+    proof_id: str,
+    version: str,
+    issuer_id: str,
+    subject_peer: str,
+    circle_id: str,
+    scope: str,
+    issued_at_ms: int,
+    expires_at_ms: int,
+    revoked: bool,
+    sig: str,
+}
+
+struct SpamProofCheck {
+    verified: bool,
+    code: str,
+    reason: str,
+}
+
+struct SpamRateBucket {
+    peer_id: str,
+    tokens_milli: int,
+    last_ts_ms: int,
+}
+
+struct SpamRateResult {
+    allowed: bool,
+    bucket: SpamRateBucket,
+    remaining_milli: int,
+    reason: str,
+}
+
+struct SpamLlmVerdict {
+    available: bool,
+    ok: bool,
+    score: int,
+    label: str,
+    reason: str,
+}
+
+struct SpamHeuristicResult {
+    score: int,
+    reasons: [str],
+}
+
+struct SpamMessage {
+    id: str,
+    sender_peer: str,
+    sender_label: str,
+    circle_id: str,
+    kind: str,
+    body: str,
+    sent_at_ms: int,
+    tray: str,
+    score: int,
+    reasons: [str],
+    proof_verified: bool,
+    muted: bool,
+    rate_limited: bool,
+}
+
+struct SpamDecisionRecord {
+    item_id: str,
+    peer_id: str,
+    action: str,
+    at_ms: int,
+}
+
+/// Persisted state (empty default, zero viewer-local UI fields).
+struct SpamFilterState {
+    schema: str,
+    policy: SpamPolicy,
+    trusted_contacts: [str],
+    trusted_circles: [str],
+    trusted_issuers: [str],
+    blocked_peers: [str],
+    muted_peers: [str],
+    items: [SpamMessage],
+    buckets: [SpamRateBucket],
+    decisions: [SpamDecisionRecord],
+}
+
+/// Viewer-local ephemeral UI state (never persisted to shared CRDT props).
+struct SpamFilterLocal {
+    schema: str,
+    active_tab: str,
+    selected_item_id: str,
+    sender_draft: str,
+    label_draft: str,
+    circle_draft: str,
+    body_draft: str,
+    kind_draft: str,
+    rate_draft: str,
+    burst_draft: str,
+    threshold_draft: str,
+    llm_available: bool,
+    llm_status: str,
+    last_status: str,
+    last_error: str,
+    user_seq: int,
+    now_ms: int,
+    next_item_seq: int,
+}
+
+struct SpamIngestOutcome {
+    state: SpamFilterState,
+    item: SpamMessage,
+    tray: str,
+    notified: bool,
+    decision_code: str,
+    reason: str,
+}
+
+struct SpamActionOutcome {
+    state: SpamFilterState,
+    ok: bool,
+    code: str,
+    reason: str,
+    moved_count: int,
+}
+
+struct SpamA11yItem {
+    role: str,
+    label: str,
+    value: str,
+}
+
+// ================================================================ 4. Empty Defaults & Helpers
+
+fn spam_default_policy() -> SpamPolicy {
+    SpamPolicy {
+        rate_per_min = SPAM_DEFAULT_RATE_PER_MIN,
+        burst_limit = SPAM_DEFAULT_BURST_LIMIT,
+        filter_threshold = SPAM_DEFAULT_FILTER_THRESHOLD,
+        max_body_chars = SPAM_DEFAULT_MAX_BODY_CHARS,
+        require_keycard_for_bypass = true,
+        fail_closed_llm = true,
+    }
+}
+
+fn spam_clamp_policy(p: SpamPolicy) -> SpamPolicy {
+    SpamPolicy {
+        rate_per_min = spam_clamp(p.rate_per_min, 1, 120),
+        burst_limit = spam_clamp(p.burst_limit, 1, 30),
+        filter_threshold = spam_clamp(p.filter_threshold, 10, 95),
+        max_body_chars = spam_clamp(p.max_body_chars, 120, 20000),
+        require_keycard_for_bypass = p.require_keycard_for_bypass,
+        fail_closed_llm = p.fail_closed_llm,
+    }
+}
+
+fn spam_default_state() -> SpamFilterState {
+    SpamFilterState {
+        schema = SPAM_STATE_SCHEMA,
+        policy = spam_default_policy(),
+        trusted_contacts = [],
+        trusted_circles = [],
+        trusted_issuers = [],
+        blocked_peers = [],
+        muted_peers = [],
+        items = [],
+        buckets = [],
+        decisions = [],
+    }
+}
+
+fn spam_default_local() -> SpamFilterLocal {
+    SpamFilterLocal {
+        schema = SPAM_LOCAL_SCHEMA,
+        active_tab = SPAM_TRAY_REQUESTS,
+        selected_item_id = "",
+        sender_draft = "",
+        label_draft = "",
+        circle_draft = "",
+        body_draft = "",
+        kind_draft = "message",
+        rate_draft = f"{SPAM_DEFAULT_RATE_PER_MIN}",
+        burst_draft = f"{SPAM_DEFAULT_BURST_LIMIT}",
+        threshold_draft = f"{SPAM_DEFAULT_FILTER_THRESHOLD}",
+        llm_available = false,
+        llm_status = "LLM-UNAVAILABLE (fail-closed heuristic mode)",
+        last_status = "Ready. Unknown senders land quietly in Requests.",
+        last_error = "",
+        user_seq = 0,
+        now_ms = 1700000000000,
+        next_item_seq = 1,
+    }
+}
+
+fn spam_no_proof() -> ContactKeycardProof {
+    ContactKeycardProof {
+        proof_id = "",
+        version = "",
+        issuer_id = "",
+        subject_peer = "",
+        circle_id = "",
+        scope = "",
+        issued_at_ms = 0,
+        expires_at_ms = 0,
+        revoked = false,
+        sig = "",
+    }
+}
+
+fn spam_llm_unavailable() -> SpamLlmVerdict {
+    SpamLlmVerdict {
+        available = false,
+        ok = false,
+        score = -1,
+        label = "unknown",
+        reason = "memexLlm unavailable",
+    }
+}
+
+fn spam_items_in_tray(st: SpamFilterState, tray: str) -> [SpamMessage] {
+    let out: [SpamMessage] = [];
+    for item in st.items {
+        if item.tray == tray { out.push(item); }
+    }
+    out
+}
+
+fn spam_find_item(st: SpamFilterState, item_id: str) -> SpamMessage? {
+    for item in st.items {
+        if item.id == item_id { return item; }
+    }
+    null
+}
+
+// ================================================================ 5. Contact / Circle Keycard Trust Proofs
+
+fn spam_proof_body(p: ContactKeycardProof) -> str {
+    let rev = if p.revoked { "true" } else { "false" };
+    f"{p.proof_id}|{p.version}|{p.issuer_id}|{p.subject_peer}|{p.circle_id}|{p.scope}|{p.issued_at_ms}|{p.expires_at_ms}|{rev}"
+}
+
+fn spam_mint_contact_proof(
+    issuer_secret: str,
+    issuer_id: str,
+    subject_peer: str,
+    circle_id: str,
+    scope: str,
+    issued_at_ms: int,
+    expires_at_ms: int,
+) -> ContactKeycardProof {
+    let id_hash = spam_sha256_hex(f"kc-proof|{issuer_id}|{subject_peer}|{circle_id}|{issued_at_ms}");
+    let unsigned = ContactKeycardProof {
+        proof_id = "kcp:" + id_hash.slice(0, 16),
+        version = SPAM_KEYCARD_VERSION,
+        issuer_id = issuer_id.trim(),
+        subject_peer = subject_peer.trim(),
+        circle_id = circle_id.trim(),
+        scope = scope.trim(),
+        issued_at_ms,
+        expires_at_ms,
+        revoked = false,
+        sig = "",
+    };
+    let sig = spam_hmac_sha256_hex(issuer_secret, "vcap/1/contact_proof." + spam_proof_body(unsigned));
+    ContactKeycardProof { sig, ..unsigned }
+}
+
+fn spam_revoke_contact_proof(p: ContactKeycardProof) -> ContactKeycardProof {
+    ContactKeycardProof { revoked = true, ..p }
+}
+
+fn spam_scope_matches_trust(
+    proof: ContactKeycardProof,
+    sender_peer: str,
+    trusted_contacts: [str],
+    trusted_circles: [str],
+) -> bool {
+    let s = proof.scope.trim();
+    if s == "all" {
+        return spam_str_has(trusted_contacts, sender_peer)
+            or (proof.circle_id != "" and spam_str_has(trusted_circles, proof.circle_id));
+    }
+    if s == "contact:" + sender_peer {
+        return spam_str_has(trusted_contacts, sender_peer);
+    }
+    if s == "circle:" + proof.circle_id and proof.circle_id != "" {
+        return spam_str_has(trusted_circles, proof.circle_id);
+    }
+    false
+}
+
+// r[impl p2p.spam.trust-proof]
+fn spam_verify_contact_proof(
+    proof: ContactKeycardProof,
+    sender_peer: str,
+    trusted_contacts: [str],
+    trusted_circles: [str],
+    trusted_issuers: [str],
+    issuer_secret: str,
+    now_ms: int,
+) -> SpamProofCheck {
+    if proof.proof_id == "" or proof.sig == "" or proof.issuer_id == "" {
+        return SpamProofCheck { verified = false, code = "proof_missing", reason = "No Keycard trust proof attached." };
+    }
+    if proof.version != SPAM_KEYCARD_VERSION {
+        return SpamProofCheck { verified = false, code = "proof_version", reason = "Unsupported Keycard proof version." };
+    }
+    if proof.revoked {
+        return SpamProofCheck { verified = false, code = "proof_revoked", reason = "Contact Keycard proof is revoked." };
+    }
+    if issuer_secret == "" {
+        return SpamProofCheck { verified = false, code = "issuer_key_missing", reason = "Issuer verification key unavailable; fail-closed." };
+    }
+    if not spam_str_has(trusted_issuers, proof.issuer_id) {
+        return SpamProofCheck { verified = false, code = "issuer_untrusted", reason = "Proof issuer is not in trusted Contacts/issuers." };
+    }
+    if proof.subject_peer != sender_peer.trim() {
+        return SpamProofCheck { verified = false, code = "subject_mismatch", reason = "Proof subject does not match sender peer." };
+    }
+    if now_ms < proof.issued_at_ms or (proof.expires_at_ms > 0 and now_ms >= proof.expires_at_ms) {
+        return SpamProofCheck { verified = false, code = "proof_expired", reason = "Keycard proof is expired or not yet valid." };
+    }
+    let expected = spam_hmac_sha256_hex(issuer_secret, "vcap/1/contact_proof." + spam_proof_body(proof));
+    if not spam_const_eq(expected, proof.sig) {
+        return SpamProofCheck { verified = false, code = "proof_bad_sig", reason = "Keycard proof signature verification failed." };
+    }
+    if not spam_scope_matches_trust(proof, sender_peer.trim(), trusted_contacts, trusted_circles) {
+        return SpamProofCheck { verified = false, code = "scope_untrusted", reason = "Proof scope does not match a trusted Contact or Circle." };
+    }
+    SpamProofCheck { verified = true, code = "ok", reason = "Keycard-verified Contact/Circle proof." }
+}
+
+// ================================================================ 6. Per-Peer Token-Bucket Rate Limiter
+
+fn spam_find_bucket(buckets: [SpamRateBucket], peer_id: str, capacity_milli: int, now_ms: int) -> SpamRateBucket {
+    for b in buckets {
+        if b.peer_id == peer_id { return b; }
+    }
+    SpamRateBucket { peer_id, tokens_milli = capacity_milli, last_ts_ms = now_ms }
+}
+
+fn spam_put_bucket(buckets: [SpamRateBucket], updated: SpamRateBucket) -> [SpamRateBucket] {
+    let found = false;
+    let out: [SpamRateBucket] = [];
+    for b in buckets {
+        if b.peer_id == updated.peer_id {
+            found = true;
+            out.push(updated);
+        } else {
+            out.push(b);
+        }
+    }
+    if not found { out.push(updated); }
+    out
+}
+
+// r[impl p2p.spam.rate-limit]
+fn spam_consume_rate_token(
+    bucket: SpamRateBucket,
+    policy_raw: SpamPolicy,
+    now_ms: int,
+    cost_milli: int,
+) -> SpamRateResult {
+    let policy = spam_clamp_policy(policy_raw);
+    let cap_milli = policy.burst_limit * 1000;
+    let cost = spam_clamp(cost_milli, 100, cap_milli);
+    let dt_ms = if now_ms > bucket.last_ts_ms { now_ms - bucket.last_ts_ms } else { 0 };
+    let refill = (dt_ms * policy.rate_per_min * 1000) ~/ 60000;
+    let refilled = spam_clamp(bucket.tokens_milli + refill, 0, cap_milli);
+    let ts = if now_ms > bucket.last_ts_ms { now_ms } else { bucket.last_ts_ms };
+    if refilled >= cost {
+        let next = SpamRateBucket { peer_id = bucket.peer_id, tokens_milli = refilled - cost, last_ts_ms = ts };
+        SpamRateResult { allowed = true, bucket = next, remaining_milli = next.tokens_milli, reason = "ok" }
+    } else {
+        let next = SpamRateBucket { peer_id = bucket.peer_id, tokens_milli = refilled, last_ts_ms = ts };
+        SpamRateResult { allowed = false, bucket = next, remaining_milli = next.tokens_milli, reason = "rate_limited" }
+    }
+}
+
+// ================================================================ 7. Heuristic & Fail-Closed LLM Scoring
+
+fn spam_count_substr(haystack: str, needle: str) -> int {
+    if needle == "" { return 0; }
+    let parts = haystack.split(needle);
+    if parts.len() <= 1 { 0 } else { parts.len() - 1 }
+}
+
+fn spam_has_long_repeat(text: str, run_len: int) -> bool {
+    let cs = text.chars();
+    let prev = "";
+    let run = 0;
+    for ch in cs {
+        if ch == prev and ch != " " {
+            run = run + 1;
+            if run >= run_len { return true; }
+        } else {
+            prev = ch;
+            run = 1;
+        }
+    }
+    false
+}
+
+fn spam_has_control_or_bidi(text: str) -> bool {
+    for ch in text.chars() {
+        let cp = spam_char_ord(ch);
+        if cp == 0x200b or cp == 0x200c or cp == 0x200d or cp == 0xfeff
+            or cp == 0x202a or cp == 0x202b or cp == 0x202d or cp == 0x202e {
+            return true;
+        }
+    }
+    false
+}
+
+fn spam_upper_ratio_high(text: str) -> bool {
+    let letters = 0;
+    let uppers = 0;
+    for ch in text.chars() {
+        let cp = spam_char_ord(ch);
+        if cp >= 65 and cp <= 90 {
+            letters = letters + 1;
+            uppers = uppers + 1;
+        } else if cp >= 97 and cp <= 122 {
+            letters = letters + 1;
+        }
+    }
+    letters >= 12 and (uppers * 100) >= (letters * 65)
+}
+
+// r[impl p2p.spam.scoring]
+fn spam_heuristic_score(body: str, sender_label: str, kind: str, max_body_chars: int) -> SpamHeuristicResult {
+    let lower = body.to_lower();
+    let label_lower = sender_label.to_lower();
+    let score = 0;
+    let reasons: [str] = [];
+
+    let urls = spam_count_substr(lower, "http://") + spam_count_substr(lower, "https://");
+    if urls >= 2 {
+        score = score + 30;
+        reasons.push("multiple_urls");
+    } else if urls == 1 {
+        score = score + 10;
+        reasons.push("contains_url");
+    }
+
+    if lower.contains("bit.ly/") or lower.contains("tinyurl.com/") or lower.contains("goo.gl/") or lower.contains("t.co/") {
+        score = score + 25;
+        reasons.push("url_shortener");
+    }
+
+    let phish_hits = 0;
+    let phish_terms = [
+        "verify your account", "wire transfer", "seed phrase", "private key",
+        "claim your prize", "act now", "limited time", "free crypto",
+        "airdrop", "password reset", "gift card", "guaranteed return",
+    ];
+    for term in phish_terms {
+        if lower.contains(term) { phish_hits = phish_hits + 1; }
+    }
+    if phish_hits > 0 {
+        score = score + spam_min(55, phish_hits * 28);
+        reasons.push("solicitation_keywords");
+    }
+
+    if spam_count_substr(body, "!") >= 3 {
+        score = score + 15;
+        reasons.push("excessive_exclamation");
+    }
+    if spam_upper_ratio_high(body) {
+        score = score + 18;
+        reasons.push("excessive_caps");
+    }
+    if spam_has_control_or_bidi(body) or spam_has_control_or_bidi(sender_label) {
+        score = score + 35;
+        reasons.push("invisible_or_bidi_chars");
+    }
+    if spam_has_long_repeat(body, 6) {
+        score = score + 15;
+        reasons.push("repeated_chars");
+    }
+    if body.chars().len() > max_body_chars {
+        score = score + 25;
+        reasons.push("oversized_body");
+    }
+    if label_lower.contains("official support") or label_lower.contains("security admin") or label_lower.contains("helpdesk") {
+        score = score + 25;
+        reasons.push("impersonation_label");
+    }
+    if kind == "invite" and urls >= 1 {
+        score = score + 15;
+        reasons.push("invite_with_link");
+    }
+
+    SpamHeuristicResult { score = spam_clamp(score, 0, 100), reasons }
+}
+
+fn spam_fuse_llm_score(
+    heur: SpamHeuristicResult,
+    llm: SpamLlmVerdict,
+    policy: SpamPolicy,
+) -> SpamHeuristicResult {
+    let reasons = [...heur.reasons];
+    if not llm.available {
+        if policy.fail_closed_llm { reasons.push("llm_unavailable_fail_closed"); }
+        return SpamHeuristicResult { score = heur.score, reasons };
+    }
+    if not llm.ok {
+        reasons.push("llm_error_fail_closed");
+        return SpamHeuristicResult { score = heur.score, reasons };
+    }
+    let known_label = llm.label == "benign" or llm.label == "suspicious" or llm.label == "spam";
+    if llm.score < 0 or llm.score > 100 or (not known_label) {
+        reasons.push("llm_invalid_fail_closed");
+        return SpamHeuristicResult { score = heur.score, reasons };
+    }
+    if llm.label == "spam" {
+        reasons.push("llm_flagged_spam");
+        return SpamHeuristicResult { score = spam_clamp(spam_max(heur.score, spam_max(llm.score, policy.filter_threshold)), 0, 100), reasons };
+    }
+    if llm.label == "suspicious" {
+        reasons.push("llm_flagged_suspicious");
+        return SpamHeuristicResult { score = spam_clamp(spam_max(heur.score, llm.score), 0, 100), reasons };
+    }
+    // Benign LLM verdict never suppresses deterministic heuristic red flags.
+    SpamHeuristicResult { score = spam_clamp(spam_max(heur.score, llm.score), 0, 100), reasons }
+}
+
+// ================================================================ 8. Ingestion & Quarantine Decisions
+
+fn spam_ingest_message(
+    st: SpamFilterState,
+    msg_id: str,
+    sender_peer_raw: str,
+    sender_label_raw: str,
+    circle_id_raw: str,
+    kind_raw: str,
+    body: str,
+    sent_at_ms: int,
+    proof: ContactKeycardProof,
+    issuer_secret: str,
+    llm: SpamLlmVerdict,
+) -> SpamIngestOutcome {
+    let policy = spam_clamp_policy(st.policy);
+    let peer = sender_peer_raw.trim();
+    let label = if sender_label_raw.trim() == "" { peer } else { sender_label_raw.trim() };
+    let circle_id = circle_id_raw.trim();
+    let kind = if kind_raw.trim().to_lower() == "invite" { "invite" } else { "message" };
+
+    if peer == "" {
+        let item = SpamMessage {
+            id = msg_id,
+            sender_peer = "",
+            sender_label = "Unknown",
+            circle_id,
+            kind,
+            body,
+            sent_at_ms,
+            tray = SPAM_TRAY_FILTERED,
+            score = 100,
+            reasons = ["empty_sender"],
+            proof_verified = false,
+            muted = false,
+            rate_limited = false,
+        };
+        let next_st = SpamFilterState { items = [...st.items, item], ..st };
+        return SpamIngestOutcome { state = next_st, item, tray = SPAM_TRAY_FILTERED, notified = false, decision_code = "empty_sender", reason = "Missing sender identity; quarantined." };
+    }
+
+    if spam_str_has(st.blocked_peers, peer) {
+        let item = SpamMessage {
+            id = msg_id,
+            sender_peer = peer,
+            sender_label = label,
+            circle_id,
+            kind,
+            body,
+            sent_at_ms,
+            tray = SPAM_TRAY_BLOCKED,
+            score = 100,
+            reasons = ["peer_blocked"],
+            proof_verified = false,
+            muted = false,
+            rate_limited = false,
+        };
+        let next_st = SpamFilterState { items = [...st.items, item], ..st };
+        return SpamIngestOutcome { state = next_st, item, tray = SPAM_TRAY_BLOCKED, notified = false, decision_code = "peer_blocked", reason = "Sender is blocked." };
+    }
+
+    let is_muted = spam_str_has(st.muted_peers, peer);
+    if is_muted {
+        let item = SpamMessage {
+            id = msg_id,
+            sender_peer = peer,
+            sender_label = label,
+            circle_id,
+            kind,
+            body,
+            sent_at_ms,
+            tray = SPAM_TRAY_FILTERED,
+            score = 0,
+            reasons = ["peer_muted"],
+            proof_verified = false,
+            muted = true,
+            rate_limited = false,
+        };
+        let next_st = SpamFilterState { items = [...st.items, item], ..st };
+        return SpamIngestOutcome { state = next_st, item, tray = SPAM_TRAY_FILTERED, notified = false, decision_code = "peer_muted", reason = "Sender is muted; routed quietly to Filtered." };
+    }
+
+    let proof_check = spam_verify_contact_proof(
+        proof,
+        peer,
+        st.trusted_contacts,
+        st.trusted_circles,
+        st.trusted_issuers,
+        issuer_secret,
+        sent_at_ms,
+    );
+    if proof_check.verified {
+        let item = SpamMessage {
+            id = msg_id,
+            sender_peer = peer,
+            sender_label = label,
+            circle_id,
+            kind,
+            body,
+            sent_at_ms,
+            tray = SPAM_TRAY_PRIMARY,
+            score = 0,
+            reasons = ["keycard_verified_contact"],
+            proof_verified = true,
+            muted = false,
+            rate_limited = false,
+        };
+        let next_st = SpamFilterState { items = [...st.items, item], ..st };
+        return SpamIngestOutcome { state = next_st, item, tray = SPAM_TRAY_PRIMARY, notified = true, decision_code = "keycard_verified_contact", reason = proof_check.reason };
+    }
+
+    if (not policy.require_keycard_for_bypass) and spam_str_has(st.trusted_contacts, peer) {
+        let item = SpamMessage {
+            id = msg_id,
+            sender_peer = peer,
+            sender_label = label,
+            circle_id,
+            kind,
+            body,
+            sent_at_ms,
+            tray = SPAM_TRAY_PRIMARY,
+            score = 0,
+            reasons = ["trusted_contact"],
+            proof_verified = false,
+            muted = false,
+            rate_limited = false,
+        };
+        let next_st = SpamFilterState { items = [...st.items, item], ..st };
+        return SpamIngestOutcome { state = next_st, item, tray = SPAM_TRAY_PRIMARY, notified = true, decision_code = "trusted_contact", reason = "Trusted Contact allowed without Keycard bypass gate." };
+    }
+
+    let cap_milli = policy.burst_limit * 1000;
+    let bucket = spam_find_bucket(st.buckets, peer, cap_milli, sent_at_ms);
+    let rate = spam_consume_rate_token(bucket, policy, sent_at_ms, 1000);
+    let next_buckets = spam_put_bucket(st.buckets, rate.bucket);
+    if not rate.allowed {
+        let reasons = ["rate_limited"];
+        if proof_check.code != "proof_missing" { reasons.push(proof_check.code); }
+        let item = SpamMessage {
+            id = msg_id,
+            sender_peer = peer,
+            sender_label = label,
+            circle_id,
+            kind,
+            body,
+            sent_at_ms,
+            tray = SPAM_TRAY_FILTERED,
+            score = spam_max(policy.filter_threshold, 75),
+            reasons,
+            proof_verified = false,
+            muted = false,
+            rate_limited = true,
+        };
+        let next_st = SpamFilterState { items = [...st.items, item], buckets = next_buckets, ..st };
+        return SpamIngestOutcome { state = next_st, item, tray = SPAM_TRAY_FILTERED, notified = false, decision_code = "rate_limited", reason = "Per-peer burst limit exceeded; routed to Filtered." };
+    }
+
+    let heur = spam_heuristic_score(body, label, kind, policy.max_body_chars);
+    let fused = spam_fuse_llm_score(heur, llm, policy);
+    let reasons = [...fused.reasons];
+    if proof_check.code != "proof_missing" { reasons.push(proof_check.code); }
+    let flagged = fused.score >= policy.filter_threshold;
+    let tray = if flagged { SPAM_TRAY_FILTERED } else { SPAM_TRAY_REQUESTS };
+    let code = if flagged { "spam_score_threshold" } else { "unknown_sender_quarantine" };
+    let why = if flagged {
+        "Filtered on-device (score " + f"{fused.score}" + " >= " + f"{policy.filter_threshold}" + ")."
+    } else {
+        "Unknown sender quarantined calmly in Requests."
+    };
+
+    let item = SpamMessage {
+        id = msg_id,
+        sender_peer = peer,
+        sender_label = label,
+        circle_id,
+        kind,
+        body,
+        sent_at_ms,
+        tray,
+        score = fused.score,
+        reasons,
+        proof_verified = false,
+        muted = false,
+        rate_limited = false,
+    };
+    let next_st = SpamFilterState { items = [...st.items, item], buckets = next_buckets, ..st };
+    SpamIngestOutcome { state = next_st, item, tray, notified = false, decision_code = code, reason = why }
+}
+
+// ================================================================ 9. One-Click Trust / Block / Mute Transitions
+
+// r[impl p2p.spam.quarantine]
+fn spam_trust_sender(st: SpamFilterState, peer_id_raw: str, item_id: str, now_ms: int) -> SpamActionOutcome {
+    let peer = peer_id_raw.trim();
+    if peer == "" {
+        return SpamActionOutcome { state = st, ok = false, code = "empty_peer", reason = "Missing sender peer ID.", moved_count = 0 };
+    }
+    let next_items: [SpamMessage] = [];
+    let moved = 0;
+    for item in st.items {
+        let should_move = item.sender_peer == peer and (item.tray == SPAM_TRAY_REQUESTS or item.tray == SPAM_TRAY_FILTERED or item.tray == SPAM_TRAY_BLOCKED);
+        if should_move {
+            moved = moved + 1;
+            next_items.push(SpamMessage {
+                tray = SPAM_TRAY_PRIMARY,
+                muted = false,
+                rate_limited = false,
+                reasons = [...item.reasons, "user_trusted"],
+                ..item
+            });
+        } else {
+            next_items.push(item);
+        }
+    }
+    let next_st = SpamFilterState {
+        trusted_contacts = spam_str_add_unique(st.trusted_contacts, peer),
+        blocked_peers = spam_str_remove(st.blocked_peers, peer),
+        muted_peers = spam_str_remove(st.muted_peers, peer),
+        items = next_items,
+        decisions = [...st.decisions, SpamDecisionRecord { item_id, peer_id = peer, action = "trust", at_ms = now_ms }],
+        ..st
+    };
+    SpamActionOutcome { state = next_st, ok = true, code = "trusted", reason = "Trusted Contact " + peer + "; moved " + f"{moved}" + " item(s) out of quarantine.", moved_count = moved }
+}
+
+fn spam_block_sender(st: SpamFilterState, peer_id_raw: str, item_id: str, now_ms: int) -> SpamActionOutcome {
+    let peer = peer_id_raw.trim();
+    if peer == "" {
+        return SpamActionOutcome { state = st, ok = false, code = "empty_peer", reason = "Missing sender peer ID.", moved_count = 0 };
+    }
+    let next_items: [SpamMessage] = [];
+    let moved = 0;
+    for item in st.items {
+        if item.sender_peer == peer and item.tray != SPAM_TRAY_BLOCKED {
+            moved = moved + 1;
+            next_items.push(SpamMessage {
+                tray = SPAM_TRAY_BLOCKED,
+                proof_verified = false,
+                reasons = [...item.reasons, "user_blocked"],
+                ..item
+            });
+        } else {
+            next_items.push(item);
+        }
+    }
+    let next_st = SpamFilterState {
+        blocked_peers = spam_str_add_unique(st.blocked_peers, peer),
+        trusted_contacts = spam_str_remove(st.trusted_contacts, peer),
+        items = next_items,
+        decisions = [...st.decisions, SpamDecisionRecord { item_id, peer_id = peer, action = "block", at_ms = now_ms }],
+        ..st
+    };
+    SpamActionOutcome { state = next_st, ok = true, code = "blocked", reason = "Blocked sender " + peer + "; moved " + f"{moved}" + " item(s) to Blocked.", moved_count = moved }
+}
+
+fn spam_mute_sender(st: SpamFilterState, peer_id_raw: str, item_id: str, now_ms: int) -> SpamActionOutcome {
+    let peer = peer_id_raw.trim();
+    if peer == "" {
+        return SpamActionOutcome { state = st, ok = false, code = "empty_peer", reason = "Missing sender peer ID.", moved_count = 0 };
+    }
+    let next_items: [SpamMessage] = [];
+    let moved = 0;
+    for item in st.items {
+        if item.sender_peer == peer and item.tray != SPAM_TRAY_BLOCKED and (item.tray != SPAM_TRAY_FILTERED or not item.muted) {
+            moved = moved + 1;
+            next_items.push(SpamMessage {
+                tray = SPAM_TRAY_FILTERED,
+                muted = true,
+                reasons = [...item.reasons, "peer_muted"],
+                ..item
+            });
+        } else {
+            next_items.push(item);
+        }
+    }
+    let next_st = SpamFilterState {
+        muted_peers = spam_str_add_unique(st.muted_peers, peer),
+        items = next_items,
+        decisions = [...st.decisions, SpamDecisionRecord { item_id, peer_id = peer, action = "mute", at_ms = now_ms }],
+        ..st
+    };
+    SpamActionOutcome { state = next_st, ok = true, code = "muted", reason = "Muted sender " + peer + "; quieted " + f"{moved}" + " item(s) in Filtered.", moved_count = moved }
+}
+
+fn spam_unblock_sender(st: SpamFilterState, peer_id_raw: str, item_id: str, now_ms: int) -> SpamActionOutcome {
+    let peer = peer_id_raw.trim();
+    if peer == "" {
+        return SpamActionOutcome { state = st, ok = false, code = "empty_peer", reason = "Missing sender peer ID.", moved_count = 0 };
+    }
+    let next_items: [SpamMessage] = [];
+    let moved = 0;
+    for item in st.items {
+        if item.sender_peer == peer and item.tray == SPAM_TRAY_BLOCKED {
+            moved = moved + 1;
+            next_items.push(SpamMessage { tray = SPAM_TRAY_REQUESTS, reasons = [...item.reasons, "user_unblocked"], ..item });
+        } else {
+            next_items.push(item);
+        }
+    }
+    let next_st = SpamFilterState {
+        blocked_peers = spam_str_remove(st.blocked_peers, peer),
+        items = next_items,
+        decisions = [...st.decisions, SpamDecisionRecord { item_id, peer_id = peer, action = "unblock", at_ms = now_ms }],
+        ..st
+    };
+    SpamActionOutcome { state = next_st, ok = true, code = "unblocked", reason = "Unblocked " + peer + "; moved " + f"{moved}" + " item(s) to Requests.", moved_count = moved }
+}
+
+fn spam_unmute_sender(st: SpamFilterState, peer_id_raw: str, item_id: str, now_ms: int) -> SpamActionOutcome {
+    let peer = peer_id_raw.trim();
+    if peer == "" {
+        return SpamActionOutcome { state = st, ok = false, code = "empty_peer", reason = "Missing sender peer ID.", moved_count = 0 };
+    }
+    let next_items: [SpamMessage] = [];
+    let moved = 0;
+    for item in st.items {
+        if item.sender_peer == peer and item.tray == SPAM_TRAY_FILTERED and item.muted {
+            moved = moved + 1;
+            next_items.push(SpamMessage { tray = SPAM_TRAY_REQUESTS, muted = false, reasons = [...item.reasons, "user_unmuted"], ..item });
+        } else {
+            next_items.push(item);
+        }
+    }
+    let next_st = SpamFilterState {
+        muted_peers = spam_str_remove(st.muted_peers, peer),
+        items = next_items,
+        decisions = [...st.decisions, SpamDecisionRecord { item_id, peer_id = peer, action = "unmute", at_ms = now_ms }],
+        ..st
+    };
+    SpamActionOutcome { state = next_st, ok = true, code = "unmuted", reason = "Unmuted " + peer + "; moved " + f"{moved}" + " item(s) to Requests.", moved_count = moved }
+}
+
+fn spam_untrust_sender(st: SpamFilterState, peer_id_raw: str, item_id: str, now_ms: int) -> SpamActionOutcome {
+    let peer = peer_id_raw.trim();
+    if peer == "" {
+        return SpamActionOutcome { state = st, ok = false, code = "empty_peer", reason = "Missing sender peer ID.", moved_count = 0 };
+    }
+    let next_st = SpamFilterState {
+        trusted_contacts = spam_str_remove(st.trusted_contacts, peer),
+        decisions = [...st.decisions, SpamDecisionRecord { item_id, peer_id = peer, action = "untrust", at_ms = now_ms }],
+        ..st
+    };
+    SpamActionOutcome { state = next_st, ok = true, code = "untrusted", reason = "Removed " + peer + " from trusted Contacts.", moved_count = 0 }
+}
+
+fn spam_trust_circle(st: SpamFilterState, circle_id_raw: str) -> SpamFilterState {
+    SpamFilterState { trusted_circles = spam_str_add_unique(st.trusted_circles, circle_id_raw), ..st }
+}
+
+fn spam_restore_to_requests(st: SpamFilterState, item_id: str, now_ms: int) -> SpamActionOutcome {
+    let next_items: [SpamMessage] = [];
+    let moved = 0;
+    let peer = "";
+    for item in st.items {
+        if item.id == item_id and item.tray != SPAM_TRAY_REQUESTS {
+            moved = 1;
+            peer = item.sender_peer;
+            next_items.push(SpamMessage { tray = SPAM_TRAY_REQUESTS, muted = false, rate_limited = false, reasons = [...item.reasons, "user_restored"], ..item });
+        } else {
+            next_items.push(item);
+        }
+    }
+    if moved == 0 {
+        return SpamActionOutcome { state = st, ok = false, code = "not_found", reason = "Item not found or already in Requests.", moved_count = 0 };
+    }
+    let next_st = SpamFilterState {
+        items = next_items,
+        decisions = [...st.decisions, SpamDecisionRecord { item_id, peer_id = peer, action = "restore", at_ms = now_ms }],
+        ..st
+    };
+    SpamActionOutcome { state = next_st, ok = true, code = "restored", reason = "Moved item back to Requests.", moved_count = 1 }
+}
+
+fn spam_update_policy(st: SpamFilterState, policy: SpamPolicy) -> SpamFilterState {
+    SpamFilterState { policy = spam_clamp_policy(policy), ..st }
+}
+
+fn spam_a11y_snapshot(st: SpamFilterState, loc: SpamFilterLocal) -> [SpamA11yItem] {
+    [
+        SpamA11yItem { role = "tablist", label = "Requests and Filtered tray tabs", value = loc.active_tab },
+        SpamA11yItem { role = "status", label = "Quarantine summary", value = f"requests={spam_items_in_tray(st, SPAM_TRAY_REQUESTS).len()} filtered={spam_items_in_tray(st, SPAM_TRAY_FILTERED).len()} blocked={spam_items_in_tray(st, SPAM_TRAY_BLOCKED).len()}" },
+        SpamA11yItem { role = "status", label = "Local LLM status", value = loc.llm_status },
+    ]
+}
+
+// ================================================================ 10. Pure-Lina JSON Codecs
+
+fn spam_json_esc(raw: str) -> str {
+    let out = "\"";
+    for ch in raw.chars() {
+        let cp = spam_char_ord(ch);
+        if ch == "\"" { out = out + "\\\""; }
+        else if ch == "\\" { out = out + "\\\\"; }
+        else if ch == "\n" { out = out + "\\n"; }
+        else if ch == "\r" { out = out + "\\r"; }
+        else if ch == "\t" { out = out + "\\t"; }
+        else if cp < 32 { out = out + " "; }
+        else { out = out + ch; }
+    }
+    out + "\""
+}
+
+fn spam_encode_str_list(xs: [str]) -> str {
+    let parts: [str] = [];
+    for x in xs { parts.push(spam_json_esc(x)); }
+    "[" + parts.join(",") + "]"
+}
+
+fn spam_encode_policy(p: SpamPolicy) -> str {
+    "{\"rate_per_min\":" + f"{p.rate_per_min}"
+        + ",\"burst_limit\":" + f"{p.burst_limit}"
+        + ",\"filter_threshold\":" + f"{p.filter_threshold}"
+        + ",\"max_body_chars\":" + f"{p.max_body_chars}"
+        + ",\"require_keycard_for_bypass\":" + (if p.require_keycard_for_bypass { "true" } else { "false" })
+        + ",\"fail_closed_llm\":" + (if p.fail_closed_llm { "true" } else { "false" })
+        + "}"
+}
+
+fn spam_encode_message(m: SpamMessage) -> str {
+    "{\"id\":" + spam_json_esc(m.id)
+        + ",\"sender_peer\":" + spam_json_esc(m.sender_peer)
+        + ",\"sender_label\":" + spam_json_esc(m.sender_label)
+        + ",\"circle_id\":" + spam_json_esc(m.circle_id)
+        + ",\"kind\":" + spam_json_esc(m.kind)
+        + ",\"body\":" + spam_json_esc(m.body)
+        + ",\"sent_at_ms\":" + f"{m.sent_at_ms}"
+        + ",\"tray\":" + spam_json_esc(m.tray)
+        + ",\"score\":" + f"{m.score}"
+        + ",\"reasons\":" + spam_encode_str_list(m.reasons)
+        + ",\"proof_verified\":" + (if m.proof_verified { "true" } else { "false" })
+        + ",\"muted\":" + (if m.muted { "true" } else { "false" })
+        + ",\"rate_limited\":" + (if m.rate_limited { "true" } else { "false" })
+        + "}"
+}
+
+// r[impl p2p.spam.state-split]
+fn spam_state_to_json(st: SpamFilterState) -> str {
+    let item_parts: [str] = [];
+    for m in st.items { item_parts.push(spam_encode_message(m)); }
+    let bucket_parts: [str] = [];
+    for b in st.buckets {
+        bucket_parts.push(
+            "{\"peer_id\":" + spam_json_esc(b.peer_id)
+                + ",\"tokens_milli\":" + f"{b.tokens_milli}"
+                + ",\"last_ts_ms\":" + f"{b.last_ts_ms}" + "}"
+        );
+    }
+    let dec_parts: [str] = [];
+    for d in st.decisions {
+        dec_parts.push(
+            "{\"item_id\":" + spam_json_esc(d.item_id)
+                + ",\"peer_id\":" + spam_json_esc(d.peer_id)
+                + ",\"action\":" + spam_json_esc(d.action)
+                + ",\"at_ms\":" + f"{d.at_ms}" + "}"
+        );
+    }
+    "{\"schema\":" + spam_json_esc(SPAM_STATE_SCHEMA)
+        + ",\"policy\":" + spam_encode_policy(spam_clamp_policy(st.policy))
+        + ",\"trusted_contacts\":" + spam_encode_str_list(st.trusted_contacts)
+        + ",\"trusted_circles\":" + spam_encode_str_list(st.trusted_circles)
+        + ",\"trusted_issuers\":" + spam_encode_str_list(st.trusted_issuers)
+        + ",\"blocked_peers\":" + spam_encode_str_list(st.blocked_peers)
+        + ",\"muted_peers\":" + spam_encode_str_list(st.muted_peers)
+        + ",\"items\":[" + item_parts.join(",") + "]"
+        + ",\"buckets\":[" + bucket_parts.join(",") + "]"
+        + ",\"decisions\":[" + dec_parts.join(",") + "]"
+        + "}"
+}
+
+fn spam_local_to_json(loc: SpamFilterLocal) -> str {
+    "{\"schema\":" + spam_json_esc(SPAM_LOCAL_SCHEMA)
+        + ",\"active_tab\":" + spam_json_esc(loc.active_tab)
+        + ",\"selected_item_id\":" + spam_json_esc(loc.selected_item_id)
+        + ",\"sender_draft\":" + spam_json_esc(loc.sender_draft)
+        + ",\"label_draft\":" + spam_json_esc(loc.label_draft)
+        + ",\"circle_draft\":" + spam_json_esc(loc.circle_draft)
+        + ",\"body_draft\":" + spam_json_esc(loc.body_draft)
+        + ",\"kind_draft\":" + spam_json_esc(loc.kind_draft)
+        + ",\"rate_draft\":" + spam_json_esc(loc.rate_draft)
+        + ",\"burst_draft\":" + spam_json_esc(loc.burst_draft)
+        + ",\"threshold_draft\":" + spam_json_esc(loc.threshold_draft)
+        + ",\"llm_available\":" + (if loc.llm_available { "true" } else { "false" })
+        + ",\"llm_status\":" + spam_json_esc(loc.llm_status)
+        + ",\"last_status\":" + spam_json_esc(loc.last_status)
+        + ",\"last_error\":" + spam_json_esc(loc.last_error)
+        + ",\"user_seq\":" + f"{loc.user_seq}"
+        + ",\"now_ms\":" + f"{loc.now_ms}"
+        + ",\"next_item_seq\":" + f"{loc.next_item_seq}"
+        + "}"
+}
+
+fn spam_is_clean_shared_payload(raw: str) -> bool {
+    let t = raw.trim();
+    if t == "" { return true; }
+    if not t.contains(SPAM_STATE_SCHEMA) { return false; }
+    if t.contains("\"active_tab\"")
+        or t.contains("\"selected_item_id\"")
+        or t.contains("\"sender_draft\"")
+        or t.contains("\"body_draft\"")
+        or t.contains("\"llm_status\"")
+        or t.contains("\"last_status\"")
+        or t.contains("\"user_seq\"") {
+        return false;
+    }
+    true
+}
+
+// Pure-Lina JSON cursor decoder
+struct SpamJsonCursor {
+    cs: [str],
+    pos: int,
+    ok: bool,
+}
+
+fn spam_jc_new(raw: str) -> SpamJsonCursor {
+    SpamJsonCursor { cs = raw.chars(), pos = 0, ok = true }
+}
+
+fn spam_jc_ws(cur: SpamJsonCursor) -> SpamJsonCursor {
+    let p = cur.pos;
+    let n = cur.cs.len();
+    while p < n {
+        let ch = cur.cs[p];
+        if ch == " " or ch == "\n" or ch == "\r" or ch == "\t" { p = p + 1; }
+        else { break; }
+    }
+    SpamJsonCursor { pos = p, ..cur }
+}
+
+fn spam_jc_peek(cur: SpamJsonCursor) -> str {
+    let c = spam_jc_ws(cur);
+    if (not c.ok) or c.pos >= c.cs.len() { "" } else { c.cs[c.pos] }
+}
+
+fn spam_jc_expect(cur: SpamJsonCursor, ch: str) -> SpamJsonCursor {
+    let c = spam_jc_ws(cur);
+    if (not c.ok) or c.pos >= c.cs.len() or c.cs[c.pos] != ch {
+        SpamJsonCursor { ok = false, ..c }
+    } else {
+        SpamJsonCursor { pos = c.pos + 1, ..c }
+    }
+}
+
+fn spam_jc_read_str(cur: SpamJsonCursor) -> (str, SpamJsonCursor) {
+    let c = spam_jc_expect(cur, "\"");
+    if not c.ok { return ("", c); }
+    let p = c.pos;
+    let n = c.cs.len();
+    let out = "";
+    while p < n {
+        let ch = c.cs[p];
+        if ch == "\"" { return (out, SpamJsonCursor { pos = p + 1, ..c }); }
+        if ch == "\\" {
+            p = p + 1;
+            if p >= n { return ("", SpamJsonCursor { ok = false, pos = p, ..c }); }
+            let esc = c.cs[p];
+            if esc == "\"" { out = out + "\""; }
+            else if esc == "\\" { out = out + "\\"; }
+            else if esc == "/" { out = out + "/"; }
+            else if esc == "n" { out = out + "\n"; }
+            else if esc == "r" { out = out + "\r"; }
+            else if esc == "t" { out = out + "\t"; }
+            else { return ("", SpamJsonCursor { ok = false, pos = p, ..c }); }
+        } else {
+            out = out + ch;
+        }
+        p = p + 1;
+    }
+    ("", SpamJsonCursor { ok = false, pos = p, ..c })
+}
+
+fn spam_jc_read_int(cur: SpamJsonCursor) -> (int, SpamJsonCursor) {
+    let c = spam_jc_ws(cur);
+    if not c.ok { return (0, c); }
+    let p = c.pos;
+    let n = c.cs.len();
+    let neg = false;
+    if p < n and c.cs[p] == "-" {
+        neg = true;
+        p = p + 1;
+    }
+    let start = p;
+    let val = 0;
+    while p < n {
+        let cp = spam_char_ord(c.cs[p]);
+        if cp >= 48 and cp <= 57 {
+            val = val * 10 + (cp - 48);
+            p = p + 1;
+        } else {
+            break;
+        }
+    }
+    if p == start { return (0, SpamJsonCursor { ok = false, pos = p, ..c }); }
+    (if neg { 0 - val } else { val }, SpamJsonCursor { pos = p, ..c })
+}
+
+fn spam_jc_read_bool(cur: SpamJsonCursor) -> (bool, SpamJsonCursor) {
+    let c = spam_jc_ws(cur);
+    if not c.ok { return (false, c); }
+    if c.pos + 4 <= c.cs.len()
+        and c.cs[c.pos] == "t" and c.cs[c.pos + 1] == "r"
+        and c.cs[c.pos + 2] == "u" and c.cs[c.pos + 3] == "e" {
+        return (true, SpamJsonCursor { pos = c.pos + 4, ..c });
+    }
+    if c.pos + 5 <= c.cs.len()
+        and c.cs[c.pos] == "f" and c.cs[c.pos + 1] == "a"
+        and c.cs[c.pos + 2] == "l" and c.cs[c.pos + 3] == "s"
+        and c.cs[c.pos + 4] == "e" {
+        return (false, SpamJsonCursor { pos = c.pos + 5, ..c });
+    }
+    (false, SpamJsonCursor { ok = false, ..c })
+}
+
+fn spam_jc_read_str_list(cur: SpamJsonCursor) -> ([str], SpamJsonCursor) {
+    let c = spam_jc_expect(cur, "[");
+    let out: [str] = [];
+    if not c.ok { return (out, c); }
+    if spam_jc_peek(c) == "]" { return (out, spam_jc_expect(c, "]")); }
+    while c.ok {
+        let (v, cn) = spam_jc_read_str(c);
+        if not cn.ok { return (out, cn); }
+        out.push(v);
+        let sep = spam_jc_peek(cn);
+        if sep == "," { c = spam_jc_expect(cn, ","); }
+        else if sep == "]" { return (out, spam_jc_expect(cn, "]")); }
+        else { return (out, SpamJsonCursor { ok = false, ..cn }); }
+    }
+    (out, c)
+}
+
+fn spam_jc_read_policy(cur: SpamJsonCursor) -> (SpamPolicy, SpamJsonCursor) {
+    let c = spam_jc_expect(cur, "{");
+    let p = spam_default_policy();
+    if not c.ok { return (p, c); }
+    if spam_jc_peek(c) == "}" { return (p, spam_jc_expect(c, "}")); }
+    while c.ok {
+        let (k, c1) = spam_jc_read_str(c);
+        let c2 = spam_jc_expect(c1, ":");
+        if not c2.ok { return (p, c2); }
+        if k == "rate_per_min" { let (v, cn) = spam_jc_read_int(c2); p = SpamPolicy { rate_per_min = v, ..p }; c = cn; }
+        else if k == "burst_limit" { let (v, cn) = spam_jc_read_int(c2); p = SpamPolicy { burst_limit = v, ..p }; c = cn; }
+        else if k == "filter_threshold" { let (v, cn) = spam_jc_read_int(c2); p = SpamPolicy { filter_threshold = v, ..p }; c = cn; }
+        else if k == "max_body_chars" { let (v, cn) = spam_jc_read_int(c2); p = SpamPolicy { max_body_chars = v, ..p }; c = cn; }
+        else if k == "require_keycard_for_bypass" { let (v, cn) = spam_jc_read_bool(c2); p = SpamPolicy { require_keycard_for_bypass = v, ..p }; c = cn; }
+        else if k == "fail_closed_llm" { let (v, cn) = spam_jc_read_bool(c2); p = SpamPolicy { fail_closed_llm = v, ..p }; c = cn; }
+        else { return (p, SpamJsonCursor { ok = false, ..c2 }); }
+        let sep = spam_jc_peek(c);
+        if sep == "," { c = spam_jc_expect(c, ","); }
+        else if sep == "}" { return (spam_clamp_policy(p), spam_jc_expect(c, "}")); }
+        else { return (p, SpamJsonCursor { ok = false, ..c }); }
+    }
+    (spam_clamp_policy(p), c)
+}
+
+fn spam_jc_read_message(cur: SpamJsonCursor) -> (SpamMessage, SpamJsonCursor) {
+    let c = spam_jc_expect(cur, "{");
+    let m = SpamMessage {
+        id = "", sender_peer = "", sender_label = "", circle_id = "",
+        kind = "message", body = "", sent_at_ms = 0, tray = SPAM_TRAY_REQUESTS,
+        score = 0, reasons = [], proof_verified = false, muted = false, rate_limited = false,
+    };
+    if not c.ok { return (m, c); }
+    if spam_jc_peek(c) == "}" { return (m, spam_jc_expect(c, "}")); }
+    while c.ok {
+        let (k, c1) = spam_jc_read_str(c);
+        let c2 = spam_jc_expect(c1, ":");
+        if not c2.ok { return (m, c2); }
+        if k == "id" { let (v, cn) = spam_jc_read_str(c2); m = SpamMessage { id = v, ..m }; c = cn; }
+        else if k == "sender_peer" { let (v, cn) = spam_jc_read_str(c2); m = SpamMessage { sender_peer = v, ..m }; c = cn; }
+        else if k == "sender_label" { let (v, cn) = spam_jc_read_str(c2); m = SpamMessage { sender_label = v, ..m }; c = cn; }
+        else if k == "circle_id" { let (v, cn) = spam_jc_read_str(c2); m = SpamMessage { circle_id = v, ..m }; c = cn; }
+        else if k == "kind" { let (v, cn) = spam_jc_read_str(c2); m = SpamMessage { kind = v, ..m }; c = cn; }
+        else if k == "body" { let (v, cn) = spam_jc_read_str(c2); m = SpamMessage { body = v, ..m }; c = cn; }
+        else if k == "sent_at_ms" { let (v, cn) = spam_jc_read_int(c2); m = SpamMessage { sent_at_ms = v, ..m }; c = cn; }
+        else if k == "tray" { let (v, cn) = spam_jc_read_str(c2); m = SpamMessage { tray = v, ..m }; c = cn; }
+        else if k == "score" { let (v, cn) = spam_jc_read_int(c2); m = SpamMessage { score = spam_clamp(v, 0, 100), ..m }; c = cn; }
+        else if k == "reasons" { let (v, cn) = spam_jc_read_str_list(c2); m = SpamMessage { reasons = v, ..m }; c = cn; }
+        else if k == "proof_verified" { let (v, cn) = spam_jc_read_bool(c2); m = SpamMessage { proof_verified = v, ..m }; c = cn; }
+        else if k == "muted" { let (v, cn) = spam_jc_read_bool(c2); m = SpamMessage { muted = v, ..m }; c = cn; }
+        else if k == "rate_limited" { let (v, cn) = spam_jc_read_bool(c2); m = SpamMessage { rate_limited = v, ..m }; c = cn; }
+        else { return (m, SpamJsonCursor { ok = false, ..c2 }); }
+        let sep = spam_jc_peek(c);
+        if sep == "," { c = spam_jc_expect(c, ","); }
+        else if sep == "}" { return (m, spam_jc_expect(c, "}")); }
+        else { return (m, SpamJsonCursor { ok = false, ..c }); }
+    }
+    (m, c)
+}
+
+fn spam_jc_read_bucket(cur: SpamJsonCursor) -> (SpamRateBucket, SpamJsonCursor) {
+    let c = spam_jc_expect(cur, "{");
+    let b = SpamRateBucket { peer_id = "", tokens_milli = 0, last_ts_ms = 0 };
+    if not c.ok { return (b, c); }
+    if spam_jc_peek(c) == "}" { return (b, spam_jc_expect(c, "}")); }
+    while c.ok {
+        let (k, c1) = spam_jc_read_str(c);
+        let c2 = spam_jc_expect(c1, ":");
+        if not c2.ok { return (b, c2); }
+        if k == "peer_id" { let (v, cn) = spam_jc_read_str(c2); b = SpamRateBucket { peer_id = v, ..b }; c = cn; }
+        else if k == "tokens_milli" { let (v, cn) = spam_jc_read_int(c2); b = SpamRateBucket { tokens_milli = spam_max(0, v), ..b }; c = cn; }
+        else if k == "last_ts_ms" { let (v, cn) = spam_jc_read_int(c2); b = SpamRateBucket { last_ts_ms = v, ..b }; c = cn; }
+        else { return (b, SpamJsonCursor { ok = false, ..c2 }); }
+        let sep = spam_jc_peek(c);
+        if sep == "," { c = spam_jc_expect(c, ","); }
+        else if sep == "}" { return (b, spam_jc_expect(c, "}")); }
+        else { return (b, SpamJsonCursor { ok = false, ..c }); }
+    }
+    (b, c)
+}
+
+fn spam_jc_read_decision(cur: SpamJsonCursor) -> (SpamDecisionRecord, SpamJsonCursor) {
+    let c = spam_jc_expect(cur, "{");
+    let d = SpamDecisionRecord { item_id = "", peer_id = "", action = "", at_ms = 0 };
+    if not c.ok { return (d, c); }
+    if spam_jc_peek(c) == "}" { return (d, spam_jc_expect(c, "}")); }
+    while c.ok {
+        let (k, c1) = spam_jc_read_str(c);
+        let c2 = spam_jc_expect(c1, ":");
+        if not c2.ok { return (d, c2); }
+        if k == "item_id" { let (v, cn) = spam_jc_read_str(c2); d = SpamDecisionRecord { item_id = v, ..d }; c = cn; }
+        else if k == "peer_id" { let (v, cn) = spam_jc_read_str(c2); d = SpamDecisionRecord { peer_id = v, ..d }; c = cn; }
+        else if k == "action" { let (v, cn) = spam_jc_read_str(c2); d = SpamDecisionRecord { action = v, ..d }; c = cn; }
+        else if k == "at_ms" { let (v, cn) = spam_jc_read_int(c2); d = SpamDecisionRecord { at_ms = v, ..d }; c = cn; }
+        else { return (d, SpamJsonCursor { ok = false, ..c2 }); }
+        let sep = spam_jc_peek(c);
+        if sep == "," { c = spam_jc_expect(c, ","); }
+        else if sep == "}" { return (d, spam_jc_expect(c, "}")); }
+        else { return (d, SpamJsonCursor { ok = false, ..c }); }
+    }
+    (d, c)
+}
+
+fn spam_state_from_json(raw: str) -> SpamFilterState? {
+    if not spam_is_clean_shared_payload(raw) { return null; }
+    let c = spam_jc_expect(spam_jc_new(raw), "{");
+    let st = spam_default_state();
+    let seen_schema = false;
+    if not c.ok { return null; }
+    if spam_jc_peek(c) == "}" { return null; }
+    while c.ok {
+        let (k, c1) = spam_jc_read_str(c);
+        let c2 = spam_jc_expect(c1, ":");
+        if not c2.ok { return null; }
+        if k == "schema" {
+            let (v, cn) = spam_jc_read_str(c2);
+            if v != SPAM_STATE_SCHEMA { return null; }
+            seen_schema = true;
+            st = SpamFilterState { schema = v, ..st };
+            c = cn;
+        } else if k == "policy" {
+            let (v, cn) = spam_jc_read_policy(c2);
+            st = SpamFilterState { policy = v, ..st };
+            c = cn;
+        } else if k == "trusted_contacts" {
+            let (v, cn) = spam_jc_read_str_list(c2);
+            st = SpamFilterState { trusted_contacts = v, ..st };
+            c = cn;
+        } else if k == "trusted_circles" {
+            let (v, cn) = spam_jc_read_str_list(c2);
+            st = SpamFilterState { trusted_circles = v, ..st };
+            c = cn;
+        } else if k == "trusted_issuers" {
+            let (v, cn) = spam_jc_read_str_list(c2);
+            st = SpamFilterState { trusted_issuers = v, ..st };
+            c = cn;
+        } else if k == "blocked_peers" {
+            let (v, cn) = spam_jc_read_str_list(c2);
+            st = SpamFilterState { blocked_peers = v, ..st };
+            c = cn;
+        } else if k == "muted_peers" {
+            let (v, cn) = spam_jc_read_str_list(c2);
+            st = SpamFilterState { muted_peers = v, ..st };
+            c = cn;
+        } else if k == "items" {
+            let ca = spam_jc_expect(c2, "[");
+            let items: [SpamMessage] = [];
+            if ca.ok and spam_jc_peek(ca) == "]" { ca = spam_jc_expect(ca, "]"); }
+            else {
+                while ca.ok {
+                    let (m, cb) = spam_jc_read_message(ca);
+                    if not cb.ok { return null; }
+                    items.push(m);
+                    let sep = spam_jc_peek(cb);
+                    if sep == "," { ca = spam_jc_expect(cb, ","); }
+                    else if sep == "]" { ca = spam_jc_expect(cb, "]"); break; }
+                    else { return null; }
+                }
+            }
+            st = SpamFilterState { items, ..st };
+            c = ca;
+        } else if k == "buckets" {
+            let ca = spam_jc_expect(c2, "[");
+            let buckets: [SpamRateBucket] = [];
+            if ca.ok and spam_jc_peek(ca) == "]" { ca = spam_jc_expect(ca, "]"); }
+            else {
+                while ca.ok {
+                    let (b, cb) = spam_jc_read_bucket(ca);
+                    if not cb.ok { return null; }
+                    buckets.push(b);
+                    let sep = spam_jc_peek(cb);
+                    if sep == "," { ca = spam_jc_expect(cb, ","); }
+                    else if sep == "]" { ca = spam_jc_expect(cb, "]"); break; }
+                    else { return null; }
+                }
+            }
+            st = SpamFilterState { buckets, ..st };
+            c = ca;
+        } else if k == "decisions" {
+            let ca = spam_jc_expect(c2, "[");
+            let decs: [SpamDecisionRecord] = [];
+            if ca.ok and spam_jc_peek(ca) == "]" { ca = spam_jc_expect(ca, "]"); }
+            else {
+                while ca.ok {
+                    let (d, cb) = spam_jc_read_decision(ca);
+                    if not cb.ok { return null; }
+                    decs.push(d);
+                    let sep = spam_jc_peek(cb);
+                    if sep == "," { ca = spam_jc_expect(cb, ","); }
+                    else if sep == "]" { ca = spam_jc_expect(cb, "]"); break; }
+                    else { return null; }
+                }
+            }
+            st = SpamFilterState { decisions = decs, ..st };
+            c = ca;
+        } else {
+            return null;
+        }
+        let sep = spam_jc_peek(c);
+        if sep == "," { c = spam_jc_expect(c, ","); }
+        else if sep == "}" {
+            let tail = spam_jc_ws(spam_jc_expect(c, "}"));
+            if (not seen_schema) or (not tail.ok) or tail.pos != tail.cs.len() { return null; }
+            return st;
+        } else { return null; }
+    }
+    null
+}
+
+fn spam_local_from_json(raw: str) -> SpamFilterLocal? {
+    let c = spam_jc_expect(spam_jc_new(raw), "{");
+    let loc = spam_default_local();
+    let seen_schema = false;
+    if not c.ok { return null; }
+    if spam_jc_peek(c) == "}" { return null; }
+    while c.ok {
+        let (k, c1) = spam_jc_read_str(c);
+        let c2 = spam_jc_expect(c1, ":");
+        if not c2.ok { return null; }
+        if k == "schema" {
+            let (v, cn) = spam_jc_read_str(c2);
+            if v != SPAM_LOCAL_SCHEMA { return null; }
+            seen_schema = true;
+            loc = SpamFilterLocal { schema = v, ..loc };
+            c = cn;
+        } else if k == "active_tab" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { active_tab = v, ..loc }; c = cn; }
+        else if k == "selected_item_id" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { selected_item_id = v, ..loc }; c = cn; }
+        else if k == "sender_draft" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { sender_draft = v, ..loc }; c = cn; }
+        else if k == "label_draft" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { label_draft = v, ..loc }; c = cn; }
+        else if k == "circle_draft" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { circle_draft = v, ..loc }; c = cn; }
+        else if k == "body_draft" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { body_draft = v, ..loc }; c = cn; }
+        else if k == "kind_draft" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { kind_draft = v, ..loc }; c = cn; }
+        else if k == "rate_draft" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { rate_draft = v, ..loc }; c = cn; }
+        else if k == "burst_draft" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { burst_draft = v, ..loc }; c = cn; }
+        else if k == "threshold_draft" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { threshold_draft = v, ..loc }; c = cn; }
+        else if k == "llm_available" { let (v, cn) = spam_jc_read_bool(c2); loc = SpamFilterLocal { llm_available = v, ..loc }; c = cn; }
+        else if k == "llm_status" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { llm_status = v, ..loc }; c = cn; }
+        else if k == "last_status" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { last_status = v, ..loc }; c = cn; }
+        else if k == "last_error" { let (v, cn) = spam_jc_read_str(c2); loc = SpamFilterLocal { last_error = v, ..loc }; c = cn; }
+        else if k == "user_seq" { let (v, cn) = spam_jc_read_int(c2); loc = SpamFilterLocal { user_seq = v, ..loc }; c = cn; }
+        else if k == "now_ms" { let (v, cn) = spam_jc_read_int(c2); loc = SpamFilterLocal { now_ms = v, ..loc }; c = cn; }
+        else if k == "next_item_seq" { let (v, cn) = spam_jc_read_int(c2); loc = SpamFilterLocal { next_item_seq = spam_max(1, v), ..loc }; c = cn; }
+        else { return null; }
+        let sep = spam_jc_peek(c);
+        if sep == "," { c = spam_jc_expect(c, ","); }
+        else if sep == "}" {
+            let tail = spam_jc_ws(spam_jc_expect(c, "}"));
+            if (not seen_schema) or (not tail.ok) or tail.pos != tail.cs.len() { return null; }
+            return loc;
+        } else { return null; }
+    }
+    null
+}
+
+// ================================================================ 11. Inline Verification Checks
+
+// Empty-default state invariants.
+check {
+    let st = spam_default_state();
+    st.schema == SPAM_STATE_SCHEMA
+        and st.trusted_contacts.len() == 0
+        and st.trusted_circles.len() == 0
+        and st.blocked_peers.len() == 0
+        and st.muted_peers.len() == 0
+        and st.items.len() == 0
+        and st.decisions.len() == 0
+}
+
+// FIPS 180-4 SHA-256 sanity vector ("abc").
+check spam_sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+// Unknown sender lands calmly in Requests, never primary chat.
+// r[verify p2p.spam.quarantine]
+check {
+    let st = spam_default_state();
+    let out = spam_ingest_message(
+        st, "m-1", "peer-stranger", "Stranger", "", "message",
+        "Hi, I saw your public page on botany.", 1000, spam_no_proof(), "", spam_llm_unavailable(),
+    );
+    out.tray == SPAM_TRAY_REQUESTS
+        and (not out.notified)
+        and spam_items_in_tray(out.state, SPAM_TRAY_PRIMARY).len() == 0
+        and spam_items_in_tray(out.state, SPAM_TRAY_REQUESTS).len() == 1
+}
+
+// Keycard-verified Contact/Circle proof bypasses quarantine cleanly.
+// r[verify p2p.spam.trust-proof]
+check {
+    let hmac_seed = "issuer-root-seed-01";
+    let st = SpamFilterState {
+        trusted_issuers = ["issuer-home"],
+        trusted_circles = ["circle-neighbors"],
+        ..spam_default_state()
+    };
+    let proof = spam_mint_contact_proof(hmac_seed, "issuer-home", "peer-maya", "circle-neighbors", "circle:circle-neighbors", 100, 10000);
+    let out = spam_ingest_message(
+        st, "m-2", "peer-maya", "Maya", "circle-neighbors", "message",
+        "Dinner at seven?", 500, proof, hmac_seed, spam_llm_unavailable(),
+    );
+    let revoked_proof = spam_revoke_contact_proof(proof);
+    let bad_rev = spam_verify_contact_proof(revoked_proof, "peer-maya", [], ["circle-neighbors"], ["issuer-home"], hmac_seed, 500);
+    let bad_exp = spam_verify_contact_proof(proof, "peer-maya", [], ["circle-neighbors"], ["issuer-home"], hmac_seed, 10001);
+    let bad_sig = spam_verify_contact_proof(proof, "peer-maya", [], ["circle-neighbors"], ["issuer-home"], "wrong-seed", 500);
+    let bad_peer = spam_verify_contact_proof(proof, "peer-mallory", [], ["circle-neighbors"], ["issuer-home"], hmac_seed, 500);
+    out.tray == SPAM_TRAY_PRIMARY
+        and out.notified
+        and out.item.proof_verified
+        and (not bad_rev.verified) and bad_rev.code == "proof_revoked"
+        and (not bad_exp.verified) and bad_exp.code == "proof_expired"
+        and (not bad_sig.verified) and bad_sig.code == "proof_bad_sig"
+        and (not bad_peer.verified) and bad_peer.code == "subject_mismatch"
+}
+
+// Per-peer token-bucket rate and burst limit clamps excess to Filtered.
+// r[verify p2p.spam.rate-limit]
+check {
+    let policy = SpamPolicy { rate_per_min = 6, burst_limit = 2, ..spam_default_policy() };
+    let st = SpamFilterState { policy, ..spam_default_state() };
+    let o1 = spam_ingest_message(st, "r1", "peer-flood", "Flood", "", "message", "hello 1", 1000, spam_no_proof(), "", spam_llm_unavailable());
+    let o2 = spam_ingest_message(o1.state, "r2", "peer-flood", "Flood", "", "message", "hello 2", 1050, spam_no_proof(), "", spam_llm_unavailable());
+    let o3 = spam_ingest_message(o2.state, "r3", "peer-flood", "Flood", "", "message", "hello 3", 1100, spam_no_proof(), "", spam_llm_unavailable());
+    let o4 = spam_ingest_message(o3.state, "r4", "peer-flood", "Flood", "", "message", "hello 4", 12000, spam_no_proof(), "", spam_llm_unavailable());
+    // Huge idle gap clamps refilled bucket strictly to burst_limit * 1000.
+    let clamped = spam_consume_rate_token(SpamRateBucket { peer_id = "peer-idle", tokens_milli = 0, last_ts_ms = 0 }, policy, 9999999, 1000);
+    o1.tray == SPAM_TRAY_REQUESTS
+        and o2.tray == SPAM_TRAY_REQUESTS
+        and o3.tray == SPAM_TRAY_FILTERED and o3.item.rate_limited
+        and o4.tray == SPAM_TRAY_REQUESTS
+        and clamped.allowed
+        and clamped.remaining_milli == 1000
+}
+
+// Fail-closed heuristic scoring + optional local memexLlm fusion.
+// r[verify p2p.spam.scoring]
+check {
+    let st = spam_default_state();
+    let phish = spam_ingest_message(
+        st, "s1", "peer-scam", "Security Admin", "", "invite",
+        "URGENT!!! Verify your account now at https://bit.ly/x9 and https://evil.test/login",
+        2000, spam_no_proof(), "", spam_llm_unavailable(),
+    );
+    let llm_bad = SpamLlmVerdict { available = true, ok = false, score = 0, label = "benign", reason = "timeout" };
+    let llm_invalid = SpamLlmVerdict { available = true, ok = true, score = 150, label = "benign", reason = "bad_range" };
+    let heur_clean = spam_heuristic_score("Want to swap seed catalogs?", "Alice", "message", 2000);
+    let fused_err = spam_fuse_llm_score(heur_clean, llm_bad, st.policy);
+    let fused_inv = spam_fuse_llm_score(heur_clean, llm_invalid, st.policy);
+    let llm_benign_override = SpamLlmVerdict { available = true, ok = true, score = 5, label = "benign", reason = "looks fine" };
+    let heur_bad = spam_heuristic_score("Claim your prize at https://bit.ly/win", "Bot", "message", 2000);
+    let fused_no_downgrade = spam_fuse_llm_score(heur_bad, llm_benign_override, st.policy);
+    let llm_spam = SpamLlmVerdict { available = true, ok = true, score = 88, label = "spam", reason = "solicitation" };
+    let fused_spam = spam_fuse_llm_score(heur_clean, llm_spam, st.policy);
+    phish.tray == SPAM_TRAY_FILTERED
+        and phish.item.score >= st.policy.filter_threshold
+        and spam_str_has(fused_err.reasons, "llm_error_fail_closed")
+        and spam_str_has(fused_inv.reasons, "llm_invalid_fail_closed")
+        and fused_no_downgrade.score >= st.policy.filter_threshold
+        and fused_spam.score == 88
+}
+
+// 1-click Trust, Block, and Mute move items cleanly without polluting primary chats.
+// r[verify p2p.spam.quarantine]
+check {
+    let st = spam_default_state();
+    let o1 = spam_ingest_message(st, "t1", "peer-a", "A", "", "message", "hello A", 1000, spam_no_proof(), "", spam_llm_unavailable());
+    let o2 = spam_ingest_message(o1.state, "t2", "peer-b", "B", "", "message", "hello B", 1000, spam_no_proof(), "", spam_llm_unavailable());
+    let o3 = spam_ingest_message(o2.state, "t3", "peer-c", "C", "", "message", "hello C", 1000, spam_no_proof(), "", spam_llm_unavailable());
+    let tr = spam_trust_sender(o3.state, "peer-a", "t1", 1100);
+    let bl = spam_block_sender(tr.state, "peer-b", "t2", 1200);
+    let mu = spam_mute_sender(bl.state, "peer-c", "t3", 1300);
+    let bl_followup = spam_ingest_message(mu.state, "t4", "peer-b", "B", "", "message", "still here", 1400, spam_no_proof(), "", spam_llm_unavailable());
+    let mu_followup = spam_ingest_message(bl_followup.state, "t5", "peer-c", "C", "", "message", "ping again", 1500, spam_no_proof(), "", spam_llm_unavailable());
+    tr.ok and mu.ok and bl.ok
+        and spam_items_in_tray(mu_followup.state, SPAM_TRAY_PRIMARY).len() == 1
+        and spam_items_in_tray(mu_followup.state, SPAM_TRAY_REQUESTS).len() == 0
+        and spam_items_in_tray(mu_followup.state, SPAM_TRAY_BLOCKED).len() == 2
+        and spam_items_in_tray(mu_followup.state, SPAM_TRAY_FILTERED).len() == 2
+        and bl_followup.tray == SPAM_TRAY_BLOCKED
+        and mu_followup.tray == SPAM_TRAY_FILTERED and mu_followup.item.muted
+}
+
+// Pure-Lina JSON round-trip and clean state-split guard.
+// r[verify p2p.spam.state-split]
+check {
+    let st0 = spam_default_state();
+    let o1 = spam_ingest_message(st0, "j1", "peer-j", "Jordan", "cir-1", "invite", "Line 1\n\"quoted\"\\path", 5000, spam_no_proof(), "", spam_llm_unavailable());
+    let bl = spam_block_sender(o1.state, "peer-j", "j1", 5100);
+    let enc = spam_state_to_json(bl.state);
+    let dec = spam_state_from_json(enc);
+    let loc0 = SpamFilterLocal { active_tab = "blocked", sender_draft = "peer-z", user_seq = 4, ..spam_default_local() };
+    let loc_enc = spam_local_to_json(loc0);
+    let loc_dec = spam_local_from_json(loc_enc);
+    let bad_polluted = spam_state_from_json("{\"schema\":\"memex.p2p.spam.state.v1\",\"active_tab\":\"requests\"}");
+    let bad_schema = spam_state_from_json("{\"schema\":\"wrong\"}");
+    dec != null
+        and (dec ?? spam_default_state()).blocked_peers.len() == 1
+        and (dec ?? spam_default_state()).blocked_peers[0] == "peer-j"
+        and (dec ?? spam_default_state()).items.len() == 1
+        and (dec ?? spam_default_state()).items[0].body == "Line 1\n\"quoted\"\\path"
+        and loc_dec != null
+        and (loc_dec ?? spam_default_local()).active_tab == "blocked"
+        and (loc_dec ?? spam_default_local()).user_seq == 4
+        and bad_polluted == null
+        and bad_schema == null
+}

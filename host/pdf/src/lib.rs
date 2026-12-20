@@ -21,6 +21,9 @@ use lopdf::{Document, Object, Stream, dictionary};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+pub mod acroform;
+pub mod signing;
+
 /// The name the payload rides under in `/Names` → `/EmbeddedFiles`.
 pub const PAYLOAD_NAME: &str = "nina-page.json";
 /// The payload's `kind` tag.
@@ -343,7 +346,7 @@ fn wrap_block(text: &str) -> Vec<String> {
 /// outside ASCII drawn as octal when they fit a single byte and `?`
 /// when they don't (the payload is authoritative; the print is for
 /// readers).
-fn pdf_string(text: &str) -> String {
+pub(crate) fn pdf_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

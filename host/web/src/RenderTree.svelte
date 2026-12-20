@@ -249,8 +249,10 @@
     @import "./app/styles/desks/bots.css";
     @import "./app/styles/desks/quick-commands.css";
     @import "./app/styles/desks/workspaces.css";
+    @import "./app/styles/desks/requests-tray.css";
     @import "./app/styles/desks/vidscram.css";
     @import "./app/styles/desks/win98.css";
     @import "./app/styles/desks/tunnel.css";
+    @import "./app/styles/desks/office-interop.css";
     @import "./app/styles/cards-repl.css";
 </style>
