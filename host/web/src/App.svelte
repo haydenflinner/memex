@@ -72,7 +72,8 @@
     import Plan9Desk from './Plan9Desk.gen.svelte';
     import { upstream } from './app/upstream.gen.svelte';
     import { parseDialRoute, type ParsedDialRoute } from './operator0.gen';
-    import { openOrCreateUserDialRoutePage, syncActiveDocToDialRoute, type OpenDialRouteDetail } from './app/dialroutepage.gen';
+    import type { OpenDialRouteDetail } from './app/dialroutepage.gen';
+    import { isDialRouteRelatedPageName } from './dialroute.gen';
     import Toasts from './Toasts.svelte';
     import GlyphPicker from './GlyphPicker.svelte';
     import HeraldDock from './HeraldDock.svelte';
@@ -367,7 +368,7 @@
         const onOpenDialRoute = (ev: Event) => {
             const detail = (ev as CustomEvent<OpenDialRouteDetail>).detail;
             closeOperatorDialer();
-            void openOrCreateUserDialRoutePage(detail);
+            void import('./app/dialroutepage.gen').then((mod) => mod.openOrCreateUserDialRoutePage(detail)).catch((err) => swallowLog('dialroute:open', err));
         };
         window.addEventListener('memex:open-dial-route', onOpenDialRoute);
         return () => {
@@ -376,12 +377,16 @@
         };
     });
 
+    // r[impl perf.interactive.skip-unchanged-effects]
     $effect(() => {
         const d = app.doc;
+        if (!d || !isDialRouteRelatedPageName(desk.pageName)) return;
         const cards = app.cards;
         const _sig = cards.map((c) => `${c.id}:${c.kind}:${c.text}`).join('\u0000');
         void _sig;
-        if (d) untrack(() => syncActiveDocToDialRoute(d, cards));
+        untrack(() => {
+            void import('./app/dialroutepage.gen').then((mod) => mod.syncActiveDocToDialRoute(d, cards)).catch((err) => swallowLog('dialroute:sync', err));
+        });
     });
 </script>
 

@@ -6,28 +6,40 @@
     // dispatch `{ type, action|field, value|payload, phase, event }`
     // through `treeDispatch` and the face's `act` (or the page's `#[on]`
     // handlers) answers.
+    import { untrack } from 'svelte';
     import { renderTreeMount, renderTreeUnmount, treeDispatch, treeTimer } from './app/rendertree';
     import { ansiRuns } from "./ansikit";
     import { followDest } from './app/plan9ux';
 
     let { tree, card, face }: { tree: any; card: any; face: any } = $props();
 
-    const INPUT_DEBOUNCE_MS = 110;
-    let pendingInput: { field: any; value: string; event: Event; timer: ReturnType<typeof setTimeout> } | null = null;
+    // r[impl perf.interactive.no-input-debounce]
+    // Local DOM input/caret stay immediate (0 ms); downstream VM/CRDT sync
+    // coalesces to the next animation frame with zero artificial debounce delay.
+    let pendingInput: { field: any; value: string; event: Event; raf: number } | null = null;
 
     const flushPendingInput = () => {
         if (!pendingInput) return;
         const p = pendingInput;
-        clearTimeout(p.timer);
+        cancelAnimationFrame(p.raf);
         pendingInput = null;
         send({ type: 'input', field: p.field, value: p.value, event: p.event, phase: 'input' });
     };
 
+    const mountId = $derived(card?.id ?? '');
+    const mountKind = $derived(card?.kind ?? '');
+    const mountFace = $derived(face?.mode === 'page' ? (face.adapter ?? 'page') : face);
+
     $effect(() => {
-        renderTreeMount(card, face);
+        void mountId;
+        void mountKind;
+        void mountFace;
+        const c = untrack(() => card);
+        const f = untrack(() => face);
+        renderTreeMount(c, f);
         return () => {
             flushPendingInput();
-            renderTreeUnmount(card, face);
+            renderTreeUnmount(c, f);
         };
     });
 
@@ -72,22 +84,24 @@
         flushPendingInput();
         send({ type: 'click', action: n.action, payload: n.payload, event: e, phase: 'click' });
     };
-    const inpDebounced = (e: Event, n: any) => {
+    const inpCoalesced = (e: Event, n: any) => {
         const value = (e.currentTarget as HTMLInputElement).value;
         if (pendingInput && pendingInput.field !== n.field) {
             flushPendingInput();
         } else if (pendingInput) {
-            clearTimeout(pendingInput.timer);
-            pendingInput = null;
+            pendingInput.value = value;
+            pendingInput.event = e;
+            return;
         }
         const field = n.field;
-        const timer = setTimeout(() => {
-            if (pendingInput && pendingInput.timer === timer) {
+        const entry = { field, value, event: e, raf: 0 };
+        entry.raf = requestAnimationFrame(() => {
+            if (pendingInput === entry) {
                 pendingInput = null;
-                send({ type: 'input', field, value, event: e, phase: 'input' });
+                send({ type: 'input', field: entry.field, value: entry.value, event: entry.event, phase: 'input' });
             }
-        }, INPUT_DEBOUNCE_MS);
-        pendingInput = { field, value, event: e, timer };
+        });
+        pendingInput = entry;
     };
     const inpCommit = (e: Event, n: any) => {
         flushPendingInput();
@@ -95,6 +109,7 @@
     };
     const inpKey = (e: KeyboardEvent, n: any) => {
         if (e.key === 'Enter') flushPendingInput();
+        if (face?.mode === 'page' && String(n?.field ?? '').startsWith('ui:')) return;
         send({ type: 'key', key: e.key, field: n.field, event: e });
     };
     const inpBlur = (e: FocusEvent, n: any) => {
@@ -197,7 +212,7 @@
                 data-testid={n.testid ?? null}
                 spellcheck="false"
                 onpointerdown={(e) => e.stopPropagation()}
-                oninput={(e) => inpDebounced(e, n)}
+                oninput={(e) => inpCoalesced(e, n)}
                 onchange={(e) => inpCommit(e, n)}
                 onkeydown={(e) => inpKey(e, n)}
                 onblur={(e) => inpBlur(e, n)}
@@ -217,7 +232,7 @@
                 step={n.step ?? null}
                 spellcheck="false"
                 onpointerdown={(e) => e.stopPropagation()}
-                oninput={(e) => inpDebounced(e, n)}
+                oninput={(e) => inpCoalesced(e, n)}
                 onchange={(e) => inpCommit(e, n)}
                 onkeydown={(e) => inpKey(e, n)}
                 onblur={(e) => inpBlur(e, n)}
