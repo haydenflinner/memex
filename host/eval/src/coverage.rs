@@ -580,6 +580,10 @@ impl<'a> Inst<'a> {
                 self.expr(&x.left, false);
                 self.expr(&x.handler, false);
             }
+            ExprKind::Catch(x) => {
+                self.expr(&x.body, false);
+                self.expr(&x.handler, false);
+            }
             ExprKind::Break(x) => {
                 if let Some(v) = &x.value {
                     self.expr(v, false);

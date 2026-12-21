@@ -520,6 +520,7 @@ impl Gen<'_> {
             },
             ExprKind::Propagate(p) => self.prove(&p.expr),
             ExprKind::Absolve(a) => self.prove(&a.left).join(self.prove(&a.handler)),
+            ExprKind::Catch(c) => self.prove(&c.body).join(self.prove(&c.handler)),
             ExprKind::Ident(i) => {
                 if i.lexeme == "undefined" {
                     return Ty::Null;

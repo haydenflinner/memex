@@ -1111,6 +1111,7 @@ impl<'a> Gen<'a> {
             ExprKind::While(w) => self.stmt_while(w, at),
             ExprKind::Loop(l) => self.stmt_loop(l, at),
             ExprKind::Absolve(a) => self.stmt_absolve(a),
+            ExprKind::Catch(c) => self.stmt_catch(c),
             ExprKind::Return(r) => match &r.value {
                 Some(v) => self.tail(v),
                 None => vec!["return;".into()],
@@ -1433,6 +1434,7 @@ impl<'a> Gen<'a> {
             ExprKind::Return(_) => self.tail(e),
             ExprKind::Raise(r) => vec![self.emit_raise(r)],
             ExprKind::Absolve(a) => self.stmt_absolve(a),
+            ExprKind::Catch(c) => self.stmt_catch(c),
             ExprKind::Continue(_) if self.loop_depth > 0 => vec!["continue;".into()],
             ExprKind::Break(_) if self.loop_depth > 0 => vec!["break;".into()],
             ExprKind::Literal(Literal::Unit) => Vec::new(),
@@ -1802,6 +1804,7 @@ impl<'a> Gen<'a> {
                 ExprKind::Return(_) => self.tail(e),
                 ExprKind::Raise(r) => vec![self.emit_raise(r)],
                 ExprKind::Absolve(a) => self.stmt_absolve(a),
+                ExprKind::Catch(c) => self.stmt_catch(c),
                 ExprKind::For(f) => self.stmt_for(f, at),
                 ExprKind::While(w) => self.stmt_while(w, at),
                 ExprKind::Loop(l) => self.stmt_loop(l, at),
@@ -2149,6 +2152,52 @@ impl<'a> Gen<'a> {
         out
     }
 
+    fn stmt_catch(&mut self, c: &parse::Catch) -> Vec<String> {
+        let body = match c.body.kind() {
+            ExprKind::Grouping(g) => &g.inner,
+            _ => &c.body,
+        };
+        let try_body = self.stmt_block(body);
+        let (catch_head, catch_body) = self.catch_handler(c, false);
+        let mut out = vec!["try {".into()];
+        out.extend(indent(try_body));
+        out.push(catch_head);
+        out.extend(indent(catch_body));
+        out.push("}".into());
+        out
+    }
+
+    fn catch_handler(&mut self, c: &parse::Catch, value: bool) -> (String, Vec<String>) {
+        self.push_scope();
+        let bind = c.binding.as_ref().map(|id| self.declare(id, Ty::Json));
+        let body = if value {
+            self.tail(&c.handler)
+        } else if matches!(
+            c.handler.kind(),
+            ExprKind::Block(_)
+                | ExprKind::If(_)
+                | ExprKind::Match(_)
+                | ExprKind::For(_)
+                | ExprKind::While(_)
+                | ExprKind::Loop(_)
+                | ExprKind::Return(_)
+                | ExprKind::Raise(_)
+                | ExprKind::Break(_)
+                | ExprKind::Continue(_)
+                | ExprKind::Catch(_)
+        ) {
+            self.stmt_block(&c.handler)
+        } else {
+            vec![format!("void {};", self.expr(&c.handler))]
+        };
+        self.pop_scope();
+        let head = match bind {
+            Some(b) if b != "_" => format!("}} catch ({b}) {{"),
+            _ => "} catch {".into(),
+        };
+        (head, body)
+    }
+
     // Both forms execute the handler in the catch block. An expression
     // also needs the handler's result as the value of the enclosing IIFE.
     fn absolve_handler(&mut self, a: &parse::Absolve, value: bool) -> (String, Vec<String>) {
@@ -2417,6 +2466,7 @@ impl<'a> Gen<'a> {
                 ExprKind::Continue(_) if self.loop_depth > 0 => vec!["continue;".into()],
                 ExprKind::Break(_) if self.loop_depth > 0 => vec!["break;".into()],
                 ExprKind::Absolve(a) => self.stmt_absolve(a),
+                ExprKind::Catch(c) => self.stmt_catch(c),
                 ExprKind::Block(_) => [vec!["{".into()], indent(self.stmt_block(y)), vec!["}".into()]].concat(),
                 ExprKind::Call(c) if matches!(c.left.as_ident().map(|i| i.lexeme.as_str()), Some("js_finally")) && c.arguments.len() == 2 => {
                     self.stmt_js_finally(&c.arguments[0].value, &c.arguments[1].value)
@@ -2488,6 +2538,16 @@ impl<'a> Gen<'a> {
                 let (head, body) = self.absolve_handler(a, true);
                 let handler = body.join("\n");
                 (format!("(() => {{ try {{ return {left}; {head}\n{handler}\n}} }})()"), P_POSTFIX)
+            }
+            ExprKind::Catch(c) => {
+                let inner = if c.is_try {
+                    self.tail(&c.body).join("\n")
+                } else {
+                    format!("return {};", self.expr(&c.body))
+                };
+                let (head, body) = self.catch_handler(c, true);
+                let handler = body.join("\n");
+                (format!("(() => {{ try {{ {inner} {head}\n{handler}\n}} }})()"), P_POSTFIX)
             }
             ExprKind::FString(f) => {
                 let mut text = String::new();
@@ -3073,6 +3133,7 @@ impl<'a> Gen<'a> {
                         | ExprKind::Loop(_)
                         | ExprKind::If(_)
                         | ExprKind::Absolve(_)
+                        | ExprKind::Catch(_)
                         | ExprKind::Raise(_)
                         | ExprKind::Return(_)
                 ) =>
@@ -5109,6 +5170,10 @@ pub(crate) fn collect_mutated(e: &Expr, out: &mut BTreeSet<String>) {
             collect_mutated(&a.left, out);
             collect_mutated(&a.handler, out);
         }
+        ExprKind::Catch(c) => {
+            collect_mutated(&c.body, out);
+            collect_mutated(&c.handler, out);
+        }
         ExprKind::Closure(c) => collect_mutated(&c.body, out),
         ExprKind::Call(c) => {
             if c.left.as_ident().is_some_and(|i| i.lexeme == "js_coalesce_assign") {
@@ -5251,6 +5316,7 @@ fn is_path(e: &Expr) -> bool {
 pub fn kind_name(kind: &ExprKind) -> &'static str {
     match kind {
         ExprKind::Absolve(_) => "absolve",
+        ExprKind::Catch(_) => "catch",
         ExprKind::Access(_) => "access",
         ExprKind::Atom(_) => "atom",
         ExprKind::Block(_) => "block",
@@ -5340,6 +5406,7 @@ pub(crate) fn expr_has_await(e: &Expr) -> bool {
         ExprKind::While(w) => expr_has_await(&w.header) || expr_has_await(&w.body),
         ExprKind::Loop(l) => expr_has_await(&l.body),
         ExprKind::Absolve(a) => expr_has_await(&a.left) || expr_has_await(&a.handler),
+        ExprKind::Catch(c) => expr_has_await(&c.body) || expr_has_await(&c.handler),
         // `(await x).ok`, `[await a, b]`, `{ v: await x }`: an await under
         // a member, an index or a literal still makes the block async.
         ExprKind::Access(access) => match access {

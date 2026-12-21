@@ -452,6 +452,10 @@ fn child_lists<'a>(e: &'a Expr, out: &mut Vec<Vec<Slot<'a>>>) {
             child_lists(&x.left, out);
             child_lists(&x.handler, out);
         }
+        ExprKind::Catch(x) => {
+            child_lists(&x.body, out);
+            child_lists(&x.handler, out);
+        }
         ExprKind::Literal(Literal::Array(es) | Literal::Tuple(es)) => {
             for e in es {
                 child_lists(e, out);

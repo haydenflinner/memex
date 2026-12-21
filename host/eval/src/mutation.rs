@@ -547,6 +547,10 @@ impl<'a> Scan<'a> {
                 self.expr(&x.left);
                 self.expr(&x.handler);
             }
+            ExprKind::Catch(x) => {
+                self.expr(&x.body);
+                self.expr(&x.handler);
+            }
             ExprKind::Break(x) => {
                 if let Some(v) = &x.value {
                     self.expr(v);
