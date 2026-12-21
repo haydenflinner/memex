@@ -10,6 +10,7 @@
     import { renderTreeMount, renderTreeUnmount, treeDispatch, treeTimer } from './app/rendertree';
     import { ansiRuns } from "./ansikit";
     import { followDest } from './app/plan9lazy.gen';
+    import { cmReadOnlyCode } from './app/cardeditorlazy.gen.svelte';
 
     let { tree, card, face }: { tree: any; card: any; face: any } = $props();
 
@@ -414,6 +415,26 @@
                 }}
             ></path>
         </svg>
+    {:else if n.el === 'codeblock'}
+        <div class={cls(n)} data-code-lang={n.value ?? 'text'} data-copy-code={n.text ?? ''} use:cmReadOnlyCode={{ code: n.text ?? '', lang: n.value ?? 'text' }}></div>
+    {:else if n.el === 'code'}
+        <code class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}{@render kids(n)}</code>
+    {:else if n.el === 'span'}
+        <span class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}{@render kids(n)}</span>
+    {:else if n.el === 'strong'}
+        <strong class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}{@render kids(n)}</strong>
+    {:else if n.el === 'table_box'}
+        <div class="rt-scroll"><table class={cls(n)} data-testid={n.testid ?? null}>{@render kids(n)}</table></div>
+    {:else if n.el === 'thead'}
+        <thead>{@render kids(n)}</thead>
+    {:else if n.el === 'tbody'}
+        <tbody>{@render kids(n)}</tbody>
+    {:else if n.el === 'tr'}
+        <tr>{@render kids(n)}</tr>
+    {:else if n.el === 'th'}
+        <th class={cls(n)}>{n.text ?? ''}{@render kids(n)}</th>
+    {:else if n.el === 'td'}
+        <td class={cls(n)}>{n.text ?? ''}{@render kids(n)}</td>
     {:else if n.el === 'text'}
         {#if n.pre}<pre class={cls(n)} style={sty(n)} title={n.title ?? null} data-theme={n.theme || null} data-testid={n.testid ?? null} use:applyAttrs={n.attrs}>{#if n.ansi}{#each ansiRuns(n.text ?? "") as r}<span class={r.cls || null} style={r.style || null}>{r.text}</span>{/each}{:else}{n.text ?? ""}{/if}{@render kids(n)}</pre>{:else}<div class={cls(n)} style={sty(n)} title={n.title ?? null} data-theme={n.theme || null} data-testid={n.testid ?? null} use:applyAttrs={n.attrs}>{n.text ?? ''}{@render kids(n)}</div>{/if}
     {:else if n.el === 'heading'}

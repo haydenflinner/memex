@@ -20,3 +20,14 @@ Keep apps, lessons, and docs in `.memex` pages. Write all new logic, scripts, to
 Use `tools/memex` for repo tasks and `tools/lina` for standalone Lina. Use `tools/build-lock` for heavy work. Never pass `--no-lock`.
 
 All Lina subcommands accept `--json`. Use `tools/lina check --json` for diagnostics and `tools/lina run --json` to stream JSONL with print templates and typed values.
+
+## Zero Sentinels / Fix the Platform Upstream
+
+- Never smuggle invalid or error states inside a valid type (`Child { id = -1 }`, `Plan { error, ticket: "" }`, mutable `err = ""` side-channels, `Value::Null` error smuggling, or lossy-UTF8 base64 workarounds).
+- Propagate failures explicitly via `T!`, error atoms, `T?`, or typed `enum` results.
+- When the language, stdlib, or host API forces a sentinel or DOM workaround, fix the upstream API instead of shipping a local hack.
+
+## Real-Data Visual & Functional QA
+
+- Never certify a UI using only a synthetic preview or sandbox thread.
+- Always verify behavior and layout against real live data (multi-turn transcripts, real tables, real code blocks) and inspect owner screenshots when available.

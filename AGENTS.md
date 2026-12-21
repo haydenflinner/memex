@@ -112,3 +112,14 @@ Use `std::cli` with a typed `struct Args`. Put defaults and trailing tags such a
 - Document user changes in plain-slug `docs/features/*.memex` chapters (no numeric prefixes; [the index](docs/features/index.memex) auto-derives its sections list). Add Markdown docs only on request.
 - Follow [spec/README.memex](spec/README.memex). Read `tools/memex tracey ID` first. Pair `// r[impl ID]` with `// r[verify ID]`. Record disagreements with `#drift[..]` and corrections with `#resolved[..]`.
 - Apply [STE80](.claude/skills/ste80-humanizer/SKILL.md) and [site copy rules](vannevar/AGENTS.md). Cut prompt echoes, task IDs, disclaimers, and repeated UI labels. Protect code and strings during prose edits. Run `tools/memex ste FILE`.
+
+## Zero Sentinels / Fix the Platform Upstream
+
+- Never smuggle invalid or error states inside a valid type (`Child { id = -1 }`, `Plan { error, ticket: "" }`, mutable `err = ""` side-channels, `Value::Null` error smuggling, or lossy-UTF8 base64 workarounds).
+- Propagate failures explicitly via `T!`, error atoms, `T?`, or typed `enum` results.
+- When the language, stdlib, or host API forces a sentinel or DOM workaround, fix the upstream API instead of shipping a local hack.
+
+## Real-Data Visual & Functional QA
+
+- Never certify a UI using only a synthetic preview or sandbox thread.
+- Always verify behavior and layout against real live data (multi-turn transcripts, real tables, real code blocks) and inspect owner screenshots when available.
