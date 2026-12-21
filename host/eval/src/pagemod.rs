@@ -706,9 +706,44 @@ fn widget_source(source: &str, manifest: &crate::manifest::Manifest) -> String {
     src
 }
 
+fn is_safe_data_attr(key: &str) -> bool {
+    key.starts_with("data-")
+        && key.len() > 5
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+// r[impl ui.face.scoped-css]
+// r[impl ui.face.svg-delegation]
+// r[impl ui.face.props-attrs]
 fn widget_tree(mut view: serde_json::Value, path: &str) -> serde_json::Value {
     let mut node = view["props"].take();
     if !node.is_object() { return serde_json::Value::Null }
+    if let Some(obj) = node.as_object_mut() {
+        if let Some(attrs) = obj.get_mut("attrs") {
+            match attrs.as_object() {
+                Some(map) => {
+                    let mut clean = serde_json::Map::new();
+                    for (k, v) in map {
+                        if is_safe_data_attr(k) {
+                            if let Some(s) = v.as_str() {
+                                clean.insert(k.clone(), serde_json::Value::String(s.to_string()));
+                            }
+                        }
+                    }
+                    if clean.is_empty() {
+                        obj.remove("attrs");
+                    } else {
+                        *attrs = serde_json::Value::Object(clean);
+                    }
+                }
+                None => {
+                    obj.remove("attrs");
+                }
+            }
+        }
+    }
     let kids: Vec<_> = view["kids"].as_array().into_iter().flatten().enumerate()
         .map(|(i, child)| widget_tree(child.clone(), &format!("{path}/{i}"))).collect();
     node["kids"] = kids.into();
@@ -776,7 +811,16 @@ pub fn faces_local(source: &str, cards: Vec<Card>, locals: &crate::facelocal::Lo
             match vm.call_function::<Inspected, ()>(&f, (c.clone(), PageEv::default(), false), |_| ()) {
                 Ok((Inspected(v), ())) => {
                     let mut node = widget_tree(crate::inspect_json(&v), &format!("ui:{i}"));
-                    if let Some(kind) = &w.kind { node["cls"] = kind.clone().into(); }
+                    if let Some(kind) = &w.kind {
+                        let existing = node["cls"].as_str().unwrap_or("").trim();
+                        node["cls"] = if existing.is_empty() {
+                            kind.clone().into()
+                        } else if existing.split_whitespace().any(|tok| tok == kind) {
+                            existing.into()
+                        } else {
+                            format!("{kind} {existing}").into()
+                        };
+                    }
                     if w.local {
                         node["local"] = true.into();
                         local = true;
@@ -1038,5 +1082,61 @@ while !game::quitting() {
         let ops = g.take_page_ops();
         assert_eq!(ops, vec![serde_json::json!({"op": "splice", "card": "c1", "del": 0, "text": "\nop|1|me|0|set|1|2|3|7\n"})]);
         assert!(ops[0].get("pos").is_none(), "no position: the host appends at the live end");
+    }
+
+    // r[verify ui.face.scoped-css]
+    // r[verify ui.face.svg-delegation]
+    // r[verify ui.face.props-attrs]
+    #[test]
+    fn widget_tree_projects_style_svg_placeholder_theme_and_sanitized_data_attrs() {
+        let raw = serde_json::json!({
+            "props": {
+                "el": "vstack",
+                "cls": "demo-shell",
+                "theme": "dark",
+                "attrs": {
+                    "data-mode": "shaped",
+                    "data-desk": "demo",
+                    "onclick": "alert(1)",
+                    "href": "javascript:void(0)"
+                }
+            },
+            "kids": [
+                {
+                    "props": { "el": "style", "text": ".demo-shell { color: red; }" },
+                    "kids": []
+                },
+                {
+                    "props": {
+                        "el": "svg",
+                        "html": "<svg><g data-action=\"node:1\"/></svg>",
+                        "cls": "demo-stage",
+                        "aria": "Demo SVG"
+                    },
+                    "kids": []
+                },
+                {
+                    "props": {
+                        "el": "input",
+                        "value": "",
+                        "placeholder": "e.g., Q4 Review"
+                    },
+                    "kids": []
+                }
+            ]
+        });
+        let out = super::widget_tree(raw, "ui:0");
+        assert_eq!(out["theme"], "dark");
+        assert_eq!(out["attrs"]["data-mode"], "shaped");
+        assert_eq!(out["attrs"]["data-desk"], "demo");
+        assert!(out["attrs"].get("onclick").is_none());
+        assert!(out["attrs"].get("href").is_none());
+        assert_eq!(out["kids"][0]["el"], "style");
+        assert_eq!(out["kids"][0]["text"], ".demo-shell { color: red; }");
+        assert_eq!(out["kids"][1]["el"], "svg");
+        assert_eq!(out["kids"][1]["action"], "ui:0/1");
+        assert_eq!(out["kids"][1]["html"], "<svg><g data-action=\"node:1\"/></svg>");
+        assert_eq!(out["kids"][1]["aria"], "Demo SVG");
+        assert_eq!(out["kids"][2]["placeholder"], "e.g., Q4 Review");
     }
 }

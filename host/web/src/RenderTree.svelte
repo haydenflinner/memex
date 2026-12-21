@@ -29,6 +29,143 @@
     const mountId = $derived(card?.id ?? '');
     const mountKind = $derived(card?.kind ?? '');
     const mountFace = $derived(face?.mode === 'page' ? (face.adapter ?? 'page') : face);
+    const scopeId = $derived(
+        'rt-scope-' + String(card?.id ?? 'card').replace(/[^a-zA-Z0-9_-]/g, '_')
+    );
+
+    const SAFE_DATA_ATTR = /^data-[a-zA-Z0-9_-]+$/;
+    // r[impl ui.face.props-attrs]
+    const applyAttrs = (el: Element, attrs: Record<string, unknown> | null | undefined) => {
+        let applied: string[] = [];
+        const sync = (next: Record<string, unknown> | null | undefined) => {
+            const nextKeys: string[] = [];
+            if (next && typeof next === 'object') {
+                for (const [k, v] of Object.entries(next)) {
+                    if (SAFE_DATA_ATTR.test(k) && v != null) {
+                        el.setAttribute(k, String(v));
+                        nextKeys.push(k);
+                    }
+                }
+            }
+            for (const prev of applied) {
+                if (!nextKeys.includes(prev)) el.removeAttribute(prev);
+            }
+            applied = nextKeys;
+        };
+        sync(attrs);
+        return {
+            update(next: Record<string, unknown> | null | undefined) {
+                sync(next);
+            },
+            destroy() {
+                for (const prev of applied) el.removeAttribute(prev);
+                applied = [];
+            },
+        };
+    };
+
+    // r[impl ui.face.scoped-css]
+    const sanitizeScopedCss = (raw: string): string =>
+        String(raw ?? '').replace(/<\/style/gi, '<\\/style');
+
+    const mountScopedStyle = (host: HTMLElement, spec: { css: string; scope: string }) => {
+        const styleEl = document.createElement('style');
+        const apply = (next: { css: string; scope: string }) => {
+            const safe = sanitizeScopedCss(next.css).trim();
+            styleEl.setAttribute('data-rt-scope', next.scope);
+            styleEl.textContent = safe ? `@scope (.${next.scope}) {\n${safe}\n}` : '';
+        };
+        apply(spec);
+        host.replaceChildren(styleEl);
+        return {
+            update(next: { css: string; scope: string }) {
+                apply(next);
+            },
+            destroy() {
+                styleEl.remove();
+            },
+        };
+    };
+
+    // r[impl ui.face.svg-delegation]
+    const sanitizeSvgTree = (root: Element) => {
+        const scripts = Array.from(root.querySelectorAll('script'));
+        for (const s of scripts) s.remove();
+        const walk = (el: Element) => {
+            if (el.tagName.toLowerCase() === 'script') {
+                el.remove();
+                return;
+            }
+            for (const attr of Array.from(el.attributes)) {
+                const name = attr.name.toLowerCase();
+                const val = attr.value.trim().toLowerCase();
+                if (name.startsWith('on') || ((name === 'href' || name === 'xlink:href') && val.startsWith('javascript:'))) {
+                    el.removeAttribute(attr.name);
+                }
+            }
+            for (const child of Array.from(el.children)) walk(child);
+        };
+        walk(root);
+    };
+
+    const resolveSvgHit = (target: Element): string => {
+        const hitEl = target.closest('[data-action], [data-hit], [data-ss-node], [data-ss-macro]');
+        if (!hitEl) return '';
+        const act = hitEl.getAttribute('data-action');
+        if (act) return act;
+        const hit = hitEl.getAttribute('data-hit');
+        if (hit) return hit;
+        const ssNode = hitEl.getAttribute('data-ss-node');
+        if (ssNode != null && ssNode !== '') return `node:${ssNode}`;
+        const ssMacro = hitEl.getAttribute('data-ss-macro');
+        if (ssMacro != null && ssMacro !== '') return `macro:${ssMacro}`;
+        return '';
+    };
+
+    const mountSafeSvg = (host: HTMLElement, spec: { html: string; action: any }) => {
+        let current = spec;
+        let lastHtml = '';
+        const renderSvg = (raw: string) => {
+            const text = String(raw ?? '').trim();
+            if (text === lastHtml && host.firstElementChild?.tagName.toLowerCase() === 'svg') return;
+            lastHtml = text;
+            if (!text.startsWith('<svg')) {
+                host.replaceChildren();
+                return;
+            }
+            const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+            const root = doc.documentElement;
+            if (!root || root.tagName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) {
+                host.replaceChildren();
+                return;
+            }
+            sanitizeSvgTree(root);
+            const imported = document.importNode(root, true);
+            host.replaceChildren(imported);
+        };
+        const onClick = (e: MouseEvent) => {
+            if (!current.action) return;
+            const target = e.target;
+            if (!(target instanceof Element)) return;
+            const hitVal = resolveSvgHit(target);
+            if (!hitVal) return;
+            e.stopPropagation();
+            flushPendingInput();
+            send({ type: 'click', action: current.action, payload: hitVal, value: hitVal, event: e, phase: 'click' });
+        };
+        host.addEventListener('click', onClick);
+        renderSvg(spec.html);
+        return {
+            update(next: { html: string; action: any }) {
+                current = next;
+                renderSvg(next.html);
+            },
+            destroy() {
+                host.removeEventListener('click', onClick);
+                host.replaceChildren();
+            },
+        };
+    };
 
     $effect(() => {
         void mountId;
@@ -201,8 +338,10 @@
 
 {#snippet node(n: any, sw = 640, sh = 480)}
     {#if !n}
+    {:else if n.el === 'style'}
+        <span class="rt-style-host" hidden use:mountScopedStyle={{ css: n.text ?? '', scope: scopeId }}></span>
     {:else if n.el === 'vstack' || n.el === 'hstack' || n.el === 'card'}
-        <div class={cls(n)} style={sty(n)} role={n.role ?? null} title={n.title ?? null} data-testid={n.testid ?? null}>{@render kids(n, sw, sh)}</div>
+        <div class={cls(n)} style={sty(n)} role={n.role ?? null} title={n.title ?? null} data-theme={n.theme || null} data-testid={n.testid ?? null} use:applyAttrs={n.attrs}>{@render kids(n, sw, sh)}</div>
     {:else if n.el === 'stage'}
         {@const dims = stageDims(n)}
         <div
@@ -211,26 +350,32 @@
             role={n.role ?? 'group'}
             aria-label={n.aria ?? null}
             title={n.title ?? null}
+            data-theme={n.theme || null}
             data-testid={n.testid ?? null}
             data-stage-w={dims[0]}
             data-stage-h={dims[1]}
+            use:applyAttrs={n.attrs}
         >{@render kids(n, dims[0], dims[1])}</div>
     {:else if n.el === 'along'}
         <div
             class={cls(n)}
             style={alongSty(n, sw, sh)}
+            data-theme={n.theme || null}
             data-along-path={n.href ?? ''}
             data-along-t={n.min ?? 0}
             data-testid={n.testid ?? null}
+            use:applyAttrs={n.attrs}
         >{@render kids(n, sw, sh)}</div>
     {:else if n.el === 'surface'}
         <div
             class={cls(n)}
             style={surfaceSty(n)}
+            data-theme={n.theme || null}
             data-surface={n.value ?? ''}
             data-surface-kind={n.text ?? 'preset'}
             aria-hidden="true"
             data-testid={n.testid ?? null}
+            use:applyAttrs={n.attrs}
         ></div>
     {:else if n.el === 'shape'}
         {@const interactive = !n.disabled}
@@ -270,11 +415,11 @@
             ></path>
         </svg>
     {:else if n.el === 'text'}
-        {#if n.pre}<pre class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{#if n.ansi}{#each ansiRuns(n.text ?? "") as r}<span class={r.cls || null} style={r.style || null}>{r.text}</span>{/each}{:else}{n.text ?? ""}{/if}{@render kids(n)}</pre>{:else}<div class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}{@render kids(n)}</div>{/if}
+        {#if n.pre}<pre class={cls(n)} style={sty(n)} title={n.title ?? null} data-theme={n.theme || null} data-testid={n.testid ?? null} use:applyAttrs={n.attrs}>{#if n.ansi}{#each ansiRuns(n.text ?? "") as r}<span class={r.cls || null} style={r.style || null}>{r.text}</span>{/each}{:else}{n.text ?? ""}{/if}{@render kids(n)}</pre>{:else}<div class={cls(n)} style={sty(n)} title={n.title ?? null} data-theme={n.theme || null} data-testid={n.testid ?? null} use:applyAttrs={n.attrs}>{n.text ?? ''}{@render kids(n)}</div>{/if}
     {:else if n.el === 'heading'}
-        <div class={cls(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}</div>
+        <div class={cls(n)} title={n.title ?? null} data-theme={n.theme || null} data-testid={n.testid ?? null} use:applyAttrs={n.attrs}>{n.text ?? ''}</div>
     {:else if n.el === 'badge'}
-        <span class={cls(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{n.text ?? ''}</span>
+        <span class={cls(n)} title={n.title ?? null} data-theme={n.theme || null} data-testid={n.testid ?? null} use:applyAttrs={n.attrs}>{n.text ?? ''}</span>
     {:else if n.el === 'button'}
         <button
             type="button"
@@ -282,7 +427,9 @@
             disabled={!!n.disabled}
             title={n.title ?? null}
             aria-label={n.aria ?? n.text ?? null}
+            data-theme={n.theme || null}
             data-testid={n.testid ?? null}
+            use:applyAttrs={n.attrs}
             onpointerdown={(e) => e.stopPropagation()}
             onmousedown={(e) => {
                 if (n.prevent) e.preventDefault();
@@ -346,11 +493,13 @@
                 class={cls(n)}
                 rows={n.rows ?? 1}
                 use:setval={n.value ?? ''}
-                placeholder={n.placeholder ?? ''}
+                placeholder={n.placeholder || null}
                 disabled={!!n.disabled}
                 title={n.title ?? null}
                 aria-label={n.aria ?? n.field ?? null}
+                data-theme={n.theme || null}
                 data-testid={n.testid ?? null}
+                use:applyAttrs={n.attrs}
                 spellcheck="false"
                 onpointerdown={(e) => e.stopPropagation()}
                 oninput={(e) => inpCoalesced(e, n)}
@@ -363,11 +512,13 @@
                 type={n.num ? 'number' : (n.type ?? 'text')}
                 class={cls(n)}
                 use:setval={n.value ?? ''}
-                placeholder={n.placeholder ?? ''}
+                placeholder={n.placeholder || null}
                 disabled={!!n.disabled}
                 title={n.title ?? null}
                 aria-label={n.aria ?? n.field ?? null}
+                data-theme={n.theme || null}
                 data-testid={n.testid ?? null}
+                use:applyAttrs={n.attrs}
                 min={n.min ?? null}
                 max={n.max ?? null}
                 step={n.step ?? null}
@@ -417,7 +568,16 @@
     {:else if n.el === 'spacer'}
         <div class={cls(n)} style={(n.h ? `min-height:${n.h}px` : 'flex:1') + (sty(n) ? ';' + sty(n) : '')}></div>
     {:else if n.el === 'svg'}
-        <div class={cls(n)} style={sty(n)} title={n.title ?? null} data-testid={n.testid ?? null}>{@html n.html ?? ''}</div>
+        <div
+            class={cls(n)}
+            style={sty(n)}
+            title={n.title ?? null}
+            aria-label={n.aria ?? null}
+            data-theme={n.theme || null}
+            data-testid={n.testid ?? null}
+            use:applyAttrs={n.attrs}
+            use:mountSafeSvg={{ html: n.html ?? '', action: n.action }}
+        ></div>
     {:else if n.el === 'mount'}
         {@const act = n.use}
         {#if typeof act === 'function'}
@@ -428,24 +588,24 @@
             {/if}
         {/if}
     {:else if n.el === 'details'}
-        <details class={cls(n)} use:setopen={n.open} data-testid={n.testid ?? null}>
+        <details class={cls(n)} use:setopen={n.open} data-theme={n.theme || null} data-testid={n.testid ?? null} use:applyAttrs={n.attrs}>
             <summary onpointerdown={(e) => e.stopPropagation()}>{n.summary ?? ''}</summary>
             {@render kids(n)}
         </details>
     {:else if n.el === 'link'}
         <!-- `lit-card:` and `lit-page:` stay in the app: they focus a card or open a page -->
-        <a class={cls(n)} href={n.href} target="_blank" rel="noreferrer" title={n.title ?? null} onpointerdown={(e) => e.stopPropagation()}
+        <a class={cls(n)} href={n.href} target="_blank" rel="noreferrer" title={n.title ?? null} data-theme={n.theme || null} use:applyAttrs={n.attrs} onpointerdown={(e) => e.stopPropagation()}
             onclick={(e) => { if (String(n.href ?? '').startsWith('lit-')) { e.preventDefault(); followDest(n.href); } }}>{n.text ?? n.href}</a>
     {:else}
         <!-- an unknown node degrades to a container: page-authored trees
              keep their children instead of vanishing -->
-        <div class={cls(n)} title={n.title ?? null}>{@render kids(n)}{n.text ?? ''}</div>
+        <div class={cls(n)} title={n.title ?? null} data-theme={n.theme || null} use:applyAttrs={n.attrs}>{@render kids(n)}{n.text ?? ''}</div>
     {/if}
 {/snippet}
 
 <!-- `data-face-local`: a split face keeps per-viewer state outside the
      page (spec ui.face.local.split); the e2e suite reads it -->
-<div class="rt-root" data-face-local={tree?.local ? 'true' : null}>{@render node(tree)}</div>
+<div class={`rt-root ${scopeId}`} data-face-local={tree?.local ? 'true' : null}>{@render node(tree)}</div>
 
 <style>
     @import "./app/styles/cards-rendertree.css";
@@ -457,10 +617,6 @@
     @import "./app/styles/desks/workspaces.css";
     @import "./app/styles/desks/requests-tray.css";
     @import "./app/styles/desks/vidscram.css";
-    @import "./app/styles/desks/win98.css";
-    @import "./app/styles/desks/classic-mac.css";
-    @import "./app/styles/desks/audion.css";
-    @import "./app/styles/desks/state-space.css";
     @import "./app/styles/desks/tunnel.css";
     @import "./app/styles/desks/office-interop.css";
     @import "./app/styles/desks/shared-folders.css";
