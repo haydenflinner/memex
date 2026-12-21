@@ -7,14 +7,24 @@
 //! - `--markdown` — emit benchmark report as Markdown only
 //! - `--daemon HOST:PORT` — loopback `ExternalDaemonAdapter` / `memex-agentsd`
 //! - `--token TOKEN` — bearer token for daemon requests
+//! - `--capture-scene <derby|surf3d|voxelroyale|blender-live-game>` — render
+//!   headless native `wgpu 30` frames and write PNG + JSON telemetry
+//! - `--out DIR` — output directory for `--capture-scene` (default `scene3d-capture`)
+//! - `--width N` / `--height N` — capture resolution (default `1280x720`)
+//! - `--frames N` — number of frames to simulate & render (default `4`)
+//! - `--glb PATH` — optional `.glb` asset to hot-swap onto `hero-kart` (repeatable)
+//! - `--post PRESET` — optional post-pass override (`none|bloom|comic|halftone`)
+//! - `--save-all-frames` — save every rendered frame PNG in addition to the final frame
 
 use memex_gpui::bench::run_bench;
-use memex_gpui::ext_client::DEFAULT_DAEMON_ADDR;
 #[cfg(not(feature = "gpui"))]
 use memex_gpui::ext_client::ExternalDaemonClient;
+use memex_gpui::ext_client::DEFAULT_DAEMON_ADDR;
+use memex_gpui::scene3d::{run_headless_capture, CaptureConfig, ScenePreset};
 #[cfg(not(feature = "gpui"))]
 use memex_gpui::shell::FullAppState;
 use std::env;
+use std::path::PathBuf;
 
 struct CliArgs {
     bench: bool,
@@ -23,6 +33,14 @@ struct CliArgs {
     markdown_only: bool,
     daemon: String,
     token: Option<String>,
+    capture_scene: Option<String>,
+    out_dir: PathBuf,
+    width: u32,
+    height: u32,
+    frames: u32,
+    glb_paths: Vec<PathBuf>,
+    post_override: Option<String>,
+    save_all_frames: bool,
 }
 
 fn parse_args(args: &[String]) -> CliArgs {
@@ -33,6 +51,14 @@ fn parse_args(args: &[String]) -> CliArgs {
         markdown_only: false,
         daemon: DEFAULT_DAEMON_ADDR.to_owned(),
         token: None,
+        capture_scene: None,
+        out_dir: PathBuf::from("scene3d-capture"),
+        width: 1280,
+        height: 720,
+        frames: 4,
+        glb_paths: Vec::new(),
+        post_override: None,
+        save_all_frames: false,
     };
     let mut i = 1;
     while i < args.len() {
@@ -40,6 +66,7 @@ fn parse_args(args: &[String]) -> CliArgs {
             "--bench" => out.bench = true,
             "--json" => out.json_only = true,
             "--markdown" => out.markdown_only = true,
+            "--save-all-frames" => out.save_all_frames = true,
             "--samples" => {
                 if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
                     out.samples = v.max(16);
@@ -58,6 +85,48 @@ fn parse_args(args: &[String]) -> CliArgs {
                     i += 1;
                 }
             }
+            "--capture-scene" => {
+                if let Some(v) = args.get(i + 1) {
+                    out.capture_scene = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--out" => {
+                if let Some(v) = args.get(i + 1) {
+                    out.out_dir = PathBuf::from(v);
+                    i += 1;
+                }
+            }
+            "--width" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                    out.width = v.max(64);
+                    i += 1;
+                }
+            }
+            "--height" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                    out.height = v.max(64);
+                    i += 1;
+                }
+            }
+            "--frames" => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                    out.frames = v.max(1);
+                    i += 1;
+                }
+            }
+            "--glb" => {
+                if let Some(v) = args.get(i + 1) {
+                    out.glb_paths.push(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            "--post" => {
+                if let Some(v) = args.get(i + 1) {
+                    out.post_override = Some(v.clone());
+                    i += 1;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -68,6 +137,38 @@ fn parse_args(args: &[String]) -> CliArgs {
 fn main() {
     let raw: Vec<String> = env::args().collect();
     let cfg = parse_args(&raw);
+
+    if let Some(scene_name) = cfg.capture_scene {
+        let preset = match ScenePreset::parse(&scene_name) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("memex-gpui --capture-scene error: {e}");
+                std::process::exit(2);
+            }
+        };
+        let cap = CaptureConfig {
+            scene: preset,
+            out_dir: cfg.out_dir,
+            width: cfg.width,
+            height: cfg.height,
+            frames: cfg.frames,
+            glb_paths: cfg.glb_paths,
+            post_override: cfg.post_override,
+            save_all_frames: cfg.save_all_frames,
+        };
+        match run_headless_capture(&cap) {
+            Ok(report) => {
+                let json =
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned());
+                println!("{json}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("memex-gpui --capture-scene failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     if cfg.bench {
         let report = run_bench(cfg.samples);
@@ -114,8 +215,8 @@ fn main() {
 #[cfg(feature = "gpui")]
 mod gpui_shell {
     use gpui::{
-        App, AppContext, Bounds, Context, IntoElement, ParentElement, Render, Styled, Window,
-        WindowBounds, WindowOptions, div, px, rgb, size,
+        div, px, rgb, size, App, AppContext, Bounds, Context, IntoElement, ParentElement, Render,
+        Styled, Window, WindowBounds, WindowOptions,
     };
     use memex_gpui::ext_client::{DaemonPoller, DaemonUpdate};
     use memex_gpui::rendertree::render_tree_gpui;

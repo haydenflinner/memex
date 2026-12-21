@@ -11,6 +11,7 @@ pub mod ext_client;
 pub mod prose_tile;
 pub mod rendertree;
 pub mod rope_card;
+pub mod scene3d;
 pub mod shell;
 pub mod shokado_view;
 pub mod theme;

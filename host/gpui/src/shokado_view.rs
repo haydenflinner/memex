@@ -8,6 +8,10 @@
 //! - **All other targets / headless:** uses the identical triple-buffered
 //!   `shokado-ring` fence state machine with zero readback bytes.
 
+use crate::scene3d::{
+    decode_glb_bytes, decode_scene_frame, FrameTelemetry, GlbGenerationGuard, GlbSwapOutcome,
+    SceneCmd, SceneError, SceneGraph, WgpuSceneRenderer,
+};
 use shokado_ring::{DrawDesc, DrawSpan, Frame, Ring, RingError, RingLayout, Topology};
 
 /// Active zero-copy GPU backend selected for the current target.
@@ -53,9 +57,20 @@ pub struct SharedSurfaceSlot {
     pub handle_id: u64,
 }
 
-/// Triple-buffered zero-copy viewport controller.
+/// Commit receipt produced when a live `SceneCmd` frame is ingested through
+/// `shokado-ring` into [`ShokadoViewport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneRingCommit {
+    pub frame: Frame,
+    pub command_count: usize,
+    pub live_nodes: usize,
+}
+
+/// Triple-buffered zero-copy viewport controller backed by `shokado-ring`
+/// and optional native `wgpu 30` multi-pass Shokado 3D renderer.
 ///
-/// Hard invariant: `cpu_readback_bytes` is always `0`.
+/// Hard invariant: `cpu_readback_bytes` stays `0` on normal live presentation
+/// (readback occurs only on explicit [`ShokadoViewport::capture_offscreen_rgba8`]).
 pub struct ShokadoViewport {
     pub width: u32,
     pub height: u32,
@@ -66,6 +81,12 @@ pub struct ShokadoViewport {
     pub cpu_readback_bytes: u64,
     pub frames_presented: u64,
     pub stale_rejections: u64,
+    pub scene_frames_ingested: u64,
+    scene_graph: SceneGraph,
+    pending_scene_cmds: Vec<SceneCmd>,
+    glb_guard: GlbGenerationGuard,
+    renderer: Option<WgpuSceneRenderer>,
+    last_telemetry: Option<FrameTelemetry>,
 }
 
 impl ShokadoViewport {
@@ -94,6 +115,12 @@ impl ShokadoViewport {
             cpu_readback_bytes: 0,
             frames_presented: 0,
             stale_rejections: 0,
+            scene_frames_ingested: 0,
+            scene_graph: SceneGraph::new(),
+            pending_scene_cmds: Vec::new(),
+            glb_guard: GlbGenerationGuard::new(),
+            renderer: None,
+            last_telemetry: None,
         }
     }
 
@@ -103,6 +130,150 @@ impl ShokadoViewport {
 
     pub fn slots(&self) -> &[SharedSurfaceSlot] {
         &self.slots
+    }
+
+    pub fn scene_graph(&self) -> &SceneGraph {
+        &self.scene_graph
+    }
+
+    pub fn last_telemetry(&self) -> Option<&FrameTelemetry> {
+        self.last_telemetry.as_ref()
+    }
+
+    pub fn has_live_renderer(&self) -> bool {
+        self.renderer.is_some()
+    }
+
+    /// Honest status string describing the live GPU backend or disconnected state.
+    pub fn active_gpu_backend_label(&self) -> String {
+        if let Some(ref r) = self.renderer {
+            format!("wgpu 30 ({} / {})", r.backend_label(), r.adapter_name())
+        } else {
+            format!(
+                "{} (disconnected: no wgpu renderer attached)",
+                self.backend.label()
+            )
+        }
+    }
+
+    /// Attach a real `wgpu 30.0.1` multi-pass Shokado 3D renderer to this viewport.
+    ///
+    /// Fails loudly with [`SceneError::NoGpuAdapter`] or [`SceneError::ShaderCompile`]
+    /// if no compatible GPU adapter or Bento shader compilation succeeds.
+    // r[impl scene3d.native.ring-viewport]
+    pub fn attach_wgpu_renderer(&mut self) -> Result<(), SceneError> {
+        let mut renderer = WgpuSceneRenderer::new_headless(self.width, self.height)?;
+        if !self.pending_scene_cmds.is_empty() {
+            let queued = std::mem::take(&mut self.pending_scene_cmds);
+            renderer.apply_cmds(&queued)?;
+        }
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    /// Decode a `SceneCmd` frame (`SC3D` envelope or JSON), publish it into the
+    /// triple-buffered `shokado-ring` fence state machine, and apply it to the
+    /// retained scene graph and live `wgpu` renderer (if attached).
+    // r[impl scene3d.native.ring-viewport]
+    pub fn ingest_scene_frame(
+        &mut self,
+        encoded_frame: &[u8],
+    ) -> Result<SceneRingCommit, SceneError> {
+        let cmds = decode_scene_frame(encoded_frame)?;
+        let byte_len = (encoded_frame.len() as u64).max(4);
+        let padded_len = (byte_len + 3) & !3;
+        let record_count = (padded_len / 4).max(1);
+
+        let lease = self.ring.begin_write(padded_len)?;
+        let desc = DrawDesc {
+            topology: Topology::Points,
+            indexed: false,
+            vertex_count: record_count,
+            spans: vec![DrawSpan::new("surface", 0, padded_len)],
+            indices: Vec::new(),
+            first: 0,
+            count: record_count,
+        };
+        if let Err(err) = self.ring.publish(lease.slot, &desc) {
+            if matches!(err, RingError::StaleGeneration { .. }) {
+                self.stale_rejections += 1;
+            }
+            return Err(err.into());
+        }
+        let fence = self.next_fence;
+        self.next_fence += 1;
+        let frame = self.ring.pin(fence)?;
+
+        self.scene_graph.apply_cmds(&cmds)?;
+        if let Some(ref mut renderer) = self.renderer {
+            renderer.apply_cmds(&cmds)?;
+        } else {
+            if cmds.iter().any(|c| matches!(c, SceneCmd::Reset)) {
+                self.pending_scene_cmds.clear();
+            }
+            self.pending_scene_cmds.extend(cmds.iter().cloned());
+        }
+
+        self.frames_presented += 1;
+        self.scene_frames_ingested += 1;
+        Ok(SceneRingCommit {
+            frame,
+            command_count: cmds.len(),
+            live_nodes: self.scene_graph.alive_node_count(),
+        })
+    }
+
+    /// Hot-swap a binary glTF 2.0 `.glb` asset onto `id` with monotonic
+    /// generation guard, `shokado-ring` layout bump, and GPU buffer disposal.
+    // r[impl scene3d.native.ring-viewport]
+    pub fn hot_swap_glb(
+        &mut self,
+        id: &str,
+        glb_bytes: &[u8],
+        generation: u64,
+    ) -> Result<GlbSwapOutcome, SceneError> {
+        if let Some(ref mut renderer) = self.renderer {
+            let outcome = renderer.hot_swap_glb(id, glb_bytes, generation)?;
+            let _ = self.begin_shader_hotswap(&format!("glb:{id}:g{}", outcome.generation));
+            return Ok(outcome);
+        }
+        // Offline / pre-attach path still validates GLB bytes & monotonic generations strictly.
+        let decoded = decode_glb_bytes(glb_bytes)?;
+        let (next_gen, disposed_buffers) =
+            self.glb_guard
+                .accept_swap(id, generation, decoded.parts.len())?;
+        let _ = self.begin_shader_hotswap(&format!("glb:{id}:g{next_gen}"));
+        Ok(GlbSwapOutcome {
+            id: id.to_owned(),
+            generation: next_gen,
+            part_count: decoded.parts.len(),
+            wheel_part_count: decoded.wheel_part_count,
+            disposed_buffers,
+        })
+    }
+
+    /// Render the current scene state on the attached `wgpu 30` backend with
+    /// zero CPU readback. Returns [`SceneError::RendererNotAttached`] honestly
+    /// if no GPU renderer is attached (never fakes a placeholder frame).
+    // r[impl scene3d.native.ring-viewport]
+    pub fn render_live_frame(&mut self) -> Result<FrameTelemetry, SceneError> {
+        let Some(ref mut renderer) = self.renderer else {
+            return Err(SceneError::RendererNotAttached);
+        };
+        let telemetry = renderer.render_frame()?;
+        self.last_telemetry = Some(telemetry.clone());
+        Ok(telemetry)
+    }
+
+    /// Explicitly render and read back tightly packed RGBA8 pixels for headless
+    /// capture verification.
+    pub fn capture_offscreen_rgba8(&mut self) -> Result<(Vec<u8>, FrameTelemetry), SceneError> {
+        let Some(ref mut renderer) = self.renderer else {
+            return Err(SceneError::RendererNotAttached);
+        };
+        let (rgba, telemetry) = renderer.render_to_rgba8()?;
+        self.last_telemetry = Some(telemetry.clone());
+        Ok((rgba, telemetry))
     }
 
     /// Acquire a free slot, publish a zero-copy GPU draw descriptor, and pin
@@ -146,13 +317,17 @@ impl ShokadoViewport {
             .begin_hotswap(RingLayout::new(name, 4, &["surface"]))
     }
 
-    /// Resize descriptor metadata cleanly across all three ring slots.
+    /// Resize descriptor metadata cleanly across all three ring slots and any
+    /// attached `wgpu` offscreen targets.
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width.max(1);
         self.height = height.max(1);
         for slot in &mut self.slots {
             slot.width = self.width;
             slot.height = self.height;
+        }
+        if let Some(ref mut renderer) = self.renderer {
+            renderer.resize(self.width, self.height);
         }
     }
 }
@@ -216,8 +391,8 @@ pub mod macos_iosurface {
     use core_foundation::number::CFNumber;
     use core_foundation::string::CFString;
     use io_surface::{
-        IOSurface, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow, kIOSurfaceHeight,
-        kIOSurfaceWidth,
+        kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow, kIOSurfaceHeight, kIOSurfaceWidth,
+        IOSurface,
     };
 
     /// Allocate a BGRA `IOSurface` suitable for Metal rendering and CoreVideo
@@ -255,7 +430,7 @@ pub mod macos_metal_surface {
     //! Real Apple Silicon Metal + `IOSurface` + `CVPixelBuffer` zero-copy
     //! triple-buffered surface ring backed by `csrc/macos_metal_surface.m`.
 
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{c_char, c_void, CStr};
 
     unsafe extern "C" {
         fn mac_metal_surface_ring_new(
@@ -388,15 +563,15 @@ pub mod windows_dx12 {
     use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-        D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice, ID3D12Device,
-        ID3D12Resource,
+        D3D12CreateDevice, ID3D12Device, ID3D12Resource, D3D12_HEAP_FLAG_SHARED,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory4,
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4, DXGI_ADAPTER_FLAG_SOFTWARE,
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,5 +767,49 @@ mod tests {
             .expect("DX12 shared surface probe must succeed on Windows");
         assert!(probe.shared_nt_handle_nonzero);
         assert!(!probe.adapter_name.is_empty());
+    }
+
+    // r[verify scene3d.native.ring-viewport]
+    #[test]
+    fn viewport_ingests_scene_ring_frames_hotswaps_glb_and_reports_detached_honestly() {
+        use crate::scene3d::cmd::encode_scene_frame;
+        use crate::scene3d::glb::build_synthetic_glb;
+        use crate::scene3d::scenes::{build_scene_frame, ScenePreset};
+
+        let mut vp = ShokadoViewport::new(1280, 720);
+        // Rendering without an attached GPU renderer must fail honestly (no fake frame).
+        assert!(matches!(
+            vp.render_live_frame(),
+            Err(SceneError::RendererNotAttached)
+        ));
+        assert!(vp.active_gpu_backend_label().contains("disconnected"));
+
+        // Ingest two real derby frames over shokado-ring.
+        for fi in 0..2u32 {
+            let cmds = build_scene_frame(ScenePreset::Derby, fi, false, None);
+            let encoded = encode_scene_frame(&cmds).expect("encode derby frame");
+            let commit = vp.ingest_scene_frame(&encoded).expect("ingest into ring");
+            assert!(commit.command_count > 0);
+            assert!(commit.live_nodes > 0);
+            vp.complete_fence(commit.frame.fence)
+                .expect("complete fence");
+        }
+        assert_eq!(vp.scene_frames_ingested, 2);
+        assert_eq!(vp.cpu_readback_bytes, 0);
+
+        // Hot-swap synthetic GLB with monotonic generation guard.
+        let minimal_glb = build_synthetic_glb(r#"{"asset":{"version":"2.0"}}"#, &[]);
+        let o1 = vp
+            .hot_swap_glb("hero-kart", &minimal_glb, 1)
+            .expect("glb gen 1");
+        assert_eq!(o1.generation, 1);
+        assert!(matches!(
+            vp.hot_swap_glb("hero-kart", &minimal_glb, 1),
+            Err(SceneError::StaleGlbGeneration { .. })
+        ));
+        let o2 = vp
+            .hot_swap_glb("hero-kart", &minimal_glb, 2)
+            .expect("glb gen 2");
+        assert_eq!(o2.generation, 2);
     }
 }
