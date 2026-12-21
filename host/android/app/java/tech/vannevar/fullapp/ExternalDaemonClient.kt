@@ -485,16 +485,27 @@ class ExternalDaemonClient(
     baseUrl: String,
     private val tokenProvider: () -> String?,
     private val onEvent: (DaemonStreamEvent) -> Unit = {},
+    private val p2pTransport: IrohP2pDaemonTransport? = null,
 ) {
     private val normalizedBaseUrl = baseUrl.trim().trimEnd('/')
-    private val _connectionStatus = MutableStateFlow(ConnectionStatus.DISCONNECTED)
+    private val _connectionStatus = MutableStateFlow(
+        if (p2pTransport?.activeSession() != null) ConnectionStatus.CONNECTED_IROH else ConnectionStatus.DISCONNECTED,
+    )
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
 
     @Volatile
     private var lastSeq: Long = 0L
     private var streamJob: Job? = null
 
-    fun isConfigured(): Boolean = ExternalDaemonContract.isAllowedEndpointUrl(normalizedBaseUrl)
+    fun transportMode(): TransportMode =
+        if (p2pTransport != null) TransportMode.IROH_P2P else TransportMode.HTTP
+
+    fun isConfigured(): Boolean =
+        if (p2pTransport != null) {
+            p2pTransport.activeSession() != null
+        } else {
+            ExternalDaemonContract.isAllowedEndpointUrl(normalizedBaseUrl)
+        }
 
     suspend fun fetchHealth(): Result<DaemonHealthDto> = getJson("/v1/ext/health").mapCatching {
         DaemonJsonCodec.parseHealth(it)
@@ -547,6 +558,42 @@ class ExternalDaemonClient(
 
     fun startEventStream(scope: CoroutineScope, initialAfterSeq: Long = 0L) {
         stopEventStream()
+        val p2p = p2pTransport
+        if (p2p != null) {
+            lastSeq = initialAfterSeq
+            streamJob = scope.launch(Dispatchers.IO) {
+                var attempt = 0
+                while (isActive) {
+                    if (p2p.activeSession() == null) {
+                        _connectionStatus.value = ConnectionStatus.RECONNECTING
+                        val recon = p2p.reconnectPersisted()
+                        if (recon is P2pTransportResult.Err) {
+                            attempt += 1
+                            _connectionStatus.value = ConnectionStatus.DISCONNECTED
+                            delay(ExternalDaemonContract.reconnectBackoffMs(attempt))
+                            continue
+                        }
+                    }
+                    when (val polled = p2p.pollSse(lastSeq)) {
+                        is P2pTransportResult.Ok -> {
+                            attempt = 0
+                            _connectionStatus.value = ConnectionStatus.CONNECTED_IROH
+                            polled.data.forEach { ev ->
+                                if (ev.seq > lastSeq) lastSeq = ev.seq
+                                onEvent(ev)
+                            }
+                            delay(1_000L)
+                        }
+                        is P2pTransportResult.Err -> {
+                            attempt += 1
+                            _connectionStatus.value = ConnectionStatus.DISCONNECTED
+                            delay(ExternalDaemonContract.reconnectBackoffMs(attempt))
+                        }
+                    }
+                }
+            }
+            return
+        }
         if (!isConfigured()) {
             _connectionStatus.value = ConnectionStatus.DISCONNECTED
             return
@@ -617,6 +664,24 @@ class ExternalDaemonClient(
     }
 
     private suspend fun getJson(path: String): Result<String> = withContext(Dispatchers.IO) {
+        val p2p = p2pTransport
+        if (p2p != null) {
+            return@withContext when (val res = p2p.request("GET", path)) {
+                is P2pTransportResult.Ok -> {
+                    if (res.data.statusCode !in 200..299) {
+                        _connectionStatus.value = ConnectionStatus.DISCONNECTED
+                        Result.failure(IllegalStateException("P2P HTTP ${res.data.statusCode}: ${res.data.body}"))
+                    } else {
+                        _connectionStatus.value = ConnectionStatus.CONNECTED_IROH
+                        Result.success(res.data.body)
+                    }
+                }
+                is P2pTransportResult.Err -> {
+                    _connectionStatus.value = ConnectionStatus.DISCONNECTED
+                    Result.failure(IllegalStateException("${res.code}: ${res.message}"))
+                }
+            }
+        }
         if (!isConfigured()) {
             return@withContext Result.failure(IllegalStateException("Adapter endpoint not configured."))
         }
@@ -648,6 +713,21 @@ class ExternalDaemonClient(
 
     private suspend fun postRaw(path: String, jsonBody: String): Result<Pair<Int, String>> =
         withContext(Dispatchers.IO) {
+            val p2p = p2pTransport
+            if (p2p != null) {
+                return@withContext when (val res = p2p.request("POST", path, jsonBody)) {
+                    is P2pTransportResult.Ok -> {
+                        if (res.data.statusCode in 200..299) {
+                            _connectionStatus.value = ConnectionStatus.CONNECTED_IROH
+                        }
+                        Result.success(res.data.statusCode to res.data.body)
+                    }
+                    is P2pTransportResult.Err -> {
+                        _connectionStatus.value = ConnectionStatus.DISCONNECTED
+                        Result.failure(IllegalStateException("${res.code}: ${res.message}"))
+                    }
+                }
+            }
             if (!isConfigured()) {
                 return@withContext Result.failure(IllegalStateException("Adapter endpoint not configured."))
             }

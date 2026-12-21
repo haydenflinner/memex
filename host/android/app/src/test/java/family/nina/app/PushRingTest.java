@@ -32,4 +32,28 @@ public class PushRingTest {
         assertFalse("ntfy removed, the embedded one took over", RingPushService.haveEndpoint("k", "k", "https://e/1", ntfy, own));
         assertFalse("no distributor", RingPushService.haveEndpoint("k", "k", "https://e/1", ntfy, null));
     }
+
+    // r[verify android.iroh.needs-you-push]
+    @Test public void needsYouPushFiresOnlyOnHighSignalEvents() {
+        long now = 1_800_000_000_000L;
+        byte[] ask = ("{\"kind\":\"needs_you\",\"at\":" + (now - 1000) + ",\"payload\":{\"item_id\":7,\"title\":\"Approve\"}}")
+            .getBytes(StandardCharsets.UTF_8);
+        byte[] highEsc = ("{\"kind\":\"escalation\",\"at\":" + now + ",\"payload\":{\"title\":\"[HIGH] Stuck\"}}")
+            .getBytes(StandardCharsets.UTF_8);
+        byte[] lowEsc = ("{\"kind\":\"escalation\",\"at\":" + now + ",\"payload\":{\"severity\":\"low\",\"title\":\"Retry\"}}")
+            .getBytes(StandardCharsets.UTF_8);
+        byte[] direct = ("{\"kind\":\"direct_reply\",\"at\":" + now + ",\"payload\":{\"title\":\"Bot\",\"body\":\"Done\"}}")
+            .getBytes(StandardCharsets.UTF_8);
+        byte[] chatter = ("{\"kind\":\"text_delta\",\"at\":" + now + ",\"payload\":{\"text\":\"token\"}}")
+            .getBytes(StandardCharsets.UTF_8);
+        byte[] stale = ("{\"kind\":\"needs_you\",\"at\":" + (now - PushRing.NEEDS_YOU_FRESH_MS - 1) + ",\"payload\":{\"title\":\"Old\"}}")
+            .getBytes(StandardCharsets.UTF_8);
+
+        assertNotNull(PushRing.needsYouPayload(ask, now));
+        assertNotNull(PushRing.needsYouPayload(highEsc, now));
+        assertNotNull(PushRing.needsYouPayload(direct, now));
+        assertNull("low escalation muted", PushRing.needsYouPayload(lowEsc, now));
+        assertNull("background chatter muted", PushRing.needsYouPayload(chatter, now));
+        assertNull("stale needs-you dropped", PushRing.needsYouPayload(stale, now));
+    }
 }

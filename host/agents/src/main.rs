@@ -11,7 +11,8 @@ use memex_agents::accounts::AccountStore;
 use memex_agents::auth::GateConfig;
 use memex_agents::http::serve_http;
 use memex_agents::ipc::{serve_unix, DaemonState};
-use memex_agents::protocol::AGENTS_PROTOCOL;
+use memex_agents::pairing::{PairingManager, DEFAULT_PAIR_TTL_MS, PAIR_PROTOCOL};
+use memex_agents::protocol::{now_ms, AGENTS_PROTOCOL};
 
 struct CliArgs {
     socket: PathBuf,
@@ -20,6 +21,10 @@ struct CliArgs {
     http_token: Option<String>,
     live_drivers: bool,
     health: bool,
+    pair_qr: bool,
+    peer_ticket: Option<String>,
+    relay_url: Option<String>,
+    pair_ttl_secs: Option<u64>,
 }
 
 fn default_socket_path() -> PathBuf {
@@ -39,6 +44,10 @@ fn parse_args() -> Result<CliArgs, String> {
         .filter(|s| !s.trim().is_empty());
     let mut live_drivers = true;
     let mut health = false;
+    let mut pair_qr = false;
+    let mut peer_ticket: Option<String> = None;
+    let mut relay_url: Option<String> = None;
+    let mut pair_ttl_secs: Option<u64> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -78,9 +87,33 @@ fn parse_args() -> Result<CliArgs, String> {
             "--health" => {
                 health = true;
             }
+            "--pair-qr" => {
+                pair_qr = true;
+            }
+            "--peer-ticket" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--peer-ticket requires an iroh ticket".to_owned())?;
+                peer_ticket = Some(val);
+            }
+            "--relay-url" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--relay-url requires a URL".to_owned())?;
+                relay_url = Some(val);
+            }
+            "--pair-ttl-secs" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--pair-ttl-secs requires seconds".to_owned())?;
+                let secs = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --pair-ttl-secs '{val}': {e}"))?;
+                pair_ttl_secs = Some(secs);
+            }
             "--help" | "-h" => {
                 println!(
-                    "memex-agentsd --socket PATH --state-dir PATH [--http 127.0.0.1:PORT] [--http-token TOKEN] [--no-live-drivers] [--health]"
+                    "memex-agentsd --socket PATH --state-dir PATH [--http 127.0.0.1:PORT] [--http-token TOKEN] [--no-live-drivers] [--health] [--pair-qr [--peer-ticket TICKET] [--relay-url URL] [--pair-ttl-secs SECS]]"
                 );
                 std::process::exit(0);
             }
@@ -94,6 +127,10 @@ fn parse_args() -> Result<CliArgs, String> {
         http_token,
         live_drivers,
         health,
+        pair_qr,
+        peer_ticket,
+        relay_url,
+        pair_ttl_secs,
     })
 }
 
@@ -140,6 +177,44 @@ async fn main() {
         });
         println!("{status}");
         return;
+    }
+
+    if cfg.pair_qr {
+        let host_id = std::env::var("MEMEX_HOST_ID").unwrap_or_else(|_| "local-host".into());
+        let mgr = PairingManager::ephemeral();
+        let ttl_ms = cfg
+            .pair_ttl_secs
+            .map(|s| s.saturating_mul(1_000))
+            .unwrap_or(DEFAULT_PAIR_TTL_MS);
+        match mgr.mint(
+            &host_id,
+            cfg.peer_ticket.as_deref(),
+            cfg.relay_url.as_deref(),
+            Some(ttl_ms),
+            now_ms(),
+        ) {
+            Ok(minted) => {
+                let out = serde_json::json!({
+                    "ok": true,
+                    "protocol": PAIR_PROTOCOL,
+                    "uri": minted.uri,
+                    "share_url": minted.share_url,
+                    "ticket_id": minted.payload.ticket_id,
+                    "host_id": minted.payload.host_id,
+                    "device_id": minted.payload.device_id,
+                    "peer_ticket": minted.payload.peer_ticket,
+                    "relay_url": minted.payload.relay_url,
+                    "expires_at_ms": minted.payload.expires_at_ms,
+                    "secret_commitment": minted.secret_commitment,
+                });
+                println!("{out}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("memex-agentsd: failed to mint QR pairing ticket: {e}");
+                std::process::exit(2);
+            }
+        }
     }
 
     let accounts = match AccountStore::open(cfg.state_dir.clone()) {

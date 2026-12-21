@@ -3,6 +3,7 @@ package tech.vannevar.fullapp
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -79,15 +80,19 @@ class FullAppActivity : ComponentActivity() {
     private val connectionState = mutableStateOf(ConnectionStatus.DISCONNECTED)
     private val adapterUrlState = mutableStateOf("")
     private val adapterErrorState = mutableStateOf("")
+    private val pairedHostLabelState = mutableStateOf("")
+    private val qrScannerNoteState = mutableStateOf("")
     private val sessionController = RenderTreeSessionController(
         backend = NativeRenderTreeBackend,
         viewerId = "android-phone",
     )
 
     private lateinit var voiceController: VoiceCaptureController
+    private lateinit var irohTransport: IrohP2pDaemonTransport
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var daemonClient: ExternalDaemonClient? = null
     private var activeEndpoint: String = ""
+    private var isActivityForeground: Boolean = false
     private var frameBench: FrameMetricsLatencyBench? = null
     private var benchReported: Boolean = false
 
@@ -95,6 +100,19 @@ class FullAppActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         voiceController.onMicPermissionResult(granted)
+    }
+
+    private val qrScanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val scanned = result.data?.getStringExtra("SCAN_RESULT")
+            ?: result.data?.dataString
+            ?: ""
+        if (scanned.isNotBlank()) {
+            pairWithQrTicket(scanned)
+        } else {
+            qrScannerNoteState.value = "Scan canceled; paste a memex-pair://v1# ticket below."
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -116,6 +134,11 @@ class FullAppActivity : ComponentActivity() {
                     }
                 }
             },
+        )
+
+        irohTransport = IrohP2pDaemonTransport(
+            vault = AndroidKeyStorePairingVault(this),
+            backend = NativeIrohP2pBackend,
         )
 
         voiceController = VoiceCaptureController(
@@ -150,8 +173,13 @@ class FullAppActivity : ComponentActivity() {
                         voice = voiceState.value,
                         connectionStatus = connectionState.value,
                         configuredUrl = adapterUrlState.value,
+                        pairedHostLabel = pairedHostLabelState.value,
                         adapterError = adapterErrorState.value,
+                        qrScannerNote = qrScannerNoteState.value,
                         onConfigureAdapter = ::configureAdapterEndpoint,
+                        onPairQrTicket = ::pairWithQrTicket,
+                        onRequestQrScan = ::launchQrCameraScanner,
+                        onUnpairIroh = ::unpairIrohPeer,
                         onEvent = ::dispatchFaceEvent,
                         onHostEdgeAction = ::handleHostEdgeAction,
                         onLinkClick = ::handleLinkClick,
@@ -164,6 +192,16 @@ class FullAppActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityForeground = true
+    }
+
+    override fun onPause() {
+        isActivityForeground = false
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -174,6 +212,9 @@ class FullAppActivity : ComponentActivity() {
         flushBenchIfNeeded()
         frameBench?.detach()
         daemonClient?.stopEventStream()
+        if (::irohTransport.isInitialized) {
+            irohTransport.disconnect(clearSavedPairing = false)
+        }
         sessionController.close()
         activityScope.cancel()
         voiceController.release()
@@ -181,6 +222,15 @@ class FullAppActivity : ComponentActivity() {
     }
 
     private fun applyIntent(intent: Intent?) {
+        val rawData = intent?.dataString?.trim().orEmpty()
+        val pairExtra = intent?.getStringExtra("pair_ticket")?.trim().orEmpty()
+        val incomingPair = when {
+            pairExtra.isNotEmpty() -> pairExtra
+            PairingTicketCodec.isPairingUri(rawData) -> rawData
+            intent?.data?.host.equals("pair", ignoreCase = true) ->
+                intent?.data?.getQueryParameter("ticket")?.trim().orEmpty()
+            else -> ""
+        }
         val nextRoute = resolveRoute(intent)
         val benchWebView = intent?.getBooleanExtra("bench_webview", false) == true
         webViewBenchMode.value = benchWebView
@@ -188,6 +238,9 @@ class FullAppActivity : ComponentActivity() {
             openRoute(nextRoute)
         }
         attachDaemonAndBench(intent, benchWebView)
+        if (incomingPair.isNotEmpty()) {
+            pairWithQrTicket(incomingPair)
+        }
     }
 
     private fun openRoute(route: FullAppPageRoute) {
@@ -323,7 +376,93 @@ class FullAppActivity : ComponentActivity() {
         val client = ExternalDaemonClient(
             baseUrl = endpoint,
             tokenProvider = { tokenStore.loadToken() },
-            onEvent = { syncDaemonConnectionToFace() },
+            onEvent = { ev ->
+                NeedsYouNotificationManager.maybeNotifyFromStreamEvent(
+                    context = this,
+                    event = ev,
+                    isAppInForeground = isActivityForeground,
+                )
+                syncDaemonConnectionToFace()
+            },
+        )
+        daemonClient = client
+        activityScope.launch {
+            client.connectionStatus.collectLatest { status ->
+                connectionState.value = status
+                syncDaemonConnectionToFace()
+            }
+        }
+        client.startEventStream(activityScope)
+        syncDaemonConnectionToFace()
+    }
+
+    // r[impl android.iroh.qr-pairing]
+    private fun pairWithQrTicket(rawTicket: String) {
+        val trimmed = rawTicket.trim()
+        if (trimmed.isEmpty()) {
+            adapterErrorState.value = "Paste or scan a memex-pair://v1# QR ticket."
+            return
+        }
+        adapterErrorState.value = ""
+        qrScannerNoteState.value = ""
+        activityScope.launch {
+            connectionState.value = ConnectionStatus.RECONNECTING
+            val outcome = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                irohTransport.pairAndConnect(trimmed)
+            }
+            when (outcome) {
+                is P2pTransportResult.Ok -> {
+                    pairedHostLabelState.value = outcome.data.hostId
+                    attachIrohDaemonClient()
+                }
+                is P2pTransportResult.Err -> {
+                    connectionState.value = ConnectionStatus.DISCONNECTED
+                    adapterErrorState.value = "Pairing rejected (${outcome.code}): ${outcome.message}"
+                    syncDaemonConnectionToFace()
+                }
+            }
+        }
+    }
+
+    private fun launchQrCameraScanner() {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            qrScannerNoteState.value = "No camera on this device; paste a memex-pair://v1# ticket below."
+            return
+        }
+        val scanIntent = Intent("com.google.zxing.client.android.SCAN")
+            .putExtra("SCAN_MODE", "QR_CODE_MODE")
+        if (scanIntent.resolveActivity(packageManager) != null) {
+            qrScanLauncher.launch(scanIntent)
+        } else {
+            qrScannerNoteState.value = "Camera scanner app unavailable; paste a memex-pair://v1# ticket below."
+        }
+    }
+
+    private fun unpairIrohPeer() {
+        daemonClient?.stopEventStream()
+        daemonClient = null
+        irohTransport.disconnect(clearSavedPairing = true)
+        pairedHostLabelState.value = ""
+        adapterErrorState.value = ""
+        connectionState.value = ConnectionStatus.DISCONNECTED
+        syncDaemonConnectionToFace()
+    }
+
+    private fun attachIrohDaemonClient() {
+        daemonClient?.stopEventStream()
+        activeEndpoint = ""
+        val client = ExternalDaemonClient(
+            baseUrl = "",
+            tokenProvider = { null },
+            onEvent = { ev ->
+                NeedsYouNotificationManager.maybeNotifyFromStreamEvent(
+                    context = this,
+                    event = ev,
+                    isAppInForeground = isActivityForeground,
+                )
+                syncDaemonConnectionToFace()
+            },
+            p2pTransport = irohTransport,
         )
         daemonClient = client
         activityScope.launch {
@@ -341,7 +480,23 @@ class FullAppActivity : ComponentActivity() {
         val intentEndpoint = intent?.getStringExtra("adapter_url")?.trim().orEmpty()
         val savedEndpoint = prefs.getString("adapter_url", "")?.trim().orEmpty()
         val endpoint = intentEndpoint.ifEmpty { savedEndpoint }
-        if (endpoint.isNotEmpty() && ExternalDaemonContract.isAllowedEndpointUrl(endpoint)) {
+        val savedPairing = AndroidKeyStorePairingVault(this).loadPairing()
+        if (savedPairing != null && intentEndpoint.isEmpty()) {
+            pairedHostLabelState.value = savedPairing.hostId
+            activityScope.launch {
+                val res = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    irohTransport.reconnectPersisted()
+                }
+                when (res) {
+                    is P2pTransportResult.Ok -> attachIrohDaemonClient()
+                    is P2pTransportResult.Err -> {
+                        connectionState.value = ConnectionStatus.DISCONNECTED
+                        adapterErrorState.value = "iroh peer offline (${res.code}): ${res.message}"
+                        syncDaemonConnectionToFace()
+                    }
+                }
+            }
+        } else if (endpoint.isNotEmpty() && ExternalDaemonContract.isAllowedEndpointUrl(endpoint)) {
             if (intentEndpoint.isNotEmpty()) {
                 prefs.edit().putString("adapter_url", intentEndpoint).apply()
             }
@@ -426,8 +581,13 @@ private fun RenderTreeShellHost(
     voice: VoiceComposerState,
     connectionStatus: ConnectionStatus,
     configuredUrl: String,
+    pairedHostLabel: String,
     adapterError: String,
+    qrScannerNote: String,
     onConfigureAdapter: (url: String, token: String) -> Unit,
+    onPairQrTicket: (rawTicket: String) -> Unit,
+    onRequestQrScan: () -> Unit,
+    onUnpairIroh: () -> Unit,
     onEvent: (RtUiEvent) -> Unit,
     onHostEdgeAction: (String) -> Boolean,
     onLinkClick: (String) -> Unit,
@@ -438,6 +598,7 @@ private fun RenderTreeShellHost(
     var showAdapterConfig by remember { mutableStateOf(false) }
     var draftUrl by remember(configuredUrl) { mutableStateOf(configuredUrl) }
     var draftToken by remember { mutableStateOf("") }
+    var draftQrTicket by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -465,17 +626,26 @@ private fun RenderTreeShellHost(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (configuredUrl.isBlank()) {
-                            "DISCONNECTED · No adapter URL configured"
-                        } else {
-                            "${connectionStatus.badgeLabel} · $configuredUrl"
+                        text = when {
+                            connectionStatus == ConnectionStatus.CONNECTED_IROH ->
+                                "${connectionStatus.badgeLabel} · ${pairedHostLabel.ifBlank { "peer" }}"
+                            pairedHostLabel.isNotBlank() ->
+                                "${connectionStatus.badgeLabel} · iroh ($pairedHostLabel)"
+                            configuredUrl.isBlank() ->
+                                "DISCONNECTED · Pair via QR or set adapter URL"
+                            else ->
+                                "${connectionStatus.badgeLabel} · $configuredUrl"
                         },
-                        color = FullAppColors.NeedsYou,
+                        color = if (connectionStatus == ConnectionStatus.CONNECTED_IROH) {
+                            FullAppColors.Accent
+                        } else {
+                            FullAppColors.NeedsYou
+                        },
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        text = if (showAdapterConfig) "Close" else "Connect",
+                        text = if (showAdapterConfig) "Close" else if (connectionStatus == ConnectionStatus.CONNECTED_IROH) "Pairing" else "Connect",
                         color = FullAppColors.Accent,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -483,6 +653,69 @@ private fun RenderTreeShellHost(
                     )
                 }
                 if (showAdapterConfig) {
+                    BasicTextField(
+                        value = draftQrTicket,
+                        onValueChange = { draftQrTicket = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = FullAppColors.TextPrimary, fontSize = 13.sp),
+                        cursorBrush = SolidColor(FullAppColors.Accent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(FullAppColors.Background)
+                            .border(FullAppSpacing.Hairline, FullAppColors.Border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        decorationBox = { inner ->
+                            if (draftQrTicket.isEmpty()) {
+                                Text(
+                                    text = "QR Pairing Ticket (memex-pair://v1#... or #t=pair...)",
+                                    color = FullAppColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            inner()
+                        },
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Scan QR",
+                            color = FullAppColors.Accent,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable(onClick = onRequestQrScan),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (pairedHostLabel.isNotBlank()) {
+                                Text(
+                                    text = "Unpair",
+                                    color = FullAppColors.Offline,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable {
+                                        onUnpairIroh()
+                                        draftQrTicket = ""
+                                    },
+                                )
+                            }
+                            Text(
+                                text = "Pair via iroh",
+                                color = FullAppColors.Accent,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable {
+                                    onPairQrTicket(draftQrTicket)
+                                    draftQrTicket = ""
+                                },
+                            )
+                        }
+                    }
+                    if (qrScannerNote.isNotBlank()) {
+                        Text(text = qrScannerNote, color = FullAppColors.TextSecondary, fontSize = 11.5.sp)
+                    }
                     BasicTextField(
                         value = draftUrl,
                         onValueChange = { draftUrl = it },

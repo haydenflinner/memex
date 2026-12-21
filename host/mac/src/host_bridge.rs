@@ -5,6 +5,7 @@
 //! Cargo dependencies beyond `serde_json` already in `host/mac/Cargo.toml`.
 
 use crate::agents_sock::AgentsSupervisor;
+use crate::notify::MacNeedsYouNotifier;
 use crate::quick_panel::{
     check_surface_keycard, clamp_bounds_to_screen, clipboard_read, clipboard_write,
     dictation_focus_status, format_daily_append_line, frontmost_url, notify_send_with_options,
@@ -367,6 +368,13 @@ pub fn mac_capabilities() -> Vec<CapDesc> {
             available: cfg!(target_os = "macos"),
         },
         CapDesc {
+            name: "notify.needs_you",
+            scope: "notify",
+            params_schema: r#"{"event":"object","dry_run":"bool?"}"#,
+            description: "Filter and deliver high-signal Needs-You asks, [HIGH] escalations, and direct replies (background chatter muted).",
+            available: true,
+        },
+        CapDesc {
             name: "fs.project",
             scope: "fs",
             params_schema: r#"{"op":"str"}"#,
@@ -544,6 +552,7 @@ fn persist_daily_line(storage_dir: &Path, page: &str, formatted_line: &str) -> i
 pub struct HostBridge {
     state: Mutex<HostState>,
     agents: Arc<AgentsSupervisor>,
+    notifier: Mutex<MacNeedsYouNotifier>,
     storage_dir: PathBuf,
 }
 
@@ -581,6 +590,7 @@ impl HostBridge {
         Self {
             state: Mutex::new(state),
             agents,
+            notifier: Mutex::new(MacNeedsYouNotifier::new()),
             storage_dir,
         }
     }
@@ -1102,6 +1112,12 @@ impl HostBridge {
                 let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
                 notify_send_with_options(title, body, dry_run)
             }
+            "notify.needs_you" => {
+                let event = req.get("event").unwrap_or(req);
+                let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                let mut notifier = self.notifier.lock().expect("notifier lock");
+                notifier.dispatch(event, dry_run)
+            }
             "dictation.focus" => {
                 let role = req
                     .get("role")
@@ -1239,6 +1255,7 @@ impl HostBridge {
                     | "ocr.recognize"
                     | "screenshot.region"
                     | "notify.send"
+                    | "notify.needs_you"
                     | "dictation.focus"
                     | "surface.screenshot_region"
                     | "surface.ocr_image"

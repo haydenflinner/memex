@@ -85,10 +85,18 @@ public final class RingPushService extends PushService {
 
     @Override public void onMessage(PushMessage message, String instance) {
         if (!message.getDecrypted()) return;
-        String number = PushRing.freshRing(message.getContent(), System.currentTimeMillis());
-        if (number == null || MainActivity.inFront()) return;
+        long now = System.currentTimeMillis();
+        String number = PushRing.freshRing(message.getContent(), now);
+        if (number != null) {
+            if (MainActivity.inFront()) return;
+            if (!MainActivity.deviceGrant(this).allowsNetwork()) return;
+            PushRing.show(this, number);
+            return;
+        }
+        String needsYouJson = PushRing.needsYouPayload(message.getContent(), now);
+        if (needsYouJson == null) return;
         if (!MainActivity.deviceGrant(this).allowsNetwork()) return;
-        PushRing.show(this, number);
+        PushRing.showNeedsYou(this, needsYouJson);
     }
 
     @Override public void onRegistrationFailed(FailedReason reason, String instance) {

@@ -18,6 +18,8 @@ import java.util.UUID;
 final class PushRing {
     /** A ring push older than this is a missed call, not a call to answer. */
     static final long FRESH_MS = 30000;
+    /** A Needs-You push older than this is stale and ignored. */
+    static final long NEEDS_YOU_FRESH_MS = 300000;
     /** An answer from the push screen holds for the ring the page reads next. */
     static final long ANSWER_MS = 60000;
     static final String EXTRA = "operator.push";
@@ -40,6 +42,45 @@ final class PushRing {
         } catch (Exception bad) {
             return null;
         }
+    }
+
+    /**
+     * Strictly filtered Needs-You push payload JSON, returning non-null ONLY
+     * for fresh `needs-you` / `needs_you` / `ask` alerts, `[HIGH]` escalations,
+     * and `direct_reply` messages. Background chatter returns null.
+     */
+    // r[impl android.iroh.needs-you-push]
+    static String needsYouPayload(byte[] content, long now) {
+        try {
+            String raw = new String(content, java.nio.charset.StandardCharsets.UTF_8);
+            JSONObject o = new JSONObject(raw);
+            String kind = o.optString("kind", o.optString("t", "")).trim().toLowerCase(java.util.Locale.ROOT);
+            long at = o.optLong("at", 0);
+            if (at > 0 && (now - at > NEEDS_YOU_FRESH_MS || at - now > NEEDS_YOU_FRESH_MS)) {
+                return null;
+            }
+            JSONObject payload = o.optJSONObject("payload");
+            if (payload == null) payload = o;
+            String title = payload.optString("title", payload.optString("subject", o.optString("title", "")));
+            String body = payload.optString("body", payload.optString("summary", o.optString("body", "")));
+            String severity = payload.optString("severity", o.optString("severity", "")).trim().toLowerCase(java.util.Locale.ROOT);
+            if ("needs_you".equals(kind) || "needs-you".equals(kind) || "ask".equals(kind)
+                || "direct_reply".equals(kind) || "direct-reply".equals(kind)) {
+                return raw;
+            }
+            if ("escalation".equals(kind)
+                && ("high".equals(severity) || title.contains("[HIGH]") || body.contains("[HIGH]"))) {
+                return raw;
+            }
+            return null;
+        } catch (Exception bad) {
+            return null;
+        }
+    }
+
+    /** Show a strictly filtered Needs-You notification with Quick-Reply & deep-link. */
+    static void showNeedsYou(Context ctx, String payloadJson) {
+        tech.vannevar.fullapp.NeedsYouNotificationManager.showFromPush(ctx, payloadJson);
     }
 
     static synchronized boolean matches(String candidate) {

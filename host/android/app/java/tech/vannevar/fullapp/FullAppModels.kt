@@ -13,8 +13,16 @@ enum class FullAppPageRoute {
 
 enum class ConnectionStatus(val badgeLabel: String) {
     CONNECTED("Connected"),
+    CONNECTED_IROH("CONNECTED (iroh)"),
     RECONNECTING("Reconnecting"),
-    DISCONNECTED("DISCONNECTED"),
+    DISCONNECTED("DISCONNECTED");
+
+    fun isLive(): Boolean = this == CONNECTED || this == CONNECTED_IROH
+}
+
+enum class TransportMode {
+    HTTP,
+    IROH_P2P,
 }
 
 enum class ItemLifecycleStatus(val wireValue: String, val displayLabel: String) {

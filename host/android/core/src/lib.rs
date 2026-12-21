@@ -20,6 +20,7 @@ use jni::sys::{jint, jstring};
 use jni::JNIEnv;
 use literate_bridge::{Bridge, Config};
 
+pub mod p2p;
 pub mod rendertree;
 
 static BRIDGE: OnceLock<Bridge> = OnceLock::new();
@@ -220,5 +221,72 @@ pub extern "system" fn Java_tech_vannevar_fullapp_RenderTreeNative_nativeCloseSe
 ) -> jstring {
     let sid = text(&mut env, &session_id);
     let resp = rendertree::handle_close_session_json(&sid);
+    out(&mut env, &resp)
+}
+
+// ── Encrypted iroh QR pairing & P2P daemon transport JNI bridge ────────
+
+// r[impl android.iroh.qr-pairing]
+/// Cryptographically verify a `memex.pair.v1` QR pairing ticket and return a
+/// typed `P2pResponse<VerifiedPairingTicket>` JSON envelope.
+#[no_mangle]
+pub extern "system" fn Java_tech_vannevar_fullapp_IrohP2pNative_nativeVerifyPairingTicket(
+    mut env: JNIEnv,
+    _c: JClass,
+    raw_ticket: JString,
+    now_ms: jni::sys::jlong,
+) -> jstring {
+    let raw = text(&mut env, &raw_ticket);
+    let resp = p2p::handle_verify_ticket_json(&raw, now_ms.max(0) as u64);
+    out(&mut env, &resp)
+}
+
+// r[impl android.iroh.p2p-transport]
+/// Verify the QR pairing ticket and dial the daemon peer over native `iroh`.
+#[no_mangle]
+pub extern "system" fn Java_tech_vannevar_fullapp_IrohP2pNative_nativeConnectPeer(
+    mut env: JNIEnv,
+    _c: JClass,
+    request_json: JString,
+) -> jstring {
+    let req = text(&mut env, &request_json);
+    let resp = p2p::handle_connect_peer_json(BRIDGE.get(), &req);
+    out(&mut env, &resp)
+}
+
+/// Send one framed HTTP-style daemon request over an active encrypted `iroh`
+/// P2P session.
+#[no_mangle]
+pub extern "system" fn Java_tech_vannevar_fullapp_IrohP2pNative_nativeRequest(
+    mut env: JNIEnv,
+    _c: JClass,
+    request_json: JString,
+) -> jstring {
+    let req = text(&mut env, &request_json);
+    let resp = p2p::handle_peer_request_json(BRIDGE.get(), &req);
+    out(&mut env, &resp)
+}
+
+/// Poll SSE frames over an active encrypted `iroh` P2P session.
+#[no_mangle]
+pub extern "system" fn Java_tech_vannevar_fullapp_IrohP2pNative_nativePollSse(
+    mut env: JNIEnv,
+    _c: JClass,
+    request_json: JString,
+) -> jstring {
+    let req = text(&mut env, &request_json);
+    let resp = p2p::handle_poll_sse_json(BRIDGE.get(), &req);
+    out(&mut env, &resp)
+}
+
+/// Disconnect and free an active encrypted `iroh` P2P session.
+#[no_mangle]
+pub extern "system" fn Java_tech_vannevar_fullapp_IrohP2pNative_nativeDisconnect(
+    mut env: JNIEnv,
+    _c: JClass,
+    session_id: JString,
+) -> jstring {
+    let sid = text(&mut env, &session_id);
+    let resp = p2p::handle_disconnect_peer_json(BRIDGE.get(), &sid);
     out(&mut env, &resp)
 }

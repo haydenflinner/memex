@@ -22,6 +22,7 @@
 pub mod agents_sock;
 pub mod host_bridge;
 pub mod llm;
+pub mod notify;
 pub mod quick_panel;
 pub mod static_server;
 pub mod url;

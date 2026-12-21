@@ -7,6 +7,7 @@
 
 pub mod accounts;
 pub mod auth;
+pub mod coordinator;
 pub mod driver;
 pub mod drivers;
 pub mod ext_adapter;
@@ -14,6 +15,7 @@ pub mod guard;
 pub mod http;
 pub mod ipc;
 pub mod otel;
+pub mod pairing;
 pub mod protocol;
 pub mod pty_bridge;
 

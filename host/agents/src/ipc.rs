@@ -16,9 +16,15 @@ use tokio::sync::broadcast;
 
 use crate::accounts::AccountStore;
 use crate::auth::{self, AgentTarget, GateConfig};
+use crate::coordinator::{
+    CoordinatorError, CoordinatorStore, CronClock, CronJob, MailRecordResult, WakeupEvent,
+    WorkerDoneResult,
+};
 use crate::driver::{Backend, DriverError, EventSink, SpawnContext};
 use crate::drivers::spawn_driver;
+use crate::ext_adapter::{AskQuestion, ExternalItem, ItemStatus, ItemUpdateRequest};
 use crate::guard::redact_secrets;
+use crate::pairing::PairingManager;
 use crate::protocol::{
     decode_cbor, encode_cbor, now_ms, AccountQuota, AgentEvent, AgentHandle, AgentState,
     ApprovalRequest, HandoffSpec, HarnessKind, LaunchSpec, PermissionMode, PromptPayload,
@@ -33,6 +39,7 @@ pub struct DaemonState {
     pub host_id: String,
     pub gate: GateConfig,
     pub accounts: AccountStore,
+    pairing: PairingManager,
     live_drivers: bool,
     self_weak: Weak<DaemonState>,
     events_tx: broadcast::Sender<AgentEvent>,
@@ -48,6 +55,7 @@ struct Inner {
     quotas: BTreeMap<String, AccountQuota>,
     events: VecDeque<AgentEvent>,
     pty_sessions: PtySessionMap,
+    coordinator: CoordinatorStore,
 }
 
 impl DaemonState {
@@ -75,6 +83,7 @@ impl DaemonState {
             host_id,
             gate,
             accounts,
+            pairing: PairingManager::ephemeral(),
             live_drivers,
             self_weak: weak.clone(),
             events_tx,
@@ -87,12 +96,17 @@ impl DaemonState {
                 quotas: BTreeMap::new(),
                 events: VecDeque::with_capacity(256),
                 pty_sessions: PtySessionMap::new(),
+                coordinator: CoordinatorStore::new(),
             }),
         })
     }
 
     pub fn subscribe_broadcast(&self) -> broadcast::Receiver<AgentEvent> {
         self.events_tx.subscribe()
+    }
+
+    pub fn pairing(&self) -> &PairingManager {
+        &self.pairing
     }
 
     pub fn live_drivers_enabled(&self) -> bool {
@@ -181,6 +195,182 @@ impl DaemonState {
     pub fn user_seq(&self) -> u64 {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.user_seq
+    }
+
+    pub fn coordinator_list_items(&self, needs_you_only: bool) -> Vec<ExternalItem> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.coordinator.list_items(needs_you_only)
+    }
+
+    pub fn coordinator_create_item(
+        &self,
+        bot_name: &str,
+        title: &str,
+        description: &str,
+        status: ItemStatus,
+        pending_asks: Vec<AskQuestion>,
+    ) -> Result<ExternalItem, CoordinatorError> {
+        let now = now_ms();
+        let item = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.coordinator.create_item(
+                bot_name,
+                title,
+                description,
+                status,
+                pending_asks,
+                now,
+            )?
+        };
+        let ev_kind = if item.status == ItemStatus::NeedsYou {
+            "needs_you"
+        } else {
+            "item_updated"
+        };
+        let _ = self.push_event(
+            &item.bot_name,
+            ev_kind,
+            &json!({
+                "item_id": item.id,
+                "version": item.version,
+                "title": item.title,
+                "body": item.description,
+                "status": item.status,
+                "deep_link": format!("memex-app://needs-you?item_id={}", item.id),
+            }),
+        );
+        Ok(item)
+    }
+
+    pub fn coordinator_reply_item(
+        &self,
+        req: &ItemUpdateRequest,
+    ) -> Result<(ExternalItem, WakeupEvent), CoordinatorError> {
+        let now = now_ms();
+        let (updated, wakeup) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.coordinator.reply_item(req, now)?
+        };
+        let _ = self.push_event(
+            &updated.bot_name,
+            "item_updated",
+            &json!({
+                "item_id": updated.id,
+                "version": updated.version,
+                "status": updated.status,
+                "wakeup_seq": wakeup.seq,
+            }),
+        );
+        Ok((updated, wakeup))
+    }
+
+    pub fn coordinator_record_worker_done(
+        &self,
+        agent_id: &str,
+        item_id: Option<u64>,
+        outcome: &str,
+        summary: &str,
+    ) -> Result<WorkerDoneResult, CoordinatorError> {
+        let now = now_ms();
+        let res = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .coordinator
+                .record_worker_done(agent_id, item_id, outcome, summary, now)?
+        };
+        let _ = self.push_event(
+            agent_id,
+            "worker_done",
+            &json!({
+                "mail_id": res.mail.mail_id,
+                "wakeup_seq": res.wakeup.seq,
+                "item_id": item_id,
+                "outcome": res.mail.outcome,
+                "summary": res.mail.body,
+            }),
+        );
+        if let Some(ref notify_kind) = res.notify_event_kind {
+            let _ = self.push_event(
+                agent_id,
+                notify_kind,
+                &json!({
+                    "mail_id": res.mail.mail_id,
+                    "item_id": item_id,
+                    "severity": res.mail.severity,
+                    "subject": res.mail.subject,
+                    "body": res.mail.body,
+                }),
+            );
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn coordinator_record_mail(
+        &self,
+        kind: &str,
+        from_agent: &str,
+        to_agent: &str,
+        item_id: Option<u64>,
+        subject: &str,
+        body: &str,
+        severity: &str,
+    ) -> Result<MailRecordResult, CoordinatorError> {
+        let now = now_ms();
+        let res = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.coordinator.record_mail(
+                kind, from_agent, to_agent, item_id, subject, body, severity, now,
+            )?
+        };
+        let event_kind = res.notify_event_kind.as_deref().unwrap_or(&res.mail.kind);
+        let _ = self.push_event(
+            &res.mail.from_agent,
+            event_kind,
+            &json!({
+                "mail_id": res.mail.mail_id,
+                "item_id": item_id,
+                "severity": res.mail.severity,
+                "subject": res.mail.subject,
+                "body": res.mail.body,
+                "wakeup_seq": res.wakeup.as_ref().map(|w| w.seq),
+            }),
+        );
+        Ok(res)
+    }
+
+    pub fn coordinator_wakeups_after(&self, after_seq: u64) -> Vec<WakeupEvent> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.coordinator.wakeups_after(after_seq)
+    }
+
+    pub fn coordinator_register_cron(
+        &self,
+        name: &str,
+        schedule: &str,
+        target_bot: &str,
+        prompt: &str,
+    ) -> Result<CronJob, CoordinatorError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .coordinator
+            .register_cron(name, schedule, target_bot, prompt)
+    }
+
+    pub fn coordinator_list_crons(&self) -> Vec<CronJob> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.coordinator.list_crons()
+    }
+
+    pub fn coordinator_tick_crons(&self, clock: CronClock) -> Vec<WakeupEvent> {
+        let fired = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.coordinator.tick_crons(clock)
+        };
+        for wakeup in &fired {
+            let _ = self.push_event(&wakeup.agent_id, "cron_fired", &wakeup.payload);
+        }
+        fired
     }
 
     /// Handle a single `human` JSON control-plane RPC request.
@@ -298,6 +488,15 @@ impl DaemonState {
             "handoff" => self.rpc_handoff(req, now),
             "tty_attach" => self.rpc_tty_attach(req, now),
             "tty_detach" => self.rpc_tty_detach(req, now),
+            "item_create" => self.rpc_item_create(req, now),
+            "item_list" => self.rpc_item_list(req, now),
+            "item_reply" => self.rpc_item_reply(req, now),
+            "mail_send" => self.rpc_mail_send(req, now),
+            "worker_done" => self.rpc_worker_done(req, now),
+            "wakeups" => self.rpc_wakeups(req, now),
+            "cron_register" => self.rpc_cron_register(req, now),
+            "cron_list" => self.rpc_cron_list(req, now),
+            "cron_tick" => self.rpc_cron_tick(req, now),
             other => RpcResponse::err(
                 req.id,
                 "unknown_method",
@@ -909,6 +1108,7 @@ impl DaemonState {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or_else(|| std::env::var("MEMEX_TTY_TOKEN").ok())
+                .or_else(|| std::env::var("NINA_TTY_TOKEN").ok())
                 .unwrap_or_default();
             let Some(port) = tty_port else {
                 return RpcResponse::err(
@@ -1072,6 +1272,271 @@ impl DaemonState {
                 "restored_draft": draft,
             }),
         )
+    }
+
+    // r[impl agents.coordinator.reactive-loop]
+    fn rpc_item_create(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let bot_name = req
+            .params
+            .get("bot_name")
+            .and_then(Value::as_str)
+            .unwrap_or("coordinator");
+        let title = req
+            .params
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let description = req
+            .params
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let status: ItemStatus = req
+            .params
+            .get("status")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or(ItemStatus::NeedsYou);
+        let pending_asks: Vec<AskQuestion> = req
+            .params
+            .get("pending_asks")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        match self.coordinator_create_item(bot_name, title, description, status, pending_asks) {
+            Ok(item) => RpcResponse::ok(req.id, json!({ "item": item })),
+            Err(err) => RpcResponse::err(req.id, "bad_params", err.to_string()),
+        }
+    }
+
+    fn rpc_item_list(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) = auth::authorize(&self.gate, &req.keycard, auth::POWER_READ, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let needs_you_only = req
+            .params
+            .get("needs_you_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        RpcResponse::ok(
+            req.id,
+            json!({ "items": self.coordinator_list_items(needs_you_only) }),
+        )
+    }
+
+    fn rpc_item_reply(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) = auth::authorize(
+            &self.gate,
+            &req.keycard,
+            auth::POWER_APPROVE,
+            &target,
+            0,
+            now,
+        ) {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let update: ItemUpdateRequest = match serde_json::from_value(req.params) {
+            Ok(u) => u,
+            Err(e) => return RpcResponse::err(req.id, "bad_params", e.to_string()),
+        };
+        match self.coordinator_reply_item(&update) {
+            Ok((item, wakeup)) => {
+                RpcResponse::ok(req.id, json!({ "item": item, "wakeup": wakeup }))
+            }
+            Err(CoordinatorError::VersionConflict { expected, actual }) => RpcResponse::err(
+                req.id,
+                "version_conflict",
+                format!("expected {expected}, actual {actual}"),
+            ),
+            Err(CoordinatorError::ItemNotFound { id }) => {
+                RpcResponse::err(req.id, "not_found", format!("item {id} not found"))
+            }
+            Err(err) => RpcResponse::err(req.id, "bad_params", err.to_string()),
+        }
+    }
+
+    fn rpc_mail_send(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let kind = req
+            .params
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("question");
+        let from_agent = req
+            .params
+            .get("from_agent")
+            .and_then(Value::as_str)
+            .unwrap_or("worker");
+        let to_agent = req
+            .params
+            .get("to_agent")
+            .and_then(Value::as_str)
+            .unwrap_or("coordinator");
+        let item_id = req.params.get("item_id").and_then(Value::as_u64);
+        let subject = req
+            .params
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let body = req.params.get("body").and_then(Value::as_str).unwrap_or("");
+        let severity = req
+            .params
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match self
+            .coordinator_record_mail(kind, from_agent, to_agent, item_id, subject, body, severity)
+        {
+            Ok(res) => RpcResponse::ok(req.id, serde_json::to_value(res).unwrap_or(json!({}))),
+            Err(err) => RpcResponse::err(req.id, "bad_params", err.to_string()),
+        }
+    }
+
+    fn rpc_worker_done(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let agent_id = req
+            .params
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let item_id = req.params.get("item_id").and_then(Value::as_u64);
+        let outcome = req
+            .params
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("succeeded");
+        let summary = req
+            .params
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match self.coordinator_record_worker_done(agent_id, item_id, outcome, summary) {
+            Ok(res) => RpcResponse::ok(req.id, serde_json::to_value(res).unwrap_or(json!({}))),
+            Err(err) => RpcResponse::err(req.id, "bad_params", err.to_string()),
+        }
+    }
+
+    fn rpc_wakeups(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) = auth::authorize(&self.gate, &req.keycard, auth::POWER_READ, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let after_seq = req
+            .params
+            .get("after_seq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        RpcResponse::ok(
+            req.id,
+            json!({ "wakeups": self.coordinator_wakeups_after(after_seq) }),
+        )
+    }
+
+    fn rpc_cron_register(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+        let schedule = req
+            .params
+            .get("schedule")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let target_bot = req
+            .params
+            .get("target_bot")
+            .and_then(Value::as_str)
+            .unwrap_or("coordinator");
+        let prompt = req
+            .params
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match self.coordinator_register_cron(name, schedule, target_bot, prompt) {
+            Ok(job) => RpcResponse::ok(req.id, json!({ "cron": job })),
+            Err(err) => RpcResponse::err(req.id, "bad_params", err.to_string()),
+        }
+    }
+
+    fn rpc_cron_list(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) = auth::authorize(&self.gate, &req.keycard, auth::POWER_READ, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        RpcResponse::ok(req.id, json!({ "crons": self.coordinator_list_crons() }))
+    }
+
+    fn rpc_cron_tick(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let target = AgentTarget {
+            agent_id: "*",
+            harness: &HarnessKind::Claude,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        let clock: CronClock = match serde_json::from_value(req.params) {
+            Ok(c) => c,
+            Err(e) => return RpcResponse::err(req.id, "bad_params", e.to_string()),
+        };
+        let fired = self.coordinator_tick_crons(clock);
+        RpcResponse::ok(req.id, json!({ "fired": fired }))
     }
 }
 
