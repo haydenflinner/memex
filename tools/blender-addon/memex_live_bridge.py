@@ -2,9 +2,10 @@
 
 GPLv3 boundary: this add-on runs strictly inside Blender's Python process and
 never links Blender or ``bpy`` into Memex. It communicates with the pure-Lina
-loopback receiver (``tools/memex-blender/bridge.lina``) over HTTP JSON with
-base64-encoded binary ``.glb`` payloads on ``127.0.0.1`` / ``localhost`` /
-``::1`` authenticated by an owner-only (``0600``) bearer token file.
+loopback receiver (``tools/memex-blender/bridge.lina``) over loopback HTTP on
+``127.0.0.1`` / ``localhost`` / ``::1`` authenticated by an owner-only
+(``0600``) bearer token file, posting raw binary ``model/gltf-binary`` ``.glb``
+payloads directly with ``X-Memex-Blender-*`` metadata headers.
 
 Headless CLI usage (for deterministic testing and video recording):
 
@@ -21,7 +22,6 @@ Headless CLI usage (for deterministic testing and video recording):
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import ipaddress
 import json
@@ -267,6 +267,60 @@ def export_glb_bytes(
     return chosen_name, data
 
 
+def _sanitize_header_value(name: str, value: str) -> str:
+    clean = value.strip()
+    if any(ch in clean for ch in ("\r", "\n")):
+        raise ValueError(f"invalid control character in header {name}")
+    return clean
+
+
+def build_push_request(
+    base_url: str,
+    token: str,
+    card_id: str,
+    object_name: str,
+    glb_bytes: bytes,
+    generation: int,
+    digest: str,
+    ts_ms: int,
+) -> urllib.request.Request:
+    """Build a direct raw binary `model/gltf-binary` HTTP push request."""
+    url = base_url.rstrip("/") + "/v1/blender/push"
+    if not is_loopback_url(url):
+        raise ValueError(f"refusing non-loopback Memex URL: {url}")
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {_sanitize_header_value('Authorization', token)}",
+        "Content-Type": "model/gltf-binary",
+        "Content-Length": str(len(glb_bytes)),
+        "X-Memex-Blender-Protocol": PROTO_VERSION,
+        "X-Memex-Blender-Card-Id": _sanitize_header_value("X-Memex-Blender-Card-Id", card_id),
+        "X-Memex-Blender-Object": _sanitize_header_value("X-Memex-Blender-Object", object_name),
+        "X-Memex-Blender-Generation": str(int(generation)),
+        "X-Memex-Blender-Byte-Len": str(len(glb_bytes)),
+        "X-Memex-Blender-Sha256": _sanitize_header_value("X-Memex-Blender-Sha256", digest.lower()),
+        "X-Memex-Blender-Ts-Ms": str(int(ts_ms)),
+    }
+    return urllib.request.Request(url, data=glb_bytes, headers=headers, method="POST")
+
+
+def _http_binary_push(
+    req: urllib.request.Request,
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, Any]]:
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = {"ok": False, "error": raw or str(err)}
+        return err.code, data
+
+
 def push_glb_bytes(
     base_url: str,
     token_file: str,
@@ -275,7 +329,7 @@ def push_glb_bytes(
     glb_bytes: bytes,
     generation: int | None = None,
 ) -> dict[str, Any]:
-    """Validate and push `.glb` bytes + metadata JSON to the loopback receiver."""
+    """Validate and push raw binary `.glb` bytes with metadata headers to the loopback receiver."""
     global _LAST_GENERATION, _LAST_STATUS
     if not is_loopback_url(base_url):
         raise ValueError(f"refusing non-loopback URL: {base_url}")
@@ -285,23 +339,18 @@ def push_glb_bytes(
         server_gen = fetch_latest_generation(base_url, token)
         generation = max(_LAST_GENERATION, server_gen) + 1
     digest = hashlib.sha256(glb_bytes).hexdigest()
-    payload = {
-        "protocol": PROTO_VERSION,
-        "card_id": card_id.strip(),
-        "object_name": object_name.strip(),
-        "generation": int(generation),
-        "byte_len": len(glb_bytes),
-        "sha256": digest,
-        "ts_ms": int(time.time() * 1000),
-        "glb_b64": base64.b64encode(glb_bytes).decode("ascii"),
-    }
-    status, resp = _http_json(
-        base_url,
-        "/v1/blender/push",
-        method="POST",
+    ts_ms = int(time.time() * 1000)
+    req = build_push_request(
+        base_url=base_url,
         token=token,
-        payload=payload,
+        card_id=card_id,
+        object_name=object_name,
+        glb_bytes=glb_bytes,
+        generation=int(generation),
+        digest=digest,
+        ts_ms=ts_ms,
     )
+    status, resp = _http_binary_push(req)
     if status == 200 and resp.get("accepted"):
         _LAST_GENERATION = max(_LAST_GENERATION, int(generation))
         _LAST_STATUS = f"ok gen={generation} bytes={len(glb_bytes)} sha={digest[:12]}"
