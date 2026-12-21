@@ -1,0 +1,1708 @@
+// scene3d-graph-kit: data-oriented 3D scene graph & GPU-driven frame planner in pure Lina.
+//
+// Sits cleanly behind the 12-command `SceneCmd` waist (`host/eval/src/scene.rs`)
+// with flat Structure-of-Arrays (SoA) storage, packed slot IDs, and zero closure state.
+// Reuses:
+//   - `pga3-kit` (`Motor3`, `Rotor3`, `Translator3`, `Point3`, `Plane3`, `Vec3`) for
+//     8-float rigid transforms (zero gimbal lock) and 6-plane frustum extraction/culling.
+//   - `impostor-kit` (`OctaMode`, `LodConfig`, `LodMode`, `evaluate_lod`, `octa_encode`,
+//     `impostor_cas_key`) for distance-based octahedral impostor LOD handoff.
+//
+// Paired with `host/web/memex/scene3d/shaders/*.bento` and `host/web/memex/shokado_scene.lina`.
+
+use std::math::{PI, Vec3};
+use "pga3-kit";
+use "impostor-kit";
+
+// ============================================================================
+// §1. Constants & Enumerations
+// ============================================================================
+
+const S3D_NO_SLOT = -1;
+const S3D_EPS = 1.0e-5;
+
+// Geometry kinds matching `SceneCmd::Mesh` / `SceneCmd::Buffer` + `.glb` slot hook.
+const GEOM_NONE = 0;
+const GEOM_BOX = 1;
+const GEOM_SPHERE = 2;
+const GEOM_PLANE = 3;
+const GEOM_CAPSULE = 4;
+const GEOM_CYLINDER = 5;
+const GEOM_BUFFER = 6;
+const GEOM_GLB = 7;
+const GEOM_TEXT = 8;
+
+// Light kinds matching `SceneCmd::Light`.
+const LIGHT_AMBIENT = 0;
+const LIGHT_HEMI = 1;
+const LIGHT_SUN = 2;
+const LIGHT_POINT = 3;
+
+// Fog modes.
+const FOG_NONE = 0;
+const FOG_LINEAR = 1;
+const FOG_EXP2 = 2;
+
+// Sky modes.
+const SKY_SOLID = 0;
+const SKY_ATMOSPHERE = 1;
+
+// Post preset codes (mirrors `SceneCmd::Post` plus extended bloom/aces/ssao).
+const POST_NONE = 0;
+const POST_HALFTONE = 1;
+const POST_COMIC = 2;
+const POST_BLOOM = 3;
+const POST_CINEMATIC = 4;
+
+fn s3d_clamp01(x: float) -> float { x.clamp(0.0, 1.0) }
+fn s3d_near(a: float, b: float, tol: float) -> bool { (a - b).abs() <= tol }
+
+fn s3d_hex_digit(c: str) -> int {
+    let lc = c.to_lower();
+    if lc == "0" { 0 } else if lc == "1" { 1 } else if lc == "2" { 2 } else if lc == "3" { 3 }
+    else if lc == "4" { 4 } else if lc == "5" { 5 } else if lc == "6" { 6 } else if lc == "7" { 7 }
+    else if lc == "8" { 8 } else if lc == "9" { 9 } else if lc == "a" { 10 } else if lc == "b" { 11 }
+    else if lc == "c" { 12 } else if lc == "d" { 13 } else if lc == "e" { 14 } else if lc == "f" { 15 }
+    else { 0 }
+}
+
+/// Parse `#rrggbb` or `#rgb` into linear-friendly RGB floats in `[0, 1]`.
+fn s3d_parse_hex(hex: str) -> (float, float, float) {
+    let cs = hex.trim().chars();
+    let start = if cs.len() > 0 && cs[0] == "#" { 1 } else { 0 };
+    let n = cs.len() - start;
+    if n >= 6 {
+        let r = (s3d_hex_digit(cs[start]) * 16 + s3d_hex_digit(cs[start + 1])).to_float() / 255.0;
+        let g = (s3d_hex_digit(cs[start + 2]) * 16 + s3d_hex_digit(cs[start + 3])).to_float() / 255.0;
+        let b = (s3d_hex_digit(cs[start + 4]) * 16 + s3d_hex_digit(cs[start + 5])).to_float() / 255.0;
+        return (r, g, b);
+    }
+    if n >= 3 {
+        let r = (s3d_hex_digit(cs[start]) * 17).to_float() / 255.0;
+        let g = (s3d_hex_digit(cs[start + 1]) * 17).to_float() / 255.0;
+        let b = (s3d_hex_digit(cs[start + 2]) * 17).to_float() / 255.0;
+        return (r, g, b);
+    }
+    (0.78, 0.78, 0.78)
+}
+
+fn s3d_geom_kind(geom: str) -> int {
+    if geom == "box" { GEOM_BOX }
+    else if geom == "sphere" { GEOM_SPHERE }
+    else if geom == "plane" { GEOM_PLANE }
+    else if geom == "capsule" { GEOM_CAPSULE }
+    else if geom == "cylinder" { GEOM_CYLINDER }
+    else if geom == "buffer" { GEOM_BUFFER }
+    else if geom == "glb" { GEOM_GLB }
+    else if geom.starts_with("text:") { GEOM_TEXT }
+    else { GEOM_BOX }
+}
+
+fn s3d_light_kind(kind: str) -> int {
+    if kind == "sun" { LIGHT_SUN }
+    else if kind == "hemi" { LIGHT_HEMI }
+    else if kind == "point" { LIGHT_POINT }
+    else { LIGHT_AMBIENT }
+}
+
+fn s3d_post_kind(preset: str) -> int {
+    if preset == "halftone" { POST_HALFTONE }
+    else if preset == "comic" { POST_COMIC }
+    else if preset == "bloom" { POST_BLOOM }
+    else if preset == "cinematic" { POST_CINEMATIC }
+    else { POST_NONE }
+}
+
+/// Canonical batching key for a primitive or custom mesh.
+/// Identical `(geom, dims)` collapse into a single instanced draw call.
+fn s3d_round_key(x: float) -> str {
+    let q = (x * 1000.0).round().to_int();
+    f"{q}"
+}
+
+fn s3d_geom_key(geom: str, dims: [float], fallback_id: str) -> str {
+    if geom == "buffer" { return f"buffer:{fallback_id}"; }
+    if geom == "glb" { return f"glb:{fallback_id}"; }
+    if geom.starts_with("text:") { return f"text:{fallback_id}"; }
+    let parts: [str] = [];
+    for d in dims { parts.push(s3d_round_key(d)); }
+    f"{geom}:" + parts.join(",")
+}
+
+// ============================================================================
+// §2. `SceneCmd` — Exact 12-Variant Waist Matching `host/eval/src/scene.rs`
+// ============================================================================
+
+enum SceneCmd {
+    Reset,
+    Mesh { id: str, geom: str, dims: [float], mat: str },
+    Buffer { id: str, pos: [float], norm: [float], col: [float], idx: [int], mat: str },
+    Material {
+        id: str,
+        color: str,
+        rough: float,
+        metal: float,
+        emissive: str,
+        vertex_colors: bool,
+        opacity: float,
+        wire: bool,
+    },
+    Xf { id: str, x: float, y: float, z: float, yaw: float, pitch: float, roll: float, s: float },
+    Camera { x: float, y: float, z: float, yaw: float, pitch: float, fov: float },
+    Light {
+        id: str,
+        light: str,
+        color: str,
+        ground: str,
+        intensity: float,
+        x: float,
+        y: float,
+        z: float,
+    },
+    Fog { color: str, near: float, far: float },
+    Sky { color: str },
+    Post { preset: str, amount: float },
+    Hud { on: bool },
+    Despawn { id: str },
+}
+
+// ============================================================================
+// §3. Motor3 Rigid-Transform & Bounding Volume Helpers (reusing `pga3-kit`)
+// ============================================================================
+
+/// Build a normalized `Motor3` from translation + Euler `"YXZ"` radians
+/// (exact convention of `scene::xf`: yaw about +Y, pitch about +X, roll about +Z).
+// r[impl scene3d.shokado.motor-hierarchy]
+fn motor_from_trs(x: float, y: float, z: float, yaw: float, pitch: float, roll: float) -> Motor3 {
+    let r = (Rotor3::ry_rad(yaw) * Rotor3::rx_rad(pitch) * Rotor3::rz_rad(roll)).normalize();
+    let t = Translator3::by(x, y, z);
+    (t * r).normalize()
+}
+
+/// Compose parent and local rigid motions (`parent * local`), normalized to stay on the Study quadric.
+// r[impl scene3d.shokado.motor-hierarchy]
+fn motor_compose(parent: Motor3, local: Motor3) -> Motor3 {
+    (parent * local).normalize()
+}
+
+/// Apply a `Motor3` (plus uniform scale) to a local `Vec3` point.
+fn motor_transform_point(m: Motor3, scale: float, p: Vec3) -> Vec3 {
+    let sp = Vec3 { x = p.x * scale, y = p.y * scale, z = p.z * scale };
+    m.sandwich(Point3::from_vec(sp)).to_vec()
+}
+
+/// Compute local AABB half-extents and bounding sphere radius for a primitive mesh.
+fn primitive_bounds(geom_kind: int, dims: [float]) -> (Vec3, Vec3, float) {
+    let d0 = if dims.len() > 0 { dims[0].abs() } else { 0.5 };
+    let d1 = if dims.len() > 1 { dims[1].abs() } else { d0 };
+    let d2 = if dims.len() > 2 { dims[2].abs() } else { d0 };
+    if geom_kind == GEOM_BOX {
+        let hx = d0 * 0.5;
+        let hy = d1 * 0.5;
+        let hz = d2 * 0.5;
+        let r = (hx * hx + hy * hy + hz * hz).sqrt();
+        return (Vec3 { x = -hx, y = -hy, z = -hz }, Vec3 { x = hx, y = hy, z = hz }, r);
+    }
+    if geom_kind == GEOM_SPHERE {
+        return (Vec3 { x = -d0, y = -d0, z = -d0 }, Vec3 { x = d0, y = d0, z = d0 }, d0);
+    }
+    if geom_kind == GEOM_PLANE {
+        let hx = d0 * 0.5;
+        let hz = d1 * 0.5;
+        let r = (hx * hx + hz * hz).sqrt();
+        return (Vec3 { x = -hx, y = -0.01, z = -hz }, Vec3 { x = hx, y = 0.01, z = hz }, r);
+    }
+    if geom_kind == GEOM_CAPSULE {
+        let hy = d1 * 0.5 + d0;
+        let r = (d0 * d0 + hy * hy).sqrt();
+        return (Vec3 { x = -d0, y = -hy, z = -d0 }, Vec3 { x = d0, y = hy, z = d0 }, r);
+    }
+    if geom_kind == GEOM_CYLINDER {
+        let hy = d1 * 0.5;
+        let r = (d0 * d0 + hy * hy).sqrt();
+        return (Vec3 { x = -d0, y = -hy, z = -d0 }, Vec3 { x = d0, y = hy, z = d0 }, r);
+    }
+    if geom_kind == GEOM_TEXT {
+        let hy = d0 * 0.5;
+        let hx = d0 * 2.0;
+        let r = (hx * hx + hy * hy).sqrt();
+        return (Vec3 { x = -hx, y = -hy, z = -0.05 }, Vec3 { x = hx, y = hy, z = 0.05 }, r);
+    }
+    (Vec3 { x = -0.5, y = -0.5, z = -0.5 }, Vec3 { x = 0.5, y = 0.5, z = 0.5 }, 0.8660254)
+}
+
+/// Compute local AABB and bounding sphere radius from a flat `pos` buffer `[x, y, z, ...]`.
+fn buffer_bounds(pos: [float]) -> (Vec3, Vec3, float) {
+    let n = pos.len() ~/ 3;
+    if n == 0 {
+        return (Vec3 { x = 0.0, y = 0.0, z = 0.0 }, Vec3 { x = 0.0, y = 0.0, z = 0.0 }, 0.0);
+    }
+    let min_x = pos[0]; let max_x = pos[0];
+    let min_y = pos[1]; let max_y = pos[1];
+    let min_z = pos[2]; let max_z = pos[2];
+    for i in 1..n {
+        let x = pos[i * 3];
+        let y = pos[i * 3 + 1];
+        let z = pos[i * 3 + 2];
+        min_x = min_x.min(x); max_x = max_x.max(x);
+        min_y = min_y.min(y); max_y = max_y.max(y);
+        min_z = min_z.min(z); max_z = max_z.max(z);
+    }
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let cz = (min_z + max_z) * 0.5;
+    let r2 = 0.0;
+    for i in 0..n {
+        let dx = pos[i * 3] - cx;
+        let dy = pos[i * 3 + 1] - cy;
+        let dz = pos[i * 3 + 2] - cz;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 > r2 { r2 = d2; }
+    }
+    (
+        Vec3 { x = min_x, y = min_y, z = min_z },
+        Vec3 { x = max_x, y = max_y, z = max_z },
+        r2.sqrt(),
+    )
+}
+
+/// Transform a local AABB by a rigid `Motor3` + uniform scale using rotated extents.
+fn transform_aabb(m: Motor3, scale: float, lo: Vec3, hi: Vec3) -> (Vec3, Vec3) {
+    let lc = Vec3 {
+        x = (lo.x + hi.x) * 0.5,
+        y = (lo.y + hi.y) * 0.5,
+        z = (lo.z + hi.z) * 0.5,
+    };
+    let le = Vec3 {
+        x = (hi.x - lo.x) * 0.5 * scale.abs(),
+        y = (hi.y - lo.y) * 0.5 * scale.abs(),
+        z = (hi.z - lo.z) * 0.5 * scale.abs(),
+    };
+    let wc = motor_transform_point(m, scale, lc);
+    let r = m.normalize().rotor();
+    let ax = r.sandwich(Vec3 { x = 1.0, y = 0.0, z = 0.0 });
+    let ay = r.sandwich(Vec3 { x = 0.0, y = 1.0, z = 0.0 });
+    let az = r.sandwich(Vec3 { x = 0.0, y = 0.0, z = 1.0 });
+    let ex = ax.x.abs() * le.x + ay.x.abs() * le.y + az.x.abs() * le.z;
+    let ey = ax.y.abs() * le.x + ay.y.abs() * le.y + az.y.abs() * le.z;
+    let ez = ax.z.abs() * le.x + ay.z.abs() * le.y + az.z.abs() * le.z;
+    (
+        Vec3 { x = wc.x - ex, y = wc.y - ey, z = wc.z - ez },
+        Vec3 { x = wc.x + ex, y = wc.y + ey, z = wc.z + ez },
+    )
+}
+
+// ============================================================================
+// §4. Camera, 6-Plane Frustum Extraction & Culling (reusing `Plane3`)
+// ============================================================================
+
+struct CameraState {
+    x: float,
+    y: float,
+    z: float,
+    yaw: float,
+    pitch: float,
+    fov_deg: float,
+    near: float,
+    far: float,
+    aspect: float,
+    viewport_h_px: float,
+}
+
+fn default_camera() -> CameraState {
+    CameraState {
+        x = 0.0, y = 1.6, z = 4.0,
+        yaw = 0.0, pitch = 0.0,
+        fov_deg = 70.0,
+        near = 0.05, far = 600.0,
+        aspect = 16.0 / 9.0,
+        viewport_h_px = 720.0,
+    }
+}
+
+/// Camera orthonormal basis `(right, up, forward)` matching `scene::camera`:
+/// yaw 0 looks down `-Z`, positive yaw turns left, positive pitch looks up.
+fn camera_basis(cam: CameraState) -> (Vec3, Vec3, Vec3) {
+    let r = (Rotor3::ry_rad(cam.yaw) * Rotor3::rx_rad(cam.pitch)).normalize();
+    let fwd = r.sandwich(Vec3 { x = 0.0, y = 0.0, z = -1.0 }).norm();
+    let right = r.sandwich(Vec3 { x = 1.0, y = 0.0, z = 0.0 }).norm();
+    let up = right.cross(fwd).norm();
+    (right, up, fwd)
+}
+
+/// Six inward-facing unit `pga3-kit::Plane3` frustum planes.
+/// Signed distance `Point3::from_vec(p) ∨ plane >= 0` means `p` is inside.
+struct Frustum6 {
+    left: Plane3,
+    right: Plane3,
+    bottom: Plane3,
+    top: Plane3,
+    near: Plane3,
+    far: Plane3,
+}
+
+// r[impl scene3d.shokado.frustum-batch]
+fn extract_frustum(cam: CameraState) -> Frustum6 {
+    let eye = Vec3 { x = cam.x, y = cam.y, z = cam.z };
+    let eye_pt = Point3::from_vec(eye);
+    let (right, up, fwd) = camera_basis(cam);
+    let half_v = (cam.fov_deg.clamp(1.0, 175.0) * 0.5 * PI / 180.0).tan();
+    let half_h = half_v * cam.aspect.max(0.1);
+
+    let near_c = Point3::from_vec(eye + fwd * cam.near);
+    let far_c = Point3::from_vec(eye + fwd * cam.far);
+
+    let n_near = fwd;
+    let n_far = -fwd;
+    // Inward normals for side planes passing through the eye.
+    let n_right = (fwd * half_h - right).norm();
+    let n_left = (fwd * half_h + right).norm();
+    let n_top = (fwd * half_v - up).norm();
+    let n_bottom = (fwd * half_v + up).norm();
+
+    Frustum6 {
+        left = Plane3::from_normal_point(n_left, eye_pt),
+        right = Plane3::from_normal_point(n_right, eye_pt),
+        bottom = Plane3::from_normal_point(n_bottom, eye_pt),
+        top = Plane3::from_normal_point(n_top, eye_pt),
+        near = Plane3::from_normal_point(n_near, near_c),
+        far = Plane3::from_normal_point(n_far, far_c),
+    }
+}
+
+fn plane_test_sphere(pl: Plane3, center: Vec3, radius: float) -> bool {
+    let sd = Point3::from_vec(center) ∨ pl;
+    sd >= -radius.max(0.0) - S3D_EPS
+}
+
+fn plane_test_aabb(pl: Plane3, lo: Vec3, hi: Vec3) -> bool {
+    let px = if pl.e1 >= 0.0 { hi.x } else { lo.x };
+    let py = if pl.e2 >= 0.0 { hi.y } else { lo.y };
+    let pz = if pl.e3 >= 0.0 { hi.z } else { lo.z };
+    let sd = Point3::at(px, py, pz) ∨ pl;
+    sd >= -S3D_EPS
+}
+
+/// Returns `true` when bounding sphere `(center, radius)` intersects the frustum.
+// r[impl scene3d.shokado.frustum-batch]
+fn frustum_intersects_sphere(f: Frustum6, center: Vec3, radius: float) -> bool {
+    plane_test_sphere(f.near, center, radius)
+        && plane_test_sphere(f.far, center, radius)
+        && plane_test_sphere(f.left, center, radius)
+        && plane_test_sphere(f.right, center, radius)
+        && plane_test_sphere(f.top, center, radius)
+        && plane_test_sphere(f.bottom, center, radius)
+}
+
+/// Returns `true` when axis-aligned box `[lo, hi]` intersects the frustum.
+// r[impl scene3d.shokado.frustum-batch]
+fn frustum_intersects_aabb(f: Frustum6, lo: Vec3, hi: Vec3) -> bool {
+    plane_test_aabb(f.near, lo, hi)
+        && plane_test_aabb(f.far, lo, hi)
+        && plane_test_aabb(f.left, lo, hi)
+        && plane_test_aabb(f.right, lo, hi)
+        && plane_test_aabb(f.top, lo, hi)
+        && plane_test_aabb(f.bottom, lo, hi)
+}
+
+// ============================================================================
+// §5. Environment: Fog, Sky & Post-FX Descriptors
+// ============================================================================
+
+struct FogState {
+    mode: int,
+    color_r: float,
+    color_g: float,
+    color_b: float,
+    near: float,
+    far: float,
+    density: float,
+}
+
+fn default_fog() -> FogState {
+    FogState { mode = FOG_NONE, color_r = 0.53, color_g = 0.71, color_b = 0.88, near = 40.0, far = 200.0, density = 0.0 }
+}
+
+struct SkyState {
+    mode: int,
+    color_r: float,
+    color_g: float,
+    color_b: float,
+    horizon_r: float,
+    horizon_g: float,
+    horizon_b: float,
+    rayleigh: float,
+    mie: float,
+    turbidity: float,
+    sun_dir: Vec3,
+}
+
+fn default_sky() -> SkyState {
+    SkyState {
+        mode = SKY_ATMOSPHERE,
+        color_r = 0.529, color_g = 0.710, color_b = 0.878,
+        horizon_r = 0.78, horizon_g = 0.87, horizon_b = 0.96,
+        rayleigh = 1.0,
+        mie = 0.005,
+        turbidity = 2.0,
+        sun_dir = Vec3 { x = 0.48, y = 0.82, z = 0.31 }.norm(),
+    }
+}
+
+struct PostState {
+    preset: int,
+    amount: float,
+    bloom_strength: float,
+    bloom_threshold: float,
+    bloom_radius: float,
+    aces: bool,
+    exposure: float,
+    ssao: float,
+    ssao_radius: float,
+    comic_color_keep: float,
+    halftone: float,
+    vignette: float,
+    speed_lines: float,
+}
+
+fn default_post() -> PostState {
+    PostState {
+        preset = POST_NONE,
+        amount = 0.0,
+        bloom_strength = 0.0,
+        bloom_threshold = 0.95,
+        bloom_radius = 1.0,
+        aces = true,
+        exposure = 1.0,
+        ssao = 0.0,
+        ssao_radius = 0.6,
+        comic_color_keep = 0.72,
+        halftone = 0.0,
+        vignette = 0.0,
+        speed_lines = 0.0,
+    }
+}
+
+// ============================================================================
+// §6. Flat SoA Stores: Materials, Lights, Nodes & SceneGraph
+// ============================================================================
+
+struct MaterialStore {
+    ids: [str],
+    alive: [bool],
+    slot_map: {int},
+    color_r: [float],
+    color_g: [float],
+    color_b: [float],
+    roughness: [float],
+    metallic: [float],
+    emissive_r: [float],
+    emissive_g: [float],
+    emissive_b: [float],
+    emissive_strength: [float],
+    clearcoat: [float],
+    clearcoat_rough: [float],
+    wetness: [float],
+    toon_bands: [int],
+    ink_outline: [float],
+    opacity: [float],
+    double_sided: [bool],
+    vertex_colors: [bool],
+    wire: [bool],
+    unlit: [bool],
+    free_slots: [int],
+}
+
+fn new_material_store() -> MaterialStore {
+    MaterialStore {
+        ids = [], alive = [], slot_map = dict::new(),
+        color_r = [], color_g = [], color_b = [],
+        roughness = [], metallic = [],
+        emissive_r = [], emissive_g = [], emissive_b = [], emissive_strength = [],
+        clearcoat = [], clearcoat_rough = [], wetness = [],
+        toon_bands = [], ink_outline = [],
+        opacity = [], double_sided = [], vertex_colors = [], wire = [], unlit = [],
+        free_slots = [],
+    }
+}
+
+struct LightStore {
+    ids: [str],
+    alive: [bool],
+    slot_map: {int},
+    kinds: [int],
+    color_r: [float],
+    color_g: [float],
+    color_b: [float],
+    ground_r: [float],
+    ground_g: [float],
+    ground_b: [float],
+    intensity: [float],
+    pos_x: [float],
+    pos_y: [float],
+    pos_z: [float],
+    cast_shadow: [bool],
+    free_slots: [int],
+}
+
+fn new_light_store() -> LightStore {
+    LightStore {
+        ids = [], alive = [], slot_map = dict::new(),
+        kinds = [],
+        color_r = [], color_g = [], color_b = [],
+        ground_r = [], ground_g = [], ground_b = [],
+        intensity = [],
+        pos_x = [], pos_y = [], pos_z = [],
+        cast_shadow = [],
+        free_slots = [],
+    }
+}
+
+struct NodeStore {
+    ids: [str],
+    alive: [bool],
+    slot_map: {int},
+    parents: [int],
+    depths: [int],
+    local_motors: [Motor3],
+    world_motors: [Motor3],
+    local_scales: [float],
+    world_scales: [float],
+    geom_kinds: [int],
+    geom_keys: [str],
+    geom_dims: [[float]],
+    mesh_cas_keys: [str],
+    mesh_revs: [int],
+    mat_ids: [int],
+    mat_names: [str],
+    local_aabb_min: [Vec3],
+    local_aabb_max: [Vec3],
+    local_radii: [float],
+    world_centers: [Vec3],
+    world_radii: [float],
+    world_aabb_min: [Vec3],
+    world_aabb_max: [Vec3],
+    cast_shadow: [bool],
+    visible: [bool],
+    culled: [bool],
+    impostor_lod: [bool],
+    impostor_weights: [float],
+    free_slots: [int],
+}
+
+fn new_node_store() -> NodeStore {
+    NodeStore {
+        ids = [], alive = [], slot_map = dict::new(),
+        parents = [], depths = [],
+        local_motors = [], world_motors = [],
+        local_scales = [], world_scales = [],
+        geom_kinds = [], geom_keys = [], geom_dims = [],
+        mesh_cas_keys = [], mesh_revs = [],
+        mat_ids = [], mat_names = [],
+        local_aabb_min = [], local_aabb_max = [], local_radii = [],
+        world_centers = [], world_radii = [],
+        world_aabb_min = [], world_aabb_max = [],
+        cast_shadow = [], visible = [], culled = [],
+        impostor_lod = [], impostor_weights = [],
+        free_slots = [],
+    }
+}
+
+struct SceneGraph {
+    nodes: NodeStore,
+    mats: MaterialStore,
+    lights: LightStore,
+    camera: CameraState,
+    fog: FogState,
+    sky: SkyState,
+    post: PostState,
+    hud_on: bool,
+    has_user_lights: bool,
+    revision: int,
+    impostor_full_px: float,
+    impostor_fade_px: float,
+    impostor_cull_px: float,
+    shadow_resolution: int,
+}
+
+fn add_default_lights(g: SceneGraph) {
+    set_light(g, "__default_hemi", "hemi", "#eef6ff", "#6a5a43", 1.6, 0.0, 20.0, 0.0, false);
+    set_light(g, "__default_sun", "sun", "#fff4dd", "#444444", 2.2, 28.0, 48.0, 18.0, true);
+    g.has_user_lights = false;
+}
+
+fn new_scene_graph() -> SceneGraph {
+    let g = SceneGraph {
+        nodes = new_node_store(),
+        mats = new_material_store(),
+        lights = new_light_store(),
+        camera = default_camera(),
+        fog = default_fog(),
+        sky = default_sky(),
+        post = default_post(),
+        hud_on = true,
+        has_user_lights = false,
+        revision = 0,
+        impostor_full_px = 140.0,
+        impostor_fade_px = 60.0,
+        impostor_cull_px = 2.0,
+        shadow_resolution = 2048,
+    };
+    add_default_lights(g);
+    g
+}
+
+fn reset_scene_graph(g: SceneGraph) {
+    g.nodes = new_node_store();
+    g.mats = new_material_store();
+    g.lights = new_light_store();
+    g.fog = default_fog();
+    g.sky = default_sky();
+    g.post = default_post();
+    g.hud_on = true;
+    g.has_user_lights = false;
+    g.revision += 1;
+    add_default_lights(g);
+}
+
+// ── Material store ops ───────────────────────────────────────────────────────
+
+fn find_mat(g: SceneGraph, id: str) -> int {
+    let slot? = g.mats.slot_map.get(id) else { return S3D_NO_SLOT; };
+    if slot >= 0 && slot < g.mats.alive.len() && g.mats.alive[slot] { slot } else { S3D_NO_SLOT }
+}
+
+fn ensure_mat(g: SceneGraph, id: str) -> int {
+    let existing = find_mat(g, id);
+    if existing != S3D_NO_SLOT { return existing; }
+    let m = g.mats;
+    if m.free_slots.len() > 0 {
+        let s = m.free_slots.pop() ?? 0;
+        m.ids[s] = id;
+        m.alive[s] = true;
+        m.slot_map[id] = s;
+        return s;
+    }
+    let s = m.ids.len();
+    m.ids.push(id);
+    m.alive.push(true);
+    m.color_r.push(0.78); m.color_g.push(0.78); m.color_b.push(0.78);
+    m.roughness.push(0.8); m.metallic.push(0.0);
+    m.emissive_r.push(0.0); m.emissive_g.push(0.0); m.emissive_b.push(0.0);
+    m.emissive_strength.push(1.0);
+    m.clearcoat.push(0.0); m.clearcoat_rough.push(0.08); m.wetness.push(0.0);
+    m.toon_bands.push(0); m.ink_outline.push(0.0);
+    m.opacity.push(1.0); m.double_sided.push(false);
+    m.vertex_colors.push(false); m.wire.push(false); m.unlit.push(false);
+    m.slot_map[id] = s;
+    s
+}
+
+fn set_material(
+    g: SceneGraph,
+    id: str,
+    color: str,
+    rough: float,
+    metal: float,
+    emissive: str,
+    vertex_colors: bool,
+    opacity: float,
+    wire: bool,
+) -> int {
+    let s = ensure_mat(g, id);
+    let m = g.mats;
+    let (cr, cg, cb) = s3d_parse_hex(color);
+    let (er, eg, eb) = s3d_parse_hex(emissive);
+    m.color_r[s] = cr; m.color_g[s] = cg; m.color_b[s] = cb;
+    m.roughness[s] = s3d_clamp01(rough);
+    m.metallic[s] = s3d_clamp01(metal);
+    m.emissive_r[s] = er; m.emissive_g[s] = eg; m.emissive_b[s] = eb;
+    m.vertex_colors[s] = vertex_colors;
+    m.opacity[s] = s3d_clamp01(opacity);
+    m.wire[s] = wire;
+    m.double_sided[s] = vertex_colors;
+    // Relink any existing nodes that named this material before it was declared.
+    for i in 0..g.nodes.alive.len() {
+        if g.nodes.alive[i] && g.nodes.mat_names[i] == id {
+            g.nodes.mat_ids[i] = s;
+        }
+    }
+    g.revision += 1;
+    s
+}
+
+/// Layer automotive clearcoat, wetness, emissive strength, cel/toon bands, and ink outline onto a material.
+fn set_material_ext(
+    g: SceneGraph,
+    id: str,
+    clearcoat: float,
+    clearcoat_rough: float,
+    wetness: float,
+    emissive_strength: float,
+    toon_bands: int,
+    ink_outline: float,
+    double_sided: bool,
+) -> int {
+    let s = ensure_mat(g, id);
+    let m = g.mats;
+    m.clearcoat[s] = s3d_clamp01(clearcoat);
+    m.clearcoat_rough[s] = s3d_clamp01(clearcoat_rough);
+    m.wetness[s] = s3d_clamp01(wetness);
+    m.emissive_strength[s] = emissive_strength.max(0.0);
+    m.toon_bands[s] = toon_bands.max(0);
+    m.ink_outline[s] = s3d_clamp01(ink_outline);
+    m.double_sided[s] = double_sided;
+    g.revision += 1;
+    s
+}
+
+// ── Light store ops ──────────────────────────────────────────────────────────
+
+fn find_light(g: SceneGraph, id: str) -> int {
+    let slot? = g.lights.slot_map.get(id) else { return S3D_NO_SLOT; };
+    if slot >= 0 && slot < g.lights.alive.len() && g.lights.alive[slot] { slot } else { S3D_NO_SLOT }
+}
+
+fn clear_default_lights(g: SceneGraph) {
+    if !g.has_user_lights {
+        for did in ["__default_hemi", "__default_sun"] {
+            let ds = find_light(g, did);
+            if ds != S3D_NO_SLOT {
+                g.lights.alive[ds] = false;
+                g.lights.slot_map.remove(did);
+                g.lights.free_slots.push(ds);
+            }
+        }
+        g.has_user_lights = true;
+    }
+}
+
+fn set_light(
+    g: SceneGraph,
+    id: str,
+    light: str,
+    color: str,
+    ground: str,
+    intensity: float,
+    x: float,
+    y: float,
+    z: float,
+    cast_shadow: bool,
+) -> int {
+    if id != "__default_hemi" && id != "__default_sun" {
+        clear_default_lights(g);
+    }
+    let s = find_light(g, id);
+    let ls = g.lights;
+    if s == S3D_NO_SLOT {
+        if ls.free_slots.len() > 0 {
+            s = ls.free_slots.pop() ?? 0;
+            ls.ids[s] = id;
+            ls.alive[s] = true;
+            ls.slot_map[id] = s;
+        } else {
+            s = ls.ids.len();
+            ls.ids.push(id);
+            ls.alive.push(true);
+            ls.kinds.push(LIGHT_AMBIENT);
+            ls.color_r.push(1.0); ls.color_g.push(1.0); ls.color_b.push(1.0);
+            ls.ground_r.push(0.25); ls.ground_g.push(0.25); ls.ground_b.push(0.25);
+            ls.intensity.push(1.0);
+            ls.pos_x.push(0.0); ls.pos_y.push(10.0); ls.pos_z.push(0.0);
+            ls.cast_shadow.push(false);
+            ls.slot_map[id] = s;
+        }
+    }
+    let kind = s3d_light_kind(light);
+    let (cr, cg, cb) = s3d_parse_hex(color);
+    let (gr, gg, gb) = s3d_parse_hex(ground);
+    ls.kinds[s] = kind;
+    ls.color_r[s] = cr; ls.color_g[s] = cg; ls.color_b[s] = cb;
+    ls.ground_r[s] = gr; ls.ground_g[s] = gg; ls.ground_b[s] = gb;
+    ls.intensity[s] = intensity.max(0.0);
+    ls.pos_x[s] = x; ls.pos_y[s] = y; ls.pos_z[s] = z;
+    ls.cast_shadow[s] = cast_shadow || kind == LIGHT_SUN;
+    if kind == LIGHT_SUN {
+        let dir = Vec3 { x, y, z };
+        if dir.len() > S3D_EPS { g.sky.sun_dir = dir.norm(); }
+    }
+    g.revision += 1;
+    s
+}
+
+// ── Node store ops ───────────────────────────────────────────────────────────
+
+fn find_node(g: SceneGraph, id: str) -> int {
+    let slot? = g.nodes.slot_map.get(id) else { return S3D_NO_SLOT; };
+    if slot >= 0 && slot < g.nodes.alive.len() && g.nodes.alive[slot] { slot } else { S3D_NO_SLOT }
+}
+
+fn ensure_node(g: SceneGraph, id: str) -> int {
+    let existing = find_node(g, id);
+    if existing != S3D_NO_SLOT { return existing; }
+    let n = g.nodes;
+    let idm = Motor3::id();
+    let z = Vec3 { x = 0.0, y = 0.0, z = 0.0 };
+    if n.free_slots.len() > 0 {
+        let s = n.free_slots.pop() ?? 0;
+        n.ids[s] = id;
+        n.alive[s] = true;
+        n.parents[s] = S3D_NO_SLOT;
+        n.depths[s] = 0;
+        n.local_motors[s] = idm;
+        n.world_motors[s] = idm;
+        n.local_scales[s] = 1.0;
+        n.world_scales[s] = 1.0;
+        n.geom_kinds[s] = GEOM_NONE;
+        n.geom_keys[s] = "";
+        n.geom_dims[s] = [];
+        n.mesh_cas_keys[s] = "";
+        n.mesh_revs[s] = 0;
+        n.mat_ids[s] = S3D_NO_SLOT;
+        n.mat_names[s] = "";
+        n.local_aabb_min[s] = z;
+        n.local_aabb_max[s] = z;
+        n.local_radii[s] = 0.0;
+        n.world_centers[s] = z;
+        n.world_radii[s] = 0.0;
+        n.world_aabb_min[s] = z;
+        n.world_aabb_max[s] = z;
+        n.cast_shadow[s] = true;
+        n.visible[s] = true;
+        n.culled[s] = false;
+        n.impostor_lod[s] = false;
+        n.impostor_weights[s] = 0.0;
+        n.slot_map[id] = s;
+        return s;
+    }
+    let s = n.ids.len();
+    n.ids.push(id);
+    n.alive.push(true);
+    n.parents.push(S3D_NO_SLOT);
+    n.depths.push(0);
+    n.local_motors.push(idm);
+    n.world_motors.push(idm);
+    n.local_scales.push(1.0);
+    n.world_scales.push(1.0);
+    n.geom_kinds.push(GEOM_NONE);
+    n.geom_keys.push("");
+    n.geom_dims.push([]);
+    n.mesh_cas_keys.push("");
+    n.mesh_revs.push(0);
+    n.mat_ids.push(S3D_NO_SLOT);
+    n.mat_names.push("");
+    n.local_aabb_min.push(z);
+    n.local_aabb_max.push(z);
+    n.local_radii.push(0.0);
+    n.world_centers.push(z);
+    n.world_radii.push(0.0);
+    n.world_aabb_min.push(z);
+    n.world_aabb_max.push(z);
+    n.cast_shadow.push(true);
+    n.visible.push(true);
+    n.culled.push(false);
+    n.impostor_lod.push(false);
+    n.impostor_weights.push(0.0);
+    n.slot_map[id] = s;
+    s
+}
+
+/// Set a node's parent by id (returns false if setting would create a cycle).
+// r[impl scene3d.shokado.motor-hierarchy]
+fn set_parent(g: SceneGraph, child_id: str, parent_id: str) -> bool {
+    let cs = ensure_node(g, child_id);
+    if parent_id == "" {
+        g.nodes.parents[cs] = S3D_NO_SLOT;
+        g.revision += 1;
+        return true;
+    }
+    let ps = ensure_node(g, parent_id);
+    if ps == cs { return false; }
+    // Cycle guard walking ancestor chain.
+    let cur = ps;
+    let steps = 0;
+    let cap = g.nodes.alive.len() + 1;
+    while cur != S3D_NO_SLOT && steps < cap {
+        if cur == cs { return false; }
+        cur = g.nodes.parents[cur];
+        steps += 1;
+    }
+    g.nodes.parents[cs] = ps;
+    g.revision += 1;
+    true
+}
+
+/// Hot-swap a node's geometry slot to a content-addressed `.glb` asset key
+/// (ready for Blender collab live mesh replacement).
+fn set_glb_mesh(g: SceneGraph, id: str, scope: str, blake3_hex: str, radius_m: float, mat_name: str) -> bool {
+    let cas? = impostor_cas_key(scope, blake3_hex) else { return false; };
+    let s = ensure_node(g, id);
+    let r = radius_m.max(0.01);
+    let n = g.nodes;
+    n.geom_kinds[s] = GEOM_GLB;
+    n.geom_keys[s] = f"glb:{cas}";
+    n.geom_dims[s] = [r];
+    n.mesh_cas_keys[s] = cas;
+    n.mesh_revs[s] = n.mesh_revs[s] + 1;
+    n.mat_names[s] = mat_name;
+    n.mat_ids[s] = find_mat(g, mat_name);
+    n.local_aabb_min[s] = Vec3 { x = -r, y = -r, z = -r };
+    n.local_aabb_max[s] = Vec3 { x = r, y = r, z = r };
+    n.local_radii[s] = r;
+    n.visible[s] = true;
+    g.revision += 1;
+    true
+}
+
+fn despawn_id(g: SceneGraph, id: str) {
+    let ns = find_node(g, id);
+    if ns != S3D_NO_SLOT {
+        // Detach children so no slot references a freed parent.
+        for i in 0..g.nodes.alive.len() {
+            if g.nodes.alive[i] && g.nodes.parents[i] == ns {
+                g.nodes.parents[i] = S3D_NO_SLOT;
+            }
+        }
+        g.nodes.alive[ns] = false;
+        g.nodes.geom_kinds[ns] = GEOM_NONE;
+        g.nodes.geom_keys[ns] = "";
+        g.nodes.mesh_cas_keys[ns] = "";
+        g.nodes.visible[ns] = false;
+        g.nodes.slot_map.remove(id);
+        g.nodes.free_slots.push(ns);
+    }
+    let ls = find_light(g, id);
+    if ls != S3D_NO_SLOT {
+        g.lights.alive[ls] = false;
+        g.lights.slot_map.remove(id);
+        g.lights.free_slots.push(ls);
+    }
+    let ms = find_mat(g, id);
+    if ms != S3D_NO_SLOT {
+        for i in 0..g.nodes.alive.len() {
+            if g.nodes.alive[i] && g.nodes.mat_ids[i] == ms {
+                g.nodes.mat_ids[i] = S3D_NO_SLOT;
+            }
+        }
+        g.mats.alive[ms] = false;
+        g.mats.slot_map.remove(id);
+        g.mats.free_slots.push(ms);
+    }
+    g.revision += 1;
+}
+
+/// Apply one `SceneCmd` (all 12 variants) to the retained graph.
+// r[impl scene3d.shokado.graph-waist]
+fn apply_cmd(g: SceneGraph, cmd: SceneCmd) @scans {
+    match cmd {
+        SceneCmd::Reset => {
+            reset_scene_graph(g);
+        }
+        SceneCmd::Mesh { id, geom, dims, mat } => {
+            let s = ensure_node(g, id);
+            let kind = s3d_geom_kind(geom);
+            let (lo, hi, r) = primitive_bounds(kind, dims);
+            let n = g.nodes;
+            n.geom_kinds[s] = kind;
+            n.geom_keys[s] = s3d_geom_key(geom, dims, id);
+            n.geom_dims[s] = dims;
+            n.mesh_revs[s] = n.mesh_revs[s] + 1;
+            n.mat_names[s] = mat;
+            n.mat_ids[s] = find_mat(g, mat);
+            n.local_aabb_min[s] = lo;
+            n.local_aabb_max[s] = hi;
+            n.local_radii[s] = r;
+            n.visible[s] = true;
+            g.revision += 1;
+        }
+        SceneCmd::Buffer { id, pos, norm: _, col: _, idx: _, mat } => {
+            let s = ensure_node(g, id);
+            let n = g.nodes;
+            if pos.len() == 0 {
+                n.geom_kinds[s] = GEOM_NONE;
+                n.geom_keys[s] = "";
+                n.visible[s] = false;
+                n.local_radii[s] = 0.0;
+            } else {
+                let (lo, hi, r) = buffer_bounds(pos);
+                n.geom_kinds[s] = GEOM_BUFFER;
+                n.geom_keys[s] = f"buffer:{id}";
+                n.mesh_revs[s] = n.mesh_revs[s] + 1;
+                n.mat_names[s] = mat;
+                n.mat_ids[s] = find_mat(g, mat);
+                n.local_aabb_min[s] = lo;
+                n.local_aabb_max[s] = hi;
+                n.local_radii[s] = r;
+                n.visible[s] = true;
+            }
+            g.revision += 1;
+        }
+        SceneCmd::Material { id, color, rough, metal, emissive, vertex_colors, opacity, wire } => {
+            set_material(g, id, color, rough, metal, emissive, vertex_colors, opacity, wire);
+        }
+        SceneCmd::Xf { id, x, y, z, yaw, pitch, roll, s } => {
+            let slot = ensure_node(g, id);
+            g.nodes.local_motors[slot] = motor_from_trs(x, y, z, yaw, pitch, roll);
+            g.nodes.local_scales[slot] = s;
+            g.revision += 1;
+        }
+        SceneCmd::Camera { x, y, z, yaw, pitch, fov } => {
+            g.camera.x = x;
+            g.camera.y = y;
+            g.camera.z = z;
+            g.camera.yaw = yaw;
+            g.camera.pitch = pitch;
+            g.camera.fov_deg = fov.clamp(1.0, 175.0);
+        }
+        SceneCmd::Light { id, light, color, ground, intensity, x, y, z } => {
+            set_light(g, id, light, color, ground, intensity, x, y, z, light == "sun");
+        }
+        SceneCmd::Fog { color, near, far } => {
+            let (r, gg, b) = s3d_parse_hex(color);
+            g.fog = FogState {
+                mode = FOG_LINEAR,
+                color_r = r, color_g = gg, color_b = b,
+                near = near.max(0.0),
+                far = far.max(near + 0.1),
+                density = 0.0,
+            };
+        }
+        SceneCmd::Sky { color } => {
+            let (r, gg, b) = s3d_parse_hex(color);
+            g.sky.color_r = r;
+            g.sky.color_g = gg;
+            g.sky.color_b = b;
+        }
+        SceneCmd::Post { preset, amount } => {
+            g.post.preset = s3d_post_kind(preset);
+            g.post.amount = amount;
+            if preset == "comic" {
+                g.post.halftone = if amount > 0.0 { amount } else { 4.5 };
+            } else if preset == "halftone" {
+                g.post.halftone = if amount > 0.0 { amount } else { 6.0 };
+            } else if preset == "bloom" || preset == "cinematic" {
+                g.post.bloom_strength = if amount > 0.0 { (amount * 0.12).clamp(0.0, 1.5) } else { 0.45 };
+                g.post.halftone = 0.0;
+            } else {
+                g.post.halftone = 0.0;
+            }
+        }
+        SceneCmd::Hud { on } => {
+            g.hud_on = on;
+        }
+        SceneCmd::Despawn { id } => {
+            despawn_id(g, id);
+        }
+    }
+}
+
+fn replay_cmds(g: SceneGraph, cmds: [SceneCmd]) {
+    for c in cmds { apply_cmd(g, c); }
+}
+
+/// Live counts of active slots across the three SoA stores.
+fn count_alive_nodes(g: SceneGraph) -> int {
+    let c = 0;
+    for a in g.nodes.alive { if a { c += 1; } }
+    c
+}
+
+fn count_alive_mats(g: SceneGraph) -> int {
+    let c = 0;
+    for a in g.mats.alive { if a { c += 1; } }
+    c
+}
+
+fn count_alive_lights(g: SceneGraph) -> int {
+    let c = 0;
+    for a in g.lights.alive { if a { c += 1; } }
+    c
+}
+
+// ============================================================================
+// §7. Topological Hierarchy Update (Parent Before Child via Depth Sort)
+// ============================================================================
+
+/// Compute node depths and propagate `world_motors`, `world_scales`,
+/// `world_centers`, `world_radii`, and `world_aabb_min/max` strictly parent-before-child.
+// r[impl scene3d.shokado.motor-hierarchy]
+fn update_hierarchy(g: SceneGraph) {
+    let n = g.nodes;
+    let total = n.alive.len();
+    let max_depth = 0;
+    for i in 0..total {
+        if !n.alive[i] { continue; }
+        let d = 0;
+        let p = n.parents[i];
+        let steps = 0;
+        while p != S3D_NO_SLOT && p >= 0 && p < total && n.alive[p] && steps < total {
+            d += 1;
+            p = n.parents[p];
+            steps += 1;
+        }
+        n.depths[i] = d;
+        if d > max_depth { max_depth = d; }
+    }
+    // Topological pass by ascending depth.
+    for depth in 0..(max_depth + 1) {
+        for i in 0..total {
+            if !n.alive[i] || n.depths[i] != depth { continue; }
+            let p = n.parents[i];
+            if p != S3D_NO_SLOT && p >= 0 && p < total && n.alive[p] {
+                n.world_motors[i] = motor_compose(n.world_motors[p], n.local_motors[i]);
+                n.world_scales[i] = n.world_scales[p] * n.local_scales[i];
+            } else {
+                n.world_motors[i] = n.local_motors[i].normalize();
+                n.world_scales[i] = n.local_scales[i];
+            }
+            let ws = n.world_scales[i];
+            let wm = n.world_motors[i];
+            let lc = Vec3 {
+                x = (n.local_aabb_min[i].x + n.local_aabb_max[i].x) * 0.5,
+                y = (n.local_aabb_min[i].y + n.local_aabb_max[i].y) * 0.5,
+                z = (n.local_aabb_min[i].z + n.local_aabb_max[i].z) * 0.5,
+            };
+            n.world_centers[i] = motor_transform_point(wm, ws, lc);
+            n.world_radii[i] = n.local_radii[i] * ws.abs();
+            let (alo, ahi) = transform_aabb(wm, ws, n.local_aabb_min[i], n.local_aabb_max[i]);
+            n.world_aabb_min[i] = alo;
+            n.world_aabb_max[i] = ahi;
+        }
+    }
+}
+
+// ============================================================================
+// §8. Shadow Frustum Enclosure (Directional Sun, Texel-Snapped)
+// ============================================================================
+
+struct ShadowFrustum {
+    valid: bool,
+    light_dir: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    min_x: float,
+    max_x: float,
+    min_y: float,
+    max_y: float,
+    min_z: float,
+    max_z: float,
+    texel_size: float,
+    resolution: int,
+}
+
+fn shadow_basis_from_dir(sun_pos: Vec3) -> (Vec3, Vec3, Vec3) {
+    let fwd = if sun_pos.len() > S3D_EPS { -sun_pos.norm() } else { Vec3 { x = -0.4, y = -0.85, z = -0.3 }.norm() };
+    let ref_up = if fwd.y.abs() > 0.98 { Vec3 { x = 0.0, y = 0.0, z = 1.0 } } else { Vec3 { x = 0.0, y = 1.0, z = 0.0 } };
+    let right = fwd.cross(ref_up).norm();
+    let up = right.cross(fwd).norm();
+    (right, up, fwd)
+}
+
+/// Build an orthographic directional sun shadow frustum that encloses every
+/// visible shadow-casting node's bounding sphere (texel-snapped to kill shimmer).
+// r[impl scene3d.shokado.shadow-frustum]
+fn compute_shadow_frustum(g: SceneGraph) -> ShadowFrustum {
+    let sun_pos = Vec3 { x = 28.0, y = 48.0, z = 18.0 };
+    let found_sun = false;
+    for i in 0..g.lights.alive.len() {
+        if g.lights.alive[i] && g.lights.kinds[i] == LIGHT_SUN && g.lights.cast_shadow[i] {
+            sun_pos = Vec3 { x = g.lights.pos_x[i], y = g.lights.pos_y[i], z = g.lights.pos_z[i] };
+            found_sun = true;
+            break;
+        }
+    }
+    let (right, up, fwd) = shadow_basis_from_dir(sun_pos);
+    let res = g.shadow_resolution.max(256);
+    if !found_sun {
+        return ShadowFrustum {
+            valid = false,
+            light_dir = -fwd,
+            right, up, forward = fwd,
+            min_x = -1.0, max_x = 1.0, min_y = -1.0, max_y = 1.0, min_z = -1.0, max_z = 1.0,
+            texel_size = 2.0 / res.to_float(),
+            resolution = res,
+        };
+    }
+    let any = false;
+    let min_x = 0.0; let max_x = 0.0;
+    let min_y = 0.0; let max_y = 0.0;
+    let min_z = 0.0; let max_z = 0.0;
+    let n = g.nodes;
+    for i in 0..n.alive.len() {
+        if !n.alive[i] || !n.visible[i] || n.geom_kinds[i] == GEOM_NONE || !n.cast_shadow[i] { continue; }
+        let c = n.world_centers[i];
+        let r = n.world_radii[i].max(0.0);
+        let lx = c.dot(right);
+        let ly = c.dot(up);
+        let lz = c.dot(fwd);
+        if !any {
+            min_x = lx - r; max_x = lx + r;
+            min_y = ly - r; max_y = ly + r;
+            min_z = lz - r; max_z = lz + r;
+            any = true;
+        } else {
+            min_x = min_x.min(lx - r); max_x = max_x.max(lx + r);
+            min_y = min_y.min(ly - r); max_y = max_y.max(ly + r);
+            min_z = min_z.min(lz - r); max_z = max_z.max(lz + r);
+        }
+    }
+    if !any {
+        return ShadowFrustum {
+            valid = false,
+            light_dir = -fwd,
+            right, up, forward = fwd,
+            min_x = -1.0, max_x = 1.0, min_y = -1.0, max_y = 1.0, min_z = -1.0, max_z = 1.0,
+            texel_size = 2.0 / res.to_float(),
+            resolution = res,
+        };
+    }
+    // Expand by 1-texel margin and snap bounds to texel grid.
+    let span = (max_x - min_x).max(max_y - min_y).max(2.0);
+    let texel = span / res.to_float();
+    let pad = texel * 2.0;
+    min_x = ((min_x - pad) / texel).floor() * texel;
+    max_x = ((max_x + pad) / texel).ceil() * texel;
+    min_y = ((min_y - pad) / texel).floor() * texel;
+    max_y = ((max_y + pad) / texel).ceil() * texel;
+    min_z = min_z - 8.0;
+    max_z = max_z + 8.0;
+    ShadowFrustum {
+        valid = true,
+        light_dir = -fwd,
+        right, up, forward = fwd,
+        min_x, max_x, min_y, max_y, min_z, max_z,
+        texel_size = texel,
+        resolution = res,
+    }
+}
+
+fn shadow_frustum_encloses_sphere(sf: ShadowFrustum, center: Vec3, radius: float) -> bool {
+    if !sf.valid { return false; }
+    let r = radius.max(0.0);
+    let lx = center.dot(sf.right);
+    let ly = center.dot(sf.up);
+    let lz = center.dot(sf.forward);
+    lx - r >= sf.min_x - S3D_EPS
+        && lx + r <= sf.max_x + S3D_EPS
+        && ly - r >= sf.min_y - S3D_EPS
+        && ly + r <= sf.max_y + S3D_EPS
+        && lz - r >= sf.min_z - S3D_EPS
+        && lz + r <= sf.max_z + S3D_EPS
+}
+
+// ============================================================================
+// §9. GPU-Driven Instanced Batch Planner & Octahedral Impostor LOD Handoff
+// ============================================================================
+
+struct InstancedBatch {
+    batch_key: str,
+    geom_key: str,
+    geom_kind: int,
+    mat_id: int,
+    mesh_cas_key: str,
+    is_impostor: bool,
+    node_slots: [int],
+    world_motors: [Motor3],
+    world_scales: [float],
+    octa_uvs: [(float, float)],
+    impostor_weights: [float],
+}
+
+struct FrameStats {
+    total_nodes: int,
+    visible_nodes: int,
+    culled_nodes: int,
+    full_mesh_instances: int,
+    impostor_instances: int,
+    draw_calls: int,
+    instanced_batches: int,
+    collapse_ratio: float,
+}
+
+struct FramePlan {
+    frustum: Frustum6,
+    shadow: ShadowFrustum,
+    batches: [InstancedBatch],
+    impostor_batches: [InstancedBatch],
+    stats: FrameStats,
+}
+
+/// Plan one rendered frame:
+///   1. Topological `Motor3` hierarchy update.
+///   2. 6-plane frustum extraction & sphere/AABB culling.
+///   3. Screen-size octahedral impostor LOD handoff (reusing `impostor-kit`).
+///   4. Automatic instanced batching grouped by `(geom_key, material_id)`.
+///   5. Texel-snapped directional sun shadow frustum enclosure.
+// r[impl scene3d.shokado.frustum-batch] r[impl scene3d.shokado.impostor-lod]
+fn plan_frame(g: SceneGraph) -> FramePlan {
+    update_hierarchy(g);
+    let frustum = extract_frustum(g.camera);
+    let shadow = compute_shadow_frustum(g);
+    let eye = Vec3 { x = g.camera.x, y = g.camera.y, z = g.camera.z };
+    let fov_rad = g.camera.fov_deg.clamp(1.0, 175.0) * PI / 180.0;
+
+    let batches: [InstancedBatch] = [];
+    let batch_map: {int} = dict::new();
+    let imp_batches: [InstancedBatch] = [];
+    let imp_map: {int} = dict::new();
+
+    let total = 0;
+    let visible = 0;
+    let culled = 0;
+    let full_inst = 0;
+    let imp_inst = 0;
+
+    let n = g.nodes;
+    for i in 0..n.alive.len() {
+        if !n.alive[i] || n.geom_kinds[i] == GEOM_NONE || !n.visible[i] { continue; }
+        total += 1;
+        let c = n.world_centers[i];
+        let r = n.world_radii[i];
+        let in_sphere = frustum_intersects_sphere(frustum, c, r);
+        let in_box = in_sphere && frustum_intersects_aabb(frustum, n.world_aabb_min[i], n.world_aabb_max[i]);
+        if !in_box {
+            n.culled[i] = true;
+            n.impostor_lod[i] = false;
+            n.impostor_weights[i] = 0.0;
+            culled += 1;
+            continue;
+        }
+        // Distance-based octahedral impostor LOD handoff via `impostor-kit`.
+        let to_eye = eye - c;
+        let dist = to_eye.len().max(0.05);
+        let lod_cfg = LodConfig {
+            radius_m = r.max(0.01),
+            full_mesh_px = g.impostor_full_px,
+            fade_band_px = g.impostor_fade_px,
+            cull_px = g.impostor_cull_px,
+        };
+        let dec = evaluate_lod(lod_cfg, dist, fov_rad, g.camera.viewport_h_px, i, 0);
+        let use_imp = match dec.mode {
+            LodMode::Culled => {
+                // Keep large planes/sky-pieces alive; cull tiny far spheres/boxes.
+                if n.geom_kinds[i] != GEOM_PLANE && n.geom_kinds[i] != GEOM_TEXT {
+                    n.culled[i] = true;
+                    culled += 1;
+                    continue;
+                }
+                false
+            }
+            LodMode::Impostor => true,
+            LodMode::CrossFade => dec.impostor_weight >= 0.5,
+            LodMode::FullMesh => false,
+        };
+        n.culled[i] = false;
+        n.impostor_lod[i] = use_imp;
+        n.impostor_weights[i] = dec.impostor_weight;
+        visible += 1;
+
+        let mid = n.mat_ids[i];
+        let gkey = n.geom_keys[i];
+        if use_imp {
+            let bkey = f"imp|{gkey}|{mid}";
+            let uv = octa_encode(to_eye);
+            if let bi? = imp_map.get(bkey) {
+                imp_batches[bi].node_slots.push(i);
+                imp_batches[bi].world_motors.push(n.world_motors[i]);
+                imp_batches[bi].world_scales.push(n.world_scales[i]);
+                imp_batches[bi].octa_uvs.push(uv);
+                imp_batches[bi].impostor_weights.push(dec.impostor_weight);
+            } else {
+                imp_map[bkey] = imp_batches.len();
+                imp_batches.push(InstancedBatch {
+                    batch_key = bkey,
+                    geom_key = gkey,
+                    geom_kind = n.geom_kinds[i],
+                    mat_id = mid,
+                    mesh_cas_key = n.mesh_cas_keys[i],
+                    is_impostor = true,
+                    node_slots = [i],
+                    world_motors = [n.world_motors[i]],
+                    world_scales = [n.world_scales[i]],
+                    octa_uvs = [uv],
+                    impostor_weights = [dec.impostor_weight],
+                });
+            }
+            imp_inst += 1;
+        } else {
+            let bkey = f"{gkey}|{mid}";
+            if let bi? = batch_map.get(bkey) {
+                batches[bi].node_slots.push(i);
+                batches[bi].world_motors.push(n.world_motors[i]);
+                batches[bi].world_scales.push(n.world_scales[i]);
+                batches[bi].octa_uvs.push((0.5, 0.5));
+                batches[bi].impostor_weights.push(0.0);
+            } else {
+                batch_map[bkey] = batches.len();
+                batches.push(InstancedBatch {
+                    batch_key = bkey,
+                    geom_key = gkey,
+                    geom_kind = n.geom_kinds[i],
+                    mat_id = mid,
+                    mesh_cas_key = n.mesh_cas_keys[i],
+                    is_impostor = false,
+                    node_slots = [i],
+                    world_motors = [n.world_motors[i]],
+                    world_scales = [n.world_scales[i]],
+                    octa_uvs = [(0.5, 0.5)],
+                    impostor_weights = [0.0],
+                });
+            }
+            full_inst += 1;
+        }
+    }
+
+    let draws = batches.len() + imp_batches.len();
+    let ratio = if draws > 0 { visible.to_float() / draws.to_float() } else { 1.0 };
+    FramePlan {
+        frustum,
+        shadow,
+        batches,
+        impostor_batches = imp_batches,
+        stats = FrameStats {
+            total_nodes = total,
+            visible_nodes = visible,
+            culled_nodes = culled,
+            full_mesh_instances = full_inst,
+            impostor_instances = imp_inst,
+            draw_calls = draws,
+            instanced_batches = draws,
+            collapse_ratio = ratio,
+        },
+    }
+}
+
+// ============================================================================
+// §10. Pure-Lina Verification Checks & Invariant Laws
+// ============================================================================
+
+// Check 1: Hex color parsing and canonical geometry keys.
+check {
+    let (r, g, b) = s3d_parse_hex("#ff8000");
+    r ≈ 1.0 && (g - 128.0 / 255.0).abs() < 1.0e-5 && b ≈ 0.0
+}
+check s3d_geom_key("box", [1.0, 2.0, 3.0], "a") == s3d_geom_key("box", [1.0, 2.0, 3.0], "b")
+check s3d_geom_key("box", [1.0, 2.0, 3.0], "a") != s3d_geom_key("box", [1.0, 2.5, 3.0], "a")
+check s3d_geom_key("buffer", [], "c1") != s3d_geom_key("buffer", [], "c2")
+
+// Check 2: Motor3 hierarchy composition (90 deg yaw parent + local +Z offset).
+// r[verify scene3d.shokado.motor-hierarchy]
+check {
+    let g = new_scene_graph();
+    apply_cmd(g, SceneCmd::Xf { id = "parent", x = 10.0, y = 2.0, z = 0.0, yaw = PI * 0.5, pitch = 0.0, roll = 0.0, s = 1.0 });
+    apply_cmd(g, SceneCmd::Xf { id = "child", x = 0.0, y = 0.0, z = -4.0, yaw = 0.0, pitch = 0.0, roll = 0.0, s = 1.0 });
+    apply_cmd(g, SceneCmd::Mesh { id = "child", geom = "sphere", dims = [0.5], mat = "" });
+    let ok = set_parent(g, "child", "parent");
+    // Self/cycle parenting must be rejected.
+    let self_rej = !set_parent(g, "parent", "parent");
+    let cyc_rej = !set_parent(g, "parent", "child");
+    update_hierarchy(g);
+    let cs = find_node(g, "child");
+    let wc = g.nodes.world_centers[cs];
+    // Yaw +PI/2 turns local (0,0,-4) to (-4,0,0), shifted by (10,2,0) => (6,2,0).
+    ok && self_rej && cyc_rej
+        && s3d_near(wc.x, 6.0, 1.0e-4)
+        && s3d_near(wc.y, 2.0, 1.0e-4)
+        && s3d_near(wc.z, 0.0, 1.0e-4)
+}
+
+// Check 3: Multi-level out-of-order Motor3 parent chain produces exact composed world pose.
+// r[verify scene3d.shokado.motor-hierarchy]
+check {
+    let g = new_scene_graph();
+    set_parent(g, "c", "b");
+    set_parent(g, "b", "a");
+    apply_cmd(g, SceneCmd::Xf { id = "a", x = 1.0, y = 2.0, z = 3.0, yaw = 0.4, pitch = -0.2, roll = 0.1, s = 2.0 });
+    apply_cmd(g, SceneCmd::Xf { id = "b", x = -2.0, y = 1.5, z = 0.5, yaw = -0.7, pitch = 0.3, roll = 0.0, s = 0.5 });
+    apply_cmd(g, SceneCmd::Xf { id = "c", x = 0.0, y = 3.0, z = -1.0, yaw = 1.1, pitch = 0.0, roll = 0.2, s = 1.0 });
+    apply_cmd(g, SceneCmd::Mesh { id = "c", geom = "box", dims = [1.0, 1.0, 1.0], mat = "" });
+    update_hierarchy(g);
+    let cs = find_node(g, "c");
+    let ma = motor_from_trs(1.0, 2.0, 3.0, 0.4, -0.2, 0.1);
+    let mb = motor_from_trs(-2.0, 1.5, 0.5, -0.7, 0.3, 0.0);
+    let mc = motor_from_trs(0.0, 3.0, -1.0, 1.1, 0.0, 0.2);
+    let expected = motor_compose(motor_compose(ma, mb), mc).origin_shift();
+    let got = g.nodes.world_centers[cs];
+    s3d_near(got.x, expected.x, 1.0e-3)
+        && s3d_near(got.y, expected.y, 1.0e-3)
+        && s3d_near(got.z, expected.z, 1.0e-3)
+        && s3d_near(g.nodes.world_scales[cs], 1.0, 1.0e-5)
+}
+
+// Check 4: Frustum extraction and culling soundness across all 6 planes.
+// r[verify scene3d.shokado.frustum-batch]
+check {
+    let cam = default_camera();
+    cam.x = 0.0; cam.y = 0.0; cam.z = 0.0;
+    cam.yaw = 0.0; cam.pitch = 0.0;
+    cam.fov_deg = 60.0; cam.near = 1.0; cam.far = 50.0; cam.aspect = 1.5;
+    let f = extract_frustum(cam);
+    let in_front = frustum_intersects_sphere(f, Vec3 { x = 0.0, y = 0.0, z = -10.0 }, 1.0);
+    let behind = !frustum_intersects_sphere(f, Vec3 { x = 0.0, y = 0.0, z = 5.0 }, 1.0);
+    let too_far = !frustum_intersects_sphere(f, Vec3 { x = 0.0, y = 0.0, z = -60.0 }, 2.0);
+    let off_right = !frustum_intersects_sphere(f, Vec3 { x = 40.0, y = 0.0, z = -10.0 }, 1.0);
+    let off_top = !frustum_intersects_sphere(f, Vec3 { x = 0.0, y = 30.0, z = -10.0 }, 1.0);
+    let box_in = frustum_intersects_aabb(f, Vec3 { x = -1.0, y = -1.0, z = -12.0 }, Vec3 { x = 1.0, y = 1.0, z = -8.0 });
+    let box_out = !frustum_intersects_aabb(f, Vec3 { x = 30.0, y = 30.0, z = -10.0 }, Vec3 { x = 32.0, y = 32.0, z = -8.0 });
+    // Straddling near plane must remain visible (no false culling).
+    let straddle = frustum_intersects_sphere(f, Vec3 { x = 0.0, y = 0.0, z = -0.5 }, 1.0);
+    in_front && behind && too_far && off_right && off_top && box_in && box_out && straddle
+}
+
+// Check 5: 500-object instancing batch collapse (500 identical boxes -> 1 draw call).
+// r[verify scene3d.shokado.frustum-batch]
+check {
+    let g = new_scene_graph();
+    apply_cmd(g, SceneCmd::Camera { x = 0.0, y = 5.0, z = 12.0, yaw = 0.0, pitch = -0.1, fov = 70.0 });
+    apply_cmd(g, SceneCmd::Material {
+        id = "crate", color = "#c08a3a", rough = 0.75, metal = 0.0,
+        emissive = "#000000", vertex_colors = false, opacity = 1.0, wire = false,
+    });
+    for i in 0..500 {
+        let id = f"crate-{i}";
+        let x = ((i mod 20) - 10).to_float() * 1.4;
+        let z = -15.0 - (i ~/ 20).to_float() * 1.4;
+        apply_cmd(g, SceneCmd::Mesh { id, geom = "box", dims = [1.0, 1.0, 1.0], mat = "crate" });
+        apply_cmd(g, SceneCmd::Xf { id, x, y = 0.5, z, yaw = 0.0, pitch = 0.0, roll = 0.0, s = 1.0 });
+    }
+    let plan = plan_frame(g);
+    plan.stats.total_nodes == 500
+        && plan.stats.visible_nodes > 400
+        && plan.stats.draw_calls <= 2
+        && plan.stats.collapse_ratio > 200.0
+}
+
+// Check 6: Octahedral impostor LOD distance transition (near = full mesh, far = impostor).
+// r[verify scene3d.shokado.impostor-lod]
+check {
+    let g = new_scene_graph();
+    g.impostor_full_px = 140.0;
+    g.impostor_fade_px = 60.0;
+    g.impostor_cull_px = 2.0;
+    apply_cmd(g, SceneCmd::Camera { x = 0.0, y = 2.0, z = 0.0, yaw = 0.0, pitch = 0.0, fov = 60.0 });
+    apply_cmd(g, SceneCmd::Material {
+        id = "tree", color = "#2f7d45", rough = 0.85, metal = 0.0,
+        emissive = "#000000", vertex_colors = false, opacity = 1.0, wire = false,
+    });
+    // Near tree (~8 m away): high projected pixel height -> full mesh.
+    apply_cmd(g, SceneCmd::Mesh { id = "near_tree", geom = "sphere", dims = [2.0], mat = "tree" });
+    apply_cmd(g, SceneCmd::Xf { id = "near_tree", x = 0.0, y = 2.0, z = -8.0, yaw = 0.0, pitch = 0.0, roll = 0.0, s = 1.0 });
+    // Far tree (~120 m away): small projected pixel height -> octahedral impostor.
+    apply_cmd(g, SceneCmd::Mesh { id = "far_tree", geom = "sphere", dims = [2.0], mat = "tree" });
+    apply_cmd(g, SceneCmd::Xf { id = "far_tree", x = 0.0, y = 2.0, z = -120.0, yaw = 0.0, pitch = 0.0, roll = 0.0, s = 1.0 });
+    let plan = plan_frame(g);
+    let ns = find_node(g, "near_tree");
+    let fs = find_node(g, "far_tree");
+    !g.nodes.impostor_lod[ns]
+        && g.nodes.impostor_lod[fs]
+        && plan.stats.full_mesh_instances == 1
+        && plan.stats.impostor_instances == 1
+        && plan.impostor_batches.len() == 1
+        && plan.impostor_batches[0].octa_uvs.len() == 1
+}
+
+// Check 7: Shadow frustum tightly encloses every visible shadow-casting object.
+// r[verify scene3d.shokado.shadow-frustum]
+check {
+    let g = new_scene_graph();
+    apply_cmd(g, SceneCmd::Light { id = "sun", light = "sun", color = "#fff4dd", ground = "#444444", intensity = 2.4, x = 30.0, y = 50.0, z = 20.0 });
+    let pts = [Vec3 { x = -12.0, y = 0.5, z = -10.0 }, Vec3 { x = 8.0, y = 4.0, z = -22.0 }, Vec3 { x = 0.0, y = 1.5, z = 6.0 }];
+    for i in 0..pts.len() {
+        let p = pts[i];
+        let id = f"b-{i}";
+        apply_cmd(g, SceneCmd::Mesh { id, geom = "box", dims = [2.0, 2.0, 2.0], mat = "" });
+        apply_cmd(g, SceneCmd::Xf { id, x = p.x, y = p.y, z = p.z, yaw = 0.0, pitch = 0.0, roll = 0.0, s = 1.0 });
+    }
+    let plan = plan_frame(g);
+    let all_in = true;
+    for i in 0..pts.len() {
+        let slot = find_node(g, f"b-{i}");
+        if !shadow_frustum_encloses_sphere(plan.shadow, g.nodes.world_centers[slot], g.nodes.world_radii[slot]) {
+            all_in = false;
+        }
+    }
+    plan.shadow.valid && all_in && plan.shadow.texel_size > 0.0
+}
+
+// Check 8: All 12 SceneCmd variants, despawn slot recycling, and replay stability.
+// r[verify scene3d.shokado.graph-waist]
+check {
+    let g = new_scene_graph();
+    let cmds: [SceneCmd] = [
+        SceneCmd::Reset,
+        SceneCmd::Sky { color = "#20283a" },
+        SceneCmd::Fog { color = "#20283a", near = 20.0, far = 120.0 },
+        SceneCmd::Light { id = "sun", light = "sun", color = "#fff0d0", ground = "#444444", intensity = 2.5, x = 18.0, y = 30.0, z = 12.0 },
+        SceneCmd::Material { id = "car", color = "#d83a2a", rough = 0.35, metal = 0.3, emissive = "#000000", vertex_colors = false, opacity = 1.0, wire = false },
+        SceneCmd::Mesh { id = "car", geom = "box", dims = [1.8, 0.6, 3.6], mat = "car" },
+        SceneCmd::Buffer { id = "tri", pos = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0], norm = [], col = [], idx = [0, 1, 2], mat = "car" },
+        SceneCmd::Xf { id = "car", x = 0.0, y = 1.0, z = -4.0, yaw = 0.2, pitch = 0.0, roll = 0.0, s = 1.0 },
+        SceneCmd::Camera { x = 0.0, y = 3.0, z = 8.0, yaw = 0.0, pitch = -0.2, fov = 60.0 },
+        SceneCmd::Post { preset = "comic", amount = 4.0 },
+        SceneCmd::Hud { on = false },
+        SceneCmd::Despawn { id = "tri" },
+    ];
+    replay_cmds(g, cmds);
+    let after1_nodes = count_alive_nodes(g);
+    let after1_mats = count_alive_mats(g);
+    let after1_lights = count_alive_lights(g);
+    let hud1 = g.hud_on;
+    let post1 = g.post.preset;
+    // Replay the same session from Reset: must produce identical counts & state.
+    replay_cmds(g, cmds);
+    let glb_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let glb_ok = set_glb_mesh(g, "car", "assets/glb", glb_hash, 1.8, "car");
+    let glb_bad = !set_glb_mesh(g, "car", "../bad", "not-a-hash", 1.8, "car");
+    let car_slot = find_node(g, "car");
+    // Material extension (clearcoat/wetness/toon) preserves base material slot.
+    let ms = set_material_ext(g, "car", 0.9, 0.08, 0.4, 1.2, 3, 0.35, false);
+    after1_nodes == 1
+        && after1_mats == 1
+        && after1_lights == 1
+        && !hud1
+        && post1 == POST_COMIC
+        && count_alive_nodes(g) == 1
+        && count_alive_mats(g) == 1
+        && count_alive_lights(g) == 1
+        && glb_ok
+        && glb_bad
+        && g.nodes.geom_kinds[car_slot] == GEOM_GLB
+        && g.nodes.mesh_revs[car_slot] >= 2
+        && g.mats.clearcoat[ms] ≈ 0.9
+        && g.mats.wetness[ms] ≈ 0.4
+}
+
+// Check 9: Despawning a parent detaches children cleanly and recycles its slot.
+// r[verify scene3d.shokado.motor-hierarchy] r[verify scene3d.shokado.graph-waist]
+check {
+    let g = new_scene_graph();
+    apply_cmd(g, SceneCmd::Mesh { id = "root", geom = "box", dims = [1.0, 1.0, 1.0], mat = "" });
+    apply_cmd(g, SceneCmd::Mesh { id = "kid", geom = "sphere", dims = [0.5], mat = "" });
+    set_parent(g, "kid", "root");
+    let root_slot = find_node(g, "root");
+    apply_cmd(g, SceneCmd::Despawn { id = "root" });
+    let kid_slot = find_node(g, "kid");
+    let detached = g.nodes.parents[kid_slot] == S3D_NO_SLOT;
+    apply_cmd(g, SceneCmd::Mesh { id = "reused", geom = "capsule", dims = [0.3, 1.0], mat = "" });
+    let reused_slot = find_node(g, "reused");
+    detached && find_node(g, "root") == S3D_NO_SLOT && reused_slot == root_slot && count_alive_nodes(g) == 2
+}
+
+// Check 10: Custom Buffer bounds and empty-buffer hiding.
+// r[verify scene3d.shokado.graph-waist]
+check {
+    let g = new_scene_graph();
+    apply_cmd(g, SceneCmd::Buffer {
+        id = "chunk",
+        pos = [0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 2.0, 6.0],
+        norm = [],
+        col = [],
+        idx = [0, 1, 2],
+        mat = "",
+    });
+    let s = find_node(g, "chunk");
+    let has_bounds = g.nodes.visible[s] && g.nodes.local_radii[s] > 3.0 && g.nodes.local_aabb_max[s].z ≈ 6.0;
+    apply_cmd(g, SceneCmd::Buffer { id = "chunk", pos = [], norm = [], col = [], idx = [], mat = "" });
+    has_bounds && !g.nodes.visible[s] && g.nodes.geom_kinds[s] == GEOM_NONE
+}

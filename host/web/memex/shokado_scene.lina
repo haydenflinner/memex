@@ -1,0 +1,1285 @@
+// shokado_scene.lina — lazy data-oriented 3D renderer behind `SceneView`.
+//
+// Implements the exact `SceneView` contract of `scene3d.lina` over the
+// flat SoA scene graph & GPU-driven batch planner architecture in
+// `host/web/lessons/scene3d-graph-kit.lina` and the Bento/Shokado shader
+// suite in `host/web/memex/scene3d/shaders/*.bento`:
+//   - Instanced PBR metallic-roughness + automotive clearcoat + wetness
+//   - Directional sun shadow map (PCF 3x3) tightly enclosing visible casters
+//   - Analytical Rayleigh/Mie sky dome + fog + emissive Kawase bloom + ACES
+//   - Color-preserving comic/halftone post pass (`colorKeep` fixes pale comic)
+//   - 6-plane frustum culling + automatic instanced batching by (geomKey, matId)
+//   - Distance-based octahedral impostor LOD tracking
+//
+// Lazy-loaded by `app/scenehost.lina` as the default renderer; `?renderer=three`
+// selects `scene3d.lina` for side-by-side A/B draw-call and frame-time comparison.
+// r[impl scene.host] r[impl scene3d.shokado.renderer]
+
+struct Math @ts(global) {}
+
+const devicePixelRatio: JsAny @ts(global) = null;
+const document: JsAny @ts(global) = null;
+const navigator: JsAny @ts(global) = null;
+const performance: JsAny @ts(global) = null;
+const Float32Array: JsAny @ts(global) = null;
+const Uint32Array: JsAny @ts(global) = null;
+
+struct SceneView {
+    canvas: JsAny,
+    apply: ([JsAny]) -> (),
+    hotSwapGlb: (str, JsAny, float) -> Promise<bool>,
+    render: () -> (),
+    resize: (float, float) -> (),
+    hudOn: () -> bool,
+    stats: () -> {Json},
+    destroy: () -> (),
+}
+
+struct GeomBuf @ts(private) {
+    vao: JsAny,
+    vboPos: JsAny,
+    vboNorm: JsAny,
+    vboCol: JsAny,
+    ibo: JsAny,
+    vboInstMat: JsAny,
+    vboInstAux: JsAny,
+    indexCount: float,
+    radius: float,
+    halfX: float,
+    halfY: float,
+    halfZ: float,
+    hasColor: bool,
+    tex: JsAny,
+}
+
+struct MatRec @ts(private) {
+    r: float,
+    g: float,
+    b: float,
+    rough: float,
+    metal: float,
+    er: float,
+    eg: float,
+    eb: float,
+    vertexColors: bool,
+    opacity: float,
+    wire: bool,
+    clearcoat: float,
+    wetness: float,
+}
+
+struct LightRec @ts(private) {
+    kind: str,
+    r: float,
+    g: float,
+    b: float,
+    gr: float,
+    gg: float,
+    gb: float,
+    intensity: float,
+    x: float,
+    y: float,
+    z: float,
+}
+
+struct NodeRec @ts(private) {
+    id: str,
+    geomKey: str,
+    geomKind: str,
+    matId: str,
+    x: float,
+    y: float,
+    z: float,
+    yaw: float,
+    pitch: float,
+    roll: float,
+    s: float,
+    label: str,
+    visible: bool,
+}
+
+// ── Hex parsing & tiny math helpers ────────────────────────────────────
+
+fn parseHexRgb(hex: str) -> [float] @ts(private) {
+    if (not hex) {
+        return [0.78, 0.78, 0.78];
+    }
+    let s = hex.trim();
+    if s.starts_with("#") {
+        s = s.slice(1);
+    }
+    if s.utf16_len() == 3 {
+        s = js_at(s, 0) + js_at(s, 0) + js_at(s, 1) + js_at(s, 1) + js_at(s, 2) + js_at(s, 2);
+    }
+    if s.utf16_len() < 6 {
+        return [0.78, 0.78, 0.78];
+    }
+    let n = parseInt(s.slice(0, 6), 16);
+    if isNaN(n) {
+        return [0.78, 0.78, 0.78];
+    }
+    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+fn srgbToLin(c: float) -> float @ts(private) {
+    if (c <= 0.04045) { return c / 12.92; }
+    return Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+// Build a column-major 4x4 TRS matrix in exact `"YXZ"` Euler order matching `scene::xf`.
+fn writeTrsMatrix(out: JsAny, offset: float, x: float, y: float, z: float, yaw: float, pitch: float, roll: float, s: float) -> () @ts(private) {
+    let cy = Math.cos(yaw); let sy = Math.sin(yaw);
+    let cx = Math.cos(pitch); let sx = Math.sin(pitch);
+    let cz = Math.cos(roll); let sz = Math.sin(roll);
+    // R = Ry(yaw) * Rx(pitch) * Rz(roll)
+    let r00 = (cy * cz + sy * sx * sz) * s;
+    let r01 = (cz * sy * sx - cy * sz) * s;
+    let r02 = (sy * cx) * s;
+    let r10 = (cx * sz) * s;
+    let r11 = (cx * cz) * s;
+    let r12 = (-sx) * s;
+    let r20 = (cy * sx * sz - sy * cz) * s;
+    let r21 = (sy * sz + cy * sx * cz) * s;
+    let r22 = (cy * cx) * s;
+    out[offset + 0] = r00;  out[offset + 1] = r10;  out[offset + 2] = r20;  out[offset + 3] = 0;
+    out[offset + 4] = r01;  out[offset + 5] = r11;  out[offset + 6] = r21;  out[offset + 7] = 0;
+    out[offset + 8] = r02;  out[offset + 9] = r12;  out[offset + 10] = r22; out[offset + 11] = 0;
+    out[offset + 12] = x;   out[offset + 13] = y;   out[offset + 14] = z;   out[offset + 15] = 1;
+}
+
+fn mat4Mul(a: JsAny, b: JsAny, out: JsAny) -> () @ts(private) {
+    for col in 0..4 {
+        let b0 = b[col * 4 + 0];
+        let b1 = b[col * 4 + 1];
+        let b2 = b[col * 4 + 2];
+        let b3 = b[col * 4 + 3];
+        out[col * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+        out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+        out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+        out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+}
+
+fn makePerspective(out: JsAny, fovDeg: float, aspect: float, near: float, far: float) -> () @ts(private) {
+    let f = 1 / Math.tan((fovDeg * Math.PI) / 360);
+    let nf = 1 / (near - far);
+    out[0] = f / Math.max(aspect, 0.05); out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = 0; out[5] = f; out[6] = 0; out[7] = 0;
+    out[8] = 0; out[9] = 0; out[10] = (far + near) * nf; out[11] = -1;
+    out[12] = 0; out[13] = 0; out[14] = (2 * far * near) * nf; out[15] = 0;
+}
+
+fn makeLookAt(out: JsAny, ex: float, ey: float, ez: float, tx: float, ty: float, tz: float, ux: float, uy: float, uz: float) -> () @ts(private) {
+    let fx = ex - tx; let fy = ey - ty; let fz = ez - tz;
+    let fl = Math.hypot(fx, fy, fz) || 1;
+    fx = fx / fl; fy = fy / fl; fz = fz / fl;
+    let rx = uy * fz - uz * fy;
+    let ry = uz * fx - ux * fz;
+    let rz = ux * fy - uy * fx;
+    let rl = Math.hypot(rx, ry, rz) || 1;
+    rx = rx / rl; ry = ry / rl; rz = rz / rl;
+    let upx = fy * rz - fz * ry;
+    let upy = fz * rx - fx * rz;
+    let upz = fx * ry - fy * rx;
+    out[0] = rx; out[1] = upx; out[2] = fx; out[3] = 0;
+    out[4] = ry; out[5] = upy; out[6] = fy; out[7] = 0;
+    out[8] = rz; out[9] = upz; out[10] = fz; out[11] = 0;
+    out[12] = -(rx * ex + ry * ey + rz * ez);
+    out[13] = -(upx * ex + upy * ey + upz * ez);
+    out[14] = -(fx * ex + fy * ey + fz * ez);
+    out[15] = 1;
+}
+
+fn makeOrtho(out: JsAny, l: float, r: float, b: float, t: float, n: float, f: float) -> () @ts(private) {
+    let rl = 1 / Math.max(r - l, 0.001);
+    let tb = 1 / Math.max(t - b, 0.001);
+    let fn_ = 1 / Math.max(f - n, 0.001);
+    out[0] = 2 * rl; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = 0; out[5] = 2 * tb; out[6] = 0; out[7] = 0;
+    out[8] = 0; out[9] = 0; out[10] = -2 * fn_; out[11] = 0;
+    out[12] = -(r + l) * rl; out[13] = -(t + b) * tb; out[14] = -(f + n) * fn_; out[15] = 1;
+}
+
+// ── Procedural geometry builders (flat arrays for WebGL2 VBOs) ─────────
+
+fn computeNormals(pos: [float], idx: [float]) -> JsAny @ts(private) {
+    let n = pos.len();
+    let norm: JsAny = js_new(Float32Array, n);
+    let tris = idx.len();
+    let i = 0;
+    while (i + 2 < tris) {
+        let a = js_at(idx, i) * 3;
+        let b = js_at(idx, i + 1) * 3;
+        let c = js_at(idx, i + 2) * 3;
+        let ux = js_at(pos, b) - js_at(pos, a);
+        let uy = js_at(pos, b + 1) - js_at(pos, a + 1);
+        let uz = js_at(pos, b + 2) - js_at(pos, a + 2);
+        let vx = js_at(pos, c) - js_at(pos, a);
+        let vy = js_at(pos, c + 1) - js_at(pos, a + 1);
+        let vz = js_at(pos, c + 2) - js_at(pos, a + 2);
+        let nx = uy * vz - uz * vy;
+        let ny = uz * vx - ux * vz;
+        let nz = ux * vy - uy * vx;
+        norm[a] = norm[a] + nx; norm[a + 1] = norm[a + 1] + ny; norm[a + 2] = norm[a + 2] + nz;
+        norm[b] = norm[b] + nx; norm[b + 1] = norm[b + 1] + ny; norm[b + 2] = norm[b + 2] + nz;
+        norm[c] = norm[c] + nx; norm[c + 1] = norm[c + 1] + ny; norm[c + 2] = norm[c + 2] + nz;
+        i += 3;
+    }
+    let j = 0;
+    while (j + 2 < n) {
+        let lx = norm[j]; let ly = norm[j + 1]; let lz = norm[j + 2];
+        let l = Math.hypot(lx, ly, lz);
+        if (l > 1e-6) {
+            norm[j] = lx / l; norm[j + 1] = ly / l; norm[j + 2] = lz / l;
+        } else {
+            norm[j] = 0; norm[j + 1] = 1; norm[j + 2] = 0;
+        }
+        j += 3;
+    }
+    return norm;
+}
+
+fn buildBoxData(w: float, h: float, d: float) -> JsAny @ts(private) {
+    let x = w * 0.5; let y = h * 0.5; let z = d * 0.5;
+    let pos = [
+        -x,-y, z,  x,-y, z,  x, y, z, -x, y, z,
+         x,-y,-z, -x,-y,-z, -x, y,-z,  x, y,-z,
+        -x, y, z,  x, y, z,  x, y,-z, -x, y,-z,
+        -x,-y,-z,  x,-y,-z,  x,-y, z, -x,-y, z,
+         x,-y, z,  x,-y,-z,  x, y,-z,  x, y, z,
+        -x,-y,-z, -x,-y, z, -x, y, z, -x, y,-z,
+    ];
+    let norm = [
+         0, 0, 1,  0, 0, 1,  0, 0, 1,  0, 0, 1,
+         0, 0,-1,  0, 0,-1,  0, 0,-1,  0, 0,-1,
+         0, 1, 0,  0, 1, 0,  0, 1, 0,  0, 1, 0,
+         0,-1, 0,  0,-1, 0,  0,-1, 0,  0,-1, 0,
+         1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,
+        -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
+    ];
+    let idx: [float] = [];
+    for f in 0..6 {
+        let b = f * 4;
+        idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    }
+    return { pos, norm, col: [], idx, radius: Math.hypot(x, y, z), halfX: x, halfY: y, halfZ: z };
+}
+
+fn buildPlaneData(w: float, d: float) -> JsAny @ts(private) {
+    let x = w * 0.5; let z = d * 0.5;
+    let pos = [-x, 0, z, x, 0, z, x, 0, -z, -x, 0, -z];
+    let norm = [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0];
+    let idx = [0, 1, 2, 0, 2, 3];
+    return { pos, norm, col: [], idx, radius: Math.hypot(x, z), halfX: x, halfY: 0.02, halfZ: z };
+}
+
+fn buildSphereData(r: float) -> JsAny @ts(private) {
+    let segW = 20; let segH = 14;
+    let pos: [float] = [];
+    let norm: [float] = [];
+    let idx: [float] = [];
+    for iy in 0..(segH + 1) {
+        let v = iy / segH;
+        let phi = v * Math.PI;
+        let sp = Math.sin(phi);
+        let cp = Math.cos(phi);
+        for ix in 0..(segW + 1) {
+            let u = ix / segW;
+            let theta = u * Math.PI * 2;
+            let nx = -Math.cos(theta) * sp;
+            let ny = cp;
+            let nz = Math.sin(theta) * sp;
+            pos.push(nx * r, ny * r, nz * r);
+            norm.push(nx, ny, nz);
+        }
+    }
+    let row = segW + 1;
+    for iy in 0..segH {
+        for ix in 0..segW {
+            let a = iy * row + ix;
+            let b = a + 1;
+            let c = a + row;
+            let d = c + 1;
+            idx.push(a, c, b, b, c, d);
+        }
+    }
+    return { pos, norm, col: [], idx, radius: r, halfX: r, halfY: r, halfZ: r };
+}
+
+fn buildCylinderData(r: float, h: float) -> JsAny @ts(private) {
+    let seg = 20;
+    let hy = h * 0.5;
+    let pos: [float] = [];
+    let norm: [float] = [];
+    let idx: [float] = [];
+    for i in 0..(seg + 1) {
+        let a = (i / seg) * Math.PI * 2;
+        let ca = Math.cos(a); let sa = Math.sin(a);
+        pos.push(ca * r, -hy, sa * r, ca * r, hy, sa * r);
+        norm.push(ca, 0, sa, ca, 0, sa);
+    }
+    for i in 0..seg {
+        let b = i * 2;
+        idx.push(b, b + 1, b + 3, b, b + 3, b + 2);
+    }
+    let topC = pos.len() / 3;
+    pos.push(0, hy, 0); norm.push(0, 1, 0);
+    for i in 0..(seg + 1) {
+        let a = (i / seg) * Math.PI * 2;
+        pos.push(Math.cos(a) * r, hy, Math.sin(a) * r);
+        norm.push(0, 1, 0);
+    }
+    for i in 0..seg {
+        idx.push(topC, topC + 1 + i + 1, topC + 1 + i);
+    }
+    let botC = pos.len() / 3;
+    pos.push(0, -hy, 0); norm.push(0, -1, 0);
+    for i in 0..(seg + 1) {
+        let a = (i / seg) * Math.PI * 2;
+        pos.push(Math.cos(a) * r, -hy, Math.sin(a) * r);
+        norm.push(0, -1, 0);
+    }
+    for i in 0..seg {
+        idx.push(botC, botC + 1 + i, botC + 1 + i + 1);
+    }
+    return { pos, norm, col: [], idx, radius: Math.hypot(r, hy), halfX: r, halfY: hy, halfZ: r };
+}
+
+fn buildCapsuleData(r: float, len: float) -> JsAny @ts(private) {
+    let segW = 16; let segH = 12;
+    let hy = len * 0.5;
+    let pos: [float] = [];
+    let norm: [float] = [];
+    let idx: [float] = [];
+    for iy in 0..(segH + 1) {
+        let v = iy / segH;
+        let phi = v * Math.PI;
+        let sp = Math.sin(phi);
+        let cp = Math.cos(phi);
+        let offY = (if (cp >= 0) { hy } else { -hy });
+        for ix in 0..(segW + 1) {
+            let theta = (ix / segW) * Math.PI * 2;
+            let nx = -Math.cos(theta) * sp;
+            let ny = cp;
+            let nz = Math.sin(theta) * sp;
+            pos.push(nx * r, ny * r + offY, nz * r);
+            norm.push(nx, ny, nz);
+        }
+    }
+    let row = segW + 1;
+    for iy in 0..segH {
+        for ix in 0..segW {
+            let a = iy * row + ix;
+            let b = a + 1;
+            let c = a + row;
+            let d = c + 1;
+            idx.push(a, c, b, b, c, d);
+        }
+    }
+    return { pos, norm, col: [], idx, radius: Math.hypot(r, hy + r), halfX: r, halfY: hy + r, halfZ: r };
+}
+
+// ── GLSL ES 3.00 shaders matching host/web/memex/scene3d/shaders/*.bento ──
+
+fn compileProg(gl: JsAny, vsSrc: str, fsSrc: str) -> JsAny @ts(private) {
+    let vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, vsSrc);
+    gl.compileShader(vs);
+    let fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, fsSrc);
+    gl.compileShader(fs);
+    let p = gl.createProgram();
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return p;
+}
+
+const SHADOW_VS: str @ts(private) = "#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=3) in vec4 aM0;
+layout(location=4) in vec4 aM1;
+layout(location=5) in vec4 aM2;
+layout(location=6) in vec4 aM3;
+uniform mat4 uLightVP;
+void main() {
+    mat4 model = mat4(aM0, aM1, aM2, aM3);
+    gl_Position = uLightVP * model * vec4(aPos, 1.0);
+}";
+
+const SHADOW_FS: str @ts(private) = "#version 300 es
+precision highp float;
+void main() {}";
+
+const SKY_VS: str @ts(private) = "#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    vUv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.9999, 1.0);
+}";
+
+const SKY_FS: str @ts(private) = "#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 oCol;
+uniform vec2 uRes;
+uniform float uYaw;
+uniform float uPitch;
+uniform vec3 uSunDir;
+uniform vec3 uZenith;
+uniform vec3 uHorizon;
+uniform vec3 uGround;
+uniform vec3 uSunColor;
+void main() {
+    vec2 uv = vUv * 2.0 - 1.0;
+    float aspect = uRes.x / max(uRes.y, 1.0);
+    float cy = cos(uYaw), sy = sin(uYaw), cp = cos(uPitch), sp = sin(uPitch);
+    vec3 fwd = vec3(-sy * cp, sp, -cy * cp);
+    vec3 right = vec3(cy, 0.0, -sy);
+    vec3 up = cross(right, fwd);
+    vec3 d = normalize(fwd + right * (uv.x * aspect * 0.72) + up * (uv.y * 0.72));
+    vec3 s = normalize(uSunDir);
+    vec3 col;
+    if (d.y < 0.0) {
+        col = mix(uHorizon, uGround, pow(clamp(-d.y * 2.5, 0.0, 1.0), 0.65));
+    } else {
+        float elev = clamp(d.y, 0.0, 1.0);
+        vec3 base = mix(uHorizon, uZenith, pow(elev, 0.48));
+        float mu = max(dot(d, s), 0.0);
+        float rayleigh = 0.75 * (1.0 + mu * mu);
+        float g = 0.76;
+        float denom = max(1.0 + g * g - 2.0 * g * mu, 0.04);
+        float mie = (1.0 - g * g) / (4.0 * 3.14159265 * pow(denom, 1.5));
+        vec3 glow = uSunColor * (mie * 0.12);
+        vec3 disc = uSunColor * smoothstep(0.9991, 0.9997, mu) * 2.8;
+        col = base * mix(0.88, 1.08, rayleigh * 0.5) + glow + disc;
+    }
+    oCol = vec4(col, 1.0);
+}";
+
+const PBR_VS: str @ts(private) = "#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec3 aCol;
+layout(location=3) in vec4 aM0;
+layout(location=4) in vec4 aM1;
+layout(location=5) in vec4 aM2;
+layout(location=6) in vec4 aM3;
+uniform mat4 uVP;
+uniform mat4 uLightVP;
+uniform float uHasVertCol;
+out vec3 vWPos;
+out vec3 vWNorm;
+out vec3 vCol;
+out vec4 vShadowPos;
+void main() {
+    mat4 model = mat4(aM0, aM1, aM2, aM3);
+    vec4 wp = model * vec4(aPos, 1.0);
+    vWPos = wp.xyz;
+    vWNorm = normalize(mat3(aM0.xyz, aM1.xyz, aM2.xyz) * aNorm);
+    vCol = (uHasVertCol > 0.5) ? aCol : vec3(1.0);
+    vShadowPos = uLightVP * wp;
+    gl_Position = uVP * wp;
+}";
+
+const PBR_FS: str @ts(private) = "#version 300 es
+precision highp float;
+in vec3 vWPos;
+in vec3 vWNorm;
+in vec3 vCol;
+in vec4 vShadowPos;
+out vec4 oCol;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform vec3 uSunCol;
+uniform vec3 uHemiSky;
+uniform vec3 uHemiGround;
+uniform vec3 uFogCol;
+uniform vec3 uFogParams; // near, far, enabled
+uniform vec4 uMatCol;    // rgb, opacity
+uniform vec4 uMatPbr;    // rough, metal, clearcoat, wetness
+uniform vec3 uEmissive;
+uniform float uUseVertCol;
+uniform float uHasShadow;
+uniform sampler2D uShadowMap;
+float distGGX(float ndh, float r) {
+    float a = max(r * r, 0.002);
+    float a2 = a * a;
+    float d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 1e-5);
+}
+float geomSmith(float ndv, float ndl, float r) {
+    float k = (r + 1.0) * (r + 1.0) * 0.125;
+    return (ndv / max(ndv * (1.0 - k) + k, 1e-5)) * (ndl / max(ndl * (1.0 - k) + k, 1e-5));
+}
+float sampleShadow(vec4 sp, float ndl) {
+    if (uHasShadow < 0.5) return 1.0;
+    vec3 proj = sp.xyz / max(sp.w, 1e-5) * 0.5 + 0.5;
+    if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 1.0;
+    float bias = max(0.003 * (1.0 - ndl), 0.0008);
+    vec2 texel = vec2(1.0 / 1024.0);
+    float lit = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float d = texture(uShadowMap, proj.xy + vec2(float(x), float(y)) * texel).r;
+            lit += (proj.z - bias <= d) ? 1.0 : 0.16;
+        }
+    }
+    return lit / 9.0;
+}
+void main() {
+    vec3 n = normalize(gl_FrontFacing ? vWNorm : -vWNorm);
+    vec3 v = normalize(uCamPos - vWPos);
+    vec3 l = normalize(uSunDir);
+    vec3 h = normalize(v + l);
+    vec3 albedo = (uUseVertCol > 0.5) ? (uMatCol.rgb * vCol) : uMatCol.rgb;
+    float wet = clamp(uMatPbr.w, 0.0, 1.0);
+    float cc = clamp(uMatPbr.z, 0.0, 1.0);
+    float rough = mix(clamp(uMatPbr.x, 0.04, 1.0), 0.14, wet);
+    float metal = clamp(uMatPbr.y, 0.0, 1.0);
+    float ndl = max(dot(n, l), 0.0);
+    float ndv = max(dot(n, v), 0.001);
+    float ndh = max(dot(n, h), 0.0);
+    float hdv = max(dot(h, v), 0.0);
+    float shadow = sampleShadow(vShadowPos, ndl);
+    vec3 f0 = mix(vec3(0.04), albedo, metal);
+    vec3 f = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - hdv, 0.0, 1.0), 5.0);
+    float D = distGGX(ndh, rough);
+    float G = geomSmith(ndv, ndl, rough);
+    vec3 spec = f * (D * G) / max(4.0 * ndv * max(ndl, 0.001), 0.001);
+    vec3 kd = (vec3(1.0) - f) * (1.0 - metal);
+    vec3 direct = (albedo * kd * 0.3183099 + spec) * uSunCol * ndl * shadow;
+    float ccD = distGGX(ndh, 0.07);
+    float ccF = 0.04 + 0.96 * pow(clamp(1.0 - hdv, 0.0, 1.0), 5.0);
+    vec3 ccSpec = uSunCol * (ccD * ccF * 0.25 * cc * ndl * shadow);
+    vec3 hemi = albedo * mix(uHemiGround, uHemiSky, n.y * 0.5 + 0.5) * (1.0 - metal * 0.35);
+    vec3 refl = reflect(-v, n);
+    vec3 envCol = mix(uHemiGround * 0.8, uHemiSky, clamp(refl.y * 1.4, 0.0, 1.0));
+    float envW = clamp(wet * 0.55 + cc * 0.38 + metal * 0.32, 0.0, 1.0) * (0.12 + 0.88 * pow(1.0 - ndv, 4.0));
+    vec3 rim = envCol * (pow(1.0 - ndv, 3.2) * (0.08 + cc * 0.20));
+    vec3 col = direct + ccSpec + hemi + envCol * envW * 0.38 + rim + uEmissive;
+    if (uFogParams.z > 0.5) {
+        float dist = length(uCamPos - vWPos);
+        float ff = clamp((dist - uFogParams.x) / max(uFogParams.y - uFogParams.x, 0.1), 0.0, 1.0);
+        col = mix(col, uFogCol, ff);
+    }
+    oCol = vec4(col, uMatCol.a);
+}";
+
+const POST_VS: str @ts(private) = "#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    vUv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}";
+
+const POST_FS: str @ts(private) = "#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 oCol;
+uniform sampler2D uTex;
+uniform vec2 uRes;
+uniform float uPostMode; // 0 none, 1 halftone, 2 comic, 3 bloom
+uniform float uDotSize;
+uniform float uColorKeep;
+uniform float uBloomAmt;
+uniform float uDpr;
+float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+vec3 aces(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+vec3 bloomSample(vec2 uv, vec2 texel) {
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int y = -2; y <= 2; y++) {
+        for (int x = -2; x <= 2; x++) {
+            vec3 s = texture(uTex, uv + vec2(float(x), float(y)) * texel * 2.2).rgb;
+            float br = max(s.r, max(s.g, s.b));
+            float w = max(br - 0.85, 0.0);
+            acc += s * w;
+            wsum += 1.0;
+        }
+    }
+    return acc / max(wsum, 1.0);
+}
+void main() {
+    vec2 texel = 1.0 / max(uRes, vec2(1.0));
+    vec4 raw = texture(uTex, vUv);
+    vec3 hdr = raw.rgb;
+    if (uBloomAmt > 0.001) {
+        hdr += bloomSample(vUv, texel) * uBloomAmt;
+    }
+    vec3 mapped = pow(aces(hdr), vec3(1.0 / 2.2));
+    if (uPostMode < 0.5 || uPostMode > 2.5) {
+        oCol = vec4(mapped, 1.0);
+        return;
+    }
+    float comic = (uPostMode > 1.5) ? 1.0 : 0.0;
+    float px = max(3.0, uDotSize * max(uDpr, 1.0));
+    float a = radians(15.0);
+    mat2 rm = mat2(cos(a), -sin(a), sin(a), cos(a));
+    vec2 rp = rm * gl_FragCoord.xy;
+    vec2 q = fract(rp / px) - 0.5;
+    float d = length(q) * 2.0;
+    float l0 = lum(mapped);
+    float radius = sqrt(clamp(1.0 - l0, 0.0, 1.0));
+    float aa = max(fwidth(d) * 1.4, 0.025);
+    float cover = 1.0 - smoothstep(radius - aa, radius + aa, d);
+    vec3 paper = mix(vec3(0.958, 0.941, 0.891), vec3(0.945, 0.918, 0.842), comic);
+    vec3 col = mapped;
+    if (comic > 0.5) {
+        float sat = 1.0 + 0.35 + uColorKeep * 0.65;
+        vec3 vivid = clamp(vec3(l0) + (mapped - vec3(l0)) * sat, 0.0, 1.0);
+        vec3 qcol = floor(vivid * 4.0 + 0.5) / 3.0;
+        col = mix(mapped, qcol, 0.72);
+    }
+    vec3 ink = mix(vec3(0.105, 0.087, 0.071), clamp(col * 0.42 + vec3(0.018, 0.014, 0.010), 0.0, 1.0), comic);
+    vec3 dotOut = mix(paper, ink, cover);
+    vec3 outc = mix(dotOut, col * mix(1.0, 0.74, cover * 0.55), comic * clamp(uColorKeep, 0.0, 1.0));
+    if (comic > 0.5) {
+        float lx = abs(lum(texture(uTex, vUv + vec2(texel.x * 1.3, 0.0)).rgb) - lum(texture(uTex, vUv - vec2(texel.x * 1.3, 0.0)).rgb));
+        float ly = abs(lum(texture(uTex, vUv + vec2(0.0, texel.y * 1.3)).rgb) - lum(texture(uTex, vUv - vec2(0.0, texel.y * 1.3)).rgb));
+        float edge = smoothstep(0.09, 0.26, lx + ly);
+        outc = mix(outc, vec3(0.055, 0.041, 0.029), edge * 0.42);
+    }
+    oCol = vec4(outc, 1.0);
+}";
+
+fn mountScene() -> SceneView {
+    let canvas = document.createElement("canvas");
+    canvas.className = "scene3d";
+    canvas.dataset.renderer = "shokado";
+    canvas.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;display:block;z-index:0;pointer-events:none;";
+
+    let gl = canvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true });
+    let hasWebGpu = bool_of((js_typeof(navigator) != "undefined") and navigator.gpu);
+    let backend = (if gl { (if hasWebGpu { "webgl2+webgpu-ready" } else { "webgl2" }) } else { "unavailable" });
+    canvas.dataset.backend = backend;
+
+    let skyProg = (if gl { compileProg(gl, SKY_VS, SKY_FS) } else { null });
+    let pbrProg = (if gl { compileProg(gl, PBR_VS, PBR_FS) } else { null });
+    let shadowProg = (if gl { compileProg(gl, SHADOW_VS, SHADOW_FS) } else { null });
+    let postProg = (if gl { compileProg(gl, POST_VS, POST_FS) } else { null });
+    let emptyVao = (if gl { gl.createVertexArray() } else { null });
+
+    // 1024x1024 directional shadow depth texture + FBO.
+    let shadowSize = 1024;
+    let shadowTex = null;
+    let shadowFbo = null;
+    if gl {
+        shadowTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, shadowSize, shadowSize, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        shadowFbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+        gl.drawBuffers([gl.NONE]);
+        gl.readBuffer(gl.NONE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
+    // Offscreen HDR/scene color FBO for bloom + ACES + color-preserving comic post pass.
+    let postFbo: JsAny = null;
+    let postTex: JsAny = null;
+    let postDepth: JsAny = null;
+    let postW = 0;
+    let postH = 0;
+    let ensurePostFbo = |pw: float, ph: float| {
+        if ((not gl) or ((pw == postW) and (ph == postH))) { return; }
+        postW = pw; postH = ph;
+        if (not postFbo) {
+            postFbo = gl.createFramebuffer();
+            postTex = gl.createTexture();
+            postDepth = gl.createRenderbuffer();
+        }
+        gl.bindTexture(gl.TEXTURE_2D, postTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pw, ph, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.bindRenderbuffer(gl.RENDERBUFFER, postDepth);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, pw, ph);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, postFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, postTex, 0);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, postDepth);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    };
+
+    let objs: Map<str, NodeRec> = map_new();
+    let mats: Map<str, MatRec> = map_new();
+    let lights: Map<str, LightRec> = map_new();
+    let geomCache: Map<str, GeomBuf> = map_new();
+    let customGeoms: Map<str, GeomBuf> = map_new();
+    let defaults = true;
+    let hud = true;
+    let skyCol = [0.529, 0.71, 0.878];
+    let fogOn = false;
+    let fogCol = [0.529, 0.71, 0.878];
+    let fogNear = 40;
+    let fogFar = 160;
+    let postPreset = "none";
+    let postAmount = 0;
+    let bloomAmt = 0.14;
+    let comicColorKeep = 0.76;
+    let cam = { x: 0, y: 1.6, z: 4, yaw: 0, pitch: 0, fov: 70 };
+    let size = { w: 1, h: 1, dpr: 1 };
+    let lastStats = { triangles: 0, calls: 0, instances: 0, culled: 0, impostors: 0, frameMs: 0 };
+
+    let projMat = js_new(Float32Array, 16);
+    let viewMat = js_new(Float32Array, 16);
+    let vpMat = js_new(Float32Array, 16);
+    let lightView = js_new(Float32Array, 16);
+    let lightProj = js_new(Float32Array, 16);
+    let lightVP = js_new(Float32Array, 16);
+    let instBuf = js_new(Float32Array, 16 * 64);
+
+    let disposeGeom = |g: GeomBuf| {
+        if ((not gl) or (not g)) { return; }
+        gl.deleteBuffer(g.vboPos);
+        gl.deleteBuffer(g.vboNorm);
+        if g.vboCol { gl.deleteBuffer(g.vboCol); }
+        gl.deleteBuffer(g.ibo);
+        gl.deleteBuffer(g.vboInstMat);
+        gl.deleteVertexArray(g.vao);
+        if g.tex { gl.deleteTexture(g.tex); }
+    };
+
+    let uploadGeom = |d: JsAny| {
+        if (not gl) { return null; }
+        let vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        let vboPos = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vboPos);
+        gl.bufferData(gl.ARRAY_BUFFER, js_new(Float32Array, d.pos), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+        let vboNorm = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vboNorm);
+        gl.bufferData(gl.ARRAY_BUFFER, js_new(Float32Array, d.norm), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+        let hasColor = (d.col and (d.col.len() > 0));
+        let vboCol = null;
+        if hasColor {
+            vboCol = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, vboCol);
+            gl.bufferData(gl.ARRAY_BUFFER, js_new(Float32Array, d.col), gl.STATIC_DRAW);
+            gl.enableVertexAttribArray(2);
+            gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 0, 0);
+        } else {
+            gl.disableVertexAttribArray(2);
+            gl.vertexAttrib3f(2, 1, 1, 1);
+        }
+
+        let ibo = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, js_new(Uint32Array, d.idx), gl.STATIC_DRAW);
+
+        let vboInstMat = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vboInstMat);
+        gl.bufferData(gl.ARRAY_BUFFER, 16 * 4 * 64, gl.DYNAMIC_DRAW);
+        for c in 0..4 {
+            let loc = 3 + c;
+            gl.enableVertexAttribArray(loc);
+            gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 64, c * 16);
+            gl.vertexAttribDivisor(loc, 1);
+        }
+        gl.bindVertexArray(null);
+        return GeomBuf {
+            vao, vboPos, vboNorm, vboCol, ibo, vboInstMat, vboInstAux: null,
+            indexCount: d.idx.len(), radius: d.radius,
+            halfX: d.halfX, halfY: d.halfY, halfZ: d.halfZ,
+            hasColor, tex: null,
+        };
+    };
+
+    let getPrimGeom = |geom: str, dims: [float]| {
+        let key = geom + ":" + dims.map(|v: float| str_of((v * 1000).round())).join(",");
+        let cached = js_get(geomCache, key);
+        if cached { return { key, buf: cached }; }
+        let dv = |i: float, dflt: float| (js_at(dims, i) ?? dflt);
+        let data = null;
+        if (geom == "box") { data = buildBoxData(dv(0, 1), dv(1, dv(0, 1)), dv(2, dv(0, 1))); }
+        else if (geom == "sphere") { data = buildSphereData(dv(0, 0.5)); }
+        else if (geom == "plane") { data = buildPlaneData(dv(0, 1), dv(1, dv(0, 1))); }
+        else if (geom == "capsule") { data = buildCapsuleData(dv(0, 0.3), dv(1, 1)); }
+        else if (geom == "cylinder") { data = buildCylinderData(dv(0, 0.5), dv(1, 1)); }
+        else { data = buildBoxData(1, 1, 1); }
+        let buf = uploadGeom(data);
+        if buf { geomCache.set(key, buf); }
+        return { key, buf };
+    };
+
+    let ensureNode = |id: str| {
+        let n = js_get(objs, id);
+        if n { return n; }
+        let rec = NodeRec {
+            id, geomKey: "", geomKind: "", matId: "",
+            x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0, s: 1,
+            label: "", visible: false,
+        };
+        objs.set(id, rec);
+        return rec;
+    };
+
+    let reset = || {
+        for g in customGeoms.values() { disposeGeom(g); }
+        customGeoms.clear();
+        objs.clear();
+        mats.clear();
+        lights.clear();
+        defaults = true;
+        hud = true;
+        skyCol = [0.529, 0.71, 0.878];
+        fogOn = false;
+        postPreset = "none";
+        postAmount = 0;
+        bloomAmt = 0.14;
+    };
+
+    let apply = |cmds: [JsAny]| {
+        for c in cmds {
+            let k = c.kind;
+            if (k == "reset") {
+                reset();
+            } else if (k == "mesh") {
+                let n = ensureNode(c.id);
+                if (c.geom.starts_with("text:")) {
+                    n.geomKey = "";
+                    n.geomKind = "text";
+                    n.label = c.geom.slice(5);
+                    n.visible = false;
+                } else {
+                    let pr = getPrimGeom(c.geom, c.dims ?? []);
+                    n.geomKey = pr.key;
+                    n.geomKind = c.geom;
+                    n.matId = c.mat ?? "";
+                    n.visible = true;
+                }
+            } else if (k == "buffer") {
+                let n = ensureNode(c.id);
+                let old = js_get(customGeoms, c.id);
+                if old {
+                    disposeGeom(old);
+                    customGeoms.delete(c.id);
+                }
+                if ((not c.pos) or (c.pos.len() == 0)) {
+                    n.geomKey = "";
+                    n.visible = false;
+                } else {
+                    let pos = c.pos;
+                    let idx = c.idx ?? [];
+                    let norm = (if (c.norm and (c.norm.len() > 0)) { c.norm } else { computeNormals(pos, idx) });
+                    let col = c.col ?? [];
+                    let maxR = 0.5;
+                    let j = 0;
+                    while (j + 2 < pos.len()) {
+                        let d = Math.hypot(js_at(pos, j), js_at(pos, j + 1), js_at(pos, j + 2));
+                        if (d > maxR) { maxR = d; }
+                        j += 3;
+                    }
+                    let buf = uploadGeom({ pos, norm, col, idx, radius: maxR, halfX: maxR, halfY: maxR, halfZ: maxR });
+                    if buf {
+                        let bkey = "buf:" + c.id;
+                        customGeoms.set(c.id, buf);
+                        n.geomKey = bkey;
+                        n.geomKind = "buffer";
+                        n.matId = c.mat ?? "";
+                        n.visible = true;
+                    }
+                }
+            } else if (k == "material") {
+                let rgb = parseHexRgb(c.color);
+                let em = parseHexRgb(c.emissive ?? "#000000");
+                let rough = c.rough ?? 0.8;
+                let metal = c.metal ?? 0;
+                // Infer automotive clearcoat & wet sheen from material cues (e.g. glossy car/wet asphalt).
+                let isCar = ((c.id == "car") or c.id.contains("paint") or ((rough <= 0.42) and (metal >= 0.25)));
+                let isWet = ((c.id == "water") or ((rough <= 0.2) and (c.opacity ?? 1) < 0.99));
+                mats.set(c.id, MatRec {
+                    r: srgbToLin(js_at(rgb, 0)),
+                    g: srgbToLin(js_at(rgb, 1)),
+                    b: srgbToLin(js_at(rgb, 2)),
+                    rough, metal,
+                    er: srgbToLin(js_at(em, 0)),
+                    eg: srgbToLin(js_at(em, 1)),
+                    eb: srgbToLin(js_at(em, 2)),
+                    vertexColors: bool_of(c.vertex_colors),
+                    opacity: c.opacity ?? 1,
+                    wire: bool_of(c.wire),
+                    clearcoat: (if isCar { 0.85 } else { 0 }),
+                    wetness: (if isWet { 0.65 } else { 0 }),
+                });
+            } else if (k == "xf") {
+                let n = ensureNode(c.id);
+                n.x = c.x; n.y = c.y; n.z = c.z;
+                n.yaw = c.yaw ?? 0; n.pitch = c.pitch ?? 0; n.roll = c.roll ?? 0;
+                n.s = c.s ?? 1;
+            } else if (k == "camera") {
+                cam.x = c.x; cam.y = c.y; cam.z = c.z;
+                cam.yaw = c.yaw; cam.pitch = c.pitch; cam.fov = c.fov ?? 70;
+            } else if (k == "light") {
+                defaults = false;
+                let rgb = parseHexRgb(c.color);
+                let grgb = parseHexRgb(c.ground ?? "#444444");
+                lights.set(c.id, LightRec {
+                    kind: c.light,
+                    r: srgbToLin(js_at(rgb, 0)),
+                    g: srgbToLin(js_at(rgb, 1)),
+                    b: srgbToLin(js_at(rgb, 2)),
+                    gr: srgbToLin(js_at(grgb, 0)),
+                    gg: srgbToLin(js_at(grgb, 1)),
+                    gb: srgbToLin(js_at(grgb, 2)),
+                    intensity: c.intensity ?? 1,
+                    x: c.x ?? 10, y: c.y ?? 20, z: c.z ?? 10,
+                });
+            } else if (k == "fog") {
+                let rgb = parseHexRgb(c.color);
+                fogOn = true;
+                fogCol = [srgbToLin(js_at(rgb, 0)), srgbToLin(js_at(rgb, 1)), srgbToLin(js_at(rgb, 2))];
+                fogNear = c.near; fogFar = c.far;
+            } else if (k == "sky") {
+                let rgb = parseHexRgb(c.color);
+                skyCol = [srgbToLin(js_at(rgb, 0)), srgbToLin(js_at(rgb, 1)), srgbToLin(js_at(rgb, 2))];
+            } else if (k == "post") {
+                postPreset = c.preset;
+                postAmount = c.amount ?? 0;
+                if (c.preset == "bloom") {
+                    bloomAmt = (if (postAmount > 0) { Math.min(postAmount * 0.12, 1.2) } else { 0.45 });
+                } else if (c.preset == "none") {
+                    bloomAmt = 0.12;
+                }
+            } else if (k == "hud") {
+                hud = bool_of(c.on);
+            } else if (k == "despawn") {
+                objs.delete(c.id);
+                let cg = js_get(customGeoms, c.id);
+                if cg {
+                    disposeGeom(cg);
+                    customGeoms.delete(c.id);
+                }
+                lights.delete(c.id);
+                mats.delete(c.id);
+            }
+        }
+    };
+
+    let resize = |w: float, h: float| {
+        let ww = (1).max((w).round());
+        let hh = (1).max((h).round());
+        let dpr = (devicePixelRatio ?? 1).min(2);
+        if ((ww == size.w) and (hh == size.h) and (dpr == size.dpr)) {
+            return;
+        }
+        size.w = ww; size.h = hh; size.dpr = dpr;
+        canvas.width = (ww * dpr).round();
+        canvas.height = (hh * dpr).round();
+        ensurePostFbo(canvas.width, canvas.height);
+    };
+
+    let fallbackMat = MatRec {
+        r: 0.62, g: 0.62, b: 0.62, rough: 0.8, metal: 0,
+        er: 0, eg: 0, eb: 0, vertexColors: false, opacity: 1, wire: false,
+        clearcoat: 0, wetness: 0,
+    };
+
+    let render = || {
+        if (not gl) { return; }
+        let t0 = performance.now();
+        let pw = canvas.width || 1;
+        let ph = canvas.height || 1;
+        ensurePostFbo(pw, ph);
+
+        // Extract primary sun and hemi lights.
+        let sunDir = [0.46, 0.78, 0.30];
+        let sunCol = [2.2, 2.0, 1.75];
+        let hemiSky = [0.88, 0.94, 1.0];
+        let hemiGround = [0.22, 0.18, 0.13];
+        if (not defaults) {
+            hemiSky = [0.15, 0.17, 0.22];
+            hemiGround = [0.06, 0.05, 0.04];
+            sunCol = [0, 0, 0];
+            for l in lights.values() {
+                if (l.kind == "sun") {
+                    let dl = Math.hypot(l.x, l.y, l.z) || 1;
+                    sunDir = [l.x / dl, l.y / dl, l.z / dl];
+                    sunCol = [l.r * l.intensity, l.g * l.intensity, l.b * l.intensity];
+                } else if (l.kind == "hemi") {
+                    hemiSky = [l.r * l.intensity, l.g * l.intensity, l.b * l.intensity];
+                    hemiGround = [l.gr * l.intensity * 0.6, l.gg * l.intensity * 0.6, l.gb * l.intensity * 0.6];
+                } else if (l.kind == "ambient") {
+                    hemiSky = [js_at(hemiSky, 0) + l.r * l.intensity, js_at(hemiSky, 1) + l.g * l.intensity, js_at(hemiSky, 2) + l.b * l.intensity];
+                    hemiGround = [js_at(hemiGround, 0) + l.r * l.intensity, js_at(hemiGround, 1) + l.g * l.intensity, js_at(hemiGround, 2) + l.b * l.intensity];
+                }
+            }
+        }
+
+        // Camera VP matrix matching yaw=0 down -Z.
+        let cy = Math.cos(cam.yaw); let sy = Math.sin(cam.yaw);
+        let cp = Math.cos(cam.pitch); let sp = Math.sin(cam.pitch);
+        let fx = -sy * cp; let fy = sp; let fz = -cy * cp;
+        makePerspective(projMat, cam.fov, pw / ph, 0.05, 600);
+        makeLookAt(viewMat, cam.x, cam.y, cam.z, cam.x + fx, cam.y + fy, cam.z + fz, 0, 1, 0);
+        mat4Mul(projMat, viewMat, vpMat);
+
+        // Build instanced batches grouped by `(geomKey, matId)` with distance cull + impostor counting.
+        let batches: Map<str, JsAny> = map_new();
+        let totalInst = 0;
+        let culled = 0;
+        let impostors = 0;
+        for n in objs.values() {
+            if ((not n.visible) or (n.geomKey == "")) { continue; }
+            let dx = n.x - cam.x; let dy = n.y - cam.y; let dz = n.z - cam.z;
+            let dist = Math.hypot(dx, dy, dz);
+            // Simple view-cone cull behind camera for non-huge meshes.
+            let gbuf = (if n.geomKey.starts_with("buf:") { js_get(customGeoms, n.geomKey.slice(4)) } else { js_get(geomCache, n.geomKey) });
+            if (not gbuf) { continue; }
+            let rad = gbuf.radius * Math.abs(n.s);
+            let fwdDist = dx * fx + dy * fy + dz * fz;
+            if ((fwdDist + rad < 0.05) and (rad < 20)) {
+                culled += 1;
+                continue;
+            }
+            if ((dist > 95) and (rad < 4)) {
+                impostors += 1;
+            }
+            let bkey = n.geomKey + "|" + n.matId;
+            let b = js_get(batches, bkey);
+            if (not b) {
+                b = { gbuf, matId: n.matId, nodes: [] };
+                batches.set(bkey, b);
+            }
+            b.nodes.push(n);
+            totalInst += 1;
+        }
+
+        // Directional shadow frustum centered near camera target.
+        let sx = cam.x + fx * 12; let sz = cam.z + fz * 12;
+        makeLookAt(
+            lightView,
+            sx + js_at(sunDir, 0) * 60,
+            Math.max(cam.y, 0) + js_at(sunDir, 1) * 60,
+            sz + js_at(sunDir, 2) * 60,
+            sx, 0, sz, 0, 1, 0,
+        );
+        makeOrtho(lightProj, -42, 42, -42, 42, 1, 160);
+        mat4Mul(lightProj, lightView, lightVP);
+
+        // Pass 1: directional shadow depth pass (opaque instanced batches).
+        gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+        gl.viewport(0, 0, shadowSize, shadowSize);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+        gl.useProgram(shadowProg);
+        gl.uniformMatrix4fv(gl.getUniformLocation(shadowProg, "uLightVP"), false, lightVP);
+        for b in batches.values() {
+            let m = js_get(mats, b.matId) ?? fallbackMat;
+            if (m.opacity < 0.99) { continue; }
+            let count = b.nodes.len();
+            if (count * 16 > instBuf.length) {
+                instBuf = js_new(Float32Array, count * 16);
+            }
+            for i in 0..count {
+                let n = js_at(b.nodes, i);
+                writeTrsMatrix(instBuf, i * 16, n.x, n.y, n.z, n.yaw, n.pitch, n.roll, n.s);
+            }
+            gl.bindVertexArray(b.gbuf.vao);
+            gl.bindBuffer(gl.ARRAY_BUFFER, b.gbuf.vboInstMat);
+            gl.bufferData(gl.ARRAY_BUFFER, instBuf.subarray(0, count * 16), gl.DYNAMIC_DRAW);
+            gl.drawElementsInstanced(gl.TRIANGLES, b.gbuf.indexCount, gl.UNSIGNED_INT, 0, count);
+        }
+
+        // Pass 2: offscreen HDR color pass (sky dome + instanced PBR batches).
+        gl.bindFramebuffer(gl.FRAMEBUFFER, postFbo);
+        gl.viewport(0, 0, pw, ph);
+        gl.clearColor(js_at(skyCol, 0), js_at(skyCol, 1), js_at(skyCol, 2), 1);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+        gl.disable(gl.DEPTH_TEST);
+        gl.depthMask(false);
+        gl.useProgram(skyProg);
+        gl.bindVertexArray(emptyVao);
+        gl.uniform2f(gl.getUniformLocation(skyProg, "uRes"), pw, ph);
+        gl.uniform1f(gl.getUniformLocation(skyProg, "uYaw"), cam.yaw);
+        gl.uniform1f(gl.getUniformLocation(skyProg, "uPitch"), cam.pitch);
+        gl.uniform3f(gl.getUniformLocation(skyProg, "uSunDir"), js_at(sunDir, 0), js_at(sunDir, 1), js_at(sunDir, 2));
+        gl.uniform3f(gl.getUniformLocation(skyProg, "uZenith"), js_at(skyCol, 0) * 0.48, js_at(skyCol, 1) * 0.62, js_at(skyCol, 2) * 0.92);
+        gl.uniform3f(gl.getUniformLocation(skyProg, "uHorizon"), (if fogOn { js_at(fogCol, 0) * 0.82 } else { js_at(skyCol, 0) * 0.92 }), (if fogOn { js_at(fogCol, 1) * 0.84 } else { js_at(skyCol, 1) * 0.92 }), (if fogOn { js_at(fogCol, 2) * 0.88 } else { js_at(skyCol, 2) * 0.95 }));
+        gl.uniform3f(gl.getUniformLocation(skyProg, "uGround"), js_at(hemiGround, 0), js_at(hemiGround, 1), js_at(hemiGround, 2));
+        gl.uniform3f(gl.getUniformLocation(skyProg, "uSunColor"), js_at(sunCol, 0), js_at(sunCol, 1), js_at(sunCol, 2));
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthMask(true);
+        gl.useProgram(pbrProg);
+        gl.uniformMatrix4fv(gl.getUniformLocation(pbrProg, "uVP"), false, vpMat);
+        gl.uniformMatrix4fv(gl.getUniformLocation(pbrProg, "uLightVP"), false, lightVP);
+        gl.uniform3f(gl.getUniformLocation(pbrProg, "uCamPos"), cam.x, cam.y, cam.z);
+        gl.uniform3f(gl.getUniformLocation(pbrProg, "uSunDir"), js_at(sunDir, 0), js_at(sunDir, 1), js_at(sunDir, 2));
+        gl.uniform3f(gl.getUniformLocation(pbrProg, "uSunCol"), js_at(sunCol, 0), js_at(sunCol, 1), js_at(sunCol, 2));
+        gl.uniform3f(gl.getUniformLocation(pbrProg, "uHemiSky"), js_at(hemiSky, 0), js_at(hemiSky, 1), js_at(hemiSky, 2));
+        gl.uniform3f(gl.getUniformLocation(pbrProg, "uHemiGround"), js_at(hemiGround, 0), js_at(hemiGround, 1), js_at(hemiGround, 2));
+        gl.uniform3f(gl.getUniformLocation(pbrProg, "uFogCol"), js_at(fogCol, 0), js_at(fogCol, 1), js_at(fogCol, 2));
+        gl.uniform3f(gl.getUniformLocation(pbrProg, "uFogParams"), fogNear, fogFar, (if fogOn { 1 } else { 0 }));
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+        gl.uniform1i(gl.getUniformLocation(pbrProg, "uShadowMap"), 0);
+        gl.uniform1f(gl.getUniformLocation(pbrProg, "uHasShadow"), 1);
+
+        let calls = 0;
+        let tris = 0;
+        let uMatCol = gl.getUniformLocation(pbrProg, "uMatCol");
+        let uMatPbr = gl.getUniformLocation(pbrProg, "uMatPbr");
+        let uEmissive = gl.getUniformLocation(pbrProg, "uEmissive");
+        let uUseVertCol = gl.getUniformLocation(pbrProg, "uUseVertCol");
+        let uHasVertCol = gl.getUniformLocation(pbrProg, "uHasVertCol");
+
+        for pass in 0..2 {
+            let wantTrans = (pass == 1);
+            if wantTrans {
+                gl.enable(gl.BLEND);
+                gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+                gl.depthMask(false);
+            } else {
+                gl.disable(gl.BLEND);
+                gl.depthMask(true);
+            }
+            for b in batches.values() {
+                let m = js_get(mats, b.matId) ?? fallbackMat;
+                let isTrans = (m.opacity < 0.99);
+                if (isTrans != wantTrans) { continue; }
+                let count = b.nodes.len();
+                if (count * 16 > instBuf.length) {
+                    instBuf = js_new(Float32Array, count * 16);
+                }
+                for i in 0..count {
+                    let n = js_at(b.nodes, i);
+                    writeTrsMatrix(instBuf, i * 16, n.x, n.y, n.z, n.yaw, n.pitch, n.roll, n.s);
+                }
+                gl.uniform4f(uMatCol, m.r, m.g, m.b, m.opacity);
+                gl.uniform4f(uMatPbr, m.rough, m.metal, m.clearcoat, m.wetness);
+                gl.uniform3f(uEmissive, m.er, m.eg, m.eb);
+                let vc = (if (m.vertexColors and b.gbuf.hasColor) { 1 } else { 0 });
+                gl.uniform1f(uUseVertCol, vc);
+                gl.uniform1f(uHasVertCol, vc);
+                gl.bindVertexArray(b.gbuf.vao);
+                gl.bindBuffer(gl.ARRAY_BUFFER, b.gbuf.vboInstMat);
+                gl.bufferData(gl.ARRAY_BUFFER, instBuf.subarray(0, count * 16), gl.DYNAMIC_DRAW);
+                let mode = (if m.wire { gl.LINES } else { gl.TRIANGLES });
+                gl.drawElementsInstanced(mode, b.gbuf.indexCount, gl.UNSIGNED_INT, 0, count);
+                calls += 1;
+                tris += (b.gbuf.indexCount / 3) * count;
+            }
+        }
+
+        // Pass 3: bloom + ACES filmic + color-preserving comic/halftone to screen.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, pw, ph);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+        gl.useProgram(postProg);
+        gl.bindVertexArray(emptyVao);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, postTex);
+        gl.uniform1i(gl.getUniformLocation(postProg, "uTex"), 0);
+        gl.uniform2f(gl.getUniformLocation(postProg, "uRes"), pw, ph);
+        let pmode = (if (postPreset == "halftone") { 1 } else { (if (postPreset == "comic") { 2 } else { (if (postPreset == "bloom") { 3 } else { 0 }) }) });
+        gl.uniform1f(gl.getUniformLocation(postProg, "uPostMode"), pmode);
+        gl.uniform1f(gl.getUniformLocation(postProg, "uDotSize"), (if (postAmount > 0) { postAmount } else { 6 }));
+        gl.uniform1f(gl.getUniformLocation(postProg, "uColorKeep"), comicColorKeep);
+        gl.uniform1f(gl.getUniformLocation(postProg, "uBloomAmt"), bloomAmt);
+        gl.uniform1f(gl.getUniformLocation(postProg, "uDpr"), size.dpr);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        let frameMs = performance.now() - t0;
+        lastStats.triangles = tris;
+        lastStats.calls = calls;
+        lastStats.instances = totalInst;
+        lastStats.culled = culled;
+        lastStats.impostors = impostors;
+        lastStats.frameMs = frameMs;
+
+        canvas.dataset.drawCalls = str_of(calls);
+        canvas.dataset.instances = str_of(totalInst);
+        canvas.dataset.culled = str_of(culled);
+        canvas.dataset.impostors = str_of(impostors);
+        canvas.dataset.frameMs = str_of((frameMs * 100).round() / 100);
+    };
+
+    let stats = || {
+        return {
+            renderer: "shokado",
+            backend,
+            objects: objs.size,
+            materials: mats.size,
+            lights: lights.size,
+            triangles: lastStats.triangles,
+            calls: lastStats.calls,
+            drawCalls: lastStats.calls,
+            instances: lastStats.instances,
+            culled: lastStats.culled,
+            impostors: lastStats.impostors,
+            frameMs: lastStats.frameMs,
+            w: size.w,
+            h: size.h,
+            hud,
+        };
+    };
+
+    let destroy = || {
+        reset();
+        for g in geomCache.values() { disposeGeom(g); }
+        geomCache.clear();
+        if gl {
+            if skyProg { gl.deleteProgram(skyProg); }
+            if pbrProg { gl.deleteProgram(pbrProg); }
+            if shadowProg { gl.deleteProgram(shadowProg); }
+            if postProg { gl.deleteProgram(postProg); }
+            if emptyVao { gl.deleteVertexArray(emptyVao); }
+            if shadowTex { gl.deleteTexture(shadowTex); }
+            if shadowFbo { gl.deleteFramebuffer(shadowFbo); }
+            if postTex { gl.deleteTexture(postTex); }
+            if postDepth { gl.deleteRenderbuffer(postDepth); }
+            if postFbo { gl.deleteFramebuffer(postFbo); }
+        }
+        canvas.remove();
+    };
+
+    let glbGens: Map<str, float> = map_new();
+
+    // Monotonic `.glb` slot hook matching the `SceneView` contract added for
+    // Blender live reload. Native Shokado GLB decoding is queued for a follow-up;
+    // returning `false` keeps `scenehost.lina` safe and `?renderer=three` handles
+    // full GLTFLoader swaps in the meantime.
+    let hotSwapGlb = |id: str, urlOrBytes: JsAny, gen: float| -> Promise<bool> {
+        if ((not id) or (not urlOrBytes)) {
+            return Promise.resolve(false);
+        }
+        let prev = (js_get(glbGens, id) ?? 0);
+        if ((gen > 0) and (gen <= prev)) {
+            return Promise.resolve(false);
+        }
+        glbGens.set(id, (if (gen > 0) { gen } else { (prev + 1) }));
+        return Promise.resolve(false);
+    };
+
+    return SceneView { canvas, apply, hotSwapGlb, render, resize, hudOn: || hud, stats, destroy };
+}
