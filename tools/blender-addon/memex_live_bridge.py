@@ -235,6 +235,8 @@ def export_glb_bytes(
             raise ValueError(f"Blender object not found: {object_name}")
         bpy.ops.object.select_all(action="DESELECT")
         obj.select_set(True)
+        for child in getattr(obj, "children_recursive", ()):
+            child.select_set(True)
         bpy.context.view_layer.objects.active = obj
         use_selection = True
         chosen_name = obj.name
