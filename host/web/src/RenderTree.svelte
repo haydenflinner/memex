@@ -359,14 +359,22 @@
     };
 
     const send = (ev: any) => treeDispatch(card, face, ev);
-    // A rebuilt tree carries the model's value, but never fights a
-    // focused input: the user's in-flight typing wins, the field picks
-    // the model value up when it loses focus.
+    // r[impl page.kind.rendertree] A rebuilt tree carries the model's
+    // value. The field takes it only when the model value changes, and
+    // never while the field has focus: the user's typing wins. A redraw
+    // with an unchanged model value writes nothing (Svelte can call
+    // `update` with the same value). The user's newer text can still
+    // wait in the message queue, and the older model value would blank
+    // the field until that message runs.
     const setval = (node: HTMLElement, v: any) => {
-        (node as HTMLInputElement).value = v ?? '';
+        let model = v ?? '';
+        (node as HTMLInputElement).value = model;
         return {
             update(nv: any) {
-                if (document.activeElement !== node) (node as HTMLInputElement).value = nv ?? '';
+                const next = nv ?? '';
+                if (next === model) return;
+                model = next;
+                if (document.activeElement !== node) (node as HTMLInputElement).value = next;
             },
         };
     };

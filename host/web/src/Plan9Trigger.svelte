@@ -88,4 +88,26 @@
         stroke-linecap: round;
         stroke-linejoin: round;
     }
+    .p9chip:focus-visible {
+        outline: 2px solid var(--focus, #9f0f80);
+        outline-offset: 2px;
+    }
+    /* The narrow-width rules of Plan9Desk's chip. Without them the facade
+       is wider than the chip it stands in for, and the phone bar wraps. */
+    @media (max-width: 1100px) {
+        .p9chip-lbl {
+            display: none;
+        }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .p9chip {
+            transition: none;
+        }
+    }
+    /* A phone bar has one row: the chip keeps its icon and gives up padding. */
+    @media (max-width: 600px) {
+        .p9chip {
+            padding: 0 5px;
+        }
+    }
 </style>

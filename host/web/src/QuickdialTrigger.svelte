@@ -159,4 +159,13 @@
         font: 700 12px/1 Inter, system-ui, sans-serif;
         flex: none;
     }
+    /* The narrow-width rule of QuickdialDock: a phone shows the avatar only. */
+    @media (max-width: 640px) {
+        .qdbrand {
+            display: none;
+        }
+        .qdaccount {
+            padding: 3px;
+        }
+    }
 </style>

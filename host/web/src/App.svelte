@@ -2853,7 +2853,7 @@
                 {#await import('./LoungeDeskChrome.svelte') then { default: LoungeDeskChrome }}<LoungeDeskChrome />{/await}
             {/if}
         {/if}
-        {#if game.tour || play.stage || soc.fbOpen || net.connectOpen || (soc.communityOpen && soc.communities && soc.social) || (soc.chatHere && soc.communities && soc.social) || (soc.socialOpen && soc.social) || (acl.wizOpen && !ui.guestbookEmbed) || net.namesOpen || acl.sendOpen || net.profilesOpen || av.rtc || av.rtcLocal || av.rtcPeers.length || av.mediaLocal || av.mediaPeers.length || av.voicePanel || (play.replay?.card && !game.gameFullscreen) || agent.talkOpen || ui.lens === 'debug' || insp.open}
+        {#if game.tour || play.stage || soc.fbOpen || net.connectOpen || (soc.communityOpen && soc.communities && soc.social) || (soc.chatHere && soc.communities && soc.social) || (soc.socialOpen && soc.social) || (acl.wizOpen && !ui.guestbookEmbed) || net.namesOpen || acl.sendOpen || net.profilesOpen || av.rtc || av.rtcLocal || av.rtcPeers.length || av.mediaLocal || av.mediaPeers.length || av.voicePanel || (play.replay?.card && !game.gameFullscreen) || net.peerCursors.length || agent.talkOpen || ui.lens === 'debug' || insp.open}
             {#await import('./AppSessionOverlays.svelte') then { default: AppSessionOverlays }}
                 <AppSessionOverlays slot="canvas" {m} />
             {/await}
