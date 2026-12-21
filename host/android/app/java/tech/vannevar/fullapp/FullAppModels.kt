@@ -1,12 +1,14 @@
 package tech.vannevar.fullapp
 
 /**
- * Immutable UI state models shared across the full-app native Compose views.
- * Zero WebView or reader-view dependencies.
+ * Shared transport, voice-capture, and page-route models for the thin
+ * Android Compose shell (`RenderTreeCompose.kt`). Feature UI state lives
+ * in Lina (`ui::Face` + `FaceLocal`), not hardcoded Kotlin screen structs.
  */
-enum class FullAppDestination {
-    CHAT,
-    NEEDS_YOU_DECK,
+enum class FullAppPageRoute {
+    FLEET_CHAT,
+    FLEET_NEEDS_YOU,
+    DAILY_NOTE,
 }
 
 enum class ConnectionStatus(val badgeLabel: String) {
@@ -135,19 +137,3 @@ enum class VoiceMode {
     PERMISSION_DENIED,
     UNAVAILABLE,
 }
-
-data class AgentChatUiState(
-    val chatId: String = "",
-    val chatTitle: String = "Home",
-    val botName: String = "",
-    val activitySubtitle: String = "Idle",
-    val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
-    val timeline: List<TimelineEntry> = emptyList(),
-    val tasks: List<ChatTaskItem> = emptyList(),
-    val workers: List<WorkerSummary> = emptyList(),
-    val needsYouCount: Int = 0,
-    val draftText: String = "",
-    val voice: VoiceComposerState = VoiceComposerState(),
-    val sending: Boolean = false,
-    val errorBanner: String? = null,
-)

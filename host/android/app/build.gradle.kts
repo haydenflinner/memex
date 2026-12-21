@@ -46,7 +46,9 @@ android {
         testInstrumentationRunner = "family.nina.app.OperatorSmoke"
         minSdk = 31
         targetSdk = 35
-        ndk { abiFilters += "arm64-v8a" }
+        val abis = providers.environmentVariable("ANDROID_ABIS").orElse("arm64-v8a").get()
+            .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        ndk { abiFilters += abis }
         versionCode = 1
         versionName = "0.2.0"
         resValue("string", "app_name", brandName)

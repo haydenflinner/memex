@@ -10,17 +10,38 @@ import android.view.ViewGroup
 import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,21 +49,33 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 // r[impl android.native-app.full-app-zero-chrome]
 // r[impl android.native-app.chat-voice-composer]
 // r[impl android.native-app.needs-you-deck]
+// r[impl android.rendertree.thin-shell-wiring]
 /**
- * Edge-to-edge full-app Jetpack Compose host activity. Runs at 100% viewport
- * with zero reader-view chrome and hands off `.memex` document routes to the
- * existing WebView viewer via the `memex://` intent scheme.
+ * Thin edge-to-edge Android OS host activity.
+ *
+ * Kotlin owns ONLY the OS edge: window insets, IME, `SpeechRecognizer` voice
+ * capture, system back gesture, `FrameMetricsLatencyBench`, Vulkan surface
+ * hand-off, `ExternalDaemonClient` transport, and `memex://` intent dispatch.
+ * Every feature screen (`fleet.memex` Agent Chat, Needs-You Deck, Daily Note)
+ * is driven from Lina through the single generic [RenderTreeCompose]
+ * interpreter.
  */
 class FullAppActivity : ComponentActivity() {
-    private val destinationState = mutableStateOf(FullAppDestination.CHAT)
+    private val routeState = mutableStateOf(FullAppPageRoute.FLEET_CHAT)
     private val webViewBenchMode = mutableStateOf(false)
-    private val chatState = mutableStateOf(AgentChatUiState())
-    private val needsYouItems = mutableStateOf<List<NeedsYouItem>>(emptyList())
-    private val conflictBanner = mutableStateOf<String?>(null)
+    private val renderState = mutableStateOf<RenderSessionUiState>(RenderSessionUiState.Idle)
+    private val voiceState = mutableStateOf(VoiceComposerState())
+    private val connectionState = mutableStateOf(ConnectionStatus.DISCONNECTED)
+    private val sessionController = RenderTreeSessionController(
+        backend = NativeRenderTreeBackend,
+        viewerId = "android-phone",
+    )
+
     private lateinit var voiceController: VoiceCaptureController
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var daemonClient: ExternalDaemonClient? = null
@@ -63,13 +96,27 @@ class FullAppActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#0F1012")),
         )
 
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (routeState.value != FullAppPageRoute.FLEET_CHAT) {
+                        openRoute(FullAppPageRoute.FLEET_CHAT)
+                    } else {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            },
+        )
+
         voiceController = VoiceCaptureController(
             context = this,
-            onStateChanged = { voiceState ->
-                chatState.value = chatState.value.copy(voice = voiceState)
+            onStateChanged = { nextVoice ->
+                voiceState.value = nextVoice
             },
             onTranscriptCommitted = { merged ->
-                chatState.value = chatState.value.copy(draftText = merged)
+                commitVoiceTranscriptToFace(merged)
             },
             onRequestMicPermission = {
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -90,28 +137,15 @@ class FullAppActivity : ComponentActivity() {
                             .imePadding(),
                     )
                 } else {
-                    FullAppNavigation(
-                        initialDestination = destinationState.value,
-                        chatState = chatState.value,
-                        needsYouItems = needsYouItems.value,
-                        conflictBanner = conflictBanner.value,
-                        onBackToPages = ::openMemexPages,
-                        onDraftChange = { draft ->
-                            // Direct state update: 0ms debounce.
-                            chatState.value = chatState.value.copy(draftText = draft)
-                        },
-                        onSendText = ::handleSendText,
-                        onStartVoice = { voiceController.start(chatState.value.draftText) },
+                    RenderTreeShellHost(
+                        state = renderState.value,
+                        voice = voiceState.value,
+                        onEvent = ::dispatchFaceEvent,
+                        onHostEdgeAction = ::handleHostEdgeAction,
+                        onLinkClick = ::handleLinkClick,
                         onStopVoice = { voiceController.stopAndKeepDraft() },
                         onCancelVoice = { voiceController.cancel() },
-                        onAttachClick = {
-                            chatState.value = chatState.value.copy(
-                                errorBanner = "Attach a file once connected to an adapter.",
-                            )
-                        },
-                        onStatusChange = ::handleStatusChange,
-                        onSubmitDecision = ::handleSubmitDecision,
-                        onDismissConflict = { conflictBanner.value = null },
+                        onRetry = { openRoute(routeState.value) },
                     )
                 }
             }
@@ -128,16 +162,116 @@ class FullAppActivity : ComponentActivity() {
         flushBenchIfNeeded()
         frameBench?.detach()
         daemonClient?.stopEventStream()
+        sessionController.close()
         activityScope.cancel()
         voiceController.release()
         super.onDestroy()
     }
 
     private fun applyIntent(intent: Intent?) {
-        destinationState.value = resolveDestination(intent)
+        val nextRoute = resolveRoute(intent)
         val benchWebView = intent?.getBooleanExtra("bench_webview", false) == true
         webViewBenchMode.value = benchWebView
+        if (!benchWebView) {
+            openRoute(nextRoute)
+        }
         attachDaemonAndBench(intent, benchWebView)
+    }
+
+    private fun openRoute(route: FullAppPageRoute) {
+        routeState.value = route
+        val existingSnap = sessionController.currentSnapshot()
+        if (existingSnap != null && existingSnap.pageId == "agents/fleet" &&
+            (route == FullAppPageRoute.FLEET_CHAT || route == FullAppPageRoute.FLEET_NEEDS_YOU)
+        ) {
+            val navAction = if (route == FullAppPageRoute.FLEET_NEEDS_YOU) "ui:0/0/3" else "ui:0/0/0"
+            dispatchFaceEvent(RtUiEvent.Click(target = "c1", action = navAction))
+            return
+        }
+        val (pageId, memexText) = RenderTreePageCatalog.loadPageSource(this, route)
+        activityScope.launch {
+            val nextState = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                val loaded = sessionController.openPage(
+                    pageId = pageId,
+                    memexText = memexText,
+                )
+                if (route == FullAppPageRoute.FLEET_NEEDS_YOU && loaded is RenderSessionUiState.Ready) {
+                    sessionController.dispatch(RtUiEvent.Click(target = "c1", action = "ui:0/0/3"))
+                } else {
+                    loaded
+                }
+            }
+            renderState.value = nextState
+        }
+    }
+
+    private fun dispatchFaceEvent(event: RtUiEvent) {
+        activityScope.launch {
+            val nextState = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                sessionController.dispatch(event)
+            }
+            renderState.value = nextState
+        }
+    }
+
+    private fun handleHostEdgeAction(action: String): Boolean = when (action) {
+        "os:open-pages" -> {
+            openMemexPages()
+            true
+        }
+
+        "os:daily-note" -> {
+            openRoute(FullAppPageRoute.DAILY_NOTE)
+            true
+        }
+
+        "os:fleet-chat" -> {
+            openRoute(FullAppPageRoute.FLEET_CHAT)
+            true
+        }
+
+        "os:voice-toggle" -> {
+            if (voiceState.value.mode == VoiceMode.RECORDING) {
+                voiceController.stopAndKeepDraft()
+            } else {
+                voiceController.start("")
+            }
+            true
+        }
+
+        else -> false
+    }
+
+    private fun handleLinkClick(href: String) {
+        if (href.startsWith("memex://") || href.startsWith("https://")) {
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(href))
+            runCatching { startActivity(viewIntent) }
+        }
+    }
+
+    private fun commitVoiceTranscriptToFace(merged: String) {
+        val snap = sessionController.currentSnapshot() ?: return
+        val firstCard = snap.trees.entries.firstOrNull() ?: return
+        val inputField = findFirstInputField(firstCard.value) ?: return
+        dispatchFaceEvent(
+            RtUiEvent.Input(
+                target = firstCard.key,
+                field = inputField,
+                value = merged,
+                commit = false,
+            ),
+        )
+    }
+
+    private fun findFirstInputField(node: RtNode): String? {
+        if ((node.el == "input" || node.el == "textarea") && node.options.isEmpty() && !node.field.isNullOrBlank()) {
+            return node.field
+        }
+        for (kid in node.kids) {
+            val found = findFirstInputField(kid)
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun attachDaemonAndBench(intent: Intent?, benchWebView: Boolean) {
@@ -149,24 +283,25 @@ class FullAppActivity : ComponentActivity() {
             val client = ExternalDaemonClient(
                 baseUrl = endpoint,
                 tokenProvider = { tokenStore.loadToken() },
-                onEvent = { refreshDaemonSnapshot() },
+                onEvent = { syncDaemonConnectionToFace() },
             )
             daemonClient = client
             activityScope.launch {
                 client.connectionStatus.collectLatest { status ->
-                    chatState.value = chatState.value.copy(connectionStatus = status)
+                    connectionState.value = status
+                    syncDaemonConnectionToFace()
                 }
             }
             client.startEventStream(activityScope)
-            refreshDaemonSnapshot()
+            syncDaemonConnectionToFace()
         } else if (daemonClient != null && !benchWebView) {
-            refreshDaemonSnapshot()
+            syncDaemonConnectionToFace()
         }
 
         if (intent?.getBooleanExtra("bench_framemetrics", false) == true || benchWebView) {
             frameBench?.detach()
             benchReported = false
-            val defaultLabel = if (benchWebView) "webview-chat" else "native-compose"
+            val defaultLabel = if (benchWebView) "webview-chat" else "native-rendertree-compose"
             val label = intent?.getStringExtra("bench_label")?.takeIf { it.isNotBlank() } ?: defaultLabel
             val samples = intent?.getIntExtra("bench_samples", 180)?.coerceIn(10, 2_000) ?: 180
             val budgetMs = intent?.getDoubleExtra("bench_budget_ms", 16.667) ?: 16.667
@@ -181,6 +316,24 @@ class FullAppActivity : ComponentActivity() {
             )
             frameBench = bench
             bench.attach(window)
+        }
+    }
+
+    private fun syncDaemonConnectionToFace() {
+        val snap = sessionController.currentSnapshot() ?: return
+        if (snap.pageId != "agents/fleet") return
+        val existing = snap.localState["c1"]?.get("ui.FleetPage")
+        if (existing.isNullOrBlank()) return
+        val seat = runCatching { JSONObject(existing) }.getOrNull() ?: return
+        seat.put("conn_status", connectionState.value.badgeLabel)
+        activityScope.launch {
+            val nextState = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                // Viewer-local update: 0 CRDT writes.
+                sessionController.updateLocals(
+                    listOf(RtLocalWrite(card = "c1", key = "ui.FleetPage", value = seat.toString())),
+                )
+            }
+            renderState.value = nextState
         }
     }
 
@@ -199,147 +352,12 @@ class FullAppActivity : ComponentActivity() {
         }
     }
 
-    private fun refreshDaemonSnapshot() {
-        val client = daemonClient ?: return
-        activityScope.launch {
-            client.fetchChats().onSuccess { chats ->
-                val primary = chats.firstOrNull { it.isHome } ?: chats.firstOrNull()
-                if (primary != null) {
-                    chatState.value = chatState.value.copy(
-                        chatId = primary.id,
-                        chatTitle = primary.title.ifBlank { "Home" },
-                        botName = primary.botName.ifBlank { "Workspace" },
-                        activitySubtitle = "Working",
-                    )
-                    client.fetchTimeline(primary.id).onSuccess { timeline ->
-                        if (timeline.isNotEmpty()) {
-                            chatState.value = chatState.value.copy(timeline = timeline)
-                        }
-                    }
-                    client.fetchTasks(primary.id).onSuccess { tasks ->
-                        chatState.value = chatState.value.copy(tasks = tasks)
-                    }
-                }
-            }
-            client.fetchItems(needsYouOnly = true).onSuccess { items ->
-                needsYouItems.value = items
-            }
-            client.fetchWorkers().onSuccess { workers ->
-                chatState.value = chatState.value.copy(workers = workers)
-            }
-        }
-    }
-
-    private fun resolveDestination(intent: Intent?): FullAppDestination {
+    private fun resolveRoute(intent: Intent?): FullAppPageRoute {
         val host = intent?.data?.host.orEmpty()
-        return if (host.equals("needs-you", ignoreCase = true)) {
-            FullAppDestination.NEEDS_YOU_DECK
-        } else {
-            FullAppDestination.CHAT
-        }
-    }
-
-    private fun handleSendText(text: String) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        val clientMsgId = "local-${System.currentTimeMillis()}"
-        // Optimistic local echo immediately on send.
-        chatState.value = chatState.value.copy(
-            draftText = "",
-            errorBanner = null,
-            timeline = chatState.value.timeline + TimelineEntry.UserMessage(
-                stableKey = clientMsgId,
-                text = trimmed,
-            ),
-        )
-        val client = daemonClient ?: return
-        val chatId = chatState.value.chatId.ifBlank { "home" }
-        chatState.value = chatState.value.copy(sending = true)
-        activityScope.launch {
-            val result = client.sendMessage(chatId = chatId, text = trimmed, clientMsgId = clientMsgId)
-            chatState.value = chatState.value.copy(
-                sending = false,
-                errorBanner = result.exceptionOrNull()?.let {
-                    "Saved locally — adapter unreachable."
-                },
-            )
-            if (result.isSuccess) {
-                refreshDaemonSnapshot()
-            }
-        }
-    }
-
-    private fun handleStatusChange(item: NeedsYouItem, status: ItemLifecycleStatus) {
-        val previous = needsYouItems.value
-        needsYouItems.value = previous.map {
-            if (it.id == item.id) it.copy(status = status) else it
-        }
-        val client = daemonClient ?: return
-        val payload = ItemUpdatePayload(
-            id = item.id,
-            expectedVersion = item.version,
-            status = status,
-            waitingNote = if (status == ItemLifecycleStatus.WAITING) "Waiting from mobile" else null,
-            cancelReason = if (status == ItemLifecycleStatus.CANCELED) "Canceled from mobile" else null,
-        )
-        activityScope.launch {
-            applyReplyOutcome(item, previous, client.replyItem(payload))
-        }
-    }
-
-    private fun handleSubmitDecision(item: NeedsYouItem, selectedOptions: List<String>) {
-        val previous = needsYouItems.value
-        needsYouItems.value = previous.filterNot { it.id == item.id }
-        val client = daemonClient ?: return
-        val payload = ItemUpdatePayload(
-            id = item.id,
-            expectedVersion = item.version,
-            status = ItemLifecycleStatus.IN_PROGRESS,
-            selectedOptions = selectedOptions,
-        )
-        activityScope.launch {
-            applyReplyOutcome(item, previous, client.replyItem(payload))
-        }
-    }
-
-    private fun applyReplyOutcome(
-        item: NeedsYouItem,
-        previous: List<NeedsYouItem>,
-        outcome: DaemonReplyOutcome,
-    ) {
-        when (outcome) {
-            is DaemonReplyOutcome.Accepted -> {
-                conflictBanner.value = null
-                val updated = outcome.item
-                if (updated != null) {
-                    needsYouItems.value = DaemonJsonCodec.sortNeedsYouQueue(
-                        needsYouItems.value.map { if (it.id == updated.id) updated else it },
-                    )
-                }
-                refreshDaemonSnapshot()
-            }
-
-            is DaemonReplyOutcome.VersionConflict -> {
-                needsYouItems.value = previous
-                conflictBanner.value =
-                    "Version conflict on #${item.id} (expected v${outcome.expected}, server v${outcome.actual}) — refreshed."
-                refreshDaemonSnapshot()
-            }
-
-            is DaemonReplyOutcome.Unauthorized -> {
-                needsYouItems.value = previous
-                conflictBanner.value = outcome.message
-            }
-
-            is DaemonReplyOutcome.ValidationFailed -> {
-                needsYouItems.value = previous
-                conflictBanner.value = outcome.message
-            }
-
-            is DaemonReplyOutcome.Offline -> {
-                // Keep optimistic local change as clean offline fallback.
-                conflictBanner.value = "Offline — update kept locally (${outcome.message})."
-            }
+        return when {
+            host.equals("needs-you", ignoreCase = true) -> FullAppPageRoute.FLEET_NEEDS_YOU
+            host.equals("daily-note", ignoreCase = true) -> FullAppPageRoute.DAILY_NOTE
+            else -> FullAppPageRoute.FLEET_CHAT
         }
     }
 
@@ -350,8 +368,190 @@ class FullAppActivity : ComponentActivity() {
     }
 }
 
+@Composable
+private fun RenderTreeShellHost(
+    state: RenderSessionUiState,
+    voice: VoiceComposerState,
+    onEvent: (RtUiEvent) -> Unit,
+    onHostEdgeAction: (String) -> Boolean,
+    onLinkClick: (String) -> Unit,
+    onStopVoice: () -> Unit,
+    onCancelVoice: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(FullAppColors.Background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        when (state) {
+            RenderSessionUiState.Idle -> {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Text(text = "Loading Lina page…", color = FullAppColors.TextSecondary, fontSize = 14.sp)
+                }
+            }
+
+            is RenderSessionUiState.Fault -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(FullAppColors.DangerBg)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "RenderTree error (${state.code})",
+                        color = FullAppColors.Offline,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(text = state.message, color = FullAppColors.TextPrimary, fontSize = 12.5.sp)
+                    Text(
+                        text = "Reload page",
+                        color = FullAppColors.Accent,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable(onClick = onRetry),
+                    )
+                }
+                val fallback = state.lastSnapshot
+                if (fallback != null) {
+                    RenderSnapshotTrees(
+                        snapshot = fallback,
+                        onEvent = onEvent,
+                        onHostEdgeAction = onHostEdgeAction,
+                        onLinkClick = onLinkClick,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            is RenderSessionUiState.Ready -> {
+                RenderSnapshotTrees(
+                    snapshot = state.snapshot,
+                    onEvent = onEvent,
+                    onHostEdgeAction = onHostEdgeAction,
+                    onLinkClick = onLinkClick,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        if (voice.mode != VoiceMode.IDLE) {
+            OsVoiceCaptureStrip(
+                voice = voice,
+                onStop = onStopVoice,
+                onCancel = onCancelVoice,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RenderSnapshotTrees(
+    snapshot: RenderTreeSnapshotModel,
+    onEvent: (RtUiEvent) -> Unit,
+    onHostEdgeAction: (String) -> Boolean,
+    onLinkClick: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        snapshot.trees.forEach { (cardId, tree) ->
+            RenderTreeCompose(
+                cardId = cardId,
+                root = tree,
+                onEvent = onEvent,
+                onHostEdgeAction = onHostEdgeAction,
+                onLinkClick = onLinkClick,
+            )
+        }
+    }
+}
+
+/**
+ * Thin OS edge overlay for active `SpeechRecognizer` voice capture (live
+ * waveform bars + `mm:ss` timer + permission/unavailable fallback note).
+ */
+@Composable
+private fun OsVoiceCaptureStrip(
+    voice: VoiceComposerState,
+    onStop: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(FullAppColors.SurfaceElevated)
+            .border(FullAppSpacing.Hairline, FullAppColors.Border, shape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (voice.mode == VoiceMode.RECORDING) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    voice.amplitudeLevels.forEach { amp ->
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height((amp * 20f).coerceIn(4f, 20f).dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(FullAppColors.Accent),
+                        )
+                    }
+                }
+                Text(
+                    text = VoiceStateMachine.formatElapsedMmSs(voice.elapsedMs),
+                    color = FullAppColors.TextSecondary,
+                    fontSize = 12.sp,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Cancel",
+                        color = FullAppColors.TextSecondary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.clickable(onClick = onCancel),
+                    )
+                    Text(
+                        text = "Use",
+                        color = FullAppColors.Accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable(onClick = onStop),
+                    )
+                }
+            }
+            val liveText = VoiceStateMachine.combinedTranscript(voice.settledText, voice.interimText)
+            if (liveText.isNotEmpty()) {
+                Text(text = liveText, color = FullAppColors.TextPrimary, fontSize = 13.5.sp)
+            }
+        } else if (voice.statusNote.isNotBlank()) {
+            Text(text = voice.statusNote, color = FullAppColors.NeedsYou, fontSize = 12.5.sp)
+        }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
-@androidx.compose.runtime.Composable
+@Composable
 private fun WebViewBenchHost(modifier: Modifier = Modifier) {
     AndroidView(
         modifier = modifier,
@@ -403,13 +603,6 @@ private fun buildWebViewBenchHtml(): String {
               height: 56px; display: flex; align-items: center; justify-content: space-between;
               padding: 0 12px; border-bottom: 1px solid #23262C; flex-shrink: 0;
             }
-            .btn {
-              width: 36px; height: 36px; border-radius: 18px; background: #1F2227;
-              display: flex; align-items: center; justify-content: center; font-size: 14px;
-            }
-            .title { text-align: center; }
-            .title b { display: block; font-size: 16px; }
-            .title span { font-size: 11.5px; color: #9CA3AF; }
             main {
               flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
               padding: 12px 16px; display: flex; flex-direction: column; gap: 10px;
@@ -426,39 +619,11 @@ private fun buildWebViewBenchHtml(): String {
               background: #24272D; border-radius: 6px; padding: 2px 6px; font-size: 13px;
               font-family: monospace;
             }
-            .strips { padding: 6px 12px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
-            .strip {
-              height: 42px; border-radius: 24px; background: #17191C; border: 1px solid #23262C;
-              display: flex; align-items: center; justify-content: space-between; padding: 0 16px; font-size: 14px;
-            }
-            footer { padding: 8px 12px 12px; flex-shrink: 0; }
-            .composer {
-              height: 52px; border-radius: 28px; background: #17191C; border: 1px solid #2D3138;
-              display: flex; align-items: center; padding: 0 8px; gap: 8px;
-            }
-            input {
-              flex: 1; background: transparent; border: 0; outline: none; color: #F3F4F6; font-size: 15.5px;
-            }
           </style>
         </head>
         <body>
-          <header>
-            <div class="btn">&lt;</div>
-            <div class="title"><b>Home</b><span>workspace &middot; Working</span></div>
-            <div class="btn">12</div>
-          </header>
+          <header><b>Home</b><span>WebView Baseline</span></header>
           <main id="timeline">$rows</main>
-          <div class="strips">
-            <div class="strip"><span>Tasks</span><span>3/3</span></div>
-            <div class="strip"><span>3 workers</span><span>&gt;</span></div>
-          </div>
-          <footer>
-            <div class="composer">
-              <div class="btn">+</div>
-              <input id="draft" placeholder="Ask anything" />
-              <div class="btn">M</div>
-            </div>
-          </footer>
         </body>
         </html>
     """.trimIndent()
