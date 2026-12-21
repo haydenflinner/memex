@@ -25,10 +25,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use lina::native;
-use lina::vm::{Ctx, RtResult, anon, api::Api};
+use lina::vm::{anon, api::Api, Ctx, RtResult};
 use parse::{
-    Access, Expr, ExprKind, FStringPart, FieldKey, Item, ItemKind, Literal, Parser, Stmt, StmtKind,
-    lex::Lexer,
+    lex::Lexer, Access, Expr, ExprKind, FStringPart, FieldKey, Item, ItemKind, Literal, Parser,
+    Stmt, StmtKind,
 };
 use serde::{Deserialize, Serialize};
 use shared::{Located, Span};
@@ -154,6 +154,14 @@ struct Inst<'a> {
     /// Fields some user code writes, reads of other fields are host
     /// data and can't couple two user fns.
     written: HashSet<String>,
+    /// True while inside a function (or top-level script) that calls
+    /// `.zip(...)`: length guards and `.zip` operands must keep their raw
+    /// AST shape so `ZipPolicy`'s static equal-length prover can see them.
+    has_zip: bool,
+    /// True while walking an expression whose AST shape feeds `ZipPolicy`'s
+    /// symbolic length prover: suppress `cov::pass` wrappers and nested
+    /// boolean decision wrappers.
+    preserve_len: bool,
 }
 
 impl<'a> Inst<'a> {
@@ -217,7 +225,11 @@ impl<'a> Inst<'a> {
         match item.kind() {
             ItemKind::Function(f) => {
                 let outer = std::mem::replace(&mut self.func, format!("{prefix}{}", f.name.lexeme));
+                let outer_zip = std::mem::replace(&mut self.has_zip, expr_has_zip(&f.body));
+                let outer_preserve = std::mem::replace(&mut self.preserve_len, false);
                 self.body(&f.body);
+                self.preserve_len = outer_preserve;
+                self.has_zip = outer_zip;
                 self.func = outer;
             }
             ItemKind::Impl(imp) => {
@@ -276,7 +288,12 @@ impl<'a> Inst<'a> {
     fn stmt(&mut self, st: &Stmt) {
         match st.kind() {
             StmtKind::Let(l) => {
+                let prev = self.preserve_len;
+                if self.has_zip && is_len_tracked_expr(&l.right) {
+                    self.preserve_len = true;
+                }
                 self.expr(&l.right, false);
+                self.preserve_len = prev;
                 if let Some(e) = &l.else_branch {
                     self.expr(e, false);
                 }
@@ -291,9 +308,92 @@ impl<'a> Inst<'a> {
                 self.expr(&a.left, true);
                 self.expr(&a.right, false);
             }
-            StmtKind::Expr(e) => self.expr(e, false),
+            StmtKind::Expr(e) => {
+                if self.early_exit_len_guard(st, e) {
+                    return;
+                }
+                self.expr(e, false);
+            }
             StmtKind::Item(_) | StmtKind::Module(_) | StmtKind::Unit(_) | StmtKind::Needs(_) => {}
         }
+    }
+
+    fn record_len_decision(&mut self, kind: DecisionKind, cond: &Expr) -> usize {
+        let s = span_of(cond);
+        let d = self.opaque_decision(kind, s);
+        let line = self.line_of(s.start);
+        let text = self.text(s);
+        self.decisions[d].conds.push(Cond {
+            span: (s.start, s.end),
+            line,
+            text,
+        });
+        d
+    }
+
+    fn walk_len_expr(&mut self, e: &Expr) {
+        let prev = self.preserve_len;
+        self.preserve_len = true;
+        self.expr(e, false);
+        self.preserve_len = prev;
+    }
+
+    fn insert_branch_dec(&mut self, d: usize, body: &Expr, outcome: bool) {
+        let span = span_of(body);
+        let probe = format!(" cov::dec({d}, cov::begin({d}) && cov::cond({d}, 0, {outcome})); ");
+        if matches!(body.kind(), ExprKind::Block(_)) && self.src[span.start..].starts_with('{') {
+            self.insert(span.start + 1, false, probe);
+        } else {
+            self.wrap(span, format!("{{{probe}"), " }");
+        }
+    }
+
+    /// Early-exit length guard (`if a.len() != b.len() { panic(...); }`) in a
+    /// scope containing `.zip(...)`. `zip_check` requires both the raw
+    /// condition AST and `else_expr.is_none()`, so record the decision's true
+    /// outcome inside the exiting body and its false outcome right after the
+    /// `if` statement on the fall-through path.
+    fn early_exit_len_guard(&mut self, st: &Stmt, e: &Expr) -> bool {
+        if !self.has_zip || self.desugared(e) {
+            return false;
+        }
+        let ExprKind::If(i) = e.kind() else {
+            return false;
+        };
+        if i.binding.is_some()
+            || i.else_expr.is_some()
+            || !has_len_cmp(&i.condition)
+            || !always_exits(&i.main_body)
+        {
+            return false;
+        }
+        let cond_span = span_of(&i.condition);
+        let body_span = span_of(&i.main_body);
+        let st_span = span_of(st);
+        if !self.ok(cond_span) || !self.ok(body_span) || !self.ok(st_span) {
+            return false;
+        }
+        let d = self.record_len_decision(DecisionKind::If, &i.condition);
+        self.bodies(d, &i.main_body, None);
+        self.walk_len_expr(&i.condition);
+        self.insert_branch_dec(d, &i.main_body, true);
+        let rest = &self.src[st_span.end..];
+        let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        let after = if rest[ws..].starts_with(';') {
+            st_span.end + ws + 1
+        } else {
+            st_span.end
+        };
+        self.insert(
+            after,
+            true,
+            format!(" cov::dec({d}, cov::begin({d}) && cov::cond({d}, 0, false));"),
+        );
+        let prev = self.preserve_len;
+        self.preserve_len = false;
+        self.expr(&i.main_body, false);
+        self.preserve_len = prev;
+        true
     }
 
     // ── decisions ──
@@ -446,8 +546,32 @@ impl<'a> Inst<'a> {
         }
         match e.kind() {
             ExprKind::If(i) => {
+                let prev = self.preserve_len;
+                self.preserve_len = false;
                 if i.binding.is_some() {
                     self.let_decision(s, &i.condition, &i.main_body);
+                } else if self.has_zip
+                    && has_len_cmp(&i.condition)
+                    && self.ok(span_of(&i.condition))
+                    && self.ok(span_of(&i.main_body))
+                    && i.else_expr.as_ref().is_none_or(|el| self.ok(span_of(el)))
+                {
+                    let d = self.record_len_decision(DecisionKind::If, &i.condition);
+                    self.bodies(d, &i.main_body, i.else_expr.as_ref());
+                    self.walk_len_expr(&i.condition);
+                    self.insert_branch_dec(d, &i.main_body, true);
+                    if let Some(el) = &i.else_expr {
+                        self.insert_branch_dec(d, el, false);
+                    } else {
+                        self.insert(
+                            span_of(&i.main_body).end,
+                            true,
+                            format!(
+                                " else {{ cov::dec({d}, cov::begin({d}) && cov::cond({d}, 0, false)); }}"
+                            ),
+                        );
+                    }
+                    self.expr(&i.main_body, false);
                 } else {
                     let d = self.decision(DecisionKind::If, &i.condition);
                     self.bodies(d, &i.main_body, i.else_expr.as_ref());
@@ -456,17 +580,33 @@ impl<'a> Inst<'a> {
                 if let Some(el) = &i.else_expr {
                     self.expr(el, false);
                 }
+                self.preserve_len = prev;
             }
             ExprKind::While(w) => {
+                let prev = self.preserve_len;
+                self.preserve_len = false;
                 if w.binding.is_some() {
                     self.let_decision(s, &w.header, &w.body);
+                } else if self.has_zip
+                    && has_len_cmp(&w.header)
+                    && self.ok(span_of(&w.header))
+                    && self.ok(span_of(&w.body))
+                {
+                    let d = self.record_len_decision(DecisionKind::While, &w.header);
+                    self.bodies(d, &w.body, None);
+                    self.walk_len_expr(&w.header);
+                    self.insert_branch_dec(d, &w.body, true);
+                    self.expr(&w.body, false);
                 } else {
                     let d = self.decision(DecisionKind::While, &w.header);
                     self.bodies(d, &w.body, None);
                     self.expr(&w.body, false);
                 }
+                self.preserve_len = prev;
             }
             ExprKind::Match(m) => {
+                let prev = self.preserve_len;
+                self.preserve_len = false;
                 self.expr(&m.identity, false);
                 let d = if self.ok(s) {
                     Some(self.opaque_decision(DecisionKind::Match, s))
@@ -475,7 +615,17 @@ impl<'a> Inst<'a> {
                 };
                 for case in &m.cases {
                     if let Some(g) = case.guard() {
-                        self.decision(DecisionKind::Guard, g);
+                        if self.has_zip
+                            && has_len_cmp(g)
+                            && self.ok(span_of(g))
+                            && self.ok(span_of(case.body()))
+                        {
+                            let gd = self.record_len_decision(DecisionKind::Guard, g);
+                            self.walk_len_expr(g);
+                            self.insert_branch_dec(gd, case.body(), true);
+                        } else {
+                            self.decision(DecisionKind::Guard, g);
+                        }
                     }
                     if let Some(d) = d {
                         if let Some(p) =
@@ -486,12 +636,28 @@ impl<'a> Inst<'a> {
                     }
                     self.expr(case.body(), false);
                 }
+                self.preserve_len = prev;
             }
-            ExprKind::Logical(_) => {
-                self.decision(DecisionKind::Bool, e);
+            ExprKind::Logical(l) => {
+                if self.preserve_len {
+                    self.expr(&l.left, false);
+                    self.expr(&l.right, false);
+                } else {
+                    self.decision(DecisionKind::Bool, e);
+                }
             }
-            ExprKind::Block(b) => self.stmts(&b.body, b.yielded_expr.as_ref()),
-            ExprKind::Closure(c) => self.body(&c.body),
+            ExprKind::Block(b) => {
+                let prev = self.preserve_len;
+                self.preserve_len = false;
+                self.stmts(&b.body, b.yielded_expr.as_ref());
+                self.preserve_len = prev;
+            }
+            ExprKind::Closure(c) => {
+                let prev = self.preserve_len;
+                self.preserve_len = false;
+                self.body(&c.body);
+                self.preserve_len = prev;
+            }
             // `&place` parses as `__borrow_place(place)`: the operand is a
             // place, so it walks as one (a probe there is not a place).
             ExprKind::Call(c) if matches!(c.left.kind(), ExprKind::Ident(id) if id.lexeme == "__borrow_place") => {
@@ -500,25 +666,43 @@ impl<'a> Inst<'a> {
                 }
             }
             ExprKind::Call(c) => {
-                if let Some(callee) = self.callee(&c.left) {
-                    if self.ok(s) {
-                        let p = self.point(PointKind::Call { callee }, s);
-                        self.wrap(s, format!("cov::pass({p}, "), ")");
+                if !self.preserve_len {
+                    if let Some(callee) = self.callee(&c.left) {
+                        if self.ok(s) {
+                            let p = self.point(PointKind::Call { callee }, s);
+                            self.wrap(s, format!("cov::pass({p}, "), ")");
+                        }
                     }
                 }
+                let zip_call = self.has_zip && is_zip_call(c);
                 match c.left.kind() {
                     // a method call: the receiver stays a place (a
                     // mutating method must see the real field)
-                    ExprKind::Access(Access::Dot { left, .. }) => self.expr(left, true),
-                    _ => self.expr(&c.left, false),
+                    ExprKind::Access(Access::Dot { left, .. }) => {
+                        let prev = self.preserve_len;
+                        if zip_call {
+                            self.preserve_len = true;
+                        }
+                        self.expr(left, true);
+                        self.preserve_len = prev;
+                    }
+                    _ => {
+                        let prev = self.preserve_len;
+                        self.preserve_len = false;
+                        self.expr(&c.left, false);
+                        self.preserve_len = prev;
+                    }
                 }
-                for a in &c.arguments {
+                for (idx, a) in c.arguments.iter().enumerate() {
+                    let prev = self.preserve_len;
+                    self.preserve_len = zip_call && idx == 0;
                     self.expr(&a.value, false);
+                    self.preserve_len = prev;
                 }
             }
             ExprKind::Access(a) => match a {
                 Access::Dot { left, right, kind } => {
-                    if !lvalue && matches!(kind, parse::AccessKind::Direct) {
+                    if !lvalue && !self.preserve_len && matches!(kind, parse::AccessKind::Direct) {
                         if let ExprKind::Ident(id) = right.kind() {
                             if self.written.contains(&id.lexeme) && self.ok(s) {
                                 let p = self.point(
@@ -536,46 +720,54 @@ impl<'a> Inst<'a> {
                 Access::DoubleColon { left, .. } => self.expr(left, false),
                 Access::Square { left, key, .. } => {
                     self.expr(left, lvalue);
+                    let prev = self.preserve_len;
+                    self.preserve_len = false;
                     self.expr(key, false);
+                    self.preserve_len = prev;
                 }
                 Access::Identity { .. } => {}
             },
-            ExprKind::Literal(l) => match l {
-                Literal::Array(xs) | Literal::Tuple(xs) => {
-                    for x in xs {
-                        self.expr(x, false);
-                    }
-                }
-                Literal::Record(fields) => {
-                    for (_, v) in fields {
-                        self.expr(v, false);
-                    }
-                }
-                Literal::Struct(st) => {
-                    for (key, v) in &st.fields {
-                        if let FieldKey::Ident(k) = key {
-                            let vs = span_of(v);
-                            let ks = k.location.span;
-                            let field = k.lexeme.clone();
-                            if vs.start > ks.end && self.ok(vs) {
-                                let p = self.point(PointKind::Write { field }, vs);
-                                self.probe_value(vs, p);
-                            } else if self.ok(ks) {
-                                // `W { net }` → `W { net = { cov::hit(p); net } }`
-                                let p = self.point(
-                                    PointKind::Write {
-                                        field: field.clone(),
-                                    },
-                                    ks,
-                                );
-                                self.wrap(ks, format!("{field} = {{ cov::hit({p}); "), " }");
-                            }
+            ExprKind::Literal(l) => {
+                let prev = self.preserve_len;
+                self.preserve_len = false;
+                match l {
+                    Literal::Array(xs) | Literal::Tuple(xs) => {
+                        for x in xs {
+                            self.expr(x, false);
                         }
-                        self.expr(v, false);
                     }
+                    Literal::Record(fields) => {
+                        for (_, v) in fields {
+                            self.expr(v, false);
+                        }
+                    }
+                    Literal::Struct(st) => {
+                        for (key, v) in &st.fields {
+                            if let FieldKey::Ident(k) = key {
+                                let vs = span_of(v);
+                                let ks = k.location.span;
+                                let field = k.lexeme.clone();
+                                if vs.start > ks.end && self.ok(vs) {
+                                    let p = self.point(PointKind::Write { field }, vs);
+                                    self.probe_value(vs, p);
+                                } else if self.ok(ks) {
+                                    // `W { net }` → `W { net = { cov::hit(p); net } }`
+                                    let p = self.point(
+                                        PointKind::Write {
+                                            field: field.clone(),
+                                        },
+                                        ks,
+                                    );
+                                    self.wrap(ks, format!("{field} = {{ cov::hit({p}); "), " }");
+                                }
+                            }
+                            self.expr(v, false);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+                self.preserve_len = prev;
+            }
             ExprKind::Absolve(x) => {
                 self.expr(&x.left, false);
                 self.expr(&x.handler, false);
@@ -792,6 +984,127 @@ impl parse::Visitor for Writes {
     }
 }
 
+struct ZipScan(bool);
+
+impl parse::Visitor for ZipScan {
+    fn expr(&mut self, e: &Expr) {
+        if let ExprKind::Call(c) = e.kind() {
+            if is_zip_call(c) {
+                self.0 = true;
+            }
+        }
+    }
+}
+
+fn is_zip_call(c: &parse::Call) -> bool {
+    matches!(
+        c.left.kind(),
+        ExprKind::Access(Access::Dot { right, .. })
+            if matches!(
+                right.kind(),
+                ExprKind::Ident(id) if matches!(id.lexeme.as_str(), "zip" | "zip_with_policy")
+            )
+    )
+}
+
+fn expr_has_zip(e: &Expr) -> bool {
+    let mut scan = ZipScan(false);
+    parse::walk_expr(e, &mut scan);
+    scan.0
+}
+
+fn is_len_access(e: &Expr) -> bool {
+    match e.kind() {
+        ExprKind::Grouping(g) => is_len_access(&g.inner),
+        ExprKind::Access(Access::Dot { right, .. }) => {
+            matches!(right.kind(), ExprKind::Ident(id) if id.lexeme == "len")
+        }
+        ExprKind::Call(c) if c.arguments.is_empty() => matches!(
+            c.left.kind(),
+            ExprKind::Access(Access::Dot { right, .. })
+                if matches!(right.kind(), ExprKind::Ident(id) if id.lexeme == "len")
+        ),
+        _ => false,
+    }
+}
+
+fn has_len_cmp(e: &Expr) -> bool {
+    match e.kind() {
+        ExprKind::Grouping(g) => has_len_cmp(&g.inner),
+        ExprKind::Unary(u) if matches!(u.op, parse::UnaryOp::Not) => has_len_cmp(&u.right),
+        ExprKind::Logical(l) => has_len_cmp(&l.left) || has_len_cmp(&l.right),
+        ExprKind::Equality(eq) => is_len_access(&eq.left) || is_len_access(&eq.right),
+        _ => false,
+    }
+}
+
+fn always_exits(e: &Expr) -> bool {
+    match e.kind() {
+        ExprKind::Return(_) | ExprKind::Raise(_) => true,
+        ExprKind::Grouping(g) => always_exits(&g.inner),
+        ExprKind::Block(b) => {
+            b.body.iter().any(|st| match st.kind() {
+                StmtKind::Expr(inner) => always_exits(inner),
+                _ => false,
+            }) || b
+                .yielded_expr
+                .as_ref()
+                .is_some_and(|tail| always_exits(tail))
+        }
+        ExprKind::Call(c) => matches!(c.left.kind(), ExprKind::Ident(id) if id.lexeme == "panic"),
+        _ => false,
+    }
+}
+
+fn is_len_tracked_expr(e: &Expr) -> bool {
+    match e.kind() {
+        ExprKind::Grouping(g) => is_len_tracked_expr(&g.inner),
+        ExprKind::Unary(u) if matches!(u.op, parse::UnaryOp::Negative) => {
+            is_len_tracked_expr(&u.right)
+        }
+        ExprKind::Range(_) | ExprKind::Access(Access::Dot { .. }) => true,
+        ExprKind::Call(c) => matches!(
+            c.left.kind(),
+            ExprKind::Access(Access::Dot { right, .. })
+                if matches!(
+                    right.kind(),
+                    ExprKind::Ident(id) if matches!(
+                        id.lexeme.as_str(),
+                        "list"
+                            | "map"
+                            | "each"
+                            | "mapi"
+                            | "running"
+                            | "running_back"
+                            | "reversed"
+                            | "reverse"
+                            | "sorted"
+                            | "sorted_by"
+                            | "shuffled"
+                            | "integrate"
+                            | "integrate_from"
+                            | "differentiate_from"
+                            | "delay"
+                            | "delay_from"
+                            | "neg"
+                            | "iter"
+                            | "before"
+                            | "after"
+                            | "forward_difference"
+                            | "shift"
+                            | "differentiate"
+                            | "sum_before"
+                            | "sum_before_from"
+                            | "slice"
+                            | "zip"
+                            | "zip_with_policy"
+                    )
+                )
+        ),
+        _ => false,
+    }
+}
+
 /// Parse `source` and rewrite it with coverage probes. Only the `own`
 /// byte range (the page itself, the splice's suffix, after its
 /// includes) is probed; `None` probes everything.
@@ -808,6 +1121,14 @@ pub fn instrument(source: &str, own: Option<std::ops::Range<usize>>) -> Result<P
     collect_names(ast.own_stmts(), &mut fns, &mut methods);
     let mut w = Writes(HashSet::new());
     parse::walk_stmts(ast.own_stmts(), &mut w);
+    let top_has_zip = ast.own_stmts().iter().any(|st| {
+        if matches!(st.kind(), StmtKind::Item(_)) {
+            return false;
+        }
+        let mut scan = ZipScan(false);
+        parse::walk_stmt(st, &mut scan);
+        scan.0
+    });
     let mut inst = Inst {
         src: source,
         own: own.clone(),
@@ -819,6 +1140,8 @@ pub fn instrument(source: &str, own: Option<std::ops::Range<usize>>) -> Result<P
         fns,
         methods,
         written: w.0,
+        has_zip: top_has_zip,
+        preserve_len: false,
     };
     // top level: fn items get walked, loose statements (script pages)
     // count as statements, `check`s and consts stay untouched.
@@ -2073,6 +2396,65 @@ check get(make(1)) == 1
         }
         assert!(ran >= 10, "only {ran} pages ran");
         assert!(fired >= 10, "probes fired on only {fired} pages");
+    }
+
+    #[test]
+    fn instrumented_zip_equal_length_guards_compile_and_cover() {
+        let src = r#"struct Pair { a: [int], b: [int] }
+struct Bag { n: int }
+impl Bag {
+    fn len(self) -> int { self.n }
+}
+fn make_pair(a: [int], b: [int]) -> Pair { Pair { a, b } }
+fn zip_early_exit(xs: [int]) -> [(int, int)] {
+    let evens: [int] = [x for x in xs if x mod 2 == 0]
+    let doubled: [int] = [x * 2 for x in evens]
+    if evens.len() != doubled.len() {
+        panic("length mismatch");
+    }
+    evens.zip(doubled)
+}
+fn zip_branch(xs: [int], ys: [int]) -> [(int, int)] {
+    if xs.len() == ys.len() {
+        xs.zip(ys)
+    } else {
+        []
+    }
+}
+fn zip_fields(p: Pair) -> [(int, int)] {
+    let a = p.a;
+    if p.a.len() != p.b.len() {
+        panic("field length mismatch");
+    }
+    a.zip(p.b)
+}
+check Bag { n = 2 }.len() == 2
+check zip_early_exit([1, 2, 3, 4]) == [(2, 4), (4, 8)]
+check zip_branch([1, 2], [3, 4]) == [(1, 3), (2, 4)]
+check zip_branch([1], [2, 3]) == []
+check zip_fields(make_pair([1, 2], [3, 4])) == [(1, 3), (2, 4)]
+"#;
+        let plan = instrument(src, None).expect("instrument");
+        assert_eq!(plan.text.lines().count(), src.lines().count());
+        let rep = cov(src);
+        let early = rep
+            .decisions
+            .iter()
+            .find(|d| d.func == "zip_early_exit" && d.text.contains("evens.len()"))
+            .unwrap();
+        assert_eq!(early.outcomes, vec![false, true]);
+        let branch = rep
+            .decisions
+            .iter()
+            .find(|d| d.func == "zip_branch")
+            .unwrap();
+        assert_eq!(branch.outcomes, vec![true, true]);
+        let fields = rep
+            .decisions
+            .iter()
+            .find(|d| d.func == "zip_fields")
+            .unwrap();
+        assert_eq!(fields.outcomes, vec![false, true]);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::thread;
 use serde_json::{json, Value};
 
 use crate::driver::{Backend, DriverError, EventSink, SpawnContext};
+use crate::drivers::prepare_driver_prompt;
 use crate::guard::{git_guard_args, redact_secrets};
 use crate::protocol::{
     now_ms, AccountQuota, AccountRef, AgentState, ApprovalOption, ApprovalRequest, HarnessKind,
@@ -33,6 +34,7 @@ struct CodexShared {
 pub struct CodexDriver {
     agent_id: String,
     account_id: String,
+    cwd: String,
     sink: Arc<dyn EventSink>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
@@ -113,6 +115,7 @@ impl CodexDriver {
         let driver = Self {
             agent_id: ctx.agent_id,
             account_id: ctx.spec.account_id,
+            cwd: ctx.spec.cwd,
             sink: ctx.sink,
             stdin: Arc::new(Mutex::new(Some(stdin))),
             child: Mutex::new(Some(child)),
@@ -306,11 +309,12 @@ impl Backend for CodexDriver {
         };
         self.sink
             .state(&self.agent_id, AgentState::Working { turn });
+        let input = build_codex_input(&self.cwd, payload);
         self.send_rpc(
             "turn/start",
             json!({
                 "threadId": thread_id,
-                "input": [{ "type": "text", "text": redact_secrets(&payload.text) }],
+                "input": input,
             }),
         )?;
         Ok(turn)
@@ -394,5 +398,58 @@ impl Backend for CodexDriver {
 impl Drop for CodexDriver {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+/// Build Codex `turn/start` `input` array forwarding local images, paths, and context pages.
+pub fn build_codex_input(cwd: &str, payload: &PromptPayload) -> Vec<Value> {
+    let (full_text, attachments, _resolved_paths) = prepare_driver_prompt(cwd, payload, &[]);
+    let mut input = vec![json!({ "type": "text", "text": full_text })];
+    for att in &attachments {
+        if att.mime.starts_with("image/") {
+            if let Some(ref p) = att.resolved_path {
+                input.push(json!({
+                    "type": "localImage",
+                    "path": p.to_string_lossy(),
+                }));
+            }
+        }
+    }
+    input
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::AttachmentRef;
+
+    #[test]
+    fn builds_codex_input_with_local_image_and_paths() {
+        let dir = std::env::temp_dir().join(format!("memex-codex-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let img = dir.join("ui.webp");
+        std::fs::write(&img, b"RIFF0000WEBP").expect("img");
+        let payload = PromptPayload {
+            message_id: "m1".into(),
+            text: "Check layout".into(),
+            paths: vec!["ui.webp".into()],
+            context_pages: Vec::new(),
+            attachments: vec![AttachmentRef {
+                blob_hash: None,
+                local_path: Some("ui.webp".into()),
+                mime: "image/webp".into(),
+                name: "ui.webp".into(),
+                byte_len: 12,
+            }],
+            from_agent: None,
+        };
+        let input = build_codex_input(dir.to_str().expect("utf8"), &payload);
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[1]["type"], "localImage");
+        assert!(input[1]["path"]
+            .as_str()
+            .expect("path")
+            .ends_with("ui.webp"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

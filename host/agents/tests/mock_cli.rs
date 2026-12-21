@@ -135,6 +135,7 @@ done
             text: "Hello Devin".into(),
             paths: Vec::new(),
             context_pages: Vec::new(),
+            attachments: Vec::new(),
             from_agent: None,
         })
         .expect("prompt");
@@ -286,6 +287,7 @@ printf '{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUC
             text: "How is the weather?".into(),
             paths: Vec::new(),
             context_pages: Vec::new(),
+            attachments: Vec::new(),
             from_agent: None,
         })
         .expect("send prompt");

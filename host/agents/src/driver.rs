@@ -50,7 +50,10 @@ pub trait Backend: Send + Sync {
     fn answer_approval(&self, ask_id: &str, option_id: Option<&str>) -> Result<(), DriverError>;
     fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), DriverError>;
     fn set_model(&self, _model: &str) -> Result<(), DriverError> {
-        Ok(())
+        Err(DriverError::Unsupported(format!(
+            "{} does not support live model switching",
+            self.harness().display_name()
+        )))
     }
     fn read_quota(&self) -> Result<AccountQuota, DriverError>;
     fn stop(&self) -> Result<(), DriverError>;

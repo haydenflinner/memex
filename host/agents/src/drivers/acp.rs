@@ -15,6 +15,7 @@ use std::thread;
 use serde_json::{json, Value};
 
 use crate::driver::{Backend, DriverError, EventSink, SpawnContext};
+use crate::drivers::prepare_driver_prompt;
 use crate::guard::redact_secrets;
 use crate::protocol::{
     AccountQuota, AgentState, ApprovalOption, ApprovalRequest, HarnessKind, PermissionMode,
@@ -35,6 +36,7 @@ pub struct AcpDriver {
     agent_id: String,
     harness: HarnessKind,
     account_id: String,
+    cwd: String,
     sink: Arc<dyn EventSink>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
@@ -142,6 +144,7 @@ impl AcpDriver {
             agent_id: ctx.agent_id,
             harness: ctx.spec.harness,
             account_id: ctx.spec.account_id,
+            cwd: ctx.spec.cwd.clone(),
             sink: ctx.sink,
             stdin: stdin_arc,
             child: Mutex::new(Some(child)),
@@ -384,11 +387,12 @@ impl Backend for AcpDriver {
         };
         self.sink
             .state(&self.agent_id, AgentState::Working { turn });
+        let blocks = build_acp_prompt_blocks(&self.cwd, payload);
         self.send_request(
             "session/prompt",
             json!({
                 "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": redact_secrets(&payload.text) }],
+                "prompt": blocks,
             }),
         )?;
         Ok(turn)
@@ -493,5 +497,92 @@ impl Backend for AcpDriver {
 impl Drop for AcpDriver {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+/// Build ACP `session/prompt` content blocks forwarding images, resource links, and context pages.
+pub fn build_acp_prompt_blocks(cwd: &str, payload: &PromptPayload) -> Vec<Value> {
+    let (full_text, attachments, resolved_paths) = prepare_driver_prompt(cwd, payload, &[]);
+    let mut blocks = vec![json!({ "type": "text", "text": full_text })];
+    for p in &resolved_paths {
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        blocks.push(json!({
+            "type": "resource_link",
+            "uri": format!("file://{}", p.display()),
+            "name": name,
+        }));
+    }
+    for att in &attachments {
+        if att.mime.starts_with("image/") {
+            if let Some(ref bytes) = att.bytes {
+                blocks.push(json!({
+                    "type": "image",
+                    "mimeType": att.mime,
+                    "data": data_encoding::BASE64.encode(bytes),
+                }));
+                continue;
+            }
+        }
+        let uri = if let Some(ref p) = att.resolved_path {
+            format!("file://{}", p.display())
+        } else if let Some(ref h) = att.blob_hash {
+            format!("blob:{h}")
+        } else {
+            continue;
+        };
+        blocks.push(json!({
+            "type": "resource_link",
+            "uri": uri,
+            "name": att.name,
+            "mimeType": att.mime,
+        }));
+    }
+    blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::AttachmentRef;
+
+    #[test]
+    fn builds_acp_prompt_blocks_with_image_and_blob_link() {
+        let dir = std::env::temp_dir().join(format!("memex-acp-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let img = dir.join("snap.png");
+        std::fs::write(&img, b"png").expect("img");
+        let payload = PromptPayload {
+            message_id: "m1".into(),
+            text: "Analyze".into(),
+            paths: Vec::new(),
+            context_pages: Vec::new(),
+            attachments: vec![
+                AttachmentRef {
+                    blob_hash: None,
+                    local_path: Some("snap.png".into()),
+                    mime: "image/png".into(),
+                    name: "snap.png".into(),
+                    byte_len: 3,
+                },
+                AttachmentRef {
+                    blob_hash: Some("blob:abcdef0123456789abcdef0123456789".into()),
+                    local_path: None,
+                    mime: "application/pdf".into(),
+                    name: "spec.pdf".into(),
+                    byte_len: 42,
+                },
+            ],
+            from_agent: None,
+        };
+        let blocks = build_acp_prompt_blocks(dir.to_str().expect("utf8"), &payload);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[2]["type"], "resource_link");
+        assert_eq!(blocks[2]["uri"], "blob:abcdef0123456789abcdef0123456789");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

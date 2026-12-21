@@ -20,6 +20,7 @@ use crate::accounts::{
     verify_antigravity_log, AGY_FILE_STORE_ENV, AGY_FILE_STORE_LOG_LINE, AGY_KEY_ENV_VARS,
 };
 use crate::driver::{Backend, DriverError, EventSink, SpawnContext};
+use crate::drivers::prepare_driver_prompt;
 use crate::guard::redact_secrets;
 use crate::protocol::{
     now_ms, AccountQuota, AccountRef, AgentState, HarnessKind, PermissionMode, PromptPayload,
@@ -426,7 +427,8 @@ impl Backend for AntigravityDriver {
         self.sink
             .state(&self.agent_id, AgentState::Working { turn });
 
-        let prompt_text = redact_secrets(&payload.text);
+        let (prompt_text, _resolved_atts, _resolved_paths) =
+            prepare_driver_prompt(&self.cwd, payload, &[]);
         let mut cmd = Command::new(&self.program);
         cmd.arg("-p")
             .arg(&prompt_text)
@@ -714,7 +716,11 @@ impl Backend for AntigravityDriver {
     }
 
     fn set_model(&self, model: &str) -> Result<(), DriverError> {
-        AntigravityDriver::set_model(self, model);
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return Err(DriverError::Protocol("model name cannot be empty".into()));
+        }
+        AntigravityDriver::set_model(self, trimmed);
         Ok(())
     }
 

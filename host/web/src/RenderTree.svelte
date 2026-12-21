@@ -7,7 +7,16 @@
     // through `treeDispatch` and the face's `act` (or the page's `#[on]`
     // handlers) answers.
     import { untrack } from 'svelte';
-    import { renderTreeMount, renderTreeUnmount, treeDispatch, treeTimer } from './app/rendertree';
+    import {
+        dispatchCasFiles,
+        loadPortalPage,
+        openCasFilePicker,
+        renderTreeMount,
+        renderTreeUnmount,
+        resolveCasBlobUrl,
+        treeDispatch,
+        treeTimer,
+    } from './app/rendertree';
     import { ansiRuns } from "./ansikit";
     import { followDest } from './app/plan9lazy.gen';
     import { cmReadOnlyCode } from './app/cardeditorlazy.gen.svelte';
@@ -198,6 +207,157 @@
         if (n.h != null) s.push(`min-height:${n.h}px`);
         return s.length ? s.join(';') : null;
     };
+    // r[impl ui.face.aria-placeholder]
+    // Never let internal positional `ui:0/...` field addresses shadow a human placeholder (B07).
+    const inputAria = (n: any): string | null => {
+        if (n?.aria) return String(n.aria);
+        if (n?.placeholder) return String(n.placeholder);
+        if (n?.title) return String(n.title);
+        if (n?.field && !String(n.field).startsWith('ui:')) return String(n.field);
+        return null;
+    };
+
+    // r[impl ui.face.cas-file-drop]
+    // Shared CAS file/image drop, picker, and paste state for all ui::Face cards.
+    let casDragOverKey = $state<string | null>(null);
+    const LEGACY_DROPZONE_SEL = '[data-cas-drop], .audion-dropzone, .oi-dropzone, .rb-dropzone, .vs-dropzone, .sf-dropzone';
+
+    const extractTransferFiles = (dt: DataTransfer | null | undefined): File[] => {
+        if (!dt) return [];
+        const out: File[] = [];
+        if (dt.files && dt.files.length > 0) {
+            for (let i = 0; i < dt.files.length; i++) {
+                const f = dt.files[i];
+                if (f) out.push(f);
+            }
+        } else if (dt.items && dt.items.length > 0) {
+            for (let i = 0; i < dt.items.length; i++) {
+                const item = dt.items[i];
+                if (item && item.kind === 'file') {
+                    const f = item.getAsFile();
+                    if (f) out.push(f);
+                }
+            }
+        }
+        return out;
+    };
+
+    const handleCasFileList = (files: File[], targetField: string, ev: Event) => {
+        if (!files.length) return;
+        flushPendingInput();
+        void dispatchCasFiles(card, face, files, targetField, ev);
+    };
+
+    const handleRootDragOver = (e: DragEvent) => {
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        const zone = target.closest(`.rt-file-drop, ${LEGACY_DROPZONE_SEL}`);
+        if (!zone) return;
+        e.preventDefault();
+        zone.classList.add('rt-drop-active');
+    };
+
+    const handleRootDragLeave = (e: DragEvent) => {
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        const zone = target.closest(`.rt-file-drop, ${LEGACY_DROPZONE_SEL}`);
+        if (zone) zone.classList.remove('rt-drop-active');
+    };
+
+    const handleRootDrop = (e: DragEvent) => {
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        const dropNode = target.closest('.rt-file-drop');
+        if (dropNode) return; // Handled directly by the file_drop element.
+        const zone = target.closest(LEGACY_DROPZONE_SEL);
+        if (!zone) return;
+        e.preventDefault();
+        e.stopPropagation();
+        zone.classList.remove('rt-drop-active');
+        const files = extractTransferFiles(e.dataTransfer);
+        const field = zone.getAttribute('data-cas-field') ?? '';
+        handleCasFileList(files, field, e);
+    };
+
+    const handleRootPaste = (e: ClipboardEvent) => {
+        const files = extractTransferFiles(e.clipboardData);
+        if (!files.length) return;
+        const root = e.currentTarget instanceof Element ? e.currentTarget : null;
+        const pasteDrop = root?.querySelector('[data-cas-paste="1"], .rt-file-drop[data-cas-field]');
+        if (!pasteDrop) return;
+        const field = pasteDrop.getAttribute('data-cas-field') ?? '';
+        if (!field) return;
+        e.preventDefault();
+        handleCasFileList(files, field, e);
+    };
+
+    const handleRootClick = (e: MouseEvent) => {
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        if (target.closest('button, input, textarea, select, a, .rt-file-drop')) return;
+        const zone = target.closest('.rb-dropzone, .vs-dropzone');
+        if (!zone) return;
+        const accept = zone.getAttribute('data-cas-accept')
+            ?? (zone.classList.contains('vs-dropzone') ? 'video/*,audio/*' : '.csv,.txt,.tsv,image/*,.pdf');
+        const multiple = zone.classList.contains('rb-dropzone');
+        openCasFilePicker(card, accept, multiple, zone.getAttribute('data-cas-field') ?? '');
+    };
+
+    // r[impl ui.face.live-portal]
+    // Live portal preview state: Desktop/Phone (390×844) viewport toggle, CAS blob URLs,
+    // live CRDT EmbedNode cache, clipboard copy confirmation, and zoom lightbox.
+    let portalViewport = $state<Record<string, 'desktop' | 'phone'>>({});
+    let portalCopyState = $state<Record<string, string>>({});
+    let lightbox = $state<{ src: string; title: string; zoomed: boolean } | null>(null);
+
+    const portalKeyOf = (n: any) =>
+        `${String(n?.value ?? 'auto')}|${String(n?.href ?? '')}|${String(n?.placeholder ?? n?.aria ?? '')}`;
+
+    const portalViewportOf = (n: any): 'desktop' | 'phone' => {
+        const k = portalKeyOf(n);
+        if (portalViewport[k]) return portalViewport[k];
+        return String(n?.summary ?? '').toLowerCase() === 'phone' ? 'phone' : 'desktop';
+    };
+
+    const setPortalViewport = (n: any, vp: 'desktop' | 'phone') => {
+        portalViewport = { ...portalViewport, [portalKeyOf(n)]: vp };
+    };
+
+    const resolvePortalMode = (n: any): string => {
+        const m = String(n?.value ?? 'auto').trim().toLowerCase();
+        if (m && m !== 'auto') return m;
+        const href = String(n?.href ?? '').trim().toLowerCase();
+        if (href.startsWith('blob:') || href.startsWith('data:image/')) return 'blob_image';
+        if (href.endsWith('.memex') || href.startsWith('memex:') || href.startsWith('page:')) return 'memex_page';
+        if (href.endsWith('.html') || href.endsWith('.htm')) return 'html';
+        if (href.endsWith('.pdf') || href.startsWith('data:application/pdf;')) return 'pdf';
+        return 'code';
+    };
+
+    const copyPortalText = async (n: any) => {
+        const k = portalKeyOf(n);
+        const raw = String(n?.text ?? '');
+        if (!navigator?.clipboard?.writeText) {
+            portalCopyState = { ...portalCopyState, [k]: 'Clipboard unavailable' };
+            return;
+        }
+        try {
+            await navigator.clipboard.writeText(raw);
+            portalCopyState = { ...portalCopyState, [k]: 'Copied' };
+            setTimeout(() => {
+                if (portalCopyState[k] === 'Copied') {
+                    portalCopyState = { ...portalCopyState, [k]: '' };
+                }
+            }, 1800);
+        } catch {
+            portalCopyState = { ...portalCopyState, [k]: 'Copy failed' };
+        }
+    };
+
+    const closeLightbox = () => {
+        lightbox = null;
+    };
+
     const send = (ev: any) => treeDispatch(card, face, ev);
     // A rebuilt tree carries the model's value, but never fights a
     // focused input: the user's in-flight typing wins, the field picks
@@ -500,7 +660,7 @@
                 use:setval={n.value ?? ''}
                 disabled={!!n.disabled}
                 title={n.title ?? null}
-                aria-label={n.aria ?? n.field ?? null}
+                aria-label={inputAria(n)}
                 data-testid={n.testid ?? null}
                 onpointerdown={(e) => e.stopPropagation()}
                 onchange={(e) => inpCommit(e, n)}
@@ -517,7 +677,7 @@
                 placeholder={n.placeholder || null}
                 disabled={!!n.disabled}
                 title={n.title ?? null}
-                aria-label={n.aria ?? n.field ?? null}
+                aria-label={inputAria(n)}
                 data-theme={n.theme || null}
                 data-testid={n.testid ?? null}
                 use:applyAttrs={n.attrs}
@@ -536,7 +696,7 @@
                 placeholder={n.placeholder || null}
                 disabled={!!n.disabled}
                 title={n.title ?? null}
-                aria-label={n.aria ?? n.field ?? null}
+                aria-label={inputAria(n)}
                 data-theme={n.theme || null}
                 data-testid={n.testid ?? null}
                 use:applyAttrs={n.attrs}
@@ -551,6 +711,192 @@
                 onblur={(e) => inpBlur(e, n)}
             />
         {/if}
+    {:else if n.el === 'file_drop'}
+        {@const dropField = String(n.field ?? n.action ?? '')}
+        {@const dropMode = String(n.value ?? 'both')}
+        {@const dropAccept = String(n.summary ?? '*/*')}
+        {#if dropMode === 'button'}
+            <button
+                type="button"
+                class={`${cls(n)} rt-file-drop rt-file-drop-btn`}
+                disabled={!!n.disabled}
+                title={n.title ?? n.placeholder ?? 'Attach file or image'}
+                aria-label={n.aria ?? n.text ?? 'Attach file'}
+                data-cas-field={dropField}
+                data-cas-paste="1"
+                data-testid={n.testid ?? null}
+                use:applyAttrs={n.attrs}
+                onpointerdown={(e) => e.stopPropagation()}
+                onclick={(e) => {
+                    e.stopPropagation();
+                    if (!n.disabled) openCasFilePicker(card, dropAccept, true, dropField);
+                }}
+                ondragover={(e) => {
+                    e.preventDefault();
+                    casDragOverKey = dropField;
+                }}
+                ondragleave={() => {
+                    if (casDragOverKey === dropField) casDragOverKey = null;
+                }}
+                ondrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    casDragOverKey = null;
+                    handleCasFileList(extractTransferFiles(e.dataTransfer), dropField, e);
+                }}
+            >{n.text ?? '+'}</button>
+        {:else}
+            <div
+                class={`${cls(n)} rt-file-drop ${casDragOverKey === dropField ? 'rt-file-drop-over' : ''}`}
+                role="button"
+                tabindex={n.disabled ? -1 : 0}
+                title={n.title ?? null}
+                aria-label={n.aria ?? n.text ?? 'Drop or choose files'}
+                data-cas-field={dropField}
+                data-cas-paste="1"
+                data-testid={n.testid ?? null}
+                use:applyAttrs={n.attrs}
+                onpointerdown={(e) => e.stopPropagation()}
+                onclick={(e) => {
+                    e.stopPropagation();
+                    if (!n.disabled) openCasFilePicker(card, dropAccept, true, dropField);
+                }}
+                onkeydown={(e) => {
+                    if (!n.disabled && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        openCasFilePicker(card, dropAccept, true, dropField);
+                    }
+                }}
+                ondragenter={(e) => {
+                    e.preventDefault();
+                    casDragOverKey = dropField;
+                }}
+                ondragover={(e) => {
+                    e.preventDefault();
+                    casDragOverKey = dropField;
+                }}
+                ondragleave={() => {
+                    if (casDragOverKey === dropField) casDragOverKey = null;
+                }}
+                ondrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    casDragOverKey = null;
+                    handleCasFileList(extractTransferFiles(e.dataTransfer), dropField, e);
+                }}
+                onpaste={(e) => {
+                    const pasted = extractTransferFiles(e.clipboardData);
+                    if (pasted.length > 0) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleCasFileList(pasted, dropField, e);
+                    }
+                }}
+            >
+                <span class="rt-file-drop-label">{n.text ?? 'Drop files or click to choose'}</span>
+                {#if n.placeholder && n.placeholder !== n.text}
+                    <span class="rt-file-drop-hint">{n.placeholder}</span>
+                {/if}
+            </div>
+        {/if}
+    {:else if n.el === 'portal'}
+        {@const pMode = resolvePortalMode(n)}
+        {@const pTitle = String(n.placeholder ?? n.aria ?? n.title ?? n.href ?? 'Preview')}
+        {@const pVp = portalViewportOf(n)}
+        {@const pKey = portalKeyOf(n)}
+        <section
+            class={`${cls(n)} rt-portal`}
+            data-portal-mode={pMode}
+            data-portal-viewport={pVp}
+            data-testid={n.testid ?? null}
+            use:applyAttrs={n.attrs}
+        >
+            <header class="rt-portal-bar">
+                <span class="rt-portal-title">{pTitle}</span>
+                <span class="rt-portal-controls">
+                    {#if pMode === 'memex_page' || pMode === 'html'}
+                        <button
+                            type="button"
+                            class={`rt-button rt-portal-vp-btn ${pVp === 'desktop' ? 'selected' : ''}`}
+                            aria-label="Desktop"
+                            onclick={() => setPortalViewport(n, 'desktop')}
+                        >Desktop</button>
+                        <button
+                            type="button"
+                            class={`rt-button rt-portal-vp-btn ${pVp === 'phone' ? 'selected' : ''}`}
+                            aria-label="Phone 390px"
+                            onclick={() => setPortalViewport(n, 'phone')}
+                        >Phone 390px</button>
+                    {:else if pMode === 'code' || pMode === 'markdown'}
+                        <button
+                            type="button"
+                            class="rt-button rt-portal-copy-btn"
+                            onclick={() => void copyPortalText(n)}
+                        >{portalCopyState[pKey] || 'Copy'}</button>
+                    {/if}
+                </span>
+            </header>
+            <div class={`rt-portal-body ${pVp === 'phone' && (pMode === 'memex_page' || pMode === 'html') ? 'rt-portal-vp-phone' : 'rt-portal-vp-desktop'}`}>
+                {#if pMode === 'memex_page'}
+                    {@const pageTarget = String(n.href ?? '').replace(/^(?:memex:|page:)/i, '').trim()}
+                    {#await Promise.all([loadPortalPage(pageTarget), import('./EmbedNode.svelte')])}
+                        <div class="rt-portal-status">Loading live page {pageTarget}…</div>
+                    {:then [embedNode, embedMod]}
+                        {@const EmbedNode = embedMod.default}
+                        {#if embedNode?.page}
+                            <EmbedNode node={embedNode} />
+                        {:else}
+                            <div class="rt-portal-status" role="status">{embedNode?.error || `Page '${pageTarget}' unavailable`}</div>
+                        {/if}
+                    {:catch err}
+                        <div class="rt-portal-status rt-danger" role="alert">Live page preview failed: {String(err)}</div>
+                    {/await}
+                {:else if pMode === 'blob_image'}
+                    {#await resolveCasBlobUrl(String(n.href ?? ''), String(n.summary ?? 'image/png'), 'image')}
+                        <div class="rt-portal-status">Loading image…</div>
+                    {:then imgUrl}
+                        {#if imgUrl}
+                            <div class="rt-portal-img-wrap">
+                                <img class="rt-portal-img" src={imgUrl} alt={pTitle} />
+                                <button
+                                    type="button"
+                                    class="rt-button rt-portal-zoom-btn"
+                                    onclick={() => { lightbox = { src: imgUrl, title: pTitle, zoomed: false }; }}
+                                >Expand</button>
+                            </div>
+                        {:else}
+                            <div class="rt-portal-status" role="status">CAS image unavailable ({n.href || 'empty ref'}).</div>
+                        {/if}
+                    {:catch err}
+                        <div class="rt-portal-status rt-danger" role="alert">Image load failed: {String(err)}</div>
+                    {/await}
+                {:else if pMode === 'html'}
+                    <iframe
+                        class="rt-portal-iframe"
+                        sandbox="allow-scripts"
+                        srcdoc={String(n.text ?? '')}
+                        title={pTitle}
+                    ></iframe>
+                {:else if pMode === 'pdf'}
+                    {#await resolveCasBlobUrl(String(n.href ?? ''), 'application/pdf', 'pdf')}
+                        <div class="rt-portal-status">Loading PDF…</div>
+                    {:then pdfUrl}
+                        {#if pdfUrl}
+                            <iframe class="rt-portal-iframe" sandbox="" src={pdfUrl} title={pTitle}></iframe>
+                        {:else}
+                            <div class="rt-portal-status" role="status">PDF preview unavailable.</div>
+                        {/if}
+                    {/await}
+                {:else}
+                    <div
+                        class="rt-portal-code"
+                        data-code-lang={n.summary || 'text'}
+                        data-copy-code={n.text ?? ''}
+                        use:cmReadOnlyCode={{ code: n.text ?? '', lang: n.summary || 'text' }}
+                    ></div>
+                {/if}
+            </div>
+        </section>
     {:else if n.el === 'toggle'}
         <label class={cls(n)} title={n.title ?? null} data-testid={n.testid ?? null}>
             <input
@@ -626,7 +972,47 @@
 
 <!-- `data-face-local`: a split face keeps per-viewer state outside the
      page (spec ui.face.local.split); the e2e suite reads it -->
-<div class={`rt-root ${scopeId}`} data-face-local={tree?.local ? 'true' : null}>{@render node(tree)}</div>
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+    class={`rt-root ${scopeId}`}
+    data-face-local={tree?.local ? 'true' : null}
+    ondragover={handleRootDragOver}
+    ondragleave={handleRootDragLeave}
+    ondrop={handleRootDrop}
+    onpaste={handleRootPaste}
+    onclick={handleRootClick}
+>{@render node(tree)}</div>
+
+{#if lightbox}
+    <div
+        class="rt-portal-lightbox"
+        role="dialog"
+        aria-modal="true"
+        aria-label={lightbox.title}
+        tabindex="-1"
+        onclick={(e) => { if (e.target === e.currentTarget) closeLightbox(); }}
+        onkeydown={(e) => { if (e.key === 'Escape') closeLightbox(); }}
+    >
+        <div class="rt-portal-lightbox-bar">
+            <span>{lightbox.title}</span>
+            <span>
+                <button
+                    type="button"
+                    class="rt-button"
+                    onclick={() => { if (lightbox) lightbox = { ...lightbox, zoomed: !lightbox.zoomed }; }}
+                >{lightbox.zoomed ? 'Fit' : 'Zoom 2×'}</button>
+                <button type="button" class="rt-button" onclick={closeLightbox}>Close</button>
+            </span>
+        </div>
+        <div class="rt-portal-lightbox-stage">
+            <img
+                class={`rt-portal-lightbox-img ${lightbox.zoomed ? 'zoomed' : ''}`}
+                src={lightbox.src}
+                alt={lightbox.title}
+            />
+        </div>
+    </div>
+{/if}
 
 <style>
     @import "./app/styles/cards-rendertree.css";

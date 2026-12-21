@@ -16,15 +16,15 @@ use tokio::sync::broadcast;
 
 use crate::accounts::AccountStore;
 use crate::auth::{self, AgentTarget, GateConfig};
-use crate::driver::{Backend, EventSink, SpawnContext};
+use crate::driver::{Backend, DriverError, EventSink, SpawnContext};
 use crate::drivers::spawn_driver;
 use crate::guard::redact_secrets;
 use crate::protocol::{
     decode_cbor, encode_cbor, now_ms, AccountQuota, AgentEvent, AgentHandle, AgentState,
-    ApprovalRequest, HarnessKind, LaunchSpec, PermissionMode, PromptPayload, RpcRequest,
-    RpcResponse, SteerOutcome, ViewMode, AGENTS_PROTOCOL,
+    ApprovalRequest, HandoffSpec, HarnessKind, LaunchSpec, PermissionMode, PromptPayload,
+    RpcRequest, RpcResponse, SteerOutcome, ViewMode, AGENTS_PROTOCOL,
 };
-use crate::pty_bridge::PtySessionMap;
+use crate::pty_bridge::{PtySessionMap, TtyClient};
 
 const MAX_EVENT_RING: usize = 4096;
 
@@ -295,6 +295,7 @@ impl DaemonState {
             "answer_approval" => self.rpc_answer_approval(req, now),
             "set_permission_mode" => self.rpc_set_permission_mode(req, now),
             "toggle_view" => self.rpc_toggle_view(req, now),
+            "handoff" => self.rpc_handoff(req, now),
             "tty_attach" => self.rpc_tty_attach(req, now),
             "tty_detach" => self.rpc_tty_detach(req, now),
             other => RpcResponse::err(
@@ -435,7 +436,7 @@ impl DaemonState {
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(str::to_owned);
-        let (backend_opt, next_turn) = {
+        let (backend_opt, next_turn, model_changed) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(handle) = guard.agents.get_mut(agent_id) else {
                 return RpcResponse::err(
@@ -454,6 +455,9 @@ impl DaemonState {
             {
                 return RpcResponse::err(req.id, "forbidden", e.to_string());
             }
+            let model_changed = optional_model
+                .as_ref()
+                .is_some_and(|m| m.as_str() != handle.model.as_str());
             if let Some(ref m) = optional_model {
                 handle.model = m.clone();
             }
@@ -463,12 +467,16 @@ impl DaemonState {
             };
             handle.state = AgentState::Working { turn: next_turn };
             let backend_opt = guard.backends.get(agent_id).cloned();
-            (backend_opt, next_turn)
+            (backend_opt, next_turn, model_changed)
         };
 
         if let Some(backend) = backend_opt {
-            if let Some(ref m) = optional_model {
-                let _ = backend.set_model(m);
+            if model_changed {
+                if let Some(ref m) = optional_model {
+                    if let Err(e) = backend.set_model(m) {
+                        return RpcResponse::err(req.id, "driver_error", e.to_string());
+                    }
+                }
             }
             self.push_event(
                 agent_id,
@@ -498,29 +506,64 @@ impl DaemonState {
         }
     }
 
+    // r[impl memex.agents.honest-rpc]
     fn rpc_steer(&self, req: RpcRequest, now: u64) -> RpcResponse {
         let Some(agent_id) = req.params.get("agent_id").and_then(Value::as_str) else {
             return RpcResponse::err(req.id, "bad_params", "missing agent_id");
         };
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(handle) = guard.agents.get(agent_id) else {
-            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        let payload: PromptPayload = if let Some(v) = req.params.get("payload") {
+            match serde_json::from_value(v.clone()) {
+                Ok(p) => p,
+                Err(e) => return RpcResponse::err(req.id, "bad_params", e.to_string()),
+            }
+        } else if let Some(text) = req.params.get("text").and_then(Value::as_str) {
+            PromptPayload {
+                message_id: req
+                    .params
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("steer-{}", uuid::Uuid::new_v4().simple())),
+                text: text.to_owned(),
+                paths: Vec::new(),
+                context_pages: Vec::new(),
+                attachments: Vec::new(),
+                from_agent: None,
+            }
+        } else {
+            return RpcResponse::err(req.id, "bad_params", "missing payload or text");
         };
-        let target = AgentTarget {
-            agent_id,
-            harness: &handle.harness,
-            worktree: None,
+
+        let backend_opt = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.agents.get(agent_id) else {
+                return RpcResponse::err(
+                    req.id,
+                    "not_found",
+                    format!("agent '{agent_id}' not found"),
+                );
+            };
+            let target = AgentTarget {
+                agent_id,
+                harness: &handle.harness,
+                worktree: None,
+            };
+            if let Err(e) =
+                auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+            {
+                return RpcResponse::err(req.id, "forbidden", e.to_string());
+            }
+            guard.backends.get(agent_id).cloned()
         };
-        if let Err(e) =
-            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
-        {
-            return RpcResponse::err(req.id, "forbidden", e.to_string());
+
+        if let Some(backend) = backend_opt {
+            match backend.steer(&payload) {
+                Ok(outcome) => RpcResponse::ok(req.id, json!({ "outcome": outcome })),
+                Err(e) => RpcResponse::err(req.id, "driver_error", e.to_string()),
+            }
+        } else {
+            RpcResponse::ok(req.id, json!({ "outcome": SteerOutcome::PromptRequired }))
         }
-        let outcome = match handle.state {
-            AgentState::Working { .. } => SteerOutcome::Injected,
-            _ => SteerOutcome::PromptRequired,
-        };
-        RpcResponse::ok(req.id, json!({ "outcome": outcome }))
     }
 
     fn rpc_cancel(&self, req: RpcRequest, now: u64) -> RpcResponse {
@@ -630,25 +673,42 @@ impl DaemonState {
         let Some(model) = req.params.get("model").and_then(Value::as_str) else {
             return RpcResponse::err(req.id, "bad_params", "missing model");
         };
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(handle) = guard.agents.get_mut(agent_id) else {
-            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        let backend_opt = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.agents.get(agent_id) else {
+                return RpcResponse::err(
+                    req.id,
+                    "not_found",
+                    format!("agent '{agent_id}' not found"),
+                );
+            };
+            let target = AgentTarget {
+                agent_id,
+                harness: &handle.harness,
+                worktree: None,
+            };
+            if let Err(e) =
+                auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+            {
+                return RpcResponse::err(req.id, "forbidden", e.to_string());
+            }
+            guard.backends.get(agent_id).cloned()
         };
-        let target = AgentTarget {
-            agent_id,
-            harness: &handle.harness,
-            worktree: None,
-        };
-        if let Err(e) =
-            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
-        {
-            return RpcResponse::err(req.id, "forbidden", e.to_string());
-        }
-        handle.model = model.to_owned();
-        let backend_opt = guard.backends.get(agent_id).cloned();
-        drop(guard);
+
         if let Some(backend) = backend_opt {
-            let _ = backend.set_model(model);
+            if let Err(e) = backend.set_model(model) {
+                let code = match e {
+                    DriverError::Unsupported(_) => "unsupported",
+                    _ => "driver_error",
+                };
+                return RpcResponse::err(req.id, code, e.to_string());
+            }
+        }
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = guard.agents.get_mut(agent_id) {
+                handle.model = model.to_owned();
+            }
         }
         self.push_event(agent_id, "state", &json!({ "model": model }));
         RpcResponse::ok(req.id, json!({ "model": model }))
@@ -660,47 +720,76 @@ impl DaemonState {
         };
         let option_id = req.params.get("option_id").and_then(Value::as_str);
         let if_user_seq = req.params.get("if_user_seq").and_then(Value::as_u64);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ask) = guard.approvals.get(ask_id).cloned() else {
-            return RpcResponse::err(
-                req.id,
-                "not_found",
-                format!("approval '{ask_id}' not found"),
-            );
-        };
-        let Some(harness) = guard.agents.get(&ask.agent_id).map(|h| h.harness.clone()) else {
-            return RpcResponse::err(req.id, "not_found", "agent not found");
-        };
-        let target = AgentTarget {
-            agent_id: &ask.agent_id,
-            harness: &harness,
-            worktree: None,
-        };
-        if let Err(e) = auth::authorize(
-            &self.gate,
-            &req.keycard,
-            auth::POWER_APPROVE,
-            &target,
-            0,
-            now,
-        ) {
-            return RpcResponse::err(req.id, "forbidden", e.to_string());
-        }
-        if let Some(want) = if_user_seq {
-            if want != guard.user_seq {
+        let (ask, backend_opt) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ask) = guard.approvals.get(ask_id).cloned() else {
                 return RpcResponse::err(
                     req.id,
-                    "stale_user_seq",
-                    format!("expected user_seq={}, got {want}", guard.user_seq),
+                    "not_found",
+                    format!("approval '{ask_id}' not found"),
                 );
+            };
+            let Some(harness) = guard.agents.get(&ask.agent_id).map(|h| h.harness.clone()) else {
+                return RpcResponse::err(req.id, "not_found", "agent not found");
+            };
+            let target = AgentTarget {
+                agent_id: &ask.agent_id,
+                harness: &harness,
+                worktree: None,
+            };
+            if let Err(e) = auth::authorize(
+                &self.gate,
+                &req.keycard,
+                auth::POWER_APPROVE,
+                &target,
+                0,
+                now,
+            ) {
+                return RpcResponse::err(req.id, "forbidden", e.to_string());
+            }
+            if let Some(want) = if_user_seq {
+                if want != guard.user_seq {
+                    return RpcResponse::err(
+                        req.id,
+                        "stale_user_seq",
+                        format!("expected user_seq={}, got {want}", guard.user_seq),
+                    );
+                }
+            }
+            let backend_opt = guard.backends.get(&ask.agent_id).cloned();
+            (ask, backend_opt)
+        };
+
+        // Forward approval decision to the live backend BEFORE removing from pending approvals.
+        if let Some(backend) = backend_opt {
+            if let Err(e) = backend.answer_approval(ask_id, option_id) {
+                return RpcResponse::err(req.id, "driver_error", e.to_string());
             }
         }
-        guard.approvals.remove(ask_id);
-        guard.user_seq += 1;
-        if let Some(handle) = guard.agents.get_mut(&ask.agent_id) {
-            handle.state = AgentState::Idle;
+
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(want) = if_user_seq {
+                if want != guard.user_seq {
+                    return RpcResponse::err(
+                        req.id,
+                        "stale_user_seq",
+                        format!("expected user_seq={}, got {want}", guard.user_seq),
+                    );
+                }
+            }
+            if guard.approvals.remove(ask_id).is_none() {
+                return RpcResponse::err(
+                    req.id,
+                    "not_found",
+                    format!("approval '{ask_id}' already settled"),
+                );
+            }
+            guard.user_seq += 1;
+            if let Some(handle) = guard.agents.get_mut(&ask.agent_id) {
+                handle.state = AgentState::Idle;
+            }
         }
-        drop(guard);
         self.push_event(
             &ask.agent_id,
             "approval",
@@ -720,24 +809,41 @@ impl DaemonState {
             },
             None => return RpcResponse::err(req.id, "bad_params", "missing mode"),
         };
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(handle) = guard.agents.get_mut(agent_id) else {
-            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        let backend_opt = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.agents.get(agent_id) else {
+                return RpcResponse::err(
+                    req.id,
+                    "not_found",
+                    format!("agent '{agent_id}' not found"),
+                );
+            };
+            let target = AgentTarget {
+                agent_id,
+                harness: &handle.harness,
+                worktree: None,
+            };
+            if let Err(e) =
+                auth::authorize_permission_mode(&self.gate, &req.keycard, mode, &target, now)
+            {
+                return RpcResponse::err(req.id, "forbidden", e.to_string());
+            }
+            guard.backends.get(agent_id).cloned()
         };
-        let target = AgentTarget {
-            agent_id,
-            harness: &handle.harness,
-            worktree: None,
-        };
-        if let Err(e) =
-            auth::authorize_permission_mode(&self.gate, &req.keycard, mode, &target, now)
-        {
-            return RpcResponse::err(req.id, "forbidden", e.to_string());
+
+        if let Some(backend) = backend_opt {
+            if let Err(e) = backend.set_permission_mode(mode) {
+                return RpcResponse::err(req.id, "driver_error", e.to_string());
+            }
         }
-        handle.permission_mode = mode;
-        drop(guard);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = guard.agents.get_mut(agent_id) {
+                handle.permission_mode = mode;
+            }
+        }
         self.push_event(agent_id, "state", &json!({ "permission_mode": mode }));
-        RpcResponse::ok(req.id, json!({ "ok": true }))
+        RpcResponse::ok(req.id, json!({ "ok": true, "mode": mode }))
     }
 
     // r[impl memex.agents.pty-toggle]
@@ -753,31 +859,142 @@ impl DaemonState {
             None => return RpcResponse::err(req.id, "bad_params", "missing view_mode"),
         };
         let draft = req.params.get("draft").and_then(Value::as_str);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(harness) = guard.agents.get(agent_id).map(|h| h.harness.clone()) else {
-            return RpcResponse::err(req.id, "not_found", format!("agent '{agent_id}' not found"));
+        let cols = req
+            .params
+            .get("cols")
+            .and_then(Value::as_u64)
+            .unwrap_or(120) as u16;
+        let rows = req.params.get("rows").and_then(Value::as_u64).unwrap_or(36) as u16;
+
+        let (harness, cwd, already_attached) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.agents.get(agent_id) else {
+                return RpcResponse::err(
+                    req.id,
+                    "not_found",
+                    format!("agent '{agent_id}' not found"),
+                );
+            };
+            let target = AgentTarget {
+                agent_id,
+                harness: &handle.harness,
+                worktree: None,
+            };
+            if let Err(e) =
+                auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
+            {
+                return RpcResponse::err(req.id, "forbidden", e.to_string());
+            }
+            (
+                handle.harness.clone(),
+                handle.cwd.clone(),
+                guard.pty_sessions.get(agent_id).is_some(),
+            )
         };
-        let target = AgentTarget {
-            agent_id,
-            harness: &harness,
-            worktree: None,
+
+        if target_mode == ViewMode::Terminal && !already_attached {
+            let tty_port = req
+                .params
+                .get("tty_port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .or_else(|| {
+                    std::env::var("MEMEX_TTY_PORT")
+                        .ok()
+                        .and_then(|s| s.parse::<u16>().ok())
+                });
+            let tty_token = req
+                .params
+                .get("tty_token")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| std::env::var("MEMEX_TTY_TOKEN").ok())
+                .unwrap_or_default();
+            let Some(port) = tty_port else {
+                return RpcResponse::err(
+                    req.id,
+                    "tty_unavailable",
+                    "literate-ttyd is not configured (set MEMEX_TTY_PORT or pass tty_port)",
+                );
+            };
+            let client = TtyClient::new(port, tty_token);
+            let spawned = match client.spawn(agent_id, harness.slug(), Some(&cwd), cols, rows) {
+                Ok(v) => v,
+                Err(e) => {
+                    return RpcResponse::err(
+                        req.id,
+                        "tty_unavailable",
+                        format!("literate-ttyd unavailable on 127.0.0.1:{port}: {e}"),
+                    );
+                }
+            };
+            let Some(tty_sid) = spawned
+                .get("id")
+                .or_else(|| spawned.get("session_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return RpcResponse::err(
+                    req.id,
+                    "tty_unavailable",
+                    "literate-ttyd spawn response omitted session id",
+                );
+            };
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .pty_sessions
+                .attach(agent_id, tty_sid, harness.slug(), cols, rows);
+        }
+
+        let outcome = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = guard.pty_sessions.toggle_view(agent_id, target_mode, draft);
+            if let Some(handle) = guard.agents.get_mut(agent_id) {
+                handle.view_mode = target_mode;
+            }
+            outcome
         };
-        if let Err(e) =
-            auth::authorize(&self.gate, &req.keycard, auth::POWER_STEER, &target, 0, now)
-        {
-            return RpcResponse::err(req.id, "forbidden", e.to_string());
-        }
-        let outcome = guard.pty_sessions.toggle_view(agent_id, target_mode, draft);
-        if let Some(handle) = guard.agents.get_mut(agent_id) {
-            handle.view_mode = target_mode;
-        }
-        drop(guard);
         self.push_event(
             agent_id,
             "state",
             &json!({ "view_mode": target_mode, "tty_session_id": outcome.tty_session_id }),
         );
         RpcResponse::ok(req.id, serde_json::to_value(outcome).unwrap_or(json!({})))
+    }
+
+    fn rpc_handoff(&self, req: RpcRequest, now: u64) -> RpcResponse {
+        let spec: HandoffSpec = match serde_json::from_value(req.params) {
+            Ok(s) => s,
+            Err(e) => return RpcResponse::err(req.id, "bad_params", e.to_string()),
+        };
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.agents.contains_key(&spec.from_agent_id) {
+                return RpcResponse::err(
+                    req.id,
+                    "not_found",
+                    format!("agent '{}' not found", spec.from_agent_id),
+                );
+            }
+        }
+        let target = AgentTarget {
+            agent_id: &spec.from_agent_id,
+            harness: &spec.to_harness,
+            worktree: None,
+        };
+        if let Err(e) =
+            auth::authorize(&self.gate, &req.keycard, auth::POWER_SPAWN, &target, 0, now)
+        {
+            return RpcResponse::err(req.id, "forbidden", e.to_string());
+        }
+        RpcResponse::err(
+            req.id,
+            "handoff_unavailable",
+            format!(
+                "cross-harness handoff to {} is unavailable on this daemon",
+                spec.to_harness.display_name()
+            ),
+        )
     }
 
     fn rpc_tty_attach(&self, req: RpcRequest, now: u64) -> RpcResponse {
@@ -967,7 +1184,276 @@ async fn handle_conn(state: Arc<DaemonState>, stream: UnixStream) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::decode_cbor;
+    use crate::protocol::{decode_cbor, AccountRef, ApprovalOption};
+
+    struct RecordingBackend {
+        harness: HarnessKind,
+        fail_approval: bool,
+        fail_perm: bool,
+        steer_outcome: SteerOutcome,
+        answered: Mutex<Vec<(String, Option<String>)>>,
+        steered: Mutex<Vec<String>>,
+        modes: Mutex<Vec<PermissionMode>>,
+    }
+
+    impl RecordingBackend {
+        fn new(harness: HarnessKind) -> Arc<Self> {
+            Arc::new(Self {
+                harness,
+                fail_approval: false,
+                fail_perm: false,
+                steer_outcome: SteerOutcome::Injected,
+                answered: Mutex::new(Vec::new()),
+                steered: Mutex::new(Vec::new()),
+                modes: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl Backend for RecordingBackend {
+        fn harness(&self) -> HarnessKind {
+            self.harness.clone()
+        }
+        fn session_id(&self) -> &str {
+            "rec-sess"
+        }
+        fn state(&self) -> AgentState {
+            AgentState::Working { turn: 1 }
+        }
+        fn send_prompt(&self, _payload: &PromptPayload) -> Result<u64, DriverError> {
+            Ok(1)
+        }
+        fn steer(&self, payload: &PromptPayload) -> Result<SteerOutcome, DriverError> {
+            self.steered
+                .lock()
+                .expect("lock")
+                .push(payload.text.clone());
+            Ok(self.steer_outcome)
+        }
+        fn cancel(&self) -> Result<(), DriverError> {
+            Ok(())
+        }
+        fn answer_approval(
+            &self,
+            ask_id: &str,
+            option_id: Option<&str>,
+        ) -> Result<(), DriverError> {
+            if self.fail_approval {
+                return Err(DriverError::Process("child pipe broken".into()));
+            }
+            self.answered
+                .lock()
+                .expect("lock")
+                .push((ask_id.to_owned(), option_id.map(str::to_owned)));
+            Ok(())
+        }
+        fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), DriverError> {
+            if self.fail_perm {
+                return Err(DriverError::Protocol("permission rejected".into()));
+            }
+            self.modes.lock().expect("lock").push(mode);
+            Ok(())
+        }
+        fn read_quota(&self) -> Result<AccountQuota, DriverError> {
+            Ok(AccountQuota {
+                account: AccountRef {
+                    id: "acct".into(),
+                    harness: self.harness.clone(),
+                    label: "acct".into(),
+                    org_id: None,
+                },
+                plan: None,
+                unit: "percent".into(),
+                windows: Vec::new(),
+                burn_per_min: None,
+                read_at_ms: 0,
+                unavailable_reason: None,
+            })
+        }
+        fn stop(&self) -> Result<(), DriverError> {
+            Ok(())
+        }
+    }
+
+    fn seed_agent_with_backend(st: &DaemonState, agent_id: &str, backend: Arc<RecordingBackend>) {
+        let mut guard = st.inner.lock().expect("lock");
+        guard.agents.insert(
+            agent_id.to_owned(),
+            AgentHandle {
+                agent_id: agent_id.to_owned(),
+                host_id: st.host_id.clone(),
+                harness: backend.harness(),
+                account: AccountRef {
+                    id: "acct".into(),
+                    harness: backend.harness(),
+                    label: "acct".into(),
+                    org_id: None,
+                },
+                session_id: "sess-1".into(),
+                cwd: ".".into(),
+                worktree_branch: None,
+                view_mode: ViewMode::Chat,
+                permission_mode: PermissionMode::Ask,
+                state: AgentState::Working { turn: 1 },
+                model: "default".into(),
+                effort: None,
+            },
+        );
+        guard
+            .backends
+            .insert(agent_id.to_owned(), backend as Arc<dyn Backend>);
+    }
+
+    // r[verify memex.agents.honest-rpc]
+    #[test]
+    fn rpc_answer_approval_forwards_to_backend_and_preserves_on_error() {
+        let dir = std::env::temp_dir().join(format!("memex-agents-appr-{}", uuid::Uuid::new_v4()));
+        let store = AccountStore::open(dir.clone()).expect("store");
+        let st = DaemonState::new("mac-test", GateConfig::dev_loopback("secret"), store);
+
+        let failing = Arc::new(RecordingBackend {
+            harness: HarnessKind::Claude,
+            fail_approval: true,
+            fail_perm: false,
+            steer_outcome: SteerOutcome::Injected,
+            answered: Mutex::new(Vec::new()),
+            steered: Mutex::new(Vec::new()),
+            modes: Mutex::new(Vec::new()),
+        });
+        seed_agent_with_backend(&st, "ag-fail", failing);
+        st.ask(ApprovalRequest {
+            ask_id: "ask-1".into(),
+            agent_id: "ag-fail".into(),
+            tool_name: "Bash".into(),
+            summary: "run tests".into(),
+            locations: Vec::new(),
+            options: vec![ApprovalOption {
+                id: "allow_once".into(),
+                label: "Allow once".into(),
+                kind: "allow_once".into(),
+            }],
+            if_user_seq: None,
+            expires_at_ms: None,
+        });
+
+        let resp_err = st.handle_rpc(RpcRequest {
+            id: "r-err".into(),
+            protocol: AGENTS_PROTOCOL.into(),
+            method: "answer_approval".into(),
+            keycard: String::new(),
+            params: json!({ "ask_id": "ask-1", "option_id": "allow_once" }),
+            traceparent: None,
+        });
+        assert!(!resp_err.ok);
+        assert_eq!(resp_err.code.as_deref(), Some("driver_error"));
+        assert_eq!(st.approvals().len(), 1);
+
+        let ok_backend = RecordingBackend::new(HarnessKind::Claude);
+        {
+            let mut guard = st.inner.lock().expect("lock");
+            guard.backends.insert(
+                "ag-fail".into(),
+                Arc::clone(&ok_backend) as Arc<dyn Backend>,
+            );
+        }
+        let resp_ok = st.handle_rpc(RpcRequest {
+            id: "r-ok".into(),
+            protocol: AGENTS_PROTOCOL.into(),
+            method: "answer_approval".into(),
+            keycard: String::new(),
+            params: json!({ "ask_id": "ask-1", "option_id": "allow_once" }),
+            traceparent: None,
+        });
+        assert!(resp_ok.ok);
+        assert!(st.approvals().is_empty());
+        assert_eq!(
+            ok_backend.answered.lock().expect("lock").as_slice(),
+            &[("ask-1".to_owned(), Some("allow_once".to_owned()))]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_steer_permission_model_tty_and_handoff_are_honest() {
+        let dir = std::env::temp_dir().join(format!("memex-agents-ctrl-{}", uuid::Uuid::new_v4()));
+        let store = AccountStore::open(dir.clone()).expect("store");
+        let st = DaemonState::new("mac-test", GateConfig::dev_loopback("secret"), store);
+        let backend = RecordingBackend::new(HarnessKind::Claude);
+        seed_agent_with_backend(&st, "ag-1", Arc::clone(&backend));
+
+        let steer_resp = st.handle_rpc(RpcRequest {
+            id: "s1".into(),
+            protocol: AGENTS_PROTOCOL.into(),
+            method: "steer".into(),
+            keycard: String::new(),
+            params: json!({ "agent_id": "ag-1", "text": "focus on parser" }),
+            traceparent: None,
+        });
+        assert!(steer_resp.ok);
+        assert_eq!(
+            backend.steered.lock().expect("lock").as_slice(),
+            &["focus on parser".to_owned()]
+        );
+
+        let perm_resp = st.handle_rpc(RpcRequest {
+            id: "p1".into(),
+            protocol: AGENTS_PROTOCOL.into(),
+            method: "set_permission_mode".into(),
+            keycard: String::new(),
+            params: json!({ "agent_id": "ag-1", "mode": "auto" }),
+            traceparent: None,
+        });
+        assert!(perm_resp.ok);
+        assert_eq!(
+            backend.modes.lock().expect("lock").as_slice(),
+            &[PermissionMode::Auto]
+        );
+
+        // Claude backend uses default Backend::set_model -> Unsupported
+        let model_resp = st.handle_rpc(RpcRequest {
+            id: "m1".into(),
+            protocol: AGENTS_PROTOCOL.into(),
+            method: "set_model".into(),
+            keycard: String::new(),
+            params: json!({ "agent_id": "ag-1", "model": "opus-9" }),
+            traceparent: None,
+        });
+        assert!(!model_resp.ok);
+        assert_eq!(model_resp.code.as_deref(), Some("unsupported"));
+
+        // toggle_view to terminal without literate-ttyd fails honestly with tty_unavailable
+        let tty_resp = st.handle_rpc(RpcRequest {
+            id: "t1".into(),
+            protocol: AGENTS_PROTOCOL.into(),
+            method: "toggle_view".into(),
+            keycard: String::new(),
+            params: json!({ "agent_id": "ag-1", "view_mode": "terminal" }),
+            traceparent: None,
+        });
+        assert!(!tty_resp.ok);
+        assert_eq!(tty_resp.code.as_deref(), Some("tty_unavailable"));
+
+        // handoff returns explicit handoff_unavailable instead of fake success
+        let handoff_resp = st.handle_rpc(RpcRequest {
+            id: "h1".into(),
+            protocol: AGENTS_PROTOCOL.into(),
+            method: "handoff".into(),
+            keycard: String::new(),
+            params: json!({
+                "from_agent_id": "ag-1",
+                "to_harness": { "kind": "devin_local" },
+                "to_account_id": "devin-1",
+                "to_model": null,
+                "include_transcript": true,
+                "keep_worktree": true
+            }),
+            traceparent: None,
+        });
+        assert!(!handoff_resp.ok);
+        assert_eq!(handoff_resp.code.as_deref(), Some("handoff_unavailable"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cbor_event_ring_and_after_seq_replay() {

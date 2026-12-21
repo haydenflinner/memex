@@ -20,18 +20,23 @@
     <div class="ghead">
         <div class="gicon">◉</div>
         <div class="gtitlewrap">
-            <div class="gtitle">{m.title}</div>
+            <div class="gtitle">
+                {m.title}
+                {#if !glasses.adapter || glasses.adapter === 'mock' || glasses.deviceId === 'memex-mock-glasses'}
+                    <span class="gsim" data-glasses-sim-badge>Mock Glasses Simulator</span>
+                {/if}
+            </div>
             <div class="gsub" data-glasses-phase>{glasses.phase}{glasses.deviceId ? ` · ${glasses.deviceId}` : ''}</div>
         </div>
         {#if !glasses.mockRunning}
-            <button class="gbtn primary" data-glasses-start onpointerdown={(e) => m.stop(e)} onclick={glassesMockStart}>start</button>
+            <button class="gbtn primary" data-glasses-start title="Start synthetic mock glasses video and mic simulator" onpointerdown={(e) => m.stop(e)} onclick={glassesMockStart}>Start simulator</button>
         {:else if glasses.phase === 'started'}
-            <button class="gbtn" data-glasses-pause onpointerdown={(e) => m.stop(e)} onclick={glassesMockPause}>pause</button>
+            <button class="gbtn" data-glasses-pause title="Pause mock glasses simulator" onpointerdown={(e) => m.stop(e)} onclick={glassesMockPause}>Pause simulator</button>
         {:else if glasses.phase === 'paused'}
-            <button class="gbtn primary" data-glasses-resume onpointerdown={(e) => m.stop(e)} onclick={glassesMockResume}>resume</button>
+            <button class="gbtn primary" data-glasses-resume title="Resume mock glasses simulator" onpointerdown={(e) => m.stop(e)} onclick={glassesMockResume}>Resume simulator</button>
         {/if}
         {#if glasses.mockRunning}
-            <button class="gbtn" data-glasses-stop onpointerdown={(e) => m.stop(e)} onclick={() => glassesMockStop()}>stop</button>
+            <button class="gbtn" data-glasses-stop title="Stop mock glasses simulator" onpointerdown={(e) => m.stop(e)} onclick={() => glassesMockStop()}>Stop simulator</button>
         {/if}
     </div>
 
@@ -82,7 +87,18 @@
         background: #273f68; color: white; font-size: 19px;
     }
     .gtitlewrap { flex: 1; min-width: 0; }
-    .gtitle { font-weight: 680; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .gtitle { font-weight: 680; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
+    .gsim {
+        display: inline-block;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 600;
+        background: color-mix(in srgb, #c98a12 18%, transparent);
+        color: #8f5e05;
+        border: 1px solid color-mix(in srgb, #c98a12 45%, transparent);
+        flex: none;
+    }
     .gsub { font-size: 12px; opacity: 0.68; font-family: ui-monospace, monospace; }
     .gbtn {
         border: 1px solid color-mix(in srgb, currentColor 30%, transparent);

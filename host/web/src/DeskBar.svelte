@@ -5,6 +5,8 @@
     // Top-right: Desk switcher + Read | Annotate | Edit segmented pill + Share/QR + Settings.
     // Chips that do not apply to the open page stay away (sprite lens, sharing layers).
     // r[impl app.mode.three] r[impl app.chrome.contextual] r[impl app.chrome.breadcrumbs]
+    // r[impl app.read.bar] r[impl app.read.status] r[impl app.read.status-page]
+    // r[impl app.chrome.mark] r[impl app.share.button]
     import { APP_NAME } from './brand.ts';
     import { app } from './app/state/app.svelte';
     import { ui } from './app/state/ui.svelte';

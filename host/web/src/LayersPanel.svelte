@@ -73,7 +73,8 @@
                         <button
                             class="lp-main"
                             data-group-row={g.id}
-                            title="{g.name}: drag to reorder group"
+                            title="{g.name}: click to select group members, drag to reorder group"
+                            onclick={(e) => m.selectGroup(g, e.ctrlKey || e.metaKey)}
                         >
                             <span class="lp-thumb lp-thumb-group" aria-hidden="true">
                                 <svg viewBox="0 0 20 20"><path d="M2.5 5.5 A1.5 1.5 0 0 1 4 4 H8 L9.6 5.8 H16 A1.5 1.5 0 0 1 17.5 7.3 V14.5 A1.5 1.5 0 0 1 16 16 H4 A1.5 1.5 0 0 1 2.5 14.5 Z" /></svg>
@@ -424,6 +425,14 @@
                 aria-label="Group selected layers"
                 onclick={() => m.groupSel()}
             >Group</button>
+            <button
+                class="lp-add-btn"
+                data-testid="layers-remove-active"
+                disabled={!m.activeLayerObj || lyr.layers.length <= 1}
+                title="Remove active layer"
+                aria-label="Remove active layer"
+                onclick={() => m.removeActive()}
+            >Remove</button>
         </div>
     </footer>
 </div>

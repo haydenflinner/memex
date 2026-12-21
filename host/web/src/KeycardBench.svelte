@@ -2,7 +2,7 @@
     // KeycardBench — thin Svelte 5 view over `host/web/memex/ui/keycardbench.svelte.lina`.
     // The Keycard Minting Bench: the one place to connect an agent, mint a
     // scoped key, shrink a key you hold, and revoke keys.
-    import { KeycardBenchModel, benchTables, benchTtls, benchCaps, benchTtlLabel } from './ui/keycardbench.gen.svelte';
+    import { KeycardBenchModel, benchTtls, benchCaps, benchTtlLabel } from './ui/keycardbench.gen.svelte';
 
     const m = new KeycardBenchModel();
     const presets = [
@@ -136,13 +136,9 @@
                     {:else if m.scopeKind === 'page'}
                         <input class="sub" placeholder="shelf/page" bind:value={m.page} data-testid="kc-page" />
                     {:else if m.scopeKind === 'sqlite'}
-                        <input class="sub" placeholder="analytics.db" bind:value={m.db} data-testid="kc-db" />
-                        <div class="tables">
-                            {#each benchTables() as t (t)}
-                                <label class="check"><input type="checkbox" checked={m.tables.includes(t)} onchange={() => m.toggleTable(t)} /> {t}</label>
-                            {/each}
-                        </div>
-                        <p class="hint">Enforced by the SQLite authorizer: other tables, joins into them and writes are refused.</p>
+                        <input class="sub" placeholder="path/to/database.db" bind:value={m.db} data-testid="kc-db" />
+                        <input class="sub" placeholder="table_a, table_b (or *)" bind:value={m.tablesInput} data-testid="kc-tables" />
+                        <p class="hint">Comma-separated table names in your mounted SQLite database (or <code>*</code>). Enforced by the SQLite authorizer: other tables, joins into them and writes are refused.</p>
                     {:else}
                         <p class="hint">Every shelf and page you own. Use this only for an agent you trust like yourself.</p>
                     {/if}
@@ -292,7 +288,6 @@
     textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; resize: vertical; }
     input[type='checkbox'] { width: auto; accent-color: var(--accent, #9f0f80); }
     .sub { margin-top: 8px; }
-    .tables { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 8px; }
     .check { display: flex; align-items: baseline; gap: 6px; margin: 4px 0; }
     .keyonly { margin-top: 6px; font-size: 11px; color: var(--dim, #666); }
     .keyonly summary { cursor: pointer; }

@@ -133,11 +133,30 @@ pub struct LaunchSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub byte_len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptPayload {
     pub message_id: String,
     pub text: String,
+    #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default)]
     pub context_pages: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
+    #[serde(default)]
     pub from_agent: Option<String>,
 }
 

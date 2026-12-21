@@ -3,6 +3,7 @@
     // Keeps secondary preferences (theme, paper grid, density, typography, keybindings,
     // sync, signature suite, diagnostics) organized out of the primary top bar.
     import { ui } from './app/state/ui.svelte';
+    import { acl } from './app/state/acl.svelte';
     import { vp } from './app/state/vp.svelte';
     import { deskmode } from './app/state/deskmode.gen.svelte';
     import { dialogFocus } from './app/dialogfocus';
@@ -339,7 +340,7 @@
                         role="switch"
                         aria-checked={deskmode.legacyRail}
                         aria-label="Show classic tool rail"
-                        onclick={() => (deskmode.legacyRail = !deskmode.legacyRail)}
+                        onclick={() => deskmode.setLegacyRail(!deskmode.legacyRail)}
                     >
                         <span class="ss-knob"></span>
                     </button>
@@ -398,6 +399,10 @@
                     <button class="ss-action" onclick={() => m.openDiff()}>
                         <span>WASM differential executor</span>
                         <span class="ss-arrow">›</span>
+                    </button>
+                    <button class="ss-action" data-testid="settings-clear-history" onclick={() => m.clearHistory()}>
+                        <span>{acl.historyArmed ? 'Confirm: clear this page’s history' : 'Clear this page’s history'}</span>
+                        <span class="ss-arrow">🧹</span>
                     </button>
                 </div>
             {/if}

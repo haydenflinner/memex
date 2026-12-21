@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte';
-    import { focusInput, askKey, bar, closeAsk, watchEvents } from './userevent.gen.svelte';
+    import { focusInput, askKey, bar, closeAsk, sendAsk, watchEvents } from './userevent.gen.svelte';
 
     onMount(watchEvents);
 </script>
@@ -21,7 +21,7 @@
             <footer>
                 <button onclick={() => bar.recent = !bar.recent} aria-expanded={bar.recent} title="Each request is logged to /user/event">{bar.recent ? 'Hide recent' : 'Recent requests'}</button>
                 <span>Shift ↵ New line</span>
-                <strong>↵ Send</strong>
+                <button type="button" class="send" disabled={!bar.text.trim()} onclick={sendAsk}>↵ Send</button>
             </footer>
         {:else}
             <button class="receipt" aria-expanded={bar.recent} onclick={() => bar.recent = !bar.recent}>
@@ -64,7 +64,9 @@
     span, small, button { opacity: .8; }
     button { background: transparent; color: inherit; font: inherit; cursor: pointer; border: none; padding: 3px; }
     button:hover, .receipt { opacity: 1; }
-    b, footer strong, small { color: var(--accent, #b0167a); white-space: nowrap; }
+    b, footer .send, small { color: var(--accent, #b0167a); white-space: nowrap; }
+    footer .send { font-weight: 700; opacity: 1; }
+    footer .send:disabled { opacity: .45; cursor: not-allowed; }
     .receipt { padding: 10px 18px; border-radius: 21px; }
     textarea {
         display: block;

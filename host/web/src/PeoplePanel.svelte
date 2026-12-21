@@ -8,9 +8,14 @@
     const m = new PeoplePanelModel(() => props);
 </script>
 
+<svelte:window onkeydown={(e) => m.onKey(e)} />
+
 <div class="scrim" onclick={() => props.onClose()} role="presentation"></div>
-<div class="people" role="dialog" aria-label="people">
-    <h4>You</h4>
+<div class="people" role="dialog" aria-modal="true" aria-label="people">
+    <header class="head">
+        <h4>You</h4>
+        <button type="button" class="ghost close" aria-label="Close" title="Close (Esc)" data-testid="people-close" onclick={() => props.onClose()}>✕</button>
+    </header>
     {#if props.onProfiles}
         <div class="line">
             <span>Profile: <b>{props.profileLabel || 'Default'}</b></span>
@@ -50,7 +55,7 @@
                 <button class="ghost" title="disconnect this account; on a signed-in device this also deletes the records this app wrote" onclick={() => m.disconnectAtp()}>disconnect</button>
             </div>
             {#if atp.here}
-                <p class="muted">Pages you make public and list are also listed from this account, with their text. Private pages are not, unless you share a copy below.</p>
+                <p class="muted">Pages you make public and list are also listed from this account, with their text. Private pages stay off atproto unless you share a copy from the Share sheet.</p>
             {:else}
                 <p class="muted">This device is not signed in to the account. It can write nothing there: a page you unlist or delete here keeps its atproto record until a signed-in device opens {APP_NAME}. Sign in to publish and take back from this one.</p>
                 <div class="row"><button disabled={!props.connected || m.atpBusy} onclick={() => void m.atpConnect(atp.did)}>sign in here</button></div>
@@ -125,6 +130,22 @@
         box-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.35);
         padding: 12px 16px;
         font: 13px/1.45 system-ui, sans-serif;
+    }
+    .head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 4px;
+    }
+    .head h4 {
+        margin: 0;
+    }
+    .close {
+        padding: 2px 7px;
+        min-height: 26px;
+        border: 0;
+        background: transparent;
     }
     h4 {
         margin: 12px 0 6px;

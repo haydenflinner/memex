@@ -13,6 +13,7 @@ use std::thread;
 use serde_json::{json, Value};
 
 use crate::driver::{Backend, DriverError, EventSink, SpawnContext};
+use crate::drivers::{prepare_driver_prompt, MAX_INLINE_TEXT_ATTACHMENT_BYTES};
 use crate::guard::redact_secrets;
 use crate::protocol::{
     now_ms, AccountQuota, AccountRef, AgentState, ApprovalOption, ApprovalRequest, HarnessKind,
@@ -34,6 +35,7 @@ pub struct ClaudeDriver {
     agent_id: String,
     session_id: String,
     account_id: String,
+    cwd: String,
     sink: Arc<dyn EventSink>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
@@ -119,6 +121,7 @@ impl ClaudeDriver {
             agent_id: ctx.agent_id,
             session_id,
             account_id: ctx.spec.account_id,
+            cwd: ctx.spec.cwd,
             sink: ctx.sink,
             stdin: Arc::new(Mutex::new(Some(stdin))),
             child: Mutex::new(Some(child)),
@@ -307,11 +310,12 @@ impl Backend for ClaudeDriver {
         };
         self.sink
             .state(&self.agent_id, AgentState::Working { turn });
+        let content = build_claude_content(&self.cwd, payload);
         self.write_json(&json!({
             "type": "user",
             "message": {
                 "role": "user",
-                "content": redact_secrets(&payload.text),
+                "content": content,
             },
         }))?;
         Ok(turn)
@@ -397,5 +401,75 @@ impl Backend for ClaudeDriver {
 impl Drop for ClaudeDriver {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+/// Build Claude `stream-json` `message.content` preserving attachments, paths, and context pages.
+pub fn build_claude_content(cwd: &str, payload: &PromptPayload) -> Value {
+    let (full_text, attachments, resolved_paths) = prepare_driver_prompt(cwd, payload, &[]);
+    if attachments.is_empty() && resolved_paths.is_empty() && payload.context_pages.is_empty() {
+        return Value::String(full_text);
+    }
+    let mut blocks = vec![json!({ "type": "text", "text": full_text })];
+    for att in &attachments {
+        if let Some(ref bytes) = att.bytes {
+            if att.mime.starts_with("image/") {
+                blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": att.mime,
+                        "data": data_encoding::BASE64.encode(bytes),
+                    },
+                }));
+            } else if (att.mime.starts_with("text/") || att.mime == "application/json")
+                && bytes.len() <= MAX_INLINE_TEXT_ATTACHMENT_BYTES
+            {
+                let snippet = redact_secrets(&String::from_utf8_lossy(bytes));
+                blocks.push(json!({
+                    "type": "text",
+                    "text": format!("[file: {}]\n{}", att.name, snippet),
+                }));
+            }
+        }
+    }
+    Value::Array(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::AttachmentRef;
+
+    #[test]
+    fn builds_multimodal_content_blocks_for_claude() {
+        let dir = std::env::temp_dir().join(format!("memex-claude-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let img = dir.join("diagram.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n").expect("img");
+        let payload = PromptPayload {
+            message_id: "m1".into(),
+            text: "Review this screenshot".into(),
+            paths: vec!["diagram.png".into()],
+            context_pages: vec!["agents/fleet".into()],
+            attachments: vec![AttachmentRef {
+                blob_hash: None,
+                local_path: Some("diagram.png".into()),
+                mime: "image/png".into(),
+                name: "diagram.png".into(),
+                byte_len: 8,
+            }],
+            from_agent: None,
+        };
+        let content = build_claude_content(dir.to_str().expect("utf8"), &payload);
+        let arr = content.as_array().expect("content array");
+        assert_eq!(arr.len(), 2);
+        assert!(arr[0]["text"]
+            .as_str()
+            .expect("text")
+            .contains("[context-page: agents/fleet]"));
+        assert_eq!(arr[1]["type"], "image");
+        assert_eq!(arr[1]["source"]["media_type"], "image/png");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

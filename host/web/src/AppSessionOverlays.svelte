@@ -466,7 +466,7 @@
                     }}
                     onPeople={() => {
                         soc.socialOpen = null;
-                        openShareSheet();
+                        net.namesOpen = true;
                     }}
                     onView={(th) => (soc.socialView = th)}
                     onTyping={(th) => net.session?.hub.presence(th, { kind: 'typing' })}

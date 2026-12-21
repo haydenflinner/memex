@@ -2279,9 +2279,10 @@
         <!-- Feedback chip — a note-for-the-dev scratch pad. Posts to
              /__feedback when a dev server answers; stashes to
              localStorage otherwise. -->
-        {#if !ui.chromeOn && !ui.readMode && !(ui.lens === 'draw' && ui.topChrome) && !deck.present}
-            <!-- The rail hides — feedback and help drop back to corner chips.
-                 Not while presenting: the talk's HUD owns that corner. -->
+        {#if (!deskmode.legacyRail || !ui.chromeOn) && !ui.mobile && !ui.readMode && !(deskmode.legacyRail && ui.lens === 'draw' && ui.topChrome) && !deck.present && !ui.guestbookEmbed}
+            <!-- When the legacy rail is off or hidden, feedback and help stay
+                 reachable as corner chips. Hidden on phone, while reading, and
+                 while presenting. -->
             <button
                 class="fbchip"
                 class:saved={soc.fbFlash}
