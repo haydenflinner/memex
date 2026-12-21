@@ -23,7 +23,132 @@ struct BotBridgeStatus {
 }
 
 const botBridgeState: JsAny @ts(private) = dict::new();
-const botBridgeAttached: bool @ts(private) @ts(mutable) = false;
+const botBridgeTimers: JsAny @ts(private) = js_new_typed("Map", "string, any");
+const botHandledSeq: JsAny @ts(private) = js_new_typed("Map", "string, number");
+
+fn botFindNodeByCls(node: JsAny, clsNeedle: str) -> JsAny? @ts(private) {
+    if (not node) {
+        return null;
+    }
+    let c = str_of(js_at(node, "cls") ?? "");
+    if (c.contains(clsNeedle)) {
+        return node;
+    }
+    let kids = (js_at(node, "kids") ?? []);
+    for k in kids {
+        let hit = botFindNodeByCls(k, clsNeedle);
+        if (hit != null) {
+            return hit;
+        }
+    }
+    return null;
+}
+
+async fn botCardTree(cardId: str) -> JsAny? @ts(private) {
+    let cmdsMod = (await js_import("./state/cmds.svelte"));
+    let trees = js_at(cmdsMod.cmds, "kindTrees");
+    if (not trees) {
+        return null;
+    }
+    return (js_at(trees, cardId) ?? null);
+}
+
+async fn dispatchBotBridge(cardId: str, payload: str) -> () @ts(private) {
+    let tree = (await botCardTree(cardId));
+    let hit = botFindNodeByCls(tree, "bd-bridge-in");
+    if (hit == null) {
+        return;
+    }
+    let field = str_of(js_at(hit, "field") ?? js_at(hit, "action") ?? "");
+    if (field == "") {
+        return;
+    }
+    let msgMod = (await js_import("./messages"));
+    let _ = (await msgMod.sendMessage(field, cardId, { kind: "input", value: payload }).catch(|| null));
+}
+
+async fn drainBotOutbox(cardId: str) -> () @ts(private) {
+    let tree = (await botCardTree(cardId));
+    if (tree == null) {
+        let old = botBridgeTimers.get(cardId);
+        if (old != null) {
+            clearInterval(old);
+            botBridgeTimers.delete(cardId);
+        }
+        return;
+    }
+    let outNode = botFindNodeByCls(tree, "bd-bridge-out");
+    if (outNode == null) {
+        return;
+    }
+    let rawOut = str_of(js_at(outNode, "text") ?? js_at(outNode, "value") ?? "").trim();
+    if (rawOut == "") {
+        return;
+    }
+    let cmd: JsAny = null;
+    ({
+        cmd = json_parse(rawOut);
+    }) absolve |_err| {
+        cmd = null;
+    }
+    if (cmd == null) {
+        return;
+    }
+    let seq = num_of(js_at(cmd, "seq") ?? 0);
+    let prevSeq = num_of(botHandledSeq.get(cardId) ?? 0);
+    if (seq <= prevSeq) {
+        return;
+    }
+    botHandledSeq.set(cardId, seq);
+    let op = str_of(js_at(cmd, "op") ?? "");
+
+    if (op == "persist_bot") {
+        let botName = str_of(js_at(cmd, "bot_name") ?? "");
+        let role = str_of(js_at(cmd, "role") ?? "");
+        let memDoc = str_of(js_at(cmd, "memory_doc") ?? "");
+        let okReg = (await persistBotCrdtPage(BOT_REGISTRY_PAGE, "Memex Bots Registry", rawOut));
+        let okSoul = (await persistBotCrdtPage(botSoulPageName(botName), "Bot Soul: " + botName, "bot=" + botName + "\nrole=" + role));
+        let okMem = (await persistBotCrdtPage(botMemoryPageName(botName), "Bot Memory: " + botName, memDoc));
+        if (okReg and okSoul and okMem) {
+            (await dispatchBotBridge(cardId, "note:Persisted " + botName + " to bots/registry, " + botSoulPageName(botName) + ", and " + botMemoryPageName(botName) + "."));
+        } else {
+            (await dispatchBotBridge(cardId, "note:Bot created locally; CRDT page persistence unavailable in this session."));
+        }
+        return;
+    }
+
+    if (op == "persist_memory") {
+        let botName = str_of(js_at(cmd, "bot_name") ?? "");
+        let memDoc = str_of(js_at(cmd, "memory_doc") ?? "");
+        let okMem = (await persistBotCrdtPage(botMemoryPageName(botName), "Bot Memory: " + botName, memDoc));
+        if okMem {
+            (await dispatchBotBridge(cardId, "note:Saved memory snapshot to " + botMemoryPageName(botName) + "."));
+        }
+        return;
+    }
+
+    if (op == "send_chat") {
+        let st = (await pollBotBridgeStatus(""));
+        let nowMs = Math::floor(Date::now());
+        if (st.mode != "LIVE") {
+            (await dispatchBotBridge(cardId, "daemon:DISCONNECTED|DAEMON DISCONNECTED — message kept locally only; start botd or memex-agentsd to dispatch to a bot.|" + str_of(nowMs)));
+            return;
+        }
+        let reply = (await dispatchBotAgentRpc("prompt", rawOut, ""));
+        if (reply?.ok == true) {
+            (await dispatchBotBridge(cardId, "daemon:LIVE|Dispatched prompt to live daemon via memex.agents.v1.|" + str_of(nowMs)));
+        } else {
+            let err = str_of(reply?.error ?? "daemon rejected prompt");
+            (await dispatchBotBridge(cardId, "daemon:DISCONNECTED|Dispatch failed: " + err + "|" + str_of(nowMs)));
+        }
+        return;
+    }
+
+    if (op == "open_crdt_page") {
+        let pageName = str_of(js_at(cmd, "page_name") ?? BOT_REGISTRY_PAGE);
+        (await openBotCrdtPage(pageName));
+    }
+}
 
 fn botSlug(raw: str) -> str @ts(private) {
     return raw.trim().to_lower().replace(" ", "-");
@@ -191,13 +316,24 @@ async fn openBotCrdtPage(pageName: str) -> () {
 }
 
 /// Attach lazily when a `botdesk` card mounts in `RenderTree`.
+/// Polls live daemon status, hydrates `bots/registry` if present, and observes
+/// `.bd-bridge-out` commands until the card unmounts.
 async fn attachBotDeskBridge(card: JsAny) -> () {
-    let _cardId = str_of(js_at(card, "id") ?? "");
-    if botBridgeAttached {
+    let cardId = str_of(js_at(card, "id") ?? "");
+    if (cardId == "") {
         return;
     }
-    botBridgeAttached = true;
-    let _st = (await pollBotBridgeStatus(""));
+    if (botBridgeTimers.has(cardId)) {
+        return;
+    }
+    let st = (await pollBotBridgeStatus(""));
+    let _existingReg = (await loadBotCrdtPage(BOT_REGISTRY_PAGE));
+    let nowMs = Math::floor(Date::now());
+    (await dispatchBotBridge(cardId, "daemon:" + st.mode + "|" + st.detail + "|" + str_of(nowMs)));
+    let timer = setInterval(|| {
+        let _ = drainBotOutbox(cardId);
+    }, 350);
+    botBridgeTimers.set(cardId, timer);
 }
 
 // r[verify memex.bots.identity-memory]
