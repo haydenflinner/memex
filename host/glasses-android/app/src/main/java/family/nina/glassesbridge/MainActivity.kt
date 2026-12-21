@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
     private var streamStateJob: Job? = null
     private var ambientJob: Job? = null
     private var voiceProbeJob: Job? = null
+    private var hudClearJob: Job? = null
     private var deviceTelemetryJob: Job? = null
 
     private var videoFrames = 0
@@ -109,8 +110,17 @@ class MainActivity : ComponentActivity() {
     private val memexHostBridge by lazy {
         HostBridge(
             context = this,
-            onHudDisplay = { text, _ ->
-                if (text.isNotBlank()) say(text, "hud.display")
+            onHudDisplay = { text, ttlMs ->
+                if (text.isNotBlank()) {
+                    hudClearJob?.cancel()
+                    say(text, "hud.display (${ttlMs}ms)")
+                    hudClearJob = scope.launch {
+                        delay(ttlMs.coerceIn(500, 30_000).toLong())
+                        if (!manuallyResting) {
+                            say("I am listening.", "hud cleared")
+                        }
+                    }
+                }
             },
             onVoiceCapture = { active ->
                 if (active) startAmbientListening() else stopAmbientListening()
@@ -219,6 +229,10 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         manuallyResting = true
         lookWanted = false
+        hudClearJob?.cancel()
+        hudClearJob = null
+        voiceProbeJob?.cancel()
+        voiceProbeJob = null
         stopAmbientListening()
         stopAll("glasses screen closing")
         markPresence(connected = false)
@@ -488,6 +502,18 @@ class MainActivity : ComponentActivity() {
             reflexInFlight = false
             detail("on-device fiducial detector error: $error")
         }
+
+        @JavascriptInterface
+        fun postHostMessage(rawMessage: String): String {
+            var currentUrl: String? = null
+            val latch = java.util.concurrent.CountDownLatch(1)
+            runOnUiThread {
+                currentUrl = reflexWeb?.url
+                latch.countDown()
+            }
+            runCatching { latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            return handleMemexHostRequest(currentUrl, isMainFrame = true, rawMessage = rawMessage).toString()
+        }
     }
 
     private fun ensureSession() {
@@ -712,14 +738,112 @@ class MainActivity : ComponentActivity() {
         ambientJob = null
     }
 
+    private fun writeWav16Mono(dest: File, sampleRate: Int, pcm: ByteArray) {
+        val totalDataLen = pcm.size + 36
+        val byteRate = sampleRate * 2
+        val header = ByteArray(44)
+        fun putLe32(off: Int, v: Int) {
+            header[off] = (v and 0xff).toByte()
+            header[off + 1] = ((v ushr 8) and 0xff).toByte()
+            header[off + 2] = ((v ushr 16) and 0xff).toByte()
+            header[off + 3] = ((v ushr 24) and 0xff).toByte()
+        }
+        fun putLe16(off: Int, v: Int) {
+            header[off] = (v and 0xff).toByte()
+            header[off + 1] = ((v ushr 8) and 0xff).toByte()
+        }
+        "RIFF".toByteArray().copyInto(header, 0)
+        putLe32(4, totalDataLen)
+        "WAVE".toByteArray().copyInto(header, 8)
+        "fmt ".toByteArray().copyInto(header, 12)
+        putLe32(16, 16)
+        putLe16(20, 1)
+        putLe16(22, 1)
+        putLe32(24, sampleRate)
+        putLe32(28, byteRate)
+        putLe16(32, 2)
+        putLe16(34, 16)
+        "data".toByteArray().copyInto(header, 36)
+        putLe32(40, pcm.size)
+        dest.outputStream().use { out ->
+            out.write(header)
+            out.write(pcm)
+        }
+    }
+
     private fun recordVoiceProbe() {
         if (voiceProbeJob != null) return detail("voice probe already running")
-        say("Say something for ten seconds. I will keep it as a hearing test.", "voice probe")
-        voiceProbeJob = scope.launch(Dispatchers.IO) {
-            delay(10_000)
-            voiceProbeJob = null
+        if (checkSelfPermission(RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            say(
+                "Microphone permission is required before recording a voice test.",
+                "voice probe denied: RECORD_AUDIO not granted",
+            )
+            return
         }
-        // The continuous ambient capture is already carrying the speech to the relay.
+        val wasListening = ambientJob != null
+        stopAmbientListening()
+        say("Recording a 5-second voice test…", "voice probe started")
+        voiceProbeJob = scope.launch(Dispatchers.IO) {
+            val rate = 16000
+            val targetBytes = rate * 2 * 5
+            val minBuf = AudioRecord.getMinBufferSize(
+                rate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            if (minBuf <= 0) {
+                say("Could not initialize microphone for voice test.", "AudioRecord minBuf=$minBuf")
+                voiceProbeJob = null
+                return@launch
+            }
+            val rec = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                rate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuf, 4096),
+            )
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                say("Microphone hardware is unavailable right now.", "AudioRecord uninitialized")
+                voiceProbeJob = null
+                return@launch
+            }
+            val captured = ByteArrayOutputStream(targetBytes)
+            val chunk = ByteArray(3200)
+            try {
+                rec.startRecording()
+                while (isActive && captured.size() < targetBytes) {
+                    val n = rec.read(chunk, 0, chunk.size)
+                    if (n < 0) {
+                        throw IllegalStateException("AudioRecord.read returned $n")
+                    }
+                    if (n > 0) {
+                        captured.write(chunk, 0, n)
+                    }
+                }
+                val pcm = captured.toByteArray()
+                val outFile = File(cacheDir, "voice-probe-${System.currentTimeMillis()}.wav")
+                writeWav16Mono(outFile, rate, pcm)
+                val secs = pcm.size.toDouble() / (rate * 2.0)
+                say(
+                    "Voice test saved (${String.format("%.1f", secs)}s, ${pcm.size} bytes).",
+                    "saved ${outFile.name}",
+                )
+            } catch (e: Exception) {
+                say(
+                    "Voice test failed: ${e.message ?: "microphone error"}",
+                    "voice probe error: ${e.message}",
+                )
+            } finally {
+                runCatching { rec.stop() }
+                rec.release()
+                voiceProbeJob = null
+                if (wasListening && !manuallyResting) {
+                    startAmbientListening()
+                }
+            }
+        }
     }
 
     private fun clearStream() {

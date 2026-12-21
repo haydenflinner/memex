@@ -1,10 +1,10 @@
 use super::*;
 use crate::host_bridge::HostBridge;
 use crate::llm::{
-    EventSink, LlmManager, is_allowed_origin, is_frame_origin_allowed, memory_pressure,
+    is_allowed_origin, is_frame_origin_allowed, memory_pressure, EventSink, LlmManager,
 };
 use crate::project::Project;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -32,16 +32,17 @@ pub(super) fn ensure_agents_attached() -> crate::agents_sock::AttachStatus {
     host_bridge().agents().ensure_attached()
 }
 
-/// Mirror `panel.daily_*` bridge actions onto the live AppKit `NSPanel`.
-fn sync_daily_native_panel(request: &Value, reply: &Value) {
+/// Mirror `window.*`, `panel.*`, and `window.apply_workspace` bridge actions
+/// onto the live AppKit `NSWindow` and floating `NSPanel` instances.
+fn sync_native_window_and_panels(request: &Value, reply: &Value) {
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
         return;
     }
-    let op = request
-        .get("op")
-        .and_then(Value::as_str)
-        .or_else(|| request.get("cap").and_then(Value::as_str))
-        .unwrap_or("");
+    let op = match request.get("op").and_then(Value::as_str) {
+        Some("cap.invoke") => request.get("cap").and_then(Value::as_str).unwrap_or(""),
+        Some(other) => other,
+        None => request.get("cap").and_then(Value::as_str).unwrap_or(""),
+    };
     let base = ORIGIN
         .with(|o| o.borrow().clone())
         .trim_end_matches(":0")
@@ -52,6 +53,99 @@ fn sync_daily_native_panel(request: &Value, reply: &Value) {
         base
     };
     match op {
+        "window.show" => {
+            let title = crate::title_for(None);
+            let _ = super::show(&base, false, &title, super::system_ground());
+        }
+        "window.hide" => super::hide_main_window(),
+        "window.focus" => super::focus_main_window(),
+        "window.bounds" => {
+            if let Some(bounds) = reply
+                .get("bounds")
+                .and_then(crate::host_bridge::WindowBounds::from_json)
+            {
+                let target = reply
+                    .get("window_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| request.get("target").and_then(Value::as_str));
+                match target {
+                    Some(crate::quick_panel::DAILY_PANEL_SLOT_ID) => {
+                        panel::set_slot_bounds(crate::quick_panel::DAILY_PANEL_SLOT_ID, &bounds);
+                    }
+                    Some(crate::quick_panel::QUICK_PANEL_WINDOW_ID) => {
+                        panel::set_slot_bounds(crate::quick_panel::QUICK_PANEL_WINDOW_ID, &bounds);
+                    }
+                    _ => super::set_main_window_bounds(&bounds),
+                }
+            }
+        }
+        "window.set_home" => {
+            if let Some(home) = reply
+                .get("home")
+                .and_then(crate::host_bridge::WindowHome::from_json)
+            {
+                if let Some(ref bounds) = home.bounds {
+                    let target = reply
+                        .get("window_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| request.get("target").and_then(Value::as_str));
+                    if target == Some(crate::quick_panel::DAILY_PANEL_SLOT_ID) {
+                        panel::set_slot_bounds(crate::quick_panel::DAILY_PANEL_SLOT_ID, bounds);
+                    } else {
+                        super::set_main_window_bounds(bounds);
+                    }
+                }
+            }
+        }
+        "window.apply_workspace" => {
+            if reply.get("dry_run").and_then(Value::as_bool) != Some(true) {
+                if let Some(daily) = reply.get("daily_note").filter(|v| v.is_object()) {
+                    if let Some(rect) = daily
+                        .get("rect")
+                        .and_then(crate::host_bridge::WindowBounds::from_json)
+                    {
+                        let pinned = daily.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+                        let page = daily
+                            .get("page")
+                            .and_then(Value::as_str)
+                            .unwrap_or("parts/daily-note");
+                        let home = crate::host_bridge::WindowHome {
+                            page: page.to_string(),
+                            x: 0.0,
+                            y: 0.0,
+                            zoom: 1.0,
+                            mode: "sticky".to_string(),
+                            bounds: Some(rect),
+                        };
+                        let url = crate::url::page_url(&base, &home.page);
+                        let _ = panel::summon_daily(&url, &home, pinned, super::system_ground());
+                    }
+                }
+            }
+        }
+        "panel.quick_summon" => {
+            if let Some(home) = reply
+                .get("home")
+                .and_then(crate::host_bridge::WindowHome::from_json)
+            {
+                let url = crate::url::page_url(&base, &home.page);
+                let _ = panel::summon_quick(&url, &home, super::system_ground());
+            }
+        }
+        "panel.quick_hide" => panel::hide_quick(),
+        "panel.quick_toggle" => {
+            if reply.get("visible").and_then(Value::as_bool) == Some(true) {
+                if let Some(home) = reply
+                    .get("home")
+                    .and_then(crate::host_bridge::WindowHome::from_json)
+                {
+                    let url = crate::url::page_url(&base, &home.page);
+                    let _ = panel::summon_quick(&url, &home, super::system_ground());
+                }
+            } else {
+                panel::hide_quick();
+            }
+        }
         "panel.daily_summon" => {
             if let Some(home) = reply
                 .get("home")
@@ -377,7 +471,7 @@ pub(super) unsafe fn file_menu(target: *mut AnyObject, mods: usize) -> *mut AnyO
 // r[impl app.userevent.stream]
 // Finder need not have opened a project. The caller supplies no paths.
 fn user_event(req: &Value) -> io::Result<Value> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use std::fs::{self, DirBuilder, OpenOptions, Permissions};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -534,7 +628,7 @@ extern "C-unwind" fn receive(
         } else if name == "memexHost" {
             let reply = host_bridge().handle(&request);
             if let Ok(ref data) = reply {
-                sync_daily_native_panel(&request, data);
+                sync_native_window_and_panels(&request, data);
             }
             reply
         } else {

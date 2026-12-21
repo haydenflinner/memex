@@ -68,6 +68,25 @@ impl TtyPane {
         }
     }
 
+    /// Whether a live PTY session or cell feed has written at least one frame.
+    pub fn has_live_output(&self) -> bool {
+        self.frames_applied > 0 || self.last_seq > 0
+    }
+
+    /// Snapshot the visible cell grid as trimmed rows for native rendering.
+    pub fn render_lines(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.rows);
+        for row in 0..self.rows {
+            let base = row * self.cols;
+            let mut line = String::with_capacity(self.cols);
+            for col in 0..self.cols {
+                line.push(self.cells[base + col].ch);
+            }
+            out.push(line.trim_end().to_owned());
+        }
+        out
+    }
+
     /// Write one raw line of text at the bottom (scrolls up by 1 row).
     /// Used by headless tests and the PTY flood benchmark.
     pub fn push_line(&mut self, line: &str) {

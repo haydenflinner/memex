@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -241,6 +241,114 @@ impl ExternalDaemonClient {
         self.state = DaemonState::Connected;
         self.backoff.reset();
         Ok(parsed)
+    }
+
+    /// Perform a loopback HTTP POST with a JSON body and parse the JSON reply.
+    pub fn post_json(
+        &mut self,
+        path: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        if !self.is_loopback_target() {
+            self.state = DaemonState::Disconnected;
+            return Err(format!(
+                "refusing non-loopback daemon address: {}",
+                self.addr
+            ));
+        }
+        let host_port = self
+            .addr
+            .strip_prefix("http://")
+            .unwrap_or(self.addr.as_str())
+            .split('/')
+            .next()
+            .unwrap_or(DEFAULT_DAEMON_ADDR);
+
+        let payload_bytes =
+            serde_json::to_vec(payload).map_err(|e| format!("daemon encode json: {e}"))?;
+        let mut stream = TcpStream::connect(host_port).map_err(|e| {
+            self.state = DaemonState::Disconnected;
+            let _ = self.backoff.next_delay();
+            format!("daemon connect {host_port}: {e}")
+        })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+
+        let auth_hdr = self
+            .token
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req_head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth_hdr}Connection: close\r\n\r\n",
+            payload_bytes.len()
+        );
+        let mut req_buf = Vec::with_capacity(req_head.len() + payload_bytes.len());
+        req_buf.extend_from_slice(req_head.as_bytes());
+        req_buf.extend_from_slice(&payload_bytes);
+        stream.write_all(&req_buf).map_err(|e| {
+            self.state = DaemonState::Disconnected;
+            format!("daemon write: {e}")
+        })?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .map_err(|e| format!("daemon read status: {e}"))?;
+        let mut header_line = String::new();
+        loop {
+            header_line.clear();
+            let n = reader
+                .read_line(&mut header_line)
+                .map_err(|e| format!("daemon read header: {e}"))?;
+            if n == 0 || header_line == "\r\n" || header_line == "\n" {
+                break;
+            }
+        }
+        let mut body = String::new();
+        reader
+            .read_to_string(&mut body)
+            .map_err(|e| format!("daemon read body: {e}"))?;
+
+        let ok_2xx = status_line.contains(" 200 ")
+            || status_line.contains(" 201 ")
+            || status_line.contains(" 202 ");
+        if !ok_2xx {
+            return Err(format!("daemon status: {}", status_line.trim()));
+        }
+        let parsed: serde_json::Value = if body.trim().is_empty() {
+            serde_json::json!({ "ok": true })
+        } else {
+            serde_json::from_str(&body).map_err(|e| format!("daemon json: {e}"))?
+        };
+        self.state = DaemonState::Connected;
+        self.backoff.reset();
+        Ok(parsed)
+    }
+
+    /// Submit a chat message to the loopback adapter (`POST /v1/ext/messages`).
+    pub fn send_message(&mut self, chat_id: &str, text: &str) -> Result<serde_json::Value, String> {
+        let payload = serde_json::json!({
+            "chat_id": chat_id,
+            "text": text,
+        });
+        self.post_json("/v1/ext/messages", &payload)
+    }
+
+    /// Submit a decision reply to the loopback adapter (`POST /v1/ext/items/{id}/reply`).
+    pub fn reply_decision(
+        &mut self,
+        item_number: u32,
+        option_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        let path = format!("/v1/ext/items/{item_number}/reply");
+        let payload = serde_json::json!({
+            "id": item_number,
+            "selected_options": [option_id],
+        });
+        self.post_json(&path, &payload)
     }
 
     /// Open a loopback SSE stream (e.g. `/events`) and invoke `on_frame` for
@@ -548,5 +656,41 @@ mod tests {
             "expected connected state from loopback /health"
         );
         assert!(saw_sse, "expected SSE frame id=7 from loopback /events");
+    }
+
+    #[test]
+    fn post_json_sends_payload_over_loopback_and_rejects_remote() {
+        let mut remote = ExternalDaemonClient::new("10.0.0.5:8793", None);
+        let err = remote
+            .post_json("/v1/ext/messages", &serde_json::json!({ "text": "hi" }))
+            .expect_err("must reject non-loopback POST");
+        assert!(err.contains("non-loopback"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let server = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return String::new();
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true,\"id\":\"m-1\"}";
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            req
+        });
+
+        let mut client = ExternalDaemonClient::new(addr, Some("tok-123".into()));
+        let reply = client
+            .send_message("home", "hello daemon")
+            .expect("loopback POST succeeds");
+        let captured = server.join().expect("server thread");
+        assert!(captured.starts_with("POST /v1/ext/messages HTTP/1.1"));
+        assert!(captured.contains("Authorization: Bearer tok-123"));
+        assert!(captured.contains("\"hello daemon\""));
+        assert_eq!(reply["ok"], serde_json::json!(true));
+        assert_eq!(client.state, DaemonState::Connected);
     }
 }

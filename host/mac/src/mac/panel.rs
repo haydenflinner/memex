@@ -7,10 +7,10 @@
 use super::*;
 use crate::host_bridge::{WindowBounds, WindowHome};
 use crate::quick_panel::{
+    clamp_bounds_to_screen, daily_window_level, PanelShapeConfig, ScreenFrame,
     DAILY_PANEL_AUTOSAVE, DAILY_PANEL_SLOT_ID, DAILY_PANEL_TITLE, FLOATING_WINDOW_LEVEL,
-    NORMAL_WINDOW_LEVEL, PanelShapeConfig, QUICK_PANEL_AUTOSAVE, QUICK_PANEL_TITLE,
-    SHAPED_PANEL_AUTOSAVE, SHAPED_PANEL_SLOT_ID, SHAPED_PANEL_TITLE, ScreenFrame,
-    clamp_bounds_to_screen, daily_window_level,
+    NORMAL_WINDOW_LEVEL, QUICK_PANEL_AUTOSAVE, QUICK_PANEL_TITLE, SHAPED_PANEL_AUTOSAVE,
+    SHAPED_PANEL_SLOT_ID, SHAPED_PANEL_TITLE,
 };
 use std::collections::HashMap;
 
@@ -432,6 +432,17 @@ pub fn hide_slot(slot_id: &str) {
         if let Some(handle) = slots.borrow().get(slot_id) {
             unsafe {
                 let _: () = msg_send![handle.panel, orderOut: std::ptr::null_mut::<AnyObject>()];
+            }
+        }
+    });
+}
+
+/// Update frame bounds on an existing floating `NSPanel` slot.
+pub fn set_slot_bounds(slot_id: &str, bounds: &WindowBounds) {
+    PANELS.with(|slots| {
+        if let Some(handle) = slots.borrow().get(slot_id) {
+            unsafe {
+                apply_frame(handle.panel, bounds);
             }
         }
     });

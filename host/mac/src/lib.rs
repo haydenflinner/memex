@@ -54,7 +54,10 @@ pub const NS_EVENT_MODIFIER_MASK: usize = NS_EVENT_MODIFIER_SHIFT
 /// Map standard macOS Command editing shortcuts (`Cmd+A/C/V/X/Z`, `Cmd+Shift+Z`)
 /// to their AppKit responder-chain selector names so floating Accessory-mode
 /// `NSPanel`s and `NSWindow`s always forward them to the key `WKWebView`.
-pub fn edit_selector_for_key_equivalent(chars: &str, modifier_flags: usize) -> Option<&'static str> {
+pub fn edit_selector_for_key_equivalent(
+    chars: &str,
+    modifier_flags: usize,
+) -> Option<&'static str> {
     let mods = modifier_flags & NS_EVENT_MODIFIER_MASK;
     if mods == NS_EVENT_MODIFIER_COMMAND {
         match chars.to_ascii_lowercase().as_str() {
@@ -82,7 +85,11 @@ pub const LIGHT_GROUND: (f64, f64, f64) = (227.0 / 255.0, 229.0 / 255.0, 234.0 /
 
 /// Return the native window background RGB tuple matching Memex's dark or light theme.
 pub fn ground_for_dark_mode(is_dark: bool) -> (f64, f64, f64) {
-    if is_dark { DARK_GROUND } else { LIGHT_GROUND }
+    if is_dark {
+        DARK_GROUND
+    } else {
+        LIGHT_GROUND
+    }
 }
 
 /// Small document-start script that informs Memex web CSS of the macOS
@@ -99,7 +106,11 @@ pub fn window_inset_user_script(kind: &str, left_px: u32) -> String {
             .join("ext-adapter.token");
         if let Ok(raw) = std::fs::read_to_string(&tok_path) {
             let tok = raw.trim();
-            if tok.len() >= 16 && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            if tok.len() >= 16
+                && tok
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
                 script.push_str(&format!(
                     "window.__memexExtAdapterUrl=\"http://127.0.0.1:8793\";window.__memexExtAdapterToken={tok:?};"
                 ));
@@ -134,7 +145,10 @@ pub struct Source {
 /// `explicit_web` is true when `--web` or `NINA_QUICK_WEB` named the base.
 pub fn source(web_base: &str, explicit_web: bool, env: impl Fn(&str) -> Option<String>) -> Source {
     if let Some(url) = env("NINA_QUICK_MEMEX_URL").filter(|u| !u.trim().is_empty()) {
-        return Source { base: url.trim().to_string(), fallback: None };
+        return Source {
+            base: url.trim().to_string(),
+            fallback: None,
+        };
     }
     let fallback = (!explicit_web).then(|| {
         env("NINA_QUICK_MEMEX_FALLBACK")
@@ -142,7 +156,10 @@ pub fn source(web_base: &str, explicit_web: bool, env: impl Fn(&str) -> Option<S
             .map(|u| u.trim().to_string())
             .unwrap_or_else(|| HOSTED.to_string())
     });
-    Source { base: web_base.to_string(), fallback }
+    Source {
+        base: web_base.to_string(),
+        fallback,
+    }
 }
 
 /// The URL for `page` under `base`, or `base` itself for the editor's own
@@ -309,13 +326,22 @@ mod mac {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Point { x: f64, y: f64 }
+    struct Point {
+        x: f64,
+        y: f64,
+    }
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Size { w: f64, h: f64 }
+    struct Size {
+        w: f64,
+        h: f64,
+    }
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Rect { origin: Point, size: Size }
+    struct Rect {
+        origin: Point,
+        size: Size,
+    }
 
     unsafe impl Encode for Point {
         const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
@@ -327,7 +353,10 @@ mod mac {
         const ENCODING: Encoding = Encoding::Struct("CGRect", &[Point::ENCODING, Size::ENCODING]);
     }
 
-    const DEFAULT: Size = Size { w: 1280.0, h: 840.0 };
+    const DEFAULT: Size = Size {
+        w: 1280.0,
+        h: 840.0,
+    };
     const MIN: Size = Size { w: 720.0, h: 480.0 };
     const AUTOSAVE: &str = "MemexFullWindow";
 
@@ -346,7 +375,8 @@ mod mac {
     pub fn system_ground() -> (f64, f64, f64) {
         unsafe {
             let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
-            let style: *mut AnyObject = msg_send![defaults, stringForKey: ns_string("AppleInterfaceStyle")];
+            let style: *mut AnyObject =
+                msg_send![defaults, stringForKey: ns_string("AppleInterfaceStyle")];
             if !style.is_null() {
                 let bytes: *const std::ffi::c_char = msg_send![style, UTF8String];
                 if !bytes.is_null() {
@@ -427,25 +457,31 @@ mod mac {
     const MASTER_KEY_BYTES: usize = 16;
     const MASTER_KEY_FILE: &str = "memex-webcrypto.key";
 
-    static MASTER_KEY: std::sync::OnceLock<Option<[u8; MASTER_KEY_BYTES]>> = std::sync::OnceLock::new();
+    static MASTER_KEY: std::sync::OnceLock<Option<[u8; MASTER_KEY_BYTES]>> =
+        std::sync::OnceLock::new();
     static EPHEMERAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
     /// An evidence run, or a `$HOME` that is not the account's real home,
     /// keeps nothing: a non-persistent web data store and a master key that
     /// lives only in memory.
     fn ephemeral() -> bool {
-        *EPHEMERAL.get_or_init(|| {
-            std::env::var_os("NINA_QUICK_SHOW").is_some() || !home_is_real()
-        })
+        *EPHEMERAL.get_or_init(|| std::env::var_os("NINA_QUICK_SHOW").is_some() || !home_is_real())
     }
 
     fn home_is_real() -> bool {
-        let Some(home) = std::env::var_os("HOME") else { return false };
+        let Some(home) = std::env::var_os("HOME") else {
+            return false;
+        };
         unsafe {
             let pw = libc::getpwuid(libc::getuid());
-            if pw.is_null() || (*pw).pw_dir.is_null() { return false; }
+            if pw.is_null() || (*pw).pw_dir.is_null() {
+                return false;
+            }
             let dir = std::ffi::CStr::from_ptr((*pw).pw_dir);
-            std::path::Path::new(&home) == std::path::Path::new(std::ffi::OsStr::from_encoded_bytes_unchecked(dir.to_bytes()))
+            std::path::Path::new(&home)
+                == std::path::Path::new(std::ffi::OsStr::from_encoded_bytes_unchecked(
+                    dir.to_bytes(),
+                ))
         }
     }
 
@@ -467,8 +503,12 @@ mod mac {
         use std::os::unix::fs::OpenOptionsExt as _;
         let path = dir.join(MASTER_KEY_FILE);
         if let Ok(bytes) = std::fs::read(&path) {
-            return bytes.as_slice().try_into()
-                .map_err(|_| format!("{} is not a {MASTER_KEY_BYTES}-byte key; move it aside", path.display()));
+            return bytes.as_slice().try_into().map_err(|_| {
+                format!(
+                    "{} is not a {MASTER_KEY_BYTES}-byte key; move it aside",
+                    path.display()
+                )
+            });
         }
         std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let key = random_key();
@@ -478,13 +518,16 @@ mod mac {
             .mode(0o600)
             .open(&path)
             .map_err(|e| format!("create {}: {e}", path.display()))?;
-        file.write_all(&key).map_err(|e| format!("write {}: {e}", path.display()))?;
+        file.write_all(&key)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
         Ok(key)
     }
 
     fn master_key() -> Option<[u8; MASTER_KEY_BYTES]> {
         *MASTER_KEY.get_or_init(|| {
-            if ephemeral() { return Some(random_key()); }
+            if ephemeral() {
+                return Some(random_key());
+            }
             match persistent_key() {
                 Ok(key) => Some(key),
                 Err(e) => {
@@ -498,14 +541,20 @@ mod mac {
     }
 
     unsafe fn master_key_data() -> *mut AnyObject {
-        let Some(key) = master_key() else { return std::ptr::null_mut() };
+        let Some(key) = master_key() else {
+            return std::ptr::null_mut();
+        };
         unsafe {
             msg_send![class!(NSData), dataWithBytes: key.as_ptr().cast::<std::ffi::c_void>(), length: key.len()]
         }
     }
 
     /// `- (NSData *)_webCryptoMasterKeyForWebView:(WKWebView *)webView`
-    extern "C-unwind" fn master_key_sync(_this: &AnyObject, _sel: Sel, _web: *mut AnyObject) -> *mut AnyObject {
+    extern "C-unwind" fn master_key_sync(
+        _this: &AnyObject,
+        _sel: Sel,
+        _web: *mut AnyObject,
+    ) -> *mut AnyObject {
         unsafe { master_key_data() }
     }
 
@@ -520,8 +569,15 @@ mod mac {
 
     /// `- (void)_webCryptoMasterKeyForWebView:(WKWebView *)webView
     ///        completionHandler:(void (^)(NSData *))completionHandler`
-    extern "C-unwind" fn master_key_async(_this: &AnyObject, _sel: Sel, _web: *mut AnyObject, done: *mut std::ffi::c_void) {
-        if done.is_null() { return; }
+    extern "C-unwind" fn master_key_async(
+        _this: &AnyObject,
+        _sel: Sel,
+        _web: *mut AnyObject,
+        done: *mut std::ffi::c_void,
+    ) {
+        if done.is_null() {
+            return;
+        }
         unsafe {
             let block = done.cast::<BlockHeader>();
             ((*block).invoke)(block, master_key_data());
@@ -555,8 +611,11 @@ mod mac {
         static CLASS: std::sync::OnceLock<&'static AnyClass> = std::sync::OnceLock::new();
         CLASS.get_or_init(|| {
             let name = c"NinaQuickMemexNavigationDelegate";
-            if let Some(existing) = AnyClass::get(name) { return existing; }
-            let mut builder = ClassBuilder::new(name, class!(NSObject)).expect("register the Memex navigation delegate");
+            if let Some(existing) = AnyClass::get(name) {
+                return existing;
+            }
+            let mut builder = ClassBuilder::new(name, class!(NSObject))
+                .expect("register the Memex navigation delegate");
             unsafe {
                 bridge::methods(&mut builder);
                 builder.add_method(
@@ -736,7 +795,10 @@ mod mac {
 
     unsafe fn make(url: &str, title: &str, ground: (f64, f64, f64)) -> Result<Memex, String> {
         unsafe {
-            let frame = Rect { origin: Point { x: 0.0, y: 0.0 }, size: DEFAULT };
+            let frame = Rect {
+                origin: Point { x: 0.0, y: 0.0 },
+                size: DEFAULT,
+            };
             let window: *mut AnyObject = msg_send![editable_window_class(), alloc];
             let window: *mut AnyObject = msg_send![window,
                 initWithContentRect: frame,
@@ -777,7 +839,8 @@ mod mac {
                 bridge::attach(config, delegate, url);
             }
             if ephemeral() {
-                let store: *mut AnyObject = msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
+                let store: *mut AnyObject =
+                    msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
                 let _: () = msg_send![config, setWebsiteDataStore: store];
             }
             let prefs: *mut AnyObject = msg_send![config, preferences];
@@ -791,7 +854,8 @@ mod mac {
             let _: () = msg_send![web, setAutoresizingMask: FILL];
             // Let the window ground show until the page paints its own, so
             // the load never flashes the wrong color.
-            let _: () = msg_send![web, setValue: ns_bool(false), forKey: ns_string("drawsBackground")];
+            let _: () =
+                msg_send![web, setValue: ns_bool(false), forKey: ns_string("drawsBackground")];
             if responds(web, sel!(setUnderPageBackgroundColor:)) {
                 let _: () = msg_send![web, setUnderPageBackgroundColor: ground];
             }
@@ -809,7 +873,11 @@ mod mac {
             let _: () = msg_send![window, setContentView: web];
             bridge::bind_web(web);
             load(web, url)?;
-            Ok(Memex { window, web, _delegate: delegate })
+            Ok(Memex {
+                window,
+                web,
+                _delegate: delegate,
+            })
         }
     }
 
@@ -829,7 +897,12 @@ mod mac {
     /// Open the window at `url`, or bring it forward. An existing window
     /// goes to `url` only when `navigate` is set, so a bare "Open Full
     /// Memex" keeps whatever the user was doing there.
-    pub fn show(url: &str, navigate: bool, title: &str, ground: (f64, f64, f64)) -> Result<Shown, String> {
+    pub fn show(
+        url: &str,
+        navigate: bool,
+        title: &str,
+        ground: (f64, f64, f64),
+    ) -> Result<Shown, String> {
         MEMEX.with(|slot| {
             let mut slot = slot.borrow_mut();
             if let Some(m) = slot.as_ref() {
@@ -840,7 +913,11 @@ mod mac {
                     }
                     front(m.window);
                 }
-                return Ok(if navigate { Shown::Navigated } else { Shown::Raised });
+                return Ok(if navigate {
+                    Shown::Navigated
+                } else {
+                    Shown::Raised
+                });
             }
             let m = unsafe { make(url, title, ground)? };
             unsafe {
@@ -850,6 +927,49 @@ mod mac {
             *slot = Some(m);
             Ok(Shown::Opened)
         })
+    }
+
+    /// Hide the main Memex window without dropping its WebKit session.
+    pub(super) fn hide_main_window() {
+        MEMEX.with(|slot| {
+            if let Some(m) = slot.borrow().as_ref() {
+                unsafe {
+                    let _: () = msg_send![m.window, orderOut: std::ptr::null_mut::<AnyObject>()];
+                }
+            }
+        });
+    }
+
+    /// Bring an existing main Memex window forward and activate the app.
+    pub(super) fn focus_main_window() {
+        MEMEX.with(|slot| {
+            if let Some(m) = slot.borrow().as_ref() {
+                unsafe {
+                    front(m.window);
+                }
+            }
+        });
+    }
+
+    /// Update the main Memex `NSWindow` frame in AppKit screen points.
+    pub(super) fn set_main_window_bounds(bounds: &crate::host_bridge::WindowBounds) {
+        let frame = Rect {
+            origin: Point {
+                x: bounds.x,
+                y: bounds.y,
+            },
+            size: Size {
+                w: bounds.w,
+                h: bounds.h,
+            },
+        };
+        MEMEX.with(|slot| {
+            if let Some(m) = slot.borrow().as_ref() {
+                unsafe {
+                    let _: () = msg_send![m.window, setFrame: frame, display: true];
+                }
+            }
+        });
     }
 
     /// Whether the window is on screen (a minimized window counts as open).
@@ -868,7 +988,9 @@ mod mac {
     /// or was never made.
     pub fn settle_activation() {
         let made = MEMEX.with(|slot| slot.borrow().is_some());
-        if !made || is_open() { return; }
+        if !made || is_open() {
+            return;
+        }
         unsafe {
             let app = app();
             let policy: isize = msg_send![app, activationPolicy];
@@ -878,7 +1000,12 @@ mod mac {
         }
     }
 
-    unsafe fn menu_item(title: &str, action: objc2::runtime::Sel, key: &str, mods: usize) -> *mut AnyObject {
+    unsafe fn menu_item(
+        title: &str,
+        action: objc2::runtime::Sel,
+        key: &str,
+        mods: usize,
+    ) -> *mut AnyObject {
         unsafe {
             let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
             let item: *mut AnyObject = msg_send![item,
@@ -918,36 +1045,59 @@ mod mac {
         const SHIFT: usize = 1 << 17;
         const CTRL: usize = 1 << 18;
         unsafe {
-            let (app_item, _) = submenu("Memex", &[
-                menu_item("Hide Memex", sel!(hide:), "h", CMD),
-                separator(),
-                menu_item("Close Memex Window", sel!(performClose:), "w", CMD),
-            ]);
-            let (edit_item, _) = submenu("Edit", &[
-                menu_item("Undo", sel!(undo:), "z", CMD),
-                menu_item("Redo", sel!(redo:), "z", CMD | SHIFT),
-                separator(),
-                menu_item("Cut", sel!(cut:), "x", CMD),
-                menu_item("Copy", sel!(copy:), "c", CMD),
-                menu_item("Paste", sel!(paste:), "v", CMD),
-                menu_item("Select All", sel!(selectAll:), "a", CMD),
-            ]);
-            let (view_item, _) = submenu("View", &[
-                menu_item("Reload Page", sel!(reload:), "r", CMD),
-                menu_item("Back", sel!(goBack:), "[", CMD),
-                menu_item("Forward", sel!(goForward:), "]", CMD),
-                separator(),
-                menu_item("Enter Full Screen", sel!(toggleFullScreen:), "f", CMD | CTRL),
-            ]);
-            let (window_item, window_menu) = submenu("Window", &[
-                menu_item("Minimize", sel!(performMiniaturize:), "m", CMD),
-                menu_item("Zoom", sel!(performZoom:), "", 0),
-                separator(),
-                menu_item("Close", sel!(performClose:), "w", CMD),
-            ]);
+            let (app_item, _) = submenu(
+                "Memex",
+                &[
+                    menu_item("Hide Memex", sel!(hide:), "h", CMD),
+                    separator(),
+                    menu_item("Close Memex Window", sel!(performClose:), "w", CMD),
+                ],
+            );
+            let (edit_item, _) = submenu(
+                "Edit",
+                &[
+                    menu_item("Undo", sel!(undo:), "z", CMD),
+                    menu_item("Redo", sel!(redo:), "z", CMD | SHIFT),
+                    separator(),
+                    menu_item("Cut", sel!(cut:), "x", CMD),
+                    menu_item("Copy", sel!(copy:), "c", CMD),
+                    menu_item("Paste", sel!(paste:), "v", CMD),
+                    menu_item("Select All", sel!(selectAll:), "a", CMD),
+                ],
+            );
+            let (view_item, _) = submenu(
+                "View",
+                &[
+                    menu_item("Reload Page", sel!(reload:), "r", CMD),
+                    menu_item("Back", sel!(goBack:), "[", CMD),
+                    menu_item("Forward", sel!(goForward:), "]", CMD),
+                    separator(),
+                    menu_item(
+                        "Enter Full Screen",
+                        sel!(toggleFullScreen:),
+                        "f",
+                        CMD | CTRL,
+                    ),
+                ],
+            );
+            let (window_item, window_menu) = submenu(
+                "Window",
+                &[
+                    menu_item("Minimize", sel!(performMiniaturize:), "m", CMD),
+                    menu_item("Zoom", sel!(performZoom:), "", 0),
+                    separator(),
+                    menu_item("Close", sel!(performClose:), "w", CMD),
+                ],
+            );
             let bar: *mut AnyObject = msg_send![class!(NSMenu), alloc];
             let bar: *mut AnyObject = msg_send![bar, initWithTitle: ns_string("")];
-            for item in [app_item, bridge::file_menu(delegate, CMD | SHIFT), edit_item, view_item, window_item] {
+            for item in [
+                app_item,
+                bridge::file_menu(delegate, CMD | SHIFT),
+                edit_item,
+                view_item,
+                window_item,
+            ] {
                 let _: () = msg_send![bar, addItem: item];
             }
             let app = app();
@@ -962,13 +1112,28 @@ mod tests {
     use super::*;
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
     }
 
     #[test]
     fn explicit_memex_url_wins_and_never_falls_back() {
-        let s = source("http://localhost:5173/", false, env(&[("NINA_QUICK_MEMEX_URL", "http://127.0.0.1:5199/")]));
-        assert_eq!(s, Source { base: "http://127.0.0.1:5199/".into(), fallback: None });
+        let s = source(
+            "http://localhost:5173/",
+            false,
+            env(&[("NINA_QUICK_MEMEX_URL", "http://127.0.0.1:5199/")]),
+        );
+        assert_eq!(
+            s,
+            Source {
+                base: "http://127.0.0.1:5199/".into(),
+                fallback: None
+            }
+        );
     }
 
     #[test]
@@ -976,7 +1141,11 @@ mod tests {
         let s = source("http://localhost:5173/", false, env(&[]));
         assert_eq!(s.base, "http://localhost:5173/");
         assert_eq!(s.fallback.as_deref(), Some(HOSTED));
-        let s = source("http://localhost:5173/", false, env(&[("NINA_QUICK_MEMEX_FALLBACK", "https://nina.family/")]));
+        let s = source(
+            "http://localhost:5173/",
+            false,
+            env(&[("NINA_QUICK_MEMEX_FALLBACK", "https://nina.family/")]),
+        );
         assert_eq!(s.fallback.as_deref(), Some("https://nina.family/"));
     }
 
@@ -990,15 +1159,25 @@ mod tests {
     #[test]
     fn webcrypto_key_file_is_owner_only_and_stable() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = std::env::temp_dir().join(format!("memex-key-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "memex-key-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
         let first = mac::key_in(&dir).expect("make key");
         let second = mac::key_in(&dir).expect("read key");
         assert_eq!(first, second, "the same key across runs");
         assert_ne!(first, [0u8; 16]);
-        let mode = std::fs::metadata(dir.join("memex-webcrypto.key")).unwrap().permissions().mode();
+        let mode = std::fs::metadata(dir.join("memex-webcrypto.key"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
         std::fs::write(dir.join("memex-webcrypto.key"), b"short").unwrap();
-        assert!(mac::key_in(&dir).is_err(), "a damaged key is refused, not replaced");
+        assert!(
+            mac::key_in(&dir).is_err(),
+            "a damaged key is refused, not replaced"
+        );
         _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1022,10 +1201,22 @@ mod tests {
 
     #[test]
     fn page_urls_and_titles() {
-        assert_eq!(url_for("http://localhost:5173/", None), "http://localhost:5173/");
-        assert_eq!(url_for("http://localhost:5173/", Some("  ")), "http://localhost:5173/");
-        assert_eq!(url_for("http://localhost:5173/", Some("quick-notes#2")), "http://localhost:5173/#/quick-notes");
-        assert_eq!(url_for("http://localhost:5173/", Some("https://x.test/a")), "https://x.test/a");
+        assert_eq!(
+            url_for("http://localhost:5173/", None),
+            "http://localhost:5173/"
+        );
+        assert_eq!(
+            url_for("http://localhost:5173/", Some("  ")),
+            "http://localhost:5173/"
+        );
+        assert_eq!(
+            url_for("http://localhost:5173/", Some("quick-notes#2")),
+            "http://localhost:5173/#/quick-notes"
+        );
+        assert_eq!(
+            url_for("http://localhost:5173/", Some("https://x.test/a")),
+            "https://x.test/a"
+        );
         assert_eq!(title_for(None), "Memex");
         assert_eq!(title_for(Some("home")), "Memex — home");
         assert_eq!(title_for(Some("https://x.test/a")), "Memex");
@@ -1033,8 +1224,14 @@ mod tests {
 
     #[test]
     fn titlebar_style_flags_and_ground_match_memex_canvas() {
-        assert_ne!(MAIN_WINDOW_STYLE & NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW, 0);
-        assert_ne!(QUICK_PANEL_STYLE & NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW, 0);
+        assert_ne!(
+            MAIN_WINDOW_STYLE & NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW,
+            0
+        );
+        assert_ne!(
+            QUICK_PANEL_STYLE & NS_WINDOW_STYLE_FULL_SIZE_CONTENT_VIEW,
+            0
+        );
         // Utility panel keeps titled | closable | resizable | utilityWindow and omits nonactivatingPanel (1 << 7).
         assert_eq!(QUICK_PANEL_STYLE & (1 << 7), 0);
         assert_ne!(QUICK_PANEL_STYLE & (1 << 4), 0);
@@ -1060,20 +1257,41 @@ mod tests {
     fn edit_key_equivalents_map_standard_cocoa_selectors() {
         let cmd = NS_EVENT_MODIFIER_COMMAND;
         let cmd_shift = NS_EVENT_MODIFIER_COMMAND | NS_EVENT_MODIFIER_SHIFT;
-        assert_eq!(edit_selector_for_key_equivalent("a", cmd), Some("selectAll:"));
-        assert_eq!(edit_selector_for_key_equivalent("A", cmd), Some("selectAll:"));
+        assert_eq!(
+            edit_selector_for_key_equivalent("a", cmd),
+            Some("selectAll:")
+        );
+        assert_eq!(
+            edit_selector_for_key_equivalent("A", cmd),
+            Some("selectAll:")
+        );
         assert_eq!(edit_selector_for_key_equivalent("c", cmd), Some("copy:"));
         assert_eq!(edit_selector_for_key_equivalent("v", cmd), Some("paste:"));
         assert_eq!(edit_selector_for_key_equivalent("x", cmd), Some("cut:"));
         assert_eq!(edit_selector_for_key_equivalent("z", cmd), Some("undo:"));
-        assert_eq!(edit_selector_for_key_equivalent("z", cmd_shift), Some("redo:"));
-        assert_eq!(edit_selector_for_key_equivalent("Z", cmd_shift), Some("redo:"));
+        assert_eq!(
+            edit_selector_for_key_equivalent("z", cmd_shift),
+            Some("redo:")
+        );
+        assert_eq!(
+            edit_selector_for_key_equivalent("Z", cmd_shift),
+            Some("redo:")
+        );
         // Non-edit or extra-modifier combos must pass through untouched.
         assert_eq!(edit_selector_for_key_equivalent("a", 0), None);
-        assert_eq!(edit_selector_for_key_equivalent("a", NS_EVENT_MODIFIER_CONTROL), None);
-        assert_eq!(edit_selector_for_key_equivalent("a", cmd | NS_EVENT_MODIFIER_OPTION), None);
+        assert_eq!(
+            edit_selector_for_key_equivalent("a", NS_EVENT_MODIFIER_CONTROL),
+            None
+        );
+        assert_eq!(
+            edit_selector_for_key_equivalent("a", cmd | NS_EVENT_MODIFIER_OPTION),
+            None
+        );
         assert_eq!(edit_selector_for_key_equivalent("i", cmd_shift), None);
         // Device-dependent lower bits (e.g. numeric pad / caps lock) are masked off cleanly.
-        assert_eq!(edit_selector_for_key_equivalent("a", cmd | 0x100), Some("selectAll:"));
+        assert_eq!(
+            edit_selector_for_key_equivalent("a", cmd | 0x100),
+            Some("selectAll:")
+        );
     }
 }

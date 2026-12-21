@@ -3,8 +3,9 @@
 //! Keeps keystroke handling on the main UI thread strictly O(chunks) with zero
 //! synchronous Loro CRDT commit, VM evaluation, or Typst compilation.
 
-use crate::prose_tile::{BakedTile, TileKey};
+use crate::prose_tile::TileKey;
 use crate::rope_card::CardDelta;
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -19,8 +20,16 @@ pub enum WorkerJob {
 /// Completed result sent back to the UI thread for non-blocking polling.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkerEvent {
-    DeltaCommitted { card_id: String, rev: u64 },
-    TileBaked(BakedTile),
+    DeltaCommitted {
+        card_id: String,
+        rev: u64,
+        byte_len: usize,
+        content_hash: [u8; 32],
+    },
+    TileUnavailable {
+        key: TileKey,
+        reason: String,
+    },
 }
 
 /// Handle owning the bounded job queue and result stream.
@@ -66,27 +75,38 @@ impl DocWorker {
     }
 }
 
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 fn worker_loop(rx: Receiver<WorkerJob>, ev_tx: SyncSender<WorkerEvent>) {
+    let mut docs: HashMap<String, String> = HashMap::new();
     while let Ok(job) = rx.recv() {
         match job {
             WorkerJob::ApplyDelta(delta) => {
+                let buf = docs.entry(delta.card_id.clone()).or_default();
+                let start = clamp_char_boundary(buf, delta.byte_start);
+                let end = clamp_char_boundary(buf, delta.byte_end).max(start);
+                buf.replace_range(start..end, &delta.inserted);
+                let hash = *blake3::hash(buf.as_bytes()).as_bytes();
                 let _ = ev_tx.try_send(WorkerEvent::DeltaCommitted {
                     card_id: delta.card_id,
                     rev: delta.rev,
+                    byte_len: buf.len(),
+                    content_hash: hash,
                 });
             }
-            WorkerJob::BakeTile { key, markup } => {
-                let est_lines = markup.lines().count().max(1) as u32;
-                let height = est_lines.saturating_mul(22).max(24);
-                let byte_len = (key.width_px as usize)
-                    .saturating_mul(height as usize)
-                    .saturating_mul(4);
-                let _ = ev_tx.try_send(WorkerEvent::TileBaked(BakedTile {
+            WorkerJob::BakeTile { key, markup: _ } => {
+                let _ = ev_tx.try_send(WorkerEvent::TileUnavailable {
                     key,
-                    width: key.width_px,
-                    height,
-                    byte_len,
-                }));
+                    reason:
+                        "Typst rasterizer not attached in this build (enable --features typeset)"
+                            .to_owned(),
+                });
             }
             WorkerJob::Shutdown => break,
         }
@@ -99,7 +119,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn worker_commits_delta_and_bakes_tile_off_thread() {
+    fn worker_applies_delta_to_doc_buffer_and_reports_honest_tile_status() {
         let worker = DocWorker::spawn(32);
         let key = TileKey::compute("= Title\nBody line", 600, 2.0);
         assert!(worker.try_submit(WorkerJob::ApplyDelta(CardDelta {
@@ -109,31 +129,47 @@ mod tests {
             byte_end: 0,
             inserted: "hi".into(),
         })));
+        assert!(worker.try_submit(WorkerJob::ApplyDelta(CardDelta {
+            card_id: "card-1".into(),
+            rev: 8,
+            byte_start: 2,
+            byte_end: 2,
+            inserted: " there".into(),
+        })));
         assert!(worker.try_submit(WorkerJob::BakeTile {
             key,
             markup: "= Title\nBody line".into(),
         }));
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut saw_delta = false;
-        let mut saw_tile = false;
-        while Instant::now() < deadline && !(saw_delta && saw_tile) {
+        let mut saw_delta_rev8 = false;
+        let mut saw_tile_status = false;
+        while Instant::now() < deadline && !(saw_delta_rev8 && saw_tile_status) {
             for ev in worker.drain_events() {
                 match ev {
-                    WorkerEvent::DeltaCommitted { card_id, rev } => {
+                    WorkerEvent::DeltaCommitted {
+                        card_id,
+                        rev,
+                        byte_len,
+                        content_hash,
+                    } => {
                         assert_eq!(card_id, "card-1");
-                        assert_eq!(rev, 7);
-                        saw_delta = true;
+                        if rev == 8 {
+                            assert_eq!(byte_len, "hi there".len());
+                            assert_eq!(content_hash, *blake3::hash(b"hi there").as_bytes());
+                            saw_delta_rev8 = true;
+                        }
                     }
-                    WorkerEvent::TileBaked(tile) => {
-                        assert_eq!(tile.key, key);
-                        saw_tile = true;
+                    WorkerEvent::TileUnavailable { key: k, reason } => {
+                        assert_eq!(k, key);
+                        assert!(!reason.is_empty());
+                        saw_tile_status = true;
                     }
                 }
             }
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(saw_delta && saw_tile);
+        assert!(saw_delta_rev8 && saw_tile_status);
         worker.shutdown();
     }
 }

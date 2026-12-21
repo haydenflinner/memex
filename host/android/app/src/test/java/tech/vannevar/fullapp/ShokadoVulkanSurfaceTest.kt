@@ -45,4 +45,16 @@ class ShokadoVulkanSurfaceTest {
             .array()
         assertFalse(SpirvHeaderCheck.isValidSpirv13(zeroBound))
     }
+
+    @Test
+    fun noOpBridgeFailsClosedOnSpirvUpload() {
+        val valid = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(SpirvHeaderCheck.MAGIC_LE)
+            .putInt(SpirvHeaderCheck.VERSION_1_3)
+            .putInt(0)
+            .putInt(16)
+            .putInt(0)
+            .array()
+        assertFalse(NoOpVulkanBridge.uploadSpirvModule("main", valid))
+    }
 }

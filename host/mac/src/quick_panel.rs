@@ -7,7 +7,7 @@
 //! exercised by unit tests without requiring AppKit.
 
 use crate::host_bridge::{WindowBounds, WindowHome};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io;
 
 // r[impl host.mac.quick-panel]
@@ -1049,14 +1049,68 @@ pub fn is_text_focus_role(role: &str) -> bool {
     matches!(role.trim(), "AXTextArea" | "AXTextField" | "textbox")
 }
 
-/// Structured status for `dictation.focus`.
-pub fn dictation_focus_status(role: &str) -> Value {
-    let trimmed = role.trim();
-    json!({
-        "ok": true,
-        "role": trimmed,
-        "is_text_target": is_text_focus_role(trimmed),
-    })
+/// Query the focused element's `AXRole` via macOS Accessibility (or classify an
+/// explicit caller-provided test override).
+pub fn dictation_focus_status(role_override: Option<&str>) -> Value {
+    if let Some(raw) = role_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return json!({
+            "ok": true,
+            "source": "override",
+            "role": raw,
+            "is_text_target": is_text_focus_role(raw),
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"tell application "System Events" to tell (first application process whose frontmost is true) to get value of attribute "AXRole" of (first UI element whose focused is true)"#;
+        match std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let role = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                json!({
+                    "ok": true,
+                    "source": "accessibility",
+                    "role": role,
+                    "is_text_target": is_text_focus_role(&role),
+                })
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let code = if is_permission_denied_stderr(&err) {
+                    "accessibility_denied"
+                } else {
+                    "focus_unavailable"
+                };
+                json!({
+                    "ok": false,
+                    "code": code,
+                    "role": "",
+                    "is_text_target": false,
+                    "error": err,
+                })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "code": "accessibility_unavailable",
+                "role": "",
+                "is_text_target": false,
+                "error": e.to_string(),
+            }),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        json!({
+            "ok": false,
+            "code": "accessibility_unavailable",
+            "role": "",
+            "is_text_target": false,
+            "error": "Accessibility focus query is only available on macOS",
+        })
+    }
 }
 
 /// Pasteboard UTI markers that indicate concealed, transient, or password
@@ -1211,21 +1265,55 @@ pub fn validate_screenshot_region(bounds: &WindowBounds) -> io::Result<WindowBou
     Ok(bounds.clone())
 }
 
-/// Validate an OCR request payload; native Vision binding executes on macOS.
+/// Decode a base64 image payload and invoke local macOS Vision / tesseract OCR
+/// (never returns a fake success when OCR did not execute).
 pub fn ocr_recognize(image_b64: &str) -> io::Result<Value> {
-    if image_b64.trim().is_empty() {
+    let trimmed = image_b64.trim();
+    if trimmed.is_empty() {
         return Ok(json!({
             "ok": false,
             "code": "empty_image",
             "text": "",
         }));
     }
-    Ok(json!({
-        "ok": true,
-        "code": "vision_pending",
-        "bytes_b64": image_b64.len(),
-        "text": "",
-    }))
+    #[cfg(target_os = "macos")]
+    {
+        use base64::Engine as _;
+        let payload = trimmed
+            .split_once(',')
+            .filter(|(head, _)| head.contains("base64"))
+            .map(|(_, data)| data)
+            .unwrap_or(trimmed);
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(payload) {
+            Ok(b) if !b.is_empty() => b,
+            _ => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "invalid_base64",
+                    "error": "ocr.recognize requires valid non-empty base64 image data",
+                    "text": "",
+                }));
+            }
+        };
+        let tmp_path = std::env::temp_dir().join(format!("memex-ocr-{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_path, &bytes)?;
+        let path_str = tmp_path.to_string_lossy().into_owned();
+        let res = surface_ocr_image(&json!({
+            "local_path": path_str,
+            "engine": "auto",
+        }));
+        let _ = std::fs::remove_file(&tmp_path);
+        Ok(res)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(json!({
+            "ok": false,
+            "code": "ocr_unavailable",
+            "error": "Native Vision OCR is only available on macOS",
+            "text": "",
+        }))
+    }
 }
 
 /// Report the frontmost application name and whether this process owns focus.
@@ -1265,28 +1353,79 @@ pub fn frontmost_app() -> (bool, String) {
     (true, "Memex".into())
 }
 
-/// Read active frontmost context URL descriptor (no invasive scripting by default).
+/// Read active frontmost app and browser tab URL via `surface_frontmost_context`.
 pub fn frontmost_url() -> Value {
-    let (is_self, app_name) = frontmost_app();
-    json!({
-        "ok": true,
-        "is_self": is_self,
-        "app": app_name,
-        "url": Value::Null,
-    })
+    surface_frontmost_context(&json!({ "include_url": true }))
 }
 
-/// Validate a notification payload for the thin OS notification edge.
+/// Send a macOS notification via `osascript` (or honestly report dry-run / failure).
 pub fn notify_send(title: &str, body: &str) -> io::Result<Value> {
+    notify_send_with_options(title, body, false)
+}
+
+/// Send a macOS notification with optional `dry_run` for deterministic tests.
+pub fn notify_send_with_options(title: &str, body: &str, dry_run: bool) -> io::Result<Value> {
     let title = title.trim();
     if title.is_empty() {
         return Err(io::Error::other("Notification title must not be empty"));
     }
-    Ok(json!({
-        "ok": true,
-        "title": title,
-        "body_chars": body.chars().count(),
-    }))
+    if dry_run {
+        return Ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "delivered": false,
+            "title": title,
+            "body_chars": body.chars().count(),
+        }));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                title,
+                body,
+            ])
+            .output()
+        {
+            Ok(out) if out.status.success() => Ok(json!({
+                "ok": true,
+                "delivered": true,
+                "title": title,
+                "body_chars": body.chars().count(),
+            })),
+            Ok(out) => Ok(json!({
+                "ok": false,
+                "code": "notify_failed",
+                "delivered": false,
+                "title": title,
+                "error": String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            })),
+            Err(e) => Ok(json!({
+                "ok": false,
+                "code": "notify_unavailable",
+                "delivered": false,
+                "title": title,
+                "error": e.to_string(),
+            })),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(json!({
+            "ok": false,
+            "code": "notify_unavailable",
+            "delivered": false,
+            "title": title,
+            "error": "macOS notifications are unavailable on this platform",
+        }))
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2419,8 +2558,14 @@ mod tests {
         assert!(is_text_focus_role("AXTextField"));
         assert!(is_text_focus_role("textbox"));
         assert!(!is_text_focus_role("AXWindow"));
-        assert_eq!(dictation_focus_status("AXTextArea")["is_text_target"], true);
-        assert_eq!(dictation_focus_status("AXButton")["is_text_target"], false);
+        assert_eq!(
+            dictation_focus_status(Some("AXTextArea"))["is_text_target"],
+            true
+        );
+        assert_eq!(
+            dictation_focus_status(Some("AXButton"))["is_text_target"],
+            false
+        );
     }
 
     #[test]
@@ -2446,28 +2591,27 @@ mod tests {
 
     #[test]
     fn os_edge_validators_reject_invalid_inputs() {
-        assert!(
-            validate_screenshot_region(&WindowBounds {
-                x: 10.0,
-                y: 20.0,
-                w: 0.0,
-                h: 100.0
-            })
-            .is_err()
-        );
-        assert!(
-            validate_screenshot_region(&WindowBounds {
-                x: 10.0,
-                y: 20.0,
-                w: 120.0,
-                h: 80.0
-            })
-            .is_ok()
-        );
+        assert!(validate_screenshot_region(&WindowBounds {
+            x: 10.0,
+            y: 20.0,
+            w: 0.0,
+            h: 100.0
+        })
+        .is_err());
+        assert!(validate_screenshot_region(&WindowBounds {
+            x: 10.0,
+            y: 20.0,
+            w: 120.0,
+            h: 80.0
+        })
+        .is_ok());
         assert_eq!(ocr_recognize("").unwrap()["ok"], false);
-        assert_eq!(ocr_recognize("aGVsbG8=").unwrap()["ok"], true);
+        assert_eq!(ocr_recognize("!!!not-base64!!!").unwrap()["ok"], false);
         assert!(notify_send("   ", "body").is_err());
-        assert_eq!(notify_send("Memex", "Saved").unwrap()["ok"], true);
+        let dry_notify = notify_send_with_options("Memex", "Saved", true).unwrap();
+        assert_eq!(dry_notify["ok"], true);
+        assert_eq!(dry_notify["dry_run"], true);
+        assert_eq!(dry_notify["delivered"], false);
     }
 
     // r[verify daily.mac-panel]

@@ -6,15 +6,16 @@
 
 use crate::agents_sock::AgentsSupervisor;
 use crate::quick_panel::{
-    CAP_CLIPBOARD, CAP_DAILY, CAP_FRONTMOST, CAP_OCR, CAP_SCREEN, PanelShapeConfig, PanelSlotKind,
-    PanelSlotSpec, QuickPanelState, ScreenFrame, check_surface_keycard, clamp_bounds_to_screen,
-    clipboard_read, clipboard_write, dictation_focus_status, format_daily_append_line,
-    frontmost_url, notify_send, ocr_recognize, scrub_secret_text, surface_clipboard_read_write,
-    surface_frontmost_context, surface_ocr_image, surface_screenshot_region,
-    surface_selection_text, validate_daily_date, validate_screenshot_region,
+    check_surface_keycard, clamp_bounds_to_screen, clipboard_read, clipboard_write,
+    dictation_focus_status, format_daily_append_line, frontmost_url, notify_send_with_options,
+    ocr_recognize, scrub_secret_text, surface_clipboard_read_write, surface_frontmost_context,
+    surface_ocr_image, surface_screenshot_region, surface_selection_text, validate_daily_date,
+    PanelShapeConfig, PanelSlotKind, PanelSlotSpec, QuickPanelState, ScreenFrame, CAP_CLIPBOARD,
+    CAP_DAILY, CAP_FRONTMOST, CAP_OCR, CAP_SCREEN,
 };
-use serde_json::{Value, json};
-use std::io;
+use serde_json::{json, Value};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 // r[impl host.window.cap-manifest]
@@ -361,30 +362,30 @@ pub fn mac_capabilities() -> Vec<CapDesc> {
         CapDesc {
             name: "notify.send",
             scope: "notify",
-            params_schema: r#"{"title":"str","body":"str"}"#,
+            params_schema: r#"{"title":"str","body":"str","dry_run":"bool?"}"#,
             description: "Send a macOS notification.",
-            available: true,
+            available: cfg!(target_os = "macos"),
         },
         CapDesc {
             name: "fs.project",
             scope: "fs",
             params_schema: r#"{"op":"str"}"#,
-            description: "Read and write files in the active project folder.",
-            available: true,
+            description: "Served on the dedicated memexProject channel (not memexHost cap.invoke).",
+            available: false,
         },
         CapDesc {
             name: "llm.status",
             scope: "llm",
             params_schema: "{}",
-            description: "Inspect native ANE/Metal/LAN LLM bridge status.",
-            available: true,
+            description: "Served on the dedicated memexLlm channel (not memexHost cap.invoke).",
+            available: false,
         },
         CapDesc {
             name: "llm.generate",
             scope: "llm",
             params_schema: r#"{"prompt":"str","tier":"str"}"#,
-            description: "Stream tokens from the native memexLlm bridge.",
-            available: true,
+            description: "Served on the dedicated memexLlm channel (not memexHost cap.invoke).",
+            available: false,
         },
         CapDesc {
             name: "agents.roster",
@@ -488,10 +489,62 @@ impl Default for HostState {
     }
 }
 
+fn default_host_storage_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("Library")
+                .join("Application Support")
+                .join("Memex");
+        }
+    }
+    std::env::temp_dir().join("memex-mac-host")
+}
+
+fn load_persisted_home(storage_dir: &Path) -> Option<WindowHome> {
+    let path = storage_dir.join("window-home.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    WindowHome::from_json(&val)
+}
+
+fn persist_window_home(
+    storage_dir: &Path,
+    target: Option<&str>,
+    home: &WindowHome,
+) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(storage_dir)?;
+    let filename = match target {
+        Some("win-mac-daily") => "window-home-daily.json",
+        _ => "window-home.json",
+    };
+    let path = storage_dir.join(filename);
+    let payload = serde_json::to_string_pretty(&home.to_json())
+        .map_err(|e| io::Error::other(format!("serialize WindowHome: {e}")))?;
+    std::fs::write(&path, payload)?;
+    Ok(path)
+}
+
+fn persist_daily_line(storage_dir: &Path, page: &str, formatted_line: &str) -> io::Result<PathBuf> {
+    let date_slug = page.strip_prefix("daily/").unwrap_or(page);
+    let daily_dir = storage_dir.join("daily");
+    std::fs::create_dir_all(&daily_dir)?;
+    let path = daily_dir.join(format!("{date_slug}.md"));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    writeln!(file, "{formatted_line}")?;
+    file.flush()?;
+    Ok(path)
+}
+
 /// Thread-safe coordinator for `memex.host.v1` requests on macOS.
 pub struct HostBridge {
     state: Mutex<HostState>,
     agents: Arc<AgentsSupervisor>,
+    storage_dir: PathBuf,
 }
 
 impl Default for HostBridge {
@@ -502,13 +555,33 @@ impl Default for HostBridge {
 
 impl HostBridge {
     pub fn new() -> Self {
-        Self::with_agents(Arc::new(AgentsSupervisor::default()))
+        Self::with_agents_and_storage(
+            Arc::new(AgentsSupervisor::default()),
+            default_host_storage_dir(),
+        )
+    }
+
+    pub fn with_storage_dir(storage_dir: PathBuf) -> Self {
+        Self::with_agents_and_storage(Arc::new(AgentsSupervisor::default()), storage_dir)
     }
 
     pub fn with_agents(agents: Arc<AgentsSupervisor>) -> Self {
+        Self::with_agents_and_storage(agents, default_host_storage_dir())
+    }
+
+    pub fn with_agents_and_storage(agents: Arc<AgentsSupervisor>, storage_dir: PathBuf) -> Self {
+        let mut state = HostState::default();
+        if let Some(saved_home) = load_persisted_home(&storage_dir) {
+            if let Some(ref b) = saved_home.bounds {
+                state.bounds = b.clone();
+            }
+            state.home = saved_home.clone();
+            state.quick.set_home(saved_home, None);
+        }
         Self {
-            state: Mutex::new(HostState::default()),
+            state: Mutex::new(state),
             agents,
+            storage_dir,
         }
     }
 
@@ -593,6 +666,17 @@ impl HostBridge {
                     next.clone()
                 };
                 if target == Some("win-mac-daily") {
+                    let persisted_path =
+                        match persist_window_home(&self.storage_dir, target, &applied) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                return Ok(json!({
+                                    "ok": false,
+                                    "code": "home_persist_failed",
+                                    "error": err.to_string(),
+                                }));
+                            }
+                        };
                     let daily = st
                         .quick
                         .set_daily_home(applied.clone(), screen.as_ref())
@@ -601,14 +685,32 @@ impl HostBridge {
                         "ok": true,
                         "window_id": daily.id,
                         "home": daily.home.to_json(),
+                        "persisted": true,
+                        "path": persisted_path.to_string_lossy(),
                     }));
                 }
+                let persisted_path = match persist_window_home(&self.storage_dir, target, &applied)
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "home_persist_failed",
+                            "error": err.to_string(),
+                        }));
+                    }
+                };
                 if let Some(ref clamped) = applied.bounds {
                     st.bounds = clamped.clone();
                 }
                 st.home = applied.clone();
                 st.quick.set_home(applied.clone(), screen.as_ref());
-                Ok(json!({ "ok": true, "home": applied.to_json() }))
+                Ok(json!({
+                    "ok": true,
+                    "home": applied.to_json(),
+                    "persisted": true,
+                    "path": persisted_path.to_string_lossy(),
+                }))
             }
             "window.bounds" => {
                 let mut st = self.state.lock().expect("host bridge lock");
@@ -993,24 +1095,18 @@ impl HostBridge {
                 let image_b64 = req.get("image_b64").and_then(Value::as_str).unwrap_or("");
                 ocr_recognize(image_b64)
             }
-            "screenshot.region" => {
-                let raw = req.get("bounds").unwrap_or(req);
-                let bounds = WindowBounds::from_json(raw)
-                    .ok_or_else(|| io::Error::other("Invalid screenshot bounds"))?;
-                let valid = validate_screenshot_region(&bounds)?;
-                Ok(json!({
-                    "ok": true,
-                    "code": "screencapture_pending",
-                    "bounds": valid.to_json(),
-                }))
-            }
+            "screenshot.region" => Ok(surface_screenshot_region(req)),
             "notify.send" => {
                 let title = req.get("title").and_then(Value::as_str).unwrap_or("");
                 let body = req.get("body").and_then(Value::as_str).unwrap_or("");
-                notify_send(title, body)
+                let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                notify_send_with_options(title, body, dry_run)
             }
             "dictation.focus" => {
-                let role = req.get("role").and_then(Value::as_str).unwrap_or("");
+                let role = req
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
                 Ok(dictation_focus_status(role))
             }
             "surface.screenshot_region" => {
@@ -1069,6 +1165,17 @@ impl HostBridge {
                 let as_todo = req.get("as_todo").and_then(Value::as_bool).unwrap_or(false);
                 let ts = req.get("timestamp").and_then(Value::as_str);
                 let formatted = format_daily_append_line(raw_line, as_todo, ts)?;
+                let persisted_path = match persist_daily_line(&self.storage_dir, &page, &formatted)
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "daily_write_failed",
+                            "error": err.to_string(),
+                        }));
+                    }
+                };
                 let mut st = self.state.lock().expect("host bridge lock");
                 st.daily_appends.push((page.clone(), formatted.clone()));
                 let count = st.daily_appends.iter().filter(|(p, _)| p == &page).count();
@@ -1078,6 +1185,8 @@ impl HostBridge {
                     "line": formatted,
                     "scrubbed": false,
                     "appended": true,
+                    "persisted": true,
+                    "path": persisted_path.to_string_lossy(),
                     "day_entry_count": count,
                 }))
             }
@@ -1118,6 +1227,10 @@ impl HostBridge {
                     | "panel.daily_pin"
                     | "panel.daily_hotkey"
                     | "panel.daily_open_full"
+                    | "panel.shaped_summon"
+                    | "panel.shaped_hide"
+                    | "panel.shaped_toggle"
+                    | "panel.shaped_config"
                     | "panel.slot_register"
                     | "panel.slot_list"
                     | "clipboard.read"
@@ -1194,8 +1307,8 @@ impl HostBridge {
                         }
                     }
                     _ => Ok(json!({
-                        "ok": true,
-                        "code": "dispatched",
+                        "ok": false,
+                        "code": "unsupported_capability",
                         "cap": cap,
                         "req_id": req_id,
                         "platform": "macos",
@@ -1301,7 +1414,8 @@ mod tests {
     // r[verify host.window.home-landing]
     #[test]
     fn set_home_persists_and_guides_quick_summon() {
-        let bridge = HostBridge::new();
+        let dir = std::env::temp_dir().join(format!("memex-mac-home-{}", uuid::Uuid::new_v4()));
+        let bridge = HostBridge::with_storage_dir(dir.clone());
         let save = bridge
             .handle(&json!({
                 "op": "window.set_home",
@@ -1316,18 +1430,24 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(save["ok"], true);
-        let summon = bridge
+        assert_eq!(save["persisted"], true);
+
+        // Fresh bridge reloads persisted WindowHome from disk.
+        let reloaded = HostBridge::with_storage_dir(dir.clone());
+        let summon = reloaded
             .handle(&json!({ "op": "panel.quick_summon" }))
             .unwrap();
         assert_eq!(summon["ok"], true);
         assert_eq!(summon["title"], "Memex");
         assert_eq!(summon["home"]["page"], "inbox");
         assert_eq!(summon["home"]["bounds"]["w"], 800.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn cap_invoke_gates_unknown_capability() {
-        let bridge = HostBridge::new();
+    fn cap_invoke_gates_unknown_and_unavailable_capabilities_and_has_no_wildcard() {
+        let dir = std::env::temp_dir().join(format!("memex-mac-caps-{}", uuid::Uuid::new_v4()));
+        let bridge = HostBridge::with_storage_dir(dir.clone());
         let bad = bridge
             .handle(&json!({
                 "op": "cap.invoke",
@@ -1339,16 +1459,61 @@ mod tests {
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["code"], "cap_unavailable");
 
-        let ok = bridge
-            .handle(&json!({
+        for gated in ["fs.project", "llm.status", "llm.generate"] {
+            let cap_desc = mac_capabilities()
+                .into_iter()
+                .find(|c| c.name == gated)
+                .expect("cap listed in manifest");
+            assert!(!cap_desc.available, "{gated} must be available: false");
+            let denied = bridge
+                .handle(&json!({
+                    "op": "cap.invoke",
+                    "cap": gated,
+                    "args_json": "{}",
+                    "req_id": "r-gated"
+                }))
+                .unwrap();
+            assert_eq!(denied["ok"], false);
+            assert_eq!(denied["code"], "cap_unavailable");
+        }
+
+        // Every advertised available: true capability must resolve to an explicit
+        // match arm rather than unsupported_capability (skip clipboard.write to
+        // avoid mutating the host pasteboard during tests).
+        for cap in mac_capabilities()
+            .into_iter()
+            .filter(|c| c.available && c.name != "clipboard.write")
+        {
+            let args = match cap.name {
+                "window.set_home" => {
+                    r#"{"home":{"page":"welcome","x":0,"y":0,"zoom":1,"mode":"canvas"}}"#
+                }
+                "panel.daily_hotkey" => r#"{"shortcut":"Option+Shift+J"}"#,
+                "panel.slot_register" => r#"{"window_id":"win-test","kind":"custom"}"#,
+                "screenshot.region" => r#"{"interactive":true,"dry_run":true}"#,
+                "notify.send" => r#"{"title":"Test","body":"Check","dry_run":true}"#,
+                "dictation.focus" => r#"{"role":"AXTextArea"}"#,
+                _ => "{}",
+            };
+            let res = bridge.handle(&json!({
                 "op": "cap.invoke",
-                "cap": "ocr.recognize",
-                "args_json": r#"{"image_b64":"aGVsbG8="}"#,
-                "req_id": "r2"
-            }))
-            .unwrap();
-        assert_eq!(ok["ok"], true);
-        assert_eq!(ok["req_id"], "r2");
+                "cap": cap.name,
+                "args_json": args,
+                "req_id": format!("r-{}", cap.name)
+            }));
+            if let Ok(val) = res {
+                assert_ne!(
+                    val["code"], "unsupported_capability",
+                    "available cap {} fell through to unsupported_capability",
+                    cap.name
+                );
+                assert_ne!(
+                    val["code"], "dispatched",
+                    "available cap {} returned fake dispatched wildcard",
+                    cap.name
+                );
+            }
+        }
 
         let empty_ocr = bridge
             .handle(&json!({
@@ -1360,6 +1525,7 @@ mod tests {
             .unwrap();
         assert_eq!(empty_ocr["ok"], false);
         assert_eq!(empty_ocr["code"], "empty_image");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // r[verify host.mac.quick-panel]
@@ -1411,26 +1577,32 @@ mod tests {
         let shot = bridge
             .handle(&json!({
                 "op": "screenshot.region",
+                "dry_run": true,
                 "bounds": { "x": 10.0, "y": 10.0, "w": 200.0, "h": 150.0 }
             }))
             .unwrap();
         assert_eq!(shot["ok"], true);
-        assert_eq!(shot["code"], "screencapture_pending");
+        assert_eq!(shot["dry_run"], true);
+        assert_eq!(shot["cloud_egress"], false);
 
         let notify = bridge
             .handle(&json!({
                 "op": "notify.send",
                 "title": "Memex",
-                "body": "Captured"
+                "body": "Captured",
+                "dry_run": true
             }))
             .unwrap();
         assert_eq!(notify["ok"], true);
+        assert_eq!(notify["dry_run"], true);
+        assert_eq!(notify["delivered"], false);
     }
 
     // r[verify daily.mac-panel]
     #[test]
     fn daily_note_bridge_ops_pin_hotkey_and_home_work() {
-        let bridge = HostBridge::new();
+        let dir = std::env::temp_dir().join(format!("memex-mac-daily-{}", uuid::Uuid::new_v4()));
+        let bridge = HostBridge::with_storage_dir(dir.clone());
         let home_res = bridge
             .handle(&json!({
                 "op": "window.set_home",
@@ -1505,6 +1677,7 @@ mod tests {
         assert_eq!(ok_open["window_id"], "win-mac-main");
         assert_eq!(ok_open["page"], "daily/2026-12-19");
         assert_eq!(ok_open["focused"], true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // r[verify host.window.origin-gate]
@@ -1538,7 +1711,8 @@ mod tests {
     // r[verify quick.cmd.keycard-gate]
     #[test]
     fn surface_hooks_enforce_keycards_validate_args_and_scrub_secrets() {
-        let bridge = HostBridge::new();
+        let dir = std::env::temp_dir().join(format!("memex-mac-surf-{}", uuid::Uuid::new_v4()));
+        let bridge = HostBridge::with_storage_dir(dir.clone());
 
         // Missing keycard fails closed on every surface hook.
         for op in [
@@ -1686,7 +1860,11 @@ mod tests {
         assert_eq!(ok_daily["ok"], true);
         assert_eq!(ok_daily["page"], "daily/2026-12-19");
         assert_eq!(ok_daily["line"], "- [ ] [14:30] OCR note");
+        assert_eq!(ok_daily["persisted"], true);
         assert_eq!(ok_daily["day_entry_count"], 1);
+        let saved_md = std::fs::read_to_string(dir.join("daily/2026-12-19.md")).unwrap();
+        assert!(saved_md.contains("- [ ] [14:30] OCR note"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // r[verify window.mgmt.native-edge]

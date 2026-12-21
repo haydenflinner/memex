@@ -64,44 +64,44 @@ final class HostBridge: @unchecked Sendable {
       [
         "name": "haptics",
         "scope": "haptics",
-        "params_schema": "{\"style\":\"str\"}",
-        "description": "Trigger UIImpactFeedbackGenerator pulse.",
+        "params_schema": "{\"style\":\"light|medium|heavy|soft|rigid\"}",
+        "description": "Trigger UIImpactFeedbackGenerator pulse with requested style.",
         "available": true,
       ],
       [
         "name": "notify",
         "scope": "notify",
         "params_schema": "{\"title\":\"str\",\"body\":\"str\"}",
-        "description": "Schedule a local UNUserNotification.",
-        "available": true,
+        "description": "Schedule a local UNUserNotification (not yet wired in HostBridge).",
+        "available": false,
       ],
       [
         "name": "camera.pick",
         "scope": "camera",
         "params_schema": "{}",
-        "description": "Open camera or photo library picker.",
-        "available": true,
+        "description": "Open camera or photo library picker (not yet wired in HostBridge).",
+        "available": false,
       ],
       [
         "name": "pencil.metrics",
         "scope": "pencil",
         "params_schema": "{}",
-        "description": "Read Apple Pencil tilt, hover, and pressure metrics.",
-        "available": true,
+        "description": "Served via dedicated PencilBridge channel (not memexHost cap.invoke).",
+        "available": false,
       ],
       [
         "name": "llm.ane",
         "scope": "llm",
         "params_schema": "{\"prompt\":\"str\"}",
-        "description": "Run Gemma 4 E2B on ANE via optional LiteRT.",
-        "available": true,
+        "description": "Served via dedicated memexLlm channel (not memexHost cap.invoke).",
+        "available": false,
       ],
       [
         "name": "llm.lan_peer",
         "scope": "llm",
         "params_schema": "{\"prompt\":\"str\"}",
-        "description": "Stream deep completions from configured LAN peer.",
-        "available": true,
+        "description": "Served via dedicated memexLlm channel (not memexHost cap.invoke).",
+        "available": false,
       ],
     ]
   }
@@ -177,34 +177,108 @@ final class HostBridge: @unchecked Sendable {
     case "cap.invoke":
       let cap = args["cap"] as? String ?? ""
       let reqId = args["req_id"] as? String ?? ""
-      let allowed = Self.capabilities().contains { ($0["name"] as? String) == cap }
+      let allowed = Self.capabilities().contains {
+        ($0["name"] as? String) == cap && ($0["available"] as? Bool) == true
+      }
       if !allowed {
         return ["ok": false, "code": "cap_unavailable", "cap": cap, "req_id": reqId]
       }
-      if cap == "clipboard" {
-        let clipOp = args["args_json"] as? String ?? ""
-        DispatchQueue.main.async {
-          if clipOp.contains("\"write\""),
-            let data = clipOp.data(using: .utf8),
-            let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let text = parsed["text"] as? String
-          {
+      let rawArgs = args["args_json"] as? String ?? "{}"
+      let params =
+        (try? JSONSerialization.jsonObject(with: Data(rawArgs.utf8)) as? [String: Any]) ?? [:]
+      switch cap {
+      case "window.state":
+        var state = try handle("window.state", params)
+        state["ok"] = true
+        state["cap"] = cap
+        state["req_id"] = reqId
+        return state
+      case "window.set_home":
+        var saved = try handle("window.set_home", params)
+        saved["cap"] = cap
+        saved["req_id"] = reqId
+        return saved
+      case "clipboard":
+        let clipOp = (params["op"] as? String ?? "read").lowercased()
+        if clipOp == "write" {
+          let text = params["text"] as? String ?? ""
+          DispatchQueue.main.sync {
             UIPasteboard.general.string = text
           }
+          return ["ok": true, "cap": cap, "req_id": reqId, "bytes": text.utf8.count]
+        } else {
+          let text: String = DispatchQueue.main.sync {
+            UIPasteboard.general.string ?? ""
+          }
+          return ["ok": true, "cap": cap, "req_id": reqId, "text": text]
         }
-      }
-      if cap == "haptics" {
+      case "share.sheet":
+        guard let urlStr = params["url"] as? String,
+          let shareUrl = URL(string: urlStr),
+          shareUrl.scheme == "https"
+        else {
+          return [
+            "ok": false,
+            "code": "invalid_url",
+            "error": "share.sheet requires an https URL.",
+            "cap": cap,
+            "req_id": reqId,
+          ]
+        }
+        let presented: Bool = DispatchQueue.main.sync {
+          guard
+            let scene = UIApplication.shared.connectedScenes
+              .compactMap({ $0 as? UIWindowScene })
+              .first(where: { $0.activationState == .foregroundActive }),
+            let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+          else {
+            return false
+          }
+          var top = root
+          while let next = top.presentedViewController { top = next }
+          let activity = UIActivityViewController(
+            activityItems: [shareUrl], applicationActivities: nil)
+          activity.popoverPresentationController?.sourceView = top.view
+          activity.popoverPresentationController?.sourceRect = CGRect(
+            x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+          top.present(activity, animated: true)
+          return true
+        }
+        if !presented {
+          return [
+            "ok": false,
+            "code": "no_presenter",
+            "error": "No active window presenter available for share sheet.",
+            "cap": cap,
+            "req_id": reqId,
+          ]
+        }
+        return ["ok": true, "cap": cap, "req_id": reqId]
+      case "haptics":
+        let styleName = (params["style"] as? String ?? "medium").lowercased()
+        let feedbackStyle: UIImpactFeedbackGenerator.FeedbackStyle
+        switch styleName {
+        case "light": feedbackStyle = .light
+        case "heavy": feedbackStyle = .heavy
+        case "soft": feedbackStyle = .soft
+        case "rigid": feedbackStyle = .rigid
+        default: feedbackStyle = .medium
+        }
         DispatchQueue.main.async {
-          UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+          let gen = UIImpactFeedbackGenerator(style: feedbackStyle)
+          gen.prepare()
+          gen.impactOccurred()
         }
+        return ["ok": true, "cap": cap, "req_id": reqId, "style": styleName]
+      default:
+        return [
+          "ok": false,
+          "code": "unsupported_capability",
+          "cap": cap,
+          "req_id": reqId,
+          "platform": "ipados",
+        ]
       }
-      return [
-        "ok": true,
-        "code": "dispatched",
-        "cap": cap,
-        "req_id": reqId,
-        "platform": "ipados",
-      ]
     default:
       throw HostBridgeError("Unknown memexHost op: \(op)")
     }

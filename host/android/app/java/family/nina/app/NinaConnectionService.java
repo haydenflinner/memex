@@ -48,12 +48,15 @@ public final class NinaConnectionService extends ConnectionService {
         c.setDialing();
         live = c;
         PhoneDesk.state(c, "dialing");
-        // A number the page's dial plan routes is claimed within this
-        // window (PhoneDesk.route): that leg waits for the far side to
-        // join (PhoneDesk.connected). An unclaimed number has no far end,
-        // so it activates on its own and the audio path stays provable.
+        // A number the page's dial plan routes is claimed within this window
+        // (PhoneDesk.route): that leg waits for the far side to join
+        // (PhoneDesk.connected). An unclaimed number has no far end — fail
+        // closed instead of auto-answering into an unread local recording.
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-            if (live == c && !c.routed && c.getState() == Connection.STATE_DIALING) c.onAnswer();
+            if (live == c && !c.routed && c.getState() == Connection.STATE_DIALING) {
+                PhoneDesk.state(c, "unrouted");
+                c.end(DisconnectCause.ERROR);
+            }
         }, 2500);
         return c;
     }

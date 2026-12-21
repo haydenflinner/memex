@@ -58,15 +58,15 @@ interface VulkanNativeBridge {
 }
 
 /**
- * Safe default bridge used before a native Vulkan `.so` library is attached.
+ * Fail-closed default bridge used when no native Vulkan `.so` library is attached.
+ * Never claims a swapchain is active or a SPIR-V shader was uploaded.
  */
 object NoOpVulkanBridge : VulkanNativeBridge {
-    override fun onSurfaceCreated(surface: Surface): Boolean = surface.isValid
+    override fun onSurfaceCreated(surface: Surface): Boolean = false
     override fun onSurfaceChanged(surface: Surface, width: Int, height: Int, format: Int) = Unit
     override fun onSurfaceRedrawNeeded(surface: Surface) = Unit
     override fun onSurfaceDestroyed() = Unit
-    override fun uploadSpirvModule(entryPoint: String, spirvBytes: ByteArray): Boolean =
-        entryPoint.isNotBlank() && SpirvHeaderCheck.isValidSpirv13(spirvBytes)
+    override fun uploadSpirvModule(entryPoint: String, spirvBytes: ByteArray): Boolean = false
 }
 
 /**

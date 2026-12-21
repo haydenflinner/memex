@@ -134,4 +134,41 @@ final class MemexTests: XCTestCase {
     }
     XCTFail("The project panel did not show the selected file.")
   }
+
+  // r[verify host.window.cap-manifest]
+  func testHostBridgeCapabilitiesAlignAndFailClosed() {
+    let caps = HostBridge.capabilities()
+    let byName = Dictionary(
+      uniqueKeysWithValues: caps.compactMap { entry -> (String, Bool)? in
+        guard let name = entry["name"] as? String, let avail = entry["available"] as? Bool else {
+          return nil
+        }
+        return (name, avail)
+      })
+    for wired in ["window.state", "window.set_home", "clipboard", "share.sheet", "haptics"] {
+      XCTAssertEqual(byName[wired], true, "expected \(wired) available")
+    }
+    for gated in ["notify", "camera.pick", "pencil.metrics", "llm.ane", "llm.lan_peer"] {
+      XCTAssertEqual(byName[gated], false, "expected \(gated) unavailable on cap.invoke")
+    }
+
+    let bridge = HostBridge()
+    let exp = expectation(description: "cap.invoke unavailable fails closed")
+    bridge.request(
+      #"{"op":"cap.invoke","cap":"notify","req_id":"r-ipad-1","args_json":"{}"}"#
+    ) { reply, err in
+      XCTAssertNil(err)
+      if let str = reply as? String,
+        let data = str.data(using: .utf8),
+        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      {
+        XCTAssertEqual(obj["ok"] as? Bool, false)
+        XCTAssertEqual(obj["code"] as? String, "cap_unavailable")
+      } else {
+        XCTFail("invalid JSON reply")
+      }
+      exp.fulfill()
+    }
+    wait(for: [exp], timeout: 2.0)
+  }
 }

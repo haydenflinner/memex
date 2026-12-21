@@ -215,20 +215,116 @@ fn main() {
 #[cfg(feature = "gpui")]
 mod gpui_shell {
     use gpui::{
-        div, px, rgb, size, App, AppContext, Bounds, Context, IntoElement, ParentElement, Render,
-        Styled, Window, WindowBounds, WindowOptions,
+        div, px, rgb, size, App, AppContext, Bounds, Context, FocusHandle, InteractiveElement,
+        IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Styled, Task, Window,
+        WindowBounds, WindowOptions,
     };
-    use memex_gpui::ext_client::{DaemonPoller, DaemonUpdate};
-    use memex_gpui::rendertree::render_tree_gpui;
+    use memex_gpui::doc_worker::{DocWorker, WorkerJob};
+    use memex_gpui::ext_client::{DaemonPoller, DaemonState, ExternalDaemonClient};
+    use memex_gpui::rendertree::{render_tree_gpui, RtEvent};
+    use memex_gpui::rope_card::{CardDelta, RopeCard, VimMode};
     use memex_gpui::shell::{ActiveView, FullAppState};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
 
     struct ShellWindow {
         state: FullAppState,
         poller: DaemonPoller,
+        daemon_client: ExternalDaemonClient,
+        doc_worker: DocWorker,
+        delta_rx: mpsc::Receiver<CardDelta>,
+        composer_focus: FocusHandle,
+        rope_focus: FocusHandle,
+        _poll_task: Task<()>,
+    }
+
+    fn keystroke_to_rope_key(ev: &KeyDownEvent) -> Option<String> {
+        let k = ev.keystroke.key.as_str();
+        match k {
+            "escape" => Some("Escape".to_owned()),
+            "backspace" => Some("Backspace".to_owned()),
+            "enter" => Some("Enter".to_owned()),
+            _ => ev
+                .keystroke
+                .key_char
+                .clone()
+                .filter(|s| s.chars().count() == 1)
+                .or_else(|| {
+                    if k.chars().count() == 1 {
+                        Some(k.to_owned())
+                    } else {
+                        None
+                    }
+                }),
+        }
     }
 
     impl ShellWindow {
-        fn render_header(&self) -> gpui::Div {
+        fn new(daemon_addr: String, token: Option<String>, cx: &mut Context<Self>) -> Self {
+            let poller = DaemonPoller::spawn(daemon_addr.clone(), token.clone());
+            let daemon_client = ExternalDaemonClient::new(daemon_addr, token);
+            let doc_worker = DocWorker::spawn(64);
+            let (delta_tx, delta_rx) = mpsc::sync_channel::<CardDelta>(64);
+
+            let mut state = FullAppState::new();
+            state.daemon_state = poller.state();
+            state.rope_card = RopeCard::new("card-main", "").with_delta_sender(delta_tx);
+
+            let composer_focus = cx.focus_handle();
+            let rope_focus = cx.focus_handle();
+
+            let weak = cx.weak_entity();
+            let mut async_app = cx.to_async();
+            let _poll_task = cx.foreground_executor().spawn(async move {
+                loop {
+                    async_app
+                        .background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let alive = weak
+                        .update(&mut async_app, |this: &mut ShellWindow, cx| {
+                            if this.pump_background_events() {
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            });
+
+            Self {
+                state,
+                poller,
+                daemon_client,
+                doc_worker,
+                delta_rx,
+                composer_focus,
+                rope_focus,
+                _poll_task,
+            }
+        }
+
+        fn pump_background_events(&mut self) -> bool {
+            let mut changed = false;
+            for update in self.poller.drain_updates() {
+                if self.state.apply_daemon_update(update) {
+                    changed = true;
+                }
+            }
+            while let Ok(delta) = self.delta_rx.try_recv() {
+                let _ = self.doc_worker.try_submit(WorkerJob::ApplyDelta(delta));
+            }
+            for ev in self.doc_worker.drain_events() {
+                if self.state.apply_worker_event(ev) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+
+        fn render_header(&self, cx: &mut Context<Self>) -> gpui::Div {
             let p = self.state.theme.palette();
             div()
                 .flex()
@@ -246,6 +342,14 @@ mod gpui_shell {
                         .rounded(px(999.0))
                         .px(px(10.0))
                         .py(px(4.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.view = this.state.view.prev();
+                                cx.notify();
+                            }),
+                        )
                         .child("<"),
                 )
                 .child(
@@ -253,6 +357,14 @@ mod gpui_shell {
                         .flex()
                         .flex_col()
                         .items_center()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.view = this.state.view.next();
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .text_color(rgb(p.fg))
@@ -274,53 +386,235 @@ mod gpui_shell {
                         .rounded(px(999.0))
                         .px(px(10.0))
                         .py(px(4.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.view = ActiveView::NeedsYou;
+                                cx.notify();
+                            }),
+                        )
                         .child(format!("{}", self.state.inbox_count)),
                 )
         }
 
-        fn render_chat(&self) -> gpui::Div {
+        fn render_chat(&self, cx: &mut Context<Self>) -> gpui::Div {
             let p = self.state.theme.palette();
+            let connected = self.state.daemon_state == DaemonState::Connected;
             let mut body = div().flex().flex_col().flex_1().gap(px(8.0)).p(px(14.0));
-            for row in &self.state.timeline {
+
+            if !connected {
                 body = body.child(
                     div()
+                        .bg(rgb(p.surface_raised))
+                        .border_1()
+                        .border_color(rgb(p.warn_fg))
+                        .rounded(px(10.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .text_color(rgb(p.warn_fg))
+                        .child(
+                            "DISCONNECTED — start local memex-agentsd or pass --daemon HOST:PORT.",
+                        ),
+                );
+            }
+            if let Some(ref notice) = self.state.status_notice {
+                body = body.child(
+                    div()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .rounded(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .text_color(rgb(p.fg_muted))
+                        .child(notice.clone()),
+                );
+            }
+            if self.state.timeline.is_empty() {
+                body = body.child(
+                    div()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .rounded(px(10.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .text_color(rgb(p.fg_muted))
+                        .child(if connected {
+                            "Connected. No messages yet."
+                        } else {
+                            "No live timeline events while disconnected."
+                        }),
+                );
+            } else {
+                for (idx, row) in self.state.timeline.iter().enumerate() {
+                    let mut card = div()
                         .flex()
-                        .flex_row()
-                        .justify_between()
+                        .flex_col()
+                        .gap(px(4.0))
                         .bg(rgb(p.surface))
                         .border_1()
                         .border_color(rgb(p.border))
                         .rounded(px(10.0))
                         .px(px(12.0))
                         .py(px(8.0))
-                        .child(div().text_color(rgb(p.fg)).child(row.summary.clone()))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.state.toggle_row(idx);
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
-                                .text_color(rgb(p.fg_muted))
-                                .child(row.timestamp.clone()),
-                        ),
-                );
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .child(div().text_color(rgb(p.fg)).child(row.summary.clone()))
+                                .child(
+                                    div()
+                                        .text_color(rgb(p.fg_muted))
+                                        .child(row.timestamp.clone()),
+                                ),
+                        );
+                    if !row.collapsed {
+                        if let Some(ref detail) = row.detail {
+                            card =
+                                card.child(div().text_color(rgb(p.fg_muted)).child(detail.clone()));
+                        }
+                    }
+                    body = body.child(card);
+                }
             }
+
+            let mut tasks_pill = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .bg(rgb(p.surface))
+                .border_1()
+                .border_color(rgb(p.border))
+                .rounded(px(12.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .text_color(rgb(p.fg))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.tasks_expanded = !this.state.tasks_expanded;
+                        cx.notify();
+                    }),
+                )
+                .child(format!(
+                    "Tasks {}/{}",
+                    self.state.tasks_done, self.state.tasks_total
+                ));
+            if self.state.tasks_expanded {
+                tasks_pill = tasks_pill.child(div().text_color(rgb(p.fg_muted)).child(
+                    if self.state.tasks_total == 0 {
+                        "No live tasks reported by daemon.".to_owned()
+                    } else {
+                        format!(
+                            "{} completed of {} active tasks",
+                            self.state.tasks_done, self.state.tasks_total
+                        )
+                    },
+                ));
+            }
+
+            let composer_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .track_focus(&self.composer_focus)
+                        .bg(rgb(p.surface_raised))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .rounded(px(16.0))
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.composer_focus, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            match ev.keystroke.key.as_str() {
+                                "enter" => {
+                                    let _ = this.state.submit_composer_to(&mut this.daemon_client);
+                                    cx.notify();
+                                }
+                                "backspace" => {
+                                    if this.state.pop_composer_char() {
+                                        cx.notify();
+                                    }
+                                }
+                                _ => {
+                                    if let Some(ch) = ev.keystroke.key_char.as_deref() {
+                                        if !ev.keystroke.modifiers.platform
+                                            && !ev.keystroke.modifiers.control
+                                        {
+                                            this.state.push_composer_text(ch);
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            }
+                        }))
+                        .text_color(rgb(if self.state.composer_text.is_empty() {
+                            p.fg_muted
+                        } else {
+                            p.fg
+                        }))
+                        .child(if self.state.composer_text.is_empty() {
+                            if connected {
+                                "Ask anything (click to type, Enter to send)".to_owned()
+                            } else {
+                                "Connect daemon to send messages".to_owned()
+                            }
+                        } else {
+                            self.state.composer_text.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .bg(rgb(if connected {
+                            p.accent
+                        } else {
+                            p.surface_raised
+                        }))
+                        .text_color(rgb(if connected { p.fg } else { p.fg_muted }))
+                        .rounded(px(12.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                let _ = this.state.submit_composer_to(&mut this.daemon_client);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Send"),
+                );
+
             body.child(
                 div()
                     .mt_auto()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .bg(rgb(p.surface))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .rounded(px(12.0))
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .text_color(rgb(p.fg))
-                            .child(format!(
-                                "Tasks {}/{}",
-                                self.state.tasks_done, self.state.tasks_total
-                            )),
-                    )
+                    .child(tasks_pill)
                     .child(
                         div()
                             .bg(rgb(p.surface))
@@ -330,29 +624,36 @@ mod gpui_shell {
                             .px(px(12.0))
                             .py(px(8.0))
                             .text_color(rgb(p.warn_fg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.view = ActiveView::WorkspaceSplit;
+                                    cx.notify();
+                                }),
+                            )
                             .child(format!("{} workers >", self.state.active_workers)),
                     )
-                    .child(
-                        div()
-                            .bg(rgb(p.surface_raised))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .rounded(px(16.0))
-                            .px(px(14.0))
-                            .py(px(12.0))
-                            .text_color(rgb(p.fg_muted))
-                            .child(if self.state.composer_text.is_empty() {
-                                "Ask anything".to_owned()
-                            } else {
-                                self.state.composer_text.clone()
-                            }),
-                    ),
+                    .child(composer_row),
             )
         }
 
-        fn render_needs_you(&self) -> gpui::Div {
+        fn render_needs_you(&self, cx: &mut Context<Self>) -> gpui::Div {
             let p = self.state.theme.palette();
             let mut body = div().flex().flex_col().flex_1().gap(px(12.0)).p(px(16.0));
+            if let Some(ref notice) = self.state.status_notice {
+                body = body.child(
+                    div()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .rounded(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .text_color(rgb(p.fg_muted))
+                        .child(notice.clone()),
+                );
+            }
             if let Some(dec) = self.state.active_decision() {
                 body = body
                     .child(
@@ -364,7 +665,19 @@ mod gpui_shell {
                     .child(
                         div()
                             .text_color(rgb(p.fg_muted))
-                            .child(dec.description.clone()),
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.toggle_description();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if self.state.description_expanded {
+                                dec.description.clone()
+                            } else {
+                                format!("{} (click to toggle)", dec.description)
+                            }),
                     )
                     .child(
                         div()
@@ -397,6 +710,32 @@ mod gpui_shell {
                                     ),
                             ),
                     );
+
+                if dec.steps.len() > 1 {
+                    let mut tabs = div().flex().flex_row().gap(px(6.0));
+                    for (idx, step) in dec.steps.iter().enumerate() {
+                        let active = idx == self.state.step_idx;
+                        tabs = tabs.child(
+                            div()
+                                .bg(rgb(if active { p.accent } else { p.surface }))
+                                .text_color(rgb(p.fg))
+                                .rounded(px(8.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.state.select_step(idx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(step.tab_label.clone()),
+                        );
+                    }
+                    body = body.child(tabs);
+                }
+
                 if let Some(step) = dec.steps.get(self.state.step_idx) {
                     let mut card = div()
                         .flex()
@@ -413,16 +752,25 @@ mod gpui_shell {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(step.question.clone()),
                         );
-                    for opt in &step.options {
+                    for (opt_idx, opt) in step.options.iter().enumerate() {
+                        let selected = step.selected_option == Some(opt_idx);
                         let mut row = div()
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
                             .bg(rgb(p.surface_raised))
                             .border_1()
-                            .border_color(rgb(p.border))
+                            .border_color(rgb(if selected { p.accent } else { p.border }))
                             .rounded(px(10.0))
                             .p(px(10.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.state.select_option(opt_idx);
+                                    cx.notify();
+                                }),
+                            )
                             .child(div().text_color(rgb(p.fg)).child(opt.label.clone()));
                         if opt.recommended {
                             row = row.child(
@@ -437,16 +785,63 @@ mod gpui_shell {
                         }
                         card = card.child(row);
                     }
+                    card = card.child(
+                        div()
+                            .bg(rgb(p.accent))
+                            .text_color(rgb(p.fg))
+                            .rounded(px(10.0))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let _ = this
+                                        .state
+                                        .submit_active_decision_to(&mut this.daemon_client);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Submit answer"),
+                    );
                     body = body.child(card);
                 }
+            } else {
+                body = body.child(
+                    div()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .rounded(px(12.0))
+                        .p(px(16.0))
+                        .text_color(rgb(p.fg_muted))
+                        .child(if self.state.daemon_state == DaemonState::Connected {
+                            "No decisions pending."
+                        } else {
+                            "DISCONNECTED — connect to local daemon to load pending decisions."
+                        }),
+                );
             }
+
             body.child(
                 div()
                     .mt_auto()
                     .flex()
                     .flex_row()
                     .justify_between()
-                    .child(div().text_color(rgb(p.fg_muted)).child("Not now"))
+                    .child(
+                        div()
+                            .text_color(rgb(p.fg_muted))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.view = ActiveView::AgentChat;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Not now"),
+                    )
                     .child(div().text_color(rgb(p.fg_muted)).child(format!(
                         "{}/{}",
                         self.state.step_idx + 1,
@@ -455,12 +850,68 @@ mod gpui_shell {
                             .map(|d| d.steps.len().max(1))
                             .unwrap_or(1)
                     )))
-                    .child(div().text_color(rgb(p.fg)).child("Skip")),
+                    .child(
+                        div()
+                            .text_color(rgb(p.fg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.skip_decision();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Skip"),
+                    ),
             )
         }
 
-        fn render_workspace(&self) -> gpui::Div {
+        fn render_workspace(&self, cx: &mut Context<Self>) -> gpui::Div {
             let p = self.state.theme.palette();
+            let entity = cx.entity().downgrade();
+            let on_rt_event: Arc<dyn Fn(RtEvent, &mut Window, &mut App)> =
+                Arc::new(move |ev: RtEvent, _window: &mut Window, app: &mut App| {
+                    let _ = entity.update(app, |this, cx| {
+                        this.state.handle_rt_event(ev.clone());
+                        cx.notify();
+                    });
+                });
+
+            let mode_label = match self.state.rope_card.mode {
+                VimMode::Normal => "NORMAL",
+                VimMode::Insert => "INSERT",
+                VimMode::VisualLine => "VISUAL",
+            };
+            let (line, col) = self.state.rope_card.line_col();
+            let rope_text = self.state.rope_card.text();
+
+            let mut tty_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .bg(rgb(p.bg))
+                .border_1()
+                .border_color(rgb(p.border))
+                .rounded(px(8.0))
+                .p(px(8.0))
+                .child(div().text_color(rgb(p.fg_muted)).child(format!(
+                    "PTY {}x{} | seq={}",
+                    self.state.tty_pane.cols,
+                    self.state.tty_pane.rows,
+                    self.state.tty_pane.last_seq
+                )));
+            if self.state.tty_pane.has_live_output() {
+                for row_text in self.state.tty_pane.render_lines() {
+                    if !row_text.is_empty() {
+                        tty_box = tty_box.child(div().text_color(rgb(p.fg)).child(row_text));
+                    }
+                }
+            } else {
+                tty_box = tty_box.child(div().text_color(rgb(p.fg_muted)).child(
+                    "PTY disconnected — attach a live tty session to stream terminal cells.",
+                ));
+            }
+
             div()
                 .flex()
                 .flex_row()
@@ -478,11 +929,50 @@ mod gpui_shell {
                         .border_color(rgb(p.border))
                         .rounded(px(12.0))
                         .p(px(12.0))
-                        .child(render_tree_gpui(&self.state.render_tree, p))
+                        .child(render_tree_gpui(&self.state.render_tree, p, on_rt_event))
                         .child(
                             div()
-                                .text_color(rgb(p.fg))
-                                .child(self.state.rope_card.text()),
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .track_focus(&self.rope_focus)
+                                .bg(rgb(p.bg))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .rounded(px(8.0))
+                                .p(px(10.0))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        window.focus(&this.rope_focus, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                    if let Some(key) = keystroke_to_rope_key(ev) {
+                                        if this.state.rope_card.handle_key(&key) {
+                                            let _ = this.pump_background_events();
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                                .child(div().text_color(rgb(p.fg_muted)).child(format!(
+                                    "RopeCard [{}] {}:{} (rev {}, committed {})",
+                                    mode_label,
+                                    line + 1,
+                                    col + 1,
+                                    self.state.rope_card.rev,
+                                    self.state.committed_rev
+                                )))
+                                .child(div().text_color(rgb(p.fg)).child(
+                                    if rope_text.is_empty() {
+                                        "Click to focus RopeCard (press 'i' to insert text)"
+                                            .to_owned()
+                                    } else {
+                                        rope_text
+                                    },
+                                )),
                         ),
                 )
                 .child(
@@ -502,27 +992,24 @@ mod gpui_shell {
                                 .child(self.state.shokado.backend.label()),
                         )
                         .child(div().text_color(rgb(p.fg_muted)).child(format!(
-                            "PTY {}x{} | readback={} B",
-                            self.state.tty_pane.cols,
-                            self.state.tty_pane.rows,
+                            "Shokado frames={} | scenes={} | readback={} B",
+                            self.state.shokado.frames_presented,
+                            self.state.shokado.scene_frames_ingested,
                             self.state.shokado.cpu_readback_bytes
-                        ))),
+                        )))
+                        .child(tty_box),
                 )
         }
     }
 
     impl Render for ShellWindow {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            for update in self.poller.drain_updates() {
-                if let DaemonUpdate::StateChanged(next) = update {
-                    self.state.daemon_state = next;
-                }
-            }
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let _ = self.pump_background_events();
             let p = self.state.theme.palette();
             let content = match self.state.view {
-                ActiveView::AgentChat => self.render_chat(),
-                ActiveView::NeedsYou => self.render_needs_you(),
-                ActiveView::WorkspaceSplit => self.render_workspace(),
+                ActiveView::AgentChat => self.render_chat(cx),
+                ActiveView::NeedsYou => self.render_needs_you(cx),
+                ActiveView::WorkspaceSplit => self.render_workspace(cx),
             };
             div()
                 .flex()
@@ -530,7 +1017,7 @@ mod gpui_shell {
                 .size_full()
                 .bg(rgb(p.bg))
                 .text_color(rgb(p.fg))
-                .child(self.render_header())
+                .child(self.render_header(cx))
                 .child(content)
         }
     }
@@ -538,15 +1025,14 @@ mod gpui_shell {
     pub fn run(daemon_addr: String, token: Option<String>) {
         gpui_platform::application().run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-            let poller = DaemonPoller::spawn(daemon_addr.clone(), token.clone());
-            let mut state = FullAppState::new();
-            state.daemon_state = poller.state();
+            let addr = daemon_addr.clone();
+            let tok = token.clone();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|_| ShellWindow { state, poller }),
+                |_, cx| cx.new(|cx| ShellWindow::new(addr, tok, cx)),
             )
             .expect("open memex-gpui window");
         });

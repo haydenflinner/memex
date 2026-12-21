@@ -32,13 +32,19 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,6 +77,8 @@ class FullAppActivity : ComponentActivity() {
     private val renderState = mutableStateOf<RenderSessionUiState>(RenderSessionUiState.Idle)
     private val voiceState = mutableStateOf(VoiceComposerState())
     private val connectionState = mutableStateOf(ConnectionStatus.DISCONNECTED)
+    private val adapterUrlState = mutableStateOf("")
+    private val adapterErrorState = mutableStateOf("")
     private val sessionController = RenderTreeSessionController(
         backend = NativeRenderTreeBackend,
         viewerId = "android-phone",
@@ -140,6 +148,10 @@ class FullAppActivity : ComponentActivity() {
                     RenderTreeShellHost(
                         state = renderState.value,
                         voice = voiceState.value,
+                        connectionStatus = connectionState.value,
+                        configuredUrl = adapterUrlState.value,
+                        adapterError = adapterErrorState.value,
+                        onConfigureAdapter = ::configureAdapterEndpoint,
                         onEvent = ::dispatchFaceEvent,
                         onHostEdgeAction = ::handleHostEdgeAction,
                         onLinkClick = ::handleLinkClick,
@@ -274,26 +286,66 @@ class FullAppActivity : ComponentActivity() {
         return null
     }
 
-    private fun attachDaemonAndBench(intent: Intent?, benchWebView: Boolean) {
-        val endpoint = intent?.getStringExtra("adapter_url")?.trim().orEmpty()
-        if (endpoint.isNotEmpty() && ExternalDaemonContract.isAllowedEndpointUrl(endpoint) && endpoint != activeEndpoint) {
+    private fun configureAdapterEndpoint(rawUrl: String, rawToken: String) {
+        val trimmedUrl = rawUrl.trim()
+        val prefs = getSharedPreferences("fullapp_daemon_prefs", MODE_PRIVATE)
+        val tokenStore = DaemonTokenStore(this)
+        if (trimmedUrl.isEmpty()) {
             daemonClient?.stopEventStream()
-            activeEndpoint = endpoint
-            val tokenStore = DaemonTokenStore(this)
-            val client = ExternalDaemonClient(
-                baseUrl = endpoint,
-                tokenProvider = { tokenStore.loadToken() },
-                onEvent = { syncDaemonConnectionToFace() },
-            )
-            daemonClient = client
-            activityScope.launch {
-                client.connectionStatus.collectLatest { status ->
-                    connectionState.value = status
-                    syncDaemonConnectionToFace()
-                }
-            }
-            client.startEventStream(activityScope)
+            daemonClient = null
+            activeEndpoint = ""
+            adapterUrlState.value = ""
+            adapterErrorState.value = ""
+            connectionState.value = ConnectionStatus.DISCONNECTED
+            prefs.edit().remove("adapter_url").apply()
+            tokenStore.clear()
             syncDaemonConnectionToFace()
+            return
+        }
+        if (!ExternalDaemonContract.isAllowedEndpointUrl(trimmedUrl)) {
+            adapterErrorState.value = "Adapter URL must use https:// or loopback/mesh http://."
+            return
+        }
+        adapterErrorState.value = ""
+        prefs.edit().putString("adapter_url", trimmedUrl).apply()
+        if (rawToken.isNotBlank()) {
+            tokenStore.saveToken(rawToken)
+        }
+        connectAdapterEndpoint(trimmedUrl)
+    }
+
+    private fun connectAdapterEndpoint(endpoint: String) {
+        if (endpoint == activeEndpoint && daemonClient != null) return
+        daemonClient?.stopEventStream()
+        activeEndpoint = endpoint
+        adapterUrlState.value = endpoint
+        val tokenStore = DaemonTokenStore(this)
+        val client = ExternalDaemonClient(
+            baseUrl = endpoint,
+            tokenProvider = { tokenStore.loadToken() },
+            onEvent = { syncDaemonConnectionToFace() },
+        )
+        daemonClient = client
+        activityScope.launch {
+            client.connectionStatus.collectLatest { status ->
+                connectionState.value = status
+                syncDaemonConnectionToFace()
+            }
+        }
+        client.startEventStream(activityScope)
+        syncDaemonConnectionToFace()
+    }
+
+    private fun attachDaemonAndBench(intent: Intent?, benchWebView: Boolean) {
+        val prefs = getSharedPreferences("fullapp_daemon_prefs", MODE_PRIVATE)
+        val intentEndpoint = intent?.getStringExtra("adapter_url")?.trim().orEmpty()
+        val savedEndpoint = prefs.getString("adapter_url", "")?.trim().orEmpty()
+        val endpoint = intentEndpoint.ifEmpty { savedEndpoint }
+        if (endpoint.isNotEmpty() && ExternalDaemonContract.isAllowedEndpointUrl(endpoint)) {
+            if (intentEndpoint.isNotEmpty()) {
+                prefs.edit().putString("adapter_url", intentEndpoint).apply()
+            }
+            connectAdapterEndpoint(endpoint)
         } else if (daemonClient != null && !benchWebView) {
             syncDaemonConnectionToFace()
         }
@@ -372,6 +424,10 @@ class FullAppActivity : ComponentActivity() {
 private fun RenderTreeShellHost(
     state: RenderSessionUiState,
     voice: VoiceComposerState,
+    connectionStatus: ConnectionStatus,
+    configuredUrl: String,
+    adapterError: String,
+    onConfigureAdapter: (url: String, token: String) -> Unit,
     onEvent: (RtUiEvent) -> Unit,
     onHostEdgeAction: (String) -> Boolean,
     onLinkClick: (String) -> Unit,
@@ -379,6 +435,10 @@ private fun RenderTreeShellHost(
     onCancelVoice: () -> Unit,
     onRetry: () -> Unit,
 ) {
+    var showAdapterConfig by remember { mutableStateOf(false) }
+    var draftUrl by remember(configuredUrl) { mutableStateOf(configuredUrl) }
+    var draftToken by remember { mutableStateOf("") }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -389,6 +449,110 @@ private fun RenderTreeShellHost(
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        if (connectionStatus != ConnectionStatus.CONNECTED) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(FullAppColors.SurfaceElevated)
+                    .border(FullAppSpacing.Hairline, FullAppColors.Border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (configuredUrl.isBlank()) {
+                            "DISCONNECTED · No adapter URL configured"
+                        } else {
+                            "${connectionStatus.badgeLabel} · $configuredUrl"
+                        },
+                        color = FullAppColors.NeedsYou,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = if (showAdapterConfig) "Close" else "Connect",
+                        color = FullAppColors.Accent,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable { showAdapterConfig = !showAdapterConfig },
+                    )
+                }
+                if (showAdapterConfig) {
+                    BasicTextField(
+                        value = draftUrl,
+                        onValueChange = { draftUrl = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = FullAppColors.TextPrimary, fontSize = 13.sp),
+                        cursorBrush = SolidColor(FullAppColors.Accent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(FullAppColors.Background)
+                            .border(FullAppSpacing.Hairline, FullAppColors.Border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        decorationBox = { inner ->
+                            if (draftUrl.isEmpty()) {
+                                Text(
+                                    text = "Adapter URL (e.g. https://... or http://127.0.0.1:8793)",
+                                    color = FullAppColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            inner()
+                        },
+                    )
+                    BasicTextField(
+                        value = draftToken,
+                        onValueChange = { draftToken = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = FullAppColors.TextPrimary, fontSize = 13.sp),
+                        cursorBrush = SolidColor(FullAppColors.Accent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(FullAppColors.Background)
+                            .border(FullAppSpacing.Hairline, FullAppColors.Border, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        decorationBox = { inner ->
+                            if (draftToken.isEmpty()) {
+                                Text(
+                                    text = "Bearer token (optional, stored in Android Keystore)",
+                                    color = FullAppColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            inner()
+                        },
+                    )
+                    if (adapterError.isNotBlank()) {
+                        Text(text = adapterError, color = FullAppColors.Offline, fontSize = 12.sp)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        Text(
+                            text = "Save & Connect",
+                            color = FullAppColors.Accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable {
+                                onConfigureAdapter(draftUrl, draftToken)
+                                draftToken = ""
+                                if (ExternalDaemonContract.isAllowedEndpointUrl(draftUrl)) {
+                                    showAdapterConfig = false
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
         when (state) {
             RenderSessionUiState.Idle -> {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {

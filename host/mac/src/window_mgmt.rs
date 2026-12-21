@@ -574,6 +574,7 @@ pub fn handle_apply_workspace(req: &Value, quick: &mut QuickPanelState) -> Value
                 "kind": "daily_note",
                 "window_id": updated.id,
                 "app": "Daily Note",
+                "page": updated.home.page,
                 "preset": preset.as_str(),
                 "display_id": display.id,
                 "pinned": updated.pinned,

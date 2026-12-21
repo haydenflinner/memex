@@ -28,26 +28,41 @@ class HostBridge(private val host: MainActivity) {
         fun isOriginAllowed(origin: String, isMainFrame: Boolean): Boolean =
             isMainFrame && origin == MainActivity.ORIGIN
 
+        val SUPPORTED_CAP_INVOKE_NAMES: Set<String> = setOf(
+            "window.state",
+            "window.set_home",
+            "clipboard",
+            "share.sheet",
+            "haptics",
+            "battery.standby",
+        )
+
         fun capabilities(): JSONArray {
             val arr = JSONArray()
-            arr.put(cap("window.state", "window", "{}", "Read current page, viewport, and focus state."))
-            arr.put(cap("window.set_home", "window", "{\"page\":\"str\",\"x\":\"f64\",\"y\":\"f64\",\"zoom\":\"f64\",\"mode\":\"str\"}", "Persist durable landing frame in SharedPreferences."))
-            arr.put(cap("clipboard", "clipboard", "{\"op\":\"read|write\",\"text\":\"str?\"}", "Read or write Android ClipboardManager."))
-            arr.put(cap("share.sheet", "share", "{\"url\":\"str\"}", "Open Android Intent.ACTION_SEND chooser."))
-            arr.put(cap("haptics", "haptics", "{\"style\":\"str\"}", "Trigger VibrationEffect haptic pulse."))
-            arr.put(cap("notify", "notify", "{\"title\":\"str\",\"body\":\"str\"}", "Post an Android notification."))
-            arr.put(cap("camera", "camera", "{}", "Capture a frame with Android camera."))
-            arr.put(cap("battery.standby", "power", "{}", "Read battery level and standby status."))
+            arr.put(cap("window.state", "window", "{}", "Read current page, viewport, and focus state.", available = true))
+            arr.put(cap("window.set_home", "window", "{\"page\":\"str\",\"x\":\"f64\",\"y\":\"f64\",\"zoom\":\"f64\",\"mode\":\"str\"}", "Persist durable landing frame in SharedPreferences.", available = true))
+            arr.put(cap("clipboard", "clipboard", "{\"op\":\"read|write\",\"text\":\"str?\"}", "Read or write Android ClipboardManager.", available = true))
+            arr.put(cap("share.sheet", "share", "{\"url\":\"str\"}", "Open Android Intent.ACTION_SEND chooser.", available = true))
+            arr.put(cap("haptics", "haptics", "{\"style\":\"str\"}", "Trigger VibrationEffect haptic pulse.", available = true))
+            arr.put(cap("notify", "notify", "{\"title\":\"str\",\"body\":\"str\"}", "Post an Android notification (not yet wired in HostBridge).", available = false))
+            arr.put(cap("camera", "camera", "{}", "Capture a frame with Android camera (not yet wired in HostBridge).", available = false))
+            arr.put(cap("battery.standby", "power", "{}", "Read battery level and standby status.", available = true))
             return arr
         }
 
-        private fun cap(name: String, scope: String, schema: String, description: String): JSONObject =
+        private fun cap(
+            name: String,
+            scope: String,
+            schema: String,
+            description: String,
+            available: Boolean,
+        ): JSONObject =
             JSONObject()
                 .put("name", name)
                 .put("scope", scope)
                 .put("params_schema", schema)
                 .put("description", description)
-                .put("available", true)
+                .put("available", available)
     }
 
     private fun readHome(): JSONObject {
@@ -85,10 +100,22 @@ class HostBridge(private val host: MainActivity) {
     private fun hasCapability(name: String): Boolean {
         val list = capabilities()
         for (i in 0 until list.length()) {
-            if (list.getJSONObject(i).optString("name") == name) return true
+            val entry = list.getJSONObject(i)
+            if (entry.optString("name") == name) {
+                return entry.optBoolean("available", false)
+            }
         }
         return false
     }
+
+    private fun windowStateJson(): JSONObject = JSONObject()
+        .put("protocol", PROTOCOL)
+        .put("host_kind", "android")
+        .put("window_id", "win-android")
+        .put("label", "Phone")
+        .put("visible", true)
+        .put("focused", true)
+        .put("home", readHome())
 
     fun handle(args: JSONObject): JSONObject {
         return when (val op = args.optString("op")) {
@@ -99,14 +126,7 @@ class HostBridge(private val host: MainActivity) {
                 .put("label", "Phone")
                 .put("caps", capabilities())
 
-            "window.state" -> JSONObject()
-                .put("protocol", PROTOCOL)
-                .put("host_kind", "android")
-                .put("window_id", "win-android")
-                .put("label", "Phone")
-                .put("visible", true)
-                .put("focused", true)
-                .put("home", readHome())
+            "window.state" -> windowStateJson()
 
             "window.get_home" -> JSONObject()
                 .put("ok", true)
@@ -136,21 +156,51 @@ class HostBridge(private val host: MainActivity) {
 
     private fun dispatchCap(cap: String, argsJson: String, reqId: String): JSONObject {
         val params = runCatching { JSONObject(argsJson) }.getOrElse { JSONObject() }
-        when (cap) {
+        return when (cap) {
+            "window.state" -> windowStateJson()
+                .put("ok", true)
+                .put("cap", cap)
+                .put("req_id", reqId)
+
+            "window.set_home" -> {
+                val payload = params.optJSONObject("home") ?: params
+                val saved = runCatching { saveHome(payload) }.getOrElse { err ->
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("code", "invalid_home")
+                        .put("error", err.message ?: "Invalid WindowHome payload.")
+                        .put("cap", cap)
+                        .put("req_id", reqId)
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("cap", cap)
+                    .put("req_id", reqId)
+                    .put("home", saved)
+            }
+
             "clipboard" -> {
                 val cm = host.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 if (params.optString("op") == "write") {
                     val text = params.optString("text", "")
                     cm?.setPrimaryClip(ClipData.newPlainText("memex", text))
-                    return JSONObject().put("ok", true).put("cap", cap).put("req_id", reqId)
+                    JSONObject().put("ok", true).put("cap", cap).put("req_id", reqId)
+                } else {
+                    val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(host)?.toString() ?: ""
+                    JSONObject().put("ok", true).put("cap", cap).put("req_id", reqId).put("text", text)
                 }
-                val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(host)?.toString() ?: ""
-                return JSONObject().put("ok", true).put("cap", cap).put("req_id", reqId).put("text", text)
             }
 
             "share.sheet" -> {
                 val url = params.optString("url")
-                require("https" == Uri.parse(url).scheme) { "Invalid link." }
+                if ("https" != Uri.parse(url).scheme) {
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("code", "invalid_url")
+                        .put("error", "share.sheet requires an https URL.")
+                        .put("cap", cap)
+                        .put("req_id", reqId)
+                }
                 host.runOnUiThread {
                     host.startActivity(
                         Intent.createChooser(
@@ -159,30 +209,40 @@ class HostBridge(private val host: MainActivity) {
                         ),
                     )
                 }
+                JSONObject().put("ok", true).put("cap", cap).put("req_id", reqId)
             }
 
             "haptics" -> {
                 val vm = host.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                vm?.defaultVibrator?.vibrate(
+                if (vm == null) {
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("code", "haptics_unavailable")
+                        .put("cap", cap)
+                        .put("req_id", reqId)
+                }
+                vm.defaultVibrator.vibrate(
                     VibrationEffect.createOneShot(25, VibrationEffect.DEFAULT_AMPLITUDE),
                 )
+                JSONObject().put("ok", true).put("cap", cap).put("req_id", reqId)
             }
 
             "battery.standby" -> {
                 val bm = host.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
                 val level = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-                return JSONObject()
+                JSONObject()
                     .put("ok", true)
                     .put("cap", cap)
                     .put("req_id", reqId)
                     .put("battery_pct", level)
             }
+
+            else -> JSONObject()
+                .put("ok", false)
+                .put("code", "unsupported_capability")
+                .put("cap", cap)
+                .put("req_id", reqId)
+                .put("platform", "android")
         }
-        return JSONObject()
-            .put("ok", true)
-            .put("code", "dispatched")
-            .put("cap", cap)
-            .put("req_id", reqId)
-            .put("platform", "android")
     }
 }

@@ -246,20 +246,6 @@ object FullAppIcons {
     }
 
     @Composable
-    fun MoreDots(
-        modifier: Modifier = Modifier.size(16.dp),
-        color: Color = FullAppColors.TextSecondary,
-    ) {
-        Canvas(modifier) {
-            val r = size.minDimension * 0.09f
-            val cy = size.height * 0.5f
-            drawCircle(color, r, Offset(size.width * 0.22f, cy))
-            drawCircle(color, r, Offset(size.width * 0.5f, cy))
-            drawCircle(color, r, Offset(size.width * 0.78f, cy))
-        }
-    }
-
-    @Composable
     fun QuestionCircle(
         modifier: Modifier = Modifier.size(20.dp),
         color: Color = FullAppColors.NeedsYou,

@@ -38,12 +38,18 @@ final class LlmBridge: @unchecked Sendable {
     }
   }
 
-  private var liteRtAvailable: Bool {
+  private var liteRtFrameworkLinked: Bool {
     #if canImport(LiteRT)
       return true
     #else
       return false
     #endif
+  }
+
+  /// LiteRT ANE streaming runtime bindings are not yet wired in this build;
+  /// report `false` honestly until inference calls can actually execute.
+  private var liteRtAvailable: Bool {
+    false
   }
 
   private func handleMemoryWarning() {
@@ -100,7 +106,13 @@ final class LlmBridge: @unchecked Sendable {
       return ["ok": true, "unloaded": true]
     case "delete":
       let modelId = args["modelId"] as? String ?? ""
-      return ["ok": true, "deleted": false, "modelId": modelId]
+      return [
+        "ok": false,
+        "code": "not_supported",
+        "deleted": false,
+        "modelId": modelId,
+        "error": "On-device model storage is not installed on iPadOS.",
+      ]
     case "setLanPeer":
       let raw = (args["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       if raw.isEmpty {
@@ -132,8 +144,8 @@ final class LlmBridge: @unchecked Sendable {
 
   private func statusPayload() -> [String: Any] {
     let litertError: Any =
-      liteRtAvailable
-      ? NSNull()
+      liteRtFrameworkLinked
+      ? "LiteRT framework is linked, but native C/Swift streaming inference bindings are not enabled in this build."
       : "Build with LiteRT framework linked to enable on-device Gemma 4 E2B ANE."
     let peerUrl: Any = lanPeerUrl ?? NSNull()
     let eviction: Any = lastEviction ?? NSNull()
@@ -144,7 +156,8 @@ final class LlmBridge: @unchecked Sendable {
       "llamaServer": NSNull(),
       "litert": [
         "available": liteRtAvailable,
-        "mode": liteRtAvailable ? "framework" : "missing",
+        "detected": liteRtFrameworkLinked,
+        "mode": liteRtFrameworkLinked ? "framework_unwired" : "missing",
         "accelerator": "ANE",
         "error": litertError,
       ] as [String: Any],
@@ -225,44 +238,55 @@ final class LlmBridge: @unchecked Sendable {
     let prompt = (args["prompt"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     if prompt.isEmpty { throw LlmError("empty prompt") }
     let tier = (args["tier"] as? String ?? "fast").lowercased()
+    let requestedModel = (args["modelId"] as? String ?? "").lowercased()
     let reqId = UUID().uuidString
     let started = Date()
 
-    if tier == "fast" && liteRtAvailable {
-      #if canImport(LiteRT)
-        emit([
-          "kind": "error",
-          "reqId": reqId,
-          "error": "LiteRT ANE streaming runtime invocation awaits pinned LiteRT.xcframework C/Swift bindings.",
-          "ms": Int(Date().timeIntervalSince(started) * 1000),
-        ])
-        return ["ok": true, "reqId": reqId]
-      #endif
+    if requestedModel == "gemma-4-e2b" {
+      let msg =
+        liteRtFrameworkLinked
+        ? "LiteRT ANE streaming runtime bindings are not enabled in this iPad build."
+        : "LiteRT framework is not linked in this iPad build."
+      return ["ok": false, "code": "backend_unavailable", "reqId": reqId, "error": msg]
     }
 
     guard let peer = lanPeerUrl, let url = URL(string: "\(peer)/v1/chat/completions") else {
-      emit([
-        "kind": "error",
-        "reqId": reqId,
-        "error": tier == "fast"
-          ? "LiteRT ANE is not linked on this iPad build and no LAN peer is configured."
-          : "Configure a LAN RTX peer URL to run Deep inference from iPadOS.",
-        "ms": Int(Date().timeIntervalSince(started) * 1000),
-      ])
-      return ["ok": true, "reqId": reqId]
+      let msg =
+        tier == "fast"
+        ? "LiteRT ANE is unavailable on this iPad build and no LAN peer is configured."
+        : "Configure a LAN RTX peer URL to run Deep inference from iPadOS."
+      return ["ok": false, "code": "backend_unavailable", "reqId": reqId, "error": msg]
     }
 
     var messages: [[String: Any]] = []
     if let sys = args["system"] as? String, !sys.isEmpty {
       messages.append(["role": "system", "content": sys])
     }
-    messages.append(["role": "user", "content": prompt])
-    let payload: [String: Any] = [
+    let images = (args["images"] as? [String] ?? []).filter { !$0.isEmpty }
+    if images.isEmpty {
+      messages.append(["role": "user", "content": prompt])
+    } else {
+      var parts: [[String: Any]] = [["type": "text", "text": prompt]]
+      for img in images {
+        parts.append(["type": "image_url", "image_url": ["url": img]])
+      }
+      messages.append(["role": "user", "content": parts])
+    }
+    var payload: [String: Any] = [
       "model": args["modelId"] as? String ?? "lan-peer",
       "messages": messages,
       "max_tokens": args["maxTokens"] as? Int ?? 512,
       "stream": true,
     ]
+    if let schema = args["jsonSchema"], !(schema is NSNull) {
+      payload["response_format"] = [
+        "type": "json_schema",
+        "json_schema": [
+          "name": "memex_schema",
+          "schema": schema,
+        ],
+      ]
+    }
     var req = URLRequest(url: url, timeoutInterval: 120)
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")

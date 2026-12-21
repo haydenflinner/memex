@@ -4,7 +4,7 @@
 //! (`MEMEX_LITERT_LIB`, Application Support, or Homebrew) or an optional runner
 //! binary (`MEMEX_LITERT_RUNNER`), so standard Cargo builds need zero LiteRT SDK.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub const LITERT_LIB_NAME: &str = "libLiteRtRuntimeCApi.dylib";
@@ -12,6 +12,8 @@ pub const LITERT_LIB_NAME: &str = "libLiteRtRuntimeCApi.dylib";
 pub const INSTALL_INSTRUCTIONS: &str = "Install prebuilt libLiteRtRuntimeCApi.dylib into \
 ~/Library/Application Support/Memex/lib/ (or /opt/homebrew/lib/), or set MEMEX_LITERT_LIB \
 to its absolute path. Standard Memex builds do not bundle LiteRT.";
+
+pub const RUNTIME_UNWIRED_ERROR: &str = "LiteRT ANE runtime artifact detected on disk, but native C-API streaming bindings are not enabled in this build.";
 
 /// Discovery result for the optional LiteRT ANE runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,28 +24,38 @@ pub enum LiteRtProbe {
 }
 
 impl LiteRtProbe {
-    pub fn available(&self) -> bool {
+    /// Whether a LiteRT runtime file or runner binary was discovered on disk.
+    pub fn detected(&self) -> bool {
         matches!(self, Self::LibraryFound(_) | Self::RunnerFound(_))
+    }
+
+    /// LiteRT ANE streaming invocation is not yet wired to native C-API bindings;
+    /// honestly report `false` so callers never advertise an uncallable backend.
+    pub fn available(&self) -> bool {
+        false
     }
 
     pub fn to_status_json(&self) -> Value {
         match self {
             Self::LibraryFound(path) => json!({
-                "available": true,
-                "mode": "dylib",
+                "available": false,
+                "detected": true,
+                "mode": "dylib_unwired",
                 "path": path.to_string_lossy(),
                 "accelerator": "ANE",
-                "error": Value::Null,
+                "error": RUNTIME_UNWIRED_ERROR,
             }),
             Self::RunnerFound(path) => json!({
-                "available": true,
-                "mode": "runner",
+                "available": false,
+                "detected": true,
+                "mode": "runner_unwired",
                 "path": path.to_string_lossy(),
                 "accelerator": "ANE",
-                "error": Value::Null,
+                "error": RUNTIME_UNWIRED_ERROR,
             }),
             Self::Unavailable { searched } => json!({
                 "available": false,
+                "detected": false,
                 "mode": "missing",
                 "path": Value::Null,
                 "accelerator": "ANE",
@@ -143,11 +155,9 @@ mod tests {
         let home = PathBuf::from("/Users/example");
         let list = candidate_lib_paths(Some("/custom/libLiteRtRuntimeCApi.dylib"), Some(&home));
         assert_eq!(list[0], PathBuf::from("/custom/libLiteRtRuntimeCApi.dylib"));
-        assert!(
-            list[1]
-                .to_string_lossy()
-                .contains("Application Support/Memex/lib")
-        );
+        assert!(list[1]
+            .to_string_lossy()
+            .contains("Application Support/Memex/lib"));
         assert!(list.iter().any(|p| p.starts_with("/opt/homebrew/lib")));
     }
 
@@ -162,12 +172,10 @@ mod tests {
         assert!(!probed.available());
         let json = probed.to_status_json();
         assert_eq!(json["available"], false);
-        assert!(
-            json["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("MEMEX_LITERT_LIB")
-        );
+        assert!(json["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("MEMEX_LITERT_LIB"));
     }
 
     #[test]
@@ -183,6 +191,11 @@ mod tests {
         std::fs::write(&lib_file, b"stub").unwrap();
         let probed = probe_paths(None, None, Some(&temp));
         assert_eq!(probed, LiteRtProbe::LibraryFound(lib_file));
+        assert!(probed.detected());
+        assert!(!probed.available());
+        let status = probed.to_status_json();
+        assert_eq!(status["available"], false);
+        assert_eq!(status["detected"], true);
         let _ = std::fs::remove_dir_all(&temp);
     }
 }

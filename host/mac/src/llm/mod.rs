@@ -18,12 +18,12 @@ pub mod memory_pressure;
 pub mod sidecar;
 
 use catalog::{
-    Backend, GEMMA_4_E2B_ID, LAN_PEER_ID, MUSE_GLIMMER_30B_Q4_ID, ModelTier, catalog_entries,
-    fallback_for_lan_peer, find_entry, select_for_tier,
+    catalog_entries, fallback_for_lan_peer, find_entry, select_for_tier, Backend, ModelTier,
+    GEMMA_4_E2B_ID, LAN_PEER_ID, MUSE_GLIMMER_30B_Q4_ID,
 };
 use memory_pressure::PressureLevel;
-use serde_json::{Value, json};
-use sidecar::{ChatRequest, DEFAULT_IDLE_UNLOAD, Endpoint, LlamaSidecar, SidecarState};
+use serde_json::{json, Value};
+use sidecar::{ChatRequest, Endpoint, LlamaSidecar, SidecarState, DEFAULT_IDLE_UNLOAD};
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -62,6 +62,13 @@ pub struct LlmManager {
     lan_peer: Arc<Mutex<Option<String>>>,
     active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     last_eviction: Arc<Mutex<Option<String>>>,
+    idle_stop: Arc<AtomicBool>,
+}
+
+impl Drop for LlmManager {
+    fn drop(&mut self) {
+        self.idle_stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Default for LlmManager {
@@ -75,9 +82,28 @@ impl Default for LlmManager {
 
 impl LlmManager {
     pub fn new(models_root: PathBuf) -> Self {
+        let sidecar = Arc::new(Mutex::new(LlamaSidecar::new()));
+        let idle_stop = Arc::new(AtomicBool::new(false));
+        let sc_bg = Arc::clone(&sidecar);
+        let stop_bg = Arc::clone(&idle_stop);
+        let _ = std::thread::Builder::new()
+            .name("memex-llm-idle-reaper".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    for _ in 0..30 {
+                        if stop_bg.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    if let Ok(mut guard) = sc_bg.lock() {
+                        let _ = guard.maybe_idle_unload(Instant::now(), DEFAULT_IDLE_UNLOAD);
+                    }
+                }
+            });
         Self {
             models_root,
-            sidecar: Arc::new(Mutex::new(LlamaSidecar::new())),
+            sidecar,
             lan_peer: Arc::new(Mutex::new(
                 std::env::var("MEMEX_LAN_PEER_URL")
                     .ok()
@@ -85,6 +111,7 @@ impl LlmManager {
             )),
             active: Arc::new(Mutex::new(HashMap::new())),
             last_eviction: Arc::new(Mutex::new(None)),
+            idle_stop,
         }
     }
 
@@ -221,6 +248,10 @@ impl LlmManager {
                     obj["healthy"] = json!(lan_ok);
                     obj["url"] = json!(self.lan_peer_url());
                 }
+                if entry.backend == Backend::LiteRtAne {
+                    obj["available"] = json!(false);
+                    obj["unavailableReason"] = json!(litert::RUNTIME_UNWIRED_ERROR);
+                }
                 obj
             })
             .collect();
@@ -311,6 +342,18 @@ impl LlmManager {
         }
         let tier = ModelTier::parse(req["tier"].as_str());
         let requested_model = req["modelId"].as_str().and_then(find_entry);
+        if requested_model.is_some_and(|m| m.backend == Backend::LiteRtAne)
+            || (requested_model.is_none()
+                && select_for_tier(tier, false).backend == Backend::LiteRtAne)
+        {
+            let probe = litert::probe();
+            let msg = if probe.detected() {
+                litert::RUNTIME_UNWIRED_ERROR
+            } else {
+                litert::INSTALL_INSTRUCTIONS
+            };
+            return Err(io::Error::new(io::ErrorKind::Unsupported, msg));
+        }
         let req_id = uuid::Uuid::new_v4().to_string();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut map) = self.active.lock() {
@@ -362,17 +405,12 @@ impl LlmManager {
             let outcome: io::Result<(String, String, Option<String>)> = match target.backend {
                 Backend::LiteRtAne => {
                     let probe = litert::probe();
-                    if !probe.available() {
-                        Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            litert::INSTALL_INSTRUCTIONS,
-                        ))
+                    let msg = if probe.detected() {
+                        litert::RUNTIME_UNWIRED_ERROR
                     } else {
-                        Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "LiteRT ANE streaming runtime invocation is wired in Phase 2 build verification",
-                        ))
-                    }
+                        litert::INSTALL_INSTRUCTIONS
+                    };
+                    Err(io::Error::new(io::ErrorKind::Unsupported, msg))
                 }
                 Backend::LanPeer => {
                     let mut ran_remote = false;
@@ -596,10 +634,9 @@ mod tests {
             .unwrap();
         assert_eq!(set["ok"], true);
         assert_eq!(set["healthy"], false);
-        assert!(
-            mgr.set_lan_peer_url(Some("https://unsupported.example"))
-                .is_err()
-        );
+        assert!(mgr
+            .set_lan_peer_url(Some("https://unsupported.example"))
+            .is_err());
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev_sink: EventSink = {
@@ -621,6 +658,20 @@ mod tests {
         assert_eq!(st_after["lastEviction"], "OS memory pressure (warn)");
 
         assert!(!mgr.cancel("nonexistent-req-id"));
+
+        // LiteRT ANE must report available: false and fail fast before returning ok: true.
+        assert_eq!(st["litert"]["available"], false);
+        let litert_err = mgr
+            .handle(
+                &json!({
+                    "op": "generate",
+                    "modelId": GEMMA_4_E2B_ID,
+                    "prompt": "hello"
+                }),
+                Arc::clone(&sink),
+            )
+            .expect_err("LiteRT ANE must fail closed synchronously");
+        assert_eq!(litert_err.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
