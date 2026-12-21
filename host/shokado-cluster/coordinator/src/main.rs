@@ -737,10 +737,14 @@ fn run_bench_case(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let mut worker_urls: Vec<String> = vec![
-        "http://127.0.0.1:7740".to_string(),
-        "http://<tailnet-ip>:7741".to_string(),
-    ];
+    // The second worker is a machine on the tailnet; its address comes from
+    // SHOKADO_REMOTE_WORKER (or --workers) so no address lives in the source.
+    let mut worker_urls: Vec<String> = vec!["http://127.0.0.1:7740".to_string()];
+    if let Ok(remote) = std::env::var("SHOKADO_REMOTE_WORKER") {
+        if !remote.trim().is_empty() {
+            worker_urls.push(remote.trim().to_string());
+        }
+    }
     let mut out_json: Option<String> = None;
     let mut metal_air_only = false;
 

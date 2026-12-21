@@ -44,7 +44,11 @@ const benchHits = hitsFlagIdx >= 0 ? Math.max(20, Number(argv[hitsFlagIdx + 1]) 
 const vpsIdx = argv.indexOf('--vps');
 const vpsHost = vpsIdx >= 0 ? argv[vpsIdx + 1] : (process.env.DISPENSER_VPS_HOST ?? 'big-vps');
 const vpsAddrIdx = argv.indexOf('--vps-ip');
-const vpsIp = vpsAddrIdx >= 0 ? argv[vpsAddrIdx + 1] : (process.env.DISPENSER_VPS_IP ?? '<tailnet-ip>');
+const vpsIp = vpsAddrIdx >= 0 ? argv[vpsAddrIdx + 1] : (process.env.DISPENSER_VPS_IP ?? '');
+if (crossMachine && !vpsIp) {
+    console.error('--cross-machine needs --vps-ip or DISPENSER_VPS_IP: the tailnet address of the VPS');
+    process.exit(2);
+}
 
 let failed = 0;
 let passed = 0;

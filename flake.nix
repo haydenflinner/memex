@@ -71,18 +71,12 @@
       };
     in
     {
-      # Big-vps: Hetzner auction box (<public-ip>, HEL1). Two identical
-      # TOSHIBA drives swap sd letters between boots — every disk reference
-      # is by-id or by-label. `persist` is mounted, never formatted.
-      nixosConfigurations.big-vps = nixpkgs.lib.nixosSystem {
-        system = "x86_64-linux";
-        modules = [
-          disko.nixosModules.disko
-          ./nix/hosts/big-vps/disko.nix
-          ./nix/hosts/big-vps/configuration.nix
-          ./nix/hosts/big-vps/hardware-configuration.nix
-        ];
-      };
+      # Machine configs live in nix/hosts/, which stays out of the public
+      # mirror. There this set is empty.
+      nixosConfigurations =
+        if builtins.pathExists ./nix/hosts/default.nix
+        then import ./nix/hosts { inherit nixpkgs disko; }
+        else { };
 
       devShells = forAllSystems (system:
         let
