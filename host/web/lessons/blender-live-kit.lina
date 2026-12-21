@@ -1,0 +1,757 @@
+/// host/web/lessons/blender-live-kit.lina — Pure-Lina protocol & schema kit
+/// for one-way Blender -> Memex live `.glb` model reload (`memex.blender.v1`).
+///
+/// License boundary: zero Blender / `bpy` linkage. Memex receives validated
+/// glTF 2.0 binary `.glb` payloads and metadata over a loopback HTTP receiver
+/// (`127.0.0.1`, `0600` bearer token) driven by the standalone companion add-on
+/// `tools/blender-addon/memex_live_bridge.py`.
+///
+/// Includes:
+///   - `ModelPushMeta` + JSON codec
+///   - Monotonic generation guard (`apply_push_guard`)
+///   - Strict loopback URL security guard (`is_loopback_url`)
+///   - Content-addressed glTF 2.0 `.glb` binary magic/version/chunk validator
+///   - Ink-over-render `ReviewPin` schema + JSON codec for Blender review notes
+///   - Exhaustive pure-Lina `check` / `law` self-tests
+
+use std::bytes;
+use std::bytes::Bytes;
+use std::crypto;
+use std::parse;
+use std::parse::Value;
+
+const BLENDER_PROTO: str = "memex.blender.v1";
+const GLB_MAGIC: int = 1179937895;          // 0x46546C67 ("glTF" LE)
+const GLB_VERSION: int = 2;
+const GLB_HEADER_BYTES: int = 12;
+const GLB_CHUNK_HEADER_BYTES: int = 8;
+const GLB_CHUNK_JSON: int = 1313821514;     // 0x4E4F534A ("JSON" LE)
+const GLB_CHUNK_BIN: int = 5130562;         // 0x004E4942 ("BIN\0" LE)
+const BLENDER_MAX_GLB_BYTES: int = 67108864; // 64 MiB default cap
+const BLENDER_MAX_NOTE_LEN: int = 2000;
+
+/// Metadata sent alongside each Blender -> Memex `.glb` push.
+struct ModelPushMeta {
+    card_id: str,
+    object_name: str,
+    generation: int,
+    byte_len: int,
+    sha256: str,
+    ts_ms: int,
+}
+
+/// Parsed glTF 2.0 binary `.glb` header and first chunk info.
+struct GlbHeader {
+    magic: int,
+    version: int,
+    total_len: int,
+    first_chunk_len: int,
+    first_chunk_type: int,
+    chunk_count: int,
+}
+
+/// Retained live model slot tracked by the loopback receiver and scene host.
+struct LiveModelSlot {
+    meta: ModelPushMeta,
+    header: GlbHeader,
+}
+
+/// Outcome of validating and applying a candidate push against the current slot.
+struct PushDecision {
+    accepted: bool,
+    status: int,
+    reason: str,
+    slot: LiveModelSlot?,
+}
+
+/// Ink-over-render review pin/note anchored to a frame timestamp and normalized
+/// viewport coordinates `(norm_x, norm_y) in [0.0, 1.0]`.
+struct ReviewPin {
+    id: str,
+    frame_ms: int,
+    norm_x: float,
+    norm_y: float,
+    author: str,
+    note: str,
+    resolved: bool,
+}
+
+// ---------------------------------------------------------------- JSON helpers
+
+fn bl_json_esc(s: str) -> str {
+    let hex = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+    let out = "\"";
+    for ch in s.chars() {
+        let code = ch.ord() ?? 0;
+        if ch == "\"" {
+            out = out + "\\\"";
+        } else if ch == "\\" {
+            out = out + "\\\\";
+        } else if code == 10 {
+            out = out + "\\n";
+        } else if code == 13 {
+            out = out + "\\r";
+        } else if code == 9 {
+            out = out + "\\t";
+        } else if code < 32 {
+            out = out + "\\u00" + (hex.get((code >> 4) & 15) ?? "0") + (hex.get(code & 15) ?? "0");
+        } else {
+            out = out + ch;
+        }
+    }
+    out + "\""
+}
+
+fn bl_json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+fn bl_is_hex_lower(ch: str) -> bool {
+    let o = ch.ord() ?? 0;
+    (o >= 48 && o <= 57) || (o >= 97 && o <= 102)
+}
+
+fn is_valid_sha256_hex(raw: str) -> bool {
+    let s = raw.trim().to_lower();
+    if s.len() != 64 { return false; }
+    for ch in s.chars() {
+        if !bl_is_hex_lower(ch) { return false; }
+    }
+    true
+}
+
+fn is_safe_id(raw: str) -> bool {
+    let s = raw.trim();
+    if s.len() == 0 || s.len() > 128 { return false; }
+    for ch in s.chars() {
+        let o = ch.ord() ?? 0;
+        let ok = (o >= 48 && o <= 57)
+            || (o >= 65 && o <= 90)
+            || (o >= 97 && o <= 122)
+            || ch == "-" || ch == "_" || ch == "." || ch == ":";
+        if !ok { return false; }
+    }
+    true
+}
+
+fn bl_has_control_or_space(s: str) -> bool {
+    for ch in s.chars() {
+        let o = ch.ord() ?? 0;
+        if o <= 32 || o == 127 { return true; }
+    }
+    false
+}
+
+fn bl_parse_port(raw: str) -> int? {
+    if raw.len() == 0 || raw.len() > 5 { return null; }
+    for ch in raw.chars() {
+        let o = ch.ord() ?? 0;
+        if o < 48 || o > 57 { return null; }
+    }
+    let p_opt = raw.to_int();
+    match p_opt {
+        null => null,
+        p? => if p >= 1 && p <= 65535 { p } else { null },
+    }
+}
+
+fn bl_find_char(s: str, target: str) -> int {
+    let i = 0;
+    for ch in s.chars() {
+        if ch == target { return i; }
+        i = i + 1;
+    }
+    -1
+}
+
+/// Strictly permits loopback `http://127.0.0.1[:port][/...]`,
+/// `http://localhost[:port][/...]`, and `http://[::1][:port][/...]`.
+/// Rejects userinfo (`@`), non-http schemes, wildcards (`0.0.0.0`), lookalike
+/// subdomains (`127.0.0.1.evil.com`), whitespace, and control characters.
+fn is_loopback_url(raw_url: str) -> bool {
+    let u = raw_url.trim();
+    if u.len() == 0 || bl_has_control_or_space(u) { return false; }
+    if !u.starts_with("http://") { return false; }
+    let rest = u.slice(7, u.len());
+    // Split authority from path/query/fragment.
+    let slash_idx = bl_find_char(rest, "/");
+    let q_idx = bl_find_char(rest, "?");
+    let h_idx = bl_find_char(rest, "#");
+    let end = rest.len();
+    if slash_idx >= 0 && slash_idx < end { end = slash_idx; }
+    if q_idx >= 0 && q_idx < end { end = q_idx; }
+    if h_idx >= 0 && h_idx < end { end = h_idx; }
+    let authority = rest.slice(0, end);
+    if authority.len() == 0 || authority.contains("@") || authority.contains("\\") {
+        return false;
+    }
+    if authority.starts_with("[") {
+        // IPv6 literal must be exactly [::1] with optional :port.
+        let close = bl_find_char(authority, "]");
+        if close < 0 { return false; }
+        let host = authority.slice(0, close + 1);
+        if host != "[::1]" { return false; }
+        let tail = authority.slice(close + 1, authority.len());
+        if tail.len() == 0 { return true; }
+        if !tail.starts_with(":") { return false; }
+        return bl_parse_port(tail.slice(1, tail.len())) != null;
+    }
+    let colon = bl_find_char(authority, ":");
+    let host = if colon >= 0 { authority.slice(0, colon) } else { authority };
+    let host_l = host.to_lower();
+    if host_l != "127.0.0.1" && host_l != "localhost" { return false; }
+    if colon >= 0 {
+        let port_str = authority.slice(colon + 1, authority.len());
+        return bl_parse_port(port_str) != null;
+    }
+    true
+}
+
+// ---------------------------------------------------------------- GLB binary validator
+
+/// Validates a glTF 2.0 binary `.glb` buffer header, length bounds, and every
+/// chunk descriptor (requiring the first chunk to be `JSON` when chunks exist,
+/// and any subsequent chunk to be `BIN\0` within bounds).
+fn validate_glb_bytes(data: Bytes, max_bytes: int) -> GlbHeader! {
+    let n = data.len();
+    if max_bytes < GLB_HEADER_BYTES {
+        raise "invalid max_bytes cap";
+    }
+    if n < GLB_HEADER_BYTES {
+        raise f"glb too short: {n} bytes (minimum {GLB_HEADER_BYTES})";
+    }
+    if n > max_bytes {
+        raise f"glb exceeds size cap: {n} > {max_bytes} bytes";
+    }
+    let magic = data.read_u32_le(0)?;
+    if magic != GLB_MAGIC {
+        raise f"invalid glb magic: {magic} (expected 0x46546C67)";
+    }
+    let version = data.read_u32_le(4)?;
+    if version != GLB_VERSION {
+        raise f"unsupported glb version: {version} (expected 2)";
+    }
+    let total_len = data.read_u32_le(8)?;
+    if total_len != n {
+        raise f"glb length mismatch: header={total_len}, actual={n}";
+    }
+    if n == GLB_HEADER_BYTES {
+        return GlbHeader {
+            magic,
+            version,
+            total_len,
+            first_chunk_len = 0,
+            first_chunk_type = 0,
+            chunk_count = 0,
+        };
+    }
+    let off = GLB_HEADER_BYTES;
+    let first_len = 0;
+    let first_type = 0;
+    let chunk_count = 0;
+    while off < n {
+        if off + GLB_CHUNK_HEADER_BYTES > n {
+            raise f"truncated glb chunk header at offset {off}";
+        }
+        let clen = data.read_u32_le(off)?;
+        let ctype = data.read_u32_le(off + 4)?;
+        if clen < 0 || off + GLB_CHUNK_HEADER_BYTES + clen > n {
+            raise f"glb chunk out of bounds at offset {off}: len={clen}, total={n}";
+        }
+        if chunk_count == 0 {
+            if ctype != GLB_CHUNK_JSON {
+                raise f"first glb chunk must be JSON (0x4E4F534A), got {ctype}";
+            }
+            first_len = clen;
+            first_type = ctype;
+        } else if chunk_count == 1 && ctype != GLB_CHUNK_BIN {
+            raise f"second glb chunk must be BIN (0x004E4942), got {ctype}";
+        }
+        off = off + GLB_CHUNK_HEADER_BYTES + clen;
+        chunk_count = chunk_count + 1;
+    }
+    GlbHeader {
+        magic,
+        version,
+        total_len,
+        first_chunk_len = first_len,
+        first_chunk_type = first_type,
+        chunk_count,
+    }
+}
+
+/// Builds a 4-byte-aligned glTF 2.0 `.glb` buffer from JSON text and optional
+/// BIN payload. Used by pure-Lina tests and the loopback receiver probe.
+fn build_minimal_glb_bytes(json_text: str, bin_bytes: Bytes) -> Bytes! {
+    let json_raw = bytes::from_utf8(json_text);
+    let json_pad = (4 - json_raw.len().wrap(4)).wrap(4);
+    let json_padded_len = json_raw.len() + json_pad;
+    let json_chunk_parts: [Bytes] = [json_raw];
+    for _i in 0..json_pad {
+        json_chunk_parts.push(bytes::from_list([32])!); // ASCII space padding per glTF 2.0
+    }
+    let json_padded = bytes::join(json_chunk_parts);
+
+    let bin_len = bin_bytes.len();
+    let has_bin = bin_len > 0;
+    let bin_pad = if has_bin { (4 - bin_len.wrap(4)).wrap(4) } else { 0 };
+    let bin_padded_len = bin_len + bin_pad;
+    let total_len = GLB_HEADER_BYTES
+        + GLB_CHUNK_HEADER_BYTES + json_padded_len
+        + (if has_bin { GLB_CHUNK_HEADER_BYTES + bin_padded_len } else { 0 });
+
+    let parts: [Bytes] = [
+        bytes::u32_le(GLB_MAGIC)?,
+        bytes::u32_le(GLB_VERSION)?,
+        bytes::u32_le(total_len)?,
+        bytes::u32_le(json_padded_len)?,
+        bytes::u32_le(GLB_CHUNK_JSON)?,
+        json_padded,
+    ];
+    if has_bin {
+        parts.push(bytes::u32_le(bin_padded_len)?);
+        parts.push(bytes::u32_le(GLB_CHUNK_BIN)?);
+        parts.push(bin_bytes);
+        if bin_pad > 0 {
+            parts.push(bytes::zeros(bin_pad));
+        }
+    }
+    bytes::join(parts)
+}
+
+/// Verifies `data`'s SHA-256 matches `expected_sha256` in constant time.
+fn verify_push_digest(data: Bytes, expected_sha256: str) -> bool {
+    let want = expected_sha256.trim().to_lower();
+    if !is_valid_sha256_hex(want) { return false; }
+    let got = crypto::sha256_bytes(data).to_lower();
+    crypto::constant_time_eq(got, want)
+}
+
+// ---------------------------------------------------------------- ModelPushMeta codec & guard
+
+fn model_push_meta_to_json(m: ModelPushMeta) -> str {
+    "{\"protocol\":" + bl_json_esc(BLENDER_PROTO)
+        + ",\"card_id\":" + bl_json_esc(m.card_id)
+        + ",\"object_name\":" + bl_json_esc(m.object_name)
+        + ",\"generation\":" + f"{m.generation}"
+        + ",\"byte_len\":" + f"{m.byte_len}"
+        + ",\"sha256\":" + bl_json_esc(m.sha256.to_lower())
+        + ",\"ts_ms\":" + f"{m.ts_ms}"
+        + "}"
+}
+
+fn model_push_meta_from_value(v: Value) -> ModelPushMeta! {
+    let proto = v.get("protocol").str_or(BLENDER_PROTO);
+    if proto != BLENDER_PROTO {
+        raise f"unsupported protocol '{proto}' (expected {BLENDER_PROTO})";
+    }
+    let card_id = v.get("card_id").str_or("").trim();
+    if !is_safe_id(card_id) {
+        raise "invalid or missing card_id";
+    }
+    let object_name = v.get("object_name").str_or("").trim();
+    if object_name == "" || object_name.len() > 128 {
+        raise "invalid or missing object_name";
+    }
+    let generation = v.get("generation").int_or(0);
+    if generation <= 0 {
+        raise "generation must be a positive integer";
+    }
+    let byte_len = v.get("byte_len").int_or(-1);
+    if byte_len < GLB_HEADER_BYTES {
+        raise "byte_len must be >= 12";
+    }
+    let sha256 = v.get("sha256").str_or("").trim().to_lower();
+    if !is_valid_sha256_hex(sha256) {
+        raise "sha256 must be 64 lowercase hex characters";
+    }
+    let ts_ms = v.get("ts_ms").int_or(0);
+    if ts_ms < 0 {
+        raise "ts_ms must be non-negative";
+    }
+    ModelPushMeta { card_id, object_name, generation, byte_len, sha256, ts_ms }
+}
+
+fn model_push_meta_from_json(raw: str) -> ModelPushMeta! {
+    let v = parse::from_json(raw)?;
+    model_push_meta_from_value(v)
+}
+
+/// Validates a candidate `.glb` push and enforces monotonic generation order.
+/// Stale pushes (`meta.generation <= current.meta.generation`) are ignored with
+/// HTTP status `409` while preserving `current` untouched.
+fn apply_push_guard(current: LiveModelSlot?, meta: ModelPushMeta, data: Bytes, max_bytes: int) -> PushDecision {
+    if !is_safe_id(meta.card_id) {
+        return PushDecision { accepted = false, status = 400, reason = "invalid_card_id", slot = current };
+    }
+    if meta.object_name.trim() == "" || meta.object_name.len() > 128 {
+        return PushDecision { accepted = false, status = 400, reason = "invalid_object_name", slot = current };
+    }
+    if meta.generation <= 0 {
+        return PushDecision { accepted = false, status = 400, reason = "invalid_generation", slot = current };
+    }
+    if data.len() > max_bytes {
+        return PushDecision { accepted = false, status = 413, reason = "payload_too_large", slot = current };
+    }
+    if meta.byte_len != data.len() {
+        return PushDecision { accepted = false, status = 400, reason = "byte_len_mismatch", slot = current };
+    }
+    if !verify_push_digest(data, meta.sha256) {
+        return PushDecision { accepted = false, status = 400, reason = "sha256_mismatch", slot = current };
+    }
+    let hdr_err = "";
+    let hdr = validate_glb_bytes(data, max_bytes) absolve |e| {
+        hdr_err = f"{e}";
+        GlbHeader { magic = 0, version = 0, total_len = 0, first_chunk_len = 0, first_chunk_type = 0, chunk_count = 0 }
+    };
+    if hdr_err != "" {
+        return PushDecision { accepted = false, status = 400, reason = f"invalid_glb: {hdr_err}", slot = current };
+    }
+    match current {
+        null => {},
+        cur? => {
+            if meta.card_id == cur.meta.card_id && meta.generation <= cur.meta.generation {
+                return PushDecision { accepted = false, status = 409, reason = "stale_generation", slot = current };
+            }
+            if meta.card_id != cur.meta.card_id && meta.generation <= cur.meta.generation {
+                return PushDecision { accepted = false, status = 409, reason = "stale_generation", slot = current };
+            }
+        }
+    }
+    let norm_meta = ModelPushMeta {
+        card_id = meta.card_id.trim(),
+        object_name = meta.object_name.trim(),
+        generation = meta.generation,
+        byte_len = meta.byte_len,
+        sha256 = meta.sha256.trim().to_lower(),
+        ts_ms = meta.ts_ms,
+    };
+    PushDecision {
+        accepted = true,
+        status = 200,
+        reason = "accepted",
+        slot = LiveModelSlot { meta = norm_meta, header = hdr },
+    }
+}
+
+// ---------------------------------------------------------------- ReviewPin codec
+
+fn validate_review_pin(pin: ReviewPin) -> ReviewPin! {
+    let id = pin.id.trim();
+    if !is_safe_id(id) {
+        raise "invalid review pin id";
+    }
+    if pin.frame_ms < 0 {
+        raise "review pin frame_ms must be >= 0";
+    }
+    if pin.norm_x < 0.0 || pin.norm_x > 1.0 {
+        raise "review pin norm_x must be within [0.0, 1.0]";
+    }
+    if pin.norm_y < 0.0 || pin.norm_y > 1.0 {
+        raise "review pin norm_y must be within [0.0, 1.0]";
+    }
+    let author = pin.author.trim();
+    if author == "" || author.len() > 80 {
+        raise "review pin author must be 1..80 chars";
+    }
+    let note = pin.note.trim();
+    if note == "" || note.len() > BLENDER_MAX_NOTE_LEN {
+        raise f"review pin note must be 1..{BLENDER_MAX_NOTE_LEN} chars";
+    }
+    ReviewPin {
+        id,
+        frame_ms = pin.frame_ms,
+        norm_x = pin.norm_x,
+        norm_y = pin.norm_y,
+        author,
+        note,
+        resolved = pin.resolved,
+    }
+}
+
+fn review_pin_to_json(pin: ReviewPin) -> str {
+    "{\"id\":" + bl_json_esc(pin.id)
+        + ",\"frame_ms\":" + f"{pin.frame_ms}"
+        + ",\"norm_x\":" + f"{pin.norm_x}"
+        + ",\"norm_y\":" + f"{pin.norm_y}"
+        + ",\"author\":" + bl_json_esc(pin.author)
+        + ",\"note\":" + bl_json_esc(pin.note)
+        + ",\"resolved\":" + bl_json_bool(pin.resolved)
+        + "}"
+}
+
+fn review_pin_from_value(v: Value) -> ReviewPin! {
+    let pin = ReviewPin {
+        id = v.get("id").str_or(""),
+        frame_ms = v.get("frame_ms").int_or(-1),
+        norm_x = v.get("norm_x").float_or(-1.0),
+        norm_y = v.get("norm_y").float_or(-1.0),
+        author = v.get("author").str_or(""),
+        note = v.get("note").str_or(""),
+        resolved = v.get("resolved").bool_or(false),
+    };
+    validate_review_pin(pin)
+}
+
+fn review_pin_from_json(raw: str) -> ReviewPin! {
+    let v = parse::from_json(raw)?;
+    review_pin_from_value(v)
+}
+
+fn review_pins_to_json(pins: [ReviewPin]) -> str {
+    let parts: [str] = [];
+    for p in pins {
+        parts.push(review_pin_to_json(p));
+    }
+    "[" + parts.join(",") + "]"
+}
+
+fn review_pins_from_json(raw: str) -> [ReviewPin]! {
+    let v = parse::from_json(raw)?;
+    let arr = v.as_array() ?? raise "review pins JSON must be an array";
+    let out: [ReviewPin] = [];
+    for item in arr {
+        out.push(review_pin_from_value(item)?);
+    }
+    out
+}
+
+fn upsert_review_pin(pins: [ReviewPin], pin: ReviewPin) -> [ReviewPin]! {
+    let clean = validate_review_pin(pin)?;
+    let out: [ReviewPin] = [];
+    let replaced = false;
+    for existing in pins {
+        if existing.id == clean.id {
+            out.push(clean);
+            replaced = true;
+        } else {
+            out.push(existing);
+        }
+    }
+    if !replaced {
+        out.push(clean);
+    }
+    out
+}
+
+fn resolve_review_pin(pins: [ReviewPin], target_id: str, resolved: bool) -> [ReviewPin] {
+    let out: [ReviewPin] = [];
+    for p in pins {
+        if p.id == target_id {
+            out.push(ReviewPin { resolved, ..p });
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn open_review_pin_count(pins: [ReviewPin]) -> int {
+    pins.filter(|p| !p.resolved).len()
+}
+
+// ---------------------------------------------------------------- Pure-Lina checks & laws
+
+// r[verify blender.live.protocol]
+check BLENDER_PROTO == "memex.blender.v1"
+check GLB_MAGIC == 1179937895
+check GLB_VERSION == 2
+
+// Loopback URL security guard
+// r[verify blender.live.glb-guard]
+check is_loopback_url("http://127.0.0.1:4799")
+check is_loopback_url("http://127.0.0.1:4799/v1/blender/push")
+check is_loopback_url("http://localhost:8080/v1/blender/health")
+check is_loopback_url("http://[::1]:4799/v1/blender/latest")
+check is_loopback_url("http://127.0.0.1")
+check !is_loopback_url("")
+check !is_loopback_url("https://127.0.0.1:4799")
+check !is_loopback_url("http://0.0.0.0:4799")
+check !is_loopback_url("http://127.0.0.2:4799")
+check !is_loopback_url("http://127.0.0.1.evil.com:4799")
+check !is_loopback_url("http://localhost.evil.com:4799")
+check !is_loopback_url("http://127.0.0.1@evil.com/v1/blender/push")
+check !is_loopback_url("http://127.0.0.1:0/v1/blender/push")
+check !is_loopback_url("http://127.0.0.1:99999/v1/blender/push")
+check !is_loopback_url("http://127.0.0.1:abc/v1/blender/push")
+check !is_loopback_url("http://[::2]:4799")
+check !is_loopback_url("http://[::1]:4799\\@evil.com")
+check !is_loopback_url("file:///etc/passwd")
+check !is_loopback_url("javascript:alert(1)")
+
+// Safe ID & SHA-256 hex validators
+check is_safe_id("hero-kart")
+check is_safe_id("model_v2.glb:01")
+check !is_safe_id("")
+check !is_safe_id("../etc/passwd")
+check !is_safe_id("hero kart")
+check is_valid_sha256_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+check !is_valid_sha256_hex("0123456789abcdef")
+check !is_valid_sha256_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+
+// GLB header construction and validation
+check {
+    let glb = build_minimal_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", bytes::zeros(12))!;
+    let hdr = validate_glb_bytes(glb, BLENDER_MAX_GLB_BYTES)!;
+    hdr.magic == GLB_MAGIC
+        && hdr.version == 2
+        && hdr.total_len == glb.len()
+        && hdr.first_chunk_type == GLB_CHUNK_JSON
+        && hdr.chunk_count == 2
+}
+
+// Reject truncated GLB
+check {
+    let short = bytes::from_list([103, 108, 84, 70, 2, 0, 0, 0])!;
+    let failed = false;
+    let _ = validate_glb_bytes(short, 1024) absolve |_| {
+        failed = true;
+        GlbHeader { magic = 0, version = 0, total_len = 0, first_chunk_len = 0, first_chunk_type = 0, chunk_count = 0 }
+    };
+    failed
+}
+
+// Reject bad magic
+check {
+    let bad = bytes::from_list([0, 0, 0, 0, 2, 0, 0, 0, 12, 0, 0, 0])!;
+    let err = "";
+    let _ = validate_glb_bytes(bad, 1024) absolve |e| {
+        err = f"{e}";
+        GlbHeader { magic = 0, version = 0, total_len = 0, first_chunk_len = 0, first_chunk_type = 0, chunk_count = 0 }
+    };
+    err.contains("magic")
+}
+
+// Reject GLB v1
+check {
+    let v1 = bytes::from_list([103, 108, 84, 70, 1, 0, 0, 0, 12, 0, 0, 0])!;
+    let err = "";
+    let _ = validate_glb_bytes(v1, 1024) absolve |e| {
+        err = f"{e}";
+        GlbHeader { magic = 0, version = 0, total_len = 0, first_chunk_len = 0, first_chunk_type = 0, chunk_count = 0 }
+    };
+    err.contains("version")
+}
+
+// Reject length mismatch (header says 999, actual is 12)
+check {
+    let bad_len = bytes::join([bytes::u32_le(GLB_MAGIC)!, bytes::u32_le(2)!, bytes::u32_le(999)!]);
+    let err = "";
+    let _ = validate_glb_bytes(bad_len, 2048) absolve |e| {
+        err = f"{e}";
+        GlbHeader { magic = 0, version = 0, total_len = 0, first_chunk_len = 0, first_chunk_type = 0, chunk_count = 0 }
+    };
+    err.contains("length mismatch")
+}
+
+// Reject first chunk that is BIN instead of JSON
+check {
+    let bad_chunk = bytes::join([
+        bytes::u32_le(GLB_MAGIC)!,
+        bytes::u32_le(2)!,
+        bytes::u32_le(24)!,
+        bytes::u32_le(4)!,
+        bytes::u32_le(GLB_CHUNK_BIN)!,
+        bytes::zeros(4),
+    ]);
+    let err = "";
+    let _ = validate_glb_bytes(bad_chunk, 1024) absolve |e| {
+        err = f"{e}";
+        GlbHeader { magic = 0, version = 0, total_len = 0, first_chunk_len = 0, first_chunk_type = 0, chunk_count = 0 }
+    };
+    err.contains("JSON")
+}
+
+// Reject oversize GLB
+check {
+    let glb = build_minimal_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", bytes::zeros(16))!;
+    let err = "";
+    let _ = validate_glb_bytes(glb, 20) absolve |e| {
+        err = f"{e}";
+        GlbHeader { magic = 0, version = 0, total_len = 0, first_chunk_len = 0, first_chunk_type = 0, chunk_count = 0 }
+    };
+    err.contains("cap")
+}
+
+// Monotonic generation guard + digest check + metadata round-trip
+check {
+    let g1_bytes = build_minimal_glb_bytes("{\"asset\":{\"version\":\"2.0\"},\"extras\":{\"v\":1}}", bytes::zeros(4))!;
+    let g1_sha = crypto::sha256_bytes(g1_bytes);
+    let m1 = ModelPushMeta {
+        card_id = "hero-kart",
+        object_name = "HeroKart",
+        generation = 1,
+        byte_len = g1_bytes.len(),
+        sha256 = g1_sha,
+        ts_ms = 1700000000001,
+    };
+    let rt = model_push_meta_from_json(model_push_meta_to_json(m1))!;
+    let d1 = apply_push_guard(null, rt, g1_bytes, BLENDER_MAX_GLB_BYTES);
+    let d_stale = apply_push_guard(d1.slot, rt, g1_bytes, BLENDER_MAX_GLB_BYTES);
+    let g2_bytes = build_minimal_glb_bytes("{\"asset\":{\"version\":\"2.0\"},\"extras\":{\"v\":2}}", bytes::zeros(8))!;
+    let g2_sha = crypto::sha256_bytes(g2_bytes);
+    let m2 = ModelPushMeta {
+        card_id = "hero-kart",
+        object_name = "HeroKart",
+        generation = 2,
+        byte_len = g2_bytes.len(),
+        sha256 = g2_sha,
+        ts_ms = 1700000000002,
+    };
+    let d2 = apply_push_guard(d1.slot, m2, g2_bytes, BLENDER_MAX_GLB_BYTES);
+    let bad_sha = ModelPushMeta { sha256 = "0".repeat(64), ..m2 };
+    let d_bad_sha = apply_push_guard(d2.slot, ModelPushMeta { generation = 3, ..bad_sha }, g2_bytes, BLENDER_MAX_GLB_BYTES);
+    d1.accepted && d1.status == 200
+        && !d_stale.accepted && d_stale.status == 409 && d_stale.reason == "stale_generation"
+        && d2.accepted && d2.status == 200 && d2.slot!.meta.generation == 2
+        && !d_bad_sha.accepted && d_bad_sha.reason == "sha256_mismatch"
+}
+
+// Reject older generation even with lower ts_ms/different payload
+check {
+    let glb = build_minimal_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", bytes::zeros(0))!;
+    let sha = crypto::sha256_bytes(glb);
+    let m5 = ModelPushMeta { card_id = "hero-kart", object_name = "HeroKart", generation = 5, byte_len = glb.len(), sha256 = sha, ts_ms = 100 };
+    let d5 = apply_push_guard(null, m5, glb, 4096);
+    let m4 = ModelPushMeta { generation = 4, ts_ms = 999999, ..m5 };
+    let d4 = apply_push_guard(d5.slot, m4, glb, 4096);
+    d5.accepted && !d4.accepted && d4.status == 409 && d4.slot!.meta.generation == 5
+}
+
+// Law: ReviewPin JSON codec round-trips cleanly and preserves fields
+// r[verify blender.live.review-pins]
+check {
+    let pin = ReviewPin {
+        id = "pin-001",
+        frame_ms = 4250,
+        norm_x = 0.25,
+        norm_y = 0.75,
+        author = "alice",
+        note = "Widen \"rear\" spoiler & check shadow\nline 2",
+        resolved = false,
+    };
+    let back = review_pin_from_json(review_pin_to_json(pin))!;
+    back == pin
+}
+
+// ReviewPin array codec, upsert, and resolve
+check {
+    let p1 = ReviewPin { id = "p1", frame_ms = 100, norm_x = 0.2, norm_y = 0.3, author = "maya", note = "Taper nose", resolved = false };
+    let p2 = ReviewPin { id = "p2", frame_ms = 250, norm_x = 0.8, norm_y = 0.6, author = "leo", note = "Raise wheel arch", resolved = false };
+    let list0 = upsert_review_pin([], p1)!;
+    let list1 = upsert_review_pin(list0, p2)!;
+    let list2 = resolve_review_pin(list1, "p1", true);
+    let decoded = review_pins_from_json(review_pins_to_json(list2))!;
+    decoded.len() == 2 && decoded[0].resolved && !decoded[1].resolved && open_review_pin_count(decoded) == 1
+}
+
+// Reject out-of-range ReviewPin coordinates
+check {
+    let bad_pin = ReviewPin { id = "p-bad", frame_ms = 0, norm_x = 1.25, norm_y = 0.5, author = "bob", note = "Out of bounds", resolved = false };
+    let failed = false;
+    let _ = validate_review_pin(bad_pin) absolve |_| {
+        failed = true;
+        bad_pin
+    };
+    failed
+}

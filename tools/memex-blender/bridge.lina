@@ -1,0 +1,632 @@
+/// tools/memex-blender/bridge.lina — Pure-Lina loopback-only Blender -> Memex
+/// live `.glb` model receiver daemon (`memex.blender.v1`).
+///
+/// Strictly binds to `127.0.0.1` with an owner-only (`0600`) bearer token file
+/// (default `~/.memex/blender-bridge.token`). Zero Blender/`bpy` linkage.
+///
+/// Endpoints:
+///   GET  /v1/blender/health     (unauthenticated status summary)
+///   POST /v1/blender/push       (bearer auth; application/json with `glb_b64`)
+///   GET  /v1/blender/latest     (bearer auth; latest metadata JSON)
+///   GET  /v1/blender/model.glb  (bearer auth; raw binary glTF 2.0 `.glb`)
+///   GET  /v1/blender/notes      (bearer auth; ink-over-render review notes)
+///   POST /v1/blender/notes      (bearer auth; add/update/resolve review pin)
+///
+/// Usage:
+///   tools/lina run tools/memex-blender/bridge.lina -- --probe
+///   tools/lina run tools/memex-blender/bridge.lina -- --serve --port 4799
+
+use "../../host/web/lessons/blender-live-kit";
+use std::bytes;
+use std::bytes::Bytes;
+use std::crypto;
+use std::fs;
+use std::http;
+use std::http::HttpRequest;
+use std::net;
+use std::parse;
+use std::process;
+use std::sys;
+
+const BLENDER_BIND_HOST: str = "127.0.0.1";
+const BLENDER_DEFAULT_PORT: int = 4799;
+
+struct BridgeConfig {
+    mode: str,
+    port: int,
+    token_file: str,
+    state_dir: str,
+    max_bytes: int,
+    allow_loopback_cors: bool,
+}
+
+struct BridgeState {
+    token: str,
+    token_file: str,
+    state_dir: str,
+    max_bytes: int,
+    port: int,
+    allow_loopback_cors: bool,
+    slot: LiveModelSlot?,
+    glb_bytes: Bytes?,
+    notes: [ReviewPin],
+}
+
+struct BridgeReply {
+    status: int,
+    body_text: str,
+    body_bytes: Bytes?,
+    content_type: str,
+    extra_headers: [str],
+}
+
+// ---------------------------------------------------------------- paths & 0600 token
+
+fn default_token_file() -> str {
+    let home = (sys::env("HOME") ?? "").trim();
+    if home != "" {
+        return home + "/.memex/blender-bridge.token";
+    }
+    ".memex/blender-bridge.token"
+}
+
+fn expand_home(raw: str) -> str {
+    if raw.starts_with("~/") {
+        let home = (sys::env("HOME") ?? "").trim();
+        if home != "" {
+            return home + raw.slice(1, raw.len());
+        }
+    }
+    raw
+}
+
+fn generate_bearer_token() -> str! {
+    let raw = fs::read_range("/dev/urandom", 0, 32) absolve |_| bytes::zeros(0);
+    if raw.len() == 32 {
+        return bytes::to_hex(raw);
+    }
+    let out = process::run("openssl", ["rand", "-hex", "32"], null, null)?.trim().to_lower();
+    if out.len() < 32 {
+        raise "could not generate 32-byte random bearer token";
+    }
+    out
+}
+
+fn ensure_parent_dir(path: str) {
+    let slash = -1;
+    let i = 0;
+    for ch in path.chars() {
+        if ch == "/" { slash = i; }
+        i = i + 1;
+    }
+    if slash > 0 {
+        let dir = path.slice(0, slash);
+        fs::make_dir(dir) absolve |_exists| {};
+    }
+}
+
+fn load_or_create_token(token_file: str) -> str! {
+    let path = expand_home(token_file);
+    if fs::exists(path) {
+        let existing = fs::read(path)?.trim();
+        if existing.len() >= 16 {
+            process::run("chmod", ["600", path], null, null) absolve |_| "";
+            return existing;
+        }
+    }
+    ensure_parent_dir(path);
+    let token = generate_bearer_token()?;
+    process::run("sh", ["-c", "umask 077 && : > \"$1\" && chmod 600 \"$1\"", "_", path], null, null) absolve |_| "";
+    fs::write(path, token + "\n")?;
+    process::run("chmod", ["600", path], null, null) absolve |_| "";
+    token
+}
+
+fn persist_latest(state: BridgeState, meta: ModelPushMeta, data: Bytes) {
+    if state.state_dir == "" { return; }
+    fs::make_dir(state.state_dir) absolve |_exists| {};
+    let bin_path = state.state_dir + "/latest.glb";
+    let meta_path = state.state_dir + "/latest.json";
+    fs::write_bytes(bin_path, data) absolve |e| {
+        sys::eprint(f"memex-blender: persist latest.glb failed: {e}");
+    };
+    fs::write(meta_path, model_push_meta_to_json(meta) + "\n") absolve |e| {
+        sys::eprint(f"memex-blender: persist latest.json failed: {e}");
+    };
+}
+
+fn persist_notes(state: BridgeState) {
+    if state.state_dir == "" { return; }
+    fs::make_dir(state.state_dir) absolve |_exists| {};
+    let notes_path = state.state_dir + "/notes.json";
+    fs::write(notes_path, review_pins_to_json(state.notes) + "\n") absolve |e| {
+        sys::eprint(f"memex-blender: persist notes.json failed: {e}");
+    };
+}
+
+// ---------------------------------------------------------------- security guards
+
+fn is_allowed_host_header(host: str) -> bool {
+    let h = host.trim().to_lower();
+    if h == "" { return true; }
+    if h.starts_with("127.0.0.1") {
+        return h == "127.0.0.1" || h.starts_with("127.0.0.1:");
+    }
+    if h.starts_with("localhost") {
+        return h == "localhost" || h.starts_with("localhost:");
+    }
+    if h.starts_with("[::1]") {
+        return h == "[::1]" || h.starts_with("[::1]:");
+    }
+    false
+}
+
+fn is_loopback_origin(origin: str) -> bool {
+    let o = origin.trim().to_lower();
+    o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost") || o.starts_with("http://[::1]")
+}
+
+fn extract_bearer_token(headers: {str}) -> str {
+    let x_tok = (headers.get("x-memex-blender-token") ?? "").trim();
+    if x_tok != "" { return x_tok; }
+    let auth = (headers.get("authorization") ?? "").trim();
+    if auth.to_lower().starts_with("bearer ") {
+        return auth.slice(7, auth.len()).trim();
+    }
+    ""
+}
+
+fn is_json_content_type(headers: {str}) -> bool {
+    let ct = (headers.get("content-type") ?? "").trim().to_lower();
+    ct == "application/json" || ct.starts_with("application/json;")
+}
+
+fn reply_json(status: int, text: str, extra: [str]) -> BridgeReply {
+    BridgeReply {
+        status,
+        body_text = text,
+        body_bytes = null,
+        content_type = "application/json",
+        extra_headers = extra,
+    }
+}
+
+fn health_json(state: BridgeState) -> str {
+    let gen = 0;
+    let card_id = "";
+    match state.slot {
+        null => {},
+        s? => {
+            gen = s.meta.generation;
+            card_id = s.meta.card_id;
+        }
+    }
+    "{\"ok\":true"
+        + ",\"protocol\":" + bl_json_esc(BLENDER_PROTO)
+        + ",\"bind\":" + bl_json_esc(BLENDER_BIND_HOST)
+        + ",\"port\":" + f"{state.port}"
+        + ",\"auth_required\":true"
+        + ",\"token_file\":" + bl_json_esc(state.token_file)
+        + ",\"max_glb_bytes\":" + f"{state.max_bytes}"
+        + ",\"generation\":" + f"{gen}"
+        + ",\"card_id\":" + bl_json_esc(card_id)
+        + ",\"notes_count\":" + f"{state.notes.len()}"
+        + ",\"cloud_egress\":false"
+        + "}"
+}
+
+// ---------------------------------------------------------------- route handler
+
+// r[impl blender.live.loopback-receiver]
+fn route_request(state: BridgeState, method: str, path: str, headers: {str}, body: str) -> BridgeReply {
+    let host = headers.get("host") ?? "";
+    if !is_allowed_host_header(host) {
+        return reply_json(403, "{\"ok\":false,\"reason\":\"forbidden_host\"}", []);
+    }
+    let origin = (headers.get("origin") ?? "").trim();
+    let cors_headers: [str] = [];
+    if origin != "" {
+        if !(state.allow_loopback_cors && is_loopback_origin(origin)) {
+            return reply_json(403, "{\"ok\":false,\"reason\":\"browser_origin_refused\"}", []);
+        }
+        cors_headers = [
+            f"Access-Control-Allow-Origin: {origin}",
+            "Vary: Origin",
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers: Authorization, Content-Type, X-Memex-Blender-Token",
+        ];
+    }
+    let sfs = (headers.get("sec-fetch-site") ?? "").trim().to_lower();
+    if sfs != "" && sfs != "none" && !(state.allow_loopback_cors && sfs == "same-site") {
+        return reply_json(403, "{\"ok\":false,\"reason\":\"browser_fetch_site_refused\"}", []);
+    }
+    if method == "OPTIONS" && cors_headers.len() > 0 {
+        return BridgeReply { status = 204, body_text = "", body_bytes = null, content_type = "text/plain", extra_headers = cors_headers };
+    }
+    if method == "GET" && (path == "/v1/blender/health" || path == "/") {
+        return reply_json(200, health_json(state), cors_headers);
+    }
+
+    // All non-health endpoints require the 0600 bearer token.
+    let provided = extract_bearer_token(headers);
+    if provided == "" || !crypto::constant_time_eq(provided, state.token) {
+        return reply_json(
+            401,
+            "{\"ok\":false,\"reason\":\"unauthorized\",\"token_file\":" + bl_json_esc(state.token_file) + "}",
+            cors_headers,
+        );
+    }
+
+    if method == "POST" && path == "/v1/blender/push" {
+        if !is_json_content_type(headers) {
+            return reply_json(415, "{\"ok\":false,\"reason\":\"expected_application_json_with_glb_b64\"}", cors_headers);
+        }
+        let parse_err = "";
+        let v = parse::from_json(body) absolve |e| {
+            parse_err = f"{e}";
+            parse::Value::Null
+        };
+        if parse_err != "" {
+            return reply_json(400, "{\"ok\":false,\"reason\":\"invalid_json\",\"error\":" + bl_json_esc(parse_err) + "}", cors_headers);
+        }
+        let meta_err = "";
+        let meta = model_push_meta_from_value(v) absolve |e| {
+            meta_err = f"{e}";
+            ModelPushMeta { card_id = "", object_name = "", generation = 0, byte_len = 0, sha256 = "", ts_ms = 0 }
+        };
+        if meta_err != "" {
+            return reply_json(400, "{\"ok\":false,\"reason\":\"invalid_meta\",\"error\":" + bl_json_esc(meta_err) + "}", cors_headers);
+        }
+        let glb_b64 = v.get("glb_b64").str_or("").trim();
+        if glb_b64 == "" {
+            return reply_json(400, "{\"ok\":false,\"reason\":\"missing_glb_b64\"}", cors_headers);
+        }
+        let b64_err = "";
+        let decoded = bytes::from_base64(glb_b64) absolve |e| {
+            b64_err = f"{e}";
+            bytes::zeros(0)
+        };
+        if b64_err != "" {
+            return reply_json(400, "{\"ok\":false,\"reason\":\"invalid_base64\",\"error\":" + bl_json_esc(b64_err) + "}", cors_headers);
+        }
+        let decision = apply_push_guard(state.slot, meta, decoded, state.max_bytes);
+        if !decision.accepted {
+            return reply_json(
+                decision.status,
+                "{\"ok\":false,\"accepted\":false,\"reason\":" + bl_json_esc(decision.reason) + "}",
+                cors_headers,
+            );
+        }
+        state.slot = decision.slot;
+        state.glb_bytes = decoded;
+        let accepted_meta = decision.slot!.meta;
+        persist_latest(state, accepted_meta, decoded);
+        return reply_json(
+            200,
+            "{\"ok\":true,\"accepted\":true,\"reason\":\"accepted\",\"glb_url\":\"/v1/blender/model.glb\",\"meta\":"
+                + model_push_meta_to_json(accepted_meta) + "}",
+            cors_headers,
+        );
+    }
+
+    if method == "GET" && path == "/v1/blender/latest" {
+        match state.slot {
+            null => {
+                return reply_json(200, "{\"ok\":true,\"has_model\":false,\"generation\":0}", cors_headers);
+            },
+            s? => {
+                return reply_json(
+                    200,
+                    "{\"ok\":true,\"has_model\":true,\"generation\":" + f"{s.meta.generation}"
+                        + ",\"glb_url\":\"/v1/blender/model.glb\""
+                        + ",\"meta\":" + model_push_meta_to_json(s.meta) + "}",
+                    cors_headers,
+                );
+            },
+        }
+    }
+
+    if method == "GET" && path == "/v1/blender/model.glb" {
+        match state.glb_bytes {
+            null => {
+                return reply_json(404, "{\"ok\":false,\"reason\":\"no_model_pushed\"}", cors_headers);
+            },
+            data? => {
+                let s = state.slot!;
+                let hdrs = cors_headers + [
+                    f"X-Memex-Blender-Generation: {s.meta.generation}",
+                    f"X-Memex-Blender-Sha256: {s.meta.sha256}",
+                    f"ETag: \"{s.meta.sha256}\"",
+                    "Cache-Control: no-store",
+                ];
+                return BridgeReply {
+                    status = 200,
+                    body_text = "",
+                    body_bytes = data,
+                    content_type = "model/gltf-binary",
+                    extra_headers = hdrs,
+                };
+            },
+        }
+    }
+
+    if method == "GET" && path == "/v1/blender/notes" {
+        return reply_json(
+            200,
+            "{\"ok\":true,\"notes\":" + review_pins_to_json(state.notes) + "}",
+            cors_headers,
+        );
+    }
+
+    if method == "POST" && path == "/v1/blender/notes" {
+        if !is_json_content_type(headers) {
+            return reply_json(415, "{\"ok\":false,\"reason\":\"expected_application_json\"}", cors_headers);
+        }
+        let parse_err = "";
+        let v = parse::from_json(body) absolve |e| {
+            parse_err = f"{e}";
+            parse::Value::Null
+        };
+        if parse_err != "" {
+            return reply_json(400, "{\"ok\":false,\"reason\":\"invalid_json\",\"error\":" + bl_json_esc(parse_err) + "}", cors_headers);
+        }
+        let action = v.get("action").str_or("").trim();
+        if action == "resolve" {
+            let tid = v.get("id").str_or("").trim();
+            if !is_safe_id(tid) {
+                return reply_json(400, "{\"ok\":false,\"reason\":\"invalid_note_id\"}", cors_headers);
+            }
+            let res_flag = v.get("resolved").bool_or(true);
+            state.notes = resolve_review_pin(state.notes, tid, res_flag);
+            persist_notes(state);
+            return reply_json(
+                200,
+                "{\"ok\":true,\"notes\":" + review_pins_to_json(state.notes) + "}",
+                cors_headers,
+            );
+        }
+        let pin_err = "";
+        let pin = review_pin_from_value(v) absolve |e| {
+            pin_err = f"{e}";
+            ReviewPin { id = "", frame_ms = 0, norm_x = 0.0, norm_y = 0.0, author = "", note = "", resolved = false }
+        };
+        if pin_err != "" {
+            return reply_json(400, "{\"ok\":false,\"reason\":\"invalid_note\",\"error\":" + bl_json_esc(pin_err) + "}", cors_headers);
+        }
+        let updated_err = "";
+        let updated = upsert_review_pin(state.notes, pin) absolve |e| {
+            updated_err = f"{e}";
+            state.notes
+        };
+        if updated_err != "" {
+            return reply_json(400, "{\"ok\":false,\"reason\":\"invalid_note\",\"error\":" + bl_json_esc(updated_err) + "}", cors_headers);
+        }
+        state.notes = updated;
+        persist_notes(state);
+        return reply_json(
+            200,
+            "{\"ok\":true,\"note\":" + review_pin_to_json(pin) + ",\"notes_count\":" + f"{state.notes.len()}" + "}",
+            cors_headers,
+        );
+    }
+
+    reply_json(404, "{\"ok\":false,\"reason\":\"not_found\"}", cors_headers)
+}
+
+fn dispatch_http(state: BridgeState, q: HttpRequest) @scans {
+    let rep = route_request(state, q.method, q.path, q.headers, q.body);
+    match rep.body_bytes {
+        null => http::reply(q, rep.status, rep.body_text, rep.content_type, rep.extra_headers) absolve |_| {},
+        bin? => http::reply(q, rep.status, bin, rep.content_type, rep.extra_headers) absolve |_| {},
+    }
+}
+
+// ---------------------------------------------------------------- argv parser
+
+fn parse_bridge_args(raw: [str]) -> BridgeConfig! {
+    let mode = "probe";
+    let port = BLENDER_DEFAULT_PORT;
+    let token_file = default_token_file();
+    let state_dir = "";
+    let max_bytes = BLENDER_MAX_GLB_BYTES;
+    let allow_loopback_cors = false;
+    let i = 0;
+    while i < raw.len() {
+        let a = raw[i];
+        if a == "--help" || a == "-h" {
+            mode = "help";
+            i = i + 1;
+        } else if a == "--probe" {
+            mode = "probe";
+            i = i + 1;
+        } else if a == "--serve" {
+            mode = "serve";
+            i = i + 1;
+        } else if a == "--allow-loopback-cors" {
+            allow_loopback_cors = true;
+            i = i + 1;
+        } else if a == "--port" {
+            if i + 1 >= raw.len() { raise "missing value for --port"; }
+            let p = raw[i + 1].to_int() ?? raise f"invalid --port: {raw[i + 1]}";
+            if p < 0 || p > 65535 { raise f"--port out of range: {p}"; }
+            port = p;
+            i = i + 2;
+        } else if a == "--token-file" {
+            if i + 1 >= raw.len() { raise "missing value for --token-file"; }
+            token_file = raw[i + 1];
+            i = i + 2;
+        } else if a == "--state-dir" {
+            if i + 1 >= raw.len() { raise "missing value for --state-dir"; }
+            state_dir = expand_home(raw[i + 1]);
+            i = i + 2;
+        } else if a == "--max-bytes" {
+            if i + 1 >= raw.len() { raise "missing value for --max-bytes"; }
+            let m = raw[i + 1].to_int() ?? raise f"invalid --max-bytes: {raw[i + 1]}";
+            if m < GLB_HEADER_BYTES { raise f"--max-bytes must be >= {GLB_HEADER_BYTES}"; }
+            max_bytes = m;
+            i = i + 2;
+        } else {
+            raise f"unknown flag: {a}";
+        }
+    }
+    BridgeConfig { mode, port, token_file, state_dir, max_bytes, allow_loopback_cors }
+}
+
+fn serve_loop(cfg: BridgeConfig) -> ()! {
+    let token = load_or_create_token(cfg.token_file)?;
+    let listener = http::listen(cfg.port, BLENDER_BIND_HOST)?;
+    let state = BridgeState {
+        token,
+        token_file = expand_home(cfg.token_file),
+        state_dir = cfg.state_dir,
+        max_bytes = cfg.max_bytes,
+        port = listener.port,
+        allow_loopback_cors = cfg.allow_loopback_cors,
+        slot = null,
+        glb_bytes = null,
+        notes = [],
+    };
+    print(f"memex-blender listening on {listener.url} (token_file={state.token_file}, max_glb_bytes={state.max_bytes})");
+    while true {
+        match http::accept(listener, 250) {
+            null => {},
+            q? => dispatch_http(state, q),
+        }
+    }
+}
+
+fn run_self_probe() -> bool! {
+    let port = net::free_port()?;
+    let listener = http::listen(port, BLENDER_BIND_HOST)?;
+    let reachable = net::tcp_reachable(BLENDER_BIND_HOST, port, 500);
+    if !listener.url.starts_with("http://127.0.0.1:") || !reachable {
+        return false;
+    }
+    let st = BridgeState {
+        token = "probe-secret-token-0123456789abcdef",
+        token_file = "~/.memex/blender-bridge.token",
+        state_dir = "",
+        max_bytes = BLENDER_MAX_GLB_BYTES,
+        port,
+        allow_loopback_cors = false,
+        slot = null,
+        glb_bytes = null,
+        notes = [],
+    };
+    let h_auth: {str} = {
+        "host": f"127.0.0.1:{port}",
+        "authorization": "Bearer " + st.token,
+        "content-type": "application/json",
+    };
+    let r_health = route_request(st, "GET", "/v1/blender/health", { "host": f"127.0.0.1:{port}" }, "");
+    let r_unauth = route_request(st, "GET", "/v1/blender/latest", { "host": f"127.0.0.1:{port}" }, "");
+    let glb = build_minimal_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", bytes::zeros(8))?;
+    let sha = crypto::sha256_bytes(glb);
+    let body = "{\"protocol\":\"memex.blender.v1\",\"card_id\":\"hero-kart\",\"object_name\":\"HeroKart\",\"generation\":1,\"byte_len\":"
+        + f"{glb.len()}" + ",\"sha256\":" + bl_json_esc(sha) + ",\"ts_ms\":1000,\"glb_b64\":" + bl_json_esc(bytes::to_base64(glb)) + "}";
+    let r_push = route_request(st, "POST", "/v1/blender/push", h_auth, body);
+    let r_stale = route_request(st, "POST", "/v1/blender/push", h_auth, body);
+    let r_glb = route_request(st, "GET", "/v1/blender/model.glb", h_auth, "");
+    let ok = r_health.status == 200
+        && r_unauth.status == 401
+        && r_push.status == 200
+        && r_stale.status == 409
+        && r_glb.status == 200
+        && r_glb.content_type == "model/gltf-binary";
+    print(
+        "{\"probe\":" + bl_json_esc(if ok { "ok" } else { "fail" })
+            + ",\"loopback_url\":" + bl_json_esc(listener.url)
+            + ",\"loopback_reachable\":true"
+            + ",\"health\":" + r_health.body_text
+            + "}"
+    );
+    ok
+}
+
+// ---------------------------------------------------------------- inline self-tests
+
+check parse_bridge_args(["--probe"])!.mode == "probe"
+check parse_bridge_args(["--serve", "--port", "4801", "--allow-loopback-cors"])!.port == 4801
+check is_allowed_host_header("127.0.0.1:4799")
+check is_allowed_host_header("localhost:4799")
+check is_allowed_host_header("[::1]:4799")
+check !is_allowed_host_header("evil.example:4799")
+check !is_allowed_host_header("127.0.0.1.evil.example")
+
+// r[verify blender.live.loopback-receiver]
+check {
+    let st = BridgeState {
+        token = "test-bearer-token-0123456789abcdef",
+        token_file = "/tmp/test.token",
+        state_dir = "",
+        max_bytes = 65536,
+        port = 4799,
+        allow_loopback_cors = false,
+        slot = null,
+        glb_bytes = null,
+        notes = [],
+    };
+    let no_auth: {str} = { "host": "127.0.0.1:4799" };
+    let bad_origin: {str} = { "host": "127.0.0.1:4799", "origin": "https://evil.example" };
+    let auth_json: {str} = {
+        "host": "127.0.0.1:4799",
+        "authorization": "Bearer " + st.token,
+        "content-type": "application/json",
+    };
+    let auth_bin: {str} = {
+        "host": "127.0.0.1:4799",
+        "authorization": "Bearer " + st.token,
+        "content-type": "model/gltf-binary",
+    };
+    let r_health = route_request(st, "GET", "/v1/blender/health", no_auth, "");
+    let r_401 = route_request(st, "GET", "/v1/blender/latest", no_auth, "");
+    let r_403 = route_request(st, "GET", "/v1/blender/health", bad_origin, "");
+    let r_415 = route_request(st, "POST", "/v1/blender/push", auth_bin, "");
+    let glb = build_minimal_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", bytes::zeros(4))!;
+    let sha = crypto::sha256_bytes(glb);
+    let push_body = "{\"protocol\":\"memex.blender.v1\",\"card_id\":\"hero-kart\",\"object_name\":\"HeroKart\",\"generation\":1,\"byte_len\":"
+        + f"{glb.len()}" + ",\"sha256\":" + bl_json_esc(sha) + ",\"ts_ms\":1700000000000,\"glb_b64\":" + bl_json_esc(bytes::to_base64(glb)) + "}";
+    let r_push = route_request(st, "POST", "/v1/blender/push", auth_json, push_body);
+    let r_stale = route_request(st, "POST", "/v1/blender/push", auth_json, push_body);
+    let r_latest = route_request(st, "GET", "/v1/blender/latest", auth_json, "");
+    let r_glb = route_request(st, "GET", "/v1/blender/model.glb", auth_json, "");
+    let note_body = "{\"id\":\"pin-1\",\"frame_ms\":1200,\"norm_x\":0.4,\"norm_y\":0.6,\"author\":\"maya\",\"note\":\"Bevel roof\",\"resolved\":false}";
+    let r_note_add = route_request(st, "POST", "/v1/blender/notes", auth_json, note_body);
+    let r_note_resolve = route_request(st, "POST", "/v1/blender/notes", auth_json, "{\"action\":\"resolve\",\"id\":\"pin-1\",\"resolved\":true}");
+    let r_notes = route_request(st, "GET", "/v1/blender/notes", auth_json, "");
+    r_health.status == 200
+        && r_401.status == 401
+        && r_403.status == 403
+        && r_415.status == 415
+        && r_push.status == 200
+        && r_stale.status == 409
+        && r_latest.status == 200 && r_latest.body_text.contains("\"generation\":1")
+        && r_glb.status == 200 && r_glb.content_type == "model/gltf-binary"
+        && r_note_add.status == 200
+        && r_note_resolve.status == 200
+        && r_notes.status == 200 && r_notes.body_text.contains("\"resolved\":true")
+}
+
+fn main() {
+    let cfg = parse_bridge_args(sys::args()) absolve |e| {
+        sys::eprint(f"memex-blender: {e}");
+        sys::exit(2);
+    };
+    if cfg.mode == "help" {
+        print("usage: tools/lina run tools/memex-blender/bridge.lina -- [--probe | --serve] [--port N] [--token-file PATH] [--state-dir DIR] [--max-bytes N] [--allow-loopback-cors]");
+        sys::exit(0);
+    }
+    if cfg.mode == "probe" {
+        let ok = run_self_probe() absolve |e| {
+            sys::eprint(f"memex-blender probe failed: {e}");
+            sys::exit(1);
+        };
+        sys::exit(if ok { 0 } else { 1 });
+    }
+    serve_loop(cfg) absolve |e| {
+        sys::eprint(f"memex-blender serve failed: {e}");
+        sys::exit(1);
+    };
+}
+
+main();
