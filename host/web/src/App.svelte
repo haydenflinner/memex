@@ -5,7 +5,7 @@
     import UiIcon from './UiIcon.svelte';
     import { APP_NAME } from './brand.ts';
     import { tick, untrack } from 'svelte';
-    import { bootDl, bootItems, warmDl, warm } from './bootload.svelte';
+    import { bootDl, bootItems, warmDl, warm, bootWait } from './bootload.svelte';
     import { gameLoad, loadStageView, fmtLoadMs, cancelGameLoad, dismissGameLoad } from './app/loadprogress.svelte';
     import CompileFailure from './CompileFailure.svelte';
     import { isNegative, isPositiveNumber } from './meaning';
@@ -91,7 +91,7 @@
     import { ownDeskHref, homeThumbGate } from './app/callbase.gen';
     import { chatLogs, chatSendHere, chatNameOf } from './app/people.svelte';
     import { helpOff, fbToggle } from './app/feedback';
-    import { libraryTakeOver, connectToggle } from './app/connect';
+    import { connectToggle } from './app/connect';
     import { libraryKeyOf } from './app/library';
     import { openShareSheet, EYE_W, EYE_H, deleteHistory, eyeDown, eyeMove, eyeUp } from './app/access';
     import { joinAccept, joinDecline, ticketAccept, ticketDecline } from './app/share';
@@ -2258,7 +2258,7 @@
              line in the chrome strip beside the sheet toggle (status.css);
              a tap focuses it and shows the whole text. -->
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        {#if app.status || nav.armed}<div class="status" class:flowchip={ui.phoneFlow} class:presenting={!!deck.present} tabindex={ui.phoneFlow ? 0 : undefined} title={ide.compileErrorFull ?? (knownFailure(app.status) ? `${knownFailure(app.status)?.code}: ${app.status}` : undefined)}>{knownFailure(app.status)?.message ?? (app.status || 'waiting on a link')}{#if nav.armed} <span class="armedlink" title="a link is still waiting for the host to answer">⇢ {nav.armed.h.name}</span>{/if}{#if net.joinLine} — {net.joinLine}<span class="joinpulse" aria-hidden="true"></span>{/if}{#if net.joinInfo?.stage === 'lead'} <button class="tabgrab" title="take the host link from your other tab" onclick={() => void libraryTakeOver()}>take over</button>{/if}{#if net.libraryVisiting && (app.status.startsWith("can't create") || app.status.endsWith('no published pages yet'))} <button class="tabgrab" title="leave this site and open My pages" onclick={() => location.assign(ownDeskHref())}>My pages</button>{/if}{#if app.status} {@render noticeCopy((knownFailure(app.status)?.message ?? app.status) + (net.joinLine ? ` — ${net.joinLine}` : ''), 'status', 'copy this message')}{/if}</div>{/if}
+        {#if app.status || nav.armed}<div class="status" class:flowchip={ui.phoneFlow} class:presenting={!!deck.present} tabindex={ui.phoneFlow ? 0 : undefined} title={ide.compileErrorFull ?? (knownFailure(app.status) ? `${knownFailure(app.status)?.code}: ${app.status}` : undefined)}>{knownFailure(app.status)?.message ?? (app.status || 'waiting on a link')}{#if nav.armed} <span class="armedlink" title="a link is still waiting for the host to answer">⇢ {nav.armed.h.name}</span>{/if}{#if net.joinLine && (net.joinInfo?.stage !== "lead" || nav.armed || net.libraryVisiting || desk.bootDeepLink)} — <span role="status">{net.joinLine}</span><span class="joinpulse" aria-hidden="true"></span>{/if}{#if net.libraryVisiting && (app.status.startsWith("can't create") || app.status.endsWith('no published pages yet'))} <button class="tabgrab" title="leave this site and open My pages" onclick={() => location.assign(ownDeskHref())}>My pages</button>{/if}{#if app.status} {@render noticeCopy((knownFailure(app.status)?.message ?? app.status) + (net.joinLine ? ` — ${net.joinLine}` : ''), 'status', 'copy this message')}{/if}</div>{/if}
         {#if av.remoteHeld && av.remoteHeld.id === app.doc?.id}
             <!-- Remote media consent: this page (from elsewhere) names
                  URLs on other sites; nothing was fetched yet. -->
@@ -2420,8 +2420,8 @@
                  paint as a bare starter square or a half-seeded page.
                  Cover the plane (not the chrome) until mount finishes.
                  bootDl tracks the module downloads streaming through
-                 wasmInput — aggregate wire bytes across all of them. -->
-            <div class="bootveil" aria-busy="true">
+                 wasmInput — aggregate stream bytes across all of them. -->
+            <div class="bootveil">
                 {#if net.libraryArriving && crd.snapPaint}
                     <!-- The arriving page's own snapshot fills the wait —
                          contained so the whole sheet reads, where the
@@ -2473,13 +2473,37 @@
                         </li>
                     {/if}
                 </ul>
+                {#if bootWait.phase === 'unavailable'}
+                    <div class="boothelp" role="alert">
+                        The library did not respond. Check your connection.
+                        <button class="tabgrab" onclick={() => location.reload()}>Try again</button>
+                    </div>
+                {:else if bootWait.slow && bootWait.phase}
+                    <div class="boothelp" role="status">
+                        {#if bootWait.phase === 'library'}
+                            Contacting the library…
+                        {:else if bootDl.pending}
+                            Preparing the page tools…
+                        {:else}
+                            {bootWait.phase === 'shelf' ? 'Opening saved pages…' : 'Opening the document…'}
+                            {#if bootWait.peer}
+                                Another tab responded. It may be using storage.
+                                Save your work there and close it if this wait continues.
+                                This tab will continue automatically.
+                            {/if}
+                        {/if}
+                    </div>
+                {/if}
                 {#if net.joinLine}
                     <!-- The join's live stage — a stall names what it's
                          waiting on, and a compositor pulse shows it is
                          working, not wedged (a seconds counter froze
                          while the main thread was busy). -->
-                    <div class="bootmeta bootstage">
-                        {net.joinLine}<span class="joinpulse" aria-hidden="true"></span>{#if net.joinInfo?.stage === 'lead'} <button class="tabgrab" onclick={() => void libraryTakeOver()}>take over</button>{/if}
+                    <div class="boothelp" role="status">
+                        {net.joinLine}<span class="joinpulse" aria-hidden="true"></span>
+                        {#if net.joinInfo?.stage === 'lead'}
+                            Save your work in the other tab and close it to let this tab connect automatically.
+                        {/if}
                     </div>
                 {/if}
             </div>
