@@ -3216,7 +3216,6 @@
     @import './app/styles/game-chrome.css';
     @import './app/styles/console.css';
     @import './app/styles/select-transform.css';
-    @import './app/styles/peer-cursors.css';
     @import './app/styles/social-doors.css';
     @import './app/styles/cards-game3d.css';
     @import './app/styles/cards-sim.css';

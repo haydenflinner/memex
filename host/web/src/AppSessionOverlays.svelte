@@ -997,6 +997,8 @@
     @import './app/styles/stage.css';
     @import './app/styles/feedback.css';
     @import './app/styles/social-doors.css';
+    /* The peer cursors render here, so their rules must be scoped here. */
+    @import './app/styles/peer-cursors.css';
     @import './app/styles/call.css';
     @import './app/styles/replay.css';
     @import './app/styles/agent-talk.css';
