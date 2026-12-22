@@ -5,16 +5,8 @@
 //! though their permutations are, and the word problem behind
 //! `Braid.same` is Artin's free-group action.
 
-fn games_dir(name: &str) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    std::fs::read_to_string(dir.join(name)).unwrap()
-}
-
 fn compile(page: &str) -> lina::vm::Vm {
-    let src = literate_eval::splice_includes(&games_dir(page), |inc| {
-        games_dir(&format!("{inc}.lina")).into()
-    })
-    .unwrap();
+    let src = crate::spliced(page);
     lina::vm::Vm::compile(&src, |api| {
         lina::library::std(api);
         literate_eval::game::install(api);
@@ -24,7 +16,7 @@ fn compile(page: &str) -> lina::vm::Vm {
 
 #[test]
 fn braid_kit_check_lines_all_pass() {
-    let mut vm = compile("braid-kit.lina");
+    let mut vm = compile("braid-kit");
     let results = vm.run_tests();
     let fails: Vec<String> = results
         .iter()
@@ -41,5 +33,5 @@ fn braid_kit_check_lines_all_pass() {
 
 #[test]
 fn braids_page_compiles() {
-    compile("braids.lina");
+    compile("braids");
 }

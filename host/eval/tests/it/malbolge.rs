@@ -8,15 +8,8 @@ use literate_eval::game::{Game, Input};
 use literate_eval::DrawPrim;
 
 fn src() -> String {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../web");
-    let own = std::fs::read_to_string(format!("{root}/lessons/malbolge.lina")).unwrap();
     // `use "game-kit";` splices like the host's compileSourceFor.
-    literate_eval::splice_includes(&own, |inc| {
-        ["games", "lessons", "mel"]
-            .into_iter()
-            .find_map(|d| std::fs::read_to_string(format!("{root}/{d}/{inc}.lina")).ok())
-    })
-    .unwrap()
+    crate::spliced("malbolge")
 }
 
 fn texts(g: &mut Game) -> Vec<String> {

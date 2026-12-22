@@ -58,16 +58,8 @@ fn a_game_reads_ink_the_host_feeds_and_sees_it_change() {
 
 // ── the shipped demo, headless ────────────────────────────────────────────
 
-fn games_dir(name: &str) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    std::fs::read_to_string(dir.join(name)).unwrap()
-}
-
 fn ink_hill() -> Game {
-    let src = literate_eval::splice_includes(&games_dir("ink-hill.lina"), |inc| {
-        Some(games_dir(&format!("{inc}.lina")))
-    })
-    .unwrap();
+    let src = crate::spliced("ink-hill");
     Game::compile(&src).unwrap_or_else(|e| panic!("{e}"))
 }
 

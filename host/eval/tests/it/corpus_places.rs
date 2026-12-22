@@ -1,5 +1,4 @@
 use literate_eval::{run_source, splice_includes};
-use std::path::Path;
 
 fn source(extra: &str) -> String {
     splice(&format!(
@@ -8,13 +7,7 @@ fn source(extra: &str) -> String {
 }
 
 fn splice(text: &str) -> String {
-    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    splice_includes(text, |name| {
-        ["evalworld", "games", "lessons"].iter().find_map(|dir| {
-            std::fs::read_to_string(web.join(dir).join(format!("{name}.lina"))).ok()
-        })
-    })
-    .unwrap()
+    splice_includes(text, crate::shipped).unwrap()
 }
 
 #[test]

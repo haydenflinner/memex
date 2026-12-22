@@ -3,23 +3,12 @@
 //! interpreter-side search so we know whether `h` stalls the page.
 
 use literate_eval::game::{Ev, Game, Input, Key};
-use literate_eval::{run_source, splice_includes};
+use literate_eval::run_source;
 use std::time::Instant;
-
-fn read_game(name: &str) -> Option<String> {
-    for dir in ["games", "lessons", "story", "mel"] {
-        let p = format!("{}/../web/{dir}/{name}.lina", env!("CARGO_MANIFEST_DIR"));
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            return Some(s);
-        }
-    }
-    None
-}
 
 #[test]
 fn kit_checks_pass() {
-    let own = read_game("rubiks-kit").unwrap();
-    let src = splice_includes(&own, |inc| read_game(inc)).unwrap();
+    let src = crate::spliced("rubiks-kit");
     let t = Instant::now();
     let report = run_source(&src);
     eprintln!("kit checks: {} in {:?}", report.summary(), t.elapsed());
@@ -35,8 +24,7 @@ fn kit_checks_pass() {
 
 #[test]
 fn rubiks_frames_and_solve() {
-    let own = read_game("rubiks").unwrap();
-    let src = splice_includes(&own, |inc| read_game(inc)).unwrap();
+    let src = crate::spliced("rubiks");
     let t = Instant::now();
     let mut g = Game::compile(&src).unwrap_or_else(|e| panic!("compile: {e}"));
     eprintln!("compiled in {:?}", t.elapsed());

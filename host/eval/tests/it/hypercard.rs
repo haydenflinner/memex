@@ -40,7 +40,7 @@ fn stack() -> Vec<Card> {
 /// its own region, the way the web assembles it.
 fn src() -> String {
     let (n, p, w) = (read("hypercard/next.lina"), read("hypercard/prev.lina"), read("hypercard/new.lina"));
-    let page = literate_eval::splice_includes(&read("hypercard.lina"), |name| std::fs::read_to_string(format!("{}/../web/games/{name}.lina", env!("CARGO_MANIFEST_DIR"))).ok())
+    let page = literate_eval::splice_includes(&read("hypercard.lina"), crate::shipped)
         .unwrap_or_else(|m| panic!("missing includes {m:?}"));
     with_card_scripts(&page, &[("prev", p.as_str()), ("next", n.as_str()), ("new", w.as_str())])
 }

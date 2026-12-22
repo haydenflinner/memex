@@ -10,18 +10,8 @@
 
 use literate_eval::game::{Ev, Game, Input, Key};
 
-const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../web/lessons");
-
-fn own(name: &str) -> String {
-    std::fs::read_to_string(format!("{DIR}/{name}.lina")).unwrap()
-}
-
 fn src(name: &str) -> String {
-    let own = own(name);
-    literate_eval::splice_includes(&own, |inc| {
-        std::fs::read_to_string(format!("{DIR}/{inc}.lina")).ok()
-    })
-    .unwrap()
+    crate::spliced(name)
 }
 
 fn step_key() -> Vec<Ev> {

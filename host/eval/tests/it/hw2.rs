@@ -17,18 +17,12 @@ fn own(name: &str) -> String {
 
 fn src(name: &str) -> String {
     let own = own(name);
-    literate_eval::splice_includes(&own, |inc| {
-        std::fs::read_to_string(format!("{DIR}/{inc}.lina")).ok()
-    })
-    .unwrap()
+    literate_eval::splice_includes(&own, crate::shipped).unwrap()
 }
 
 fn check_counts(name: &str, extra: &str) -> (usize, usize) {
     let own = own(name) + extra;
-    let spliced = literate_eval::splice_includes(&own, |inc| {
-        std::fs::read_to_string(format!("{DIR}/{inc}.lina")).ok()
-    })
-    .unwrap();
+    let spliced = literate_eval::splice_includes(&own, crate::shipped).unwrap();
     let rep = literate_eval::run_source(&spliced);
     assert!(
         rep.compile_error.is_none(),

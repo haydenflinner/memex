@@ -7,18 +7,10 @@
 //! shapes and compare traces: iteration and packing after an erasure
 //! read as if the element was never there (swap invariance).
 
-fn games_dir(name: &str) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    std::fs::read_to_string(dir.join(name)).unwrap()
-}
-
 // r[verify lina.sub.remove]
 #[test]
 fn store_kit_check_lines_all_pass() {
-    let src = literate_eval::splice_includes(&games_dir("store-kit.lina"), |inc| {
-        crate::shipped(inc)
-    })
-    .unwrap();
+    let src = crate::spliced("store-kit");
     let mut vm = lina::vm::Vm::compile(&src, |api| {
         lina::library::std(api);
         literate_eval::game::install(api);

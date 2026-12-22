@@ -106,13 +106,24 @@ mod wgame_smoke;
 mod zz_probe;
 
 /// A shipped page's source by name. The `use "…"` resolver for tests
-/// that splice a game: every seeded dir (games, lessons, story, mel), so a
-/// kit gaining an include of its own never breaks a hand-written list.
+/// that splice a game: every seeded dir (games, lessons, story, mel,
+/// evalworld), so a kit gaining an include of its own never breaks a
+/// hand-written list. No stem is in two of these dirs.
 pub fn shipped(name: &str) -> Option<String> {
     let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    ["games", "lessons", "story", "mel"]
+    ["games", "lessons", "story", "mel", "evalworld"]
         .iter()
         .find_map(|d| std::fs::read_to_string(web.join(d).join(format!("{name}.lina"))).ok())
+}
+
+/// A shipped page or kit by name with every `use "…"` spliced in through
+/// [`shipped`]. Tests load Lina sources this way and keep no dir list of
+/// their own, so a kit that adopts a kit from another seeded dir (a games
+/// kit taking `laws-kit` from lessons) still compiles here.
+pub fn spliced(name: &str) -> String {
+    let own = shipped(name).unwrap_or_else(|| panic!("no shipped page {name:?}"));
+    literate_eval::splice_includes(&own, shipped)
+        .unwrap_or_else(|missing| panic!("{name}: unresolved includes {missing:?}"))
 }
 
 mod accessor_places;

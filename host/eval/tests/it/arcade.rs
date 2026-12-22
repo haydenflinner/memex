@@ -10,12 +10,7 @@ const DT: f64 = 1.0 / 60.0;
 /// The arcade with its randomness pinned: every drop falls straight
 /// onto the basket's starting x and is gold, so keys arrive on a clock.
 fn rigged() -> Game {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    let src = std::fs::read_to_string(dir.join("arcade.lina")).unwrap();
-    let src = literate_eval::splice_includes(&src, |inc| {
-        std::fs::read_to_string(dir.join(format!("{inc}.lina"))).ok()
-    })
-    .unwrap();
+    let src = crate::spliced("arcade");
     // `patch` asserts the anchor text is really there, a `.replace`
     // that silently no-ops is a rig that stopped rigging.
     fn patch(src: &str, from: &str, to: &str) -> String {

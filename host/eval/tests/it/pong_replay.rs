@@ -80,8 +80,7 @@ fn git_show(path: &str) -> String {
 }
 
 fn games_dir(name: &str) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    std::fs::read_to_string(dir.join(name)).unwrap()
+    crate::shipped(name.trim_end_matches(".lina")).unwrap()
 }
 
 fn compile_pong(src: &str, kit: &str) -> Game {
@@ -89,7 +88,7 @@ fn compile_pong(src: &str, kit: &str) -> Game {
         if inc == "game-kit" {
             Some(kit.to_string())
         } else {
-            games_dir(&format!("{inc}.lina")).into()
+            crate::shipped(inc)
         }
     })
     .unwrap();
@@ -244,10 +243,7 @@ fn axes_refactor_replays_in_the_mirror() {
 /// page but only run through `Vm::run_tests`. Every one must pass.
 #[test]
 fn game_kit_check_lines_all_pass() {
-    let src = literate_eval::splice_includes(&games_dir("game-kit.lina"), |inc| {
-        games_dir(&format!("{inc}.lina")).into()
-    })
-    .unwrap();
+    let src = crate::spliced("game-kit");
     let mut vm = lina::vm::Vm::compile(&src, |api| {
         lina::library::std(api);
         literate_eval::game::install(api);

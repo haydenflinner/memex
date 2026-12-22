@@ -4,14 +4,9 @@
 //! duality as a higher-order fn, sheffer completeness from both bases,
 //! and `Tri` three-valued overloads. Every `check` line must pass.
 
-fn games_dir(name: &str) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    std::fs::read_to_string(dir.join(name)).unwrap()
-}
-
 #[test]
 fn logic_kit_check_lines_all_pass() {
-    let src = games_dir("logic-kit.lina");
+    let src = crate::spliced("logic-kit");
     let mut vm = lina::vm::Vm::compile(&src, |api| {
         lina::library::std(api);
     })

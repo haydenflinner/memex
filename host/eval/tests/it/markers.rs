@@ -79,9 +79,7 @@ loop {
 fn camera_source(path: &str) -> String {
     let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
     let source = std::fs::read_to_string(web.join(path)).unwrap();
-    literate_eval::splice_includes(&source, |name| {
-        ["games", "lessons"].into_iter().find_map(|dir| std::fs::read_to_string(web.join(dir).join(format!("{name}.lina"))).ok())
-    }).unwrap()
+    literate_eval::splice_includes(&source, crate::shipped).unwrap()
 }
 
 #[test]

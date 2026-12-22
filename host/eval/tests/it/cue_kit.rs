@@ -3,14 +3,9 @@
 //! the lattice laws (identity, annihilation, struct merges, bounds, disj
 //! distribution, default resolution) and every one must pass.
 
-fn games_dir(name: &str) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    std::fs::read_to_string(dir.join(name)).unwrap()
-}
-
 #[test]
 fn cue_kit_check_lines_all_pass() {
-    let src = games_dir("cue-kit.lina");
+    let src = crate::spliced("cue-kit");
     let mut vm = lina::vm::Vm::compile(&src, |api| {
         lina::library::std(api);
     })

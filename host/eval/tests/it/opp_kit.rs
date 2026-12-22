@@ -4,16 +4,8 @@
 //! evidence multiplies them, `snap` rounds to a `bool`. The kit's and the
 //! `opps` page's `check` lines are the laws.
 
-fn games_dir(name: &str) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    std::fs::read_to_string(dir.join(name)).unwrap()
-}
-
 fn checks_pass(page: &str) {
-    let src = literate_eval::splice_includes(&games_dir(page), |inc| {
-        games_dir(&format!("{inc}.lina")).into()
-    })
-    .unwrap();
+    let src = crate::spliced(page);
     let mut vm = lina::vm::Vm::compile(&src, |api| {
         lina::library::std(api);
         literate_eval::game::install(api);
@@ -35,17 +27,14 @@ fn checks_pass(page: &str) {
 
 #[test]
 fn opp_kit_check_lines_all_pass() {
-    checks_pass("opp-kit.lina");
+    checks_pass("opp-kit");
 }
 
 /// The page's checks read its top-level `let`s, so it runs the way the
 /// app runs a page: top level first, then the checks (`run_source`).
 #[test]
 fn dichotomies_page_check_lines_all_pass() {
-    let src = literate_eval::splice_includes(&games_dir("opps.lina"), |inc| {
-        games_dir(&format!("{inc}.lina")).into()
-    })
-    .unwrap();
+    let src = crate::spliced("opps");
     let r = literate_eval::run_source(&src);
     assert!(r.compile_error.is_none(), "{:?}", r.compile_error);
     assert!(r.top_level_error.is_none(), "{:?}", r.top_level_error);

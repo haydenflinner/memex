@@ -7,10 +7,7 @@ fn games_dir(name: &str) -> String {
 }
 
 fn compile(page: &str) -> lina::vm::Vm {
-    let src = literate_eval::splice_includes(&games_dir(page), |inc| {
-        games_dir(&format!("{inc}.lina")).into()
-    })
-    .unwrap();
+    let src = crate::spliced(page.trim_end_matches(".lina"));
     lina::vm::Vm::compile(&src, |api| {
         lina::library::std(api);
         literate_eval::game::install(api);

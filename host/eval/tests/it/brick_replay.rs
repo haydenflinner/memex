@@ -91,8 +91,7 @@ fn old_kit() -> String {
 }
 
 fn games_dir(name: &str) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    std::fs::read_to_string(dir.join(name)).unwrap()
+    crate::shipped(name.trim_end_matches(".lina")).unwrap()
 }
 
 fn compile(src: &str, kit: &str) -> Game {
@@ -100,7 +99,7 @@ fn compile(src: &str, kit: &str) -> Game {
         if inc == "game-kit" {
             Some(kit.to_string())
         } else {
-            games_dir(&format!("{inc}.lina")).into()
+            crate::shipped(inc)
         }
     })
     .unwrap();

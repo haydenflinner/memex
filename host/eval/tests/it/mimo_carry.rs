@@ -5,12 +5,7 @@
 use literate_eval::game::{Game, Input, Key};
 
 fn mimo_src(edit: impl Fn(String) -> String) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-    let src = std::fs::read_to_string(dir.join("mimo.lina")).unwrap();
-    let src = literate_eval::splice_includes(&src, |inc| {
-        std::fs::read_to_string(dir.join(format!("{inc}.lina"))).ok()
-    })
-    .unwrap();
+    let src = crate::spliced("mimo");
     let canned = r"id,kind,x,y,w,h\ns0,spawn,60,64,24,36\ng0,ground,40,100,400,20\nc0,coin,120,60,20,20\nflag,goal,300,36,12,64\n";
     edit(format!(
         "use std::polars::*;\nfn data(name: str) -> DataFrame! {{\n    std::polars::from_csv(\"{canned}\")!\n}}\n{src}"
