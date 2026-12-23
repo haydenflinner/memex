@@ -1,0 +1,160 @@
+= The local build executor
+<build-executor>
+#emph[Written 2026-12-22 for item 477. This is step 1 of a Buck2-style build and test system. The code is `tools/lib/build-lock.lina`; `tools/build-lock` starts it. The tests are `tools/lib/build-lock.test.lina` (the executor) and `tools/memex-lock/build-lock-test.lina` (the starter, end to end). A paragraph that says "designed, not built" names work that is not code yet. Open gaps are rows in `host/web/lessons/todo.memex`.]
+
+== Why the lock changed
+<why>
+Before this change `tools/build-lock` took one exclusive `flock(2)` for each machine. One heavy job ran at a time. It also stopped every test and E2E job after 300 s of wall-clock time, and every compile job after 1,200 s. On a shared, loaded build server that limit stopped jobs that pass alone. A full sweep took about 7 h, and suites were cut into shards by hand so that each shard fit one hold.
+
+The lock existed for three real reasons. The executor keeps all three:
+
+#table(
+  columns: 3,
+  [*Limit*], [*What went wrong*], [*How the executor keeps it*],
+  [Memory], [Four lanes that did not use the lock filled the 62 GiB build server and froze it.], [A job starts only when its memory need fits the live headroom. No job starts into an out-of-memory state.],
+  [Hogs and hangs], [One benchmark held the lock for more than an hour (commit 3747459aa, 2026-11-21).], [A job that makes no progress stops. A job that runs far past its own recorded time stops. A hog no longer blocks other jobs, because jobs run side by side.],
+  [Fairness], [Short jobs waited behind a line of long compiles (06523ee26, d59695d55).], [The ticket queue and its class rule stay. A bypass count stops any job from waiting forever.],
+)
+
+== The model
+<model>
+A #strong[job] is one command that a caller gives to `tools/build-lock`. Its #strong[action key] is the working directory relative to the checkout, plus the command with the checkout path made relative. So two lanes that run the same command share one key and one history.
+
+A job has a #strong[need]: memory in MB and CPU slots. The need comes from the first of these that exists:
+
++ A declaration: `--mem 8G` and `--cpus 4`, or `DSA_LOCK_MEM` and `DSA_LOCK_CPUS`.
++ The history of its key: the largest peak resident size of the last runs, plus 15% and 256 MB; and the most cores that a good run used on average (CPU time divided by wall time).
++ A default for its class. A compile-only job (class B) needs 12 GB and all CPU slots. Another job (class S) needs 4 GB and a quarter of the slots. A default is never more than 40% of the machine's memory.
+
+The machine has three kinds of #strong[resources]:
+
+- #strong[Memory.] The headroom is the available memory less what the running jobs can still grow (each job's need less its resident size now). A job fits when the headroom less its need stays above the floor, `DSA_LOCK_MEMFREE` percent of all memory (default 20%). The kernel's out-of-memory killer acts near 10% free, so the floor leaves room for the estimates to be wrong.
+- #strong[Services.] A long-running service that no running job holds (a Vite server, a browser, a devnet with its keeper) counts against the memory budget for as long as it lives. Each pass that admits jobs reads the process table. A service tree holds its reserve less its resident size, the same way a running job holds what it can still grow. The default reserves are Vite 6 GB, a Chromium browser 4 GB, a devnet 1 GB and a keeper 1 GB. A service in a running job's tree counts with that job. The first freeze of the build server came while a devnet and Vite ran outside every job, so the old lock never saw them.
+- #strong[CPU slots.] `DSA_LOCK_CPU_SLOTS`, by default the number of cores. The slots of the running jobs and the new job must fit. CPU is not a safety limit, because too many threads only make jobs slower. The budget keeps a box responsive and gives each job its expected speed.
+- #strong[Scopes.] `--scope rust|wasm|web|e2e` is a resource with one slot. `--scope all` runs alone. A job with no scope uses only memory and CPU.
+
+These are the same ideas as Buck2's local execution. Buck2 runs local actions in a pool that is sized by the number of cores, and a test rule can ask for named local resources (for example a pool of emulators) that it holds while it runs. Here memory is a first-class resource too, because memory, not CPU, froze the build server.
+
+== Admission and the queue
+<admission>
+Each caller puts a ticket in `$LOCK.jobs` and waits. Every waiter runs a scheduling pass each `DSA_LOCK_QUEUE_POLL` (default 1 s), under the mutex `$LOCK.jobs/.lock`. The pass removes the tickets of dead owners, reads the machine, and starts waiting tickets while they fit. The pure function `plan` makes the decision, so the tests run it with no clock and no files.
+
++ #strong[Due tickets first.] Each time a ticket starts, every older ticket that still waits is "passed" once. A ticket that `DSA_LOCK_BYPASS` later arrivals (default 4) have passed is due. The oldest due ticket goes first. While it does not fit, no other ticket starts, so the running jobs end and then it fits. This is the bound that stops a large job from waiting forever behind small ones.
++ #strong[The class rule.] `choose_class` is the old queue rule, unchanged. A short job can pass a waiting compile at most `DSA_LOCK_COMPILE_BYPASS` times in a row (default 2). A compile that waited for `DSA_LOCK_COMPILE_AGE` short starts (default 4) stops the short jobs that arrive after that point.
++ #strong[Longest expected first.] Inside the chosen class, the job with the longest expected time (the median of its good runs) that fits goes first. This shortens the total time of a sweep, as in longest-processing-time scheduling. When no job of the chosen class fits, a job of the other class that fits can go.
+
+A job that is larger than the machine can give (all memory less two floors) runs alone. A job that runs alone always fits the CPU budget. With no job of ours running and too little memory, the wait is limited: after `DSA_LOCK_MEMWAIT` (default 600 s) the tool exits 75, because other programs hold the memory and may keep it.
+
+== Hang detection by progress
+<progress>
+A fixed wall-clock limit cannot tell a slow job from a hung one. On a loaded machine every job is slow. So the executor watches the job's progress:
+
+- #strong[Stall.] Each `DSA_LOCK_STATS_POLL` (default 5 s) it reads the CPU time of the job's process tree: the job's process group and every descendant. On Linux the time comes from `/proc/<pid>/stat` in clock ticks; on macOS from `ps`. CPU time of at least `DSA_LOCK_STALL_CPU` percent of one core (default 2%) since the last read is progress. On Linux that time includes the children that ended and were waited for (`cutime` and `cstime`). The CPU time of the job's process group, as the system counts it, is progress too (`process::group_cpu_ms`): on Windows the group is a job object, and its time includes processes that ended and orphans whose parent is gone. A shell loop on Windows does its work in processes that live for a few milliseconds, and a process table never shows their time. A process in the tree that was not there at the last read is progress as well: a hung job starts nothing. One line of output is progress. After `DSA_LOCK_STALL` seconds (default 600) with no progress, the job stops.
+- #strong[Overrun.] When the history has `DSA_LOCK_OVERRUN_RUNS` good runs of the key (default 3), the job stops at `DSA_LOCK_OVERRUN` times their p95 time (default 3), or at `DSA_LOCK_OVERRUN_FLOOR` seconds (default 900), whichever is longer. This catches a hog that makes progress forever.
+- #strong[A hard limit on request.] `DSA_LOCK_TIMEOUT` stays for a caller that wants one. The job then reads its limit in `DSA_LOCK_HOLD`, as the E2E driver does.
+
+A stop sends TERM to the process group and to every process of the tree, then KILL after `DSA_LOCK_GRACE` (default 10 s). If the job still runs after that, the executor says so once, with the reason the signal failed. The exit code is 124, and the message names the rule that stopped the job. The job's output goes through the executor line by line, which is how it sees output. `DSA_LOCK_OUTPUT=inherit` gives the job the caller's terminal and leaves only the CPU rule.
+
+== The history
+<history>
+Each run appends one row to `DSA_LOCK_HISTORY`. The default is `~/.local/state/dsa/build-lock-history.tsv`, one file for each machine; with `DSA_BUILD_LOCK` set (as in the tests) it is `$LOCK.history.tsv`. A row has ten columns, separated by tabs:
+
+#table(
+  columns: 2,
+  [*Column*], [*Meaning*],
+  [`end_ms`], [The end of the run, in ms since the epoch.],
+  [`key`], [The action key.],
+  [`class`], [`B` or `S`.],
+  [`outcome`], [`ok`, `fail`, `stall`, `overrun`, `timeout`, `signal` or `nostart`.],
+  [`code`], [The exit code that the caller got.],
+  [`dur_ms`], [The wall time of the run.],
+  [`cpu_ms`], [The CPU time of the job's tree.],
+  [`peak_mb`], [The largest resident size of the tree.],
+  [`threads`], [The largest thread count of the tree.],
+  [`inputs`], [The digest of the action's inputs. It is empty in step 1; the action graph fills it.],
+)
+
+The executor reads only the last 20 rows of a key, so the estimate follows the action as it changes. When the file is larger than 2 MB, the holder keeps the newest 20 rows of each key. `tools/build-lock --status` shows the running jobs (resident size against need, CPU slots, the time since the last progress), the waiting jobs (need, source of the need, expected time), what the next job waits for, and the slowest actions by p95.
+
+== The kernel lock and the old tool
+<kernel-lock>
+A running job holds a #strong[shared] lock on `$DSA_BUILD_LOCK` (default `/tmp/dsa-build.lock`) for its life. The build-lock tools from before this change take an #strong[exclusive] lock on the same file. So an old tool and the executor never run jobs together, while a lane on an old checkout still works. While a ticket of an old tool waits in `$LOCK.queue`, or an old holder is alive in `$LOCK.holder`, and it came before the oldest waiting ticket of the executor, no new job starts. The running jobs end, and the old tool gets its lock. Old jobs that came later wait for the executor's jobs. During the switch on the build server, a sweep with two streams of old jobs kept a ticket in the old queue at all times; when every old ticket counted, a new job waited for 18 minutes and more.
+
+A lane can have a `lina` binary that is older than the executor's file needs. Then `tools/build-lock` says so, names the command that rebuilds the binary, and runs the job alone under the plain exclusive lock. That path also builds the first `lina` binary of a new checkout.
+
+A lock that cannot be taken at all is an error, not a busy lock. The executor stops with exit 70 and the reason. Before this change, `std::fs::try_lock_exclusive` returned `null` for every error, so a caller that waited for a free lock could wait forever on a platform with no file locks.
+
+== Platforms
+<platforms>
+The file lock is `std::fs::File::try_lock` and `try_lock_shared` of the Rust standard library: `flock(2)` on Linux and macOS, `LockFileEx` on Windows. On a platform with no file locks it returns an `Unsupported` error, and Lina raises it. Lina's `std::fs::try_lock_exclusive` and `try_lock_shared` return `FileLock?!`: the lock, `null` while another holder has it, or a raised error.
+
+The process table comes from `ps` on Linux and macOS, and from `Get-CimInstance Win32_Process` on Windows (parent id, working set, thread count, kernel and user time). On Windows a job's process group is a job object: Lina puts a child that it spawns with `detached(true)` into a new one, and every later descendant joins it. `process::kill_pid(-pid, sig)` ends the whole group with `TerminateJobObject`, orphans included, and gives the shell's exit code for the signal (143 for TERM). The job object has a name from the leader's pid, so the watcher that outlives a killed holder opens it and still ends the job. `tools/build-lock` is a POSIX shell file, so it needs Git Bash on Windows. Under Git Bash, `$!` is an MSYS pid; `/proc/<pid>/winpid` gives the Windows pid that `process::pid_alive` and `kill_pid` take.
+
+The acceptance, unit and fairness tests pass on a Windows 11 desktop under Git Bash, with these gaps: a lina binary too old for the executor has no plain-lock fallback there (the fallback is `flock(1)`), and a process that a job leaves behind ends with the job when the caller reads build-lock's output through a pipe.
+
+On Linux with systemd, jobs start in the slice `DSA_LOCK_SLICE` (default `dsa.slice`) when it exists, through `systemd-run --scope`, which keeps the job's pid. The slice's free room (its `memory.max` less the memory in use, with clean page cache counted as free) also limits the available memory. The machine floor (`DSA_LOCK_MEMFREE`) does not come out of the slice room, because the slice has its own limit. So on a machine with several tenants, each in its own slice with a `MemoryMax`, this executor cannot admit past its share, and the kernel stops a runaway job inside the slice before the machine runs out. systemd then stops the job's whole scope, and the tool says that the slice reached its `memory.max` and records the outcome `oom`. The memory peak of that run raises the action's next estimate.
+
+Lina gives every path a script sees in one form on all platforms: `fs::list_dir`, `fs::walk`, `fs::realpath`, `sys::file()` and `Path::here()` use `/` and no `\\?\` prefix on Windows. Before that fix the executor lost its own tickets there and could not run a job.
+
+== Settings
+<settings>
+#table(
+  columns: 3,
+  [*Variable*], [*Default*], [*Meaning*],
+  [`DSA_BUILD_LOCK`], [`/tmp/dsa-build.lock`], [The kernel lock; the queue is beside it.],
+  [`DSA_LOCK_MEMFREE`], [20], [Percent of memory that stays free; 0 turns the memory budget off.],
+  [`DSA_LOCK_SERVICES`], [Vite, browser, devnet, keeper], [Service rules `name:MB:text;...`; empty turns the scan off.],
+  [`DSA_LOCK_SLICE`], [`dsa.slice`], [The systemd slice that jobs start in, when it exists; empty turns it off.],
+  [`DSA_LOCK_CPU_SLOTS`], [cores], [CPU slots.],
+  [`DSA_LOCK_MEM`, `DSA_LOCK_CPUS`], [none], [A declared need, as `--mem` and `--cpus`.],
+  [`DSA_LOCK_STALL`], [600 s], [Time with no progress before a stop.],
+  [`DSA_LOCK_STALL_CPU`], [2], [Percent of one core that counts as progress.],
+  [`DSA_LOCK_STATS_POLL`], [5 s], [Time between two reads of the process tree.],
+  [`DSA_LOCK_OVERRUN`, `_FLOOR`, `_RUNS`], [3, 900 s, 3], [The overrun rule.],
+  [`DSA_LOCK_TIMEOUT`], [none], [A hard limit that a caller asks for.],
+  [`DSA_LOCK_BYPASS`], [4], [Later starts before a waiting ticket is due.],
+  [`DSA_LOCK_COMPILE_BYPASS`, `_AGE`], [2, 4], [The class rule.],
+  [`DSA_LOCK_MEMWAIT`], [600 s], [The memory wait with nothing of ours running.],
+  [`DSA_LOCK_DISKFREE_GB`], [20], [The disk gate; it prunes only when no other job runs.],
+  [`DSA_LOCK_HISTORY`], [see above], [The history file.],
+  [`DSA_LOCK_OUTPUT`], [`pipe`], [`inherit` gives the job the caller's output.],
+)
+
+== The Buck2 roadmap
+<roadmap>
+Step 1 makes the machine's admission honest. The next steps turn the executor into one stage of a build system. Most parts already exist in the repo; each step names the part to build on.
+
+#table(
+  columns: 3,
+  [*Step*], [*What it adds*], [*Builds on*],
+  [1. Local executor (this)], [Admission by memory, CPU and scopes; stop by progress; per-action history.], [`tools/lib/build-lock.lina`, Lina `std::fs` locks, `std::process`.],
+  [1b. Job count from the budget], [The executor sets `CARGO_BUILD_JOBS` and `-j` from the admitted memory and the recorded peak per process, so a big build fits its slice.], [The history's peak and thread counts; the slice room.],
+  [2. Action graph], [Each heavy target is a node with declared inputs, outputs and dependencies. `tools/build-lock` runs a node, not a command line.], [`tools/memex-cli/targets/*.csv` (cmd, inputs, deps), `tools/memex-rbe/graph.lina` (closure, `rdeps`).],
+  [3. Input-digest action keys], [The key of an action is the digest of its command, its environment and its input files, not the command text. The history's `inputs` column holds it.], [`tools/memex-rbe/cutoff.lina` (semantic digests, early cutoff), Capillary's `QueryDb::codegen_key`.],
+  [4. Content-addressed action cache], [Before it runs an action, the executor looks up its key. A hit restores the outputs and the test result. Only one caller runs a given key at a time.], [`tools/memex-rbe/cas.lina` (CAS and action results), `cas_transport.lina` and the `rbe.ac-lease` rule (single-flight leases).],
+  [5. Affected-only tests], [A change runs only the tests whose input digests changed. The others are cache hits.], [`lina run --affected`, `tools/memex-affected`, `graph.lina` `rdeps`.],
+  [6. Execution across machines], [Each machine runs this executor as its admission gate and reports its budget. A cluster scheduler places actions: heavy Rust and E2E on the Linux build server, Windows actions on the Windows desktop, short interactive work on the Mac.], [`tools/lib/dice_cluster.lina` (leases, single-flight), `tools/memex-rbe/executor.lina` (POSIX and Git Bash over ssh).],
+  [7. Automatic shards], [The sweep splits suites by recorded time and packs them longest first, so nobody cuts shards by hand.], [The history of step 1.],
+)
+
+The order matters. Step 2 gives every action a stable name. Step 3 makes that name change exactly when the action's result can change. Only then can step 4 cache results without wrong hits, and only with a cache does step 5 save time. Step 6 needs `--status --json` (#emph[designed, not built]) so that a scheduler can read each machine's budget.
+
+== Measurements
+<measurements>
+Measured on 2026-12-23 on the build server (8 cores, 62.5 GB, no swap), with the executor live in the job slice and the old tool still running a sweep beside it. "Run" is the job's own time from the history, with no queue wait. "Job peak" is the largest resident size of the job's process tree; for a browser suite it counts pages that Chromium processes share more than once. "Machine peak" is the largest total minus available memory while the job ran, other tenants included; "base" is that number just before the job started.
+
+#table(
+  columns: 6,
+  [*Part*], [*Old lock*], [*Run*], [*Job peak*], [*Machine peak (base)*], [*Result*],
+  [literate-eval `--lib`, build], [—], [262 s], [5.2 GB], [9.0 GB (7.0)], [ok],
+  [literate-eval `--lib`, tests], [stopped at 300 s], [740 s], [16.0 GB], [18.9 GB (3.9)], [503 pass, 1 fail (a duplicate check in a kit, fixed)],
+  [literate-eval `it`, build], [—], [382 s], [12.3 GB], [13.5 GB (3.9)], [ok],
+  [literate-eval `it`, no shards], [stopped at 300 s; run only in shards], [1602 s], [22.7 GB], [27.8 GB (4.7)], [458 pass, 2 fail (both fail on master too)],
+  [`welcome_pedal`, no case filter], [run only in shards: 228 to 1139 s, some shards failed], [303 s], [9.9 GB], [12.3 GB (4.8)], [pass],
+  [`network_try`], [stopped at 300 s once, timed out at 545 s once; passes in 241 and 664 s], [140 s], [20.3 GB], [21.9 GB (15.2)], [pass, 23 of 23],
+  [lina workspace tests, `-j 4`], [stopped at 300 s twice], [1291 s], [13.4 GB], [11.3 GB (3.7)], [4813 pass, 0 fail],
+)
+
+The old lock kept no memory numbers, so the table has none for it. One run at the default `-j 8` in release mode reached 23.9 GB, hit the 24 GiB slice limit, and the kernel stopped it: hence roadmap step 1b.
+</content>
+</invoke>

@@ -1,18 +1,17 @@
-/// tools/lib/build-lock.test.lina: offline tests of the build lock.
+/// tools/lib/build-lock.test.lina: offline tests of the build executor.
 ///
 ///     tools/lina run tools/lib/build-lock.test.lina
 ///
-/// Each test uses a lock in its own temporary directory, so no test touches
-/// the machine's build lock. No test runs cargo. The first part calls the
-/// queue functions of build-lock.lina in this process and checks the order
-/// in which tickets become active. The second part starts the tool itself
-/// (`lina run build-lock.lina -- ...`) and checks exit codes, the kernel
-/// lock, the hold limit, the gates and the recovery from a holder that died.
-///
-/// tools/memex-lock/build-lock-test.lina and build-lock-fairness-test.lina
-/// are the longer acceptance tests. They start `tools/build-lock` itself.
+/// Each test uses a lock, a queue and a history in its own temporary
+/// directory, so no test touches the machine's executor. No test runs cargo.
+/// All clocks are fractions of a second. The first part runs the scheduler
+/// with no clock and no files. The second part starts the tool itself
+/// (`lina run build-lock.lina -- ...`) and checks admission, the stop rules,
+/// the history, the recovery from a holder that died, the old tool's lock
+/// and the error path of a lock that cannot be taken.
 
 use std::fs;
+use std::fs::FileLock;
 use std::Path;
 use std::process;
 use std::process::Child;
@@ -21,268 +20,148 @@ use std::sys;
 use std::time;
 use "./build-lock";
 
-// ---------------------------------------------------------------- a queue with no clock
+// ---------------------------------------------------------------- fairness with no clock
 
-/// A queue under test. `waiting` holds (label, ticket) pairs in arrival
-/// order, `active` is the ticket that runs, and `order` lists the labels in
-/// the order they started.
+/// A queue with one slot: every job needs the one CPU slot, so one job runs
+/// at a time, as with the old lock. `waiting` is in arrival order and
+/// `order` lists the labels in the order they started.
 struct Sim {
-    waiting: [(str, str)],
-    active: str,
+    waiting: [Want],
+    running: str,
     order: [str],
+    shortnow: int,
+    compilebase: int,
+    seq: int,
 }
 
-fn new_lock(tmp: str, name: str) -> Paths {
-    fs::make_dir(f"{tmp}/{name}") absolve |_exists| {};
-    paths_for(f"{tmp}/{name}/lock")
+const ONE_SLOT = Room { total = 65536, avail = 60000, floor = 1000, slots = 1, mem_budget = true, held = 0, services = [] };
+const FAIR = Rules { cap = 2, agecap = 4, bypass = 4 };
+
+fn sim() -> Sim {
+    Sim { waiting = [], running = "", order = [], shortnow = 0, compilebase = 0, seq = 0 }
 }
 
-/// A job arrives. Every ticket belongs to this process, which is alive.
-fn arrive(p: Paths, s: Sim, label: str, class: str) -> Sim {
-    s.waiting.push((label, enqueue(p, class, sys::pid())));
+/// A job arrives. Its birth is the count of short starts so far, as the
+/// queue writes it.
+fn arrive(s: Sim, label: str, class: str) -> Sim {
+    s.seq += 1;
+    s.waiting.push(Want { name = label, seq = s.seq, class, birth = s.shortnow, mem = 100, cpus = 1, est = 1000, alone = false, scope = "", passed = 0 });
     s
 }
 
-/// The ticket that is active now, or "" for none.
-fn active_ticket(p: Paths) -> str {
-    for b in names(p) {
-        if b.starts_with("a-") {
-            return b.slice(2, b.len());
-        }
+fn arrive_all(s: Sim, jobs: [(str, str)]) -> Sim {
+    let cur = s;
+    for (label, class) in jobs {
+        cur = arrive(cur, label, class);
     }
-    ""
+    cur
 }
 
-/// The job that runs ends. Then the last arrival looks at the queue, the way
-/// its own process would: that look picks the next ticket. The owner of the
-/// picked ticket must then find it active. A turn that ends in another way
-/// puts `?` in the order.
-fn turn(p: Paths, s: Sim) -> Sim @scans {
-    release_ticket(p, s.active);
-    s.active = "";
-    if s.waiting.len() == 0 {
+/// The running job ends and one pass starts the next.
+fn turn(s: Sim) -> Sim @scans {
+    let busy: [Busy] = [];
+    let pl = plan(s.waiting, busy, ONE_SLOT, s.shortnow, s.compilebase, FAIR, false);
+    if pl.admit.len() != 1 {
         s.order.push("?");
+        s.running = "";
         return s;
     }
-    let _look = select(p, s.waiting[s.waiting.len() - 1].1, 2, 4);
-    let now_active = active_ticket(p);
-    let picked = -1;
-    for j in s.waiting.len() {
-        if s.waiting[j].1 == now_active {
-            picked = j;
-        }
-    }
-    if picked < 0 || select(p, now_active, 2, 4) != "active" {
-        s.order.push("?");
-        return s;
-    }
-    s.order.push(s.waiting[picked].0);
-    s.active = now_active;
-    let rest: [(str, str)] = [];
-    for j in s.waiting.len() {
-        if j != picked {
-            rest.push(s.waiting[j]);
+    s.order.push(pl.admit[0]);
+    s.running = pl.admit[0];
+    s.shortnow = pl.shortnow;
+    s.compilebase = pl.compilebase;
+    let rest: [Want] = [];
+    for w in s.waiting {
+        if w.name != pl.admit[0] {
+            for (n, c) in pl.passed {
+                if n == w.name {
+                    w.passed = c;
+                }
+            }
+            rest.push(w);
         }
     }
     s.waiting = rest;
     s
 }
 
-fn turns(p: Paths, s: Sim, n: int) -> Sim @scans {
+fn turns(s: Sim, n: int) -> Sim @scans {
     let cur = s;
     for _i in n {
-        cur = turn(p, cur);
-    }
-    cur
-}
-
-fn arrive_all(p: Paths, s: Sim, jobs: [(str, str)]) -> Sim @scans {
-    let cur = s;
-    for (label, class) in jobs {
-        cur = arrive(p, cur, label, class);
+        cur = turn(cur);
     }
     cur
 }
 
 /// A queue where the compile job C0 runs and `jobs` wait behind it.
-fn behind_c0(p: Paths, jobs: [(str, str)]) -> Sim @scans {
-    arrive_all(p, turn(p, arrive(p, Sim { waiting = [], active = "", order = [] }, "C0", "B")), jobs)
+fn behind_c0(jobs: [(str, str)]) -> Sim @scans {
+    arrive_all(turn(arrive(sim(), "C0", "B")), jobs)
 }
 
-/// The start order after `n` more turns, as one line.
-fn order_after(p: Paths, s: Sim, n: int) -> str @scans {
-    turns(p, s, n).order.join(" ")
+fn order_after(s: Sim, n: int) -> str @scans {
+    turns(s, n).order.join(" ")
 }
-
-fn names(p: Paths) -> [str] {
-    (fs::list_dir(p.qdir) absolve |_| []).map(|f: str| base_of(f)).filter(|b: str| !b.starts_with(".")).sorted()
-}
-
-fn counters(p: Paths) -> [int] {
-    [read_counter(p.qseq), read_counter(p.qshort), read_counter(p.qbase)]
-}
-
-// A `check` line runs after all of the code in this file. So each test
-// keeps what it saw in a `let`, and the check reads that.
-
-let TMP = fs::mkdtemp("build-lock-unit-")!;
-let ME = sys::pid();
-
-// A lone ticket becomes active, and the counters move.
-let P0 = new_lock(TMP, "lone");
-let LONE = behind_c0(P0, []);
-let LONE_TICKET = LONE.active;
-let LONE_NAMES = names(P0);
-let LONE_COUNTERS = counters(P0);
-check LONE.order == ["C0"]
-check LONE_NAMES == ["a-" + LONE_TICKET]
-check parse_ticket("a-" + LONE_TICKET)!.class == "B" && parse_ticket("a-" + LONE_TICKET)!.pid == ME
-check LONE_COUNTERS == [1, 0, 0]
-// A second look by the owner of the active ticket still says active.
-let LONE_AGAIN = select(P0, LONE_TICKET, 2, 4);
-check LONE_AGAIN == "active"
-// Another caller waits while that ticket is active, and its ticket stays.
-let LONE_T = enqueue(P0, "S", ME);
-let LONE_T_LOOK = select(P0, LONE_T, 2, 4);
-let LONE_T_NAMES = names(P0);
-check LONE_T_LOOK == "wait"
-check LONE_T_NAMES == ["a-" + LONE_TICKET, "w-" + LONE_T]
-check read_counter(P0.qseq) == 2
 
 // Convoy: a test that arrives behind two compiles passes both.
-let P1 = new_lock(TMP, "convoy");
-let CONVOY = order_after(P1, behind_c0(P1, [("C1", "B"), ("C2", "B"), ("T", "S")]), 3);
+let CONVOY = order_after(behind_c0([("C1", "B"), ("C2", "B"), ("T", "S")]), 3);
 check CONVOY == "C0 T C1 C2"
-check counters(P1) == [4, 1, 1]
-
 // Steady load: two short jobs pass, then the oldest compile goes.
-let P2 = new_lock(TMP, "steady");
-let STEADY = order_after(P2, behind_c0(P2, [("C1", "B"), ("C2", "B"), ("T1", "S"), ("T2", "S"), ("T3", "S"), ("T4", "S")]), 6);
+let STEADY = order_after(behind_c0([("C1", "B"), ("C2", "B"), ("T1", "S"), ("T2", "S"), ("T3", "S"), ("T4", "S")]), 6);
 check STEADY == "C0 T1 T2 C1 T3 T4 C2"
-check counters(P2) == [7, 4, 4]
-
-// Close arrivals in mixed order: two short jobs, then one compile, and each
-// class keeps its arrival order.
-let P3 = new_lock(TMP, "race");
-let RACE = order_after(P3, behind_c0(P3, [("C1", "B"), ("T1", "S"), ("C2", "B"), ("T2", "S"), ("C3", "B"),
+// Close arrivals in mixed order: each class keeps its arrival order.
+let RACE = order_after(behind_c0([("C1", "B"), ("T1", "S"), ("C2", "B"), ("T2", "S"), ("C3", "B"),
     ("T3", "S"), ("C4", "B"), ("T4", "S"), ("T5", "S"), ("T6", "S")]), 10);
 check RACE == "C0 T1 T2 C1 T3 T4 C2 T5 T6 C3 C4"
-
-// Inversion: the compile CV waits behind four short choices. Short jobs that
-// arrive after that point cannot pass it.
-let P4 = new_lock(TMP, "inversion");
-let INV_SIM = turns(P4, behind_c0(P4, [("C1", "B"), ("C2", "B"), ("CV", "B"), ("T1", "S"), ("T2", "S"), ("T3", "S"), ("T4", "S")]), 6);
+// Inversion: short jobs that arrive after a compile aged cannot pass it.
+let INV_SIM = turns(behind_c0([("C1", "B"), ("C2", "B"), ("CV", "B"), ("T1", "S"), ("T2", "S"), ("T3", "S"), ("T4", "S")]), 6);
 let INV_A = INV_SIM.order.join(" ");
 check INV_A == "C0 T1 T2 C1 T3 T4 C2"
-let INV_SIM2 = turns(P4, arrive_all(P4, INV_SIM, [("T5", "S"), ("T6", "S"), ("T7", "S")]), 4);
-let INV_B = INV_SIM2.order.join(" ");
+let INV_B = order_after(arrive_all(INV_SIM, [("T5", "S"), ("T6", "S"), ("T7", "S")]), 4);
 check INV_B == "C0 T1 T2 C1 T3 T4 C2 CV T5 T6 T7"
-// The last job ends: the queue is empty and no ticket file stays.
-let INV_END = order_after(P4, INV_SIM2, 1);
-let INV_END_NAMES = names(P4);
-check INV_END == "C0 T1 T2 C1 T3 T4 C2 CV T5 T6 T7 ?"
-check INV_END_NAMES == []
-
-// A short job that was in the queue before the compile aged can still pass
-// it, inside the cap of two in a row.
-let P5 = new_lock(TMP, "early");
-let EARLY = order_after(P5, behind_c0(P5, [("CV", "B"), ("T1", "S"), ("T2", "S"), ("T3", "S")]), 4);
+// A short job that was there before the compile aged can still pass it.
+let EARLY = order_after(behind_c0([("CV", "B"), ("T1", "S"), ("T2", "S"), ("T3", "S")]), 4);
 check EARLY == "C0 T1 T2 CV T3"
-
-// Only short jobs, then only compile jobs: arrival order.
-let P6 = new_lock(TMP, "plain");
-let PLAIN = order_after(P6, arrive_all(P6, Sim { waiting = [], active = "", order = [] }, [("T1", "S"), ("T2", "S"), ("C1", "B"), ("C2", "B")]), 4);
+// Only short jobs, then only compiles: arrival order.
+let PLAIN = order_after(arrive_all(sim(), [("T1", "S"), ("T2", "S"), ("C1", "B"), ("C2", "B")]), 4);
 check PLAIN == "T1 T2 C1 C2"
 
-// ---------------------------------------------------------------- dead owners
-
-/// The pid of a process that ended and was collected.
-fn dead_pid() -> int {
-    let c = process::spawn("true", [], SpawnOpts::new())!;
-    let _st = c.wait()!;
-    c.pid()
+// A job that never fits next to others cannot be passed forever: after
+// four later arrivals start, it is due and nothing else starts.
+fn big_waits() -> [str] @scans {
+    let room = Room { total = 65536, avail = 60000, floor = 1000, slots = 8, mem_budget = true, held = 0, services = [] };
+    let big = Want { name = "BIG", seq = 1, class = "B", birth = 0, mem = 50000, cpus = 8, est = 600, alone = false, scope = "", passed = 0 };
+    let running = [Busy { mem = 2000, rss = 2000, cpus = 1, alone = false, scope = "" }];
+    let seen: [str] = [];
+    let n = 2;
+    while n < 9 {
+        let small = Want { name = f"T{n}", seq = n, class = "S", birth = 0, mem = 1000, cpus = 1, est = 60, alone = false, scope = "", passed = 0 };
+        let pl = plan([big, small], running, room, 0, 0, FAIR, false);
+        seen.push(if pl.admit.len() == 0 { "-" } else { pl.admit[0] });
+        for (nm, c) in pl.passed {
+            if nm == "BIG" {
+                big.passed = c;
+            }
+        }
+        n += 1;
+    }
+    seen
 }
-
-let P7 = new_lock(TMP, "dead");
-let GONE = dead_pid();
-check !process::pid_alive(GONE)
-// A waiting ticket of a dead owner is removed, and the live one runs.
-let DEAD_W = enqueue(P7, "B", GONE);
-let LIVE_W = enqueue(P7, "S", ME);
-let DEAD_BEFORE = names(P7);
-let DEAD_LOOK = select(P7, LIVE_W, 2, 4);
-let DEAD_AFTER = names(P7);
-check DEAD_BEFORE == ["w-" + DEAD_W, "w-" + LIVE_W]
-check DEAD_LOOK == "active"
-check DEAD_AFTER == ["a-" + LIVE_W]
-release_ticket(P7, LIVE_W);
-// A file that is not a ticket is removed.
-let _junk = put_file(P7.qdir + "/w-junk", "") absolve |_| false;
-let _junk2 = put_file(P7.qdir + "/a-junk", "") absolve |_| false;
-let AFTER_JUNK = enqueue(P7, "S", ME);
-let JUNK_LOOK = select(P7, AFTER_JUNK, 2, 4);
-let JUNK_AFTER = names(P7);
-check JUNK_LOOK == "active"
-check JUNK_AFTER == ["a-" + AFTER_JUNK]
-release_ticket(P7, AFTER_JUNK);
-// An active ticket of a dead owner stays while the holder record names a
-// live process, and goes when the record does.
-let DEAD_A = ticket_name(90, GONE, "B", 0);
-let _da = put_file(P7.qdir + "/a-" + DEAD_A, "") absolve |_| false;
-let _m1 = write_meta(P7, ME, now_s(), "/somewhere", "sleep 30");
-let BEHIND = enqueue(P7, "S", ME);
-let BEHIND_LOOK = select(P7, BEHIND, 2, 4);
-let BEHIND_NAMES = names(P7);
-let LIVE_LINE = holder_line(P7);
-check BEHIND_LOOK == "wait"
-check BEHIND_NAMES == ["a-" + DEAD_A, "w-" + BEHIND]
-check LIVE_LINE.starts_with(f"held by pid {ME} (sleep 30) since ") && LIVE_LINE.ends_with("s, in /somewhere")
-let _m2 = write_meta(P7, GONE, now_s(), "/somewhere", "sleep 30");
-let DEAD_LINE = holder_line(P7);
-let BEHIND_LOOK2 = select(P7, BEHIND, 2, 4);
-let BEHIND_NAMES2 = names(P7);
-check DEAD_LINE == ""
-check BEHIND_LOOK2 == "active"
-check BEHIND_NAMES2 == ["a-" + BEHIND]
-
-// A zombie owner counts as dead: it never releases its ticket.
-let ZOMBIE = process::spawn("true", [], SpawnOpts::new())!;
-time::sleep_ms(300);
-let ZOMBIE_LIVE = pid_live(ZOMBIE.pid(), zombie_pids());
-let SELF_LIVE = pid_live(ME, zombie_pids());
-check !ZOMBIE_LIVE
-check SELF_LIVE
-
-// Markers and the record of a dead holder are removed; live ones stay.
-let P8 = new_lock(TMP, "stale");
-let _h1 = put_file(f"{P8.lock}.held.{GONE}", "") absolve |_| false;
-let _h2 = put_file(f"{P8.lock}.held.{ME}", "") absolve |_| false;
-let _m3 = write_meta(P8, GONE, now_s(), "/somewhere", "cargo build");
-sweep_stale(P8);
-let STALE_SWEPT = !fs::is_file(f"{P8.lock}.held.{GONE}") && fs::is_file(f"{P8.lock}.held.{ME}") && !fs::is_file(P8.meta);
-check STALE_SWEPT
-let _m4 = write_meta(P8, ME, now_s(), "/somewhere", "cargo build | tee log");
-sweep_stale(P8);
-check fs::is_file(P8.meta) && meta_pid(P8) == ME
-check holder_line(P8).contains("(cargo build | tee log)")
-
-// The lock directory of the old mkdir tool: an empty one is removed, and one
-// with other files in it is not touched.
-let P9 = new_lock(TMP, "legacy");
-fs::make_dir(P9.lock)!;
-let _lp = put_file(P9.lock + "/pid", f"{GONE}\n") absolve |_| false;
-let LEGACY_REMOVED = sweep_legacy(P9) && !fs::exists(P9.lock);
-check LEGACY_REMOVED
-fs::make_dir(P9.lock)!;
-let _lo = put_file(P9.lock + "/other", "x") absolve |_| false;
-let LEGACY_KEPT = !sweep_legacy(P9) && fs::is_file(P9.lock + "/other");
-check LEGACY_KEPT
+let BIG_WAITS = big_waits();
+check BIG_WAITS == ["T2", "T3", "T4", "T5", "-", "-", "-"]
 
 // ---------------------------------------------------------------- the tool as a process
 
 /// The directory of this file, tools/lib.
 fn lib_dir() -> str {
     fs::realpath(f"{Path::here()}") absolve |_| f"{Path::here()}"
+}
+
+let TMP = fs::mkdtemp("build-lock-unit-")!;
+let ME = sys::pid();
+
+fn new_lock(name: str) -> Paths {
+    fs::make_dir(f"{TMP}/{name}") absolve |_exists| {};
+    paths_for(f"{TMP}/{name}/lock")
 }
 
 fn tool_env(p: Paths, extra: [(str, str)]) -> {str} {
@@ -294,8 +173,16 @@ fn tool_env(p: Paths, extra: [(str, str)]) -> {str} {
     env["DSA_LOCK_DISKFREE_GB"] = "0";
     env["DSA_LOCK_QUEUE_POLL"] = "0.02";
     env["DSA_LOCK_TICK"] = "0.05";
+    env["DSA_LOCK_STATS_POLL"] = "0.05";
     env["DSA_LOCK_BEAT"] = "0.1";
     env["DSA_LOCK_GRACE"] = "1";
+    env["DSA_LOCK_CPU_SLOTS"] = "8";
+    env["DSA_LOCK_MEM_TOTAL_MB"] = "65536";
+    env["DSA_LOCK_HISTORY"] = p.lock + ".history.tsv";
+    // The host's own services (a Vite, a browser) and its systemd slice
+    // must not change a test.
+    env["DSA_LOCK_SERVICES"] = "";
+    env["DSA_LOCK_SLICE"] = "";
     for (k, v) in extra {
         env[k] = v;
     }
@@ -336,11 +223,58 @@ fn file_pid(path: str) -> int {
     (fs::read(path) absolve |_| "").trim().to_int() ?? -1
 }
 
-let PA = new_lock(TMP, "tool");
+/// The ticket files of the queue, by state.
+fn names(p: Paths) -> [str] {
+    (fs::list_dir(p.jobs) absolve |_| []).map(|f: str| base_of(f)).filter(|b: str| !b.starts_with(".")).sorted()
+}
+
+fn running_pids(p: Paths) -> [int] {
+    names(p).filter(|b: str| b.starts_with("r-")).map(|b: str| parse_ticket(b)!.pid)
+}
+
+/// A job that starts and waits until it is stopped; `pid_file` gets its pid.
+fn sleeper(pid_file: str) -> [str] {
+    ["sh", "-c", f"echo $$ > '{pid_file}'; exec sleep 30"]
+}
+
+fn cat(a: [str], b: [str]) -> [str] {
+    let out: [str] = [];
+    for x in a {
+        out.push(x);
+    }
+    for x in b {
+        out.push(x);
+    }
+    out
+}
+
+fn stop(c: Child, pid: int) {
+    process::kill_pid(pid, "SIGKILL") absolve |_gone| false;
+    let _w = c.wait() absolve |_| process::ExitStatus { code = null, signal = null };
+}
+
+/// True when this process can take the exclusive lock now.
+fn exclusive_free(path: str) -> bool {
+    match take_lock(path, false) absolve |_| null {
+        null => false,
+        l => {
+            l!.unlock();
+            true
+        },
+    }
+}
+
+/// The last row of the history.
+fn last_row(p: Paths) -> Row? {
+    let rows = (fs::read(p.lock + ".history.tsv") absolve |_| "").split("\n").filter(|l: str| l != "" && !l.starts_with("#"));
+    if rows.len() == 0 { null } else { parse_row(rows[rows.len() - 1]) }
+}
+
+let PA = new_lock("tool");
 
 // The command line.
 let USAGE = tool(PA, [], []);
-check USAGE.code == 2 && USAGE.stderr.contains("usage: build-lock [--scope <rust|wasm|web|e2e|all>] [--status|--try] <cmd...>")
+check USAGE.code == 2 && USAGE.stderr.contains("usage: build-lock [--scope <rust|wasm|web|e2e|all>]")
 let BAD_FLAG = tool(PA, ["--nope", "true"], []);
 check BAD_FLAG.code == 2 && BAD_FLAG.stderr.contains("build-lock: unknown flag --nope")
 let ONLY_TRY = tool(PA, ["--try"], []);
@@ -348,173 +282,266 @@ check ONLY_TRY.code == 2
 let FREE = tool(PA, ["--status"], []);
 check FREE.code == 0 && FREE.stdout.trim() == "free"
 
-// The job's exit code and environment, and a clean lock after it.
-let EXIT3 = tool(PA, ["sh", "-c", "echo $DSA_LOCK_INSIDE $DSA_LOCK_HOLD $DSA_LOCK_TRY; cat \"$DSA_LOCK_META\"; exit 3"], []);
+// The job's exit code, output and environment, and a clean queue after it.
+let EXIT3 = tool(PA, ["sh", "-c", "echo $DSA_LOCK_INSIDE $DSA_LOCK_TRY $DSA_LOCK_HOLD.; cat \"$DSA_LOCK_META\"; echo to-stderr >&2; exit 3"], []);
 check EXIT3.code == 3
-check EXIT3.stdout.split("\n")[0] == "1 300 0"
-check meta_fields(EXIT3.stdout.split("\n")[1])[3].starts_with("sh -c echo")
-let EXIT3_CLEAN = !fs::is_file(PA.meta) && names(PA) == [];
+check EXIT3.stdout.split("\n")[0] == "1 0 ."
+check EXIT3.stdout.contains("\ncmd=sh -c echo $DSA_LOCK_INSIDE") && EXIT3.stdout.contains("\nmem=4096\n")
+check EXIT3.stderr.contains("to-stderr")
+let EXIT3_CLEAN = names(PA) == [];
 check EXIT3_CLEAN
+let EXIT3_ROW = last_row(PA);
+check EXIT3_ROW != null && EXIT3_ROW!.outcome == "fail" && EXIT3_ROW!.code == 3 && EXIT3_ROW!.class == "S"
 let DASHES = tool(PA, ["--", "sh", "-c", "exit 5"], []);
 check DASHES.code == 5
 let NO_PROGRAM = tool(PA, [TMP + "/no-such-program"], []);
 let NO_PROGRAM_NAMES = names(PA);
 check NO_PROGRAM.code == 127 && NO_PROGRAM.stderr.contains("build-lock: cannot start")
 check NO_PROGRAM_NAMES == []
-let BUILD_HOLD_SEEN = tool(PA, ["sh", "-c", "echo $DSA_LOCK_HOLD $DSA_LOCK_TICKS", "cargo", "build"], [("DSA_LOCK_TIMEOUT", "9999")]);
-check BUILD_HOLD_SEEN.stdout.trim() == "1200 24000"
+// A caller's hard limit is in DSA_LOCK_HOLD.
+let HOLD_SEEN = tool(PA, ["sh", "-c", "echo $DSA_LOCK_HOLD"], [("DSA_LOCK_TIMEOUT", "9.5")]);
+check HOLD_SEEN.stdout.trim() == "9.5"
 
-// A holder, a refused --try, and the recovery after kill -9 of the holder.
-let JOB_PID_FILE = TMP + "/job.pid";
-let HOLDER = tool_start(PA, ["sh", "-c", f"echo $$ > '{JOB_PID_FILE}'; exec sleep 30"], []);
-let HELD_NOW = until(5000, || -> bool { file_pid(JOB_PID_FILE) > 0 && process::pid_alive(meta_pid(PA)) });
-check HELD_NOW
-let HOLDER_PID = meta_pid(PA);
-let JOB_PID = file_pid(JOB_PID_FILE);
-let MARKER_SEEN = fs::is_file(f"{PA.lock}.held.{HOLDER_PID}");
-check MARKER_SEEN
-// The kernel lock is held: this process cannot take it.
-let TAKEN = match fs::try_lock_exclusive(PA.lock) {
-    null => false,
-    l => {
-        l!.unlock();
-        true
-    },
-};
-check !TAKEN
-let STATUS_HELD = tool(PA, ["--status"], []);
-check STATUS_HELD.stdout.starts_with(f"held by pid {HOLDER_PID} (sh -c echo $$ > ")
-let TRY_HELD = tool(PA, ["--try", "sh", "-c", "echo ran"], []);
-let TRY_HELD_NAMES = names(PA);
-check TRY_HELD.code == 75 && TRY_HELD.stdout.trim() == ""
-// A --try that lost leaves no ticket behind.
-check TRY_HELD_NAMES.len() == 1 && TRY_HELD_NAMES[0].starts_with("a-") && parse_ticket(TRY_HELD_NAMES[0])!.pid == HOLDER_PID
+// The history: an action that ran is in the report.
+let OK_RUN = tool(PA, ["sh", "-c", "echo ok-run"], []);
+check OK_RUN.code == 0 && OK_RUN.stdout.trim() == "ok-run"
+let OK_ROW = last_row(PA)!.outcome == "ok" && last_row(PA)!.key.ends_with(" :: sh -c echo ok-run");
+check OK_ROW
+let HISTORY_STATUS = tool(PA, ["--status"], []);
+check HISTORY_STATUS.stdout.starts_with("free\nhistory ") && HISTORY_STATUS.stdout.contains(" :: sh -c echo ok-run")
 
-process::kill_pid(HOLDER_PID, "SIGKILL") absolve |_gone| false;
-let _hw = HOLDER.wait() absolve |_| process::ExitStatus { code = null, signal = null };
-// The kernel released the lock with the process: no wait, no stale lock.
-let FREED = until(1000, || -> bool {
-    match fs::try_lock_exclusive(PA.lock) {
-        null => false,
-        l => {
-            l!.unlock();
-            true
-        },
-    }
-});
-check FREED
-// The watcher stops the job, which must not run without the lock.
-let JOB_STOPPED = until(3000, || -> bool { !process::pid_alive(JOB_PID) });
-check JOB_STOPPED
-// The dead holder's record, marker and ticket do not stop the next job.
-let KILLED_LINE = holder_line(PA);
-check KILLED_LINE == ""
-let AFTER_KILL = tool(PA, ["--try", "sh", "-c", "echo ran"], []);
-let AFTER_KILL_CLEAN = !fs::is_file(PA.meta) && !fs::is_file(f"{PA.lock}.held.{HOLDER_PID}") && names(PA) == [];
-check AFTER_KILL.code == 0 && AFTER_KILL.stdout.trim() == "ran"
-check AFTER_KILL_CLEAN
-
-// A caller inside a held lock runs at once, also while this process holds
-// the kernel lock.
-let OUTER = fs::try_lock_exclusive(PA.lock);
-let INSIDE = tool(PA, ["sh", "-c", "exit 4"], [("DSA_LOCK_INSIDE", "1")]);
+// r[verify toc.build-executor.admission]
+// Two jobs that fit run together. Memory: 80% of 64 GB available, 20% kept.
+let MEM80 = [("DSA_LOCK_MEMFREE", "20"), ("DSA_LOCK_MEMPROBE", "echo 80")];
+let A_PID_FILE = TMP + "/a.pid";
+let A = tool_start(PA, cat(["--mem", "1G"], sleeper(A_PID_FILE)), MEM80);
+let A_RUNS = until(5000, || -> bool { file_pid(A_PID_FILE) > 0 && running_pids(PA).len() == 1 });
+check A_RUNS
+let A_HOLDER = running_pids(PA)[0];
+let TOGETHER = tool(PA, ["--try", "sh", "-c", "echo together"], MEM80);
+check TOGETHER.code == 0 && TOGETHER.stdout.trim() == "together"
+// The running job holds the shared kernel lock: an old tool's exclusive
+// lock cannot start beside it.
+let EX_WHILE_RUNNING = exclusive_free(PA.lock);
+check !EX_WHILE_RUNNING
+let STATUS_RUNNING = tool(PA, ["--status"], MEM80);
+check STATUS_RUNNING.stdout.starts_with("running 1, waiting 0 · memory ") && STATUS_RUNNING.stdout.contains(f"  run  pid {A_HOLDER} S ")
+// A job that does not fit the memory left waits; --try says so.
+let NO_ROOM = tool(PA, ["--try", "--mem", "30G", "sh", "-c", "echo no"], [("DSA_LOCK_MEMFREE", "20"), ("DSA_LOCK_MEMPROBE", "echo 60")]);
+// A job too large for the machine runs alone.
+let TOO_BIG = tool(PA, ["--try", "--mem", "60G", "sh", "-c", "echo no"], MEM80);
+check TOO_BIG.code == 75 && TOO_BIG.stderr.contains("no room now (alone)")
+check NO_ROOM.code == 75 && NO_ROOM.stdout.trim() == "" && NO_ROOM.stderr.contains("build-lock: --try: no room now (memory)")
+// The CPU budget: two slots, one taken.
+let NO_CPU = tool(PA, ["--try", "--cpus", "2", "sh", "-c", "echo no"], [("DSA_LOCK_CPU_SLOTS", "2"), ("DSA_LOCK_CPUS", "")]);
+check NO_CPU.code == 75 && NO_CPU.stderr.contains("no room now (cpu)")
+// A caller inside a running job runs at once.
+let INSIDE = tool(PA, ["sh", "-c", "exit 4"], [("DSA_LOCK_INSIDE", "1"), ("DSA_LOCK_HELD_PATH", PA.lock)]);
 check INSIDE.code == 4
-// A holder that has no ticket still stops a --try at the kernel lock.
-let TRY_NO_TICKET = tool(PA, ["--try", "true"], []);
-let TRY_NO_TICKET_NAMES = names(PA);
-check TRY_NO_TICKET.code == 75 && TRY_NO_TICKET_NAMES == []
-match OUTER {
-    null => {},
-    l => { l!.unlock(); },
-}
-check OUTER != null
 
-// The hold limit stops the job's whole group and gives 124.
-let KID_PID_FILE = TMP + "/kid.pid";
-let LIMIT_T0 = time::now_ms();
-let LIMIT = tool(PA, ["sh", "-c", f"sleep 30 & echo $! > '{KID_PID_FILE}'; wait"], [("DSA_LOCK_TIMEOUT", "0.2")]);
-let LIMIT_MS = time::now_ms() - LIMIT_T0;
-check LIMIT.code == 124
-check LIMIT.stderr.contains("build-lock: stopped (sh -c sleep 30 & echo $! > ") && LIMIT.stderr.contains(" after 0.2s: a job holds the lock for at most 0.2s. Split it into shorter jobs.")
-check LIMIT_MS < 5000
-let KID_STOPPED = until(2000, || -> bool { file_pid(KID_PID_FILE) > 0 && !process::pid_alive(file_pid(KID_PID_FILE)) });
-let LIMIT_CLEAN = !fs::is_file(PA.meta) && names(PA) == [];
+// Kill -9 of the holder: the kernel lock goes with it, the watcher stops
+// the job, and the next pass removes the ticket.
+let A_JOB = file_pid(A_PID_FILE);
+stop(A, A_HOLDER);
+let A_JOB_STOPPED = until(3000, || -> bool { !process::pid_alive(A_JOB) });
+check A_JOB_STOPPED
+let A_FREED = until(1000, || -> bool { exclusive_free(PA.lock) });
+check A_FREED
+let AFTER_KILL = tool(PA, ["--try", "sh", "-c", "echo ran"], []);
+let AFTER_KILL_NAMES = names(PA);
+check AFTER_KILL.code == 0 && AFTER_KILL.stdout.trim() == "ran"
+check AFTER_KILL_NAMES == []
+
+// r[verify toc.build-executor.progress-stop]
+// A stalled job: no CPU time and no output. The whole tree stops.
+let KID_FILE = TMP + "/kid.pid";
+let STALL_T0 = time::now_ms();
+let STALL = tool(PA, ["sh", "-c", f"sleep 30 & echo $! > '{KID_FILE}'; wait"], [("DSA_LOCK_STALL", "0.5")]);
+let STALL_MS = time::now_ms() - STALL_T0;
+check STALL.code == 124
+check STALL.stderr.contains("build-lock: stopped (sh -c sleep 30 & echo $! > ") && STALL.stderr.contains("): no CPU time and no output for ")
+check STALL_MS < 5000
+let KID_STOPPED = until(2000, || -> bool { file_pid(KID_FILE) > 0 && !process::pid_alive(file_pid(KID_FILE)) });
 check KID_STOPPED
-check LIMIT_CLEAN
+let STALL_ROW = last_row(PA)!.outcome == "stall" && last_row(PA)!.code == 124;
+check STALL_ROW
+let STALL_CLEAN = names(PA) == [];
+check STALL_CLEAN
 
-// The gates refuse a --try with 75 and name the numbers.
-let MEM_TRY = tool(PA, ["--try", "sh", "-c", "echo ran"], [("DSA_LOCK_MEMFREE", "30"), ("DSA_LOCK_MEMPROBE", "echo 12")]);
-check MEM_TRY.code == 75 && MEM_TRY.stdout.trim() == "" && MEM_TRY.stderr.contains("build-lock: --try: 12% memory free, need 30%; not starting (sh -c echo ran). Largest: ")
-let MEM_OK = tool(PA, ["sh", "-c", "echo ran"], [("DSA_LOCK_MEMFREE", "30"), ("DSA_LOCK_MEMPROBE", "echo 31")]);
+// A slow job that prints is not stopped: it runs past the stall window.
+let TICKS = tool(PA, ["sh", "-c", "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do echo tick $i; sleep 0.1; done"], [("DSA_LOCK_STALL", "0.5")]);
+check TICKS.code == 0 && TICKS.stdout.split("\n").filter(|l: str| l.starts_with("tick ")).len() == 15
+// A slow job that computes with no output is not stopped either.
+let BUSY_T0 = time::now_ms();
+let BUSY = tool(PA, ["sh", "-c", "end=$(($(date +%s) + 2)); while [ $(date +%s) -lt $end ]; do :; done; i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"], [("DSA_LOCK_STALL", "0.5")]);
+let BUSY_MS = time::now_ms() - BUSY_T0;
+check BUSY.code == 0 && BUSY_MS > 1000
+let BUSY_ROW = last_row(PA)!.outcome == "ok" && last_row(PA)!.cpu_ms > 500;
+check BUSY_ROW
+
+// Overrun: an action with three good runs of 0.1 s stops at three times
+// its p95 or the floor, even while it prints.
+let LOOP_ARGS = ["sh", "-c", "while :; do echo x; sleep 0.02; done"];
+let LOOP_KEY = action_key(dir_of(dir_of(lib_dir())), fs::realpath(".")!, LOOP_ARGS);
+for _i in 3 {
+    append_row(PA.lock + ".history.tsv", Row { end_ms = 1, key = LOOP_KEY, class = "S", outcome = "ok", code = 0, dur_ms = 100, cpu_ms = 10, peak_mb = 5, threads = 1, inputs = "" });
+}
+let OVER_T0 = time::now_ms();
+// The hard limit of 20 s only keeps a broken overrun rule from hanging the suite.
+let OVER = tool(PA, LOOP_ARGS, [("DSA_LOCK_OVERRUN_FLOOR", "0.4"), ("DSA_LOCK_TIMEOUT", "20")]);
+let OVER_MS = time::now_ms() - OVER_T0;
+check OVER.code == 124 && OVER.stderr.contains("after 400ms: far past its recorded time")
+check OVER_MS < 5000
+let OVER_ROW = last_row(PA)!.outcome == "overrun";
+check OVER_ROW
+// The history gives the need: the next ticket asks 5 MB + 15% + 256 MB.
+let FROM_HISTORY = tool(PA, LOOP_ARGS, [("DSA_LOCK_OVERRUN_FLOOR", "0.2"), ("DSA_LOCK_TIMEOUT", "0.1")]);
+check FROM_HISTORY.code == 124
+
+// A hard limit that a caller asks for.
+let LIMIT = tool(PA, ["sh", "-c", f"sleep 30 & echo $! > '{KID_FILE}.2'; wait"], [("DSA_LOCK_TIMEOUT", "0.3"), ("DSA_LOCK_STALL", "60")]);
+check LIMIT.code == 124 && LIMIT.stderr.contains("at its DSA_LOCK_TIMEOUT of 300ms")
+let LIMIT_KID_STOPPED = until(2000, || -> bool { file_pid(KID_FILE + ".2") > 0 && !process::pid_alive(file_pid(KID_FILE + ".2")) });
+check LIMIT_KID_STOPPED
+
+// The memory wait with nothing else running ends after DSA_LOCK_MEMWAIT.
+let MEM12 = [("DSA_LOCK_MEMFREE", "30"), ("DSA_LOCK_MEMPROBE", "echo 12")];
+let MEM_TRY = tool(PA, ["--try", "sh", "-c", "echo ran"], MEM12);
+check MEM_TRY.code == 75 && MEM_TRY.stdout.trim() == "" && MEM_TRY.stderr.contains("no room now (memory)")
+let MEM_GIVE_UP = tool(PA, ["sh", "-c", "echo ran"], [("DSA_LOCK_MEMFREE", "30"), ("DSA_LOCK_MEMPROBE", "echo 12"), ("DSA_LOCK_MEMWAIT", "0.2")]);
+check MEM_GIVE_UP.code == 75 && MEM_GIVE_UP.stdout.trim() == "" && MEM_GIVE_UP.stderr.contains("build-lock: gave up after 200ms: ")
+let MEM_OK = tool(PA, ["sh", "-c", "echo ran"], [("DSA_LOCK_MEMFREE", "30"), ("DSA_LOCK_MEMPROBE", "echo 90")]);
 check MEM_OK.code == 0 && MEM_OK.stdout.trim() == "ran" && MEM_OK.stderr == ""
-let MEM_GIVE_UP = tool(PA, ["sh", "-c", "echo ran"], [("DSA_LOCK_MEMFREE", "30"), ("DSA_LOCK_MEMPROBE", "echo 12"), ("DSA_LOCK_MEMWAIT", "0.1"), ("DSA_LOCK_MEMPOLL", "0.05")]);
-check MEM_GIVE_UP.code == 75 && MEM_GIVE_UP.stdout.trim() == "" && MEM_GIVE_UP.stderr.contains("build-lock: gave up after 0.1s: 12% memory free, need 30%; did not start (sh -c echo ran).")
+let MEM_CLEAN = names(PA) == [];
+check MEM_CLEAN
+
+// r[verify toc.build-executor.services]
+// A service outside every job holds its reserve for as long as it lives: a
+// job that fits without it waits for memory, and starts after it ends.
+let SVC_ENV = [("DSA_LOCK_MEMFREE", "20"), ("DSA_LOCK_MEMPROBE", "echo 80"), ("DSA_LOCK_SERVICES", "fake:40000:31.477")];
+let SVC = process::spawn("sleep", ["31.477"], SpawnOpts::new().stdin("ignore").stdout("ignore").stderr("ignore"))!;
+let SVC_WAIT = tool(PA, ["--try", "--mem", "1G", "sh", "-c", "echo no"], SVC_ENV);
+let SVC_STATUS = tool(PA, ["--status"], SVC_ENV);
+stop(SVC, SVC.pid());
+let SVC_GONE = tool(PA, ["--try", "--mem", "1G", "sh", "-c", "echo yes"], SVC_ENV);
+check SVC_WAIT.code == 75 && SVC_WAIT.stderr.contains("no room now (memory)")
+check SVC_STATUS.stdout.contains("services outside the jobs can grow by ") && SVC_STATUS.stdout.contains(f"fake pid {SVC.pid()} ")
+check SVC_GONE.code == 0 && SVC_GONE.stdout.trim() == "yes"
+
+// The disk gate.
 let DISK_TRY = tool(PA, ["--try", "sh", "-c", "echo ran"], [("DSA_LOCK_DISKFREE_GB", "20"), ("DSA_LOCK_DISKPROBE", "echo 5")]);
 check DISK_TRY.code == 75 && DISK_TRY.stderr.contains("build-lock: --try: 5 GB free on the disk, need 20 GB; not starting (sh -c echo ran)")
 let PRUNED = TMP + "/pruned";
 let DISK_LOW = tool(PA, ["sh", "-c", "echo ran"], [("DSA_LOCK_DISKFREE_GB", "20"), ("DSA_LOCK_DISKPROBE", "echo 5"), ("DSA_LOCK_DISKPRUNE", f"echo pruned > '{PRUNED}'")]);
 check DISK_LOW.code == 75 && DISK_LOW.stdout.trim() == "" && fs::is_file(PRUNED)
-check DISK_LOW.stderr.contains("build-lock: 5 GB free on the disk, need 20 GB (DSA_LOCK_DISKFREE_GB) before (sh -c echo ran): pruning cargo caches")
 check DISK_LOW.stderr.contains("build-lock: still 5 GB free after the prune; did not start (sh -c echo ran). Largest target dirs: ")
-// A gate that refused leaves the lock free and clean.
-let GATES_CLEAN = !fs::is_file(PA.meta) && names(PA) == [];
-check GATES_CLEAN
-let LAST = tool(PA, ["--status"], []);
-check LAST.stdout.trim() == "free"
+let DISK_CLEAN = names(PA) == [];
+check DISK_CLEAN
+
+// ---------------------------------------------------------------- the old tool
+
+// An old tool's holder has the exclusive kernel lock: nothing starts.
+let PO = new_lock("old");
+let OLD_HOLD = take_lock(PO.lock, false)!;
+let OLD_TRY = tool(PO, ["--try", "sh", "-c", "echo no"], []);
+check OLD_TRY.code == 75 && OLD_TRY.stderr.contains("no room now (old tool)")
+match OLD_HOLD {
+    null => {},
+    l => { l!.unlock(); },
+}
+check OLD_HOLD != null
+// A live ticket in the old queue: nothing starts until it is gone.
+fs::make_dir(PO.legacy_queue)!;
+let OLD_TICKET = f"{PO.legacy_queue}/w-00000000000000000001-{ME}-S-00000000000000000000";
+let _ot = put_file(OLD_TICKET, "");
+let OLD_QUEUED = tool(PO, ["--try", "sh", "-c", "echo no"], []);
+check OLD_QUEUED.code == 75 && OLD_QUEUED.stderr.contains("(old tool)")
+drop_file(OLD_TICKET);
+// A live holder in the old record.
+let _om = put_file(PO.legacy_meta, f"{ME}|{now_s()}|/somewhere|cargo build\n");
+let OLD_META = tool(PO, ["--try", "sh", "-c", "echo no"], []);
+check OLD_META.code == 75
+drop_file(PO.legacy_meta);
+let OLD_GONE = tool(PO, ["--try", "sh", "-c", "echo yes"], []);
+check OLD_GONE.code == 0 && OLD_GONE.stdout.trim() == "yes"
+// An old ticket and an old holder that came after ours do not keep it out:
+// a stream of old jobs must not starve a waiting job.
+let _on = put_file(OLD_TICKET, f"{ME}|{now_s() + 600}|/somewhere|cargo build\n");
+let _onm = put_file(PO.legacy_meta, f"{ME}|{now_s() + 600}|/somewhere|cargo build\n");
+let OLD_NEWER = tool(PO, ["--try", "sh", "-c", "echo newer"], []);
+check OLD_NEWER.code == 0 && OLD_NEWER.stdout.trim() == "newer"
+drop_file(OLD_TICKET);
+drop_file(PO.legacy_meta);
+
+// ---------------------------------------------------------------- a lock that cannot be taken
+
+// The queue mutex is a directory: the lock cannot be taken at all. The
+// tool must stop with 70 and the reason, never wait as if it were busy.
+// The same path reports a platform with no file locks (Windows before
+// LockFileEx, wasm).
+let PE = new_lock("error");
+fs::make_dir(PE.jobs + "/.lock")!;
+let ERR_CHILD = process::spawn(lina_program(dir_of(lib_dir())), tool_args(["--try", "sh", "-c", "echo no"]),
+    SpawnOpts::new().env(tool_env(PE, [])).stdin("ignore").stdout("pipe").stderr("pipe"))!;
+let ERR_ENDED = until(8000, || -> bool { !process::pid_alive(ERR_CHILD.pid()) });
+let ERR_STATUS = if ERR_ENDED { ERR_CHILD.wait() absolve |_| process::ExitStatus { code = null, signal = null } } else {
+    ERR_CHILD.kill("SIGKILL") catch {};
+    process::ExitStatus { code = null, signal = null }
+};
+check ERR_ENDED
+check ERR_STATUS.code == 70
+// The kernel lock is a directory: a job that was admitted stops with 70.
+let PK = new_lock("lockdir");
+fs::make_dir(PK.lock)!;
+let LOCKDIR = tool(PK, ["--try", "sh", "-c", "echo no"], []);
+check LOCKDIR.code == 70 && LOCKDIR.stderr.contains("build-lock: ") && LOCKDIR.stdout.trim() == ""
+
+// ---------------------------------------------------------------- slice
+
+// On Linux with systemd and a dsa.slice, a job starts in the slice, with an
+// OOM score of 0. Elsewhere the job runs as it is.
+let SLICE_LIVE = sys::os() == "linux" && fs::is_dir("/run/systemd/system") && fs::is_file("/sys/fs/cgroup/dsa.slice/memory.max");
+let PSL = new_lock("slice");
+let SL = tool(PSL, ["sh", "-c", "cat /proc/self/cgroup 2>/dev/null; cat /proc/self/oom_score_adj 2>/dev/null; echo end"], [("DSA_LOCK_SLICE", "dsa.slice")]);
+check SL.code == 0 && SL.stdout.contains("end")
+check !SLICE_LIVE || (SL.stdout.contains("/dsa.slice/") && SL.stdout.contains("\n0\nend"))
+
+// ---------------------------------------------------------------- scopes
 
 // r[verify toc.merge-trains.scoped-lock]
-// Scoped locks: canonical order, disjoint concurrency, same-scope serialization,
-// `--scope all` exclusion, and stale-PID cleanup.
-let PS = new_lock(TMP, "scoped");
+let PS = new_lock("scoped");
 let BAD_SCOPE = tool(PS, ["--scope", "bogus", "true"], []);
 check BAD_SCOPE.code == 2 && BAD_SCOPE.stderr.contains("unknown scope bogus")
 let MISSING_SCOPE = tool(PS, ["--scope"], []);
 check MISSING_SCOPE.code == 2 && MISSING_SCOPE.stderr.contains("--scope needs a value")
-
-let RUST_P = paths_for(scope_lock_path(PS.lock, "rust"));
-let WEB_P = paths_for(scope_lock_path(PS.lock, "web"));
-check RUST_P.lock == PS.lock + "-rust" && WEB_P.lock == PS.lock + "-web"
-
-// Hold rust scope while testing web concurrency and rust collision.
-let RUST_PID_FILE = TMP + "/rust-job.pid";
-let RUST_HOLDER = tool_start(PS, ["--scope", "rust", "sh", "-c", f"echo $$ > '{RUST_PID_FILE}'; exec sleep 30"], []);
-let RUST_HELD = until(5000, || -> bool { file_pid(RUST_PID_FILE) > 0 && process::pid_alive(meta_pid(RUST_P)) });
-check RUST_HELD
-// Disjoint scope (`web`) runs concurrently without waiting.
-let WEB_CONCURRENT = tool(PS, ["--scope", "web", "--try", "sh", "-c", "echo web-ok:$DSA_LOCK_HELD_SCOPES"], []);
-check WEB_CONCURRENT.code == 0 && WEB_CONCURRENT.stdout.trim() == "web-ok:web"
-// Same scope (`rust`) collides and returns 75.
-let RUST_COLLIDE = tool(PS, ["--scope", "rust", "--try", "sh", "-c", "echo should-not-run"], []);
-check RUST_COLLIDE.code == 75 && RUST_COLLIDE.stdout.trim() == ""
-// `--scope all` collides with the held `rust` scope and leaves global free.
-let ALL_COLLIDE = tool(PS, ["--scope", "all", "--try", "sh", "-c", "echo should-not-run"], []);
-check ALL_COLLIDE.code == 75 && ALL_COLLIDE.stdout.trim() == ""
-let ALL_STATUS = tool(PS, ["--scope", "all", "--status"], []);
-check ALL_STATUS.code == 0 && ALL_STATUS.stdout.contains("lock-rust: held by pid")
-// Re-entry inside rust covers rust.
-let RUST_REENTER = tool(PS, ["--scope", "rust", "sh", "-c", "exit 6"], [("DSA_LOCK_INSIDE", "1"), ("DSA_LOCK_HELD_SCOPES", "rust")]);
-check RUST_REENTER.code == 6
-// Kill rust holder and confirm scoped lock + stale record recover cleanly.
-let RUST_HOLDER_PID = meta_pid(RUST_P);
-process::kill_pid(RUST_HOLDER_PID, "SIGKILL") absolve |_gone| false;
-let _rw = RUST_HOLDER.wait() absolve |_| process::ExitStatus { code = null, signal = null };
-let RUST_STOPPED = until(3000, || -> bool { !process::pid_alive(file_pid(RUST_PID_FILE)) });
-check RUST_STOPPED
-let _rm = write_meta(RUST_P, GONE, now_s(), "/somewhere", "cargo check");
-let _rh = put_file(f"{RUST_P.lock}.held.{GONE}", "") absolve |_| false;
-let RUST_AFTER = tool(PS, ["--scope", "rust", "--try", "sh", "-c", "echo rust-recovered"], []);
-check RUST_AFTER.code == 0 && RUST_AFTER.stdout.trim() == "rust-recovered"
-let RUST_CLEAN = !fs::is_file(RUST_P.meta) && !fs::is_file(f"{RUST_P.lock}.held.{GONE}") && names(RUST_P) == [];
-check RUST_CLEAN
-// `--scope all` acquires cleanly when all scopes are free and sets held scopes=all.
+let R_PID_FILE = TMP + "/rust.pid";
+let R = tool_start(PS, cat(["--scope", "rust"], sleeper(R_PID_FILE)), []);
+let R_RUNS = until(5000, || -> bool { file_pid(R_PID_FILE) > 0 && running_pids(PS).len() == 1 });
+check R_RUNS
+// A different scope runs beside it.
+let WEB = tool(PS, ["--scope", "web", "--try", "sh", "-c", "echo web-ok:$DSA_LOCK_HELD_SCOPES"], []);
+check WEB.code == 0 && WEB.stdout.trim() == "web-ok:web"
+// The same scope waits.
+let RUST_AGAIN = tool(PS, ["--scope", "rust", "--try", "sh", "-c", "echo no"], []);
+check RUST_AGAIN.code == 75 && RUST_AGAIN.stderr.contains("(scope rust)")
+// `all` runs alone.
+let ALL_BUSY = tool(PS, ["--scope", "all", "--try", "sh", "-c", "echo no"], []);
+check ALL_BUSY.code == 75 && ALL_BUSY.stderr.contains("(alone)")
+// DSA_BUILD_SCOPE is the default scope.
+let ENV_SCOPE = tool(PS, ["--try", "sh", "-c", "echo no"], [("DSA_BUILD_SCOPE", "rust")]);
+check ENV_SCOPE.code == 75
+let R_HOLDER = running_pids(PS)[0];
+let R_JOB = file_pid(R_PID_FILE);
+stop(R, R_HOLDER);
+let R_STOPPED = until(3000, || -> bool { !process::pid_alive(R_JOB) });
+check R_STOPPED
 let ALL_RUN = tool(PS, ["--scope", "all", "--try", "sh", "-c", "echo $DSA_LOCK_HELD_SCOPES"], []);
 check ALL_RUN.code == 0 && ALL_RUN.stdout.trim() == "all"
-let ALL_FREE = tool(PS, ["--scope", "all", "--status"], []);
-check ALL_FREE.code == 0 && ALL_FREE.stdout.trim() == "free"
+let ALL_FREE = tool(PS, ["--status"], []);
+check ALL_FREE.code == 0 && ALL_FREE.stdout.starts_with("free")
 
 // Cleanup. This is the last check, so it runs after every check above.
 check {
-    let _z = ZOMBIE.wait() absolve |_| process::ExitStatus { code = null, signal = null };
     fs::remove_dir(TMP) absolve |_gone| {};
     !fs::exists(TMP)
 }
