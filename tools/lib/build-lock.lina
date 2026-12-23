@@ -648,9 +648,16 @@ struct Room {
     /// False when there is no memory budget (gate off, or no probe number).
     mem_budget: bool,
     /// The memory that long-running services outside every job can still
-    /// grow into: the sum of their reserve minus their resident size.
+    /// grow into: the sum of their reserve minus their resident size. With
+    /// a job slice, only the services in the slice count.
     held: int,
     services: [Service],
+    /// The memory.max of the job slice in MB, or 0 when jobs start in no
+    /// slice.
+    slice_cap: int,
+    /// The free room of the job slice in MB: its limit less the memory in
+    /// use, where clean file pages count as free.
+    slice_room: int,
 }
 
 /// A long-running service outside every job (a Vite server, a browser, a
@@ -660,6 +667,8 @@ struct Service {
     pid: int,
     rss: int,
     reserve: int,
+    /// True when the service runs in the job slice.
+    in_slice: bool,
 }
 
 struct Rules {
@@ -684,9 +693,10 @@ struct Plan {
 
 /// The memory a job can use at most when it runs alone.
 fn largest_need(room: Room) -> int {
-    room.total - 2 * room.floor
+    if room.slice_cap > 0 { room.slice_cap } else { room.total - 2 * room.floor }
 }
 
+// r[impl toc.build-executor.slice-admission]
 /// Why `w` does not fit next to `busy`, or "" when it fits.
 fn fit_reason(w: Want, busy: [Busy], room: Room) -> str {
     let alone = w.alone || (room.mem_budget && w.mem > largest_need(room));
@@ -718,7 +728,15 @@ fn fit_reason(w: Want, busy: [Busy], room: Room) -> str {
             }
         }
         let need = if w.mem > largest_need(room) { largest_need(room) } else { w.mem };
-        if room.avail - growth - need < room.floor {
+        if room.slice_cap > 0 {
+            // The slice has its own limit, and it keeps the rest of the
+            // machine safe: the machine floor does not come out of it. A
+            // job alone in the slice always starts, as its need is at most
+            // the slice limit.
+            if busy.len() > 0 && room.slice_room - growth - need < 0 {
+                return "memory";
+            }
+        } else if room.avail - growth - need < room.floor {
             return "memory";
         }
     }
@@ -868,13 +886,20 @@ struct Row {
     threads: int,
     /// The digest of the action's inputs; "" until the action graph has one.
     inputs: str,
+    /// The test threads the job ran with; 0 when it is not a test job.
+    tthreads: int,
+    /// Where `peak_mb` comes from: "cg" for the job's own cgroup, "tree"
+    /// for the sum of its processes' resident sizes. Shared pages count once
+    /// in a cgroup but once per process in a tree, so a tree peak of a
+    /// browser job can be far too high.
+    peak_src: str,
 }
 
-const HISTORY_HEADER = "# build-lock history v1: end_ms key class outcome code dur_ms cpu_ms peak_mb threads inputs\n";
+const HISTORY_HEADER = "# build-lock history v2: end_ms key class outcome code dur_ms cpu_ms peak_mb threads inputs tthreads peak_src\n";
 
 fn render_row(r: Row) -> str {
     [f"{r.end_ms}", one_line(r.key), r.class, r.outcome, f"{r.code}", f"{r.dur_ms}", f"{r.cpu_ms}",
-     f"{r.peak_mb}", f"{r.threads}", one_line(r.inputs)].join("\t") + "\n"
+     f"{r.peak_mb}", f"{r.threads}", one_line(r.inputs), f"{r.tthreads}", r.peak_src].join("\t") + "\n"
 }
 
 fn parse_row(line: str) -> Row? {
@@ -893,6 +918,8 @@ fn parse_row(line: str) -> Row? {
         peak_mb = c[7].to_int() ?? 0,
         threads = c[8].to_int() ?? 0,
         inputs = c[9],
+        tthreads = if c.len() > 10 { c[10].to_int() ?? 0 } else { 0 },
+        peak_src = if c.len() > 11 { c[11] } else { "tree" },
     }
 }
 
@@ -908,6 +935,12 @@ struct Estimate {
     /// The most cores a good run used on average; 0 with none.
     cores: int,
     threads: int,
+    /// The largest peak per test thread of the last test runs, in MB; 0
+    /// with none.
+    per_thread_mb: int,
+    /// The test threads and the outcome of the last run that started.
+    tthreads: int,
+    last_outcome: str,
 }
 
 /// Nearest-rank percentile of a list of times.
@@ -932,14 +965,28 @@ fn estimate(rows: [Row]) -> Estimate {
     }
     let ok = last.filter(|r: Row| r.outcome == "ok");
     let durs = ok.map(|r: Row| r.dur_ms);
+    let started = last.filter(|r: Row| r.outcome != "nostart");
+    // Cgroup peaks are the job's own. Once an action has a run that ended
+    // ok with one, the tree peaks of its older runs no longer count. A run
+    // that failed early has a small peak, so it alone does not replace them.
+    let own = started.filter(|r: Row| r.peak_src == "cg");
+    let own_ok = own.filter(|r: Row| r.outcome == "ok");
+    let peaks = if own_ok.len() > 0 { own } else { started };
     let peak = 0;
     let threads = 0;
-    for r in last {
-        if r.outcome != "nostart" {
-            if r.peak_mb > peak { peak = r.peak_mb; }
-            if r.threads > threads { threads = r.threads; }
+    let per_thread = 0;
+    for r in peaks {
+        if r.peak_mb > peak { peak = r.peak_mb; }
+        if r.tthreads > 0 {
+            let pt = (r.peak_mb + r.tthreads - 1) ~/ r.tthreads;
+            if pt > per_thread { per_thread = pt; }
         }
     }
+    for r in started {
+        if r.threads > threads { threads = r.threads; }
+    }
+    let tthreads = if started.len() > 0 { started[started.len() - 1].tthreads } else { 0 };
+    let last_outcome = if started.len() > 0 { started[started.len() - 1].outcome } else { "" };
     let cores = 0;
     for r in ok {
         if r.dur_ms > 0 {
@@ -955,6 +1002,9 @@ fn estimate(rows: [Row]) -> Estimate {
         peak_mb = peak,
         cores,
         threads,
+        per_thread_mb = per_thread,
+        tthreads,
+        last_outcome,
     }
 }
 
@@ -1054,18 +1104,29 @@ struct Need {
 }
 
 /// The need of a job from its declaration, its history and its class.
-fn need_of(declared_mem: int, declared_cpus: int, est: Estimate, class: str, total_mb: int, slots: int) -> Need {
+/// `cap_mb` is the most memory a job can have (the slice limit), or 0. A
+/// test job (`test`) starts with as many test threads as its budget holds,
+/// so it asks for two threads' worth.
+fn need_of(declared_mem: int, declared_cpus: int, est: Estimate, class: str, total_mb: int, slots: int, cap_mb: int, test: bool) -> Need {
     let default_mem = if class == "B" { 12 * 1024 } else { 4 * 1024 };
     let mem = default_mem;
     let source = "default";
     if declared_mem > 0 {
         mem = declared_mem;
         source = "declared";
+    } else if test && est.per_thread_mb > 0 {
+        mem = est.per_thread_mb * (if slots < 2 { 1 } else { 2 }) * 115 ~/ 100 + 256;
+        source = "history per test thread";
     } else if est.peak_mb > 0 {
         mem = est.peak_mb * 115 ~/ 100 + 256;
         source = "history";
     } else if total_mb > 0 && mem > total_mb * 40 ~/ 100 {
         mem = total_mb * 40 ~/ 100;
+    }
+    // A learned need over the slice limit is the slice's whole room: the
+    // job runs alone and gets all of it.
+    if declared_mem <= 0 && cap_mb > 0 && mem > cap_mb {
+        mem = cap_mb;
     }
     let cpus = if declared_cpus > 0 {
         declared_cpus
@@ -1078,6 +1139,100 @@ fn need_of(declared_mem: int, declared_cpus: int, est: Estimate, class: str, tot
     };
     let expect = if est.p50_ms > 0 { est.p50_ms } else if class == "B" { 600000 } else { 120000 };
     Need { mem, cpus = clamp(cpus, 1, if slots < 1 { 1 } else { slots }), est = expect, source }
+}
+
+// r[impl toc.build-executor.test-threads]
+/// True when the command runs Rust tests: `cargo test` or `cargo nextest`.
+fn is_test_cmd(cmd_args: [str]) -> bool {
+    let words = cmd_args.join(" ").split(" ").filter(|w: str| w != "");
+    let after_cargo = false;
+    for w in words {
+        if base_of(w) == "cargo" {
+            after_cargo = true;
+        } else if after_cargo && !w.starts_with("-") && !w.starts_with("+") {
+            if w == "test" || w == "nextest" {
+                return true;
+            }
+            after_cargo = false;
+        }
+    }
+    false
+}
+
+check is_test_cmd(["cargo", "test", "--locked", "-p", "literate-eval", "--lib"]) && is_test_cmd(["cargo +nightly test"]) && is_test_cmd(["/x/cargo", "--locked", "nextest", "run"])
+check is_test_cmd(["sh", "-c", "cargo build && cargo test -p x"]) && !is_test_cmd(["cargo", "build"]) && !is_test_cmd(["npm", "test"]) && !is_test_cmd(["cargo", "run", "--", "test"])
+
+/// The test threads that the caller set: RUST_TEST_THREADS (`rust_env`),
+/// NEXTEST_TEST_THREADS (`nextest_env`), `--test-threads N`, or nextest's
+/// `-j N`. 0 when the caller set none. Cargo's own `-j` is build jobs.
+fn explicit_threads(cmd_args: [str], rust_env: str, nextest_env: str) -> int {
+    for v in [rust_env, nextest_env] {
+        if is_digits(v) && (v.to_int() ?? 0) > 0 {
+            return v.to_int() ?? 0;
+        }
+    }
+    let words = cmd_args.join(" ").split(" ").filter(|w: str| w != "");
+    let nextest = words.contains("nextest");
+    for i in words.len() {
+        let w = words[i];
+        let next = if i + 1 < words.len() { words[i + 1] } else { "" };
+        let named = w == "--test-threads" || (nextest && (w == "-j" || w == "--jobs"));
+        if named && is_digits(next) {
+            return next.to_int() ?? 0;
+        }
+        if w.starts_with("--test-threads=") && is_digits(w.slice(15, w.len())) {
+            return w.slice(15, w.len()).to_int() ?? 0;
+        }
+        if nextest && w.starts_with("-j") && w.len() > 2 && is_digits(w.slice(2, w.len())) {
+            return w.slice(2, w.len()).to_int() ?? 0;
+        }
+    }
+    0
+}
+
+check explicit_threads(["cargo", "test", "--", "--test-threads", "2"], "", "") == 2 && explicit_threads(["cargo test -- --test-threads=3"], "", "") == 3
+check explicit_threads(["cargo", "test", "-j", "8"], "", "") == 0 && explicit_threads(["cargo", "nextest", "run", "-j", "8"], "", "") == 8 && explicit_threads(["cargo nextest run -j4"], "", "") == 4
+check explicit_threads(["cargo", "test"], "5", "") == 5 && explicit_threads(["cargo", "test"], "", "6") == 6 && explicit_threads(["cargo", "test"], "0", "") == 0
+
+/// The test threads for a test job: as many as `budget_mb` holds at
+/// `per_thread_mb` each with 15% to spare, at most `slots`. With no
+/// per-thread history or no budget (-1), `slots`. After a run that the
+/// kernel killed for memory, or that thrashed, at most half the threads of
+/// that run.
+fn pick_threads(per_thread_mb: int, budget_mb: int, slots: int, last_threads: int, last_outcome: str) -> int {
+    let most = if slots < 1 { 1 } else { slots };
+    let t = if per_thread_mb > 0 && budget_mb >= 0 { (budget_mb * 100 ~/ 115) ~/ per_thread_mb } else { most };
+    if last_outcome == "oom" || last_outcome == "thrash" {
+        let was = if last_threads > 0 { last_threads } else { most };
+        if was ~/ 2 < t {
+            t = was ~/ 2;
+        }
+    }
+    clamp(t, 1, most)
+}
+
+check pick_threads(3000, 23000, 16, 0, "") == 6 && pick_threads(0, 23000, 16, 0, "") == 16 && pick_threads(3000, -1, 16, 0, "") == 16
+check pick_threads(1000, 23000, 16, 8, "oom") == 4 && pick_threads(0, 23000, 16, 0, "thrash") == 8 && pick_threads(1000, 23000, 16, 1, "oom") == 1
+check pick_threads(30000, 23000, 16, 0, "ok") == 1 && pick_threads(1000, 500, 0, 0, "") == 1
+
+/// The memory a job that starts now can use, in MB: the free room less
+/// what the other running jobs (`others`) and the services can still grow.
+/// Alone in the slice, the job has the slice's whole room. -1 with no
+/// memory budget.
+fn job_budget(room: Room, others: [Busy]) -> int {
+    let growth = 0;
+    for b in others {
+        if b.mem > b.rss {
+            growth += b.mem - b.rss;
+        }
+    }
+    if !room.mem_budget {
+        -1
+    } else if room.slice_cap > 0 {
+        if others.len() == 0 { room.slice_room } else { clamp(room.slice_room - room.held - growth, 0, room.slice_room) }
+    } else {
+        clamp(room.avail - room.held - growth - room.floor, 0, 1 << 40)
+    }
 }
 
 // ---------------------------------------------------------------- the machine
@@ -1133,39 +1288,20 @@ fn total_mb() -> int {
     if is_digits(bytes) { (bytes.to_int() ?? 0) ~/ 1048576 } else { -1 }
 }
 
-/// Available memory in MB from `total` and the probe, or -1. `floor` is the
-/// memory the machine keeps free.
-fn avail_mb(total: int, floor: int, wd: str) -> int {
+/// Available memory on the machine in MB from `total` and the probe, or -1.
+fn avail_mb(total: int, wd: str) -> int {
     let custom = sys::env("DSA_LOCK_MEMPROBE") ?? "";
     if custom != "" {
         let pct = first_int(probe(custom, wd));
         return if pct < 0 || total < 0 { -1 } else { total * pct ~/ 100 };
     }
     if fs::is_file("/proc/meminfo") {
-        let free = meminfo_mb(fs::read("/proc/meminfo") absolve |_| "").1;
-        return with_slice(free, slice_room_mb(), floor);
+        return meminfo_mb(fs::read("/proc/meminfo") absolve |_| "").1;
     }
     let pct = pressure_free(ran("memory_pressure", []).stdout);
     if pct < 0 || total < 0 { -1 } else { total * pct ~/ 100 }
 }
 
-/// The available memory as the budget sees it, from the machine's free
-/// memory `free`, the free room of the job slice and the machine floor. The
-/// floor keeps memory free on the machine; the slice has its own limit, so
-/// the floor does not come out of the slice room. The budget takes the
-/// floor away again, so the slice room counts with the floor added.
-fn with_slice(free: int, slice_room: int?, floor: int) -> int {
-    if let room? = slice_room {
-        if room + floor < free { room + floor } else { free }
-    } else {
-        free
-    }
-}
-
-check with_slice(40000, null, 12800) == 40000
-check with_slice(40000, 23000, 12800) == 35800
-check with_slice(30000, 23000, 12800) == 30000
-check with_slice(40000, 0, 12800) == 12800
 
 /// The systemd slice that jobs start in, or null when there is none.
 fn job_slice() -> str? {
@@ -1173,11 +1309,30 @@ fn job_slice() -> str? {
     if name == "" || sys::os() != "linux" || !fs::is_dir("/run/systemd/system") {
         return null;
     }
-    if !fs::is_file(f"/sys/fs/cgroup/{name}/memory.max") {
+    if !fs::is_file(f"/sys/fs/cgroup/{slice_dir(name)}/memory.max") {
         return null;
     }
     if on_path("systemd-run") == "" { null } else { name }
 }
+
+/// The cgroup path of a systemd slice under /sys/fs/cgroup. Each dash
+/// makes a level: `a-b.slice` is `a.slice/a-b.slice`.
+fn slice_dir(name: str) -> str {
+    if !name.ends_with(".slice") {
+        return name;
+    }
+    let parts = name.slice(0, name.len() - 6).split("-");
+    let out: [str] = [];
+    let so_far = "";
+    for part in parts {
+        so_far = if so_far == "" { part } else { so_far + "-" + part };
+        out.push(so_far + ".slice");
+    }
+    out.join("/")
+}
+
+check slice_dir("dsa.slice") == "dsa.slice" && slice_dir("dsa-test.slice") == "dsa.slice/dsa-test.slice"
+check slice_dir("a-b-c.slice") == "a.slice/a-b.slice/a-b-c.slice" && slice_dir("x.scope") == "x.scope"
 
 /// The full path of `prog` on PATH, or "".
 fn on_path(prog: str) -> str {
@@ -1206,8 +1361,22 @@ check !runnable("/no/such/dir/prog")
 /// when the cgroup has no limit.
 fn cgroup_room_mb(max_text: str, current_text: str, stat_text: str) -> int? {
     let max = max_text.trim();
+    if !is_digits(max) {
+        return null;
+    }
+    if let used? = used_bytes(current_text, stat_text) {
+        let room = (max.to_int() ?? 0) - used;
+        if room > 0 { room ~/ 1048576 } else { 0 }
+    } else {
+        null
+    }
+}
+
+/// The bytes a cgroup uses from its memory.current and memory.stat text,
+/// with clean file pages taken away, or null.
+fn used_bytes(current_text: str, stat_text: str) -> int? {
     let current = current_text.trim();
-    if !is_digits(max) || !is_digits(current) {
+    if !is_digits(current) {
         return null;
     }
     let stat: {str} = dict::new();
@@ -1220,9 +1389,75 @@ fn cgroup_room_mb(max_text: str, current_text: str, stat_text: str) -> int? {
     let n = |k: str| (stat.get(k) ?? "0").to_int() ?? 0;
     let clean = if stat.get("file") != null { n("file") - n("shmem") - n("file_dirty") - n("file_writeback") } else { n("inactive_file") };
     let used = (current.to_int() ?? 0) - (if clean > 0 { clean } else { 0 });
-    let room = (max.to_int() ?? 0) - (if used > 0 { used } else { 0 });
-    if room > 0 { room ~/ 1048576 } else { 0 }
+    if used > 0 { used } else { 0 }
 }
+
+/// The `total` of the `full` line of a memory.pressure text: the time in
+/// µs in which every task of the cgroup waited for memory. Null when the
+/// text has no such line.
+fn psi_full_us(text: str) -> int? {
+    for line in text.split("\n") {
+        if line.starts_with("full ") {
+            let caps = re"total=([0-9]+)".captures_all(line);
+            if caps.len() > 0 {
+                return caps[0][1].to_int();
+            }
+        }
+    }
+    null
+}
+
+check used_bytes("4294967296\n", "file 1073741824\nshmem 0\n") == 3221225472 && used_bytes("max", "") == null
+check psi_full_us("some avg10=1.00 avg60=0.50 avg300=0.10 total=900\nfull avg10=0.50 avg60=0.20 avg300=0.05 total=123456\n") == 123456
+check psi_full_us("") == null
+
+/// The percent of time a cgroup stalled on memory over the last `window_ms`
+/// before the last sample. Each sample is (time in ms, `full` total in µs),
+/// oldest first. -1 while the samples do not yet span the window.
+fn stall_pct(samples: [(int, int)], window_ms: int) -> int @scans {
+    if samples.len() < 2 || window_ms <= 0 {
+        return -1;
+    }
+    let (now, full_now) = samples[samples.len() - 1];
+    let from = -1;
+    for i in samples.len() - 1 {
+        if samples[i].0 <= now - window_ms {
+            from = i;
+        }
+    }
+    if from < 0 {
+        return -1;
+    }
+    let (then, full_then) = samples[from];
+    if now <= then { -1 } else { (full_now - full_then) * 100 ~/ ((now - then) * 1000) }
+}
+
+/// The samples that `stall_pct` still needs for a window of `window_ms`.
+fn keep_samples(samples: [(int, int)], window_ms: int) -> [(int, int)] @scans {
+    if samples.len() == 0 {
+        return samples;
+    }
+    let now = samples[samples.len() - 1].0;
+    let from = 0;
+    for i in samples.len() {
+        if samples[i].0 <= now - window_ms {
+            from = i;
+        }
+    }
+    let out: [(int, int)] = [];
+    for i in samples.len() {
+        if i >= from {
+            out.push(samples[i]);
+        }
+    }
+    out
+}
+
+check stall_pct([(0, 0), (5000, 4000000)], 10000) == -1
+check stall_pct([(0, 0), (5000, 2000000), (10000, 6000000)], 10000) == 60
+check stall_pct([(0, 0), (5000, 2000000), (10000, 6000000)], 5000) == 80
+check stall_pct([(0, 0)], 10) == -1
+check keep_samples([(0, 0), (5000, 1), (10000, 2), (15000, 3)], 10000) == [(5000, 1), (10000, 2), (15000, 3)]
 
 check cgroup_room_mb("25769803776\n", "4294967296\n", "inactive_file 1073741824\nanon 1\nactive_file 5\n") == 21504
 check cgroup_room_mb("25769803776\n", "21185380352\n", "inactive_file 5562695680\nanon 727711744\nfile 20146290688\nshmem 0\nfile_dirty 0\nfile_writeback 0\nactive_file 14583595008\n") == 23585
@@ -1230,14 +1465,21 @@ check cgroup_room_mb("25769803776\n", "4294967296\n", "file 3221225472\nshmem 10
 check cgroup_room_mb("max\n", "4294967296\n", "") == null
 check cgroup_room_mb("1048576\n", "4294967296\n", "") == 0
 
-/// The free room of the job slice in MB, or null.
-fn slice_room_mb() -> int? {
+/// The memory.max of the job slice and its free room, in MB, or null when
+/// jobs start in no slice or the slice has no limit.
+fn slice_mem() -> (int, int)? {
     let name = job_slice() ?? "";
     if name == "" {
         return null;
     }
-    let dir = f"/sys/fs/cgroup/{name}";
-    cgroup_room_mb(read_or_empty(f"{dir}/memory.max"), read_or_empty(f"{dir}/memory.current"), read_or_empty(f"{dir}/memory.stat"))
+    let dir = f"/sys/fs/cgroup/{slice_dir(name)}";
+    let max = read_or_empty(f"{dir}/memory.max").trim();
+    let room = cgroup_room_mb(max, read_or_empty(f"{dir}/memory.current"), read_or_empty(f"{dir}/memory.stat"));
+    if let r? = room {
+        ((max.to_int() ?? 0) ~/ 1048576, r)
+    } else {
+        null
+    }
 }
 
 fn read_or_empty(path: str) -> str {
@@ -1245,10 +1487,12 @@ fn read_or_empty(path: str) -> str {
 }
 
 /// `cmd_args` as it starts in `slice`: a transient scope keeps the pid, so
-/// the watcher sees the job itself.
-fn in_slice(cmd_args: [str], slice: str?) -> [str] {
+/// the watcher sees the job itself. The scope is the unit `unit`, so the job
+/// has its own cgroup: its memory, its memory pressure and its OOM kills
+/// are its own.
+fn in_slice(cmd_args: [str], slice: str?, unit: str) -> [str] {
     if let name? = slice {
-        let out = ["systemd-run", "--scope", "--quiet", "--collect", f"--slice={name}", "--"];
+        let out = ["systemd-run", "--scope", "--quiet", "--collect", f"--unit={unit}", f"--slice={name}", "--"];
         for a in cmd_args {
             out.push(a);
         }
@@ -1258,8 +1502,8 @@ fn in_slice(cmd_args: [str], slice: str?) -> [str] {
     }
 }
 
-check in_slice(["cargo", "build"], "dsa.slice") == ["systemd-run", "--scope", "--quiet", "--collect", "--slice=dsa.slice", "--", "cargo", "build"]
-check in_slice(["cargo", "build"], null) == ["cargo", "build"]
+check in_slice(["cargo", "build"], "dsa.slice", "dsa-job-7-1") == ["systemd-run", "--scope", "--quiet", "--collect", "--unit=dsa-job-7-1", "--slice=dsa.slice", "--", "cargo", "build"]
+check in_slice(["cargo", "build"], null, "dsa-job-7-1") == ["cargo", "build"]
 
 /// CPU slots: DSA_LOCK_CPU_SLOTS, or the number of cores.
 fn cpu_slots() -> int {
@@ -1275,8 +1519,9 @@ fn cpu_slots() -> int {
 fn room_now(floor_pct: int, wd: str) -> Room {
     let total = total_mb();
     let floor = if total > 0 { total * floor_pct ~/ 100 } else { 0 };
-    let avail = if floor_pct == 0 { -1 } else { avail_mb(total, floor, wd) };
+    let avail = if floor_pct == 0 { -1 } else { avail_mb(total, wd) };
     let budget = floor_pct > 0 && total > 0 && avail >= 0;
+    let (cap, sroom) = if floor_pct == 0 { (0, 0) } else { slice_mem() ?? (0, 0) };
     Room {
         total = if total > 0 { total } else { 0 },
         avail = if avail > 0 { avail } else { 0 },
@@ -1285,6 +1530,8 @@ fn room_now(floor_pct: int, wd: str) -> Room {
         mem_budget = budget,
         held = 0,
         services = [],
+        slice_cap = cap,
+        slice_room = sroom,
     }
 }
 
@@ -1592,10 +1839,36 @@ fn find_services(procs: [CmdProc], jobs: [int], rules: [ServiceRule]) -> [Servic
                 }
             }
         }
-        out.push(Service { names = names.join("+"), pid, rss = rss_kb ~/ 1024, reserve });
+        out.push(Service { names = names.join("+"), pid, rss = rss_kb ~/ 1024, reserve, in_slice = false });
     }
     out
 }
+
+/// The services with `in_slice` set from their cgroup.
+fn mark_in_slice(services: [Service], slice: str?) -> [Service] {
+    let name = slice ?? "";
+    let dir = slice_dir(name);
+    let out: [Service] = [];
+    for v in services {
+        let cg = read_or_empty(f"/proc/{v.pid}/cgroup");
+        out.push(Service { names = v.names, pid = v.pid, rss = v.rss, reserve = v.reserve, in_slice = name != "" && in_cgroup(cg, dir) });
+    }
+    out
+}
+
+/// True when the /proc/PID/cgroup text `cg` puts the process under the
+/// cgroup path `dir`.
+fn in_cgroup(cg: str, dir: str) -> bool {
+    for line in cg.split("\n") {
+        if line.starts_with("0::/") {
+            let path = line.slice(3, line.len()).trim();
+            return path == "/" + dir || path.starts_with("/" + dir + "/");
+        }
+    }
+    false
+}
+
+check in_cgroup("0::/dsa.slice/dsa-job-1-2.scope\n", "dsa.slice") && !in_cgroup("0::/user.slice/session-1.scope\n", "dsa.slice") && !in_cgroup("0::/dsa.slicex/a\n", "dsa.slice")
 
 /// The memory the services can still grow into.
 fn held_by(services: [Service]) -> int {
@@ -1717,23 +1990,73 @@ struct Limits {
     stall_ms: int,
     overrun_ms: int,
     timeout_ms: int,
+    /// The window of the memory-stall rule, and the percent of it in
+    /// which the job may stall on memory. 0 turns the rule off.
+    memstall_ms: int,
+    memstall_pct: int,
 }
 
 // r[impl toc.build-executor.progress-stop]
 /// "" while the job may run on, else the rule that stops it: "timeout",
-/// "overrun" or "stall".
-fn verdict(lim: Limits, elapsed_ms: int, quiet_ms: int) -> str {
+/// "overrun", "thrash" or "stall". `mem_pct` is the percent of the last
+/// `memstall_ms` in which the job's cgroup stalled on memory, or -1.
+fn verdict(lim: Limits, elapsed_ms: int, quiet_ms: int, mem_pct: int) -> str {
     if lim.timeout_ms > 0 && elapsed_ms >= lim.timeout_ms {
         return "timeout";
     }
     if lim.overrun_ms > 0 && elapsed_ms >= lim.overrun_ms {
         return "overrun";
     }
+    if lim.memstall_pct > 0 && mem_pct >= lim.memstall_pct {
+        return "thrash";
+    }
     if lim.stall_ms > 0 && quiet_ms >= lim.stall_ms {
         return "stall";
     }
     ""
 }
+
+/// The tests still running after one more line of libtest or nextest
+/// output. `open` holds their names, oldest first. A test that runs long
+/// gets a line when it starts to be slow; with one test thread, libtest
+/// writes `test NAME ... ` before the test runs and the end of that line
+/// when it ends, so a test that the kernel kills leaves the line open.
+fn note_test_line(open: [str], line: str) -> [str] @scans {
+    let add = "";
+    let done = "";
+    let lt = re"^test (\S+) \.\.\. *(ok|FAILED|ignored|bench:.*)?\s*$".captures_all(line);
+    if lt.len() > 0 {
+        if lt[0][2] == "" { add = lt[0][1]; } else { done = lt[0][1]; }
+    }
+    let slow = re"^test (\S+) has been running for over".captures_all(line);
+    if slow.len() > 0 {
+        add = slow[0][1];
+    }
+    let ns = re"^\s*SLOW +\[[^\]]*\] +(.+?)\s*$".captures_all(line);
+    if ns.len() > 0 {
+        add = ns[0][1];
+    }
+    let nd = re"^\s*(PASS|FAIL|SIGKILL|SIGSEGV|SIGABRT|TIMEOUT|LEAK|LEAK-FAIL|SKIP) +\[[^\]]*\] +(.+?)\s*$".captures_all(line);
+    if nd.len() > 0 {
+        done = nd[0][2];
+    }
+    let out: [str] = [];
+    for t in open {
+        if t != done && t != add {
+            out.push(t);
+        }
+    }
+    if add != "" {
+        out.push(add);
+    }
+    out
+}
+
+check note_test_line([], "test sync_pipe::fuzz_shared has been running for over 60 seconds") == ["sync_pipe::fuzz_shared"]
+check note_test_line(["a::b", "c::d"], "test a::b ... ok") == ["c::d"] && note_test_line(["a::b"], "test a::b ... FAILED") == []
+check note_test_line([], "test simfuzz::big ... ") == ["simfuzz::big"] && note_test_line(["x"], "running 4 tests") == ["x"]
+check note_test_line([], "        SLOW [> 60.000s] literate-eval sim::hunt") == ["literate-eval sim::hunt"]
+check note_test_line(["literate-eval sim::hunt"], "        PASS [  61.200s] literate-eval sim::hunt") == []
 
 /// The overrun limit from the history: `factor` times the p95, at least
 /// `floor_ms`; 0 with fewer than `min_runs` good runs.
@@ -1929,8 +2252,10 @@ fn pass_locked(p: Paths, caller: str, cfg: PassCfg) -> Look! @scans {
     if room.mem_budget && (waiting.len() > 0 || caller == "") {
         let rules = service_rules(sys::env("DSA_LOCK_SERVICES") ?? DEFAULT_SERVICES);
         if rules.len() > 0 {
-            room.services = find_services(cmd_procs()?, running.map(|t: Ticket| t.pid), rules);
-            room.held = held_by(room.services);
+            room.services = mark_in_slice(find_services(cmd_procs()?, running.map(|t: Ticket| t.pid), rules), job_slice());
+            // With a job slice, a service outside it does not take the
+            // slice's room.
+            room.held = held_by(if room.slice_cap > 0 { room.services.filter(|v: Service| v.in_slice) } else { room.services });
         }
     }
     let since = time::now_ms();
@@ -1988,7 +2313,7 @@ fn pass_locked(p: Paths, caller: str, cfg: PassCfg) -> Look! @scans {
 /// A ticket's fields in a fixed order.
 fn fields_list(f: {str}) -> [(str, str)] {
     let order = ["key", "cmd", "wd", "mem", "cpus", "est", "p95", "runs", "source", "alone", "scope", "since", "passed",
-                 "start", "rss", "peak", "cpu", "threads", "procs", "progress"];
+                 "tthreads", "start", "rss", "peak", "cpu", "threads", "procs", "progress"];
     let out: [(str, str)] = [];
     for k in order {
         match f.get(k) {
@@ -2203,6 +2528,12 @@ struct Ran {
     cpu_ms: int,
     peak_mb: int,
     threads: int,
+    /// "cg" when `peak_mb` comes from the job's own cgroup, else "tree".
+    peak_src: str,
+    /// The OOM kills in the job's own cgroup.
+    ooms: int,
+    /// The tests that had not ended when the job ended.
+    open_tests: [str],
 }
 
 /// The settings of one run.
@@ -2217,6 +2548,10 @@ struct RunCfg {
     /// True when the job's output goes through this process.
     piped: bool,
     clk_ms: int,
+    /// The test threads of a test job, else 0; `set_threads` is true when
+    /// the executor chose them and puts them in the job's environment.
+    tthreads: int,
+    set_threads: bool,
 }
 
 /// Send `sig` to the job's group and to every process of its tree.
@@ -2240,15 +2575,26 @@ fn signal_tree(job_pid: int, sig: str) -> str {
     first
 }
 
-/// The message for a stopped job.
-fn stop_message(rule: str, cmd: str, cfg: RunCfg, quiet_ms: int) -> str {
+/// "Tests still running: a, b." or "".
+fn open_tests_text(open: [str]) -> str {
+    if open.len() == 0 { "" } else { f" Tests still running: {open.join(", ")}." }
+}
+
+check open_tests_text([]) == "" && open_tests_text(["a::b", "c"]) == " Tests still running: a::b, c."
+
+/// The message for a stopped job. `mem_pct` and `used_mb` are the job's
+/// memory stall and memory use, for the thrash rule.
+fn stop_message(rule: str, cmd: str, cfg: RunCfg, quiet_ms: int, mem_pct: int, used_mb: int, open: [str]) -> str {
     if rule == "timeout" {
-        return f"build-lock: stopped ({cmd}) at its DSA_LOCK_TIMEOUT of {fmt_ms(cfg.lim.timeout_ms)}.";
+        return f"build-lock: stopped ({cmd}) at its DSA_LOCK_TIMEOUT of {fmt_ms(cfg.lim.timeout_ms)}.{open_tests_text(open)}";
     }
     if rule == "overrun" {
-        return f"build-lock: stopped ({cmd}) after {fmt_ms(cfg.lim.overrun_ms)}: far past its recorded time (DSA_LOCK_OVERRUN times its p95). If the action got slower for a good reason, set DSA_LOCK_OVERRUN higher.";
+        return f"build-lock: stopped ({cmd}) after {fmt_ms(cfg.lim.overrun_ms)}: far past its recorded time (DSA_LOCK_OVERRUN times its p95). If the action got slower for a good reason, set DSA_LOCK_OVERRUN higher.{open_tests_text(open)}";
     }
-    f"build-lock: stopped ({cmd}): no CPU time and no output for {fmt_ms(quiet_ms)} (DSA_LOCK_STALL). It looks hung."
+    if rule == "thrash" {
+        return f"build-lock: stopped ({cmd}): it thrashes. For {mem_pct}% of the last {fmt_ms(cfg.lim.memstall_ms)} all of its tasks waited for memory (memory.pressure; DSA_LOCK_MEMSTALL, DSA_LOCK_MEMSTALL_PCT), at {fmt_mb(used_mb)} in use. Its CPU time went to page reclaim, not to its work.{open_tests_text(open)}";
+    }
+    f"build-lock: stopped ({cmd}): no CPU time and no output for {fmt_ms(quiet_ms)} (DSA_LOCK_STALL). It looks hung.{open_tests_text(open)}"
 }
 
 /// Write the running ticket's stats. A ticket that a pass removed is left
@@ -2267,9 +2613,30 @@ fn write_stats(path: str, base: {str}, u: Usage, peak: int, cpu: int, progress_m
     let _w = put_atomic(path, render_fields(fields_list(f)));
 }
 
-/// Wait for the job, pass its output on, read its tree and stop it when a
-/// rule says so.
-fn watch_job(job: Child, cfg: RunCfg, cmd: str, ticket_path: str, fields: {str}) -> Ran {
+/// One read of a job's cgroup.
+struct CgNow {
+    used_mb: int,
+    /// The memory.pressure `full` total in µs, or null.
+    full_us: int?,
+    ooms: int,
+}
+
+/// Read the cgroup `dir`, or null when it is not there (any more).
+fn read_cg(dir: str) -> CgNow? @scans {
+    if dir == "" {
+        return null;
+    }
+    if let used? = used_bytes(read_or_empty(f"{dir}/memory.current"), read_or_empty(f"{dir}/memory.stat")) {
+        CgNow { used_mb = used ~/ 1048576, full_us = psi_full_us(read_or_empty(f"{dir}/memory.pressure")), ooms = oom_kills(read_or_empty(f"{dir}/memory.events")) }
+    } else {
+        null
+    }
+}
+
+// r[impl toc.build-executor.job-cgroup]
+/// Wait for the job, pass its output on, read its tree and its cgroup `cg`
+/// ("" for none) and stop it when a rule says so.
+fn watch_job(job: Child, cfg: RunCfg, cmd: str, ticket_path: str, fields: {str}, cg: str) -> Ran {
     let started = time::now_ms();
     let last_progress = started;
     let next_stats = started;
@@ -2279,6 +2646,13 @@ fn watch_job(job: Child, cfg: RunCfg, cmd: str, ticket_path: str, fields: {str})
     let cpu_seen = 0;
     let peak = 0;
     let threads = 0;
+    let cg_seen = false;
+    let cg_peak = 0;
+    let cg_used = 0;
+    let ooms = 0;
+    let samples: [(int, int)] = [];
+    let mem_pct = -1;
+    let open: [str] = [];
     let rule = "";
     let kill_at = 0;
     let killed = false;
@@ -2297,10 +2671,12 @@ fn watch_job(job: Child, cfg: RunCfg, cmd: str, ticket_path: str, fields: {str})
             match ev {
                 ProcEvent::Stdout { id = _, line = l } => {
                     print(l);
+                    open = note_test_line(open, l);
                     last_progress = time::now_ms();
                 },
                 ProcEvent::Stderr { id = _, line = l } => {
                     sys::eprint(l);
+                    open = note_test_line(open, l);
                     last_progress = time::now_ms();
                 },
                 ProcEvent::Exited { id = _, code = c, signal = s } => {
@@ -2309,6 +2685,11 @@ fn watch_job(job: Child, cfg: RunCfg, cmd: str, ticket_path: str, fields: {str})
                         null => 128 + signal_number(s ?? "SIGTERM"),
                         n => n!,
                     };
+                    // systemd removes the scope's cgroup soon after its last
+                    // process ends: read its OOM kills while it is there.
+                    if let last? = read_cg(cg) {
+                        if last.ooms > ooms { ooms = last.ooms; }
+                    }
                 },
                 ProcEvent::Signal { name = _ } => {
                     signalled = true;
@@ -2319,12 +2700,31 @@ fn watch_job(job: Child, cfg: RunCfg, cmd: str, ticket_path: str, fields: {str})
         now = time::now_ms();
         if !done && now >= next_stats {
             next_stats = now + cfg.stats_ms;
+            // CPU time is progress only while the job does not stall on
+            // memory: page reclaim burns CPU time too.
+            let pressured = false;
+            if let c? = read_cg(cg) {
+                cg_seen = true;
+                cg_used = c.used_mb;
+                if c.used_mb > cg_peak { cg_peak = c.used_mb; }
+                if c.ooms > ooms { ooms = c.ooms; }
+                if let full? = c.full_us {
+                    samples.push((now, full));
+                    let n = samples.len();
+                    if n >= 2 && now > samples[n - 2].0 {
+                        let short = (full - samples[n - 2].1) * 100 ~/ ((now - samples[n - 2].0) * 1000);
+                        pressured = cfg.lim.memstall_pct > 0 && short >= cfg.lim.memstall_pct;
+                    }
+                    mem_pct = stall_pct(samples, cfg.lim.memstall_ms);
+                    samples = keep_samples(samples, cfg.lim.memstall_ms);
+                }
+            }
             // The group's own CPU time counts processes that ended before
             // any table saw them, and orphans whose parent is gone.
             let group_ms: int? = process::group_cpu_ms(job.pid()) catch null;
             if let g? = group_ms {
                 if let before? = prev_group {
-                    if g - before >= cfg.min_cpu_ms {
+                    if g - before >= cfg.min_cpu_ms && !pressured {
                         last_progress = now;
                     }
                 }
@@ -2337,7 +2737,7 @@ fn watch_job(job: Child, cfg: RunCfg, cmd: str, ticket_path: str, fields: {str})
                 // Ended children count too: their time moves into the
                 // parent's kids time when it waits for them (Linux).
                 let dk = cpu_delta(prev_kids, u.kids);
-                if d + dk >= cfg.min_cpu_ms || new_procs(prev, u.cpu) {
+                if (d + dk >= cfg.min_cpu_ms || new_procs(prev, u.cpu)) && !pressured {
                     last_progress = now;
                 }
                 cpu_seen += d;
@@ -2345,15 +2745,20 @@ fn watch_job(job: Child, cfg: RunCfg, cmd: str, ticket_path: str, fields: {str})
                 prev_kids = u.kids;
                 if u.rss_mb > peak { peak = u.rss_mb; }
                 if u.threads > threads { threads = u.threads; }
-                write_stats(ticket_path, fields, u, peak, cpu_seen, last_progress);
+                // The cgroup counts shared pages once; the tree once per
+                // process.
+                if cg_seen {
+                    u.rss_mb = cg_used;
+                }
+                write_stats(ticket_path, fields, u, if cg_seen { cg_peak } else { peak }, cpu_seen, last_progress);
             }
         }
         if done {
             // The job ended.
         } else if rule == "" {
-            rule = verdict(cfg.lim, now - started, now - last_progress);
+            rule = verdict(cfg.lim, now - started, now - last_progress, mem_pct);
             if rule != "" {
-                sys::eprint(stop_message(rule, cmd, cfg, now - last_progress));
+                sys::eprint(stop_message(rule, cmd, cfg, now - last_progress, mem_pct, cg_used, open));
                 kill_at = now + cfg.grace_ms;
                 let _e = signal_tree(job.pid(), "SIGTERM");
             }
@@ -2378,16 +2783,53 @@ fn watch_job(job: Child, cfg: RunCfg, cmd: str, ticket_path: str, fields: {str})
             }
             for ev in evs {
                 match ev {
-                    ProcEvent::Stdout { id = _, line = l } => { print(l); },
-                    ProcEvent::Stderr { id = _, line = l } => { sys::eprint(l); },
+                    ProcEvent::Stdout { id = _, line = l } => {
+                        print(l);
+                        open = note_test_line(open, l);
+                    },
+                    ProcEvent::Stderr { id = _, line = l } => {
+                        sys::eprint(l);
+                        open = note_test_line(open, l);
+                    },
                     _ => {},
                 }
             }
         }
     }
     let outcome = if rule != "" { rule } else if signalled { "signal" } else if rc == 0 { "ok" } else { "fail" };
-    Ran { rc = if rule != "" { 124 } else { rc }, outcome, dur_ms = time::now_ms() - started, cpu_ms = cpu_seen, peak_mb = peak, threads }
+    Ran {
+        rc = if rule != "" { 124 } else { rc },
+        outcome,
+        dur_ms = time::now_ms() - started,
+        cpu_ms = cpu_seen,
+        peak_mb = if cg_seen { cg_peak } else { peak },
+        threads,
+        peak_src = if cg_seen { "cg" } else { "tree" },
+        ooms,
+        open_tests = open,
+    }
 }
+
+/// What to say after a job that ran out of memory (`outcome` "oom" or
+/// "thrash") with `tthreads` test threads. "" for other jobs.
+fn memory_advice(outcome: str, tthreads: int, open: [str], cap_mb: int) -> str {
+    if outcome != "oom" && outcome != "thrash" {
+        return "";
+    }
+    if tthreads == 1 {
+        let who = if open.len() > 0 { f"test {open.join(", ")}" } else { "one test" };
+        let room = if cap_mb > 0 { f" ({fmt_mb(cap_mb)})" } else { "" };
+        return f"build-lock: memory bug: {who} alone needs more memory than the job slice holds{room}. It ran with one test thread. Make the test use less memory; more threads or a larger slice do not fix it.";
+    }
+    if tthreads > 1 {
+        return f"build-lock: it ran with {tthreads} test threads. The next run starts with at most {tthreads ~/ 2}.";
+    }
+    "build-lock: run the job with less parallel work (for cargo, -j or CARGO_BUILD_JOBS)."
+}
+
+check memory_advice("ok", 4, [], 0) == "" && memory_advice("oom", 4, [], 0).contains("at most 2")
+check memory_advice("thrash", 1, ["sim::hunt"], 24576).contains("test sim::hunt alone needs more memory than the job slice holds (24.0 GB)")
+check memory_advice("oom", 0, [], 0).contains("CARGO_BUILD_JOBS")
 
 /// Run the job of a running ticket. Returns what the run gave.
 fn run_job(h: Held, cmd_args: [str], try_mode: bool, wd: str, tools_dir: str, cfg: RunCfg, fields: {str}, scope: str) -> Ran {
@@ -2411,19 +2853,31 @@ fn run_job(h: Held, cmd_args: [str], try_mode: bool, wd: str, tools_dir: str, cf
     } else {
         ""
     };
+    // The limit is this job's. A build-lock call in the job under another
+    // lock path starts its own clock, with its own limit or none.
+    env["DSA_LOCK_TIMEOUT"] = "";
+    if cfg.set_threads && cfg.tthreads > 0 {
+        env["RUST_TEST_THREADS"] = f"{cfg.tthreads}";
+        env["NEXTEST_TEST_THREADS"] = f"{cfg.tthreads}";
+    }
     let out_mode = if cfg.piped { "pipe" } else { "inherit" };
     let slice = job_slice();
     if slice != null && !runnable(cmd_args[0]) {
         // systemd-run would start and fail with its own message and code.
         sys::eprint(f"build-lock: cannot start ({cmd}): no program {cmd_args[0]}");
-        return Ran { rc = 127, outcome = "nostart", dur_ms = 0, cpu_ms = 0, peak_mb = 0, threads = 0 };
+        return Ran { rc = 127, outcome = "nostart", dur_ms = 0, cpu_ms = 0, peak_mb = 0, threads = 0, peak_src = "tree", ooms = 0, open_tests = [] };
     }
     if slice != null {
         // The job inherits this score; a login shell may have raised it.
         fs::write("/proc/self/oom_score_adj", "0") absolve |_why| {};
     }
-    let argv = in_slice(cmd_args, slice);
-    let slice_events = f"/sys/fs/cgroup/{slice ?? ""}/memory.events";
+    let unit = f"dsa-job-{me}-{time::now_ms()}";
+    let argv = in_slice(cmd_args, slice, unit);
+    // DSA_LOCK_JOB_CGROUP names a cgroup to read in place of the job's own:
+    // the tests give the thrash rule a cgroup of plain files.
+    let named_cg = sys::env("DSA_LOCK_JOB_CGROUP") ?? "";
+    let cg = if named_cg != "" { named_cg } else if let name? = slice { f"/sys/fs/cgroup/{slice_dir(name)}/{unit}.scope" } else { "" };
+    let slice_events = f"/sys/fs/cgroup/{slice_dir(slice ?? "")}/memory.events";
     let kills_before = if slice != null { oom_kills(read_or_empty(slice_events)) } else { 0 };
     let rest: [str] = [];
     for i in argv.len() {
@@ -2434,24 +2888,40 @@ fn run_job(h: Held, cmd_args: [str], try_mode: bool, wd: str, tools_dir: str, cf
     let job = process::spawn(argv[0], rest, SpawnOpts::new().env(env).detached(true).stdin("inherit").stdout(out_mode).stderr(out_mode)) catch |why| {
         log::error("cannot start process", { cmd, why });
         sys::eprint(f"build-lock: cannot start ({cmd}): {why}");
-        return Ran { rc = 127, outcome = "nostart", dur_ms = 0, cpu_ms = 0, peak_mb = 0, threads = 0 };
+        return Ran { rc = 127, outcome = "nostart", dur_ms = 0, cpu_ms = 0, peak_mb = 0, threads = 0, peak_src = "tree", ooms = 0, open_tests = [] };
     };
     // The watcher stops the job if this process dies with the job alive.
     let dog: Child? = process::spawn(lina_program(tools_dir), ["run", sys::file(), "--", "--watchdog", f"{me}", f"{job.pid()}", f"{cfg.tick_ms}", p.lock],
         SpawnOpts::new().detached(true).stdin("ignore").stdout("ignore").stderr("ignore")) catch null;
-    let r = watch_job(job, cfg, cmd, f"{p.jobs}/r-{h.ticket}", fields);
+    let r = watch_job(job, cfg, cmd, f"{p.jobs}/r-{h.ticket}", fields, cg);
     if let d? = dog {
         d.kill("SIGTERM") catch {};
     }
-    if let name? = slice {
-        if r.rc != 0 && oom_kills(read_or_empty(slice_events)) > kills_before {
-            // systemd stops the whole scope when the kernel kills one of
-            // its processes, so the job ends on TERM with no word of why.
-            sys::eprint(f"build-lock: the kernel killed a process in {name} while ({cmd}) ran: the slice reached its memory.max. Run the job with less parallel work (for cargo, -j or CARGO_BUILD_JOBS).");
-            r.outcome = "oom";
-        }
+    let slice_kills = if slice != null { oom_kills(read_or_empty(slice_events)) - kills_before } else { 0 };
+    if r.rc != 0 && r.outcome != "thrash" && (r.ooms > 0 || slice_kills > 0) {
+        // systemd stops the whole scope when the kernel kills one of its
+        // processes, so the job ends on TERM with no word of why. A kill
+        // that the job's own cgroup did not see may still be its own: the
+        // cgroup can be gone before the last read.
+        let whose = if r.ooms > 0 { "a process of this job" } else { "a process" };
+        sys::eprint(f"build-lock: the kernel killed {whose} in {slice ?? "the machine"} while ({cmd}) ran: the slice reached its memory.max. This job's peak: {fmt_mb(r.peak_mb)}.{open_tests_text(r.open_tests)}");
+        r.outcome = "oom";
+    }
+    let advice = memory_advice(r.outcome, cfg.tthreads, r.open_tests, largest_slice_mb(slice));
+    if advice != "" {
+        sys::eprint(advice);
     }
     r
+}
+
+/// The memory.max of `slice` in MB, or 0.
+fn largest_slice_mb(slice: str?) -> int {
+    if let name? = slice {
+        let max = read_or_empty(f"/sys/fs/cgroup/{slice_dir(name)}/memory.max").trim();
+        if is_digits(max) { (max.to_int() ?? 0) ~/ 1048576 } else { 0 }
+    } else {
+        0
+    }
 }
 
 /// The `oom_kill` count of a cgroup's memory.events text.
@@ -2550,7 +3020,9 @@ fn status_text(p: Paths, look: Look, hist_path: str) -> str {
         for t in look.running {
             used += clamp(field_int(t, "cpus"), 1, 1 << 20);
         }
-        let mem = if look.room.mem_budget {
+        let mem = if look.room.mem_budget && look.room.slice_cap > 0 {
+            f"job slice {fmt_mb(look.room.slice_room)} free of {fmt_mb(look.room.slice_cap)}; machine {fmt_mb(look.room.avail)} available of {fmt_mb(look.room.total)}"
+        } else if look.room.mem_budget {
             f"memory {fmt_mb(look.room.avail)} available of {fmt_mb(look.room.total)} (keeps {fmt_mb(look.room.floor)} free)"
         } else {
             "no memory budget"
@@ -2560,7 +3032,8 @@ fn status_text(p: Paths, look: Look, hist_path: str) -> str {
             let start = field_int(t, "start");
             let since = if start > 0 { fmt_ms(now - start) } else { "starting" };
             let quiet = if field_int(t, "progress") > 0 { fmt_ms(now - field_int(t, "progress")) } else { "-" };
-            lines.push(f"  run  pid {t.pid} {t.class} {since}  rss {fmt_mb(field_int(t, "rss"))}/{fmt_mb(field_int(t, "mem"))}  cpus {field(t, "cpus")}  quiet {quiet}  in {field(t, "wd")}: {field(t, "cmd")}");
+            let tt = if field_int(t, "tthreads") > 0 { f"  test threads {field(t, "tthreads")}" } else { "" };
+            lines.push(f"  run  pid {t.pid} {t.class} {since}  mem {fmt_mb(field_int(t, "rss"))}/{fmt_mb(field_int(t, "mem"))}  cpus {field(t, "cpus")}{tt}  quiet {quiet}  in {field(t, "wd")}: {field(t, "cmd")}");
         }
         for t in look.waiting {
             let since = field_int(t, "since");
@@ -2697,7 +3170,7 @@ check choose_class(true, 4, true, 0, 4, 4, 2, 4) == "B"
 check choose_class(true, 3, true, 0, 4, 4, 2, 4) == "S"
 
 // Admission. A 64 GB machine with 8 slots that keeps 12.8 GB free.
-const ROOM = Room { total = 65536, avail = 60000, floor = 13107, slots = 8, mem_budget = true, held = 0, services = [] };
+const ROOM = Room { total = 65536, avail = 60000, floor = 13107, slots = 8, mem_budget = true, held = 0, services = [], slice_cap = 0, slice_room = 0 };
 const RULES = Rules { cap = 2, agecap = 4, bypass = 4 };
 fn want(name: str, seq: int, class: str, mem: int, cpus: int, est: int) -> Want {
     Want { name, seq, class, birth = 0, mem, cpus, est, alone = false, scope = "", passed = 0 }
@@ -2709,10 +3182,10 @@ check plan([want("a", 1, "S", 30000, 2, 100), want("b", 2, "S", 30000, 2, 100)],
 // Running jobs count with what they can still grow.
 check fit_reason(want("x", 1, "S", 10000, 1, 1), [Busy { mem = 40000, rss = 1000, cpus = 1, alone = false, scope = "" }], ROOM) == "memory"
 check fit_reason(want("x", 1, "S", 4000, 1, 1), [Busy { mem = 40000, rss = 1000, cpus = 1, alone = false, scope = "" }], ROOM) == ""
-check fit_reason(want("x", 1, "S", 4000, 1, 1), [Busy { mem = 40000, rss = 39000, cpus = 1, alone = false, scope = "" }], Room { total = 65536, avail = 21000, floor = 13107, slots = 8, mem_budget = true, held = 0, services = [] }) == ""
+check fit_reason(want("x", 1, "S", 4000, 1, 1), [Busy { mem = 40000, rss = 39000, cpus = 1, alone = false, scope = "" }], Room { total = 65536, avail = 21000, floor = 13107, slots = 8, mem_budget = true, held = 0, services = [], slice_cap = 0, slice_room = 0 }) == ""
 // Services outside the jobs hold what they can still grow into.
-check fit_reason(want("x", 1, "S", 4000, 1, 1), [], Room { total = 65536, avail = 60000, floor = 13107, slots = 8, mem_budget = true, held = 45000, services = [] }) == "memory"
-check fit_reason(want("x", 1, "S", 4000, 1, 1), [], Room { total = 65536, avail = 60000, floor = 13107, slots = 8, mem_budget = true, held = 40000, services = [] }) == ""
+check fit_reason(want("x", 1, "S", 4000, 1, 1), [], Room { total = 65536, avail = 60000, floor = 13107, slots = 8, mem_budget = true, held = 45000, services = [], slice_cap = 0, slice_room = 0 }) == "memory"
+check fit_reason(want("x", 1, "S", 4000, 1, 1), [], Room { total = 65536, avail = 60000, floor = 13107, slots = 8, mem_budget = true, held = 40000, services = [], slice_cap = 0, slice_room = 0 }) == ""
 let SVC_RULES = service_rules(DEFAULT_SERVICES);
 check SVC_RULES.len() == 4 && SVC_RULES[0].name == "vite" && SVC_RULES[0].reserve == 6144 && service_rules("") == [] && service_rules("bad;x:1:y").len() == 1
 check service_of("node /w/node_modules/vite/bin/vite.js --port 5199", SVC_RULES)!.name == "vite"
@@ -2733,7 +3206,7 @@ check SVC_FREE.len() == 2 && SVC_FREE[1].pid == 22 && SVC_FREE[1].rss == 600 && 
 check fit_reason(want("x", 1, "B", 1000, 8, 1), [Busy { mem = 1000, rss = 1000, cpus = 2, alone = false, scope = "" }], ROOM) == "cpu"
 check fit_reason(want("x", 1, "B", 1000, 99, 1), [], ROOM) == ""
 // No memory budget: memory never stops a job.
-check fit_reason(want("x", 1, "B", 99999, 1, 1), [], Room { total = 0, avail = 0, floor = 0, slots = 8, mem_budget = false, held = 0, services = [] }) == ""
+check fit_reason(want("x", 1, "B", 99999, 1, 1), [], Room { total = 0, avail = 0, floor = 0, slots = 8, mem_budget = false, held = 0, services = [], slice_cap = 0, slice_room = 0 }) == ""
 // A job too large for the machine runs alone.
 check fit_reason(want("x", 1, "B", 50000, 1, 1), [Busy { mem = 100, rss = 100, cpus = 1, alone = false, scope = "" }], ROOM) == "alone"
 check fit_reason(want("x", 1, "B", 50000, 1, 1), [], ROOM) == ""
@@ -2756,14 +3229,28 @@ check plan([Want { name = "C", seq = 1, class = "B", birth = 0, mem = 50000, cpu
     [Busy { mem = 2000, rss = 2000, cpus = 1, alone = false, scope = "" }], ROOM, 0, 0, RULES, false).admit == []
 check plan([Want { name = "C", seq = 1, class = "B", birth = 0, mem = 50000, cpus = 8, est = 600, alone = false, scope = "", passed = 4 }, want("T", 2, "S", 1000, 1, 60)],
     [Busy { mem = 2000, rss = 2000, cpus = 1, alone = false, scope = "" }], ROOM, 0, 0, RULES, false).why == "due: alone"
+// r[verify toc.build-executor.slice-admission]
+// A job slice of 24 GiB with 23.0 GB free, on a machine that keeps 12.8 GB
+// free and holds 7.2 GB for services. A job alone in the slice always
+// starts, up to the slice limit. Beside other jobs the slice room decides,
+// and the machine floor does not come out of it.
+const SLICE = Room { total = 64000, avail = 35500, floor = 12800, slots = 16, mem_budget = true, held = 7200, services = [], slice_cap = 24576, slice_room = 23000 };
+check fit_reason(want("smoke", 1, "S", 17300, 2, 1), [], SLICE) == "" && fit_reason(want("net", 1, "S", 24576, 2, 1), [], SLICE) == ""
+check plan([want("smoke", 1, "S", 17300, 2, 1)], [], SLICE, 0, 0, RULES, false).admit == ["smoke"]
+check fit_reason(want("x", 1, "S", 10000, 1, 1), [Busy { mem = 4000, rss = 4000, cpus = 1, alone = false, scope = "" }], SLICE) == ""
+check fit_reason(want("x", 1, "S", 17300, 1, 1), [Busy { mem = 4000, rss = 4000, cpus = 1, alone = false, scope = "" }], SLICE) == "memory"
+check fit_reason(want("x", 1, "S", 4000, 1, 1), [Busy { mem = 20000, rss = 4000, cpus = 1, alone = false, scope = "" }], SLICE) == "memory"
+check job_budget(SLICE, []) == 23000 && job_budget(SLICE, [Busy { mem = 6000, rss = 2000, cpus = 1, alone = false, scope = "" }]) == 11800
+check job_budget(ROOM, []) == 46893 && job_budget(Room { total = 0, avail = 0, floor = 0, slots = 8, mem_budget = false, held = 0, services = [], slice_cap = 0, slice_room = 0 }, []) == -1
 
 // The history.
 fn row(dur: int, outcome: str, peak: int, cpu: int) -> Row {
-    Row { end_ms = 1, key = "k", class = "S", outcome, code = 0, dur_ms = dur, cpu_ms = cpu, peak_mb = peak, threads = 3, inputs = "" }
+    Row { end_ms = 1, key = "k", class = "S", outcome, code = 0, dur_ms = dur, cpu_ms = cpu, peak_mb = peak, threads = 3, inputs = "", tthreads = 0, peak_src = "tree" }
 }
 check parse_row(render_row(row(1500, "ok", 700, 3000)))!.dur_ms == 1500 && parse_row(render_row(row(1500, "ok", 700, 3000)))!.peak_mb == 700
 check parse_row("# header") == null && parse_row("1\tk") == null
-check render_row(Row { end_ms = 5, key = "a\tb", class = "B", outcome = "ok", code = 0, dur_ms = 1, cpu_ms = 2, peak_mb = 3, threads = 4, inputs = "" }) == "5\ta b\tB\tok\t0\t1\t2\t3\t4\t\n"
+check render_row(Row { end_ms = 5, key = "a\tb", class = "B", outcome = "ok", code = 0, dur_ms = 1, cpu_ms = 2, peak_mb = 3, threads = 4, inputs = "", tthreads = 2, peak_src = "cg" }) == "5\ta b\tB\tok\t0\t1\t2\t3\t4\t\t2\tcg\n"
+check parse_row("5\tk\tS\tok\t0\t1\t2\t3\t4\t")!.peak_src == "tree" && parse_row("5\tk\tS\tok\t0\t1\t2\t3\t4\t\t2\tcg")!.tthreads == 2
 check percentile([], 95) == 0 && percentile([5], 95) == 5 && percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 50) == 5 && percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 95) == 10
 check estimate([row(1000, "ok", 500, 2000), row(3000, "ok", 900, 3000), row(99000, "stall", 200, 0)]).p95_ms == 3000
 check estimate([row(1000, "ok", 500, 2000), row(3000, "ok", 900, 3000), row(99000, "stall", 200, 0)]).peak_mb == 900
@@ -2775,15 +3262,31 @@ check action_key("/w/lane", "/w/lane", ["cargo", "test"]) == ". :: cargo test"
 check action_key("/w/lane", "/elsewhere", ["make"]) == "/elsewhere :: make"
 
 // The needs.
-const NO_HISTORY = Estimate { runs = 0, ok_runs = 0, p50_ms = 0, p95_ms = 0, peak_mb = 0, cores = 0, threads = 0 };
-check need_of(0, 0, NO_HISTORY, "B", 65536, 8).mem == 12288 && need_of(0, 0, NO_HISTORY, "B", 65536, 8).cpus == 8
-check need_of(0, 0, NO_HISTORY, "S", 65536, 8).mem == 4096 && need_of(0, 0, NO_HISTORY, "S", 65536, 8).cpus == 2
-check need_of(0, 0, NO_HISTORY, "B", 16384, 8).mem == 6553
-check need_of(2048, 3, NO_HISTORY, "S", 65536, 8).mem == 2048 && need_of(2048, 3, NO_HISTORY, "S", 65536, 8).source == "declared"
-check need_of(0, 0, Estimate { runs = 3, ok_runs = 3, p50_ms = 5000, p95_ms = 9000, peak_mb = 1000, cores = 3, threads = 9 }, "S", 65536, 8).mem == 1406
-check need_of(0, 0, Estimate { runs = 3, ok_runs = 3, p50_ms = 5000, p95_ms = 9000, peak_mb = 1000, cores = 3, threads = 9 }, "S", 65536, 8).cpus == 3
-check need_of(0, 0, Estimate { runs = 3, ok_runs = 3, p50_ms = 5000, p95_ms = 9000, peak_mb = 1000, cores = 3, threads = 9 }, "S", 65536, 8).est == 5000
-check need_of(0, 99, NO_HISTORY, "S", 65536, 8).cpus == 8 && need_of(0, 0, NO_HISTORY, "S", 65536, 2).cpus == 1
+const NO_HISTORY = Estimate { runs = 0, ok_runs = 0, p50_ms = 0, p95_ms = 0, peak_mb = 0, cores = 0, threads = 0, per_thread_mb = 0, tthreads = 0, last_outcome = "" };
+check need_of(0, 0, NO_HISTORY, "B", 65536, 8, 0, false).mem == 12288 && need_of(0, 0, NO_HISTORY, "B", 65536, 8, 0, false).cpus == 8
+check need_of(0, 0, NO_HISTORY, "S", 65536, 8, 0, false).mem == 4096 && need_of(0, 0, NO_HISTORY, "S", 65536, 8, 0, false).cpus == 2
+check need_of(0, 0, NO_HISTORY, "B", 16384, 8, 0, false).mem == 6553
+check need_of(2048, 3, NO_HISTORY, "S", 65536, 8, 0, false).mem == 2048 && need_of(2048, 3, NO_HISTORY, "S", 65536, 8, 0, false).source == "declared"
+check need_of(0, 0, Estimate { runs = 3, ok_runs = 3, p50_ms = 5000, p95_ms = 9000, peak_mb = 1000, cores = 3, threads = 9, per_thread_mb = 0, tthreads = 0, last_outcome = "" }, "S", 65536, 8, 0, false).mem == 1406
+check need_of(0, 0, Estimate { runs = 3, ok_runs = 3, p50_ms = 5000, p95_ms = 9000, peak_mb = 1000, cores = 3, threads = 9, per_thread_mb = 0, tthreads = 0, last_outcome = "" }, "S", 65536, 8, 0, false).cpus == 3
+check need_of(0, 0, Estimate { runs = 3, ok_runs = 3, p50_ms = 5000, p95_ms = 9000, peak_mb = 1000, cores = 3, threads = 9, per_thread_mb = 0, tthreads = 0, last_outcome = "" }, "S", 65536, 8, 0, false).est == 5000
+check need_of(0, 99, NO_HISTORY, "S", 65536, 8, 0, false).cpus == 8 && need_of(0, 0, NO_HISTORY, "S", 65536, 2, 0, false).cpus == 1
+// A learned need over the slice limit is the slice limit; a declared one
+// stays as it is. A test job asks for two threads' worth.
+const BIG_PEAK = Estimate { runs = 2, ok_runs = 0, p50_ms = 0, p95_ms = 0, peak_mb = 30000, cores = 4, threads = 9, per_thread_mb = 0, tthreads = 0, last_outcome = "oom" };
+check need_of(0, 0, BIG_PEAK, "S", 64000, 16, 24576, false).mem == 24576 && need_of(30000, 0, NO_HISTORY, "S", 64000, 16, 24576, false).mem == 30000
+check need_of(0, 0, NO_HISTORY, "B", 64000, 16, 8192, false).mem == 8192
+check need_of(0, 0, Estimate { runs = 2, ok_runs = 2, p50_ms = 1, p95_ms = 1, peak_mb = 12000, cores = 4, threads = 9, per_thread_mb = 3000, tthreads = 4, last_outcome = "ok" }, "S", 64000, 16, 24576, true).mem == 7156
+// Cgroup peaks replace the tree peaks of older runs, and give the peak per
+// test thread.
+fn cg_row(outcome: str, peak: int, tthreads: int) -> Row {
+    Row { end_ms = 2, key = "k", class = "S", outcome, code = 0, dur_ms = 1000, cpu_ms = 1, peak_mb = peak, threads = 3, inputs = "", tthreads, peak_src = "cg" }
+}
+check estimate([row(1000, "ok", 20305, 1), cg_row("ok", 3000, 2)]).peak_mb == 3000 && estimate([row(1000, "ok", 20305, 1), cg_row("ok", 3000, 2)]).per_thread_mb == 1500
+check estimate([cg_row("ok", 3000, 2), cg_row("oom", 24000, 8)]).per_thread_mb == 3000 && estimate([cg_row("ok", 3000, 2), cg_row("oom", 24000, 8)]).tthreads == 8
+check estimate([cg_row("ok", 3000, 2), cg_row("oom", 24000, 8)]).last_outcome == "oom" && estimate([row(1000, "ok", 900, 1)]).per_thread_mb == 0
+check estimate([row(1000, "ok", 20305, 1), cg_row("fail", 560, 0)]).peak_mb == 20305
+check estimate([row(1000, "ok", 20305, 1), cg_row("fail", 560, 0), cg_row("ok", 15900, 0)]).peak_mb == 15900
 
 // The machine and the process tree.
 check meminfo_mb("MemTotal:       16000000 kB\nMemFree: 1 kB\nMemAvailable:    4000000 kB\n") == (15625, 3906)
@@ -2807,13 +3310,16 @@ fn dict_of(pairs: [(str, int)]) -> {int} {
 }
 
 // The watch.
-check verdict(Limits { stall_ms = 600000, overrun_ms = 0, timeout_ms = 0 }, 9999999, 1000) == ""
-check verdict(Limits { stall_ms = 600000, overrun_ms = 0, timeout_ms = 0 }, 700000, 600000) == "stall"
-check verdict(Limits { stall_ms = 600000, overrun_ms = 900000, timeout_ms = 0 }, 900000, 0) == "overrun"
-check verdict(Limits { stall_ms = 600000, overrun_ms = 900000, timeout_ms = 300 }, 300, 0) == "timeout"
-check overrun_limit(Estimate { runs = 3, ok_runs = 3, p50_ms = 50000, p95_ms = 60000, peak_mb = 1, cores = 1, threads = 1 }, 3, 900000, 3) == 900000
-check overrun_limit(Estimate { runs = 3, ok_runs = 3, p50_ms = 50000, p95_ms = 600000, peak_mb = 1, cores = 1, threads = 1 }, 3, 900000, 3) == 1800000
-check overrun_limit(Estimate { runs = 2, ok_runs = 2, p50_ms = 50000, p95_ms = 600000, peak_mb = 1, cores = 1, threads = 1 }, 3, 900000, 3) == 0
+check verdict(Limits { stall_ms = 600000, overrun_ms = 0, timeout_ms = 0, memstall_ms = 0, memstall_pct = 0 }, 9999999, 1000, -1) == ""
+check verdict(Limits { stall_ms = 600000, overrun_ms = 0, timeout_ms = 0, memstall_ms = 0, memstall_pct = 0 }, 700000, 600000, -1) == "stall"
+check verdict(Limits { stall_ms = 600000, overrun_ms = 900000, timeout_ms = 0, memstall_ms = 0, memstall_pct = 0 }, 900000, 0, -1) == "overrun"
+check verdict(Limits { stall_ms = 600000, overrun_ms = 900000, timeout_ms = 300, memstall_ms = 0, memstall_pct = 0 }, 300, 0, -1) == "timeout"
+check verdict(Limits { stall_ms = 600000, overrun_ms = 0, timeout_ms = 0, memstall_ms = 300000, memstall_pct = 50 }, 400000, 0, 72) == "thrash"
+check verdict(Limits { stall_ms = 600000, overrun_ms = 0, timeout_ms = 0, memstall_ms = 300000, memstall_pct = 50 }, 400000, 0, 49) == ""
+check verdict(Limits { stall_ms = 600000, overrun_ms = 0, timeout_ms = 0, memstall_ms = 300000, memstall_pct = 0 }, 400000, 0, 99) == ""
+check overrun_limit(Estimate { runs = 3, ok_runs = 3, p50_ms = 50000, p95_ms = 60000, peak_mb = 1, cores = 1, threads = 1, per_thread_mb = 0, tthreads = 0, last_outcome = "" }, 3, 900000, 3) == 900000
+check overrun_limit(Estimate { runs = 3, ok_runs = 3, p50_ms = 50000, p95_ms = 600000, peak_mb = 1, cores = 1, threads = 1, per_thread_mb = 0, tthreads = 0, last_outcome = "" }, 3, 900000, 3) == 1800000
+check overrun_limit(Estimate { runs = 2, ok_runs = 2, p50_ms = 50000, p95_ms = 600000, peak_mb = 1, cores = 1, threads = 1, per_thread_mb = 0, tthreads = 0, last_outcome = "" }, 3, 900000, 3) == 0
 
 // Reports.
 check first_int("System-wide memory free percentage: 12%") == 12 && first_int("none") == -1
@@ -2829,7 +3335,7 @@ check paths_for("/tmp/l").jobs == "/tmp/l.jobs" && paths_for("/tmp/l").mutex == 
 // ---------------------------------------------------------------- main
 
 /// The run settings from the environment and the history estimate.
-fn run_cfg(est: Estimate) -> RunCfg {
+fn run_cfg(est: Estimate, tthreads: int, set_threads: bool) -> RunCfg {
     let timeout = sys::env("DSA_LOCK_TIMEOUT") ?? "";
     let stats_ms = env_ms("DSA_LOCK_STATS_POLL", "5");
     let pct = count_or(sys::env("DSA_LOCK_STALL_CPU") ?? "", 2);
@@ -2840,6 +3346,8 @@ fn run_cfg(est: Estimate) -> RunCfg {
             overrun_ms = overrun_limit(est, count_or(sys::env("DSA_LOCK_OVERRUN") ?? "", 3), env_ms("DSA_LOCK_OVERRUN_FLOOR", "900"),
                 count_or(sys::env("DSA_LOCK_OVERRUN_RUNS") ?? "", 3)),
             timeout_ms = if is_seconds(timeout) { to_ms(timeout) } else { 0 },
+            memstall_ms = env_ms("DSA_LOCK_MEMSTALL", "300"),
+            memstall_pct = count_or(sys::env("DSA_LOCK_MEMSTALL_PCT") ?? "", 50),
         },
         tick_ms = clamp(env_ms("DSA_LOCK_TICK", "1"), 5, 60000),
         stats_ms = clamp(stats_ms, 20, 600000),
@@ -2847,6 +3355,8 @@ fn run_cfg(est: Estimate) -> RunCfg {
         grace_ms = env_ms("DSA_LOCK_GRACE", "10"),
         piped = (sys::env("DSA_LOCK_OUTPUT") ?? "pipe") != "inherit",
         clk_ms = if clk > 0 { 1000 ~/ clk } else { 10 },
+        tthreads,
+        set_threads,
     }
 }
 
@@ -2918,7 +3428,12 @@ fn main() @scans {
     let room = room_now(floor_pct, wd);
     let declared_mem = if flags.mem_mb > 0 { flags.mem_mb } else { parse_mb(sys::env("DSA_LOCK_MEM") ?? "") ?? 0 };
     let declared_cpus = if flags.cpus > 0 { flags.cpus } else { count_or(sys::env("DSA_LOCK_CPUS") ?? "", 0) };
-    let need = need_of(declared_mem, declared_cpus, est, class, room.total, room.slots);
+    let test = is_test_cmd(cmd_args);
+    if room.slice_cap > 0 && declared_mem > room.slice_cap {
+        sys::eprint(f"build-lock: ({cmd_args.join(" ")}) declares {fmt_mb(declared_mem)}, more than the job slice holds ({fmt_mb(room.slice_cap)}); it can never start. Declare a smaller --mem.");
+        sys::exit(75);
+    }
+    let need = need_of(declared_mem, declared_cpus, est, class, room.total, room.slots, room.slice_cap, test);
     let cmd = cmd_args.join(" ");
     let me = sys::pid();
     let fields: {str} = dict::new();
@@ -2948,6 +3463,8 @@ fn main() @scans {
     let memwait_ms = env_ms("DSA_LOCK_MEMWAIT", "600");
     let next_beat = time::now_ms() + beat_ms;
     let alone_short_since = 0;
+    let start_room = room;
+    let others: [Busy] = [];
     loop {
         let look = pass(p, ticket, cfg) catch |why| {
             sys::eprint(f"build-lock: the queue {p.jobs} cannot be used: {why}; job not started");
@@ -2955,6 +3472,12 @@ fn main() @scans {
             return;
         };
         if look.state == "run" {
+            start_room = look.room;
+            for t in look.running {
+                if t.base != "r-" + ticket {
+                    others.push(busy_of_ticket(t));
+                }
+            }
             break;
         }
         if look.state != "wait" {
@@ -2965,8 +3488,12 @@ fn main() @scans {
             sys::eprint(f"build-lock: --try: no room now ({look.why}); not starting ({cmd})");
             leave(h, 75);
         }
+        // r[impl toc.build-executor.memory-wait]
         // With no job of ours running, the memory wait is limited: other
-        // programs hold the memory, and they may not let it go.
+        // programs hold the memory, and they may not let it go. While a job
+        // runs, the wait has no limit: the job frees its memory when it
+        // ends. In a job slice a job alone always starts, so this wait
+        // comes only with no slice.
         let mine_first = look.waiting.len() > 0 && look.waiting[0].base == "w-" + ticket;
         if look.running.len() == 0 && mine_first && look.why == "memory" {
             if alone_short_since == 0 {
@@ -3016,11 +3543,31 @@ fn main() @scans {
     if gate != 0 {
         leave(h, gate);
     }
+    // A test job gets as many test threads as its budget holds now.
+    let tthreads = 0;
+    let set_threads = false;
+    if test {
+        let named = explicit_threads(cmd_args, sys::env("RUST_TEST_THREADS") ?? "", sys::env("NEXTEST_TEST_THREADS") ?? "");
+        if named > 0 {
+            tthreads = named;
+        } else {
+            let budget = job_budget(start_room, others);
+            tthreads = pick_threads(est.per_thread_mb, budget, start_room.slots, est.tthreads, est.last_outcome);
+            set_threads = true;
+            let basis = if est.per_thread_mb > 0 { f"{fmt_mb(est.per_thread_mb)} per thread in its history, {fmt_mb(budget)} free for it" } else { "no per-thread history" };
+            let after = if est.last_outcome == "oom" || est.last_outcome == "thrash" { f"; the last run ({est.last_outcome}) had {if est.tthreads > 0 { f"{est.tthreads}" } else { "all" }}" } else { "" };
+            sys::eprint(f"build-lock: {tthreads} test thread{if tthreads == 1 { "" } else { "s" }} ({basis}{after}) for ({cmd})");
+            if est.per_thread_mb > 0 {
+                fields["mem"] = f"{clamp(est.per_thread_mb * tthreads * 115 ~/ 100 + 256, 1, largest_need(start_room))}";
+            }
+        }
+        fields["tthreads"] = f"{tthreads}";
+    }
     fields["start"] = f"{time::now_ms()}";
     let _s = put_atomic(f"{p.jobs}/r-{ticket}", render_fields(fields_list(fields)));
-    let r = run_job(h, cmd_args, try_mode_of(flags), wd, tools_dir, run_cfg(est), fields, flags.scope);
+    let r = run_job(h, cmd_args, try_mode_of(flags), wd, tools_dir, run_cfg(est, tthreads, set_threads), fields, flags.scope);
     append_row(hist, Row { end_ms = time::now_ms(), key, class, outcome = r.outcome, code = r.rc, dur_ms = r.dur_ms,
-        cpu_ms = r.cpu_ms, peak_mb = r.peak_mb, threads = r.threads, inputs = "" });
+        cpu_ms = r.cpu_ms, peak_mb = r.peak_mb, threads = r.threads, inputs = "", tthreads, peak_src = r.peak_src });
     let m: FileLock? = queue_mutex(p) catch null;
     if let held? = m {
         compact_history(hist, 2 * 1024 * 1024, 20);
