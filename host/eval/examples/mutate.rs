@@ -1,6 +1,6 @@
 //! Mutation-test one page's Mimas checks.
 //!
-//! `cargo run -p literate-eval --example mutate -- lessons/hw3-ta.mimas --lines 37-138`
+//! `cargo run -p literate-eval --example mutate -- lessons/hw3-ta.lina --lines 37-138`
 //!
 //! The input page is scanned before includes are spliced, so reported lines
 //! are the file the author edited. Every mutant is then spliced like the app
@@ -11,49 +11,12 @@ use literate_eval::mutation::{
     evaluate_mutant, evaluate_oracle, human_report, scan, summarize, MutantStatus,
     MutationOperator, OracleSpec, ScanSpec,
 };
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const DIRS: [&str; 5] = ["evalworld", "games", "lessons", "story", "mel"];
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            walk(&p, out);
-        } else if p.extension().is_some_and(|e| e == "mimas") {
-            out.push(p);
-        }
-    }
-}
-
-fn web_pages() -> HashMap<String, String> {
-    let root = std::env::var("DSA_WEB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../web")));
-    let mut paths = Vec::new();
-    for d in DIRS {
-        walk(&root.join(d), &mut paths);
-    }
-    paths.sort();
-    let mut by_stem = HashMap::new();
-    for d in DIRS {
-        for p in paths.iter().filter(|p| p.starts_with(root.join(d))) {
-            by_stem
-                .entry(p.file_stem().unwrap().to_string_lossy().to_lowercase())
-                .or_insert_with(|| std::fs::read_to_string(p).unwrap());
-        }
-    }
-    by_stem
-}
-
 fn usage() {
     eprintln!(
-        "usage: mutate <page.mimas> [--lines A-B] [--before-first-check] [--max N] \\\n         [--ops PER-CHECK,TOTAL] [--operators a,b] [--json PATH] [--equivalent IDS] [--list] [--raw]"
+        "usage: mutate <page.lina> [--lines A-B] [--before-first-check] [--max N] \\\n         [--ops PER-CHECK,TOTAL] [--operators a,b] [--json PATH] [--equivalent IDS] [--list] [--raw]"
     );
 }
 
@@ -117,7 +80,7 @@ fn main() -> ExitCode {
     let path = if Path::new(&page).exists() {
         PathBuf::from(&page)
     } else {
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../web")).join(&page)
+        literate_eval::shipped::root().join(&page)
     };
     let own = match literate_eval::source_from_path(&path) {
         Ok(s) => s,
@@ -149,13 +112,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let pages = web_pages();
+    let resolve = literate_eval::shipped::resolver_from(&path);
     let raw = flag("--raw");
     let build = |text: &str| {
         if raw {
             Ok(text.to_string())
         } else {
-            literate_eval::splice_includes(text, |n| pages.get(&n.to_lowercase()).cloned())
+            literate_eval::splice_includes(text, &resolve)
         }
     };
     let baseline_program = match build(&own) {

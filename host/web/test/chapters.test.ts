@@ -23,10 +23,12 @@ const page = new PageHandle();
 const dir = join(web, 'lessons/dcic');
 // run.mjs shards this loop across processes (TEST_SHARD/TEST_SHARDS);
 // standalone it runs every chapter.
-const litFiles = readdirSync(dir)
+const allChapters = readdirSync(dir)
     .filter((f) => f.endsWith('.memex'))
-    .sort()
-    .filter((_, i) => inShard(i));
+    .sort();
+// a scan that finds no chapter checks nothing, so it must fail
+check('the scan finds the DCIC chapters', allChapters.length >= 20, `${allChapters.length} .memex files in ${dir}`);
+const litFiles = allChapters.filter((_, i) => inShard(i));
 if (shardCount > 1) console.log(`shard ${shardIndex + 1}/${shardCount}: ${litFiles.length} chapters`);
 for (const f of litFiles) {
     const cards = parseChapter(readFileSync(join(dir, f), 'utf8'));

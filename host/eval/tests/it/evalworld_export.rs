@@ -8,8 +8,6 @@ use literate_eval::game::{Ev, Game, GameEnv, HostState, Input, ReadReply};
 use literate_eval::{DrawPrim, GameOut};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use super::evalworld::walk;
-use std::path::Path;
 
 const DT: f64 = 1.0 / 60.0;
 
@@ -22,29 +20,11 @@ fn saved(slot: &str) -> Option<String> {
     SAVES.with(|s| s.borrow().get(slot).cloned())
 }
 
-/// The book's pages by stem, for splicing `use` lines.
-fn book() -> HashMap<String, String> {
-    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let mut by_stem: HashMap<String, String> = HashMap::new();
-    for dir in ["evalworld", "games", "lessons"] {
-        let mut paths = Vec::new();
-        walk(&web.join(dir), &mut paths);
-        paths.sort();
-        for p in paths {
-            by_stem
-                .entry(p.file_stem().unwrap().to_string_lossy().to_lowercase())
-                .or_insert_with(|| std::fs::read_to_string(&p).unwrap());
-        }
-    }
-    by_stem
-}
-
 /// A scratch page `use "export-kit"`, compiled against the real book.
 fn scratch_page(code: &str) -> Game {
-    let by_stem = book();
     let src = literate_eval::splice_includes(
         &format!("use \"export-kit\";\n{code}"),
-        |n| by_stem.get(&n.to_lowercase()).cloned(),
+        literate_eval::shipped::resolver(),
     )
     .unwrap();
     let mut g = Game::compile(&src).unwrap();

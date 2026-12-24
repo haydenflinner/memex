@@ -1,4 +1,4 @@
-//! Corpus gate: splice + run every shipped .mimas page and assert each
+//! Corpus gate: splice + run every shipped .lina page and assert each
 //! compiles with all `check` lines passing. KNOWN_FAIL pins the pages
 //! that fail by design (homework) or for a named reason, each to the
 //! outcome it must show; a `use world` page compiles on its
@@ -9,8 +9,12 @@
 //! `DSA_CORPUS_HANGS=1` runs the KNOWN_HANG pages too.
 //! `cargo test -p literate-eval --test it -- --nocapture corpus_compile::`
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use literate_eval::shipped;
+
+/// The corpus folders under the web root, and the fewest `.lina` files
+/// they may hold (457 on 2026-12-23).
+const DIRS: &[&str] = &["games", "lessons", "story", "mel", "evalworld"];
+const FLOOR: usize = 440;
 
 /// Pages that fail today for known reasons, each with the text its
 /// outcome must contain. A known page that fails some other way is a new
@@ -63,40 +67,24 @@ const KNOWN_HANG: &[&str] = &[
 ];
 
 /// Pages another test owns: `brawl` needs its generated levels chunk,
-/// which `tests/it/brawl.rs` builds.
-const OWNED_ELSEWHERE: &[&str] = &["games/brawl.lina"];
+/// which `tests/it/brawl.rs` builds. `rollback-kit.test` is a long test
+/// program (118 million ops) and no page: the `rollback-kit-test` target
+/// of tools/memex-cli/targets/web.csv runs it.
+const OWNED_ELSEWHERE: &[&str] = &["games/brawl.lina", "games/rollback-kit.test.lina"];
 
-/// Library modules a bare `use name;` names. Any other bare `use name;`
-/// that names a shipped page is the host's splice spelling (sheets-test
-/// says `use sheets;`): the page comes in like `use "name";`.
-///
-/// Every host module belongs here, the `api.module("…")` names in
-/// host/eval/src. A module missing from the list and sharing a page's
-/// name gets that page spliced in its place: `use paperbot;` spliced
-/// games/paperbot.mimas, and `paperbot::estop` read as undefined.
-const LIBS: &[&str] = &[
-    "std", "game", "sim", "world", "scene", "phys", "squish", "tensor", "cpp", "cad", "cache", "chan", "cov",
-    "fuzz", "host", "ink", "io", "jit", "js", "layout", "metrics", "midi", "music", "page", "paperbot",
-    "tr", "ws",
-];
-
-/// `use page;` lines that name a shipped page, rewritten as the
+/// Bare `use page;` lines that name a shipped page, rewritten as the
 /// `use "page";` include the splice reads. Linewise, so a quote of the
 /// line inside a comment stays as it is.
-fn bare_uses_as_includes(src: &str, by_stem: &HashMap<String, String>) -> String {
+fn bare_uses_as_includes(src: &str, bare: &[String]) -> String {
     src.lines()
         .map(|l| {
-            let t = l.trim();
-            if let Some(name) = t.strip_prefix("use ").and_then(|r| r.strip_suffix(';')) {
-                let name = name.trim();
-                if !LIBS.contains(&name)
-                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    && by_stem.contains_key(&name.to_lowercase())
-                {
-                    return format!("use \"{name}\";");
+            let name = l.trim().strip_prefix("use ").and_then(|r| r.split_once(';'));
+            match name {
+                Some((name, _)) if bare.iter().any(|b| b == name.trim()) => {
+                    format!("use \"{}\";", name.trim())
                 }
+                _ => l.to_string(),
             }
-            l.to_string()
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -122,44 +110,22 @@ fn needs_data_cards(src: &str) -> bool {
         })
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            walk(&p, out);
-        } else if p.extension().is_some_and(|e| e == "mimas") {
-            out.push(p);
-        }
-    }
-}
-
 #[test]
 fn every_page_compiles() {
-    let root = std::env::var("DSA_WEB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../web")));
-    let mut paths = Vec::new();
-    for dir in ["games", "lessons", "story", "mel", "evalworld"] {
-        let d = root.join(dir);
-        if d.is_dir() {
-            walk(&d, &mut paths);
-        }
-    }
-    paths.sort();
-    let mut by_stem: HashMap<String, String> = HashMap::new();
-    for p in &paths {
-        by_stem
-            .entry(p.file_stem().unwrap().to_string_lossy().to_lowercase())
-            .or_insert_with(|| std::fs::read_to_string(p).unwrap());
-    }
+    let root = shipped::root();
+    let paths = shipped::files(DIRS, &["lina"], FLOOR);
+    let (pages, _) = shipped::pages();
+    let filter = std::env::var("DSA_CORPUS_FILTER").ok();
+    let mut ran = 0;
     let mut bad = Vec::new();
     for p in &paths {
         let name = p.strip_prefix(&root).unwrap().to_string_lossy().to_string();
-        if let Ok(filter) = std::env::var("DSA_CORPUS_FILTER") {
+        if let Some(filter) = &filter {
             if !filter.split(',').any(|part| !part.is_empty() && name.contains(part)) {
                 continue;
             }
         }
+        ran += 1;
         // `DSA_CORPUS_HANGS=1` runs them anyway, to see whether a fix
         // retired one (run it alone: a page that hangs takes the job with it)
         if KNOWN_HANG.contains(&name.as_str()) && std::env::var("DSA_CORPUS_HANGS").is_err() {
@@ -174,11 +140,11 @@ fn every_page_compiles() {
             println!("{name:32} SKIP owned by another test");
             continue;
         }
-        let own = bare_uses_as_includes(&std::fs::read_to_string(p).unwrap(), &by_stem);
+        let raw = std::fs::read_to_string(p).unwrap();
+        let own = bare_uses_as_includes(&raw, &shipped::bare_use_page(&raw, &pages));
         let known = KNOWN_FAIL.iter().find(|(k, _)| *k == name).map(|(_, why)| *why);
         let src =
-            match literate_eval::splice_includes(&own, |n| by_stem.get(&n.to_lowercase()).cloned())
-            {
+            match literate_eval::splice_includes(&own, shipped::resolver_from(p)) {
                 Ok(s) => s,
                 Err(missing) => {
                     let outcome = format!("SPLICE-FAIL {missing:?}");
@@ -258,6 +224,9 @@ fn every_page_compiles() {
             None => {}
         }
     }
+    // a filter that names no page checks nothing, so it is an error too
+    assert!(ran > 0, "DSA_CORPUS_FILTER={filter:?} matches none of the {} pages", paths.len());
+    println!("corpus: {ran} of {} pages", paths.len());
     // an entry naming a page that is gone
     for (k, _) in KNOWN_FAIL {
         if !root.join(k).exists() {

@@ -108,6 +108,8 @@ try {
     };
 
     const names = [...pages.keys()].sort();
+    // the bundle held 3,696 pages on 2026-12-23
+    check('the bundle holds the corpus', names.length >= 3000, `${names.length} pages`);
     const selected = (name: string) => !only || only.some((o) => name === o || leafOf(name) === o);
     // Check the whole selection before sharding. A shard may have no matches.
     if (only) check('BUNDLE_ONLY selects a runnable page', names.some((name) =>

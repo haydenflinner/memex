@@ -8,8 +8,6 @@ use literate_eval::DrawPrim;
 use literate_eval::GameOut;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use super::evalworld::walk;
-use std::path::Path;
 
 const DT: f64 = 1.0 / 60.0;
 
@@ -22,39 +20,15 @@ fn saved(slot: &str) -> Option<String> {
     SAVES.with(|s| s.borrow().get(slot).cloned())
 }
 
-/// The book's pages by stem, for `use` splicing.
-fn book() -> HashMap<String, String> {
-    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let mut by_stem: HashMap<String, String> = HashMap::new();
-    for dir in ["evalworld", "games", "lessons"] {
-        let mut paths = Vec::new();
-        walk(&web.join(dir), &mut paths);
-        paths.sort();
-        for p in paths {
-            by_stem
-                .entry(p.file_stem().unwrap().to_string_lossy().to_lowercase())
-                .or_insert_with(|| std::fs::read_to_string(&p).unwrap());
-        }
-    }
-    by_stem
-}
-
 /// A page of the book, includes spliced.
 fn page(name: &str) -> Game {
-    let by_stem = book();
-    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let own = std::fs::read_to_string(web.join(format!("evalworld/{name}.lina"))).unwrap();
-    let src = literate_eval::splice_includes(&own, |n| by_stem.get(&n.to_lowercase()).cloned())
-        .unwrap();
+    let src = crate::spliced(name);
     Game::compile(&src).unwrap()
 }
 
 /// The kit alone as a page: its `check` lines run.
 fn kit_source(name: &str) -> String {
-    let by_stem = book();
-    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let own = std::fs::read_to_string(web.join(format!("evalworld/{name}.lina"))).unwrap();
-    literate_eval::splice_includes(&own, |n| by_stem.get(&n.to_lowercase()).cloned()).unwrap()
+    crate::spliced(name)
 }
 
 /// A page started with `save` cards held.

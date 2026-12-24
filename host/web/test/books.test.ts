@@ -137,9 +137,10 @@ const DIRS = process.env.BOOK_DIR
   ? [process.env.BOOK_DIR]
   : ["lessons/htc", "lessons/book", "lessons/work", "lessons/art", "lessons/onramp", "lessons/applied", "lessons/guide", "lessons/essays", "lessons/alphabet"];
 for (const dir of DIRS) {
-  for (const f of readdirSync(join(web, dir))
-    .filter((f) => f.endsWith(".memex"))
-    .sort()) {
+  const found = readdirSync(join(web, dir)).filter((f) => f.endsWith(".memex")).sort();
+  // a book with no chapter checks nothing, so it must fail
+  check(`${dir}: the scan finds chapters`, found.length > 0);
+  for (const f of found) {
     const name = `${dir.split("/")[1]}/${f}`;
     const lit = readFileSync(join(web, dir, f), "utf8");
     const kits: Record<string, string> = {};

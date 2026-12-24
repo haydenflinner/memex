@@ -7,15 +7,7 @@
 //! - every prose run typesets (a ```protocol fence is expanded by the web
 //!   bundle, so here it is skipped).
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-
-/// Includes come from `DSA_WEB` when set (a clean export), else `web/`.
-fn web() -> PathBuf {
-    std::env::var("DSA_WEB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../web"))
-}
+use literate_eval::shipped;
 
 /// The text of each fence of `lang`, and the prose between fences.
 fn split(lit: &str) -> (Vec<String>, Vec<String>) {
@@ -53,29 +45,10 @@ fn split(lit: &str) -> (Vec<String>, Vec<String>) {
 // r[verify lina.pact.law] r[verify lina.pact.law.impl]
 #[test]
 fn every_chapter_runs_green() {
-    let root = web();
-    let mut by_stem: HashMap<String, String> = HashMap::new();
-    for dir in ["games", "lessons"] {
-        for e in std::fs::read_dir(root.join(dir)).unwrap().flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x == "lina") {
-                by_stem.insert(
-                    p.file_stem().unwrap().to_string_lossy().to_lowercase(),
-                    std::fs::read_to_string(&p).unwrap(),
-                );
-            }
-        }
-    }
-    let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/lessons/book");
+    let book = shipped::files(&["lessons/book"], &["memex"], 8);
     let mut ts = literate_typeset::Typesetter::new();
     let mut failures = Vec::new();
-    let mut chapters = 0;
-    for e in std::fs::read_dir(&book).unwrap().flatten() {
-        let p = e.path();
-        if p.extension().is_none_or(|x| x != "memex") {
-            continue;
-        }
-        chapters += 1;
+    for p in book {
         let name = p.file_name().unwrap().to_string_lossy().to_string();
         let lit = std::fs::read_to_string(&p).unwrap();
         // a `data` card's columns come from tablekit (TypeScript), which this
@@ -84,7 +57,7 @@ fn every_chapter_runs_green() {
             continue;
         }
         let (code, prose) = split(&lit);
-        let src = literate_eval::splice_includes(&code.join("\n"), |n| by_stem.get(&n.to_lowercase()).cloned())
+        let src = literate_eval::splice_includes(&code.join("\n"), shipped::resolver_from(&p))
             .unwrap_or_else(|m| panic!("{name}: missing include {m:?}"));
         let rep = literate_eval::run_source(&src);
         if let Some(e) = &rep.compile_error {
@@ -104,6 +77,5 @@ fn every_chapter_runs_green() {
             }
         }
     }
-    assert!(chapters > 0, "no chapters under {}", book.display());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

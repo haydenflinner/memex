@@ -5,32 +5,12 @@
 
 use literate_eval::game::{Ev, Game, Input, Key};
 use literate_eval::DrawPrim;
-use std::collections::HashMap;
 
 const DT: f64 = 1.0 / 60.0;
 
 /// Page-name → source over the seeded dirs, `use "page";` spliced in.
 fn compile_page(name: &str) -> Game {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let mut pages = HashMap::new();
-    for dir_name in ["lessons", "games"] {
-        for entry in std::fs::read_dir(root.join(dir_name)).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) == Some("lina") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    pages.insert(stem.to_lowercase(), path);
-                }
-            }
-        }
-    }
-    let src = std::fs::read_to_string(&pages[name]).unwrap();
-    let src = literate_eval::splice_includes(&src, |inc| {
-        pages
-            .get(&inc.to_lowercase())
-            .and_then(|p| std::fs::read_to_string(p).ok())
-    })
-    .unwrap();
-    Game::compile(&src).unwrap()
+    Game::compile(&crate::spliced(name)).unwrap()
 }
 
 fn input() -> Input {

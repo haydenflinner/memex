@@ -2,8 +2,8 @@
 //! includes from the web source folders, then run its `check` lines,
 //! and with `--frames N` run it as a game for N frames.
 //!
-//! `cargo run -p literate-eval --example page -- evalworld/eval-kit.mimas`
-//! `cargo run -p literate-eval --example page -- evalworld/eval-world.mimas --frames 120`
+//! `cargo run -p literate-eval --example page -- evalworld/eval-kit.lina`
+//! `cargo run -p literate-eval --example page -- evalworld/eval-world.lina --frames 120`
 //!
 //! `--lint WORD` prints the compile warnings that have WORD in them.
 //!
@@ -18,30 +18,12 @@
 
 use literate_eval::game::{Game, Input};
 use literate_eval::DrawPrim;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
-const DIRS: [&str; 5] = ["evalworld", "games", "lessons", "story", "mel"];
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            walk(&p, out);
-        } else if p.extension().is_some_and(|e| e == "mimas") {
-            out.push(p);
-        }
-    }
-}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(page) = args.first() else {
-        eprintln!("usage: page <dir/name.mimas> [--frames N]");
+        eprintln!("usage: page <dir/name.lina> [--frames N]");
         return ExitCode::from(2);
     };
     let frames = args
@@ -49,24 +31,7 @@ fn main() -> ExitCode {
         .position(|a| a == "--frames")
         .and_then(|i| args.get(i + 1))
         .and_then(|n| n.parse::<usize>().ok());
-    let root = std::env::var("DSA_WEB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../web")));
-    let mut paths = Vec::new();
-    for d in DIRS {
-        walk(&root.join(d), &mut paths);
-    }
-    paths.sort();
-    // The first folder in DIRS wins a name, as the first page with a
-    // bare name does in the app's resolver.
-    let mut by_stem: HashMap<String, String> = HashMap::new();
-    for d in DIRS {
-        for p in paths.iter().filter(|p| p.starts_with(root.join(d))) {
-            by_stem
-                .entry(p.file_stem().unwrap().to_string_lossy().to_lowercase())
-                .or_insert_with(|| std::fs::read_to_string(p).unwrap());
-        }
-    }
+    let root = literate_eval::shipped::root();
     let own = match std::fs::read_to_string(root.join(page)) {
         Ok(s) => s,
         Err(e) => {
@@ -79,7 +44,7 @@ fn main() -> ExitCode {
     let spliced = if args.iter().any(|a| a == "--raw") {
         Ok(own.clone())
     } else {
-        literate_eval::splice_includes(&own, |n| by_stem.get(&n.to_lowercase()).cloned())
+        literate_eval::splice_includes(&own, literate_eval::shipped::resolver_from(&root.join(page)))
     };
     let src = match spliced {
         Ok(s) => s,

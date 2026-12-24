@@ -23,7 +23,7 @@ struct Card {
 fn cards(src: &str) -> Vec<Card> {
     let mut out = Vec::new();
     let mut buf: Vec<&str> = Vec::new();
-    // kind: 0 prose, 1 mimas code, 2 other fence
+    // kind: 0 prose, 1 lina code, 2 other fence
     let mut kind = 0;
     let mut flush = |kind: i32, buf: &mut Vec<&str>| {
         let text = buf.join("\n").trim().to_string();
@@ -59,7 +59,6 @@ const KIT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../web/lessons/sixbirds-kit.lina"
 );
-const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../web/lessons/sixbirds");
 
 #[test]
 fn sixbirds_kit_checks() {
@@ -125,28 +124,23 @@ fn show_probe() -> str {
 
 #[test]
 fn sixbirds_chapters_compile_check_draw_and_typeset() {
-    let kit = std::fs::read_to_string(KIT).unwrap();
-    let mut paths: Vec<_> = std::fs::read_dir(DIR)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "lit"))
-        .collect();
-    paths.sort();
+    let paths = literate_eval::shipped::files(&["lessons/sixbirds"], &["memex"], 6);
 
     let failures: Vec<String> = literate_eval::par_map(&paths, |path| {
         let mut failures = vec![];
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let cards = cards(&std::fs::read_to_string(&path).unwrap());
-        let mut src = cards
+        let own = cards
             .iter()
             .filter(|c| c.code)
             .map(|c| c.text.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
-        if src.contains("use \"sixbirds-kit\"") {
-            src += "\n\n";
-            src += &kit;
-        }
+        // the kits a chapter names come in as the app splices them
+        let src = match literate_eval::splice_includes(&own, literate_eval::shipped::resolver_from(path)) {
+            Ok(src) => src,
+            Err(missing) => return vec![format!("{name}: missing includes {missing:?}")],
+        };
 
         let report = run_source(&src);
         if report.has_compile_error() {

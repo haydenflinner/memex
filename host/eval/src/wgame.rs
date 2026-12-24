@@ -187,6 +187,39 @@ fn write_array(caller: &mut Caller<Host>, words: &[i64]) -> i64 {
     h
 }
 
+/// The element words of the array object at `w`, or `None` when `w` is
+/// no array.
+fn heap_words(mem: &[u8], w: i64) -> Option<Vec<i64>> {
+    let p = usize::try_from(w).ok()?;
+    let word = |at: usize| Some(u32::from_le_bytes(mem.get(at..at + 4)?.try_into().ok()?));
+    if p % 8 != 0 || word(p)? != TAG_ARRAY {
+        return None;
+    }
+    let (data, len) = (word(p + 4)? as usize, word(p + 8)? as usize);
+    let bytes = mem.get(data..data.checked_add(len.checked_mul(8)?)?)?;
+    Some(bytes.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect())
+}
+
+/// `xs.extend(more)`: `xs` keeps its header and gets a new buffer with
+/// both arrays' words. False when either word is no array.
+fn extend_array(caller: &mut Caller<Host>, xs: i64, more: i64) -> bool {
+    let mem = mem_of(caller);
+    let both = {
+        let data = mem.data(&*caller);
+        heap_words(data, xs).zip(heap_words(data, more))
+    };
+    let Some((mut words, tail)) = both else { return false };
+    words.extend(tail);
+    let data = alloc(caller, words.len() * 8);
+    for (i, w) in words.iter().enumerate() {
+        w64(caller, data + i as i64 * 8, *w);
+    }
+    w32(caller, xs + 4, data as u32);
+    w32(caller, xs + 8, words.len() as u32);
+    w32(caller, xs + 12, words.len() as u32);
+    true
+}
+
 /// `[tag=5][adt u32][field words @ +8]`. `NewInstance`'s layout.
 fn write_inst(caller: &mut Caller<Host>, adt: u32, words: &[i64]) -> i64 {
     let p = alloc(caller, 8 + words.len() * 8);
@@ -693,6 +726,7 @@ fn make_native(
                     w
                 }
             }
+            _ if name.ends_with("]::extend") && extend_array(&mut caller, word(0), word(1)) => 0,
             _ if name.ends_with("::filter") => word(0),
             _ if name.starts_with("game::") || name.starts_with("draw::") => {
                 let cap = caller.data().primcap > 0;

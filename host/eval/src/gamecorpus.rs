@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-/// Read one shipped `.mimas` page or include from the web corpus roots.
+/// Read one shipped `.lina` page or include from the web corpus roots.
 pub fn read_game(name: &str) -> Option<String> {
     for dir in ["games", "lessons", "story", "mel"] {
         let p = format!("{}/../web/{dir}/{name}.lina", env!("CARGO_MANIFEST_DIR"));
@@ -22,11 +22,9 @@ pub fn splice_game(name: &str) -> Result<String, String> {
     let spliced = crate::splice_includes(&own, |inc| read_game(inc))
         .map_err(|missing| format!("{name}: missing includes {missing:?}"))?;
     if spliced.contains("data(\"") {
-        let csv = std::fs::read_to_string(format!(
-            "{}/../../lina/search/{name}/level.csv",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap_or_default()
+        let path = format!("{}/../../lina/search/{name}/level.csv", env!("CARGO_MANIFEST_DIR"));
+        let csv = std::fs::read_to_string(&path)
+            .map_err(|e| format!("{name} reads data cards, and {path}: {e}"))?
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n");

@@ -2341,17 +2341,11 @@ check get(make(1)) == 1
     /// with probes in, the rewrite must never change what a page means.
     #[test]
     fn game_pages_run_instrumented() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
         let (mut ran, mut fired) = (0, 0);
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("lina") {
-                continue;
-            }
+        for path in crate::shipped::files(&["games"], &["lina"], 120) {
             let own = std::fs::read_to_string(&path).unwrap();
-            let Ok(src) = crate::splice_includes(&own, crate::shipped::resolver()) else {
-                continue;
-            };
+            let src = crate::shipped::splice_file(&path)
+                .unwrap_or_else(|e| panic!("{}: includes {e:?}", path.display()));
             let Ok(mut plain) = crate::game::Game::compile(&src) else {
                 continue;
             };

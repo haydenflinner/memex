@@ -2,25 +2,6 @@
 //! reports the op count where it faults.
 
 use literate_eval::game::{Game, Input};
-use std::collections::HashMap;
-
-fn pages() -> HashMap<String, std::path::PathBuf> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let mut pages = HashMap::new();
-    for dir_name in ["games", "lessons", "story", "mel"] {
-        for entry in std::fs::read_dir(root.join(dir_name)).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) == Some("lina") {
-                pages.insert(
-                    path.file_stem().unwrap().to_str().unwrap().to_lowercase(),
-                    path,
-                );
-            }
-        }
-    }
-    pages
-}
-
 /// Minimal repro attempts, which shape drops the null?
 #[test]
 fn treepos_repro() {
@@ -135,10 +116,9 @@ while !game::quitting() { game::yield_frame(); }
 
 #[test]
 fn treepos_pages_step() {
-    let pages = pages();
     // bisect: kit alone runs its top-level lets + defs in frame 0
     {
-        let kit = std::fs::read_to_string(&pages["treepos-kit"]).unwrap();
+        let kit = std::fs::read_to_string(literate_eval::shipped::find("treepos-kit").unwrap()).unwrap();
         let mut g = Game::compile(&kit).unwrap_or_else(|e| panic!("kit compile {e}"));
         match g.feed_and_frame(Input::default(), vec![]) {
             Ok(_) => {}
@@ -147,14 +127,7 @@ fn treepos_pages_step() {
     }
 
     for name in ["treepos-0", "treepos-1", "treepos-2", "treepos-3"] {
-        let path = &pages[name];
-        let src = std::fs::read_to_string(path).unwrap();
-        let src = literate_eval::splice_includes(&src, |inc| {
-            pages
-                .get(&inc.to_lowercase())
-                .and_then(|p| std::fs::read_to_string(p).ok())
-        })
-        .unwrap();
+        let src = crate::spliced(name);
         let calls_data = src.match_indices("data(").any(|(i, _)| {
             i == 0
                 || (!src.as_bytes()[i - 1].is_ascii_alphanumeric() && src.as_bytes()[i - 1] != b'_')

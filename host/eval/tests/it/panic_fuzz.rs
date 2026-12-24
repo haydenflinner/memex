@@ -20,11 +20,10 @@
 //! with the mangled source printed for minimization.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
 use std::sync::Once;
 
+use literate_eval::shipped;
 use parse::lex::{Lexer, TokKind};
 
 /// Mutations tried per page, overridable with `MIMAS_FUZZ_CASES`.
@@ -195,48 +194,18 @@ fn lit_cells(src: &str) -> String {
     code.join("\n\n")
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_symlink() || path.file_name().unwrap().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        if path.is_dir() && path.ends_with("node_modules") {
-            continue;
-        }
-        if path.is_dir() {
-            walk(&path, out);
-        } else if path.extension().is_some_and(|e| e == "lina" || e == "memex") {
-            out.push(path);
-        }
-    }
-}
-
 /// Read the bundled lessons and games with their includes. Keep executable
 /// build scripts, browser drivers and generated app modules out of the VM.
 fn corpus() -> Vec<(String, String)> {
-    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../web"));
-    let mut paths = Vec::new();
-    for book in ["evalworld", "games", "lessons"] {
-        walk(&root.join(book), &mut paths);
-    }
-    paths.sort();
-
-    let mut by_stem: HashMap<String, String> = HashMap::new();
-    for path in &paths {
-        if path.extension().is_some_and(|e| e == "lina") {
-            let stem = path.file_stem().unwrap().to_string_lossy().to_lowercase();
-            by_stem
-                .entry(stem)
-                .or_insert_with(|| std::fs::read_to_string(path).unwrap());
-        }
-    }
+    let root = shipped::root();
+    // 2,447 files on 2026-12-23
+    let paths = shipped::files(&["evalworld", "games", "lessons"], &["lina", "memex"], 2300);
 
     paths
         .iter()
         .map(|path| {
             let name = path
-                .strip_prefix(root)
+                .strip_prefix(&root)
                 .unwrap()
                 .to_string_lossy()
                 .to_string();
@@ -246,9 +215,7 @@ fn corpus() -> Vec<(String, String)> {
             } else {
                 text
             };
-            let src = literate_eval::splice_includes(&own, |name| {
-                by_stem.get(&name.to_lowercase()).cloned()
-            })
+            let src = literate_eval::splice_includes(&own, shipped::resolver_from(path))
             .unwrap_or_else(|missing| {
                 eprintln!(
                     "fuzz corpus: {name}: unresolved includes {missing:?} — using the page alone"

@@ -4,7 +4,7 @@
 //! keeps compiled bodies across compiles in one process (`bodycache`), so
 //! the warm compiles only redo what an edit touched.
 //!     cargo run -p literate-eval --no-default-features --features gen \
-//!         --example editprof --profile perf -- web/lessons/wost-kit.mimas [edits]
+//!         --example editprof --profile perf -- web/lessons/wost-kit.lina [edits]
 //! `MIMAS_BODYCACHE=0` for the cold baseline on every compile,
 //! `MIMAS_BODYCACHE=check` to verify every hit, `MIMAS_COMPILE_TIMING=1` for
 //! the phases and the hit counts.
@@ -13,21 +13,8 @@ fn main() {
     let path = args.next().expect("kit path");
     let edits: usize = args.next().map_or(5, |n| n.parse().expect("edits"));
     let own = std::fs::read_to_string(&path).unwrap();
-    let root = std::path::PathBuf::from("web");
-    let mut by_stem = std::collections::HashMap::new();
-    for dir in ["games", "lessons"] {
-        for e in std::fs::read_dir(root.join(dir)).unwrap().flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|e| e == "mimas") {
-                by_stem.insert(
-                    p.file_stem().unwrap().to_string_lossy().to_lowercase(),
-                    std::fs::read_to_string(&p).unwrap(),
-                );
-            }
-        }
-    }
     let splice = |text: &str| {
-        literate_eval::splice_includes(text, |n| by_stem.get(&n.to_lowercase()).cloned()).unwrap()
+        literate_eval::splice_includes(text, literate_eval::shipped::resolver_from(std::path::Path::new(&path))).unwrap()
     };
     // the last line that opens a fn body: an edit goes right below it
     let lines: Vec<&str> = own.lines().collect();

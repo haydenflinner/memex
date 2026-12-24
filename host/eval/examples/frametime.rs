@@ -3,7 +3,7 @@
 //! numbers with `game::text`, and this prints every text prim of every
 //! frame, with the frame's wall time and ops.
 //!
-//! `cargo run -p literate-eval --example frametime -- lessons/cram-bench.mimas [--tier] [--frames N] [--all]`
+//! `cargo run -p literate-eval --example frametime -- lessons/cram-bench.lina [--tier] [--frames N] [--all]`
 //!
 //! `--tier` turns the adaptive tier on for this VM (the effect of
 //! `LITERATE_TIERING=1` in the frame lanes) and prints the tier report
@@ -13,31 +13,13 @@
 
 use literate_eval::game::{Game, Input};
 use literate_eval::DrawPrim;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
-
-const DIRS: [&str; 5] = ["evalworld", "games", "lessons", "story", "mel"];
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            walk(&p, out);
-        } else if p.extension().is_some_and(|e| e == "mimas") {
-            out.push(p);
-        }
-    }
-}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(page) = args.first() else {
-        eprintln!("usage: frametime <dir/name.mimas> [--tier] [--frames N]");
+        eprintln!("usage: frametime <dir/name.lina> [--tier] [--frames N]");
         return ExitCode::from(2);
     };
     let tier = args.iter().any(|a| a == "--tier");
@@ -49,22 +31,7 @@ fn main() -> ExitCode {
         .and_then(|i| args.get(i + 1))
         .and_then(|n| n.parse::<usize>().ok())
         .unwrap_or(1_000_000);
-    let root = std::env::var("DSA_WEB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../web")));
-    let mut paths = Vec::new();
-    for d in DIRS {
-        walk(&root.join(d), &mut paths);
-    }
-    paths.sort();
-    let mut by_stem: HashMap<String, String> = HashMap::new();
-    for d in DIRS {
-        for p in paths.iter().filter(|p| p.starts_with(root.join(d))) {
-            by_stem
-                .entry(p.file_stem().unwrap().to_string_lossy().to_lowercase())
-                .or_insert_with(|| std::fs::read_to_string(p).unwrap());
-        }
-    }
+    let root = literate_eval::shipped::root();
     let own = match std::fs::read_to_string(root.join(page)) {
         Ok(s) => s,
         Err(e) => {
@@ -72,7 +39,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let src = match literate_eval::splice_includes(&own, |n| by_stem.get(&n.to_lowercase()).cloned()) {
+    let src = match literate_eval::splice_includes(&own, literate_eval::shipped::resolver_from(&root.join(page))) {
         Ok(s) => s,
         Err(missing) => {
             eprintln!("{page}: no page for include {missing:?}");

@@ -46,6 +46,12 @@ const forger = createForger(PageHandle);
 const dir = join(web, 'lessons');
 const files = readdirSync(dir).filter((f) => f.endsWith('.memex')).sort();
 let failed = 0;
+// a scan that finds no page checks nothing, so it must fail
+// (421 pages on 2026-12-23)
+if (files.length < 400) {
+    failed++;
+    console.log(`❌ the scan found ${files.length} .memex pages in ${dir}, expected at least 400`);
+}
 let clean = 0;
 let skipped = 0;
 for (const f of files) {

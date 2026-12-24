@@ -3040,24 +3040,8 @@ while !game::quitting() {
     #[test]
     #[ignore]
     fn explore_mimo_watch() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-        let mut pages: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for dir in ["games", "lessons", "story", "mel"] {
-            let Ok(rd) = std::fs::read_dir(root.join(dir)) else {
-                continue;
-            };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()) != Some("lina") {
-                    continue;
-                }
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    pages.insert(stem.to_lowercase(), std::fs::read_to_string(&p).unwrap());
-                }
-            }
-        }
         const MIMO: &str = include_str!("../../web/games/mimo.lina");
-        let src = crate::splice_includes(MIMO, |inc| pages.get(&inc.to_lowercase()).cloned())
+        let src = crate::splice_includes(MIMO, crate::shipped::resolver())
             .unwrap_or_else(|missing| panic!("missing includes {missing:?}"));
         let csv = include_str!("../../../lina/search/mimo/level.csv");
         let esc = csv

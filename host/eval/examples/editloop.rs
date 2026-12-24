@@ -30,7 +30,7 @@ fn lit_code(text: &str) -> String {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let path = args.next().expect("a .memex or .mimas page");
+    let path = args.next().expect("a .memex or .lina page");
     let needle = args.next().expect("the text an edit replaces");
     let edits: usize = args.next().map_or(4, |n| n.parse().expect("edits"));
     let text = std::fs::read_to_string(&path).unwrap();

@@ -340,14 +340,8 @@ mod tests {
         // "game-kit"` and ends in a `game_loop` tail — `while
         // !quitting() { yield_frame() }` — which suspends plain eval;
         // pre-setting the flag lets the same source run to its end.
-        let (pages, _) = crate::shipped::pages();
-        let resolve = |name: &str| {
-            pages
-                .get(&name.to_lowercase())
-                .and_then(|p| std::fs::read_to_string(p).ok())
-        };
         let own = "use \"game-kit\";\nfn tick(w: float, _i: Input, _e: [Ev]) -> float { w }\nfn draw(_w: float) { }\ngame_loop(0.0, tick, draw)\nlet after = 7;";
-        let src = crate::splice_includes(own, resolve).unwrap();
+        let src = crate::splice_includes(own, crate::shipped::resolver()).unwrap();
         let mut repl = Repl::new();
         let r = repl.eval_quiet_game(&src);
         assert!(r.committed, "quiet replay must commit: {:?}", r.err);

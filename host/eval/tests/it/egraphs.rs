@@ -12,19 +12,7 @@ fn web() -> PathBuf {
 }
 
 fn spliced(rel: &str) -> String {
-    let own = std::fs::read_to_string(web().join(rel)).unwrap();
-    let pages: std::collections::HashMap<String, String> =
-        ["games/img.lina", "lessons/palette.lina", "lessons/egraphs-kit.lina"]
-            .iter()
-            .map(|p| {
-                let path = web().join(p);
-                (
-                    path.file_stem().unwrap().to_string_lossy().to_lowercase(),
-                    std::fs::read_to_string(&path).unwrap(),
-                )
-            })
-            .collect();
-    literate_eval::splice_includes(&own, |n| pages.get(&n.to_lowercase()).cloned())
+    literate_eval::shipped::splice_file(&web().join(rel))
         .unwrap_or_else(|m| panic!("{rel}: missing include {m:?}"))
 }
 
@@ -75,18 +63,7 @@ fn lit_code(rel: &str) -> String {
 #[test]
 fn guide_code_compiles() {
     let own = lit_code("lessons/egraphs.memex");
-    let pages: std::collections::HashMap<String, String> =
-        ["games/img.lina", "lessons/palette.lina", "lessons/egraphs-kit.lina"]
-            .iter()
-            .map(|p| {
-                let path = web().join(p);
-                (
-                    path.file_stem().unwrap().to_string_lossy().to_lowercase(),
-                    std::fs::read_to_string(&path).unwrap(),
-                )
-            })
-            .collect();
-    let src = literate_eval::splice_includes(&own, |n| pages.get(&n.to_lowercase()).cloned())
+    let src = literate_eval::splice_includes(&own, literate_eval::shipped::resolver_from(&web().join("lessons/egraphs.memex")))
         .unwrap_or_else(|m| panic!("egraphs.memex: missing include {m:?}"));
     let rep = literate_eval::run_source(&src);
     assert!(

@@ -130,6 +130,7 @@ function findBadContinues(body: string, counters: string[]): number[] {
             }
         }
     }
+    check('the scan finds the memex modules', files.length >= 300, `${files.length} .lina files under ${NINA}`);
     check(
         `all ${files.length} memex/**/*.lina files have zero while-continue counter skips`,
         hits.length === 0,

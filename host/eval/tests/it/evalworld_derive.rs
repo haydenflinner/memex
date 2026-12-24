@@ -10,8 +10,6 @@ use literate_eval::game::{Ev, Game, GameEnv, Input, Key};
 use literate_eval::{DrawPrim, GameOut};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use super::evalworld::walk;
-use std::path::Path;
 
 const DT: f64 = 1.0 / 60.0;
 
@@ -27,28 +25,12 @@ fn saved(slot: &str) -> Option<String> {
 /// Every page of the book by stem: evalworld first, then games and
 /// lessons — the same map `page()` splices includes through.
 fn book() -> HashMap<String, String> {
-    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let mut by_stem: HashMap<String, String> = HashMap::new();
-    for dir in ["evalworld", "games", "lessons"] {
-        let mut paths = Vec::new();
-        walk(&web.join(dir), &mut paths);
-        paths.sort();
-        for p in paths {
-            by_stem
-                .entry(p.file_stem().unwrap().to_string_lossy().to_lowercase())
-                .or_insert_with(|| std::fs::read_to_string(&p).unwrap());
-        }
-    }
-    by_stem
+    literate_eval::shipped::sources()
 }
 
 /// A page of the book, its includes spliced from the book.
 fn page(name: &str) -> Game {
-    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let by_stem = book();
-    let own = std::fs::read_to_string(web.join(format!("evalworld/{name}.lina"))).unwrap();
-    let src = literate_eval::splice_includes(&own, |n| by_stem.get(&n.to_lowercase()).cloned())
-        .unwrap();
+    let src = crate::spliced(name);
     let mut g = Game::compile(&src).unwrap();
     // The harness does not persist `game::save` into the env the way
     // a host does — mirror it back so `game::load` sees what was kept.

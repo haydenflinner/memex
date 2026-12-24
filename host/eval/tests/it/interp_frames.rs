@@ -12,7 +12,7 @@ fn interp_frames() {
     for i in 0..3 {
         match g.feed_and_frame(Input::default(), Vec::new()) {
             Ok(p) => println!("frame {i}: {} prims", p.len()),
-            Err(e) => println!("frame {i} FAIL: {}", &e[..e.len().min(300)]),
+            Err(e) => panic!("{game} frame {i}: {e}"),
         }
     }
 }

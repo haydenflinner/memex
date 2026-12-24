@@ -6,8 +6,7 @@
 //!
 //!   cargo run -p literate-eval --bin tieraudit
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use literate_eval::game::Game;
 use literate_eval::runtime::Runtime;
@@ -58,39 +57,6 @@ const CASES: &[Case] = &[
         path: "evalworld/eval-world.lina",
     },
 ];
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            walk(&p, out);
-        } else if p.extension().and_then(|x| x.to_str()) == Some("lina") {
-            out.push(p);
-        }
-    }
-}
-
-/// The include map the evalworld tests use: evalworld first, then the
-/// arcade kits, then lessons. Include lookup is by lowercase file stem.
-fn include_map(web: &Path) -> HashMap<String, String> {
-    let mut by_stem = HashMap::new();
-    for dir in ["evalworld", "games", "lessons", "story", "mel"] {
-        let mut paths = Vec::new();
-        walk(&web.join(dir), &mut paths);
-        paths.sort();
-        for p in paths {
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                by_stem
-                    .entry(stem.to_lowercase())
-                    .or_insert_with(|| std::fs::read_to_string(&p).unwrap());
-            }
-        }
-    }
-    by_stem
-}
 
 fn compile_lane(lane: Lane, src: &str) -> Result<(), String> {
     match lane {
@@ -227,11 +193,11 @@ fn report(
 
 fn main() {
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let includes = include_map(&web);
+    let resolve = literate_eval::shipped::resolver();
     for case in CASES {
         let own = std::fs::read_to_string(web.join(case.path)).unwrap();
         let mut src =
-            literate_eval::splice_includes(&own, |inc| includes.get(&inc.to_lowercase()).cloned())
+            literate_eval::splice_includes(&own, &resolve)
                 .unwrap_or_else(|missing| panic!("{}: missing includes {missing:?}", case.label));
         if case.label == "game/mimo" {
             // Mimo is a literate data page: its host supplies the level

@@ -3321,24 +3321,8 @@ while !game::quitting() {
     #[test]
     #[ignore]
     fn fuzz_mimo_watch() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-        let mut pages: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for dir in ["games", "lessons", "story", "mel"] {
-            let Ok(rd) = std::fs::read_dir(root.join(dir)) else {
-                continue;
-            };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()) != Some("lina") {
-                    continue;
-                }
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    pages.insert(stem.to_lowercase(), std::fs::read_to_string(&p).unwrap());
-                }
-            }
-        }
         const MIMO: &str = include_str!("../../web/games/mimo.lina");
-        let src = crate::splice_includes(MIMO, |inc| pages.get(&inc.to_lowercase()).cloned())
+        let src = crate::splice_includes(MIMO, crate::shipped::resolver())
             .unwrap_or_else(|missing| panic!("missing includes {missing:?}"));
         // The docpage's `level` data cell as a `data()` stand-in, same
         // injection shape as seeded_games_compile_and_step's CANNED.
@@ -3857,31 +3841,8 @@ while !game::quitting() {
     #[test]
     #[ignore]
     fn fuzz_profile_campaign() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-        let mut pages = std::collections::HashMap::new();
-        for dir_name in ["games", "lessons", "story", "mel"] {
-            if let Ok(rd) = std::fs::read_dir(root.join(dir_name)) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("lina") {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            pages.insert(stem.to_lowercase(), path);
-                        }
-                    }
-                }
-            }
-        }
         let name = std::env::var("FUZZ_PROF_GAME").unwrap_or_else(|_| "racer".into());
-        let path = pages
-            .get(&name.to_lowercase())
-            .unwrap_or_else(|| panic!("no seeded game {name}"));
-        let raw = std::fs::read_to_string(path).unwrap();
-        let src = crate::splice_includes(&raw, |inc| {
-            pages
-                .get(&inc.to_lowercase())
-                .and_then(|p| std::fs::read_to_string(p).ok())
-        })
-        .expect("splice");
+        let src = crate::shipped::spliced(&name);
         // FUZZ_PROF_NODRAW=1 drops top-level `draw(...)` calls, an A/B of
         // how much of per-frame dispatch is the draw pass vs the tick.
         let src = if std::env::var_os("FUZZ_PROF_NODRAW").is_some() {

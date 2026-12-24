@@ -2977,27 +2977,8 @@ mod tests {
         assert_eq!(xs.len(), 3);
     }
 
-    /// Load a `web/games` page the way `seeded_games_compile_and_step`
-    /// does, `use "x"` splices resolved against the same dir.
     fn game_src(name: &str) -> String {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/games");
-        let mut pages = std::collections::HashMap::new();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("lina") {
-                continue;
-            }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                pages.insert(stem.to_lowercase(), path);
-            }
-        }
-        let src = std::fs::read_to_string(dir.join(format!("{name}.lina"))).unwrap();
-        crate::splice_includes(&src, |inc| {
-            pages
-                .get(&inc.to_lowercase())
-                .and_then(|p| std::fs::read_to_string(p).ok())
-        })
-        .unwrap_or_else(|missing| panic!("{name}: missing includes {missing:?}"))
+        crate::shipped::spliced(name)
     }
 
     /// `seat:<side>` out of a merged root map, the `Seat{conn, uid,

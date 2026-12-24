@@ -48,12 +48,23 @@
 //   LIT_BASE=http://127.0.0.1:5191/ ../../tools/build-lock ../../tools/lina run e2e/corpus_invariants_try.lina
 //   ../../tools/lina run e2e/corpus_invariants_try.lina -- --report
 //
+// `LIT_E2E_DIST=DIR` in place of `LIT_BASE` serves a built bundle, which
+// needs far less memory than a dev server for a full run.
+//
 // `tools/memex invariants` runs it until every page is done, then the
 // report. Flags:
 //
 //   --filter RE     only pages whose name matches RE
 //   --names a,b     an explicit page list
 //   --viewport V    desktop, phone or both (default both)
+//   --jobs N        N browsers side by side (1 to 8, default 1), each with
+//                   its own share of the pages. A browser that ends early
+//                   starts again where it left off. At the end one browser
+//                   alone opens each page that was over the load limit
+//                   again, for the browsers slow each other down.
+//   --shard K/N     only share K (0 to N - 1) of the pages; `--jobs` sets it
+//   --slow-before T sweep again only the pages with a `load` violation
+//                   whose line is older than T (ISO)
 //   --budget S      stop after S seconds of page opening (default: no limit)
 //   --out FILE      results (default .devnet/corpus-invariants.jsonl)
 //   --shots DIR     save a screenshot of each page with a new violation
@@ -109,6 +120,10 @@ use std::http;
 use std::parse;
 use std::parse::Value;
 use std::Path;
+use std::process;
+use std::process::Child;
+use std::process::ProcEvent;
+use std::process::SpawnOpts;
 use std::regex;
 use std::sys;
 use std::time;
@@ -123,7 +138,11 @@ const TARGET_PX = 24;
 const OVERFLOW_PX = 0; // the probe already forgives 1 px of rounding
 const CONTRAST_MIN = "3.0"; // WCAG ratio under which text is broken, not dim
 
-const INVARIANTS = ["overlap", "errors", "console", "load", "phone.text", "phone.targets", "phone.overflow", "phone.chrome", "picker.once", "contrast.light", "contrast.dark"];
+const INVARIANTS = ["probe", "overlap", "errors", "console", "load", "phone.text", "phone.targets", "phone.overflow", "phone.chrome", "picker.once", "contrast.light", "contrast.dark"];
+/// The bundle has about 3,700 pages. A run that sees fewer than this has not
+/// read the bundle, and its clean result means nothing.
+const CORPUS_FLOOR = 3000;
+
 const PICKER_QUERIES = ["sort", "pong", "lesson"];
 
 /// The phone-audit iPhone; a batch only ever goes desktop → phone.
@@ -245,6 +264,14 @@ fn report(argv: [str], out: str, known_path: str) -> int {
     }
     let picker_text = if picker != Value::Null { "checked" } else { "not checked" };
     print(f"swept {pages.len()} pages ({per_text.join(", ")}), picker {picker_text}");
+    // A results file with no page is a run that did not happen.
+    if pages.len() == 0 {
+        print(f"no page in {out}: the report checks nothing");
+        return 1;
+    }
+    // So is a full run whose picker check did not end.
+    let unpicked = picker == Value::Null && recs.filter(|r| r.get("vp").str_or("") == "desktop").len() >= CORPUS_FLOOR;
+    if unpicked { print("the picker check has no result; run it with --picker on a dev server"); }
     let rows: [Value] = [];
     print(f"\n{sweep_pad("invariant", 16)}{sweep_pad("desktop", 9)}{sweep_pad("phone", 7)}{sweep_pad("known", 7)}new");
     let tot_known = 0;
@@ -324,7 +351,7 @@ fn report(argv: [str], out: str, known_path: str) -> int {
         print(f"wrote {known_path}");
         return 0;
     }
-    if fresh.len() > 0 { 1 } else { 0 }
+    if fresh.len() > 0 || unpicked { 1 } else { 0 }
 }
 
 /// A JSON value as JavaScript's `String(v ?? '')` shows it.
@@ -539,7 +566,8 @@ const CONTRAST_JS = """(() => {
         }
     }
     canvas.sort((x, y) => x.ratio - y.ratio);
-    return { dom: dom.slice(0, 8), canvas: canvas.slice(0, 4) };
+    const moving = document.getAnimations().some((a) => a instanceof CSSTransition && a.playState !== 'finished');
+    return { moving, dom: dom.slice(0, 8), canvas: canvas.slice(0, 4) };
 })()""";
 
 fn contrast_js() -> str { CONTRAST_JS.split("__CONTRAST__").join(CONTRAST_MIN) }
@@ -548,14 +576,38 @@ check contrast_js().contains("if (r < 3.0) dom.push")
 check contrast_js().contains("/rgba?\\(([^)]+)\\)/")
 
 /// The picker rows the open page menu shows.
-const ROWS_JS = """JSON.stringify({ ids: (__lit.filtered ?? []).map((p) => p.id), names: (__lit.filtered ?? []).map((p) => p.name), rows: [...document.querySelectorAll('.pagemenu .pgrow:not(.new)')].map((b) => b.textContent.replace(/\\s+/g, ' ').trim()) })""";
+const ROWS_JS = """JSON.stringify({ ids: (__lit.filtered ?? []).map((p) => p.id), names: (__lit.filtered ?? []).map((p) => p.name), rows: [...document.querySelectorAll('.dp-modal .pgrow:not(.new)')].map((b) => b.textContent.replace(/\\s+/g, ' ').trim()) })""";
 
-/// `expr`'s value as JSON through `JSON.stringify` (Null when it throws
-/// or times out).
-fn eval_obj(d: Drive, expr: str, ms: int) -> Value @scans {
-    let text = (d.eval_js_timeout("JSON.stringify(" + expr + ") ?? 'null'", ms) absolve |_busy| Value::Null).str_or("null");
-    parse::from_json(text) absolve |_bad| Value::Null
+/// `expr`'s value as JSON through `JSON.stringify`. A probe that throws,
+/// times out or gives no JSON is an error: it saw nothing, so it cannot
+/// say that the page is clean.
+fn eval_obj(d: Drive, expr: str, ms: int) -> Value! @scans {
+    let got = d.eval_js_timeout("JSON.stringify(" + expr + ") ?? 'null'", ms)?;
+    let text = got.as_str() ?? raise f"the probe gave {json_of(got)}, not JSON text";
+    parse::from_json(text)?
 }
+
+/// The contrast reading once no CSS transition runs, or the last one after 10 s.
+fn contrast_at_rest(d: Drive) -> Value! @scans {
+    let until = time::now_ms() + 10000;
+    let cc = eval_obj(d, contrast_js(), 15000)?;
+    while truthy(cc.get("moving")) && time::now_ms() < until {
+        d.sleep(100);
+        cc = eval_obj(d, contrast_js(), 15000)?;
+    }
+    cc
+}
+
+/// PHONE_PROBE's reading. It gives JSON text itself.
+fn phone_probe(d: Drive) -> Value! @scans {
+    let got = d.eval_js_timeout(PHONE_PROBE, 10000)?;
+    parse::from_json(got.as_str() ?? raise f"the probe gave {json_of(got)}, not JSON text")?
+}
+
+/// The violation for a probe that did not run.
+fn unprobed(what: str, why: str) -> Value { viol("probe", sweep_cut(f"{what} was not read: {why.split("\n")[0]}", 300), Value::Null) }
+
+check unprobed("overlap", "timeout\nat x").get("why").str_or("") == "overlap was not read: timeout"
 
 /// The items of `xs` that come again later in it, once each (js `dup`).
 fn dups(xs: [str]) -> [str] {
@@ -608,7 +660,8 @@ impl Sweep {
 
     fn boot(self, vp: str) -> ()! {
         self.set_viewport(vp)?;
-        self.d.open("about:blank")?;
+        // Not through about:blank: a built bundle does not open again
+        // from there for a while (host/web/lessons/todo/build-executor.memex).
         // A selective sweep still uses the real publisher, but quiet boot
         // plus `only` keeps it from paying the whole corpus mint just to
         // measure the named pages. Full sweeps keep the original path.
@@ -649,13 +702,17 @@ impl Sweep {
         let d = self.d;
         let c0 = d.cdp.console_errors.len();
         let t_open = time::now_ms();
-        d.eval_js_timeout("window.__swRep = window.__lit?.report ?? null; 0", 10000) absolve |_busy| Value::Null;
         let open_err = "";
         d.open_page(name, 30000) absolve |e| { open_err = sweep_cut(f"{e}".split("\n")[0], 300); };
         let t_settle = time::now_ms();
-        let st = corpus_settle(d, 10000, 35000);
+        let st = corpus_settle(d, 10000, 35000, vp == "desktop");
         let snap = st["snap"]!;
         let settled = st["settled"]!.bool_or(false);
+        // Where this page's time went, in ms, for the results file.
+        let spent = cdp_obj();
+        let lap = time::now_ms();
+        spent["open"] = vnum(t_settle - t_open);
+        spent["settle"] = vnum(lap - t_settle);
         // Load time: from the open until the page last changed.
         let ms = t_settle - t_open + st["quietAt"]!.int_or(0);
         let v: [Value] = [];
@@ -690,17 +747,19 @@ impl Sweep {
         if console_errs.len() > 0 {
             v.push(viol("console", sweep_cut(console_errs[0], 160), sweep_strs(console_errs.slice(0, if console_errs.len() < 6 { console_errs.len() } else { 6 }))));
         }
+        if !settled && open_err == "" && ms <= LOAD_MS {
+            v.push(viol("load", "never settled: no answer from the page's checks or its prose", Value::Null));
+        }
         if ms > LOAD_MS {
             v.push(viol("load", f"{sweep_secs(ms, 1)}s" + (if settled { "" } else { ", never settled" }), Value::Null));
         }
-        let ov = eval_obj(d, overlap_js(if vp == "phone" { OVERLAP_PHONE } else { OVERLAP_DESK }), 10000);
+        let ov = eval_obj(d, overlap_js(if vp == "phone" { OVERLAP_PHONE } else { OVERLAP_DESK }), 10000) absolve |e| { v.push(unprobed("overlap", f"{e}")); Value::Null };
         if truthy(ov.get("n")) {
             v.push(viol("overlap", f"{ov.get("n").int_or(0)} pairs, {ov.get("pile").int_or(0)} cards on one spot", ov));
         }
         let ph = Value::Null;
         if vp == "phone" {
-            let text = (d.eval_js_timeout(PHONE_PROBE, 10000) absolve |_busy| Value::Null).str_or("");
-            ph = if text != "" { parse::from_json(text) absolve |_bad| Value::Null } else { Value::Null };
+            ph = phone_probe(d) absolve |e| { v.push(unprobed("phone", f"{e}")); Value::Null };
             if ph != Value::Null {
                 let body = ph.get("proseBodyPx");
                 if (body != Value::Null && body.float_or(0.0) < TEXT_PX.to_float()) || truthy(ph.get("tinyText")) {
@@ -714,7 +773,7 @@ impl Sweep {
                     v.push(viol("phone.overflow", f"{json_of(ph.get("overflow"))}px wider than the screen", ph.get("overflowSample")));
                 }
             }
-            let ch = eval_obj(d, CHROME_PROBE, 10000);
+            let ch = eval_obj(d, CHROME_PROBE, 10000) absolve |e| { v.push(unprobed("phone chrome", f"{e}")); Value::Null };
             let hits = ch.get("hits").as_array() ?? [];
             if hits.len() > 0 {
                 let why = hits.map(|h| f"title under the {h.get("with").str_or("")} ({json_of(h.get("ow"))}x{json_of(h.get("oh"))}px)").join(", ");
@@ -729,12 +788,18 @@ impl Sweep {
             // The device's choice (System, Light or Dark) comes back
             // after, so a sweep leaves no stored theme behind.
             let prev_pref = (d.eval_js_timeout("__lit.themePref ?? __lit.theme", 5000) absolve |_busy| vstr("system")).str_or("");
+            spent["probe"] = vnum(time::now_ms() - lap);
             for t in ["light", "dark"] {
+                lap = time::now_ms();
                 let flipped = true;
-                d.eval_js_timeout(f"__lit.theme = '{t}'; 0", 5000) absolve |_busy| { flipped = false; Value::Null };
+                d.eval_js_timeout(f"__lit.theme = '{t}'; 0", 5000) absolve |e| { flipped = false; v.push(unprobed(f"contrast.{t}", f"{e}")); Value::Null };
                 if !flipped { continue; }
-                corpus_settle(d, 6000, 6000);
-                let cc = eval_obj(d, contrast_js(), 15000);
+                corpus_settle(d, 6000, 6000, false);
+                // The flip starts 150 ms colour transitions on the chrome.
+                // On a busy page they can still hold their first frame here,
+                // with new ink on the old ground, so read again at their end.
+                let cc = contrast_at_rest(d) absolve |e| { v.push(unprobed(f"contrast.{t}", f"{e}")); Value::Null };
+                spent[t] = vnum(time::now_ms() - lap);
                 let hits: [Value] = [];
                 for h in cc.get("dom").as_array() ?? [] { hits.push(h); }
                 for h in cc.get("canvas").as_array() ?? [] { hits.push(h); }
@@ -752,7 +817,7 @@ impl Sweep {
             }
             let pref = if ["system", "light", "dark"].contains(prev_pref) { prev_pref } else { "system" };
             d.eval_js_timeout(f"__lit.theme = {js_str(pref)}; 0", 5000) absolve |_busy| Value::Null;
-            if prev_theme == "dark" { corpus_settle(d, 6000, 6000); }
+            if prev_theme == "dark" { corpus_settle(d, 6000, 6000, false); }
             else { d.sleep(300); } // the rebake back to light need not settle before the shot
         }
         let fresh = v.filter(|x| !self.known.contains_key(key(x.get("inv").str_or(""), vp, name)));
@@ -777,6 +842,7 @@ impl Sweep {
         rec["at"] = vstr(time::utc_iso());
         rec["ms"] = vnum(ms);
         rec["settled"] = vbool(settled);
+        rec["spent"] = Value::Object(spent);
         rec["cards"] = vnum(snap.get("cards").int_or(0));
         rec["shown"] = ov.get("cards");
         rec["flow"] = if ph.get("flow") != Value::Null { ph.get("flow") } else { ov.get("flow") };
@@ -818,8 +884,8 @@ impl Sweep {
         let line: [str] = [];
         for q in PICKER_QUERIES {
             d.eval_js("__lit.openMenu(); 0")?;
-            d.wait_for_el(".pagemenu .pgq", 5000)?;
-            d.eval_js("(() => { const i = document.querySelector('.pagemenu .pgq'); __lit.query(''); i.focus(); return 0; })()")?;
+            d.wait_for_el(".dp-modal .pgq", 5000)?;
+            d.eval_js("(() => { const i = document.querySelector('.dp-modal .pgq'); __lit.query(''); i.focus(); return 0; })()")?;
             d.type_text(q)?;
             let last = "";
             let since = time::now_ms();
@@ -854,10 +920,14 @@ impl Sweep {
                 let pv = viol("picker.once", f"{dup_ids.len()} repeated ids, {dup_names.len()} names, {dup_rows.len()} rows", Value::Object(det));
                 violations.push(with_field(pv, "query", vstr(q)));
             }
+            if rows == 0 {
+                let pv = viol("picker.once", "no row for a query that names shipped pages", Value::Null);
+                violations.push(with_field(pv, "query", vstr(q)));
+            }
             line.push(f"{q} {rows} rows" + (if repeats > 0 { " REPEATS" } else { "" }));
             d.press("Escape")?;
             d.eval_js("__lit.query(''); 0")?;
-            d.wait_for_gone(".pagemenu", 3000) absolve |_stuck| {};
+            d.wait_for_gone(".dp-modal", 3000) absolve |_stuck| {};
         }
         let rec = cdp_obj();
         rec["kind"] = vstr("picker");
@@ -877,7 +947,7 @@ impl Sweep {
         let d = self.d;
         d.open_page(sweep_opt(self.argv, "--names", "htc/htc-pictures"), 30000)?;
         corpus_settle(d, 10000, 35000);
-        let before = eval_obj(d, overlap_js(OVERLAP_DESK), 10000);
+        let before = eval_obj(d, overlap_js(OVERLAP_DESK), 10000)?;
         let moved = d.eval_js("""(() => {
         const els = [...document.querySelectorAll('.cards > .card[data-card-id]')].filter((e) => e.offsetWidth > 40 && e.offsetHeight > 40 && !e.classList.contains('container'));
         if (els.length < 2) return false;
@@ -885,7 +955,7 @@ impl Sweep {
         els[1].style.top = els[0].style.top;
         return true;
     })()""")?;
-        let after = eval_obj(d, overlap_js(OVERLAP_DESK), 10000);
+        let after = eval_obj(d, overlap_js(OVERLAP_DESK), 10000)?;
         let ok = before.get("n").int_or(-1) == 0 && truthy(moved) && after.get("n").int_or(0) >= 1;
         let verdict = if ok { "ok" } else { "FAIL" };
         print(f"selftest: {json_of(before.get("cards"))} cards, {json_of(before.get("n"))} overlaps before, {json_of(after.get("n"))} after moving one onto another — {verdict}");
@@ -898,7 +968,7 @@ impl Sweep {
     /// because ink reads, not because the probe is blind.
     fn contrast_self_test(self) -> bool! @scans {
         let d = self.d;
-        let base = eval_obj(d, contrast_js(), 15000);
+        let base = eval_obj(d, contrast_js(), 15000)?;
         let planted = d.eval_js_timeout("""(() => {
         const card = document.querySelector('.cards > .card[data-card-id]');
         if (!card) return false;
@@ -921,11 +991,11 @@ impl Sweep {
         return true;
     })()""", 10000)?;
         if !truthy(planted) { return false; }
-        let during = eval_obj(d, contrast_js(), 15000);
+        let during = eval_obj(d, contrast_js(), 15000)?;
         d.eval_js_timeout("(() => { document.getElementById('zz-contrast-selftest')?.remove(); document.getElementById('zz-contrast-canvas')?.remove(); return 0; })()", 10000)?;
         let dom_hit = (during.get("dom").as_array() ?? []).any(|h| h.get("text").str_or("") == "selftest ink");
         let cnv_hit = (during.get("canvas").as_array() ?? []).any(|h| h.get("n").float_or(0.0) > 1000.0);
-        let after = eval_obj(d, contrast_js(), 15000);
+        let after = eval_obj(d, contrast_js(), 15000)?;
         let count = |v: Value, k: str| (v.get(k).as_array() ?? []).len();
         let settled = count(after, "dom") == count(base, "dom") && count(after, "canvas") == count(base, "canvas");
         let ok = dom_hit && cnv_hit && settled;
@@ -941,6 +1011,36 @@ fn viol(inv: str, why: str, detail: Value) -> Value {
     o["why"] = vstr(why);
     if detail != Value::Null { o["detail"] = detail; }
     Value::Object(o)
+}
+
+/// One share of the pages: number `at` of `of`.
+struct Shard { at: int, of: int }
+
+/// `--shard K/N`; the whole list without it.
+fn shard_of(argv: [str]) -> Shard! {
+    let text = sweep_opt(argv, "--shard", "0/1");
+    let parts = text.split("/");
+    if parts.len() != 2 { raise t"--shard wants K/N, not {text}"; }
+    let at = parts[0].to_int() ?? -1;
+    let of = parts[1].to_int() ?? 0;
+    if of < 1 || at < 0 || at >= of { raise t"--shard {text} names no share"; }
+    Shard { at, of }
+}
+
+/// Every `of`-th page, so each share gets pages from every folder.
+fn share(all: [str], s: Shard) -> [str] {
+    let out: [str] = [];
+    for i in 0..all.len() { if i % s.of == s.at { out.push(all[i]); } }
+    out
+}
+
+check share(["a", "b", "c", "d", "e"], Shard { at: 0, of: 2 }) == ["a", "c", "e"]
+check share(["a", "b", "c", "d", "e"], Shard { at: 1, of: 2 }) == ["b", "d"]
+check share(["a", "b"], Shard { at: 0, of: 1 }) == ["a", "b"]
+
+/// The record has a `load` violation.
+fn was_slow(r: Value) -> bool {
+    (r.get("violations").as_array() ?? []).any(|v| v.get("inv").str_or("") == "load")
 }
 
 /// The pages of `all` this run opens: `--names`, then `--filter RE`.
@@ -971,12 +1071,19 @@ fn run_batch(s: Sweep, t0: int) -> int! @scans {
     }
     let all_text = (d.eval_js_timeout("(async () => JSON.stringify((await __lit.mod('bundle')).bundleSpecs().map((s) => s.name)))()", 60000)?).str_or("[]");
     let all = strs_of(parse::from_json(all_text)?);
-    let slice = slice_of(s.argv, all);
+    let shard = shard_of(s.argv)?;
+    let slice = share(slice_of(s.argv, all), shard);
+    if all.len() < CORPUS_FLOOR { raise t"the bundle has {all.len()} pages, and the floor is {CORPUS_FLOOR}"; }
+    if slice.len() == 0 { raise t"no page matches this filter, so the sweep checks nothing"; }
     print(f"corpus {all.len()} pages; slice {slice.len()}; boot {sweep_secs(time::now_ms() - t0, 1)}s");
     let t_start = time::now_ms();
     let budget = sweep_budget(s.argv);
     let res = read_results(s.out);
-    if vps.contains("desktop") && (res.picker == Value::Null || sweep_flag(s.argv, "--picker")) {
+    let slow = sweep_opt(s.argv, "--slow-before", "");
+    // A built bundle lists a page only after its first visit, so its picker
+    // has nothing to repeat. The dev server lists them all.
+    let lists_all = (sys::env("LIT_E2E_DIST") ?? "") == "";
+    if lists_all && shard.of == 1 && vps.contains("desktop") && (res.picker == Value::Null || sweep_flag(s.argv, "--picker")) {
         if s.booted != "desktop" { s.boot("desktop")?; }
         s.picker_check() absolve |e| print(f"  picker check threw: {e}");
     }
@@ -989,6 +1096,9 @@ fn run_batch(s: Sweep, t0: int) -> int! @scans {
     for vp in vps {
         let todo = slice.filter(|n| {
             let k = f"{vp} {n}";
+            if slow != "" {
+                return res.by.contains_key(k) && was_slow(res.by[k]!) && res.by[k]!.get("at").str_or("") < slow;
+            }
             !res.by.contains_key(k) || (redo != "" && res.by[k]!.get("at").str_or("") < redo)
         });
         if todo.len() == 0 { continue; }
@@ -1056,6 +1166,29 @@ fn run_batch(s: Sweep, t0: int) -> int! @scans {
     return if left > 0 { 3 } else { 0 };
 }
 
+/// The library a `library.json` text names, or "" when it names none.
+fn library_in(text: str) -> str {
+    (parse::from_json(text) absolve |_not_json| Value::Null).get("library").str_or("")
+}
+
+check library_in("{\"library\":\"ab\",\"relay\":\"r\"}") == "ab"
+check library_in("{\"relay\":\"r\"}") == ""
+check library_in("<html>") == ""
+
+/// Refuses a server that sends its visitors to the live library. A sweep
+/// opens thousands of pages, and each browser would be a visitor there. The
+/// dev server leaves the name out under `LIT_NO_LIBRARY=1`, but a built
+/// bundle carries public/library.json as it is.
+fn refuse_live(base: str) -> ()! {
+    let live = library_in(fs::read(sweep_web() + "/public/library.json")?);
+    if live == "" { raise t"public/library.json names no library, so this sweep cannot tell the live one"; }
+    let (code, text) = http::get(base + "library.json", [], 10000)?;
+    if code == 200 && library_in(text) == live {
+        raise t"{base} sends visitors to the live library; take `library`, `home` and `ticket` out of its library.json";
+    }
+    return;
+}
+
 /// Boots Chrome, sweeps and closes it; returns the batch's exit code.
 fn start(argv: [str], out: str, known_path: str) -> int! @scans {
     let shots = sweep_opt(argv, "--shots", sys::env("CORPUS_INV_SHOTS") ?? "");
@@ -1064,6 +1197,7 @@ fn start(argv: [str], out: str, known_path: str) -> int! @scans {
     if sweep_flag(argv, "--fresh") { fs::write(out, "")?; }
     let t0 = time::now_ms();
     let base = e2e_base()?;
+    refuse_live(base)?;
     // A batch stopped hard can leave its Chrome on the profile.
     let profile = sweep_opt(argv, "--profile", sweep_dirname(out) + "/corpus-invariants-chrome");
     sweep_profile(profile, sweep_flag(argv, "--fresh-profile"));
@@ -1088,11 +1222,102 @@ fn start(argv: [str], out: str, known_path: str) -> int! @scans {
     return code;
 }
 
+/// How often one browser's share may start again after it ends early.
+const SHARE_TRIES: int = 6;
+
+/// `argv` without `--jobs N` and without the flags only the first start may
+/// act on.
+fn share_args(argv: [str]) -> [str] {
+    let out: [str] = [];
+    let i = 0;
+    while i < argv.len() {
+        if argv[i] == "--jobs" { i += 2; continue; }
+        if argv[i] != "--fresh" { out.push(argv[i]); }
+        i += 1;
+    }
+    out
+}
+
+check share_args(["--fresh", "--jobs", "3", "--viewport", "phone"]) == ["--viewport", "phone"]
+
+/// Runs `shares` (each one sweep's arguments) side by side until each is
+/// done; returns the worst exit code. A share that ends with 3 (pages left)
+/// starts again and goes on from the results file.
+fn run_shares(shares: [[str]]) -> int! @scans {
+    let begin = |args: [str]| -> Child! {
+        let cmd = ["run", sys::file(), "--"];
+        for a in args { cmd.push(a); }
+        process::spawn(sys::env("LINA_BIN") ?? (sweep_web() + "/../../tools/lina"), cmd,
+            SpawnOpts::new().stdin("ignore").stdout("inherit").stderr("inherit"))
+    };
+    let kids: [Child] = [];
+    let nums: [int] = [];
+    let tries: [int] = [];
+    for i in 0..shares.len() {
+        kids.push(begin(shares[i])?);
+        nums.push(i);
+        tries.push(1);
+    }
+    let worst = 0;
+    while kids.len() > 0 {
+        for ev in process::poll_events(kids, 500) {
+            match ev {
+                ProcEvent::Exited { id, code, signal: _ } => {
+                    let at = -1;
+                    for i in 0..kids.len() { if kids[i].id == id { at = i; } }
+                    if at < 0 { continue; }
+                    let share = nums[at];
+                    let rc = code ?? 137;
+                    kids.remove(at);
+                    nums.remove(at);
+                    if rc == 3 && tries[share] < SHARE_TRIES {
+                        tries[share] += 1;
+                        print(f"share {share}: start {tries[share]}");
+                        kids.push(begin(shares[share])?);
+                        nums.push(share);
+                    } else {
+                        print(f"share {share}: ended with {rc}");
+                        if rc > worst { worst = rc; }
+                    }
+                }
+                ProcEvent::Signal { name } => {
+                    for k in kids { k.kill("SIGTERM") absolve |_gone| {}; }
+                    raise t"stopped by {name}";
+                }
+                _ => {}
+            }
+        }
+    }
+    worst
+}
+
+/// `--jobs N`: N browsers, then one alone. That one checks the picker and
+/// opens the pages over the load limit again: both read a clock.
+fn side_by_side(argv: [str], out: str, jobs: int) -> int! @scans {
+    if jobs > 8 { raise t"--jobs {jobs}: at most 8"; }
+    sweep_mkdirs(sweep_dirname(out));
+    if sweep_flag(argv, "--fresh") { fs::write(out, "")?; }
+    let base = share_args(argv);
+    let shares: [[str]] = [];
+    for k in 0..jobs {
+        shares.push([...base, ...["--shard", f"{k}/{jobs}", "--profile", f"{sweep_dirname(out)}/invariants-share-{k}"]]);
+    }
+    let rc = run_shares(shares)?;
+    if rc != 0 { return rc; }
+    let now = time::utc_iso();
+    let slow = read_results(out).by.values().filter(|r| was_slow(r)).len();
+    print(f"one browser alone: the picker, and {slow} pages that were over the load limit");
+    run_shares([[...base, ...["--slow-before", now, "--profile", f"{sweep_dirname(out)}/invariants-share-0"]]])
+}
+
 fn main() {
     let argv = sys::args();
     let out = sweep_opt(argv, "--out", sys::env("CORPUS_INV_OUT") ?? (sweep_web() + "/.devnet/corpus-invariants.jsonl"));
     let known_path = Path::here().to_string() + "/corpus_invariants_known.txt";
     if sweep_flag(argv, "--report") { sys::exit(report(argv, out, known_path)); }
+    let jobs = sweep_opt(argv, "--jobs", "1").to_int() ?? 0;
+    if jobs < 1 { print("  FAIL --jobs wants a number from 1 to 8"); sys::exit(2); }
+    if jobs > 1 { sys::exit(side_by_side(argv, out, jobs) absolve |e| { print(f"  FAIL threw — {e}"); 1 }); }
     sys::exit(start(argv, out, known_path) absolve |e| { print(f"  FAIL threw — {e}"); 1 });
 }
 

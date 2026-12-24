@@ -7,20 +7,9 @@ use literate_eval::GameOut;
 use std::cell::RefCell;
 use literate_eval::DrawPrim;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const DT: f64 = 1.0 / 60.0;
-
-pub(super) fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            walk(&p, out);
-        } else if p.extension().is_some_and(|e| e == "lina") {
-            out.push(p);
-        }
-    }
-}
 
 thread_local! {
     /// The last text the game under test kept with `game::save` in the
@@ -76,22 +65,7 @@ fn saved(slot: &str) -> Option<String> {
 /// the games folder, then the lessons (the chips page includes the
 /// lessons' `n2t-lib`).
 fn page(name: &str) -> Game {
-    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web");
-    let mut by_stem: HashMap<String, String> = HashMap::new();
-    for dir in ["evalworld", "games", "lessons"] {
-        let mut paths = Vec::new();
-        walk(&web.join(dir), &mut paths);
-        assert!(!paths.is_empty(), "no Lina sources in {dir}");
-        paths.sort();
-        for p in paths {
-            by_stem
-                .entry(p.file_stem().unwrap().to_string_lossy().to_lowercase())
-                .or_insert_with(|| std::fs::read_to_string(&p).unwrap());
-        }
-    }
-    let own = std::fs::read_to_string(web.join(format!("evalworld/{name}.lina"))).unwrap();
-    let src = literate_eval::splice_includes(&own, |n| by_stem.get(&n.to_lowercase()).cloned())
-        .unwrap();
+    let src = crate::spliced(name);
     Game::compile(&src).unwrap()
 }
 

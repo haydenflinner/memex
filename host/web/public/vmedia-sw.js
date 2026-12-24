@@ -206,7 +206,7 @@ async function warmOne(s, nav) {
     await clearing;
     if (await (await caches.open(name)).match(key, { ignoreVary: true })) return;
     const res = await fetch(key);
-    if (!keepable(res, nav)) return;
+    if (!keepable(res, nav)) return void res.body?.cancel(); // an unread body holds its connection
     if (nav) await (clearing = clearing.then(() => keepDoc(key, res)).catch(() => {}));
     else await keep(name, key, res, true);
 }
