@@ -251,8 +251,8 @@ export async function serve({ args = [], quiet = true, port: wantPort = null } =
     // told not to (`LIT_WASM_REBUILD=0`, e.g. while another build owns it).
     // Never when borrowing a running dev server (`LIT_BASE`): the rebuild
     // restarts that server under everyone using it. Never inside a held
-    // build lock either: the lock is re-entrant there, so `--try` cannot
-    // refuse, and a release rebuild does not fit the lock's 5 minutes.
+    // build lock either: a call in a running job starts at once, so the
+    // rebuild would run outside the memory that the job asked for.
     const mayRebuild =
         process.env.LIT_WASM_REBUILD !== '0' && !process.env.LIT_BASE && process.env.DSA_LOCK_INSIDE !== '1';
     let gaps = sidePkgGaps();

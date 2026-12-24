@@ -161,7 +161,7 @@ fn every_page_compiles() {
             }
         }
         // `DSA_CORPUS_HANGS=1` runs them anyway, to see whether a fix
-        // retired one (run it alone: the lock stops a hold at 5 minutes)
+        // retired one (run it alone: a page that hangs takes the job with it)
         if KNOWN_HANG.contains(&name.as_str()) && std::env::var("DSA_CORPUS_HANGS").is_err() {
             println!("{name:32} SKIP known-hang");
             continue;

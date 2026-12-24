@@ -37,7 +37,7 @@ echo "$LINA_OUT"
 LINA_SUM=$(printf '%s\n' "$LINA_OUT" | sed -n 's/.*checksum=\([0-9][0-9]*\).*/\1/p' | head -n 1)
 
 echo "== Running Lina -> Shokado Native Metal AIR GPU (n=$N warmup=$WARMUP runs=$RUNS) =="
-GPU_OUT=$(cargo run --release --manifest-path "$HERE/Cargo.toml" --features metal-air -- \
+GPU_OUT=$("$ROOT/tools/build-lock" cargo run --release --manifest-path "$HERE/Cargo.toml" --features metal-air -- \
   --n "$N" --warmup "$WARMUP" --runs "$RUNS" --seed "$SEED")
 echo "$GPU_OUT"
 GPU_SUM=$(printf '%s\n' "$GPU_OUT" | sed -n 's/.*checksum=\([0-9][0-9]*\).*/\1/p' | head -n 1)

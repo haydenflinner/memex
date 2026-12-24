@@ -4,7 +4,7 @@
 // app (same request shape as src/agent.ts) proves commands round-trip,
 // results come back, and the disconnected path fails with the right
 // hint, no browser needed.
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = '') => {
@@ -17,6 +17,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // fixed port met another checkout's run of this suite: the second bridge
 // became a stdio proxy to the first, and the two fake apps answered each
 // other's commands.
+// The build goes through the executor. The bridge is a server, so it runs
+// outside: `cargo run` then has nothing to build.
+const host = new URL('../..', import.meta.url).pathname;
+spawnSync(`${host}../tools/build-lock`, ['cargo', 'build', '--quiet', '-p', 'literate-agent-mcp'], { cwd: host, stdio: 'inherit' });
 const bridge: ChildProcess = spawn(
     'cargo',
     // The fake app here is no browser tab, so the bridge serves without

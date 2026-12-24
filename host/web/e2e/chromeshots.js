@@ -1,7 +1,7 @@
 // Screenshots of the app's chrome for a design pass: the reading bar
 // and the editing chrome, light and dark, at desktop, phone and the
 // 756×469 e2e window. Not a test; it writes PNGs. RUNS picks the
-// shots as theme:size:mode, so each fits one build-lock hold.
+// shots as theme:size:mode; with no RUNS it takes them all.
 //
 //   OUT=/some/dir RUNS=light:desktop:read,dark:phone:read node e2e/chromeshots.js
 import { Driver } from './drive.js';
