@@ -113,7 +113,12 @@
     /* A phone's finger needs the full target. */
     @media (pointer: coarse) {
         .crumb {
+            min-width: 32px;
             min-height: 44px;
+        }
+        /* Room for the narrowest crumb and its separator, so they do not overlap. */
+        li:not(.here, .gap) {
+            min-width: 44px;
         }
     }
 </style>
