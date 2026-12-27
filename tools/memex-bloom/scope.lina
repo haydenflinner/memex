@@ -1,0 +1,489 @@
+/// tools/memex-bloom/scope.lina: what the evidence of a rule shows, and
+/// whether the rule is complete.
+///
+/// Each executed result of a design is one piece of evidence with a scope:
+///
+/// - `model`: the check wrote the parts that decide the result. A pass
+///   says that the rule can hold. It says nothing about shipped code.
+/// - `implementation`: production code ran inside a harness that the check
+///   wrote. A pass is about those functions under that harness.
+/// - `conformance`: the shipped component ran, and a test compared what it
+///   did with the rule.
+/// - `end-to-end`: the product ran as a person uses it.
+/// - `unclassified`: the design gives no scope. It counts as no more than
+///   a model.
+///
+/// A rule is `complete` only when all of these hold: the design has no
+/// error, no obligation of the rule is unmet, every piece of evidence of
+/// the rule passes now, and at least one of them is `conformance` or
+/// `end-to-end` with a pass that names what ran. Any other rule is `open`.
+/// So a model that passes shows beside an open rule, and no number of
+/// passing models closes it.
+///
+/// Each piece of evidence carries its `Basis`: for a scheduled test, what
+/// a pass of its target shows (`Shows` in `sched.lina`). A pass that shows
+/// only that a file ran names no check. In a scope that can complete a
+/// rule it gets the state `file-run`, and the rule stays open, with a
+/// review of the claim or without one.
+///
+/// `verify` runs no test, so scheduled evidence is `not-run` there. `run`
+/// gives it the status of the DAG. The exit status of both commands covers
+/// obligations and scheduled tests. `--complete` adds the verdicts.
+
+use std::parse;
+use std::parse::Value;
+use "./core";
+use "./kit";
+use "./sched";
+use "./flora-machine";
+use "./flora-evidence";
+use "./property-core";
+
+// ------------------------------------------------------------------ Evidence
+
+/// One piece of executed evidence of a rule.
+struct Item {
+    rule: str,
+    scope: str,
+    what: str,
+    /// The obligation that carries the result: a machine search, a
+    /// scheduled test or an external outcome.
+    ob: str,
+    /// The implementation file the evidence is about, or "".
+    about: str,
+    /// The obligations that must be met for the evidence to count: the
+    /// source checks of a machine, the links and the reviewed claim of an
+    /// `evidence` line.
+    needs: [str],
+    /// Authoritative discovered target for an executable property item,
+    /// read from its scheduled obligation (null for non-property items).
+    property_target: str? = null,
+}
+
+fn uniq(xs: [str]) -> [str] {
+    let out: [str] = [];
+    for x in xs { if !out.contains(x) { out.push(x); } }
+    out
+}
+
+/// The evidence a `requirement` block declares, in block order: one item
+/// for each scope of each machine, then one for each test and outcome.
+// r[impl tools.bloom.scope+3]
+fn items_of(rp: ReqPlan, design: str) -> [Item] @scans {
+    let rule = rp.req.id;
+    let out: [Item] = [];
+    for n in rp.req.body {
+        if first_word(n.head) != "machine" { continue; }
+        let (dm, _diags) = parse_machine(n, design);
+        if dm == null { continue; }
+        let d = dm!;
+        let stem = f"{rule}/machine:{d.name}/";
+        let needs = rp.obs.filter(|o: Ob| o.id.starts_with(stem) && !is_scheduled(o)).map(|o: Ob| o.id);
+        for (scope, props) in claimed_props(d) {
+            let about = if scope == SCOPE_IMPL { uniq(d.calls.map(|c: Call| c.file)).join(", ") } else { "" };
+            out.push(Item { rule, scope, what = f"machine {d.name}: " + props.join(", "), ob = stem + "proof", about, needs });
+        }
+    }
+    for d in req_properties(rp.req, design) {
+        let stem = property_ob_stem(rule, d.name) + "/";
+        let exec_ob = stem + "exec";
+        let needs = rp.obs.filter(|o: Ob| o.id.starts_with(stem) && !is_scheduled(o)).map(|o: Ob| o.id);
+        let prop_target: str? = null;
+        for o in rp.obs {
+            if o.id == exec_ob {
+                match o.mode {
+                    Mode::Scheduled { target } => { prop_target = target; },
+                    _ => {},
+                }
+            }
+        }
+        out.push(Item {
+            rule,
+            scope = d.scope,
+            what = f"property {d.name} ({bounds_summary(d)}; bounded check, not a proof)",
+            ob = exec_ob,
+            about = "",
+            needs,
+            property_target = prop_target,
+        });
+    }
+    let lines = evidence_lines(rp.req);
+    for o in rp.obs {
+        let (kind, name) = match o.mode {
+            Mode::Scheduled { target } => if machine_of(o.id) == "" && property_of_ob(o.id) == null { ("test", target) } else { ("", "") },
+            Mode::Outcome { file } => ("outcome", file),
+            _ => ("", ""),
+        };
+        if kind == "" { continue; }
+        if o.flora == "protocol" {
+            out.push(Item { rule, scope = SCOPE_MODEL, what = f"protocol {name}", ob = o.id, about = "", needs = [o.id.slice(0, o.id.len() - 4)] });
+            continue;
+        }
+        let hit = lines.filter(|e: EvLine| e.kind == kind && e.name == name);
+        if hit.len() == 0 {
+            out.push(Item { rule, scope = SCOPE_NONE, what = f"{kind} {name}", ob = o.id, about = "", needs = [] });
+            continue;
+        }
+        let e = hit[0];
+        let stem = evidence_id(rule, e) + "/";
+        let needs = rp.obs.filter(|x: Ob| x.id.starts_with(stem)).map(|x: Ob| x.id);
+        let what = match e.named { null => f"{kind} {name}", n? => f"{kind} {name} check {n}" };
+        out.push(Item { rule, scope = e.scope, what, ob = o.id, about = e.about ?? "", needs });
+    }
+    out
+}
+
+// ------------------------------------------------------------------ State
+
+const PASSING = "passing";
+const NOT_RUN = "not-run";
+const UNBACKED = "unbacked";
+const MISSING = "missing";
+/// A scheduled test in a scope that can complete a rule passed, and its
+/// pass shows only that a file ran.
+const FILE_RUN = "file-run";
+
+/// The states that are not a pass, worst first. A scope shows the worst
+/// state of its evidence.
+const BAD_STATES: [str] = ["failed", "stale", "unbacked", "refused", "blocked", "unrun", "missing", "not-run", "file-run"];
+
+/// What the state of one piece of evidence rests on.
+enum Basis {
+    /// A scheduled test of the DAG, with what a pass of its target shows.
+    Run { shows: Shows },
+    /// An outcome that a runner outside the DAG recorded in the evidence
+    /// file of the design.
+    Outcome,
+    /// No result: `verify` ran no test, the run has no row for the
+    /// obligation, or the obligation carries no executed result.
+    Absent,
+}
+
+struct Shown {
+    item: Item,
+    state: str,
+    detail: str,
+    /// What the state rests on. The verdict reads it, and no label and no
+    /// review stands in for it.
+    basis: Basis,
+}
+
+/// The state of one piece of evidence. `execs` is null under `verify`,
+/// which runs no test. Only a pass of the carrying obligation counts, and
+/// only while every obligation the evidence needs is met. A label, a link
+/// and a digest are never a pass.
+// r[impl tools.bloom.scope+3]
+fn state_of(it: Item, rows: {Row}, execs: {ExecRow}?) -> (str, str) {
+    for n in it.needs {
+        match rows.get(n) {
+            null => return (UNBACKED, f"{n} is not in the report"),
+            r => if !status_met(r!.status) { return (UNBACKED, f"{n}: {status_detail(r!.status)}"); },
+        }
+    }
+    match rows.get(it.ob) {
+        null => (MISSING, f"{it.ob} is not in the report"),
+        r => {
+            match r!.status {
+                Status::Passed { by, source } => (PASSING, f"{by} reports a pass: {source}"),
+                Status::RunFailed { by, source } => ("failed", f"{by} reports a failure: {source}"),
+                Status::Stale { changed, by } => ("stale", "the outcome from " + by + " is stale: " + changed.join(", ") + " changed"),
+                Status::Unreported => (MISSING, "no run is recorded"),
+                Status::Scheduled { target } => {
+                    match execs {
+                        null => (NOT_RUN, f"static verification leaves {target} unrun"),
+                        es => {
+                            match es!.get(it.ob) {
+                                null => ("unrun", f"the run has no result for {target}"),
+                                x => {
+                                    let e = x!.exec;
+                                    (if exec_met(e) { PASSING } else { exec_word(e) }, exec_detail(e))
+                                },
+                            }
+                        },
+                    }
+                },
+                _ => (MISSING, "the obligation carries no executed result"),
+            }
+        },
+    }
+}
+
+/// What the state of one piece of evidence rests on. For a scheduled test
+/// under `run` it is the `Shows` of the slot that `admit` made from the
+/// command of the target.
+// r[impl tools.bloom.scope+3]
+fn basis_of(it: Item, rows: {Row}, execs: {ExecRow}?) -> Basis {
+    match rows.get(it.ob) {
+        null => Basis::Absent,
+        r => {
+            match r!.status {
+                Status::Passed { .. } => Basis::Outcome,
+                Status::RunFailed { .. } => Basis::Outcome,
+                Status::Stale { .. } => Basis::Outcome,
+                Status::Scheduled { .. } => {
+                    match execs {
+                        null => Basis::Absent,
+                        es => {
+                            match es!.get(it.ob) {
+                                null => Basis::Absent,
+                                x => Basis::Run { shows = x!.slot.shows },
+                            }
+                        },
+                    }
+                },
+                _ => Basis::Absent,
+            }
+        },
+    }
+}
+
+/// True when a pass on this basis can stand for the claim of a scope that
+/// completes a rule. A scheduled test counts only when its pass names what
+/// ran (`shows_names`). A run of a file does not: it names no check.
+// r[impl tools.bloom.scope+3]
+fn basis_names(b: Basis) -> bool {
+    match b {
+        Basis::Run { shows } => shows_names(shows),
+        Basis::Outcome => true,
+        Basis::Absent => false,
+    }
+}
+
+/// The state of a piece of evidence with its basis read. A pass in a
+/// `conformance` or `end-to-end` scope stays a pass only when its basis
+/// names what ran. A scheduled test whose pass shows a run of a file gets
+/// `file-run`: the target passed, and no record says that a check of the
+/// rule ran. A review of the claim does not change that. A bounded
+/// executable property (`Shows::Property`) carries no reviewed conformance
+/// or end-to-end `of "impl/file"` claim, so in a completing scope it gets
+/// `unbacked` and never completes a rule.
+// r[impl tools.bloom.scope+3]
+fn claim_state(it: Item, state: str, detail: str, basis: Basis) -> (str, str) {
+    if state != PASSING || !scope_completes(it.scope) || basis_names(basis) { return (state, detail); }
+    match basis {
+        Basis::Run { shows } => {
+            match shows {
+                Shows::FileRun { .. } => (FILE_RUN, f"{detail}; {shows_detail(shows, it.rule)}; a claim and its review name no check that ran, so this pass completes no rule"),
+                Shows::Property { .. } => (UNBACKED, f"{detail}; {shows_detail(shows, it.rule)}; a bounded property carries no reviewed conformance or end-to-end claim, so this pass completes no rule"),
+                _ => (MISSING, "the pass of the target shows no run of a file"),
+            }
+        },
+        _ => (MISSING, "no executed result stands behind the pass"),
+    }
+}
+
+fn basis_word(b: Basis) -> str {
+    match b {
+        Basis::Run { shows } => shows_word(shows),
+        Basis::Outcome => "outcome",
+        Basis::Absent => "none",
+    }
+}
+
+// ------------------------------------------------------------------ Verdict
+
+/// What the evidence shows for one rule of one design.
+struct Verdict {
+    rule: str,
+    design: str,
+    title: str,
+    shown: [Shown],
+    /// The obligations of the rule that are unmet, scheduled tests apart.
+    unmet: [str],
+    errors: int,
+    complete: bool,
+    /// Why the rule is open, or what completes it.
+    why: [str],
+}
+
+fn scope_items(v: Verdict, scope: str) -> [Shown] {
+    v.shown.filter(|s: Shown| s.item.scope == scope)
+}
+
+/// One word for a scope of a rule: `none`, `passing`, or the worst state
+/// of its evidence. One sibling that passes never hides one that does not.
+// r[impl tools.bloom.scope+3]
+fn scope_state(v: Verdict, scope: str) -> str {
+    let its = scope_items(v, scope);
+    if its.len() == 0 { return "none"; }
+    for b in BAD_STATES {
+        if its.any(|s: Shown| s.state == b) { return b; }
+    }
+    PASSING
+}
+
+/// The verdict of each rule of a report. `execs` holds the rows of a run
+/// for this design, or null under `verify`.
+// r[impl tools.bloom.scope+3]
+fn verdicts(rep: Report, execs: [ExecRow]?) -> [Verdict] @scans {
+    let rows: {Row} = dict::new();
+    for r in rep.rows { rows[r.ob.id] = r; }
+    let ran: {ExecRow}? = match execs {
+        null => null,
+        es => {
+            let d: {ExecRow} = dict::new();
+            for e in es! { if e.slot.want.design == rep.plan.design { d[e.slot.want.ob] = e; } }
+            d
+        },
+    };
+    let errors = rep.plan.diags.len();
+    let out: [Verdict] = [];
+    for rp in rep.plan.reqs {
+        let rule = rp.req.id;
+        let shown: [Shown] = [];
+        for it in items_of(rp, rep.plan.design) {
+            let (ran_state, ran_detail) = state_of(it, rows, ran);
+            let basis = basis_of(it, rows, ran);
+            let (state, detail) = claim_state(it, ran_state, ran_detail, basis);
+            shown.push(Shown { item = it, state, detail, basis });
+        }
+        let unmet = rep.rows.filter(|r: Row| r.ob.rule == rule && !is_scheduled(r.ob) && !status_met(r.status)).map(|r: Row| r.ob.id);
+        let upper = shown.filter(|s: Shown| scope_completes(s.item.scope));
+        let bad = shown.filter(|s: Shown| s.state != PASSING);
+        // The decision reads the basis of each piece that can complete the
+        // rule. A scope label, a claim and its review are not in it.
+        let named = upper.filter(|s: Shown| s.state == PASSING && basis_names(s.basis));
+        let complete = errors == 0 && unmet.len() == 0 && bad.len() == 0 && named.len() > 0;
+        let why: [str] = [];
+        if complete {
+            for s in named { why.push(f"{s.item.scope}: {s.item.what} of {s.item.about}"); }
+        } else {
+            if shown.len() == 0 {
+                why.push("no executed evidence is declared: source checks and reviews do not run the code");
+            } else if upper.len() == 0 {
+                why.push("no conformance or end-to-end evidence is declared: a model that passes, or a function that a model drives, does not show that the shipped code meets the rule");
+            }
+            // Under `verify` every scheduled result is not-run, so one line says it.
+            let idle = bad.filter(|s: Shown| s.state == NOT_RUN);
+            if idle.len() > 0 { why.push(f"{idle.len()} of {shown.len()} pieces of evidence are not-run: static verification runs no tests"); }
+            for s in bad.filter(|s: Shown| s.state != NOT_RUN) { why.push(f"{s.item.scope} evidence is {s.state}: {s.item.what} ({s.detail})"); }
+            if unmet.len() > 0 { why.push(f"{unmet.len()} obligations are unmet: " + unmet.join(", ")); }
+            if errors > 0 { why.push(f"the design has {errors} errors"); }
+        }
+        let title = match rp.rule { null => "(missing from the spec)", sr => sr!.title };
+        out.push(Verdict { rule, design = rep.plan.design, title, shown, unmet, errors, complete, why });
+    }
+    out
+}
+
+fn verdict_word(v: Verdict) -> str { if v.complete { "complete" } else { "open" } }
+
+/// True when every rule is complete. `--complete` exits 3 otherwise.
+// r[impl tools.bloom.scope+3]
+fn all_complete(vs: [Verdict]) -> bool { vs.all(|v: Verdict| v.complete) }
+
+/// The exit status for open requirements under `--complete`. It differs
+/// from 1 (an unmet obligation or a test that did not pass) and from 2 (an
+/// error), so a script can tell the three apart.
+const EXIT_OPEN = 3;
+
+// ------------------------------------------------------------------ Report
+
+const SHOWN_SCOPES: [str] = ["model", "implementation", "conformance", "end-to-end", "unclassified"];
+
+fn mode_note(mode: str) -> str {
+    if mode == "verify" {
+        "verify runs no test, so scheduled evidence is not-run here"
+    } else if mode == "plan" {
+        "a plan runs nothing: it counts only a pass that the DAG holds at the current input digest"
+    } else {
+        "only a pass at the current input digest counts"
+    }
+}
+
+fn exit_note(mode: str) -> str {
+    let covers = if mode == "verify" { "obligations" } else { "the scheduled tests" };
+    f"The exit status covers {covers}, not completeness. Add --complete to exit {EXIT_OPEN} on an open requirement."
+}
+
+/// The verdicts of one design as text, after its obligations or its run.
+// r[impl tools.bloom.scope+3]
+fn render_verdicts(vs: [Verdict], mode: str) -> str {
+    let out: [str] = [];
+    for v in vs {
+        out.push("");
+        out.push(f"requirement {v.rule}: {verdict_word(v)}  [{v.design}]");
+        for sc in SHOWN_SCOPES {
+            let its = scope_items(v, sc);
+            if its.len() == 0 {
+                if sc != SCOPE_NONE { out.push(f"    {pad(sc, 15)} none"); }
+                continue;
+            }
+            out.push(f"    {pad(sc, 15)} {scope_state(v, sc)}");
+            for s in its {
+                let about = if s.item.about == "" { "" } else { f" of {s.item.about}" };
+                out.push(f"      {pad(s.state, 9)} {s.item.what}{about}");
+            }
+        }
+        let lead = if v.complete { "complete by" } else { "open" };
+        for w in v.why { out.push(f"    {lead}: {w}"); }
+    }
+    if vs.len() > 0 {
+        let done = vs.filter(|v: Verdict| v.complete).len();
+        out.push("");
+        out.push(f"requirements: {done} of {vs.len()} complete, {vs.len() - done} open ({mode_note(mode)}). {exit_note(mode)}");
+    }
+    out.join("\n")
+}
+
+fn verdict_json(v: Verdict, mode: str) -> str {
+    let d: {Value} = dict::new();
+    d["requirement"] = vs(v.rule);
+    d["design"] = vs(v.design);
+    d["mode"] = vs(mode);
+    d["verdict"] = vs(verdict_word(v));
+    d["complete"] = Value::Bool(v.complete);
+    let sc: {Value} = dict::new();
+    for s in SHOWN_SCOPES { sc[s] = vs(scope_state(v, s)); }
+    d["scopes"] = Value::Object(sc);
+    d["evidence"] = Value::Array(v.shown.map(|s: Shown| {
+        let e: {Value} = dict::new();
+        e["scope"] = vs(s.item.scope);
+        e["state"] = vs(s.state);
+        e["what"] = vs(s.item.what);
+        e["ob"] = vs(s.item.ob);
+        e["of"] = vs(s.item.about);
+        // What the state rests on: `records` and `file-run` for a
+        // scheduled test, `outcome` for a recorded run, `none` for no result.
+        e["shows"] = vs(basis_word(s.basis));
+        e["detail"] = vs(s.detail);
+        if s.item.property_target != null && s.state != UNBACKED && s.state != MISSING && s.state != "refused" {
+            e["target"] = vs(s.item.property_target!);
+        }
+        Value::Object(e)
+    }));
+    d["unmet"] = Value::Array(v.unmet.map(|u: str| vs(u)));
+    d[if v.complete { "complete_by" } else { "open_because" }] = Value::Array(v.why.map(|w: str| vs(w)));
+    parse::to_json(Value::Object(d)) absolve |_| "{}"
+}
+
+/// One JSON line for each verdict, then one line of totals. `complete` in
+/// the totals is apart from the `ok` of the run or of the report.
+// r[impl tools.bloom.scope+3]
+fn verdicts_json(vs: [Verdict], mode: str) -> str {
+    let lines = vs.map(|v: Verdict| verdict_json(v, mode));
+    let done = vs.filter(|v: Verdict| v.complete).len();
+    let s: {Value} = dict::new();
+    s["requirements"] = Value::Number(vs.len().to_float());
+    s["requirements_complete"] = Value::Number(done.to_float());
+    s["requirements_open"] = Value::Number((vs.len() - done).to_float());
+    s["complete"] = Value::Bool(all_complete(vs));
+    s["mode"] = vs_of(mode);
+    lines.push(parse::to_json(Value::Object(s)) absolve |_| "{}");
+    lines.join("\n")
+}
+
+fn vs_of(s: str) -> Value { Value::String(s) }
+
+/// The verdict of each rule of a task, for the person or agent who takes it.
+fn task_verdicts(vs: [Verdict]) -> str {
+    let out: [str] = ["## What the evidence shows", ""];
+    for v in vs {
+        let parts = SHOWN_SCOPES.filter(|s: str| s != SCOPE_NONE || scope_items(v, s).len() > 0).map(|s: str| f"{s} {scope_state(v, s)}");
+        out.push(f"- `{v.rule}` is {verdict_word(v)}: " + parts.join(", ") + ".");
+        for w in v.why { out.push(f"  - {w}"); }
+    }
+    out.push("");
+    out.push(f"A rule is complete only with conformance or end-to-end evidence that passes now and names what ran. A test whose pass shows only that a file ran completes no rule. `{CLI} run --complete` exits {EXIT_OPEN} while a rule is open.");
+    out.join("\n")
+}

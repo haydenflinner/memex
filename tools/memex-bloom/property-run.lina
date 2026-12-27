@@ -1,0 +1,299 @@
+/// tools/memex-bloom/property-run.lina: generic, trusted sealed runner for
+/// Memex Design executable properties.
+///
+/// Run from the repository root:
+///
+///     $LINA run tools/memex-bloom/property-run.lina -- DESIGN RULE PROP CHECK_FILE
+///
+/// Zero DSU-specific code. Zero arbitrary shell. Works for any `.memex` Design
+/// page with a named `verify PROP { ... }` block and any reverse-discovered
+/// check file carrying `// r[verify RULE#PROP]`.
+///
+/// Execution contract:
+/// 1. Validates all arguments (`safe_rel`, rule id, property name, `.lina` path).
+/// 2. Parses `DESIGN`, locates `requirement RULE { verify PROP { ... } }`, and
+///    re-verifies compiler-fact linkage (`resolve_property_check`,
+///    `resolve_property_impl`), confirming `CHECK_FILE` is the UNIQUE discovered
+///    check file at the exact rule revision (rejects missing, ambiguous, wrong
+///    revision, and mere-marker sites).
+/// 3. Runs `CHECK_FILE` in a sealed Lina VM (`lina test --sealed --report`) and
+///    requires a valid v2 sealed report with `ok == true`, `denied == []`,
+///    `checks_failed == 0`, `checks_unreached == 0`, and `checks_passed >= 1`.
+/// 4. Synthesizes an ephemeral pure-Lina harness in `.memex-cache/prop-run-*/`
+///    that executes both the discovered check function and the Design's bounded
+///    `forall`/`let`/`when`/`predicate` statements, runs it under `lina test
+///    --sealed --report`, removes the ephemeral directory in every exit path,
+///    and parses `MEMEX_PROP_RESULT <json>`.
+/// 5. Refuses vacuous runs (`checked == 0`), reports shrunk replayable
+///    counterexamples on failure, and writes validated execution metrics on
+///    pass (never claiming an unbounded proof).
+
+use std::cli;
+use std::fs;
+use std::parse::Value;
+use std::process;
+use std::sys;
+use "./compiler-json";
+use "./core";
+use "./flora-property";
+use "./lina-facts";
+use "./machine-records";
+use "./machine-seal";
+use "./prop-kit";
+use "./property-core";
+use "./property-index";
+
+struct Args {
+    words: [str] = [] @positional @help("DESIGN RULE PROP CHECK_FILE"),
+}
+
+/// Extract the `MEMEX_PROP_RESULT <json>` line from harness stdout.
+fn extract_prop_result_line(stdout: str) -> str? {
+    let found: str? = null;
+    for l in stdout.split("\n") {
+        let t = l.trim();
+        if t.starts_with(PROP_RESULT_PREFIX) {
+            found = t.slice(PROP_RESULT_PREFIX.len(), t.len()).trim();
+        }
+    }
+    found
+}
+
+/// Verify a sealed v2 report from `lina test FILE --sealed --report`.
+fn verify_sealed_report(file: str, run: SealedRun, require_pass: bool) -> (int, [str]) {
+    let errs: [str] = [];
+    match run.report {
+        null => {
+            errs.push(f"Lina wrote no sealed report for {file} (exit {run.code})");
+            return (0, errs);
+        },
+        text? => {
+            let parsed = report_read(text);
+            match parsed {
+                ReportRead::Unreadable { why } => {
+                    errs.push(f"unreadable sealed report for {file}: {why}");
+                    return (0, errs);
+                },
+                ReportRead::Read { r } => {
+                    if r.file != file { errs.push(f"sealed report is for `{r.file}`, expected `{file}`"); }
+                    if r.filtered { errs.push("sealed run had an `--only` filter"); }
+                    if r.denied.len() > 0 { errs.push("sealed run refused host call(s): " + r.denied.join(", ")); }
+                    if !r.completed { errs.push("sealed run did not complete: " + (r.error ?? "unknown error")); }
+                    if r.checks_unreached > 0 { errs.push(f"{r.checks_unreached} check(s) were never reached in {file}"); }
+                    let doc = compiler_object(text, "invalid sealed report") absolve |_| Value::Null;
+                    let passed = want_count(doc.get("checks"), "passed") absolve |_| 0;
+                    if require_pass {
+                        if r.checks_failed > 0 { errs.push(f"{r.checks_failed} check(s) failed in {file}"); }
+                        if !r.ok || r.exit_code != 0 || run.code != 0 {
+                            errs.push(f"sealed run of {file} failed (exit {run.code}, report exit {r.exit_code})");
+                        }
+                        if passed < 1 {
+                            errs.push(f"sealed run of {file} passed 0 checks (vacuous)");
+                        }
+                    }
+                    return (passed, errs);
+                },
+            }
+        },
+    }
+}
+
+/// Run the synthesized harness inside an ephemeral repo-local scratch directory
+/// so relative `use` imports resolve cleanly, and always remove the directory.
+fn run_harness_sealed(lina: str, root: str, d: PropDecl, hit: CheckHit, check_src: str) -> (SealedRun, str)! {
+    let cache_root = root + "/.memex-cache";
+    if !fs::is_dir(cache_root) { fs::make_dir(cache_root)?; }
+    if fs::realpath(cache_root)? != cache_root { raise "expected a local cache directory"; }
+    let abs_dir = fs::mkdtemp(cache_root + "/prop-harness-")?;
+    let rel_dir = ".memex-cache/" + trace_basename(abs_dir);
+    let rel_harness = rel_dir + "/harness.test.lina";
+    let abs_harness = root + "/" + rel_harness;
+    let src = synthesize_property_harness(d, hit.file, check_src, hit.fn_name, hit.fn_ret == "bool", rel_dir);
+    fs::write(abs_harness, src)?;
+    let ran = sealed_run(lina, rel_harness, "") catch |why| {
+        fs::remove_dir(abs_dir)?;
+        raise f"cannot run sealed property harness: {why}";
+    };
+    fs::remove_dir(abs_dir)?;
+    (ran, rel_harness)
+}
+
+// r[impl tools.bloom.properties]
+fn run_property_cli() -> ()! @scans {
+    let a: Args = cli::parse_or_exit("property-run", "Run a Memex Design executable property in a sealed Lina VM", sys::args());
+    let w = a.words;
+    if w.len() != 4 {
+        raise "expected 4 arguments: DESIGN RULE PROP CHECK_FILE";
+    }
+    let design = w[0];
+    let rule = w[1];
+    let prop = w[2];
+    let check_file = w[3];
+    if !safe_rel(design) || !design.ends_with(".memex") {
+        raise f"invalid design path `{design}`";
+    }
+    if !is_valid_rule_id(rule) {
+        raise f"invalid rule id `{rule}`";
+    }
+    if !prop_name_ok(prop) {
+        raise f"invalid property name `{prop}`";
+    }
+    if !model_path_ok(check_file) {
+        raise f"invalid check file path `{check_file}`";
+    }
+
+    let root = fs::cwd()?;
+    if !fs::is_file(root + "/spec/main.typ") {
+        raise "property-run must run at the repository root (no spec/main.typ found)";
+    }
+    let repo = repo_at(root);
+    let dsrc = repo_read(repo, design)?;
+    let parsed = parse_design(design, dsrc);
+    if parsed.diags.len() > 0 {
+        raise f"design error in {design}:{parsed.diags[0].line}: {parsed.diags[0].msg}";
+    }
+    let req_hits = parsed.reqs.filter(|r: Req| r.id == rule);
+    if req_hits.len() == 0 {
+        raise f"{design} has no `requirement {rule}`";
+    }
+    let prop_decls: [PropDecl] = [];
+    for r in req_hits {
+        for p in req_properties(r, design) {
+            if p.name == prop { prop_decls.push(p); }
+        }
+    }
+    if prop_decls.len() != 1 {
+        raise f"{design} has {prop_decls.len()} declarations of `verify {prop}` under `{rule}`, expected 1";
+    }
+    let decl = prop_decls[0];
+
+    let rules = load_rules(repo, [rule]);
+    let sr = rules.get(rule) ?? (raise f"rule `{rule}` not found in spec/chapters");
+    let rev = sr.rev;
+
+    // Reverse-discover check site and verify exact match with CHECK_FILE.
+    let hit = match resolve_property_check(repo, rule, rev, prop) {
+        CheckResolution::Unique { hit } => hit,
+        CheckResolution::Missing { why } => raise why,
+        CheckResolution::Ambiguous { why, .. } => raise why,
+        CheckResolution::WrongRevision { why, .. } => raise why,
+        CheckResolution::MereMarker { why, .. } => raise why,
+        CheckResolution::Refused { why, .. } => raise why,
+    };
+    if hit.file != check_file {
+        raise f"reverse discovery resolved `{rule}#{prop}` to `{hit.file}`, not `{check_file}`";
+    }
+
+    // Reverse-discover implementation site (required unless scope == model).
+    let impl_res = resolve_property_impl(repo, rule, rev, prop, hit);
+    let impl_ref = if decl.scope == SCOPE_MODEL {
+        "model"
+    } else {
+        match impl_res {
+            ImplResolution::Repo { .. } => impl_summary(impl_res),
+            ImplResolution::Stdlib { .. } => impl_summary(impl_res),
+            ImplResolution::WrongRevision { why, .. } => raise why,
+            ImplResolution::Missing { why } => raise why,
+            ImplResolution::Refused { why, .. } => raise why,
+        }
+    };
+
+    let lina = facts_lina()?;
+
+    // Step 1: Sealed run of the discovered check file itself.
+    let file_run = sealed_run(lina, hit.file, "")?;
+    let (file_checks, file_errs) = verify_sealed_report(hit.file, file_run, true);
+    if file_errs.len() > 0 {
+        if file_run.stdout.trim() != "" { sys::eprint(file_run.stdout.trim()); }
+        if file_run.stderr.trim() != "" { sys::eprint(file_run.stderr.trim()); }
+        raise f"sealed check file `{hit.file}` failed: " + file_errs.join("; ");
+    }
+
+    // Step 2: Sealed run of the synthesized executable Design property harness.
+    let check_src = repo_read(repo, hit.file)?;
+    let (h_run, rel_harness) = run_harness_sealed(lina, root, decl, hit, check_src)?;
+    let (_hp, h_base_errs) = verify_sealed_report(rel_harness, h_run, false);
+    if h_base_errs.len() > 0 {
+        if h_run.stderr.trim() != "" { sys::eprint(h_run.stderr.trim()); }
+        raise f"sealed harness failed: " + h_base_errs.join("; ");
+    }
+
+    let json_line = extract_prop_result_line(h_run.stdout);
+    match json_line {
+        null => {
+            if h_run.stdout.trim() != "" { sys::eprint(h_run.stdout.trim()); }
+            if h_run.stderr.trim() != "" { sys::eprint(h_run.stderr.trim()); }
+            raise f"property harness produced no `{PROP_RESULT_PREFIX}` result (exit {h_run.code})";
+        },
+        raw? => {
+            let res = prop_result_from_json(raw)?;
+            match res {
+                PropResult::Pass { stats } => {
+                    let (_p2, pass_errs) = verify_sealed_report(rel_harness, h_run, true);
+                    if pass_errs.len() > 0 {
+                        raise "harness sealed report rejected: " + pass_errs.join("; ");
+                    }
+                    write_prop_metrics(root, PropMetrics {
+                        design, rule, prop,
+                        predicate_hash = property_digest(decl),
+                        check_file = hit.file,
+                        check_fn = hit.fn_name,
+                        check_hash = hit.file_hash,
+                        impl_ref,
+                        bounds = stats.bounds,
+                        checked = stats.checked,
+                        skipped = stats.skipped,
+                        status = "passed",
+                        counterexample = "",
+                        replay = "",
+                    })?;
+                    print(f"property {rule}#{prop}: passed ({stats.checked} cases checked, {stats.skipped} skipped; bounds: {stats.bounds}; file checks: {file_checks}; check: {hit.file}::{hit.fn_name}; impl: {impl_ref}; bounded check, not a proof)");
+                },
+                PropResult::Vacuous { stats, reason } => {
+                    write_prop_metrics(root, PropMetrics {
+                        design, rule, prop,
+                        predicate_hash = property_digest(decl),
+                        check_file = hit.file,
+                        check_fn = hit.fn_name,
+                        check_hash = hit.file_hash,
+                        impl_ref,
+                        bounds = stats.bounds,
+                        checked = stats.checked,
+                        skipped = stats.skipped,
+                        status = "vacuous",
+                        counterexample = reason,
+                        replay = "",
+                    }) catch {};
+                    raise f"property {rule}#{prop} vacuous: {reason} (bounds: {stats.bounds})";
+                },
+                PropResult::Fail { stats, witness } => {
+                    let btxt = format_bindings(witness.bindings);
+                    write_prop_metrics(root, PropMetrics {
+                        design, rule, prop,
+                        predicate_hash = property_digest(decl),
+                        check_file = hit.file,
+                        check_fn = hit.fn_name,
+                        check_hash = hit.file_hash,
+                        impl_ref,
+                        bounds = stats.bounds,
+                        checked = stats.checked,
+                        skipped = stats.skipped,
+                        status = "failed",
+                        counterexample = btxt,
+                        replay = witness.replay,
+                    }) catch {};
+                    sys::eprint(f"COUNTEREXAMPLE {rule}#{prop}: {witness.reason}");
+                    sys::eprint(f"  bindings:     {btxt} (shrunk in {witness.shrunk_steps} steps)");
+                    sys::eprint(f"  bounds:       {stats.bounds} ({stats.checked} checked before failure, {stats.skipped} skipped)");
+                    sys::eprint(f"  replay:       {witness.replay}");
+                    raise f"property {rule}#{prop} failed on {btxt}";
+                },
+            }
+        },
+    }
+}
+
+run_property_cli() absolve |why| {
+    sys::eprint(f"property-run: {why}");
+    sys::exit(1);
+};

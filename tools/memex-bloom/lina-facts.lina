@@ -1,0 +1,673 @@
+/// tools/memex-bloom/lina-facts.lina: what the Lina compiler says about a
+/// file.
+///
+/// Design asks the compiler for each fact about Lina code: which machines
+/// a file declares, their members, whether a property reads its state,
+/// whether its result is constant, which definition a call resolves to,
+/// and which definition a rule marker is on. The answer is the output of
+///
+///     $LINA meta tables FILE
+///
+/// started in the root of the tree, with the tables `machines`,
+/// `machine_members`, `calls`, `fns`, `attrs` and `modules` (`std::meta`).
+/// No check reads the text of a Lina file in place of a row.
+///
+/// A check gets `Facts::Refused` with the reason, and fails, when:
+///
+/// - Lina does not start, exits with another code than 0 or prints text
+///   that is no JSON object;
+/// - the output has no `machines` or no `machine_members` table (an older
+///   Lina);
+/// - the output, the module of the file or a machine of it is not solved;
+/// - the file declares one machine name twice;
+/// - the output has no `attrs` table;
+/// - a marker row does not say what kind of definition it is on (an older
+///   Lina), or says a kind that Design does not know, or says `machine`
+///   for an id that no machine row has;
+/// - a row lacks a column or holds a value of another type.
+///
+/// A tree with an overlay (a fixture, a negative control) is not on disk.
+/// Design writes the file and each file it brings in to a scratch tree as
+/// plain files and starts the same command there. The list of files to
+/// copy is read from the `use` lines of the text. That list decides only
+/// what the compiler can find: a file that it misses makes the compiler
+/// fail, and the check with it.
+///
+/// A call path is a path in the `calls` table: member, then functions,
+/// then the target, each step a resolved row with the exact id of a
+/// definition in a solved module. It says that the code can make the
+/// call. It does not say that a search makes it.
+
+use std::crypto;
+use std::fs;
+use "./compiler-json";
+use std::parse::Value;
+use std::process;
+use std::process::SpawnOpts;
+use std::sys;
+use "./core";
+
+const FACTS_SOURCE = "tools/memex-bloom/lina-facts.lina";
+
+/// The kinds of a machine member that the contract names.
+fn member_kinds() -> [str] { ["init", "step", "invariant", "eventually"] }
+
+/// The kind of a marker row that is on a machine.
+const MACHINE_KIND = "machine";
+
+/// The kinds of a definition that the compiler gives in the `def_kind`
+/// column of a marker row. `module` is a marker on no definition.
+fn def_kinds() -> [str] { ["fn", "multi", "method", "impl", "struct", "enum", "pact", "field", MACHINE_KIND, "module"] }
+
+const NO_DEF_KIND = "this Lina does not say what kind of definition a marker is on (`def_kind` in the `attrs` table), and a function or a type can have the id of a machine; use a Lina that says it";
+
+fn is_property(m: MemberFact) -> bool { m.kind == "invariant" || m.kind == "eventually" }
+
+// ------------------------------------------------------------------ The tables
+
+fn text_col(row: Value, table: str, col: str) -> str! {
+    match row.get(col) {
+        Value::String(s) => s,
+        _ => raise f"a `{table}` row has no text column `{col}`",
+    }
+}
+
+fn int_col(row: Value, table: str, col: str) -> int! {
+    compiler_int(row, col, f"a `{table}` row has no number column `{col}`")?
+}
+
+fn flag_col(row: Value, table: str, col: str) -> bool! {
+    match row.get(col) {
+        Value::Bool(b) => b,
+        _ => raise f"a `{table}` row has no true or false column `{col}`",
+    }
+}
+
+/// The rows of one table. A missing table is an error with `missing`.
+fn table_rows(doc: Value, table: str, missing: str) -> [Value]! {
+    match doc.get(table) {
+        Value::Array(rows) => {
+            for r in rows {
+                match r {
+                    Value::Object(_) => {},
+                    _ => raise f"the `{table}` table holds a row that is no object",
+                }
+            }
+            rows
+        },
+        Value::Null => raise missing,
+        _ => raise f"`{table}` is no table",
+    }
+}
+
+const NO_MACHINE_TABLES = "this Lina gives no machine tables (`machines`, `machine_members`) in `lina meta tables`, so Design has no fact about a machine; use a Lina that has them";
+
+/// The rows of `file` in the text that `lina meta tables FILE` printed.
+/// Raises the reason when the text gives no rows that a check may trust.
+// r[impl tools.bloom.machines+5]
+fn read_facts(text: str, file: str) -> FileFacts! @scans {
+    let doc = compiler_object(text, "the output of `lina meta tables` is no JSON object")?;
+    let machine_rows = table_rows(doc, "machines", NO_MACHINE_TABLES)?;
+    let member_rows = table_rows(doc, "machine_members", NO_MACHINE_TABLES)?;
+    if text_col(doc, "metadata", "schema")? != "lina.meta.v1" { raise "unknown metadata schema"; }
+    match doc.get("solved") {
+        Value::Bool(b) => { if !b { raise "Lina did not solve the file or a file that it uses, so its rows are no facts (`tools/lina check` gives the errors)"; } },
+        _ => raise "the output does not say whether the file is solved",
+    }
+    let modules = table_rows(doc, "modules", "the output has no `modules` table")?;
+    let mine: [Value] = [];
+    for m in modules {
+        let _ = text_col(m, "modules", "hash")?;
+        let _ = int_col(m, "modules", "js_strings")?;
+        let _ = text_col(m, "modules", "imports")?;
+        let _ = flag_col(m, "modules", "solved")?;
+        if text_col(m, "modules", "file")? == file { mine.push(m); }
+    }
+    if mine.len() != 1 { raise f"the output has {mine.len()} `modules` rows of {file}, not one"; }
+    if !flag_col(mine[0], "modules", "solved")? { raise "Lina did not solve the module of the file"; }
+    let imports = text_col(mine[0], "modules", "imports")?.split(",").map(|p: str| p.trim()).filter(|p: str| p != "");
+
+    // Calls identify functions by id alone. A machine can share that id
+    // because its markers also carry the definition kind.
+    let fns: [str] = [];
+    let fn_defs: [FnFact] = [];
+    let all_fns: [str] = [];
+    let checks: [str] = [];
+    for r in table_rows(doc, "fns", "the output has no `fns` table")? {
+        let sig = text_col(r, "fns", "sig")?;
+        let params = text_col(r, "fns", "params")?;
+        let ret = text_col(r, "fns", "ret")?;
+        let _ = text_col(r, "fns", "alpha")?;
+        let sig_hash = text_col(r, "fns", "sig_hash")?;
+        let body_hash = text_col(r, "fns", "body_hash")?;
+        let _ = flag_col(r, "fns", "public")?;
+        let _ = flag_col(r, "fns", "test")?;
+        let _ = int_col(r, "fns", "js_strings")?;
+        let name = text_col(r, "fns", "name")?;
+        let owner = text_col(r, "fns", "owner")?;
+        let kind = text_col(r, "fns", "kind")?;
+        let id = text_col(r, "fns", "id")?;
+        let line = int_col(r, "fns", "line")?;
+        let col = int_col(r, "fns", "col")?;
+        // Check the id in its own file before selecting local functions.
+        let source = text_col(r, "fns", "file")?;
+        if source == "" { raise f"empty file for {kind} id {id}"; }
+        if kind == "check" {
+            if id != f"{source}::check@{line}:{col}" { raise f"invalid check id {id}"; }
+            if checks.contains(id) { raise f"duplicate check id {id}"; }
+            checks.push(id);
+            continue;
+        }
+        if !["fn", "method", "multi", "impl"].contains(kind) { raise f"unknown function kind `{kind}`"; }
+        let key = if owner == "" { name } else { f"{owner}::{name}" };
+        if name == "" || (kind == "impl") != (owner != "") || id != f"{source}::{key}" { raise f"invalid {kind} id {id}"; }
+        if all_fns.contains(id) { raise f"duplicate function id {id}"; }
+        all_fns.push(id);
+        if source == file {
+            fns.push(id);
+            fn_defs.push(FnFact { id, file = source, name, owner, kind, sig, params, ret, line, col, sig_hash, body_hash });
+        }
+    }
+
+    let type_defs: [TypeFact] = [];
+    let field_defs: [FieldFact] = [];
+    let has_types = false;
+    let structs_val = doc.get("structs");
+    let fields_val = doc.get("fields");
+    match structs_val {
+        Value::Null => {},
+        Value::Array(_) => {
+            let srows = table_rows(doc, "structs", "the output has no `structs` table")?;
+            let all_types: [str] = [];
+            for r in srows {
+                let id = text_col(r, "structs", "id")?;
+                let source = text_col(r, "structs", "file")?;
+                let name = text_col(r, "structs", "name")?;
+                let kind = text_col(r, "structs", "kind")?;
+                let _ = flag_col(r, "structs", "public")?;
+                let _ = text_col(r, "structs", "params")?;
+                let line = int_col(r, "structs", "line")?;
+                let col = int_col(r, "structs", "col")?;
+                if source == "" || name == "" { raise f"invalid type row `{id}`"; }
+                if !["struct", "enum", "pact"].contains(kind) { raise f"unknown type kind `{kind}`"; }
+                if id != f"{source}::{name}" { raise f"invalid {kind} id {id}"; }
+                if all_types.contains(id) { raise f"duplicate type id {id}"; }
+                all_types.push(id);
+                if source == file {
+                    type_defs.push(TypeFact { id, file = source, name, kind, line, col });
+                }
+            }
+            match fields_val {
+                Value::Null => {},
+                Value::Array(_) => {
+                    let frows = table_rows(doc, "fields", "the output has no `fields` table")?;
+                    for r in frows {
+                        let owner = text_col(r, "fields", "owner")?;
+                        let name = text_col(r, "fields", "name")?;
+                        let ty = text_col(r, "fields", "type")?;
+                        let kind = text_col(r, "fields", "kind")?;
+                        let _ = flag_col(r, "fields", "public")?;
+                        let index = int_col(r, "fields", "index")?;
+                        if owner.starts_with(file + "::") {
+                            field_defs.push(FieldFact { owner, name, ty, kind, index });
+                        }
+                    }
+                    has_types = true;
+                },
+                _ => raise "`fields` is no table",
+            }
+        },
+        _ => raise "`structs` is no table",
+    }
+
+    let machines: [MachineFact] = [];
+    for r in machine_rows {
+        let _ = text_col(r, "machines", "state")?;
+        let _ = flag_col(r, "machines", "max_states_declared")?;
+        let _ = flag_col(r, "machines", "max_depth_declared")?;
+        let m = MachineFact {
+            id = text_col(r, "machines", "id")?,
+            file = text_col(r, "machines", "file")?,
+            name = text_col(r, "machines", "name")?,
+            line = int_col(r, "machines", "line")?,
+            col = int_col(r, "machines", "col")?,
+            max_states = int_col(r, "machines", "max_states")?,
+            max_depth = int_col(r, "machines", "max_depth")?,
+        };
+        if m.file != file { raise f"a `machines` row is of {m.file}, and the question was about {file}"; }
+        if m.id == "" || m.name == "" { raise "a `machines` row has an empty id or name"; }
+        if m.id != f"{file}::{m.name}" { raise f"invalid machine id {m.id}"; }
+        if !flag_col(r, "machines", "solved")? { raise f"Lina did not solve machine {m.name}, so its rows are a reading of the syntax and no facts"; }
+        if machines.any(|x: MachineFact| x.id == m.id || x.name == m.name) { raise f"Lina finds machine {m.name} more than once in {file}, so no row says which one a search explores"; }
+        machines.push(m);
+    }
+
+    let members: [MemberFact] = [];
+    for r in member_rows {
+        let m = MemberFact {
+            machine = text_col(r, "machine_members", "machine")?,
+            id = text_col(r, "machine_members", "id")?,
+            kind = text_col(r, "machine_members", "kind")?,
+            name = text_col(r, "machine_members", "name")?,
+            line = int_col(r, "machine_members", "line")?,
+            col = int_col(r, "machine_members", "col")?,
+            reads_state = flag_col(r, "machine_members", "reads_state")?,
+            constant_true = flag_col(r, "machine_members", "constant_true")?,
+        };
+        if !machines.any(|x: MachineFact| x.id == m.machine) { raise f"a `machine_members` row names the machine {m.machine}, which has no `machines` row"; }
+        if !member_kinds().contains(m.kind) { raise f"a `machine_members` row has the kind `{m.kind}`, which Design does not know"; }
+        if m.id == "" { raise "a `machine_members` row has an empty id"; }
+        if text_col(r, "machine_members", "file")? != file || m.name == "" || m.id != f"{m.machine}::{m.kind}::{m.name}" { raise f"invalid member id {m.id}"; }
+        if members.any(|x: MemberFact| x.id == m.id) || fns.contains(m.id) { raise f"two rows have the id {m.id}"; }
+        members.push(m);
+    }
+
+    let calls: [CallFact] = [];
+    for r in table_rows(doc, "calls", "the output has no `calls` table")? {
+        let _ = text_col(r, "calls", "file")?;
+        let _ = int_col(r, "calls", "col")?;
+        let _ = int_col(r, "calls", "str_args")?;
+        calls.push(CallFact {
+            caller = text_col(r, "calls", "caller")?,
+            callee = text_col(r, "calls", "callee")?,
+            callee_id = text_col(r, "calls", "callee_id")?,
+            resolved = flag_col(r, "calls", "resolved")?,
+            line = int_col(r, "calls", "line")?,
+        });
+    }
+    // The rule markers, each with the definition that Lina attaches it
+    // to. Each row of the table must read, also a row of another name.
+    // A function, a struct or an enum can have the id of a machine, so
+    // the id alone does not say which one carries a marker: each row must
+    // give the kind of its definition.
+    let links: [LinkFact] = [];
+    let impl_links: [LinkFact] = [];
+    for r in table_rows(doc, "attrs", "the output has no `attrs` table, so nothing says which definition a rule marker is on")? {
+        let _ = int_col(r, "attrs", "index")?;
+        let kind = match r.get("def_kind") {
+            Value::String(s) => s,
+            Value::Null => raise NO_DEF_KIND,
+            _ => raise "an `attrs` row has no text column `def_kind`",
+        };
+        let l = LinkFact {
+            def = text_col(r, "attrs", "def")?,
+            kind,
+            verb = text_col(r, "attrs", "name")?,
+            args = text_col(r, "attrs", "args")?,
+            line = int_col(r, "attrs", "line")?,
+        };
+        if !def_kinds().contains(l.kind) { raise f"an `attrs` row has the definition kind `{l.kind}`, which Design does not know"; }
+        if (l.def == "") != (l.kind == "module") { raise f"an `attrs` row has the definition `{l.def}` and the kind `{l.kind}`: only a marker on no definition has the kind `module`"; }
+        let source = text_col(r, "attrs", "file")?;
+        if l.kind == MACHINE_KIND && !machines.any(|m: MachineFact| m.file == source && m.id == l.def) { raise f"an `attrs` row is on the machine {l.def}, which has no `machines` row in {source}"; }
+        if source != file { continue; }
+        if l.verb == "r.verify" || l.verb == "r.test" { links.push(l); }
+        if l.verb == "r.impl" { impl_links.push(l); }
+    }
+    FileFacts { file, imports, fns, fn_defs, type_defs, field_defs, has_types, machines, members, calls, links, impl_links }
+}
+
+// ------------------------------------------------------------------ The compiler
+
+/// The Lina that answers: `$LINA`, or `tools/lina` of the working
+/// directory, as for the machine runner. So the Lina that reads a model
+/// file is the one that searches it. The path is absolute, because the
+/// command starts in the tree that it reads.
+fn facts_lina() -> str! {
+    let named = sys::env("LINA") ?? "tools/lina";
+    if named.starts_with("/") || !named.contains("/") { return named; }
+    fs::cwd()? + "/" + named
+}
+
+/// A start of the compiler: what it printed, or why it did not start.
+enum Asked {
+    Printed { out: process::Output },
+    NoStart { why: str },
+}
+
+fn printed(lina: str, dir: str, file: str) -> Asked! {
+    Asked::Printed { out = process::output(lina, ["meta", "tables", file], "", SpawnOpts::new().cwd(dir))? }
+}
+
+/// What `lina meta tables FILE` prints in the tree at `dir`. This is the
+/// one process that a check starts: the Lina compiler, with these three
+/// words and the path, and no shell. `lina_facts` gives it a path that
+/// `safe_rel` takes and no other text of a design.
+// r[impl tools.bloom.no-commands+2]
+fn tables_text(dir: str, file: str) -> str! {
+    let lina = facts_lina()?;
+    let asked = printed(lina, dir, file) absolve |why| Asked::NoStart { why = f"{why}" };
+    match asked {
+        Asked::NoStart { why } => raise f"cannot start `{lina} meta tables`: {why}",
+        Asked::Printed { out } => {
+            if out.code != 0 {
+                let said = [out.stderr.trim(), out.stdout.trim()].filter(|t: str| t != "").join(" ").split("\n")[0];
+                raise f"`lina meta tables {file}` exited {out.code}: {said}";
+            }
+            out.stdout
+        },
+    }
+}
+
+/// The repo path that a `use "PATH"` line of `file` names, or null for a
+/// path that leaves the tree.
+fn use_path(file: str, named: str) -> str? {
+    let segs = file.split("/");
+    let _ = segs.pop();
+    let parts: [str] = segs;
+    for seg in named.split("/") {
+        if seg == "." || seg == "" { continue; }
+        if seg == ".." {
+            if parts.len() == 0 { return null; }
+            let _ = parts.pop();
+            continue;
+        }
+        parts.push(seg);
+    }
+    let rel = parts.join("/");
+    if rel.ends_with(".lina") || rel.ends_with(".memex") { rel } else { rel + ".lina" }
+}
+
+/// The files to copy for the compiler to read `file` in a scratch tree:
+/// the file, then each file of the tree that a `use "PATH"` line of a
+/// listed file names. This reads text, and it is no fact about the code.
+/// A line in a comment adds a file that the compiler does not need. A
+/// form that this does not read leaves a file out, and then the compiler
+/// does not solve `file`.
+fn copy_list(repo: Repo, file: str) -> [str] @scans {
+    let out: [str] = [file];
+    let i = 0;
+    while i < out.len() {
+        for l in repo_lines(repo, out[i]) {
+            let caps = re"^\s*(?:pub\s+)?use\s+\"([^\"]+)\"".captures(l);
+            if caps.len() < 2 { continue; }
+            match use_path(out[i], caps[1]) {
+                null => {},
+                p? => { if !out.contains(p) && repo_has(repo, p) { out.push(p); } },
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The text of a scratch run, or why there is none.
+enum Told {
+    Text { text: str },
+    Nothing { why: str },
+}
+
+/// Write the copy list of `file` to a new scratch tree, ask the compiler
+/// there and remove the tree, whatever the compiler did.
+fn scratch_tables(repo: Repo, files: [str], file: str) -> str! {
+    let dir = fs::realpath(fs::mkdtemp("design-facts-")?)?;
+    let told = told_in(repo, dir, files, file) absolve |why| Told::Nothing { why = f"{why}" };
+    fs::remove_dir(dir) catch {};
+    match told {
+        Told::Text { text } => text,
+        Told::Nothing { why } => raise why,
+    }
+}
+
+fn told_in(repo: Repo, dir: str, files: [str], file: str) -> Told! { Told::Text { text = written_tables(repo, dir, files, file)? } }
+
+fn written_tables(repo: Repo, dir: str, files: [str], file: str) -> str! {
+    for f in files {
+        let segs = f.split("/");
+        let _ = segs.pop();
+        if segs.len() > 0 { fs::make_dir(dir + "/" + segs.join("/"))?; }
+        fs::write(dir + "/" + f, repo_read(repo, f)?)?;
+    }
+    tables_text(dir, file)?
+}
+
+/// The key of the answer for `file` in this tree. A tree with an overlay
+/// takes the digest of each text in the copy list, so two trees with the
+/// same texts share one answer.
+fn fact_key(repo: Repo, file: str) -> str @scans {
+    match repo.fact_keys.get(file) {
+        null => {
+            let k = if repo.overlay.keys().len() == 0 {
+                "tree|" + file
+            } else {
+                "text|" + file + "|" + crypto::sha256(copy_list(repo, file).sorted().map(|f: str| f + "\n" + crypto::sha256(repo_read(repo, f) absolve |_| "")).join("\n"))
+            };
+            repo.fact_keys[file] = k;
+            k
+        },
+        hit => hit!,
+    }
+}
+
+fn known(repo: Repo, file: str) -> Facts! @scans {
+    let text = if repo.overlay.keys().len() == 0 { tables_text(fs::realpath(repo.root)?, file)? } else { scratch_tables(repo, copy_list(repo, file), file)? };
+    Facts::Known { rows = read_facts(text, file)? }
+}
+
+/// What the compiler says about `file` of this tree. One question for
+/// each file and each text of it in a run: the answer is kept in the
+/// tree, and `repo_with` keeps the answers of a text that it does not
+/// change.
+// r[impl tools.bloom.machines+5]
+fn lina_facts(repo: Repo, file: str) -> Facts @scans {
+    if !safe_rel(file) || !repo_has(repo, file) { return Facts::Refused { why = "the file does not exist" }; }
+    let key = fact_key(repo, file);
+    match repo.facts.get(key) {
+        null => {
+            let got = known(repo, file) absolve |why| Facts::Refused { why = f"{why}" };
+            repo.facts[key] = got;
+            got
+        },
+        hit => hit!,
+    }
+}
+
+/// A copy of the tree that holds canned rows for `file`, for a test of
+/// what a check does with them. The copy has its own answers, so the
+/// canned rows reach no other tree. A test of what Lina says starts Lina.
+fn with_facts(repo: Repo, file: str, facts: Facts) -> Repo @scans {
+    let own = Repo { root = repo.root, overlay = repo.overlay, lines = dict::new(), marks = dict::new(), items = dict::new(), misses = dict::new(), facts = dict::new(), fact_keys = dict::new() };
+    own.facts[fact_key(own, file)] = facts;
+    own
+}
+
+// ------------------------------------------------------------------ Questions
+
+/// The rows of `file`, or the reason as an error.
+fn facts_of(repo: Repo, file: str) -> FileFacts! @scans {
+    match lina_facts(repo, file) {
+        Facts::Known { rows } => rows,
+        Facts::Refused { why } => raise why,
+    }
+}
+
+fn machines_named(f: FileFacts, name: str) -> [MachineFact] {
+    f.machines.filter(|m: MachineFact| m.name == name)
+}
+
+/// The one machine `name` of the file. `read_facts` refuses a file with
+/// one name twice, so the rows hold it once or not at all.
+fn the_machine(f: FileFacts, name: str) -> MachineFact! {
+    let ms = machines_named(f, name);
+    if ms.len() != 1 {
+        let found = if f.machines.len() == 0 { "no machine" } else { "machine " + f.machines.map(|m: MachineFact| m.name).join(", ") };
+        raise f"Lina finds no machine {name} in {f.file}: it finds {found} (a machine in a comment, a string or a prose island is no code)";
+    }
+    ms[0]
+}
+
+/// The members of a machine, in file order.
+fn members_of(f: FileFacts, m: MachineFact) -> [MemberFact] {
+    f.members.filter(|x: MemberFact| x.machine == m.id).sorted_by(|x: MemberFact| x.line * 100000 + x.col)
+}
+
+/// One rule that a marker names, with its revision and the line of the
+/// comment. A marker with no `+N` is at revision 1.
+struct RuleLink { rule: str, rev: int, line: int }
+
+/// The rules that the words of one marker name, and the words that are no
+/// rule id with a positive revision. A marker can list more than one id.
+fn marker_rules(l: LinkFact) -> ([RuleLink], [str]) {
+    let out: [RuleLink] = [];
+    let odd: [str] = [];
+    for w in re"[\s,]+".split(l.args) {
+        if w == "" { continue; }
+        let parts = w.split("+");
+        if parts.len() > 2 || !re"^[A-Za-z0-9][A-Za-z0-9._-]*$".is_match(parts[0]) { odd.push(w); continue; }
+        if parts.len() == 1 { out.push(RuleLink { rule = w, rev = 1, line = l.line }); continue; }
+        let n: int? = if re"^[1-9][0-9]*$".is_match(parts[1]) { parts[1].to_int() } else { null };
+        match n {
+            null => odd.push(w),
+            rev? => out.push(RuleLink { rule = parts[0], rev, line = l.line }),
+        }
+    }
+    (out, odd)
+}
+
+/// True when the compiler attaches the marker row to machine `m`: the row
+/// has the id of the machine and the kind `machine`. A function, a struct
+/// or an enum with the name of the machine has the same id and another
+/// kind.
+fn on_machine(l: LinkFact, m: MachineFact) -> bool { l.def == m.id && l.kind == MACHINE_KIND }
+
+/// The rules that the compiler attaches to machine `m` with a verify or a
+/// test marker, and the words of those markers that Design cannot read.
+/// A marker on another definition of the file is not in the answer, also
+/// when that definition has the name of the machine.
+// r[impl tools.bloom.machines+5]
+fn links_of(f: FileFacts, m: MachineFact) -> ([RuleLink], [str]) {
+    let out: [RuleLink] = [];
+    let odd: [str] = [];
+    for l in f.links {
+        if !on_machine(l, m) { continue; }
+        let (rules, words) = marker_rules(l);
+        for x in rules { out.push(x); }
+        for w in words { odd.push(w); }
+    }
+    (out, odd)
+}
+
+/// Where the file holds a marker of `rule` that is not on machine `m`:
+/// the line and the name of each other definition that carries one.
+fn links_elsewhere(f: FileFacts, m: MachineFact, rule: str) -> [str] {
+    let out: [str] = [];
+    for l in f.links {
+        if on_machine(l, m) || !marker_rules(l).0.any(|x: RuleLink| x.rule == rule) { continue; }
+        out.push(if l.def == "" { f"line {l.line}, on no definition" } else { f"line {l.line}, on {l.kind} {id_name(l.def)}" });
+    }
+    out
+}
+
+/// The file part of a definition id.
+fn id_file(id: str) -> str { id.split("::")[0] }
+
+/// The last name of a definition id.
+fn id_name(id: str) -> str {
+    let parts = id.split("::");
+    parts[parts.len() - 1]
+}
+
+/// The ids outside the file that the members of a machine, and the
+/// functions of the file that they reach, call by a resolved row.
+fn frontier(f: FileFacts, m: MachineFact) -> [str] @scans {
+    let seen: [str] = members_of(f, m).map(|x: MemberFact| x.id);
+    let out: [str] = [];
+    let i = 0;
+    while i < seen.len() {
+        for c in f.calls {
+            if c.caller != seen[i] || !c.resolved { continue; }
+            if id_file(c.callee_id) == f.file {
+                if f.fns.contains(c.callee_id) && !seen.contains(c.callee_id) { seen.push(c.callee_id); }
+            } else if !out.contains(c.callee_id) {
+                out.push(c.callee_id);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// What a walk of the call table found: the path to the target, by ids,
+/// or the places where the table has no answer.
+enum Walk {
+    Found { path: [str] },
+    NotFound { gaps: [str], walked: int },
+}
+
+/// Walk the resolved calls from the members of a machine to `target`, an
+/// exact definition id. The walk goes through each function it reaches,
+/// in the file and in other files, and asks the compiler for the tables
+/// of each file on the way. It takes a step only into a definition that
+/// the solved tables of its own file list by that id. A file that Lina
+/// does not solve and an id that its file does not list are gaps: the
+/// walk does not pass them. A row that is not resolved is no step.
+// r[impl tools.bloom.machines+5]
+fn walk_to(repo: Repo, f: FileFacts, m: MachineFact, target: str) -> Walk @scans {
+    let seen: [str] = members_of(f, m).map(|x: MemberFact| x.id);
+    let from: {str} = dict::new();
+    let gaps: [str] = [];
+    let closed: {bool} = dict::new();
+    let i = 0;
+    while i < seen.len() {
+        let at = seen[i];
+        i += 1;
+        let file = id_file(at);
+        let rows: FileFacts? = if file == f.file { f } else {
+            match lina_facts(repo, file) {
+                Facts::Known { rows } => rows,
+                Facts::Refused { why } => {
+                    if !(file in closed) { gaps.push(f"{file}: {why}"); closed[file] = true; }
+                    null
+                },
+            }
+        };
+        if rows == null { continue; }
+        let here = rows!;
+        if !here.fns.contains(at) && !here.members.any(|x: MemberFact| x.id == at) {
+            gaps.push(f"{file} lists no definition {at}");
+            continue;
+        }
+        if at == target {
+            let path: [str] = [at];
+            let p = at;
+            while p in from { p = from[p]!; path.push(p); }
+            return Walk::Found { path = path.reversed() };
+        }
+        for c in here.calls {
+            if c.caller != at || !c.resolved || c.callee_id == "" { continue; }
+            if !seen.contains(c.callee_id) {
+                seen.push(c.callee_id);
+                from[c.callee_id] = at;
+            }
+        }
+    }
+    Walk::NotFound { gaps, walked = seen.len() }
+}
+
+/// A path of ids as names: `M.exact -> accepts -> allow`.
+fn path_text(f: FileFacts, m: MachineFact, path: [str]) -> str {
+    path.map(|id: str| {
+        let hit = f.members.filter(|x: MemberFact| x.id == id);
+        if hit.len() > 0 { m.name + "." + hit[0].name } else { id_name(id) }
+    }).join(" -> ")
+}
+
+/// True when the file can hold Lina code that the compiler reads.
+fn is_lina_path(file: str) -> bool { file.ends_with(".lina") || file.ends_with(".memex") }
+
+/// Why a file counts as one that declares a machine, or null when the
+/// compiler says that it declares none. A file that the compiler gives
+/// no rows for counts: then nothing says that it declares none. A file
+/// that holds no Lina declares none.
+// r[impl tools.bloom.scope+3]
+fn machine_note(repo: Repo, file: str) -> str? @scans {
+    if !is_lina_path(file) { return null; }
+    match lina_facts(repo, file) {
+        Facts::Known { rows } => if rows.machines.len() == 0 { null } else { "it declares machine " + rows.machines.map(|m: MachineFact| m.name).join(", ") },
+        Facts::Refused { why } => "Lina gives no rows for it, so nothing says that it declares no machine: " + why,
+    }
+}
+
+/// True when the compiler finds a machine in the file, and when it gives
+/// no rows for the file.
+fn declares_machine(repo: Repo, file: str) -> bool @scans { machine_note(repo, file) != null }

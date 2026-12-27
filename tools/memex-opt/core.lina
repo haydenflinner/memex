@@ -1,0 +1,700 @@
+/// Core IR, commitment model, constrained plan proposal parser, static
+/// validator, and structural cost estimator for `tools/memex-opt`.
+///
+/// Kept free of imports from `memex-actions`, `memex-refine`, and
+/// `memex-observer` so both Protocol and Observer adapters share this
+/// core without colliding in Lina's flat module namespace.
+///
+/// Design invariants:
+///   - Semantic guarantees (`ObligationSpec`, `VisibilitySpec`) are
+///     distinct from runtime commitments (`WorkloadCommitments`).
+///   - Plans are pure constrained data (ordinary enums/structs), never
+///     executable model code.
+///   - Every claim carries an explicit `ClaimStrength` distinguishing
+///     bounded checks from Z3 proofs and runtime-guarded assumptions.
+
+// ---- claim strength and semantic contracts ---------------------------------
+
+pub enum ClaimStrength {
+    /// Exhaustively proved by Z3 (`lina prove`) over unbounded inputs.
+    Proved,
+    /// Verified over a finite explicit domain or trace suite of size `n`.
+    Bounded(int),
+    /// Static structural/contract check passed (e.g., hash, authority, schema).
+    Checked,
+    /// Runtime assumption enforced by guard/fallback or rejected on violation.
+    Assumed,
+}
+
+pub fn claim_text(c: ClaimStrength) -> str {
+    match c {
+        ClaimStrength::Proved => "proved",
+        ClaimStrength::Bounded(n) => f"bounded({n})",
+        ClaimStrength::Checked => "checked",
+        ClaimStrength::Assumed => "assumed",
+    }
+}
+
+pub enum ObligationKind {
+    Idempotent,
+    NoReuse,
+    AtomicBatch,
+    AuthorityIsolated,
+    ReplayExact,
+    ConflictSafe,
+    DecisionExact,
+    NonInterference,
+}
+
+pub fn obligation_kind_text(k: ObligationKind) -> str {
+    match k {
+        ObligationKind::Idempotent => "idempotent",
+        ObligationKind::NoReuse => "no-reuse",
+        ObligationKind::AtomicBatch => "atomic-batch",
+        ObligationKind::AuthorityIsolated => "authority-isolated",
+        ObligationKind::ReplayExact => "replay-exact",
+        ObligationKind::ConflictSafe => "conflict-safe",
+        ObligationKind::DecisionExact => "decision-exact",
+        ObligationKind::NonInterference => "non-interference",
+    }
+}
+
+pub struct ObligationSpec {
+    id: str,
+    summary: str,
+    kind: ObligationKind,
+    strength: ClaimStrength,
+}
+
+/// What callers observe across traces, separated from internal store layout.
+pub struct VisibilitySpec {
+    visible_outputs: [str],
+    hidden_state: [str],
+    tie_mode: str,
+    weights_doc: str,
+}
+
+/// One state transition shape attached to a protocol contract.
+pub struct TransitionSpec {
+    variant: str,
+    reads: [str],
+    writes: [str],
+    atomic_when_batched: bool,
+    fallible: bool,
+}
+
+// ---- runtime commitments (separate from semantic guarantees) ---------------
+
+/// Declared workload facts that both ENABLE and RESTRICT compiler rewrites.
+pub struct WorkloadCommitments {
+    name: str,
+    /// Keys are dense integers in `0..key_bound` for at most `max_clients` clients.
+    dense_bounded_keys: bool,
+    key_bound: int,
+    max_clients: int,
+    /// Repeated queries against immutable state/snapshots favor precomputation.
+    repeated_immutable_queries: bool,
+    /// Sparse or dynamic keys favor hash maps or linear scans over dense arrays.
+    sparse_or_dynamic_keys: bool,
+    /// Whether mutations occur during the measured workload.
+    writes_present: bool,
+    /// Frame sequence numbers start at 1 and grow strictly by +1 with no gaps.
+    monotonic_dense_seq: bool,
+    /// Batch requests must commit all-or-none (disallows splitting to singles).
+    atomic_batch_required: bool,
+    /// Expected steady-state query and mutation counts for break-even scoring.
+    query_count: int,
+    mutation_count: int,
+    /// If true, runtime guard falls back on assumption violation; else raises.
+    allow_fallback: bool,
+}
+
+pub fn commitments_text(w: WorkloadCommitments) -> str {
+    let flags: [str] = [];
+    if w.dense_bounded_keys { flags.push(f"dense_keys(clients<={w.max_clients},bound={w.key_bound})"); }
+    if w.sparse_or_dynamic_keys { flags.push("sparse_or_dynamic"); }
+    if w.repeated_immutable_queries { flags.push("repeated_immutable_queries"); }
+    if w.writes_present { flags.push("writes_present"); } else { flags.push("read_only"); }
+    if w.monotonic_dense_seq { flags.push("monotonic_dense_seq"); }
+    if w.atomic_batch_required { flags.push("atomic_batch"); }
+    if w.allow_fallback { flags.push("fallback=guard"); } else { flags.push("fallback=reject"); }
+    f"{w.name}[q={w.query_count},w={w.mutation_count} | " + flags.join(", ") + "]"
+}
+
+// ---- constrained protocol optimization plan IR -----------------------------
+
+pub enum ReceiptLayout {
+    LinearScan,
+    DenseMatrix,
+    HashIndex,
+}
+
+pub enum ReadSchedule {
+    ReplayOnRead,
+    CachedDocument,
+}
+
+pub enum BatchSchedule {
+    AtomicStagedBatch,
+    RunGroupedBatch,
+    /// Forbidden when `atomic_batch_required` or `AtomicBatch` obligation holds.
+    SplitBatchToSingles,
+}
+
+pub enum FrameLayout {
+    ScanFrames,
+    RingIndexedFrames,
+}
+
+pub fn receipt_layout_text(r: ReceiptLayout) -> str {
+    match r {
+        ReceiptLayout::LinearScan => "linear_scan",
+        ReceiptLayout::DenseMatrix => "dense_matrix",
+        ReceiptLayout::HashIndex => "hash_index",
+    }
+}
+
+pub fn parse_receipt_layout(s: str) -> ReceiptLayout! {
+    if s == "linear_scan" { return ReceiptLayout::LinearScan; }
+    if s == "dense_matrix" { return ReceiptLayout::DenseMatrix; }
+    if s == "hash_index" { return ReceiptLayout::HashIndex; }
+    raise f"unknown receipt_layout `{s}` (expected linear_scan|dense_matrix|hash_index)"
+}
+
+pub fn read_schedule_text(r: ReadSchedule) -> str {
+    match r {
+        ReadSchedule::ReplayOnRead => "replay_on_read",
+        ReadSchedule::CachedDocument => "cached_document",
+    }
+}
+
+pub fn parse_read_schedule(s: str) -> ReadSchedule! {
+    if s == "replay_on_read" { return ReadSchedule::ReplayOnRead; }
+    if s == "cached_document" { return ReadSchedule::CachedDocument; }
+    raise f"unknown read_schedule `{s}` (expected replay_on_read|cached_document)"
+}
+
+pub fn batch_schedule_text(b: BatchSchedule) -> str {
+    match b {
+        BatchSchedule::AtomicStagedBatch => "atomic_staged_batch",
+        BatchSchedule::RunGroupedBatch => "run_grouped_batch",
+        BatchSchedule::SplitBatchToSingles => "split_batch_to_singles",
+    }
+}
+
+pub fn parse_batch_schedule(s: str) -> BatchSchedule! {
+    if s == "atomic_staged_batch" { return BatchSchedule::AtomicStagedBatch; }
+    if s == "run_grouped_batch" { return BatchSchedule::RunGroupedBatch; }
+    if s == "split_batch_to_singles" { return BatchSchedule::SplitBatchToSingles; }
+    raise f"unknown batch_schedule `{s}` (expected atomic_staged_batch|run_grouped_batch|split_batch_to_singles)"
+}
+
+pub fn frame_layout_text(f: FrameLayout) -> str {
+    match f {
+        FrameLayout::ScanFrames => "scan_frames",
+        FrameLayout::RingIndexedFrames => "ring_indexed_frames",
+    }
+}
+
+pub fn parse_frame_layout(s: str) -> FrameLayout! {
+    if s == "scan_frames" { return FrameLayout::ScanFrames; }
+    if s == "ring_indexed_frames" { return FrameLayout::RingIndexedFrames; }
+    raise f"unknown frame_layout `{s}` (expected scan_frames|ring_indexed_frames)"
+}
+
+pub struct OptPlan {
+    id: str,
+    target: str,
+    spec_hash: str,
+    receipt_layout: ReceiptLayout,
+    read_schedule: ReadSchedule,
+    batch_schedule: BatchSchedule,
+    frame_layout: FrameLayout,
+    guard_enabled: bool,
+    rationale: str,
+}
+
+pub fn opt_plan_summary(p: OptPlan) -> str {
+    let g = if p.guard_enabled { "guarded" } else { "unguarded" };
+    f"{p.id}: receipt={receipt_layout_text(p.receipt_layout)}, read={read_schedule_text(p.read_schedule)}, batch={batch_schedule_text(p.batch_schedule)}, frame={frame_layout_text(p.frame_layout)}, {g}"
+}
+
+// ---- constrained observer optimization plan IR -----------------------------
+
+pub enum HarborLayout {
+    DirectEval,
+    LinearScanTable,
+    DenseFlatArray,
+    DecisionTreeBranch,
+}
+
+pub fn harbor_layout_text(l: HarborLayout) -> str {
+    match l {
+        HarborLayout::DirectEval => "direct_eval",
+        HarborLayout::LinearScanTable => "linear_scan_table",
+        HarborLayout::DenseFlatArray => "dense_flat_array",
+        HarborLayout::DecisionTreeBranch => "decision_tree_branch",
+    }
+}
+
+pub fn parse_harbor_layout(s: str) -> HarborLayout! {
+    if s == "direct_eval" { return HarborLayout::DirectEval; }
+    if s == "linear_scan_table" { return HarborLayout::LinearScanTable; }
+    if s == "dense_flat_array" { return HarborLayout::DenseFlatArray; }
+    if s == "decision_tree_branch" { return HarborLayout::DecisionTreeBranch; }
+    raise f"unknown layout `{s}` (expected direct_eval|linear_scan_table|dense_flat_array|decision_tree_branch)"
+}
+
+pub struct ObserverOptPlan {
+    id: str,
+    observer: str,
+    spec_hash: str,
+    layout: HarborLayout,
+    channels: [str],
+    precompute: bool,
+    guard_enabled: bool,
+    rationale: str,
+}
+
+// ---- deterministic structural hash -----------------------------------------
+
+/// FNV-1a-style 32-bit hash rendered as 8 lowercase hex digits.
+/// Pure integer math in positive 31-bit range to avoid signed overflow traps.
+pub fn stable_hash(text: str) -> str {
+    let alpha = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\n\t";
+    let h = 131542391;
+    for ch in text.chars() {
+        let pos = alpha.index_of(ch);
+        let code = if pos == null { 127 } else { pos! + 1 };
+        h = ((h * 131) mod 1000000007 + code) mod 1000000007;
+    }
+    let hex = "0123456789abcdef";
+    let out = "";
+    let v = h;
+    for _ in 0..8 {
+        out = hex.slice(v mod 16, (v mod 16) + 1) + out;
+        v = v div 16;
+    }
+    out
+}
+
+// ---- static plan validator (independent of planner/emitter) ----------------
+
+pub struct PlanValidation {
+    ok: bool,
+    claim: ClaimStrength,
+    violations: [str],
+    warnings: [str],
+    enablers: [str],
+}
+
+pub fn has_obligation(obs: [ObligationSpec], kind: ObligationKind) -> bool {
+    let want = obligation_kind_text(kind);
+    obs.any(|o| obligation_kind_text(o.kind) == want)
+}
+
+pub fn validate_opt_plan(
+    p: OptPlan,
+    expected_spec_hash: str,
+    obligations: [ObligationSpec],
+    w: WorkloadCommitments,
+) -> PlanValidation @scans {
+    let violations: [str] = [];
+    let warnings: [str] = [];
+    let enablers: [str] = [];
+
+    if p.id.trim() == "" { violations.push("plan id is empty"); }
+    if p.target != "Journal" { violations.push(f"unknown target `{p.target}` (expected `Journal`)"); }
+    if p.spec_hash != expected_spec_hash {
+        violations.push(f"stale spec_hash `{p.spec_hash}` != current `{expected_spec_hash}`");
+    }
+
+    // Batch schedule vs semantic obligation + runtime commitment.
+    let need_atomic = w.atomic_batch_required || has_obligation(obligations, ObligationKind::AtomicBatch);
+    match p.batch_schedule {
+        BatchSchedule::SplitBatchToSingles => {
+            if need_atomic {
+                violations.push("forbidden schedule: split_batch_to_singles breaks atomic_batch obligation (partial success commits prefix frames before failure)");
+            } else {
+                warnings.push("split_batch_to_singles permitted only because atomic_batch is not required");
+            }
+        },
+        BatchSchedule::RunGroupedBatch => {
+            enablers.push("run_grouped_batch reuses protocol variant-record runs ([Request::Append]) while keeping atomic staged commit");
+        },
+        BatchSchedule::AtomicStagedBatch => {
+            enablers.push("atomic_staged_batch preserves all-or-none commit semantics");
+        },
+    }
+
+    // Receipt layout vs runtime commitments.
+    match p.receipt_layout {
+        ReceiptLayout::DenseMatrix => {
+            if !w.dense_bounded_keys || w.key_bound <= 0 || w.max_clients <= 0 {
+                violations.push("dense_matrix requires dense_bounded_keys=true with key_bound>0 and max_clients>0");
+            } else {
+                enablers.push(f"dense_bounded_keys enables flat dense array ({w.max_clients}x{w.key_bound} = {w.max_clients * w.key_bound} slots)");
+                if !p.guard_enabled {
+                    warnings.push("dense_matrix without runtime guard is unsafe on out-of-range client/intent");
+                }
+            }
+            if w.sparse_or_dynamic_keys && !p.guard_enabled {
+                violations.push("dense_matrix on sparse_or_dynamic_keys requires guard_enabled=true (overflow fallback or reject)");
+            }
+        },
+        ReceiptLayout::HashIndex => {
+            if w.sparse_or_dynamic_keys {
+                enablers.push("sparse_or_dynamic_keys favors hash_index over dense preallocation");
+            } else if w.dense_bounded_keys {
+                warnings.push("hash_index works on dense keys but pays string-key hashing vs dense_matrix");
+            }
+        },
+        ReceiptLayout::LinearScan => {
+            if w.mutation_count >= 64 {
+                warnings.push("linear_scan degrades quadratically as receipt count grows");
+            }
+        },
+    }
+
+    // Frame layout vs monotonic sequence commitment.
+    match p.frame_layout {
+        FrameLayout::RingIndexedFrames => {
+            if !w.monotonic_dense_seq {
+                violations.push("ring_indexed_frames requires monotonic_dense_seq=true");
+            } else {
+                enablers.push("monotonic_dense_seq enables O(1) prefix digest/replay indexing by seq");
+            }
+        },
+        FrameLayout::ScanFrames => {},
+    }
+
+    // Read schedule vs query mix.
+    match p.read_schedule {
+        ReadSchedule::CachedDocument => {
+            if w.query_count > w.mutation_count || w.repeated_immutable_queries {
+                enablers.push("repeated reads enable O(1) cached_document with incremental maintenance on write");
+            } else {
+                warnings.push("cached_document maintains doc cache on every write with few reads to amortize it");
+            }
+        },
+        ReadSchedule::ReplayOnRead => {},
+    }
+
+    PlanValidation {
+        ok = violations.len() == 0,
+        claim = ClaimStrength::Checked,
+        violations,
+        warnings,
+        enablers,
+    }
+}
+
+pub fn validate_observer_plan(
+    p: ObserverOptPlan,
+    expected_spec_hash: str,
+    legal_channels: [str],
+    hidden_or_oracle: [str],
+    w: WorkloadCommitments,
+) -> PlanValidation @scans {
+    let violations: [str] = [];
+    let warnings: [str] = [];
+    let enablers: [str] = [];
+
+    if p.id.trim() == "" { violations.push("observer plan id is empty"); }
+    if p.spec_hash != expected_spec_hash {
+        violations.push(f"stale spec_hash `{p.spec_hash}` != current `{expected_spec_hash}`");
+    }
+    for c in p.channels {
+        if hidden_or_oracle.contains(c) {
+            violations.push(f"non-interference violation: channel `{c}` is hidden/oracle and forbidden");
+        } else if !legal_channels.contains(c) {
+            violations.push(f"channel `{c}` is not in observer's legal channel list");
+        }
+    }
+    match p.layout {
+        HarborLayout::DenseFlatArray => {
+            if !w.dense_bounded_keys || w.key_bound <= 0 {
+                violations.push("dense_flat_array requires dense_bounded_keys=true and key_bound>0");
+            } else {
+                enablers.push(f"dense bounded legal domain ({w.key_bound} entries) enables flat LUT array");
+            }
+            if w.repeated_immutable_queries {
+                enablers.push("repeated_immutable_queries enables one-time LUT precomputation outside hot loop");
+            }
+        },
+        HarborLayout::DecisionTreeBranch => {
+            enablers.push("decision_tree_branch prunes unused legal channels and minimizes branch depth");
+        },
+        HarborLayout::LinearScanTable => {
+            if w.dense_bounded_keys && w.query_count >= 100 {
+                warnings.push("linear_scan_table regresses vs dense_flat_array on dense repeated queries");
+            }
+        },
+        HarborLayout::DirectEval => {},
+    }
+
+    PlanValidation {
+        ok = violations.len() == 0,
+        claim = ClaimStrength::Checked,
+        violations,
+        warnings,
+        enablers,
+    }
+}
+
+// ---- constrained LLM proposal format (no arbitrary code execution) ---------
+
+fn reject_code_like(line: str) -> bool {
+    let t = line.trim();
+    t.contains(";") || t.contains("{") || t.contains("}") || t.starts_with("fn ") || t.starts_with("let ") || t.starts_with("use ") || t.starts_with("pub ") || t.starts_with("check ") || t.starts_with("panic(")
+}
+
+/// Parse a strictly constrained key=value proposal into an `OptPlan`.
+/// Blank lines and `#` comments are ignored. Unknown keys, unknown enum
+/// values, duplicate keys, or code-like syntax are rejected loudly.
+pub fn parse_opt_proposal(text: str) -> OptPlan! @scans {
+    let id = "";
+    let target = "";
+    let spec_hash = "";
+    let receipt = "linear_scan";
+    let read_s = "replay_on_read";
+    let batch_s = "atomic_staged_batch";
+    let frame_s = "scan_frames";
+    let guard_enabled = true;
+    let rationale = "";
+    let seen: [str] = [];
+    let allowed = ["id", "target", "spec_hash", "receipt_layout", "read_schedule", "batch_schedule", "frame_layout", "guard_enabled", "rationale"];
+    let raw_lines = text.split("\n");
+    for idx in 0..raw_lines.len() {
+        let line = raw_lines[idx].trim();
+        if line == "" || line.starts_with("#") { continue; }
+        if reject_code_like(line) {
+            raise f"line {idx + 1}: executable or code-like syntax rejected in constrained proposal";
+        }
+        let eq = line.index_of("=");
+        if eq == null || eq! <= 0 {
+            raise f"line {idx + 1}: expected `key = value`";
+        }
+        let k = line.slice(0, eq!).trim();
+        let v = line.slice_from(eq! + 1).trim();
+        if !allowed.contains(k) {
+            raise f"line {idx + 1}: unknown proposal field `{k}`";
+        }
+        if seen.contains(k) {
+            raise f"line {idx + 1}: duplicate proposal field `{k}`";
+        }
+        seen.push(k);
+        if k == "id" { id = v; }
+        else if k == "target" { target = v; }
+        else if k == "spec_hash" { spec_hash = v; }
+        else if k == "receipt_layout" { receipt = v; }
+        else if k == "read_schedule" { read_s = v; }
+        else if k == "batch_schedule" { batch_s = v; }
+        else if k == "frame_layout" { frame_s = v; }
+        else if k == "guard_enabled" {
+            if v == "true" { guard_enabled = true; }
+            else if v == "false" { guard_enabled = false; }
+            else { raise f"line {idx + 1}: guard_enabled must be true or false"; }
+        }
+        else if k == "rationale" { rationale = v; }
+    }
+    if id == "" { raise "proposal missing required field `id`"; }
+    if target == "" { raise "proposal missing required field `target`"; }
+    if spec_hash == "" { raise "proposal missing required field `spec_hash`"; }
+    OptPlan {
+        id, target, spec_hash,
+        receipt_layout = parse_receipt_layout(receipt)?,
+        read_schedule = parse_read_schedule(read_s)?,
+        batch_schedule = parse_batch_schedule(batch_s)?,
+        frame_layout = parse_frame_layout(frame_s)?,
+        guard_enabled, rationale,
+    }
+}
+
+pub fn format_opt_proposal(p: OptPlan) -> str {
+    [
+        "# Constrained optimization plan proposal (data only; no arbitrary code)",
+        f"id = {p.id}",
+        f"target = {p.target}",
+        f"spec_hash = {p.spec_hash}",
+        f"receipt_layout = {receipt_layout_text(p.receipt_layout)}",
+        f"read_schedule = {read_schedule_text(p.read_schedule)}",
+        f"batch_schedule = {batch_schedule_text(p.batch_schedule)}",
+        f"frame_layout = {frame_layout_text(p.frame_layout)}",
+        f"guard_enabled = {p.guard_enabled}",
+        f"rationale = {p.rationale}",
+    ].join("\n") + "\n"
+}
+
+pub fn parse_observer_proposal(text: str) -> ObserverOptPlan! @scans {
+    let id = "";
+    let observer = "";
+    let spec_hash = "";
+    let layout_s = "direct_eval";
+    let channels: [str] = [];
+    let precompute = false;
+    let guard_enabled = true;
+    let rationale = "";
+    let seen: [str] = [];
+    let allowed = ["id", "observer", "spec_hash", "layout", "channels", "precompute", "guard_enabled", "rationale"];
+    let raw_lines = text.split("\n");
+    for idx in 0..raw_lines.len() {
+        let line = raw_lines[idx].trim();
+        if line == "" || line.starts_with("#") { continue; }
+        if reject_code_like(line) {
+            raise f"line {idx + 1}: executable or code-like syntax rejected in constrained proposal";
+        }
+        let eq = line.index_of("=");
+        if eq == null || eq! <= 0 {
+            raise f"line {idx + 1}: expected `key = value`";
+        }
+        let k = line.slice(0, eq!).trim();
+        let v = line.slice_from(eq! + 1).trim();
+        if !allowed.contains(k) {
+            raise f"line {idx + 1}: unknown observer proposal field `{k}`";
+        }
+        if seen.contains(k) {
+            raise f"line {idx + 1}: duplicate observer proposal field `{k}`";
+        }
+        seen.push(k);
+        if k == "id" { id = v; }
+        else if k == "observer" { observer = v; }
+        else if k == "spec_hash" { spec_hash = v; }
+        else if k == "layout" { layout_s = v; }
+        else if k == "channels" {
+            if v != "" {
+                channels = v.split(",").map(|c| c.trim()).filter(|c| c != "");
+            }
+        }
+        else if k == "precompute" {
+            if v == "true" { precompute = true; }
+            else if v == "false" { precompute = false; }
+            else { raise f"line {idx + 1}: precompute must be true or false"; }
+        }
+        else if k == "guard_enabled" {
+            if v == "true" { guard_enabled = true; }
+            else if v == "false" { guard_enabled = false; }
+            else { raise f"line {idx + 1}: guard_enabled must be true or false"; }
+        }
+        else if k == "rationale" { rationale = v; }
+    }
+    if id == "" { raise "observer proposal missing required field `id`"; }
+    if observer == "" { raise "observer proposal missing required field `observer`"; }
+    if spec_hash == "" { raise "observer proposal missing required field `spec_hash`"; }
+    ObserverOptPlan {
+        id, observer, spec_hash,
+        layout = parse_harbor_layout(layout_s)?,
+        channels, precompute, guard_enabled, rationale,
+    }
+}
+
+// ---- deterministic planner and cost estimator ------------------------------
+
+pub struct PlanCost {
+    plan_id: str,
+    setup_cost: int,
+    est_query_cost: int,
+    est_mutation_cost: int,
+    est_total_cost: int,
+    est_memory_slots: int,
+    breakeven_queries: int,
+}
+
+/// Structural cost model comparing candidate plans against `LinearScan +
+/// ReplayOnRead + ScanFrames` baseline.
+pub fn estimate_plan_cost(p: OptPlan, w: WorkloadCommitments) -> PlanCost {
+    let setup = 0;
+    let mem = 0;
+    let r_lookup = match p.receipt_layout {
+        ReceiptLayout::LinearScan => {
+            mem += w.mutation_count * 4;
+            1 + w.mutation_count div 2
+        },
+        ReceiptLayout::DenseMatrix => {
+            let slots = w.max_clients * w.key_bound;
+            setup += slots div 8;
+            mem += slots * 3;
+            1
+        },
+        ReceiptLayout::HashIndex => {
+            setup += 2;
+            mem += w.mutation_count * 6;
+            3
+        },
+    };
+    let read_c = match p.read_schedule {
+        ReadSchedule::ReplayOnRead => 2 + w.mutation_count div 2,
+        ReadSchedule::CachedDocument => { setup += 1; mem += 2; 1 },
+    };
+    let frame_c = match p.frame_layout {
+        FrameLayout::ScanFrames => w.mutation_count div 2,
+        FrameLayout::RingIndexedFrames => { setup += 1; mem += w.mutation_count * 2; 1 },
+    };
+    let batch_bonus = match p.batch_schedule {
+        BatchSchedule::RunGroupedBatch => -1,
+        BatchSchedule::AtomicStagedBatch => 0,
+        BatchSchedule::SplitBatchToSingles => 1,
+    };
+    let q_cost = read_c;
+    let m_cost = r_lookup + frame_c div 4 + batch_bonus;
+    if m_cost < 1 { m_cost = 1; }
+    let total = setup + w.query_count * q_cost + w.mutation_count * m_cost;
+
+    // Approximate break-even queries vs baseline replay+linear.
+    let base_q = 2 + w.mutation_count div 2;
+    let per_q_save = base_q - q_cost;
+    let breakeven = if setup <= 0 { 0 } else if per_q_save <= 0 { -1 } else { (setup + per_q_save - 1) div per_q_save };
+    PlanCost {
+        plan_id = p.id,
+        setup_cost = setup,
+        est_query_cost = q_cost,
+        est_mutation_cost = m_cost,
+        est_total_cost = total,
+        est_memory_slots = mem,
+        breakeven_queries = breakeven,
+    }
+}
+
+/// Deterministic rule-based planner derived from runtime commitments and
+/// semantic obligations (no hardcoded benchmark name switch).
+pub fn choose_journal_plan(
+    id: str,
+    spec_hash: str,
+    obligations: [ObligationSpec],
+    w: WorkloadCommitments,
+) -> OptPlan {
+    let receipt = if w.dense_bounded_keys && w.key_bound > 0 && w.max_clients > 0 && !w.sparse_or_dynamic_keys {
+        ReceiptLayout::DenseMatrix
+    } else if w.mutation_count >= 16 || w.sparse_or_dynamic_keys {
+        ReceiptLayout::HashIndex
+    } else {
+        ReceiptLayout::LinearScan
+    };
+    let read_s = if w.repeated_immutable_queries || w.query_count > w.mutation_count {
+        ReadSchedule::CachedDocument
+    } else {
+        ReadSchedule::ReplayOnRead
+    };
+    let need_atomic = w.atomic_batch_required || has_obligation(obligations, ObligationKind::AtomicBatch);
+    let batch_s = if need_atomic {
+        if w.mutation_count >= 8 { BatchSchedule::RunGroupedBatch } else { BatchSchedule::AtomicStagedBatch }
+    } else {
+        BatchSchedule::AtomicStagedBatch
+    };
+    let frame_l = if w.monotonic_dense_seq && (w.writes_present || w.query_count >= 8) {
+        FrameLayout::RingIndexedFrames
+    } else {
+        FrameLayout::ScanFrames
+    };
+    OptPlan {
+        id,
+        target = "Journal",
+        spec_hash,
+        receipt_layout = receipt,
+        read_schedule = read_s,
+        batch_schedule = batch_s,
+        frame_layout = frame_l,
+        guard_enabled = true,
+        rationale = f"derived from {commitments_text(w)}",
+    }
+}

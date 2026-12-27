@@ -1,0 +1,743 @@
+/// tools/memex-bloom/property-core.lina: pure parser, static validator,
+/// canonical identity/digests, property marker reader, and generic sealed
+/// harness synthesizer for Memex Design executable properties.
+///
+/// Named `verify` blocks in a ` ```bloom ` card have the form:
+///
+///     requirement <rule.id> {
+///       verify <property_name> {
+///         > optional human intent
+///         scope implementation
+///         forall n in 1..6, x in 0..n
+///         let d = build_subject(n)!
+///         when guard_expr
+///         predicate bool_expr
+///       }
+///     }
+///
+/// Design principles:
+/// - Obligation identity is `<rule>/property:<name>` and comes strictly from
+///   the Design page; deleting evidence or tests never erases the obligation.
+/// - No forward lists of files, test function names, or targets inside a named
+///   verify block (reverse discovery resolves check and implementation sites).
+/// - Legacy `verify in "path"` lines stay untouched and compatible.
+/// - No arbitrary shell, no constant-true predicates, no empty constant ranges,
+///   and no vacuous passes (`checked == 0` fails at runtime).
+/// - Completely reusable: zero knowledge of `std::dsu` or any specific subject.
+
+use std::crypto;
+use "./commands";
+use "./core";
+
+/// The prefix emitted by a synthesized sealed property harness on stdout so
+/// `property-run.lina` can extract the structured bounds/counts/counterexample
+/// without confusing it with user prints.
+const PROP_RESULT_PREFIX = "MEMEX_PROP_RESULT ";
+
+/// Valid property name: delegates to shared `bg_prop_name_ok` in `tools/build-graph.lina`.
+fn prop_name_ok(s: str) -> bool {
+    bg_prop_name_ok(s)
+}
+
+/// True when a `requirement` body node is a named `verify NAME { ... }` block
+/// rather than the legacy `verify in "path"` line. Delegates to shared
+/// `bg_is_named_verify_head` in `tools/build-graph.lina`.
+// r[impl tools.bloom.properties]
+fn is_named_verify_node(n: Node) -> bool {
+    bg_is_named_verify_head(n.head, n.children.len() > 0)
+}
+
+/// Canonical obligation stem for `(rule, property)`.
+/// Identity belongs strictly to rule plus property, independent of file names,
+/// function names, target names, or evidence files.
+// r[impl tools.bloom.properties]
+fn property_ob_stem(rule: str, prop: str) -> str {
+    f"{rule}/property:{prop}"
+}
+
+/// Deterministic trusted DAG target name for `(rule, property)`.
+/// Uses `:` rather than `#` so it satisfies `target_name_ok` in `core.lina`.
+fn property_target_name(rule: str, prop: str) -> str {
+    f"design-prop:{rule}:{prop}"
+}
+
+/// Extract `(rule, prop)` from a property obligation id `RULE/property:PROP/...`,
+/// or null for non-property obligations.
+fn property_of_ob(ob_id: str) -> (str, str)? {
+    let at = ob_id.index_of("/property:");
+    match at {
+        null => null,
+        a => {
+            let rule = ob_id.slice(0, a!);
+            let rest = ob_id.slice(a! + 10, ob_id.len());
+            let slash = rest.index_of("/");
+            let prop = match slash { null => rest, s => rest.slice(0, s!) };
+            if rule != "" && prop != "" { (rule, prop) } else { null }
+        },
+    }
+}
+
+// ------------------------------------------------------------------ Marker syntax
+
+/// One parsed rule reference inside `r[impl ...]` / `r[verify ...]` / `r[test ...]`,
+/// supporting optional `+N` revision and optional `#PROP` property link:
+///   RULE | RULE+N | RULE#PROP | RULE+N#PROP
+struct PropMarker {
+    rule: str,
+    rev: int,
+    prop: str?,
+}
+
+/// Parse all whitespace/comma-separated tokens in a marker's `args` string.
+/// Returns `(parsed_markers, unreadable_tokens)`.
+// r[impl tools.bloom.properties]
+fn parse_prop_marker_args(args: str) -> ([PropMarker], [str]) {
+    let out: [PropMarker] = [];
+    let odd: [str] = [];
+    for raw in re"[\s,]+".split(args) {
+        let w = raw.trim();
+        if w == "" { continue; }
+        let hash_parts = w.split("#");
+        if hash_parts.len() > 2 {
+            odd.push(w);
+            continue;
+        }
+        let head = hash_parts[0];
+        let prop: str? = if hash_parts.len() == 2 {
+            let p = hash_parts[1];
+            if !prop_name_ok(p) { odd.push(w); continue; }
+            p
+        } else {
+            null
+        };
+        let rev_parts = head.split("+");
+        if rev_parts.len() > 2 || !re"^[A-Za-z0-9][A-Za-z0-9._-]*$".is_match(rev_parts[0]) {
+            odd.push(w);
+            continue;
+        }
+        let rev = 1;
+        if rev_parts.len() == 2 {
+            if !re"^[1-9][0-9]*$".is_match(rev_parts[1]) {
+                odd.push(w);
+                continue;
+            }
+            rev = rev_parts[1].to_int() ?? 0;
+            if rev <= 0 {
+                odd.push(w);
+                continue;
+            }
+        }
+        out.push(PropMarker { rule = rev_parts[0], rev, prop });
+    }
+    (out, odd)
+}
+
+// ------------------------------------------------------------------ AST
+
+/// One bounded quantifier in a `verify` block.
+/// - `kind == "range"`: integer range `lo..hi` (exclusive) or `lo..=hi` (inclusive)
+/// - `kind == "list"`: finite list literal `[e1, e2, ...]`
+struct ForallVar {
+    name: str,
+    domain: str,
+    kind: str,
+    lo: str,
+    hi: str,
+    inclusive: bool,
+    items: [str],
+    line: int,
+}
+
+/// One executable statement inside a `verify` block.
+enum PropStmt {
+    Let { name: str, expr: str, line: int },
+    When { expr: str, line: int },
+    Predicate { expr: str, line: int },
+}
+
+/// Parsed, validated named `verify PROP { ... }` block.
+struct PropDecl {
+    name: str,
+    rule: str,
+    line: int,
+    scope: str,
+    intent: str?,
+    quantifiers: [ForallVar],
+    stmts: [PropStmt],
+    /// Canonical normalized source lines of the block, used for hashing.
+    canonical: str,
+}
+
+// ------------------------------------------------------------------ Static validation
+
+/// True when a predicate expression is syntactically constant-true
+/// (so it can never fail on any input). Not a theorem prover, just an honest
+/// syntactic guard against trivial vacuous assertions.
+fn is_syntactic_const_true(expr: str) -> bool {
+    let e = re"\s+".replace_all(expr.trim(), " ");
+    while e.starts_with("(") && e.ends_with(")") && balanced_outer_parens(e) {
+        e = e.slice(1, e.len() - 1).trim();
+    }
+    if e == "true" || e == "!false" || e == "not false" { return true; }
+    if e.starts_with("true || ") || e.ends_with(" || true") || e.starts_with("true or ") || e.ends_with(" or true") {
+        return true;
+    }
+    let eq = re"^([A-Za-z0-9_]+)\s*==\s*([A-Za-z0-9_]+)$".captures(e);
+    if eq.len() >= 3 && eq[1] == eq[2] { return true; }
+    let le = re"^([A-Za-z0-9_]+)\s*<=\s*([A-Za-z0-9_]+)$".captures(e);
+    if le.len() >= 3 && le[1] == le[2] { return true; }
+    let ge = re"^([A-Za-z0-9_]+)\s*>=\s*([A-Za-z0-9_]+)$".captures(e);
+    if ge.len() >= 3 && ge[1] == ge[2] { return true; }
+    false
+}
+
+fn balanced_outer_parens(s: str) -> bool @scans {
+    let depth = 0;
+    let cs = s.chars();
+    for i in 0..cs.len() {
+        if cs[i] == "(" { depth += 1; }
+        else if cs[i] == ")" { depth -= 1; }
+        if depth == 0 && i < cs.len() - 1 { return false; }
+    }
+    depth == 0
+}
+
+/// Split comma-separated clauses at bracket/paren depth 0 (so `forall a in [1, 2], b in 0..3`
+/// splits into `a in [1, 2]` and `b in 0..3`).
+fn split_top_commas(s: str) -> [str] @scans {
+    let out: [str] = [];
+    let cur = "";
+    let depth = 0;
+    let quoted = false;
+    let prev = "";
+    for ch in s.chars() {
+        if ch == "\"" && prev != "\\" {
+            quoted = !quoted;
+            cur += ch;
+        } else if !quoted && (ch == "[" || ch == "(" || ch == "{") {
+            depth += 1;
+            cur += ch;
+        } else if !quoted && (ch == "]" || ch == ")" || ch == "}") {
+            depth -= 1;
+            cur += ch;
+        } else if !quoted && depth == 0 && ch == "," {
+            out.push(cur.trim());
+            cur = "";
+        } else {
+            cur += ch;
+        }
+        prev = ch;
+    }
+    if cur.trim() != "" { out.push(cur.trim()); }
+    out
+}
+
+/// Reject obviously unsafe host/shell escapes inside Design predicate expressions.
+/// Note: actual execution also runs inside `lina test --sealed` with zero host access.
+fn expr_safety_fault(expr: str) -> str? {
+    let t = expr.trim();
+    if t == "" { return "expression is empty"; }
+    if t.contains("$(") || t.contains("`") {
+        return "shell syntax is forbidden in a property expression";
+    }
+    if t.contains("process::") || t.contains("fs::write") || t.contains("sys::exit") {
+        return "host-effect calls are forbidden in a property expression";
+    }
+    null
+}
+
+/// Parse one `VAR in DOMAIN` binder of a `forall` line.
+fn parse_forall_binder(binder: str, line: int, seen_vars: [str]) -> ForallVar! {
+    let caps = re"^([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$".captures(binder.trim());
+    if caps.len() < 3 {
+        raise f"cannot read forall binder `{binder}`; write `forall x in lo..hi` or `forall x in [a, b]`";
+    }
+    let name = caps[1];
+    let domain = caps[2].trim();
+    if seen_vars.contains(name) {
+        raise f"duplicate forall variable `{name}`";
+    }
+    match expr_safety_fault(domain) {
+        null => {},
+        why? => raise why,
+    }
+    // Finite list literal: `[a, b, c]`
+    if domain.starts_with("[") && domain.ends_with("]") {
+        let inner = domain.slice(1, domain.len() - 1).trim();
+        let items = if inner == "" { [] } else { split_top_commas(inner) };
+        if items.len() == 0 {
+            raise f"vacuous forall domain `{domain}`: empty list cannot test any case";
+        }
+        return ForallVar { name, domain, kind = "list", lo = "", hi = "", inclusive = false, items, line };
+    }
+    // Bounded range: `lo..=hi` or `lo..hi`
+    let inc_caps = re"^(.+?)\.\.=(.+)$".captures(domain);
+    if inc_caps.len() >= 3 {
+        let lo = inc_caps[1].trim();
+        let hi = inc_caps[2].trim();
+        let lo_i = lo.to_int();
+        let hi_i = hi.to_int();
+        if lo_i != null && hi_i != null && hi_i! < lo_i! {
+            raise f"vacuous forall range `{domain}`: upper bound {hi_i!} is less than lower bound {lo_i!}";
+        }
+        return ForallVar { name, domain, kind = "range", lo, hi, inclusive = true, items = [], line };
+    }
+    let exc_caps = re"^(.+?)\.\.(.+)$".captures(domain);
+    if exc_caps.len() >= 3 {
+        let lo = exc_caps[1].trim();
+        let hi = exc_caps[2].trim();
+        let lo_i = lo.to_int();
+        let hi_i = hi.to_int();
+        if lo_i != null && hi_i != null && hi_i! <= lo_i! {
+            raise f"vacuous forall range `{domain}`: empty range (upper bound {hi_i!} <= lower bound {lo_i!})";
+        }
+        return ForallVar { name, domain, kind = "range", lo, hi, inclusive = false, items = [], line };
+    }
+    raise f"unsupported forall domain `{domain}`; write a bounded range `lo..hi`, `lo..=hi`, or finite list `[a, b]`"
+}
+
+/// Parse and statically validate one `verify NAME { ... }` block.
+// r[impl tools.bloom.properties]
+fn parse_property(n: Node, rule: str, design: str) -> (PropDecl?, [Diag]) @scans {
+    let diags: [Diag] = [];
+    let head = n.head.trim();
+    if head.contains(" in \"") || head.ends_with(" in") {
+        return (null, [Diag {
+            file = design, line = n.line,
+            msg = "named `verify` blocks use reverse discovery and take no `in \"file\"` path; write `verify PROPERTY_NAME { ... }`",
+        }]);
+    }
+    let hcaps = re"^verify\s+([A-Za-z_][A-Za-z0-9_.-]*)$".captures(head);
+    if hcaps.len() < 2 || !prop_name_ok(hcaps[1]) {
+        return (null, [Diag {
+            file = design, line = n.line,
+            msg = f"invalid verify header `{head}`; write `verify PROPERTY_NAME \{ ... \}` or legacy `verify in \"path\"`",
+        }]);
+    }
+    let name = hcaps[1];
+    if n.children.len() == 0 {
+        return (null, [Diag {
+            file = design, line = n.line,
+            msg = f"verify `{name}` has an empty body; declare at least one `predicate EXPR` (with optional `forall`, `let`, `when`, `scope`, and `''intent''`)",
+        }]);
+    }
+
+    let scope = SCOPE_IMPL;
+    let scope_set = false;
+    let intent_parts: [str] = [];
+    let quantifiers: [ForallVar] = [];
+    let seen_vars: [str] = [];
+    let stmts: [PropStmt] = [];
+    let pred_count = 0;
+
+    for c in n.children {
+        let it = intent_of(c.head);
+        if it != null {
+            intent_parts.push(it!);
+            continue;
+        }
+        let h = c.head.trim();
+        let cmd = command_diag(h);
+        if cmd != null {
+            diags.push(Diag { file = design, line = c.line, msg = cmd! });
+            continue;
+        }
+        let w = first_word(h);
+        if w == "test" || w == "in" || w == "file" || w == "target" || w == "check" {
+            diags.push(Diag {
+                file = design, line = c.line,
+                msg = f"`{w}` is forbidden inside `verify {name}`: use reverse discovery with no forward file paths, test names, or target names",
+            });
+            continue;
+        }
+        if w == "scope" {
+            let sc = re"^scope\s+([A-Za-z-]+)$".captures(h);
+            if sc.len() < 2 || !EVIDENCE_SCOPES.contains(sc[1]) {
+                diags.push(Diag { file = design, line = c.line, msg = "write `scope model|implementation|conformance|end-to-end`" });
+            } else if scope_set {
+                diags.push(Diag { file = design, line = c.line, msg = f"`verify {name}` declares `scope` more than once" });
+            } else {
+                scope = sc[1];
+                scope_set = true;
+            }
+            continue;
+        }
+        if w == "forall" {
+            let rest = h.slice(6, h.len()).trim();
+            if rest == "" {
+                diags.push(Diag { file = design, line = c.line, msg = "empty `forall`; write `forall x in lo..hi`" });
+                continue;
+            }
+            for b in split_top_commas(rest) {
+                let parsed: ForallVar? = parse_one_binder(b, c.line, seen_vars) absolve |why| {
+                    diags.push(Diag { file = design, line = c.line, msg = f"{why}" });
+                    null
+                };
+                if parsed != null {
+                    seen_vars.push(parsed!.name);
+                    quantifiers.push(parsed!);
+                }
+            }
+            continue;
+        }
+        if w == "let" {
+            let lc = re"^let\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$".captures(h);
+            if lc.len() < 3 {
+                diags.push(Diag { file = design, line = c.line, msg = "write `let name = expr`" });
+                continue;
+            }
+            match expr_safety_fault(lc[2]) {
+                null => stmts.push(PropStmt::Let { name = lc[1], expr = lc[2].trim(), line = c.line }),
+                why? => diags.push(Diag { file = design, line = c.line, msg = why }),
+            }
+            continue;
+        }
+        if w == "when" {
+            let expr = h.slice(4, h.len()).trim();
+            match expr_safety_fault(expr) {
+                null => stmts.push(PropStmt::When { expr, line = c.line }),
+                why? => diags.push(Diag { file = design, line = c.line, msg = why }),
+            }
+            continue;
+        }
+        if w == "predicate" || w == "holds" {
+            let expr = h.slice(w.len(), h.len()).trim();
+            match expr_safety_fault(expr) {
+                null => {
+                    if is_syntactic_const_true(expr) {
+                        diags.push(Diag {
+                            file = design, line = c.line,
+                            msg = f"constant-true predicate `{expr}` cannot fail on any input; write a substantive predicate",
+                        });
+                    } else {
+                        pred_count += 1;
+                        stmts.push(PropStmt::Predicate { expr, line = c.line });
+                    }
+                },
+                why? => diags.push(Diag { file = design, line = c.line, msg = why }),
+            }
+            continue;
+        }
+        diags.push(Diag {
+            file = design, line = c.line,
+            msg = f"unknown clause `{w}` in `verify {name}`; write `forall`, `let`, `when`, `predicate`, `holds`, `scope`, or `''intent''`",
+        });
+    }
+
+    if pred_count == 0 && diags.len() == 0 {
+        diags.push(Diag {
+            file = design, line = n.line,
+            msg = f"`verify {name}` has no `predicate EXPR`: a property with no predicate checks nothing",
+        });
+    }
+    if diags.len() > 0 {
+        return (null, diags);
+    }
+
+    let intent: str? = if intent_parts.len() == 0 { null } else { intent_parts.join(" ") };
+    let canon_lines: [str] = [f"verify {rule}#{name}", f"scope {scope}"];
+    if intent != null { canon_lines.push("> " + intent!); }
+    for q in quantifiers { canon_lines.push(f"forall {q.name} in {q.domain}"); }
+    for st in stmts {
+        match st {
+            PropStmt::Let { name: ln, expr, .. } => canon_lines.push(f"let {ln} = {expr}"),
+            PropStmt::When { expr, .. } => canon_lines.push(f"when {expr}"),
+            PropStmt::Predicate { expr, .. } => canon_lines.push(f"predicate {expr}"),
+        }
+    }
+    let decl = PropDecl {
+        name, rule, line = n.line, scope, intent, quantifiers, stmts,
+        canonical = canon_lines.join("\n"),
+    };
+    (decl, [])
+}
+
+fn parse_one_binder(b: str, line: int, seen: [str]) -> ForallVar?! {
+    parse_forall_binder(b, line, seen)?
+}
+
+/// Human-readable summary of a property's declared bounds.
+fn bounds_summary(d: PropDecl) -> str {
+    if d.quantifiers.len() == 0 {
+        return "single-case predicate (no forall)";
+    }
+    d.quantifiers.map(|q: ForallVar| f"{q.name} in {q.domain}").join(", ")
+}
+
+/// Canonical 12-hex-char digest of the property's bounds, predicate, scope, and intent.
+fn property_digest(d: PropDecl) -> str {
+    h12(d.canonical)
+}
+
+/// Extract all valid named `PropDecl` entries from a `Req` block.
+fn req_properties(req: Req, design: str) -> [PropDecl] @scans {
+    let out: [PropDecl] = [];
+    for n in req.body {
+        if !is_named_verify_node(n) { continue; }
+        let (decl, _diags) = parse_property(n, req.id, design);
+        if decl != null { out.push(decl!); }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Generic sealed harness synthesizer
+
+/// Compute a relative import path from `from_dir` (e.g., `.memex-cache/prop-run-xyz`)
+/// to `target_file` (repo-relative, without `.lina`).
+/// Both paths are repo-relative clean paths.
+fn rel_import_path(from_dir: str, target_file: str) -> str {
+    let target_no_ext = if target_file.ends_with(".lina") {
+        target_file.slice(0, target_file.len() - 5)
+    } else {
+        target_file
+    };
+    let from_parts = from_dir.split("/").filter(|p: str| p != "" && p != ".");
+    let to_parts = target_no_ext.split("/").filter(|p: str| p != "" && p != ".");
+    let common = 0;
+    while common < from_parts.len() && common < to_parts.len() && from_parts[common] == to_parts[common] {
+        common += 1;
+    }
+    let ups = from_parts.len() - common;
+    let rel: [str] = [];
+    for _i in 0..ups { rel.push(".."); }
+    for j in common..to_parts.len() { rel.push(to_parts[j]); }
+    if rel.len() == 0 { return "./" + to_parts[to_parts.len() - 1]; }
+    if ups == 0 { "./" + rel.join("/") } else { rel.join("/") }
+}
+
+/// Extract `use ...;` import lines from a `.lina` file so the synthesized harness
+/// inherits any `use std::...;` and relative `use "...";` imports available to the
+/// discovered check file (rebasing relative paths to `harness_dir`).
+fn rebased_imports(check_src: str, check_file: str, harness_dir: str) -> [str] @scans {
+    let out: [str] = [];
+    let check_dir_parts = check_file.split("/");
+    let _ = check_dir_parts.pop();
+    let check_dir = check_dir_parts.join("/");
+    for raw in check_src.split("\n") {
+        let t = raw.trim();
+        if t.starts_with("use std::") {
+            if !out.contains(t) { out.push(t); }
+            continue;
+        }
+        let q = re"^(?:pub\s+)?use\s+\"([^\"]+)\"(.*)$".captures(t);
+        if q.len() >= 3 {
+            let resolved = resolve_rel_lina(check_dir, q[1]);
+            if resolved != null {
+                let rebased = rel_import_path(harness_dir, resolved!);
+                let line = f"use \"{rebased}\"{q[2]}";
+                if !out.contains(line) { out.push(line); }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_rel_lina(base_dir: str, rel: str) -> str? {
+    let parts = if base_dir == "" { [] } else { base_dir.split("/").filter(|p: str| p != "" && p != ".") };
+    for seg in rel.split("/") {
+        if seg == "" || seg == "." { continue; }
+        if seg == ".." {
+            if parts.len() == 0 { return null; }
+            let _ = parts.pop();
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.len() == 0 { return null; }
+    let joined = parts.join("/");
+    if joined.ends_with(".lina") { joined } else { joined + ".lina" }
+}
+
+/// Escape a string for embedding as a Lina double-quoted string literal.
+fn lina_str_lit(s: str) -> str {
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
+}
+
+/// Synthesize a pure-Lina, sealed-runnable property harness for ANY `PropDecl`
+/// and ANY discovered `(check_file, check_fn)`.
+///
+/// The harness:
+/// 1. Imports `prop-kit` and the discovered `check_file` (plus its `use std::*`
+///    and relative imports), so all helpers and modules used by the check file
+///    are directly in scope for the Design's executable predicate!
+/// 2. Calls the discovered `check_fn()` first (ensuring the linked check executes
+///    and passes).
+/// 3. Evaluates the Design's `forall` quantifiers + `let` + `when` + `predicate`
+///    over every bounded tuple, tracking `checked` and `skipped` counts.
+/// 4. Refuses vacuous execution (`checked == 0` -> emits `vacuous` result and fails).
+/// 5. On the first failing tuple, deterministically shrinks the `forall` arguments
+///    downward (toward each variable's lower bound / earlier list item) while the
+///    predicate still fails, and emits a copy-pasteable `replay` expression!
+/// 6. Prints `MEMEX_PROP_RESULT <json>` and asserts `prop_ok(res)` in a `check`.
+// r[impl tools.bloom.properties]
+fn synthesize_property_harness(
+    d: PropDecl,
+    check_file: str,
+    check_src: str,
+    check_fn: str,
+    check_returns_bool: bool,
+    harness_dir: str,
+) -> str @scans {
+    let lines: [str] = [];
+    lines.push("// Generated sealed property harness (ephemeral scratch file)");
+    let kit_imp = rel_import_path(harness_dir, "tools/memex-bloom/prop-kit.lina");
+    let check_imp = rel_import_path(harness_dir, check_file);
+    lines.push(f"use \"{kit_imp}\";");
+    lines.push(f"use \"{check_imp}\";");
+    for imp in rebased_imports(check_src, check_file, harness_dir) {
+        if imp != f"use \"{kit_imp}\";" && imp != f"use \"{check_imp}\";" {
+            lines.push(imp);
+        }
+    }
+    lines.push("");
+
+    // Helper: evaluate the property body for one concrete tuple of quantifier variables.
+    // Returns 0 = skipped by `when`, 1 = passed, -1 = predicate failed (with reason).
+    let params = d.quantifiers.map(|q: ForallVar| f"{q.name}: int").join(", ");
+    let eval_params = if d.quantifiers.all(|q: ForallVar| q.kind == "range") {
+        params
+    } else {
+        // List domains may hold non-int items; use index parameters for shrinking.
+        d.quantifiers.map(|q: ForallVar| if q.kind == "range" { f"{q.name}: int" } else { f"__idx_{q.name}: int" }).join(", ")
+    };
+
+    // Emit list domain helpers for list quantifiers.
+    for q in d.quantifiers {
+        if q.kind == "list" {
+            let elems = q.items.join(", ");
+            lines.push(f"fn __dom_{q.name}() \{ [{elems}] \}");
+        }
+    }
+
+    lines.push(f"fn __eval_prop({eval_params}) -> (int, str) \{");
+    for q in d.quantifiers {
+        if q.kind == "list" {
+            lines.push(f"    let __items_{q.name} = __dom_{q.name}();");
+            lines.push(f"    if __idx_{q.name} < 0 || __idx_{q.name} >= __items_{q.name}.len() \{ return (0, \"\"); \}");
+            lines.push(f"    let {q.name} = __items_{q.name}[__idx_{q.name}];");
+        } else {
+            let cmp = if q.inclusive { f"{q.name} > ({q.hi})" } else { f"{q.name} >= ({q.hi})" };
+            lines.push(f"    if {q.name} < ({q.lo}) || {cmp} \{ return (0, \"\"); \}");
+        }
+    }
+    for st in d.stmts {
+        match st {
+            PropStmt::Let { name: ln, expr, .. } => {
+                lines.push(f"    let {ln} = {expr};");
+            },
+            PropStmt::When { expr, .. } => {
+                lines.push(f"    if !({expr}) \{ return (0, \"\"); \}");
+            },
+            PropStmt::Predicate { expr, .. } => {
+                let lit = lina_str_lit(expr);
+                lines.push(f"    if !({expr}) \{ return (-1, {lit}); \}");
+            },
+        }
+    }
+    lines.push("    (1, \"\")");
+    lines.push("}");
+    lines.push("");
+
+    // Helper: format a concrete failing tuple as bindings and replay snippet.
+    lines.push("fn __format_witness(vals: [int]) -> ([(str, str)], str) {");
+    lines.push("    let bs: [(str, str)] = [];");
+    lines.push("    let lets: [str] = [];");
+    for i in 0..d.quantifiers.len() {
+        let q = d.quantifiers[i];
+        if q.kind == "list" {
+            lines.push(f"    let __v_{q.name} = f\"\{__dom_{q.name}()[vals[{i}]]\}\";");
+            lines.push(f"    bs.push((\"{q.name}\", __v_{q.name}));");
+            lines.push(f"    lets.push(\"let {q.name} = \" + __v_{q.name});");
+        } else {
+            lines.push(f"    let __v_{q.name} = f\"\{vals[{i}]\}\";");
+            lines.push(f"    bs.push((\"{q.name}\", __v_{q.name}));");
+            lines.push(f"    lets.push(\"let {q.name} = \" + __v_{q.name});");
+        }
+    }
+    for st in d.stmts {
+        match st {
+            PropStmt::Let { name: ln, expr, .. } => {
+                let lit = lina_str_lit(f"let {ln} = {expr}");
+                lines.push(f"    lets.push({lit});");
+            },
+            PropStmt::When { expr, .. } => {
+                let lit = lina_str_lit(f"when {expr}");
+                lines.push(f"    lets.push({lit});");
+            },
+            PropStmt::Predicate { expr, .. } => {
+                let lit = lina_str_lit(f"check ({expr})");
+                lines.push(f"    lets.push({lit});");
+            },
+        }
+    }
+    lines.push("    (bs, lets.join(\"; \"))");
+    lines.push("}");
+    lines.push("");
+
+    // Main runner function that runs both the linked check_fn and the Design predicate.
+    let bounds_lit = lina_str_lit(bounds_summary(d));
+    lines.push("fn __run_property() -> PropResult @scans {");
+    // Step 1: Run the discovered check function in the linked check file.
+    if check_returns_bool {
+        lines.push(f"    let __linked_ok = {check_fn}();");
+        lines.push("    if !__linked_ok {");
+        lines.push(f"        return PropResult::Fail \{ stats = PropStats \{ checked = 1, skipped = 0, bounds = {bounds_lit} \}, witness = Counterexample \{ bindings = [(\"check_fn\", \"{check_fn}\")], shrunk_steps = 0, replay = \"check {check_fn}()\", reason = \"linked check function {check_fn}() returned false\" \} \};");
+        lines.push("    }");
+    } else {
+        lines.push(f"    let _ = {check_fn}();");
+    }
+
+    // Step 2: Execute the bounded forall / predicate loops.
+    lines.push("    let __checked = 0;");
+    lines.push("    let __skipped = 0;");
+    let indent = "    ";
+    for q in d.quantifiers {
+        if q.kind == "list" {
+            lines.push(f"{indent}for __idx_{q.name} in 0..__dom_{q.name}().len() \{");
+            indent += "    ";
+            lines.push(f"{indent}let {q.name} = __dom_{q.name}()[__idx_{q.name}];");
+        } else {
+            let hi_expr = if q.inclusive { f"({q.hi}) + 1" } else { f"({q.hi})" };
+            lines.push(f"{indent}for {q.name} in ({q.lo})..({hi_expr}) \{");
+            indent += "    ";
+        }
+    }
+    let call_args = d.quantifiers.map(|q: ForallVar| if q.kind == "range" { q.name } else { f"__idx_{q.name}" }).join(", ");
+    lines.push(f"{indent}let (__status, __why) = __eval_prop({call_args});");
+    lines.push(f"{indent}if __status == 0 \{");
+    lines.push(f"{indent}    __skipped += 1;");
+    lines.push(f"{indent}\} else if __status == 1 \{");
+    lines.push(f"{indent}    __checked += 1;");
+    lines.push(f"{indent}\} else \{");
+    lines.push(f"{indent}    __checked += 1;");
+    if d.quantifiers.len() > 0 {
+        let vals_lit = "[" + d.quantifiers.map(|q: ForallVar| if q.kind == "range" { q.name } else { f"__idx_{q.name}" }).join(", ") + "]";
+        let lows_lit = "[" + d.quantifiers.map(|q: ForallVar| if q.kind == "range" { f"({q.lo})" } else { "0" }).join(", ") + "]";
+        let cand_args: [str] = [];
+        for i in 0..d.quantifiers.len() { cand_args.push(f"__c[{i}]"); }
+        let cand_call = cand_args.join(", ");
+        lines.push(f"{indent}    let __fails = |__c: [int]| -> bool \{ __eval_prop({cand_call}).0 == -1 \};");
+        lines.push(f"{indent}    let (__min, __ssteps) = shrink_int_tuple({vals_lit}, {lows_lit}, __fails);");
+        lines.push(f"{indent}    let (__bs, __replay) = __format_witness(__min);");
+        lines.push(f"{indent}    return PropResult::Fail \{ stats = PropStats \{ checked = __checked, skipped = __skipped, bounds = {bounds_lit} \}, witness = Counterexample \{ bindings = __bs, shrunk_steps = __ssteps, replay = __replay, reason = \"predicate failed: \" + __why + \" on \" + format_bindings(__bs) \} \};");
+    } else {
+        lines.push(f"{indent}    let (__bs, __replay) = __format_witness([]);");
+        lines.push(f"{indent}    return PropResult::Fail \{ stats = PropStats \{ checked = __checked, skipped = __skipped, bounds = {bounds_lit} \}, witness = Counterexample \{ bindings = __bs, shrunk_steps = 0, replay = __replay, reason = \"predicate failed: \" + __why \} \};");
+    }
+    lines.push(f"{indent}\}");
+    for _q in d.quantifiers {
+        indent = indent.slice(0, indent.len() - 4);
+        lines.push(f"{indent}\}");
+    }
+    lines.push("    if __checked == 0 {");
+    lines.push(f"        return PropResult::Vacuous \{ stats = PropStats \{ checked = 0, skipped = __skipped, bounds = {bounds_lit} \}, reason = f\"vacuous bounded check: 0 cases evaluated (\{__skipped\} skipped)\" \};");
+    lines.push("    }");
+    lines.push(f"    PropResult::Pass \{ stats = PropStats \{ checked = __checked, skipped = __skipped, bounds = {bounds_lit} \} \}");
+    lines.push("}");
+    lines.push("");
+    lines.push("let __prop_res = __run_property();");
+    lines.push(f"print(\"{PROP_RESULT_PREFIX}\" + prop_result_to_json(__prop_res));");
+    lines.push("check prop_ok(__prop_res)");
+    lines.push("");
+    lines.join("\n")
+}

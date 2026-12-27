@@ -1,0 +1,1580 @@
+/// First-class inspectable Observer values in Lina.
+///
+/// An Observer separates three things that ad-hoc programs mix together:
+///   1. Legal observable inputs (channels this observer may read).
+///   2. Hidden world state and oracle answers (never readable by a
+///      representation or runtime policy).
+///   3. The observer's objective, available actions, cost model, and
+///      hard constraints.
+///
+/// Representations are ordinary inspectable values with explicit
+/// claimed inputs, structural costs, and an `encode` function. Every
+/// candidate is checked both declaratively (claimed inputs must be legal)
+/// and semantically (two states that agree on all legal channels must
+/// produce the same representation value).
+///
+/// Dynamic transition refinement and lens closure reuse
+/// `tools/memex-refine/refine.lina` and `tools/memex-refine/lens.lina`
+/// (at local commit `84c2c6e6e`) without modifying either shared kit.
+use "../memex-refine/refine";
+use "../memex-refine/lens";
+use std::time;
+
+// ---- channels and worlds ---------------------------------------------------
+
+/// Visibility of one world channel.
+///  - `Legal`: may be included in an observer's `legal` list.
+///  - `Hidden`: internal world state no observer may read directly.
+///  - `Oracle`: ground-truth or optimal-action channel used only by
+///    offline checks and never legal as an observer input.
+pub enum ChannelKind { Legal, Hidden, Oracle }
+
+pub fn channel_kind_text(k: ChannelKind) -> str {
+    match k {
+        ChannelKind::Legal => "legal",
+        ChannelKind::Hidden => "hidden",
+        ChannelKind::Oracle => "oracle",
+    }
+}
+
+pub struct Channel {
+    name: str,
+    kind: ChannelKind,
+    /// Domain size: slot holds 0..values-1.
+    values: int,
+    doc: str,
+}
+
+pub struct WorldState {
+    id: int,
+    slots: [int],
+}
+
+/// A finite state world with explicit legal/hidden/oracle channels,
+/// available actions, and transition rules.
+pub struct World {
+    name: str,
+    channels: [Channel],
+    actions: [str],
+    states: [WorldState],
+    start_id: int,
+    enabled: ([int], int) -> bool,
+    step: ([int], int) -> [int],
+    state_text: ([int]) -> str,
+}
+
+pub fn find_channel(w: World, name: str) -> int? @scans {
+    for i in 0..w.channels.len() {
+        if w.channels[i].name == name { return i; }
+    }
+    null
+}
+
+pub fn channel_names(w: World, kind: ChannelKind) -> [str] @scans {
+    let want = channel_kind_text(kind);
+    let out: [str] = [];
+    for c in w.channels {
+        if channel_kind_text(c.kind) == want { out.push(c.name); }
+    }
+    out
+}
+
+pub fn world_trouble(w: World) -> [str] @scans {
+    let out: [str] = [];
+    if w.channels.len() == 0 { out.push("a world needs at least one channel"); }
+    if w.actions.len() == 0 { out.push("a world needs at least one action"); }
+    if w.states.len() == 0 { out.push("a world needs at least one state"); }
+    let seen: {str: bool} = {:};
+    for c in w.channels {
+        if seen[c.name] != null { out.push(f"duplicate channel '{c.name}'"); }
+        seen[c.name] = true;
+        if c.values < 2 { out.push(f"channel '{c.name}' needs at least 2 values"); }
+    }
+    if w.start_id < 0 || w.start_id >= w.states.len() {
+        out.push(f"start_id {w.start_id} outside 0..{w.states.len() - 1}");
+    }
+    for s in w.states {
+        if s.slots.len() != w.channels.len() {
+            out.push(f"state {s.id} has {s.slots.len()} slots, expected {w.channels.len()}");
+            break;
+        }
+        for i in 0..s.slots.len() {
+            if s.slots[i] < 0 || s.slots[i] >= w.channels[i].values {
+                out.push(f"state {s.id} channel '{w.channels[i].name}' holds {s.slots[i]}, outside 0..{w.channels[i].values - 1}");
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn same_slots(a: [int], b: [int]) -> bool @scans {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+pub fn find_state_id(w: World, slots: [int]) -> int? @scans {
+    for s in w.states {
+        if same_slots(s.slots, slots) { return s.id; }
+    }
+    null
+}
+
+pub fn slot_key(slots: [int]) -> str @scans {
+    slots.map(|v| f"{v}").join(",")
+}
+
+/// Extract indices for a list of channel names, validating every name
+/// exists and is tagged `ChannelKind::Legal`.
+pub fn legal_indices(w: World, names: [str]) -> [int]! @scans {
+    let out: [int] = [];
+    for name in names {
+        let idx = find_channel(w, name);
+        if idx == null { raise t"unknown channel '{name}' in world '{w.name}'"; }
+        match w.channels[idx!].kind {
+            ChannelKind::Legal => out.push(idx!),
+            ChannelKind::Hidden => raise t"channel '{name}' is hidden and cannot be observed",
+            ChannelKind::Oracle => raise t"channel '{name}' is oracle and cannot be observed",
+        }
+    }
+    out
+}
+
+/// Project a state down to the named legal channels only.
+pub fn legal_projection(w: World, names: [str], slots: [int]) -> [int]! @scans {
+    let idxs = legal_indices(w, names)?;
+    [slots[i] for i in idxs]
+}
+
+// ---- scopes ----------------------------------------------------------------
+
+pub enum ObsScopeKind { FullDomain, Reachable, PolicyReachable, Sampled }
+
+pub fn obs_scope_kind_text(k: ObsScopeKind) -> str {
+    match k {
+        ObsScopeKind::FullDomain => "full-domain",
+        ObsScopeKind::Reachable => "reachable",
+        ObsScopeKind::PolicyReachable => "policy-reachable",
+        ObsScopeKind::Sampled => "sampled",
+    }
+}
+
+/// Finite state subset over which an observer check or search holds.
+/// Kept distinct from `lens::Scope`, which describes a `refine::Explored` graph.
+pub struct ObsScope {
+    kind: ObsScopeKind,
+    name: str,
+    state_ids: [int],
+    describe: str,
+    truncated: bool,
+}
+
+pub fn full_scope(w: World) -> ObsScope @scans {
+    ObsScope {
+        kind = ObsScopeKind::FullDomain,
+        name = "full",
+        state_ids = [s.id for s in w.states],
+        describe = f"all {w.states.len()} declared states of '{w.name}'",
+        truncated = false,
+    }
+}
+
+/// Breadth-first reachable states from `w.start_id` using all enabled actions.
+pub fn reachable_scope(w: World, limit: int) -> ObsScope @scans {
+    let en = w.enabled;
+    let st = w.step;
+    let seen: {int: bool} = {:};
+    let queue: [int] = [w.start_id];
+    seen[w.start_id] = true;
+    let truncated = false;
+    let qi = 0;
+    while qi < queue.len() {
+        let sid = queue[qi];
+        let s = w.states[sid].slots;
+        for a in 0..w.actions.len() {
+            if !en(s, a) { continue; }
+            let next_slots = st(s, a);
+            let nid = find_state_id(w, next_slots);
+            if nid == null { continue; }
+            if seen[nid!] == null {
+                if queue.len() >= limit { truncated = true; break; }
+                seen[nid!] = true;
+                queue.push(nid!);
+            }
+        }
+        qi += 1;
+    }
+    ObsScope {
+        kind = ObsScopeKind::Reachable,
+        name = "reachable",
+        state_ids = queue,
+        describe = f"{queue.len()} of {w.states.len()} states reachable from start via any enabled action",
+        truncated,
+    }
+}
+
+/// Breadth-first states reachable when the controller takes `policy(s)`
+/// and the environment may still trigger any action in `env_actions`.
+pub fn policy_reachable_scope(w: World, policy: ([int]) -> int, env_actions: [int], limit: int) -> ObsScope @scans {
+    let en = w.enabled;
+    let st = w.step;
+    let seen: {int: bool} = {:};
+    let queue: [int] = [w.start_id];
+    seen[w.start_id] = true;
+    let truncated = false;
+    let qi = 0;
+    while qi < queue.len() {
+        let sid = queue[qi];
+        let s = w.states[sid].slots;
+        let chosen = policy(s);
+        let acts = [chosen];
+        for ea in env_actions { if !acts.contains(ea) { acts.push(ea); } }
+        for a in acts {
+            if a < 0 || a >= w.actions.len() || !en(s, a) { continue; }
+            let next_slots = st(s, a);
+            let nid = find_state_id(w, next_slots);
+            if nid == null { continue; }
+            if seen[nid!] == null {
+                if queue.len() >= limit { truncated = true; break; }
+                seen[nid!] = true;
+                queue.push(nid!);
+            }
+        }
+        qi += 1;
+    }
+    ObsScope {
+        kind = ObsScopeKind::PolicyReachable,
+        name = "policy-reachable",
+        state_ids = queue,
+        describe = f"{queue.len()} of {w.states.len()} states reachable under policy + environment moves",
+        truncated,
+    }
+}
+
+// ---- objectives, cost models, constraints, observers -----------------------
+
+/// How an observer defines decision preservation across states merged
+/// into one representation block.
+///  - `UniqueAction`: every state in a block must share one unique acceptable action.
+///  - `ExactSet`: every state in a block must share the exact acceptable action bitmask.
+///  - `CommonAction`: every block must have at least one action acceptable in ALL its states.
+pub enum TieMode { UniqueAction, ExactSet, CommonAction }
+
+pub fn tie_mode_text(m: TieMode) -> str {
+    match m {
+        TieMode::UniqueAction => "unique-action",
+        TieMode::ExactSet => "exact-set",
+        TieMode::CommonAction => "common-action",
+    }
+}
+
+pub struct Objective {
+    name: str,
+    describe: str,
+    mode: TieMode,
+    /// Bitmask of acceptable actions in `w.actions` for a state (oracle evaluation).
+    acceptable_mask: ([int]) -> int,
+    /// Utility/value of taking action `a` in state `s` (for regret reporting).
+    action_value: ([int], int) -> int,
+}
+
+pub struct CostModel {
+    name: str,
+    describe: str,
+    w_bits: int,
+    w_blocks: int,
+    w_read: int,
+    w_inputs: int,
+    w_custom: int,
+}
+
+pub fn default_cost_model(name: str) -> CostModel {
+    CostModel {
+        name,
+        describe = "10*bits + 2*blocks + 5*read + 3*inputs + custom",
+        w_bits = 10,
+        w_blocks = 2,
+        w_read = 5,
+        w_inputs = 3,
+        w_custom = 1,
+    }
+}
+
+pub struct ReprCost {
+    bits: int,
+    blocks: int,
+    read: int,
+    inputs: int,
+    custom: int,
+    total: int,
+}
+
+pub enum ConstraintKind {
+    MustRespectAccess,
+    MustPreserveDecisions,
+    MustBeClosed(Moves),
+    MaxBits(int),
+    MaxBlocks(int),
+    MaxTotalCost(int),
+    MinBlocks(int),
+}
+
+pub struct Constraint {
+    name: str,
+    kind: ConstraintKind,
+    describe: str,
+}
+
+/// First-class inspectable Observer value.
+pub struct Observer {
+    name: str,
+    role: str,
+    /// Whitelist of legal observable channel names.
+    legal: [str],
+    /// Available action indices into `w.actions`.
+    actions: [int],
+    objective: Objective,
+    cost_model: CostModel,
+    constraints: [Constraint],
+    describe: str,
+}
+
+pub fn observer_action_mask(o: Observer) -> int @scans {
+    let m = 0;
+    for a in o.actions { m = m | (1 << a); }
+    m
+}
+
+pub fn observer_trouble(w: World, o: Observer) -> [str] @scans {
+    let out: [str] = [];
+    for name in o.legal {
+        let idx = find_channel(w, name);
+        if idx == null { out.push(f"observer '{o.name}' names unknown channel '{name}'"); continue; }
+        match w.channels[idx!].kind {
+            ChannelKind::Legal => {},
+            ChannelKind::Hidden => out.push(f"observer '{o.name}' claims hidden channel '{name}' as legal"),
+            ChannelKind::Oracle => out.push(f"observer '{o.name}' claims oracle channel '{name}' as legal"),
+        }
+    }
+    if o.actions.len() == 0 { out.push(f"observer '{o.name}' has no available actions"); }
+    for a in o.actions {
+        if a < 0 || a >= w.actions.len() { out.push(f"observer '{o.name}' names action {a} outside 0..{w.actions.len() - 1}"); }
+    }
+    out
+}
+
+pub fn observer_summary(w: World, o: Observer) -> str @scans {
+    let act_names = o.actions.map(|a| if a >= 0 && a < w.actions.len() { w.actions[a] } else { f"#{a}" }).join(", ");
+    let c_names = o.constraints.map(|c| c.name).join(", ");
+    f"Observer '{o.name}' ({o.role}): legal=[{o.legal.join(", ")}] actions=[{act_names}] objective='{o.objective.name}' ({tie_mode_text(o.objective.mode)}) cost='{o.cost_model.name}' constraints=[{c_names}]"
+}
+
+// ---- representations -------------------------------------------------------
+
+/// First-class inspectable Representation value.
+pub struct Repr {
+    name: str,
+    /// Declared input channels. Checked against legal access AND against
+    /// semantic non-interference over the scope.
+    inputs: [str],
+    describe: str,
+    encode: ([int]) -> str,
+    bits_cost: int,
+    read_cost: int,
+    custom_cost: int,
+}
+
+pub fn repr_text(r: Repr) -> str {
+    f"Repr '{r.name}': inputs=[{r.inputs.join(", ")}] bits={r.bits_cost} read={r.read_cost} custom={r.custom_cost} ({r.describe})"
+}
+
+/// Bit count needed to represent `values` distinct symbols (ceil(log2)).
+pub fn bits_needed(values: int) -> int {
+    let b = 0;
+    let p = 1;
+    while p < values { p = p * 2; b += 1; }
+    if b == 0 { 1 } else { b }
+}
+
+/// Construct a representation projecting an exact subset of channel names.
+pub fn subset_repr(w: World, channels: [str], name: str) -> Repr @scans {
+    let idxs: [int] = [];
+    let bits = 0;
+    for ch in channels {
+        let i = find_channel(w, ch);
+        if i != null {
+            idxs.push(i!);
+            bits += bits_needed(w.channels[i!].values);
+        }
+    }
+    let desc = if channels.len() == 0 { "constant (sees nothing)" } else { f"projects [{channels.join(", ")}]" };
+    Repr {
+        name,
+        inputs = [c for c in channels],
+        describe = desc,
+        encode = |s: [int]| {
+            if idxs.len() == 0 { "*" }
+            else { idxs.map(|i| f"{s[i]}").join(",") }
+        },
+        bits_cost = bits,
+        read_cost = idxs.len(),
+        custom_cost = 0,
+    }
+}
+
+/// Constant representation that merges every state into one block.
+pub fn blind_repr() -> Repr {
+    Repr {
+        name = "blind",
+        inputs = [],
+        describe = "merges every state into one block '*'",
+        encode = |_s: [int]| "*",
+        bits_cost = 0,
+        read_cost = 0,
+        custom_cost = 0,
+    }
+}
+
+pub fn count_blocks(w: World, scope: ObsScope, r: Repr) -> int @scans {
+    let enc = r.encode;
+    let seen: {str: bool} = {:};
+    for sid in scope.state_ids {
+        seen[enc(w.states[sid].slots)] = true;
+    }
+    seen.len()
+}
+
+pub fn measure_cost(cm: CostModel, r: Repr, blocks: int) -> ReprCost {
+    let total = cm.w_bits * r.bits_cost
+        + cm.w_blocks * blocks
+        + cm.w_read * r.read_cost
+        + cm.w_inputs * r.inputs.len()
+        + cm.w_custom * r.custom_cost;
+    ReprCost { bits = r.bits_cost, blocks, read = r.read_cost, inputs = r.inputs.len(), custom = r.custom_cost, total }
+}
+
+// ---- access and non-interference checks ------------------------------------
+
+pub struct LeakWitness {
+    channel: str,
+    kind: ChannelKind,
+    state_a: int,
+    state_b: int,
+    repr_a: str,
+    repr_b: str,
+    reason: str,
+}
+
+pub struct AccessCheck {
+    ok: bool,
+    violations: [str],
+    leak_witness: LeakWitness?,
+}
+
+fn same_on_indices(a: [int], b: [int], idxs: [int]) -> bool @scans {
+    for i in idxs { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn first_diff_channel(w: World, a: [int], b: [int]) -> int? @scans {
+    for i in 0..w.channels.len() {
+        if a[i] != b[i] { return i; }
+    }
+    null
+}
+
+/// Check that representation `r` only uses channels in `allowed_legal`
+/// (which must themselves be `ChannelKind::Legal`), BOTH declaratively
+/// via `r.inputs` AND semantically by checking non-interference over `scope`.
+pub fn check_access(w: World, scope: ObsScope, allowed_legal: [str], r: Repr) -> AccessCheck @scans {
+    let violations: [str] = [];
+    let witness: LeakWitness? = null;
+    // 1. Validate the allowed set itself contains no hidden/oracle channels.
+    let allowed_idxs: [int] = [];
+    for name in allowed_legal {
+        let idx = find_channel(w, name);
+        if idx == null { violations.push(f"allowed channel '{name}' does not exist"); continue; }
+        match w.channels[idx!].kind {
+            ChannelKind::Legal => allowed_idxs.push(idx!),
+            ChannelKind::Hidden => violations.push(f"allowed list contains hidden channel '{name}'"),
+            ChannelKind::Oracle => violations.push(f"allowed list contains oracle channel '{name}'"),
+        }
+    }
+    // 2. Declarative check on r.inputs.
+    for name in r.inputs {
+        let idx = find_channel(w, name);
+        if idx == null {
+            violations.push(f"representation '{r.name}' declares unknown input '{name}'");
+            continue;
+        }
+        let ch = w.channels[idx!];
+        match ch.kind {
+            ChannelKind::Hidden => violations.push(f"representation '{r.name}' reads hidden channel '{name}'"),
+            ChannelKind::Oracle => violations.push(f"representation '{r.name}' reads oracle channel '{name}'"),
+            ChannelKind::Legal => {
+                if !allowed_legal.contains(name) {
+                    violations.push(f"representation '{r.name}' reads unauthorized legal channel '{name}' outside allowed [{allowed_legal.join(", ")}]");
+                }
+            },
+        }
+    }
+    // 3. Semantic non-interference check: states identical on all allowed
+    // legal channels must produce the exact same encoded representation.
+    // Catches dishonest `r.inputs` declarations and hidden closures.
+    let enc = r.encode;
+    let bucket_first_state: {str: int} = {:};
+    let bucket_first_code: {str: str} = {:};
+    for sid in scope.state_ids {
+        let s = w.states[sid].slots;
+        let lkey = allowed_idxs.map(|i| f"{s[i]}").join(",");
+        let code = enc(s);
+        let prev = bucket_first_code[lkey];
+        if prev == null {
+            bucket_first_code[lkey] = code;
+            bucket_first_state[lkey] = sid;
+        } else if prev! != code {
+            let sa = bucket_first_state[lkey]!;
+            let diff = first_diff_channel(w, w.states[sa].slots, s);
+            let ch_name = if diff != null { w.channels[diff!].name } else { "unknown" };
+            let ch_kind = if diff != null { w.channels[diff!].kind } else { ChannelKind::Hidden };
+            violations.push(f"semantic leak: states {sa} and {sid} agree on all allowed channels [{allowed_legal.join(", ")}] yet encode to '{prev!}' vs '{code}' (differ on '{ch_name}')");
+            witness = LeakWitness {
+                channel = ch_name,
+                kind = ch_kind,
+                state_a = sa,
+                state_b = sid,
+                repr_a = prev!,
+                repr_b = code,
+                reason = f"agree on [{allowed_legal.join(", ")}], differ on {channel_kind_text(ch_kind)} channel '{ch_name}'",
+            };
+            break;
+        }
+    }
+    AccessCheck { ok = violations.len() == 0, violations, leak_witness = witness }
+}
+
+// ---- bitmask helpers -------------------------------------------------------
+
+pub fn mask_count(mask: int) -> int {
+    let n = 0;
+    let m = mask;
+    while m > 0 { if (m & 1) != 0 { n += 1; } m = m >> 1; }
+    n
+}
+
+pub fn first_action_in(mask: int) -> int? {
+    let i = 0;
+    let m = mask;
+    while m > 0 {
+        if (m & 1) != 0 { return i; }
+        m = m >> 1;
+        i += 1;
+    }
+    null
+}
+
+pub fn best_value_in(obj: Objective, slots: [int], mask: int) -> int {
+    let val_fn = obj.action_value;
+    let best = 0;
+    let found = false;
+    let i = 0;
+    let m = mask;
+    while m > 0 {
+        if (m & 1) != 0 {
+            let v = val_fn(slots, i);
+            if !found || v > best { best = v; found = true; }
+        }
+        m = m >> 1;
+        i += 1;
+    }
+    best
+}
+
+pub fn mask_names(w: World, mask: int) -> str @scans {
+    let parts: [str] = [];
+    for i in 0..w.actions.len() {
+        if (mask & (1 << i)) != 0 { parts.push(w.actions[i]); }
+    }
+    if parts.len() == 0 { "none" } else { parts.join("|") }
+}
+
+// ---- decision preservation, counterexamples, and refinement bridge ---------
+
+pub struct Divergence {
+    block: str,
+    state_a: int,
+    state_b: int,
+    mask_a: int,
+    mask_b: int,
+    common_mask: int,
+    chosen_action: int?,
+    regret_a: int,
+    regret_b: int,
+    reason: str,
+}
+
+pub struct Violation {
+    constraint: str,
+    reason: str,
+    divergence: Divergence?,
+}
+
+pub struct Policy {
+    repr_name: str,
+    observer_name: str,
+    /// Maps representation block label -> chosen action index.
+    table: {str: int},
+}
+
+pub struct CheckResult {
+    ok: bool,
+    access: AccessCheck,
+    violations: [Violation],
+    divergence: Divergence?,
+    blocks: int,
+    cost: ReprCost,
+    policy: Policy?,
+    closure_stable: bool?,
+    closure_pair: Pair?,
+}
+
+/// Check decision preservation for `obs` under `repr` on `scope`, returning
+/// either a concrete deterministic `Policy` or the first `Divergence`
+/// counterexample.
+pub fn check_decisions(w: World, scope: ObsScope, obs: Observer, repr: Repr) -> Divergence? @scans {
+    let enc = repr.encode;
+    let acc_fn = obs.objective.acceptable_mask;
+    let val_fn = obs.objective.action_value;
+    let allowed_mask = observer_action_mask(obs);
+    let block_common: {str: int} = {:};
+    let block_first: {str: int} = {:};
+    let block_first_mask: {str: int} = {:};
+    for sid in scope.state_ids {
+        let s = w.states[sid].slots;
+        let m = acc_fn(s) & allowed_mask;
+        if m == 0 {
+            return Divergence {
+                block = enc(s),
+                state_a = sid,
+                state_b = sid,
+                mask_a = 0,
+                mask_b = 0,
+                common_mask = 0,
+                chosen_action = null,
+                regret_a = 0,
+                regret_b = 0,
+                reason = f"no allowed action is acceptable in state {sid} ({w.state_text(s)})",
+            };
+        }
+        let code = enc(s);
+        let have = block_common[code];
+        if have == null {
+            if obs.objective.mode == TieMode::UniqueAction && mask_count(m) != 1 {
+                return Divergence {
+                    block = code, state_a = sid, state_b = sid, mask_a = m, mask_b = m, common_mask = m,
+                    chosen_action = first_action_in(m), regret_a = 0, regret_b = 0,
+                    reason = f"unique-action mode violated at state {sid}: acceptable set [{mask_names(w, m)}] has {mask_count(m)} actions",
+                };
+            }
+            block_common[code] = m;
+            block_first[code] = sid;
+            block_first_mask[code] = m;
+        } else {
+            let sa = block_first[code]!;
+            let ma = block_first_mask[code]!;
+            let next_common = have! & m;
+            match obs.objective.mode {
+                TieMode::ExactSet => {
+                    if m != ma {
+                        let pick = first_action_in(ma);
+                        let ra = if pick != null { best_value_in(obs.objective, w.states[sa].slots, ma) - val_fn(w.states[sa].slots, pick!) } else { 0 };
+                        let rb = if pick != null { best_value_in(obs.objective, s, m) - val_fn(s, pick!) } else { 0 };
+                        return Divergence {
+                            block = code, state_a = sa, state_b = sid, mask_a = ma, mask_b = m, common_mask = next_common,
+                            chosen_action = pick, regret_a = ra, regret_b = rb,
+                            reason = f"block '{code}' merges state {sa} [{mask_names(w, ma)}] with state {sid} [{mask_names(w, m)}]",
+                        };
+                    }
+                },
+                TieMode::UniqueAction => {
+                    if m != ma || mask_count(m) != 1 {
+                        return Divergence {
+                            block = code, state_a = sa, state_b = sid, mask_a = ma, mask_b = m, common_mask = next_common,
+                            chosen_action = first_action_in(ma), regret_a = 0, regret_b = 0,
+                            reason = f"block '{code}' merges state {sa} [{mask_names(w, ma)}] with state {sid} [{mask_names(w, m)}] under unique-action mode",
+                        };
+                    }
+                },
+                TieMode::CommonAction => {
+                    if next_common == 0 {
+                        let pick = first_action_in(have!);
+                        let ra = if pick != null { best_value_in(obs.objective, w.states[sa].slots, ma) - val_fn(w.states[sa].slots, pick!) } else { 0 };
+                        let rb = if pick != null { best_value_in(obs.objective, s, m) - val_fn(s, pick!) } else { 0 };
+                        return Divergence {
+                            block = code, state_a = sa, state_b = sid, mask_a = ma, mask_b = m, common_mask = 0,
+                            chosen_action = pick, regret_a = ra, regret_b = rb,
+                            reason = f"block '{code}' has no action acceptable for both state {sa} [{mask_names(w, ma)}] and state {sid} [{mask_names(w, m)}]",
+                        };
+                    }
+                },
+            }
+            block_common[code] = next_common;
+        }
+    }
+    null
+}
+
+/// Derive a deterministic policy table reading ONLY the representation value.
+/// Returns null if the representation does not preserve decisions.
+pub fn derive_policy(w: World, scope: ObsScope, obs: Observer, repr: Repr) -> Policy? @scans {
+    if check_decisions(w, scope, obs, repr) != null { return null; }
+    let enc = repr.encode;
+    let acc_fn = obs.objective.acceptable_mask;
+    let allowed_mask = observer_action_mask(obs);
+    let block_common: {str: int} = {:};
+    for sid in scope.state_ids {
+        let s = w.states[sid].slots;
+        let code = enc(s);
+        let m = acc_fn(s) & allowed_mask;
+        if block_common[code] == null { block_common[code] = m; }
+        else { block_common[code] = block_common[code]! & m; }
+    }
+    let table: {str: int} = {:};
+    for code in block_common.keys() {
+        let act = first_action_in(block_common[code]!);
+        if act == null { return null; }
+        table[code] = act!;
+    }
+    Policy { repr_name = repr.name, observer_name = obs.name, table }
+}
+
+/// Build a `refine.lina` `Graph` for `scope` using `repr` as the initial
+/// state observation. Reuses `refine::Graph` directly.
+pub fn scope_graph(w: World, scope: ObsScope, repr: Repr) -> Graph @scans {
+    let enc = repr.encode;
+    let en = w.enabled;
+    let st = w.step;
+    let local_id: {int: int} = {:};
+    for i in 0..scope.state_ids.len() { local_id[scope.state_ids[i]] = i; }
+    let g = Graph { n = scope.state_ids.len(), obs = [], moves = [], to = [], weight = [] };
+    for i in 0..scope.state_ids.len() {
+        let sid = scope.state_ids[i];
+        let s = w.states[sid].slots;
+        g.obs.push(enc(s));
+        let mvs: [int] = [];
+        let tos: [int] = [];
+        let wts: [int] = [];
+        for a in 0..w.actions.len() {
+            if !en(s, a) { continue; }
+            let nid = find_state_id(w, st(s, a));
+            if nid == null { continue; }
+            let lid = local_id[nid!];
+            if lid == null { continue; }
+            mvs.push(a);
+            tos.push(lid!);
+            wts.push(1);
+        }
+        g.moves.push(mvs);
+        g.to.push(tos);
+        g.weight.push(wts);
+    }
+    g
+}
+
+/// Convert initial block labels to integer block IDs for `refine::unstable`.
+fn block_ids_of(labels: [str]) -> [int] @scans {
+    let map: {str: int} = {:};
+    let out: [int] = [];
+    for s in labels {
+        let have = map[s];
+        if have == null { map[s] = map.len(); out.push(map.len() - 1); }
+        else { out.push(have!); }
+    }
+    out
+}
+
+/// Full observer check: access (declarative + semantic), decision preservation,
+/// and all hard constraints (including optional `refine.lina` bisimulation closure).
+pub fn check_observer(w: World, scope: ObsScope, obs: Observer, repr: Repr) -> CheckResult @scans {
+    let access = check_access(w, scope, obs.legal, repr);
+    let blocks = count_blocks(w, scope, repr);
+    let cost = measure_cost(obs.cost_model, repr, blocks);
+    let div = check_decisions(w, scope, obs, repr);
+    let violations: [Violation] = [];
+    let closure_stable: bool? = null;
+    let closure_pair: Pair? = null;
+    for c in obs.constraints {
+        match c.kind {
+            ConstraintKind::MustRespectAccess => {
+                if !access.ok {
+                    violations.push(Violation { constraint = c.name, reason = access.violations.join("; "), divergence = null });
+                }
+            },
+            ConstraintKind::MustPreserveDecisions => {
+                if div != null {
+                    violations.push(Violation { constraint = c.name, reason = div!.reason, divergence = div });
+                }
+            },
+            ConstraintKind::MustBeClosed(how) => {
+                let g = scope_graph(w, scope, repr);
+                let pair = unstable(g, block_ids_of(g.obs), how);
+                closure_stable = pair == null;
+                closure_pair = pair;
+                if pair != null {
+                    let sa = scope.state_ids[pair!.a];
+                    let sb = scope.state_ids[pair!.b];
+                    violations.push(Violation {
+                        constraint = c.name,
+                        reason = f"partition is not closed: states {sa} and {sb} in block '{g.obs[pair!.a]}' have different transition signatures",
+                        divergence = null,
+                    });
+                }
+            },
+            ConstraintKind::MaxBits(limit) => {
+                if cost.bits > limit {
+                    violations.push(Violation { constraint = c.name, reason = f"bits {cost.bits} exceeds limit {limit}", divergence = null });
+                }
+            },
+            ConstraintKind::MaxBlocks(limit) => {
+                if cost.blocks > limit {
+                    violations.push(Violation { constraint = c.name, reason = f"blocks {cost.blocks} exceeds limit {limit}", divergence = null });
+                }
+            },
+            ConstraintKind::MaxTotalCost(limit) => {
+                if cost.total > limit {
+                    violations.push(Violation { constraint = c.name, reason = f"total cost {cost.total} exceeds limit {limit}", divergence = null });
+                }
+            },
+            ConstraintKind::MinBlocks(limit) => {
+                if cost.blocks < limit {
+                    violations.push(Violation { constraint = c.name, reason = f"blocks {cost.blocks} is below minimum {limit}", divergence = null });
+                }
+            },
+        }
+    }
+    let ok = access.ok && violations.len() == 0;
+    let policy = if ok && div == null { derive_policy(w, scope, obs, repr) } else { null };
+    CheckResult { ok, access, violations, divergence = div, blocks, cost, policy, closure_stable, closure_pair }
+}
+
+// ---- multi-observer joint analysis -----------------------------------------
+
+/// How a shared representation respects multiple observers' access rules:
+///  - `CommonIntersection`: one shared representation visible to ALL observers,
+///    so it may ONLY read channels in the intersection of every observer's
+///    legal channels (prevents leaking Observer A's private channel to Observer B).
+///  - `ProjectedPerObserver`: checks each observer independently against its own
+///    legal channels (useful for comparison when sharing is infeasible).
+pub enum SharedAccessMode { CommonIntersection, ProjectedPerObserver }
+
+pub struct JointObserver {
+    name: str,
+    observers: [Observer],
+    access_mode: SharedAccessMode,
+    cost_model: CostModel,
+}
+
+pub fn joint_legal_intersection(observers: [Observer]) -> [str] @scans {
+    if observers.len() == 0 { return []; }
+    let out: [str] = [];
+    for name in observers[0].legal {
+        let in_all = true;
+        for i in 1..observers.len() {
+            if !observers[i].legal.contains(name) { in_all = false; break; }
+        }
+        if in_all && !out.contains(name) { out.push(name); }
+    }
+    out
+}
+
+pub fn joint_legal_union(observers: [Observer]) -> [str] @scans {
+    let out: [str] = [];
+    for o in observers {
+        for name in o.legal {
+            if !out.contains(name) { out.push(name); }
+        }
+    }
+    out
+}
+
+pub struct JointCheckResult {
+    ok: bool,
+    shared_access: AccessCheck,
+    per_observer: [CheckResult],
+    failed_observer: str?,
+    cost: ReprCost,
+    blocks: int,
+}
+
+/// Check one shared representation against every observer in `jo`.
+pub fn check_joint(w: World, scope: ObsScope, jo: JointObserver, repr: Repr) -> JointCheckResult @scans {
+    let allowed = match jo.access_mode {
+        SharedAccessMode::CommonIntersection => joint_legal_intersection(jo.observers),
+        SharedAccessMode::ProjectedPerObserver => joint_legal_union(jo.observers),
+    };
+    let shared_access = check_access(w, scope, allowed, repr);
+    let blocks = count_blocks(w, scope, repr);
+    let cost = measure_cost(jo.cost_model, repr, blocks);
+    let per: [CheckResult] = [];
+    let failed: str? = null;
+    let has_failed = false;
+    let all_ok = shared_access.ok;
+    for o in jo.observers {
+        let r = check_observer(w, scope, o, repr);
+        if !r.ok {
+            all_ok = false;
+            if !has_failed { failed = o.name; has_failed = true; }
+        }
+        per.push(r);
+    }
+    JointCheckResult { ok = all_ok, shared_access, per_observer = per, failed_observer = failed, cost, blocks }
+}
+
+/// If even the FULL intersection of legal channels cannot satisfy every
+/// observer under `CommonIntersection`, return the failing observer name
+/// and concrete divergent state pair.
+pub fn shared_infeasibility_witness(w: World, scope: ObsScope, jo: JointObserver) -> (str, Divergence)? @scans {
+    let common = joint_legal_intersection(jo.observers);
+    let max_repr = subset_repr(w, common, f"intersection({common.join(",")})");
+    for o in jo.observers {
+        let div = check_decisions(w, scope, o, max_repr);
+        if div != null { return (o.name, div!); }
+    }
+    null
+}
+
+// ---- search, bounded minimality vs approximation ---------------------------
+
+pub enum ProofKind {
+    /// Exhaustively evaluated every candidate in the explicitly stated domain/bounds.
+    BoundedExact(str),
+    /// Heuristic or greedy search; an upper bound only, not proven minimal.
+    Approximation(str),
+    /// Untested or externally supplied candidate.
+    Unverified,
+}
+
+pub fn proof_kind_text(p: ProofKind) -> str {
+    match p {
+        ProofKind::BoundedExact(what) => f"bounded-exact ({what})",
+        ProofKind::Approximation(what) => f"approximation ({what})",
+        ProofKind::Unverified => "unverified",
+    }
+}
+
+pub struct CandidateResult {
+    repr: Repr,
+    check: CheckResult,
+    cost: ReprCost,
+}
+
+pub struct SearchResult {
+    observer_name: str,
+    scope: ObsScope,
+    proof: ProofKind,
+    tried: int,
+    feasible: int,
+    rejected_access: int,
+    rejected_decision: int,
+    rejected_constraint: int,
+    best: CandidateResult?,
+    cheapest_failed: CandidateResult?,
+    all_feasible: [CandidateResult],
+    ms: int,
+}
+
+/// Enumerate every subset of `channels` (in bitmask order, size 0..channels.len()).
+/// Refuses > 16 channels to keep the exact search finite and bounded.
+pub fn all_subsets(channels: [str]) -> [[str]]! @scans {
+    if channels.len() > 16 { raise t"channel list of {channels.len()} exceeds exact subset bound 16"; }
+    let out: [[str]] = [];
+    let total = 1 << channels.len();
+    for mask in 0..total {
+        let sub: [str] = [];
+        for i in 0..channels.len() {
+            if (mask & (1 << i)) != 0 { sub.push(channels[i]); }
+        }
+        out.push(sub);
+    }
+    out
+}
+
+pub fn subset_candidates(w: World, channels: [str]) -> [Repr]! @scans {
+    let subs = all_subsets(channels)?;
+    let out: [Repr] = [];
+    for sub in subs {
+        let name = if sub.len() == 0 { "none" } else { sub.join("+") };
+        out.push(subset_repr(w, sub, name));
+    }
+    out
+}
+
+/// Evaluate every candidate in `candidates` and return the cheapest valid one,
+/// keeping the cheapest failed candidate for counterexample inspection.
+pub fn discover_best(w: World, scope: ObsScope, obs: Observer, candidates: [Repr], proof: ProofKind) -> SearchResult @scans {
+    let t0 = time::now_ms();
+    let res = SearchResult {
+        observer_name = obs.name, scope, proof,
+        tried = candidates.len(), feasible = 0,
+        rejected_access = 0, rejected_decision = 0, rejected_constraint = 0,
+        best = null, cheapest_failed = null, all_feasible = [], ms = 0,
+    };
+    for r in candidates {
+        let chk = check_observer(w, scope, obs, r);
+        let cand = CandidateResult { repr = r, check = chk, cost = chk.cost };
+        if chk.ok {
+            res.feasible += 1;
+            res.all_feasible.push(cand);
+            if res.best == null || chk.cost.total < res.best!.cost.total {
+                res.best = cand;
+            }
+        } else {
+            if !chk.access.ok { res.rejected_access += 1; }
+            else if chk.divergence != null { res.rejected_decision += 1; }
+            else { res.rejected_constraint += 1; }
+            if res.cheapest_failed == null || chk.cost.total < res.cheapest_failed!.cost.total {
+                res.cheapest_failed = cand;
+            }
+        }
+    }
+    res.ms = time::now_ms() - t0;
+    res
+}
+
+pub struct JointCandidateResult {
+    repr: Repr,
+    check: JointCheckResult,
+    cost: ReprCost,
+}
+
+pub struct JointSearchResult {
+    joint_name: str,
+    scope: ObsScope,
+    proof: ProofKind,
+    tried: int,
+    feasible: int,
+    rejected_access: int,
+    rejected_decision: int,
+    best: JointCandidateResult?,
+    cheapest_failed: JointCandidateResult?,
+    all_feasible: [JointCandidateResult],
+    ms: int,
+}
+
+pub fn discover_best_joint(w: World, scope: ObsScope, jo: JointObserver, candidates: [Repr], proof: ProofKind) -> JointSearchResult @scans {
+    let t0 = time::now_ms();
+    let res = JointSearchResult {
+        joint_name = jo.name, scope, proof,
+        tried = candidates.len(), feasible = 0,
+        rejected_access = 0, rejected_decision = 0,
+        best = null, cheapest_failed = null, all_feasible = [], ms = 0,
+    };
+    for r in candidates {
+        let chk = check_joint(w, scope, jo, r);
+        let cand = JointCandidateResult { repr = r, check = chk, cost = chk.cost };
+        if chk.ok {
+            res.feasible += 1;
+            res.all_feasible.push(cand);
+            if res.best == null || chk.cost.total < res.best!.cost.total {
+                res.best = cand;
+            }
+        } else {
+            if !chk.shared_access.ok { res.rejected_access += 1; }
+            else { res.rejected_decision += 1; }
+            if res.cheapest_failed == null || chk.cost.total < res.cheapest_failed!.cost.total {
+                res.cheapest_failed = cand;
+            }
+        }
+    }
+    res.ms = time::now_ms() - t0;
+    res
+}
+
+/// Greedy forward feature selection (explicitly labeled Approximation).
+pub fn discover_greedy_subset(w: World, scope: ObsScope, obs: Observer, pool: [str]) -> SearchResult @scans {
+    let t0 = time::now_ms();
+    let chosen: [str] = [];
+    let tried = 0;
+    let best: CandidateResult? = null;
+    while chosen.len() <= pool.len() {
+        let cur = subset_repr(w, chosen, if chosen.len() == 0 { "none" } else { chosen.join("+") });
+        let chk = check_observer(w, scope, obs, cur);
+        tried += 1;
+        if chk.ok {
+            best = CandidateResult { repr = cur, check = chk, cost = chk.cost };
+            break;
+        }
+        if chosen.len() == pool.len() { break; }
+        // Pick the remaining legal channel that reduces block conflicts most
+        // (tie-break by smallest bit cost).
+        let pick_ch = "";
+        let pick_div_blocks = scope.state_ids.len() + 1;
+        let pick_bits = 1000000;
+        let found = false;
+        for ch in pool {
+            if chosen.contains(ch) { continue; }
+            let next = [c for c in chosen];
+            next.push(ch);
+            let r = subset_repr(w, next, next.join("+"));
+            let conflicts = count_divergent_blocks(w, scope, obs, r);
+            tried += 1;
+            if !found || conflicts < pick_div_blocks || (conflicts == pick_div_blocks && r.bits_cost < pick_bits) {
+                pick_ch = ch;
+                pick_div_blocks = conflicts;
+                pick_bits = r.bits_cost;
+                found = true;
+            }
+        }
+        if !found { break; }
+        chosen.push(pick_ch);
+    }
+    SearchResult {
+        observer_name = obs.name,
+        scope,
+        proof = ProofKind::Approximation("greedy forward conflict-reduction over legal channels"),
+        tried,
+        feasible = if best != null { 1 } else { 0 },
+        rejected_access = 0,
+        rejected_decision = if best != null { 0 } else { tried },
+        rejected_constraint = 0,
+        best,
+        cheapest_failed = null,
+        all_feasible = if best != null { [best!] } else { [] },
+        ms = time::now_ms() - t0,
+    }
+}
+
+pub fn count_divergent_blocks(w: World, scope: ObsScope, obs: Observer, repr: Repr) -> int @scans {
+    let enc = repr.encode;
+    let acc_fn = obs.objective.acceptable_mask;
+    let allowed = observer_action_mask(obs);
+    let block_common: {str: int} = {:};
+    let bad: {str: bool} = {:};
+    for sid in scope.state_ids {
+        let s = w.states[sid].slots;
+        let code = enc(s);
+        let m = acc_fn(s) & allowed;
+        if block_common[code] == null { block_common[code] = m; }
+        else { block_common[code] = block_common[code]! & m; }
+        if block_common[code]! == 0 { bad[code] = true; }
+    }
+    bad.len()
+}
+
+// ---- Pareto tradeoffs (no weights) -----------------------------------------
+
+pub struct ParetoItem {
+    label: str,
+    vec: [int],
+}
+
+pub struct ParetoFront {
+    names: [str],
+    items: [ParetoItem],
+    distinct: int,
+    tried: int,
+}
+
+fn obs_dominates(a: [int], b: [int]) -> bool @scans {
+    let strict = false;
+    for i in 0..a.len() {
+        if a[i] > b[i] { return false; }
+        if a[i] < b[i] { strict = true; }
+    }
+    strict
+}
+
+pub fn compute_pareto(names: [str], all_items: [ParetoItem]) -> ParetoFront @scans {
+    let seen: {str: bool} = {:};
+    let kept: [ParetoItem] = [];
+    let distinct = 0;
+    for it in all_items {
+        let key = it.vec.map(|v| f"{v}").join(".");
+        if seen[key] != null { continue; }
+        seen[key] = true;
+        distinct += 1;
+        let beaten = false;
+        for f in kept { if obs_dominates(f.vec, it.vec) { beaten = true; break; } }
+        if beaten { continue; }
+        let next: [ParetoItem] = [];
+        for f in kept { if !obs_dominates(it.vec, f.vec) { next.push(f); } }
+        next.push(it);
+        kept = next;
+    }
+    ParetoFront { names, items = kept, distinct, tried = all_items.len() }
+}
+
+// ---- witness-guided CEGAR refinement + refine.lina bisimulation ------------
+
+pub struct RefineRound {
+    round: int,
+    repr_name: str,
+    blocks: int,
+    ok: bool,
+    divergence: Divergence?,
+    added_channel: str?,
+    why: str,
+}
+
+pub struct RefineTrace {
+    observer_name: str,
+    rounds: [RefineRound],
+    final_repr: Repr?,
+    converged: bool,
+    why_stopped: str,
+}
+
+/// Start from `initial_channels` (must be legal) and iteratively refine using
+/// the concrete divergent decision pair `(state_a, state_b)` by adding the
+/// cheapest remaining legal channel that distinguishes them.
+pub fn refine_by_divergence(w: World, scope: ObsScope, obs: Observer, initial_channels: [str]) -> RefineTrace @scans {
+    let cur = [c for c in initial_channels];
+    let rounds: [RefineRound] = [];
+    let rnum = 0;
+    while true {
+        rnum += 1;
+        let name = if cur.len() == 0 { "none" } else { cur.join("+") };
+        let repr = subset_repr(w, cur, name);
+        let chk = check_observer(w, scope, obs, repr);
+        if chk.ok {
+            rounds.push(RefineRound {
+                round = rnum, repr_name = name, blocks = chk.blocks, ok = true,
+                divergence = null, added_channel = null, why = "all access, decision, and hard constraints satisfied",
+            });
+            return RefineTrace { observer_name = obs.name, rounds, final_repr = repr, converged = true, why_stopped = "converged" };
+        }
+        if !chk.access.ok {
+            rounds.push(RefineRound {
+                round = rnum, repr_name = name, blocks = chk.blocks, ok = false,
+                divergence = chk.divergence, added_channel = null, why = chk.access.violations.join("; "),
+            });
+            return RefineTrace { observer_name = obs.name, rounds, final_repr = null, converged = false, why_stopped = "access violation" };
+        }
+        if chk.divergence == null {
+            rounds.push(RefineRound {
+                round = rnum, repr_name = name, blocks = chk.blocks, ok = false,
+                divergence = null, added_channel = null, why = chk.violations.map(|v| v.reason).join("; "),
+            });
+            return RefineTrace { observer_name = obs.name, rounds, final_repr = null, converged = false, why_stopped = "non-decision constraint violated" };
+        }
+        let d = chk.divergence!;
+        // Find cheapest remaining legal channel that distinguishes state_a and state_b.
+        let sa = w.states[d.state_a].slots;
+        let sb = w.states[d.state_b].slots;
+        let pick: str? = null;
+        let has_pick = false;
+        let pick_bits = 1000000;
+        for ch in obs.legal {
+            if cur.contains(ch) { continue; }
+            let idx = find_channel(w, ch);
+            if idx == null { continue; }
+            if sa[idx!] != sb[idx!] {
+                let b = bits_needed(w.channels[idx!].values);
+                if !has_pick || b < pick_bits { pick = ch; pick_bits = b; has_pick = true; }
+            }
+        }
+        if pick == null {
+            rounds.push(RefineRound {
+                round = rnum, repr_name = name, blocks = chk.blocks, ok = false,
+                divergence = d, added_channel = null, why = f"no remaining legal channel distinguishes state {d.state_a} and state {d.state_b}",
+            });
+            return RefineTrace { observer_name = obs.name, rounds, final_repr = null, converged = false, why_stopped = "infeasible within legal channels" };
+        }
+        rounds.push(RefineRound {
+            round = rnum, repr_name = name, blocks = chk.blocks, ok = false,
+            divergence = d, added_channel = pick, why = f"split ({d.state_a}, {d.state_b}) using legal channel '{pick!}' ({pick_bits} bits)",
+        });
+        cur.push(pick!);
+    }
+    RefineTrace { observer_name = obs.name, rounds, final_repr = null, converged = false, why_stopped = "stopped" }
+}
+
+/// Result of running Fable's `tools/memex-refine/refine.lina` partition
+/// refinement directly on an observer's initial representation.
+pub struct BisimResult {
+    initial_blocks: int,
+    final_blocks: int,
+    rounds: int,
+    stable: bool,
+    witness_a: int?,
+    witness_b: int?,
+    witness_apart: Apart?,
+    witness_replays: bool?,
+    refined: Refined,
+    graph: Graph,
+}
+
+pub fn refine_via_memex_refine(w: World, scope: ObsScope, repr: Repr, how: Moves, max_rounds: int) -> BisimResult @scans {
+    let g = scope_graph(w, scope, repr);
+    let r = refine(g, g.obs, how, max_rounds);
+    let init_blocks = block_ids_of(g.obs);
+    let init_seen: {int: bool} = {:};
+    for b in init_blocks { init_seen[b] = true; }
+    let wa: int? = null;
+    let wb: int? = null;
+    let apart: Apart? = null;
+    let replays: bool? = null;
+    if r.splits.len() > 0 {
+        let sp = r.splits[0];
+        wa = scope.state_ids[sp.a];
+        wb = scope.state_ids[sp.b];
+        if how == Moves::Labeled {
+            let found_apart = tell_apart(g, r, sp.a, sp.b);
+            apart = found_apart;
+            if found_apart != null { replays = apart_holds(g, sp.a, sp.b, found_apart!.moves); }
+        }
+    }
+    BisimResult {
+        initial_blocks = init_seen.len(),
+        final_blocks = r.count,
+        rounds = r.rounds,
+        stable = r.stable,
+        witness_a = wa,
+        witness_b = wb,
+        witness_apart = apart,
+        witness_replays = replays,
+        refined = r,
+        graph = g,
+    }
+}
+
+// ---- independent exhaustive checker ----------------------------------------
+
+/// Independently verify a policy over every state of `scope` and every pair
+/// of states for legal-channel non-interference, without reusing `check_observer`
+/// or `derive_policy`. Returns an empty list iff every check passes.
+pub fn verify_policy_exhaustive(w: World, scope: ObsScope, obs: Observer, repr: Repr, policy: Policy) -> [str] @scans {
+    let errs: [str] = [];
+    let enc = repr.encode;
+    let acc = obs.objective.acceptable_mask;
+    let allowed_mask = observer_action_mask(obs);
+    let legal_idxs: [int] = [];
+    for name in obs.legal {
+        let idx = find_channel(w, name);
+        if idx == null { errs.push(f"unknown legal channel '{name}'"); continue; }
+        match w.channels[idx!].kind {
+            ChannelKind::Legal => legal_idxs.push(idx!),
+            _ => errs.push(f"non-legal channel '{name}' listed as legal"),
+        }
+    }
+    for name in repr.inputs {
+        if !obs.legal.contains(name) { errs.push(f"declared input '{name}' not in observer legal list"); }
+    }
+    // Check every single state independently.
+    for sid in scope.state_ids {
+        let s = w.states[sid].slots;
+        let code = enc(s);
+        let chosen = policy.table[code];
+        if chosen == null {
+            errs.push(f"state {sid} block '{code}' missing from policy table");
+            continue;
+        }
+        let bit = 1 << chosen!;
+        if (allowed_mask & bit) == 0 {
+            errs.push(f"state {sid}: policy action {chosen!} not allowed for observer");
+        }
+        if ((acc(s) & allowed_mask) & bit) == 0 {
+            errs.push(f"state {sid}: policy action {chosen!} not acceptable for objective '{obs.objective.name}'");
+        }
+    }
+    // Brute-force pairwise non-interference check over scope.
+    for i in 0..scope.state_ids.len() {
+        let sa = scope.state_ids[i];
+        let a = w.states[sa].slots;
+        let ca = enc(a);
+        for j in (i + 1)..scope.state_ids.len() {
+            let sb = scope.state_ids[j];
+            let b = w.states[sb].slots;
+            if same_on_indices(a, b, legal_idxs) {
+                let cb = enc(b);
+                if ca != cb {
+                    errs.push(f"non-interference failed: states {sa} and {sb} agree on legal channels yet encode to '{ca}' vs '{cb}'");
+                    return errs;
+                }
+            }
+        }
+    }
+    errs
+}
+
+// ---- integration with tools/memex-refine/lens.lina (commit 84c2c6e6e) ------
+
+/// Build a `lens::Part` from one declared legal channel of `w`.
+/// Raises if the channel is unknown, `Hidden`, or `Oracle`.
+pub fn channel_part(w: World, name: str) -> Part! @scans {
+    let idx = find_channel(w, name);
+    if idx == null { raise t"unknown channel '{name}' in world '{w.name}'"; }
+    match w.channels[idx!].kind {
+        ChannelKind::Legal => Part { name, read = |s: [int]| f"{s[idx!]}" },
+        ChannelKind::Hidden => raise t"channel '{name}' is hidden and cannot become a legal Part",
+        ChannelKind::Oracle => raise t"channel '{name}' is oracle and cannot become a legal Part",
+    }
+}
+
+/// Build a `lens::Lens` strictly from declared legal channels of `w`.
+pub fn lens_of_channels(w: World, name: str, channels: [str]) -> Lens! @scans {
+    let parts: [Part] = [];
+    for ch in channels {
+        parts.push(channel_part(w, ch)?);
+    }
+    lens_of(name, parts)
+}
+
+/// Build a `lens::Part` pool for all channels matching `kind`.
+pub fn channel_pool(w: World, kind: ChannelKind) -> [Part] @scans {
+    let want = channel_kind_text(kind);
+    let out: [Part] = [];
+    for i in 0..w.channels.len() {
+        if channel_kind_text(w.channels[i].kind) == want {
+            let nm = w.channels[i].name;
+            out.push(Part { name = nm, read = |s: [int]| f"{s[i]}" });
+        }
+    }
+    out
+}
+
+/// Build a `lens::Part` pool containing every channel of `w` (used for
+/// offline closure experiments comparing legal-only vs world-channel growth).
+pub fn all_channel_parts(w: World) -> [Part] @scans {
+    let out: [Part] = [];
+    for i in 0..w.channels.len() {
+        let nm = w.channels[i].name;
+        out.push(Part { name = nm, read = |s: [int]| f"{s[i]}" });
+    }
+    out
+}
+
+/// Lift any `lens::Lens` into a first-class inspectable `Repr`.
+/// Each part whose name matches a channel of `w` contributes `bits_needed(values)`.
+pub fn repr_from_lens(w: World, l: Lens, custom_cost: int) -> Repr @scans {
+    let bits = 0;
+    for p in l.parts {
+        let idx = find_channel(w, p.name);
+        if idx != null { bits += bits_needed(w.channels[idx!].values); }
+        else { bits += 1; }
+    }
+    let names = part_names(l);
+    Repr {
+        name = l.name,
+        inputs = names,
+        describe = f"lens({names.join(", ")})",
+        encode = |s: [int]| lens_key(l, s),
+        bits_cost = bits,
+        read_cost = l.parts.len(),
+        custom_cost,
+    }
+}
+
+/// Wrap any `Repr` as a `lens::Lens` with one named `Part` so `lens::check_closed`,
+/// `lens::grow`, `lens::ways`, and `lens::ways_on_blocks` operate directly on it.
+pub fn lens_from_repr(r: Repr) -> Lens {
+    lens_of(r.name, [Part { name = r.name, read = r.encode }])
+}
+
+/// Convert a `World` into a `refine::Model` (all channels as sites, all actions
+/// as free moves, `values = max(channel.values)`). Validates with `model_trouble`.
+pub fn world_as_model(w: World, obs_fn: ([int]) -> str) -> Model! @scans {
+    let max_v = 2;
+    for c in w.channels { if c.values > max_v { max_v = c.values; } }
+    let m = Model {
+        name = w.name,
+        sites = w.channels.len(),
+        layers = 1,
+        globals = 0,
+        values = max_v,
+        kinds = 0,
+        free = w.actions.len(),
+        start = [v for v in w.states[w.start_id].slots],
+        enabled = w.enabled,
+        step = w.step,
+        observe = obs_fn,
+    };
+    let tr = model_trouble(m);
+    if tr.len() > 0 { raise t"world '{w.name}' cannot convert to refine::Model: {tr.join("; ")}"; }
+    m
+}
+
+/// Direct comparison of **decision sufficiency** (Observer check on a scope)
+/// against **transition closure** (`lens::check_closed` on `refine::Explored`).
+pub struct DecisionVsClosure {
+    observer_name: str,
+    lens_name: str,
+    parts: [str],
+    decision_ok: bool,
+    access_ok: bool,
+    decision_divergence: Divergence?,
+    closure: Closure,
+    grown_legal_closed: bool,
+    grown_legal_added: [str],
+    grown_world_closed: bool,
+    grown_world_added: [str],
+    ways_steps: int,
+    ways_total_states: int,
+    ways_total_blocks: int,
+    ways_agree: bool,
+}
+
+fn sum_counts(m: {str: int}) -> int {
+    let s = 0;
+    for k in m.keys() { s += m[k]!; }
+    s
+}
+
+fn same_count_maps(a: {str: int}, b: {str: int}) -> bool {
+    if a.len() != b.len() { return false; }
+    for k in a.keys() {
+        let bv = b[k];
+        if bv == null || bv! != a[k]! { return false; }
+    }
+    true
+}
+
+/// Compare whether `l` is decision-sufficient for `obs` vs transition-closed
+/// under `how` using Fable's `lens::check_closed`, `lens::grow`, `lens::ways`,
+/// and `lens::ways_on_blocks`.
+pub fn compare_decision_vs_closure(
+    w: World,
+    m: Model,
+    e: Explored,
+    g: Graph,
+    obs: Observer,
+    l: Lens,
+    how: Moves,
+    ways_steps: int
+) -> DecisionVsClosure! @scans {
+    let sc = ObsScope {
+        kind = ObsScopeKind::Reachable,
+        name = "explored-reachable",
+        state_ids = [find_state_id(w, s)! for s in e.states if find_state_id(w, s) != null],
+        describe = f"{e.states.len()} states explored from start via refine::explore",
+        truncated = !e.whole,
+    };
+    let repr = repr_from_lens(w, l, 0);
+    let chk = check_observer(w, sc, obs, repr);
+    let clos = check_closed(m, e, g, l, how)?;
+    let legal_pool = channel_pool(w, ChannelKind::Legal);
+    let grown_legal = grow(m, e, g, l, legal_pool, how)?;
+    let world_pool = all_channel_parts(w);
+    let grown_world = grow(m, e, g, l, world_pool, how)?;
+    let keys = [lens_key(l, e.states[i]) for i in 0..g.n];
+    let exact_ways = ways(g, keys, 0, ways_steps);
+    let block_ways = ways_on_blocks(g, keys, 0, ways_steps);
+    DecisionVsClosure {
+        observer_name = obs.name,
+        lens_name = l.name,
+        parts = part_names(l),
+        decision_ok = chk.divergence == null,
+        access_ok = chk.access.ok,
+        decision_divergence = chk.divergence,
+        closure = clos,
+        grown_legal_closed = grown_legal.last.closed,
+        grown_legal_added = grown_legal.added.map(|a| a.part),
+        grown_world_closed = grown_world.last.closed,
+        grown_world_added = grown_world.added.map(|a| a.part),
+        ways_steps,
+        ways_total_states = sum_counts(exact_ways),
+        ways_total_blocks = sum_counts(block_ways),
+        ways_agree = same_count_maps(exact_ways, block_ways),
+    }
+}

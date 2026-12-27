@@ -1,0 +1,1580 @@
+/// tools/memex-bloom/core.lina: the engine of the Bloom design checker.
+///
+/// A Bloom design is a `bloom` card in a `.memex` page. It names spec rules
+/// (`requirement <id> { ... }`) and declares shapes the code must have.
+/// An intent is written in paired double apostrophes `''text''`. The spec
+/// chapters stay the authority for each rule's text: the design never copies
+/// it, and the rule parser is the one `tools/memex spec trace` uses
+/// (`../memex-spec/trace.lina`).
+///
+/// This file holds the parts that do not depend on a declaration kind:
+/// the design parser, repository reads, code regions, digests, the
+/// evidence table and the status of each obligation. The flora files
+/// (`flora-*.lina`) turn declarations into obligations.
+///
+/// The checker runs no command that a design names. Each machine check
+/// is Lina code in a flora file. It reads repository text for the design
+/// pages, the markers, the catalog and the digests. For what a Lina file
+/// declares and calls it asks the Lina compiler (`lina-facts.lina`).
+
+use std::crypto;
+use std::fs;
+use "../memex-spec/trace";
+
+// ------------------------------------------------------------------ Repository
+
+/// The command as people type it, and its alias. Text the checker prints
+/// names `CLI`. The flora guides still spell `CLI_ALIAS`: their files are
+/// the handler digest of each review they made (see `guide_text` in
+/// `kit.lina`).
+// r[impl tools.bloom.names]
+const CLI = "tools/memex spec design";
+const CLI_ALIAS = "tools/memex spec bloom";
+
+/// Repository text, read from `root` unless `overlay` holds the path.
+/// Negative controls and fixtures change text in the overlay only.
+struct Repo {
+    root: str,
+    overlay: {str},
+    /// Per-run caches of split lines and markers; a changed overlay gets new ones.
+    lines: {[str]},
+    marks: {[MarkerRef]},
+    items: {SourceItem},
+    misses: {bool},
+    /// What the Lina compiler said about a file, by tree and file
+    /// (`lina-facts.lina`). The key of a tree with an overlay holds the
+    /// digest of each text that the compiler read, so `repo_with` keeps
+    /// this cache: equal text gives the same answer.
+    facts: {Facts},
+    /// The key of each file in `facts` for this overlay.
+    fact_keys: {str},
+    /// Cached disk candidate scans for reverse marker discovery, keyed by rule id.
+    grep_hits: {[str]} = dict::new(),
+    grep_errs: {str} = dict::new(),
+}
+
+fn repo_at(root: str) -> Repo {
+    Repo { root, overlay = dict::new(), lines = dict::new(), marks = dict::new(), items = dict::new(), misses = dict::new(), facts = dict::new(), fact_keys = dict::new(), grep_hits = dict::new(), grep_errs = dict::new() }
+}
+
+// ------------------------------------------------------------------ Compiler facts
+
+/// One row of the `machines` table of `lina meta tables`. The bounds are
+/// the ones in effect: Lina gives its defaults for a machine that writes
+/// none.
+struct MachineFact {
+    id: str,
+    file: str,
+    name: str,
+    line: int,
+    col: int,
+    max_states: int,
+    max_depth: int,
+}
+
+/// One row of the `machine_members` table: an `init`, a `step`, an
+/// `invariant` or an `eventually` of a machine.
+struct MemberFact {
+    machine: str,
+    id: str,
+    kind: str,
+    name: str,
+    line: int,
+    col: int,
+    reads_state: bool,
+    constant_true: bool,
+}
+
+/// One row of the `calls` table. `callee_id` names a definition only when
+/// `resolved` is true.
+struct CallFact {
+    caller: str,
+    callee: str,
+    callee_id: str,
+    resolved: bool,
+    line: int,
+}
+
+/// One row of the `attrs` table for a rule marker: `r[verify ...]` or
+/// `r[test ...]` in a comment. `def` is the id of the definition that the
+/// compiler attaches the marker to, and `kind` says what that definition
+/// is: `machine`, `fn`, `struct`, `enum` or another word of the compiler.
+/// A function, a type and a machine of one file can have one name, and
+/// then they have one id. So `def` alone names no definition, and a reader
+/// compares `def` and `kind`. `verb` is `r.verify` or `r.test`, `args` is
+/// the text after the verb and `line` is the line of the comment.
+struct LinkFact {
+    def: str,
+    kind: str,
+    verb: str,
+    args: str,
+    line: int,
+}
+
+/// One row of the `fns` table of `lina meta tables` (excluding `check` rows).
+struct FnFact {
+    id: str,
+    file: str,
+    name: str,
+    owner: str,
+    kind: str,
+    sig: str,
+    params: str,
+    ret: str,
+    line: int,
+    col: int,
+    sig_hash: str,
+    body_hash: str,
+}
+
+/// One row of the `structs` table of `lina meta tables` (`struct` or `enum`).
+struct TypeFact {
+    id: str,
+    file: str,
+    name: str,
+    kind: str,
+    line: int,
+    col: int,
+}
+
+/// One row of the `fields` table of `lina meta tables`.
+struct FieldFact {
+    owner: str,
+    name: str,
+    ty: str,
+    kind: str,
+    index: int,
+}
+
+/// The rows of one solved file. `fns` holds the ids of its functions,
+/// `fn_defs`/`type_defs`/`field_defs` hold compiler declaration metadata,
+/// `links` holds `r.verify`/`r.test` markers and `impl_links` holds
+/// `r.impl` markers with the definition each one is on.
+struct FileFacts {
+    file: str,
+    imports: [str],
+    fns: [str],
+    fn_defs: [FnFact] = [],
+    type_defs: [TypeFact] = [],
+    field_defs: [FieldFact] = [],
+    has_types: bool = false,
+    machines: [MachineFact],
+    members: [MemberFact],
+    calls: [CallFact],
+    links: [LinkFact],
+    impl_links: [LinkFact] = [],
+}
+
+/// What the compiler said about a file: its rows, or why Design has none.
+/// A check that gets `Refused` fails with the reason. No check reads the
+/// text of the file in its place.
+enum Facts {
+    Known { rows: FileFacts },
+    Refused { why: str },
+}
+
+/// A design names files as repository-relative paths. Reject absolute
+/// paths, parent steps and backslashes so a design reads only the tree.
+// r[impl tools.bloom.no-commands+2]
+fn safe_rel(rel: str) -> bool {
+    rel != ""
+        && !rel.starts_with("/")
+        && !rel.contains("\\")
+        && !rel.contains("\u{0}")
+        && !rel.split("/").any(|p: str| p == ".." || p == "")
+}
+
+/// True for a name that a design can give as a test target of the verify
+/// graph. The name is a letter or a digit, then letters, digits and the
+/// four characters `:`, `.`, `_` and `-`, with no `..`. The graph tool
+/// makes a row `web-test:STEM` for each test file of the web host, and a
+/// stem can hold a capital letter (`web-test:inkPressure.gen`), so both
+/// cases count.
+///
+/// The name is one word of an argument list of `tools/memex`, and no shell
+/// reads it. Its first character is no `-`, so it is no option. It holds
+/// no blank, no quote, no `/` and no `$`. A name is never folded to one
+/// case: `admit` takes a target only when the graph lists a row with that
+/// exact name. Each reader of a `test` line asks this one function.
+// r[impl tools.bloom.scheduled+5]
+fn target_name_ok(s: str) -> bool {
+    re"^[A-Za-z0-9][A-Za-z0-9:._-]*$".is_match(s) && !s.contains("..")
+}
+
+// r[impl tools.bloom.no-commands+2]
+fn repo_read(repo: Repo, rel: str) -> str! {
+    if !safe_rel(rel) {
+        raise f"bloom: not a repository-relative path: {rel}";
+    }
+    if rel in repo.overlay {
+        return repo.overlay[rel]!;
+    }
+    fs::read(repo.root + "/" + rel)?
+}
+
+/// The lines of `rel`, or none when it cannot be read.
+fn repo_lines(repo: Repo, rel: str) -> [str] {
+    match repo.lines.get(rel) {
+        null => {
+            let ls = (repo_read(repo, rel) absolve |_| "").split("\n");
+            repo.lines[rel] = ls;
+            ls
+        },
+        hit => hit!,
+    }
+}
+
+fn repo_has(repo: Repo, rel: str) -> bool {
+    safe_rel(rel) && ((rel in repo.overlay) || fs::is_file(repo.root + "/" + rel))
+}
+
+/// A copy of `repo` whose overlay also holds `text` at `rel`.
+fn repo_with(repo: Repo, rel: str, text: str) -> Repo {
+    let o: {str} = dict::new();
+    for k in repo.overlay.keys() {
+        o[k] = repo.overlay[k]!;
+    }
+    o[rel] = text;
+    Repo { root = repo.root, overlay = o, lines = dict::new(), marks = dict::new(), items = dict::new(), misses = dict::new(), facts = repo.facts, fact_keys = dict::new(), grep_hits = repo.grep_hits, grep_errs = repo.grep_errs }
+}
+
+// ------------------------------------------------------------------ Design syntax
+
+struct Diag {
+    file: str,
+    line: int,
+    msg: str,
+}
+
+/// One line of a design, or one block: `head {` ... `}`. An intent is a
+/// node whose head is `''text''`, produced from paired `''...''` intents
+/// (inline or multiline).
+struct Node {
+    head: str,
+    line: int,
+    children: [Node],
+}
+
+struct Req {
+    id: str,
+    line: int,
+    body: [Node],
+    /// The Lina file of `requirement RULE from "file.lina"`; `inline.lina` reads it.
+    from: str?,
+}
+
+struct Design {
+    file: str,
+    reqs: [Req],
+    diags: [Diag],
+}
+
+struct DLine {
+    text: str,
+    line: int,
+}
+
+/// The text of an intent node, or null for any other node.
+fn intent_of(head: str) -> str? {
+    let t = head.trim();
+    if t.len() >= 4 && t.starts_with("''") && t.ends_with("''") {
+        return t.slice(2, t.len() - 2).trim();
+    }
+    null
+}
+
+/// Detect retired legacy `>` intent syntax (standalone `> ...` or struct field
+/// `name: > ...`) and return a precise migration diagnostic pointing authors
+/// to paired `''...''` syntax. Normal comparison operators (`a > b`, `x >= 0`),
+/// arrows (`->`, `-->`, `=>`), generic angle brackets, quoted strings, and
+/// paired prose do not match.
+// r[impl tools.bloom.grammar+4]
+fn legacy_quote_diag(line: str, file: str, lineno: int) -> Diag? {
+    let t = line.trim();
+    if t.starts_with(">") {
+        return Diag {
+            file,
+            line = lineno,
+            msg = "legacy `>` intent syntax is retired; write paired `''...''` instead",
+        };
+    }
+    let caps = re"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*>.*$".captures(t);
+    if caps.len() >= 2 {
+        return Diag {
+            file,
+            line = lineno,
+            msg = f"legacy field `>` intent syntax (`{caps[1]}: > ...`) is retired; write `{caps[1]}: ''...''` instead",
+        };
+    }
+    null
+}
+
+/// Character index of the first `''` outside double-quoted strings in `s`
+/// at or after `from`, or null.
+fn find_double_quote_outside_str(s: str, from: int) -> int? {
+    let cs = s.chars();
+    let quoted = false;
+    let prev = "";
+    let i = from;
+    while i < cs.len() {
+        let ch = cs[i];
+        if ch == "\"" && prev != "\\" {
+            quoted = !quoted;
+        } else if !quoted && ch == "'" && i + 1 < cs.len() && cs[i + 1] == "'" {
+            return i;
+        }
+        prev = if prev == "\\" && ch == "\\" { "" } else { ch };
+        i += 1;
+    }
+    null
+}
+
+/// Extract all paired `''...''` intent texts outside double-quoted strings
+/// from a normalized declaration header or field type, in one linear pass.
+fn extract_inline_intents(s: str) -> [str] {
+    let out: [str] = [];
+    let cs = s.chars();
+    let quoted = false;
+    let prev = "";
+    let i = 0;
+    while i < cs.len() {
+        let ch = cs[i];
+        if ch == "\"" && prev != "\\" {
+            quoted = !quoted;
+            prev = ch;
+            i += 1;
+            continue;
+        }
+        if !quoted && ch == "'" && i + 1 < cs.len() && cs[i + 1] == "'" {
+            let start = i + 2;
+            let j = start;
+            while j + 1 < cs.len() && !(cs[j] == "'" && cs[j + 1] == "'") {
+                j += 1;
+            }
+            if j + 1 < cs.len() {
+                let t = cs.slice(start, j).join("").trim();
+                if t != "" { out.push(t); }
+                i = j + 2;
+                prev = "";
+                continue;
+            }
+            break;
+        }
+        prev = if prev == "\\" && ch == "\\" { "" } else { ch };
+        i += 1;
+    }
+    out
+}
+
+/// Brace delta on one line while ignoring braces inside double-quoted
+/// strings and inside single-line or multiline `''...''` intents.
+fn brace_delta_outside_intents(line: str, in_paired: bool) -> (int, bool) {
+    let cs = line.chars();
+    let d = 0;
+    let quoted = false;
+    let paired = in_paired;
+    let prev = "";
+    let i = 0;
+    while i < cs.len() {
+        let ch = cs[i];
+        if paired {
+            if ch == "'" && i + 1 < cs.len() && cs[i + 1] == "'" {
+                paired = false;
+                i += 2;
+                prev = "";
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == "\"" && prev != "\\" {
+            quoted = !quoted;
+        } else if !quoted && ch == "'" && i + 1 < cs.len() && cs[i + 1] == "'" {
+            paired = true;
+            i += 2;
+            prev = "";
+            continue;
+        } else if !quoted && ch == "{" {
+            d += 1;
+        } else if !quoted && ch == "}" {
+            d -= 1;
+        }
+        prev = if prev == "\\" && ch == "\\" { "" } else { ch };
+        i += 1;
+    }
+    (d, paired)
+}
+
+/// Read a paired `''...''` intent whose text after the opening `''` starts
+/// with `after_open` on `lines[at]`. Returns `(normalized_text?, next_line_idx,
+/// raw_trailing_after_close, diags)` (raw trailing preserves leading space so
+/// inline tokens like `''ret'' in "file.lina"` do not glue together).
+// r[impl tools.bloom.grammar+4]
+fn parse_paired_from(lines: [DLine], at: int, after_open: str, file: str) -> (str?, int, str, [Diag]) @scans {
+    let diags: [Diag] = [];
+    let open_line = lines[at].line;
+    if after_open.starts_with("'") && !after_open.starts_with("''") {
+        diags.push(Diag { file, line = open_line, msg = "unexpected extra `'` after opening `''`; avoid leading `'''`" });
+    }
+    match after_open.split_once("''") {
+        null => {},
+        pair => {
+            let (inside, trail) = pair!;
+            let t = inside.trim();
+            if trail.starts_with("'") {
+                diags.push(Diag { file, line = open_line, msg = "unexpected extra `'` after closing `''`; avoid trailing `'''`" });
+            }
+            if t == "" {
+                diags.push(Diag { file, line = open_line, msg = "the intent inside `''...''` is empty" });
+                return (null, at + 1, trail, diags);
+            }
+            return (t, at + 1, trail, diags);
+        },
+    }
+    let parts: [str] = [];
+    if after_open.trim() != "" { parts.push(after_open.trim()); }
+    let j = at + 1;
+    while j < lines.len() {
+        match lines[j].text.split_once("''") {
+            null => {
+                if lines[j].text.trim() != "" { parts.push(lines[j].text.trim()); }
+                j += 1;
+            },
+            pair => {
+                let (before_close, trail) = pair!;
+                if before_close.trim() != "" { parts.push(before_close.trim()); }
+                if trail.starts_with("'") {
+                    diags.push(Diag { file, line = lines[j].line, msg = "unexpected extra `'` after closing `''`; avoid trailing `'''`" });
+                }
+                let text = parts.join(" ");
+                if text == "" {
+                    diags.push(Diag { file, line = open_line, msg = "the intent inside `''...''` is empty" });
+                    return (null, j + 1, trail, diags);
+                }
+                return (text, j + 1, trail, diags);
+            },
+        }
+    }
+    diags.push(Diag { file, line = open_line, msg = f"unclosed intent starting with `''` on line {open_line}; close it with `''`" });
+    (null, j, "", diags)
+}
+
+/// Words that would make a design run something. Bloom has no such
+/// declaration: a design states what must be true, and flora check it.
+const COMMAND_WORDS: [str] = ["run", "sh", "shell", "exec", "cmd", "command", "script", "spawn", "eval"];
+
+// r[impl tools.bloom.no-commands+2]
+fn command_diag(head: str) -> str? {
+    let t = head.trim();
+    if intent_of(t) != null {
+        return null;
+    }
+    let first = (t.split(" ")[0]).trim();
+    if COMMAND_WORDS.contains(first) {
+        return f"`{first}` names a command; a Bloom design runs nothing, flora check it in Lina";
+    }
+    if t.contains("$(") || t.contains("`") {
+        return "shell syntax in a declaration; a Bloom design runs nothing";
+    }
+    null
+}
+
+/// Parse the lines of one block into nodes, from `at` to the closing `}`
+/// (or the end). Paired `''...''` is the sole intent syntax (standalone,
+/// multiline, field type holes, field notes, `{ ''...'' }` inline body holes
+/// and `fn` signature holes); legacy `>` standalone and field forms emit a
+/// precise migration diagnostic with no continuation merging.
+fn parse_block(lines: [DLine], at: int, file: str, nested: bool) -> ([Node], int, [Diag]) @scans {
+    let out: [Node] = [];
+    let diags: [Diag] = [];
+    let i = at;
+    while i < lines.len() {
+        let l = lines[i];
+        let t = l.text.trim();
+        if t == "" || t.starts_with("//") {
+            i += 1;
+            continue;
+        }
+        if t == "}" {
+            if nested {
+                return (out, i + 1, diags);
+            }
+            diags.push(Diag { file, line = l.line, msg = "`}` with no open block" });
+            i += 1;
+            continue;
+        }
+        let lq = legacy_quote_diag(t, file, l.line);
+        if lq != null {
+            diags.push(lq!);
+            i += 1;
+            continue;
+        }
+        let open_at = if t.starts_with("const ") { null } else { find_double_quote_outside_str(t, 0) };
+        if open_at != null {
+            let cs0 = t.chars();
+            let before = cs0.slice(0, open_at!).join("").trim();
+            let after0 = cs0.slice(open_at! + 2, cs0.len()).join("");
+
+            // 1. Standalone paired intent: `''text''` (single-line or multiline).
+            if before == "" {
+                let (txt, next, raw_trail, pd) = parse_paired_from(lines, i, after0, file);
+                for d in pd { diags.push(d); }
+                let trail = raw_trail.trim();
+                if txt != null {
+                    out.push(Node { head = "''" + txt! + "''", line = l.line, children = [] });
+                }
+                if trail == "}" && nested {
+                    return (out, next, diags);
+                }
+                if trail != "" {
+                    diags.push(Diag { file, line = lines[next - 1].line, msg = f"unexpected text after closing `''`: `{trail}` (put each intent on its own line)" });
+                }
+                i = next;
+                continue;
+            }
+
+            // 2. Struct field type hole (`name: ''text''`) or typed field with inline intent (`name: Type ''text''`).
+            let ftype_hole = re"^([A-Za-z_][A-Za-z0-9_]*)\s*:$".captures(before);
+            if ftype_hole.len() >= 2 {
+                let (txt, next, raw_trail, pd) = parse_paired_from(lines, i, after0, file);
+                for d in pd { diags.push(d); }
+                let tr = raw_trail.trim().trim_end_matches(",").trim();
+                if txt != null {
+                    out.push(Node { head = ftype_hole[1] + ": ''" + txt! + "''", line = l.line, children = [] });
+                }
+                if tr == "}" && nested {
+                    return (out, next, diags);
+                }
+                if tr != "" {
+                    diags.push(Diag { file, line = lines[next - 1].line, msg = f"unexpected text after closing `''`: `{tr}`" });
+                }
+                i = next;
+                continue;
+            }
+            let fnote_hole = re"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\S.*)$".captures(before);
+            if fnote_hole.len() >= 3 && !fnote_hole[2].starts_with(":") && !before.ends_with("{") && !["fn", "struct", "enum", "const", "impl", "requirement", "verify", "machine", "evidence", "test", "outcome"].contains(first_word(before)) {
+                let (txt, next, raw_trail, pd) = parse_paired_from(lines, i, after0, file);
+                for d in pd { diags.push(d); }
+                let tr = raw_trail.trim().trim_end_matches(",").trim();
+                if txt != null {
+                    out.push(Node { head = before.trim_end_matches(",").trim() + " ''" + txt! + "''", line = l.line, children = [] });
+                }
+                if tr == "}" && nested {
+                    return (out, next, diags);
+                }
+                if tr != "" {
+                    diags.push(Diag { file, line = lines[next - 1].line, msg = f"unexpected text after closing `''`: `{tr}`" });
+                }
+                i = next;
+                continue;
+            }
+
+            // 3. Inline block body hole: `head { ''text'' }` (single-line or multiline)
+            //    or `head { ''text''\n  more...\n}`.
+            if before.ends_with("{") {
+                let head = before.slice(0, before.len() - 1).trim();
+                if head == "" {
+                    diags.push(Diag { file, line = l.line, msg = "expected a declaration before `{`" });
+                    i += 1;
+                    continue;
+                }
+                let (txt, next, raw_trail, pd) = parse_paired_from(lines, i, after0, file);
+                for d in pd { diags.push(d); }
+                let trail = raw_trail.trim();
+                let kids: [Node] = [];
+                if txt != null {
+                    kids.push(Node { head = "''" + txt! + "''", line = l.line, children = [] });
+                }
+                if trail == "}" {
+                    out.push(Node { head, line = l.line, children = kids });
+                    i = next;
+                    continue;
+                }
+                if trail == "" {
+                    let (more, after_blk, kd) = parse_block(lines, next, file, true);
+                    for d in kd { diags.push(d); }
+                    for m in more { kids.push(m); }
+                    out.push(Node { head, line = l.line, children = kids });
+                    i = after_blk;
+                    continue;
+                }
+                diags.push(Diag { file, line = lines[next - 1].line, msg = f"expected `}}` or newline after inline intent in block, found `{trail}`" });
+                out.push(Node { head, line = l.line, children = kids });
+                i = next;
+                continue;
+            }
+
+            // 4. Inline signature hole(s) inside a `fn` declaration header (e.g.
+            //    `fn pack(u: ''raw bytes'') -> ''packed''`), possibly followed by `{ ... }`
+            //    or `{ ''body'' }`.
+            if first_word(before) == "fn" {
+                let cur_line = i;
+                let cur_text = t;
+                let acc = "";
+                let body_after: str? = null;
+                let bad_pos = false;
+                while true {
+                    let op = find_double_quote_outside_str(cur_text, 0);
+                    if op == null {
+                        acc = acc + cur_text;
+                        break;
+                    }
+                    let csc = cur_text.chars();
+                    let pre = csc.slice(0, op!).join("");
+                    let aft = csc.slice(op! + 2, csc.len()).join("");
+                    let so_far = (acc + pre).trim();
+                    if so_far.ends_with("{") {
+                        acc = so_far.slice(0, so_far.len() - 1).trim();
+                        body_after = aft;
+                        break;
+                    }
+                    if re"\bin\s+\"[^\"]*\"\s*$".is_match(so_far) {
+                        diags.push(Diag { file, line = lines[cur_line].line, msg = "place a fn body intent inside `{ ... }`, not after `in \"...\"`" });
+                        bad_pos = true;
+                    }
+                    let (txt, nxt, tr, pd) = parse_paired_from(lines, cur_line, aft, file);
+                    for d in pd { diags.push(d); }
+                    acc = acc + pre + "''" + (txt ?? "") + "''";
+                    cur_line = nxt - 1;
+                    cur_text = tr;
+                    if cur_text.trim() == "" { break; }
+                }
+                let head = acc.trim();
+                if body_after != null {
+                    let (btxt, bnext, raw_btrail, bpd) = parse_paired_from(lines, cur_line, body_after!, file);
+                    for d in bpd { diags.push(d); }
+                    let btrail = raw_btrail.trim();
+                    let kids: [Node] = [];
+                    if btxt != null {
+                        kids.push(Node { head = "''" + btxt! + "''", line = lines[cur_line].line, children = [] });
+                    }
+                    if btrail == "}" {
+                        if !bad_pos { out.push(Node { head, line = l.line, children = kids }); }
+                        i = bnext;
+                        continue;
+                    }
+                    if btrail == "" {
+                        let (more, after_blk, kd) = parse_block(lines, bnext, file, true);
+                        for d in kd { diags.push(d); }
+                        for m in more { kids.push(m); }
+                        if !bad_pos { out.push(Node { head, line = l.line, children = kids }); }
+                        i = after_blk;
+                        continue;
+                    }
+                    diags.push(Diag { file, line = lines[bnext - 1].line, msg = f"expected `}}` or newline after inline intent in block, found `{btrail}`" });
+                    i = bnext;
+                    continue;
+                }
+                if head.ends_with("{") && !head.ends_with("\"}") {
+                    let h = head.slice(0, head.len() - 1).trim();
+                    let (kids, next, kd) = parse_block(lines, cur_line + 1, file, true);
+                    for d in kd { diags.push(d); }
+                    if !bad_pos { out.push(Node { head = h, line = l.line, children = kids }); }
+                    i = next;
+                    continue;
+                }
+                if !bad_pos { out.push(Node { head, line = l.line, children = [] }); }
+                i = cur_line + 1;
+                continue;
+            }
+
+            // 5. Any other misplaced `''...''` on a non-intent line: report cleanly and
+            //    keep reading an open block so diagnostics do not cascade.
+            diags.push(Diag { file, line = l.line, msg = "misplaced `''...''` intent: write it on its own line, in a struct field, in a `{ ''...'' }` body, or inside a `fn` signature" });
+            let (_txt, next, raw_trail, pd) = parse_paired_from(lines, i, after0, file);
+            for d in pd { diags.push(d); }
+            let trail = raw_trail.trim();
+            if trail.ends_with("{") && !trail.ends_with("\"}") {
+                let (_kids, after_blk, kd) = parse_block(lines, next, file, true);
+                for d in kd { diags.push(d); }
+                i = after_blk;
+            } else {
+                i = next;
+            }
+            continue;
+        }
+        if t.ends_with("{") && !t.ends_with("\"}") {
+            let head = t.slice(0, t.len() - 1).trim();
+            let (kids, next, kd) = parse_block(lines, i + 1, file, true);
+            for d in kd { diags.push(d); }
+            out.push(Node { head, line = l.line, children = kids });
+            i = next;
+            continue;
+        }
+        out.push(Node { head = t, line = l.line, children = [] });
+        i += 1;
+    }
+    if nested && at > 0 {
+        diags.push(Diag { file, line = lines[at - 1].line, msg = "block is not closed with `}`" });
+    }
+    (out, i, diags)
+}
+
+/// The bloom cards of a `.memex` page: its `bloom` fences. Line numbers are
+/// those of the page. A fence that almost opens a card is an error, and so is
+/// a `text` or plain fence whose first word is `bloom`, so the rules in it are
+/// never skipped in silence.
+// r[impl tools.bloom.grammar+4]
+fn bloom_cards(file: str, src: str) -> ([[DLine]], [Diag]) {
+    let cards: [[DLine]] = [];
+    let diags: [Diag] = [];
+    let lines = src.split("\n");
+    let i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t == "```bloom" {
+            let card: [DLine] = [];
+            let j = i + 1;
+            while j < lines.len() && lines[j].trim() != "```" {
+                card.push(DLine { text = lines[j], line = j + 1 });
+                j += 1;
+            }
+            if j >= lines.len() {
+                diags.push(Diag { file, line = i + 1, msg = "the ```bloom card is not closed with ```" });
+            }
+            cards.push(card);
+            i = j + 1;
+            continue;
+        }
+        if re"^`{3,}\s*(text)?$".is_match(t.to_lower()) {
+            let j = i + 1;
+            while j < lines.len() && lines[j].trim() == "" { j += 1; }
+            if j < lines.len() && lines[j].trim().to_lower() == "bloom" {
+                diags.push(Diag { file, line = i + 1, msg = "a text fence does not hold a design; write ```bloom alone on the line and drop the `bloom` line" });
+            }
+        }
+        if re"^`{3,}\s*(text\s+)?bloom([\s{].*)?$".is_match(t.to_lower()) {
+            diags.push(Diag { file, line = i + 1, msg = f"`{t}` does not open a bloom card; write ```bloom alone on the line" });
+        }
+        i += 1;
+    }
+    (cards, diags)
+}
+
+// r[impl tools.bloom.grammar+4]
+fn parse_design(file: str, src: str) -> Design {
+    let reqs: [Req] = [];
+    let (cards, diags) = bloom_cards(file, src);
+    if cards.len() == 0 {
+        diags.push(Diag { file, line = 1, msg = "no bloom card: write a ```bloom fence" });
+    }
+    for card in cards {
+        let (nodes, _next, pd) = parse_block(card, 0, file, false);
+        for d in pd { diags.push(d); }
+        for n in nodes {
+            let words = n.head.split(" ").filter(|w: str| w != "");
+            let linked = re"^requirement\s+(\S+)\s+from\s+\"([^\"]+)\"$".captures(n.head);
+            if linked.len() >= 3 && is_valid_rule_id(linked[1]) && safe_rel(linked[2]) && linked[2].ends_with(".lina") {
+                reqs.push(Req { id = linked[1], line = n.line, body = n.children, from = linked[2] });
+            } else if words.len() == 2 && words[0] == "requirement" && is_valid_rule_id(words[1]) {
+                reqs.push(Req { id = words[1], line = n.line, body = n.children, from = null });
+            } else {
+                let old = if words.len() > 0 && words[0] == "req" { "`req` is not a word of a design; write `requirement`" } else { null };
+                diags.push(Diag { file, line = n.line, msg = old ?? command_diag(n.head) ?? f"a design holds `requirement <rule.id> \{ ... \}` blocks and `requirement <rule.id> from \"file.lina\"` lines, not `{n.head}`" });
+            }
+        }
+    }
+    Design { file, reqs, diags }
+}
+
+// ------------------------------------------------------------------ Spec rules (the authority)
+
+struct SpecRule {
+    id: str,
+    rev: int,
+    level: str,
+    title: str,
+    file: str,
+    line: int,
+    body: str,
+}
+
+fn chapter_files(repo: Repo) -> [str] {
+    let names: [str] = [];
+    let dir = repo.root + "/spec/chapters";
+    for entry in (fs::list_dir(dir) absolve |_| []) {
+        let name = trace_basename(entry);
+        if name.ends_with(".memex") {
+            names.push("spec/chapters/" + name);
+        }
+    }
+    for k in repo.overlay.keys() {
+        if k.starts_with("spec/chapters/") && k.ends_with(".memex") && !names.contains(k) {
+            names.push(k);
+        }
+    }
+    names.sorted()
+}
+
+/// The rules `ids` as the spec chapters state them, read with the rule
+/// parser of `tools/memex spec trace`.
+fn load_rules(repo: Repo, ids: [str]) -> {SpecRule} @scans {
+    let out: {SpecRule} = dict::new();
+    for rel in chapter_files(repo) {
+        let src = repo_read(repo, rel) absolve |_| "";
+        if !ids.any(|id: str| src.contains("\"" + id)) {
+            continue;
+        }
+        let prose = extract_prose_typ(src);
+        let lines = prose.split("\n");
+        for r in parse_rules_from_prose(prose, rel) {
+            if !ids.contains(r.id) || (r.id in out) {
+                continue;
+            }
+            let caps = re"title\s*:\s*\"([^\"]*)\"".captures(lines[r.line - 1]);
+            let title = if caps.len() >= 2 { caps[1] } else { "" };
+            out[r.id] = SpecRule {
+                id = r.id, rev = r.rev, level = r.level, title, file = rel, line = r.line,
+                body = extract_rule_body_at(prose, r.line),
+            };
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Markers and regions
+
+fn markers_in(repo: Repo, rel: str) -> [MarkerRef] @scans {
+    match repo.marks.get(rel) {
+        null => {
+            let src = repo_read(repo, rel) absolve |_| "";
+            let ms = scan_markers_in_source(src, rel, is_impl_path(rel), is_test_path(rel));
+            repo.marks[rel] = ms;
+            ms
+        },
+        hit => hit!,
+    }
+}
+
+fn brace_delta(t: str) -> int {
+    if !t.contains("{") && !t.contains("}") {
+        return 0;
+    }
+    if !t.contains("\"") {
+        return t.split("{").len() - t.split("}").len();
+    }
+    // Text in double quotes does not count; Lina strings rarely hold braces.
+    let d = 0;
+    let quoted = false;
+    let prev = "";
+    for ch in t.chars() {
+        if ch == "\"" && prev != "\\" {
+            quoted = !quoted;
+        } else if !quoted && ch == "{" {
+            d += 1;
+        } else if !quoted && ch == "}" {
+            d -= 1;
+        }
+        prev = ch;
+    }
+    d
+}
+
+fn is_comment_line(t: str) -> bool {
+    t.starts_with("//") || t.starts_with("#") || t.starts_with("*") || t.starts_with("/*")
+}
+
+/// The lines of one item (a `fn`, `struct`, `impl` or `const`) that
+/// starts at 0-based line `at`: up to the brace or semicolon that closes it.
+fn item_region(lines: [str], at: int) -> (int, int) @scans {
+    let depth = 0;
+    let i = at;
+    let opened = false;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        depth += brace_delta(t);
+        if t.contains("{") { opened = true; }
+        if depth <= 0 && (opened || t.ends_with(";") || (i > at && t == "")) {
+            return (at, i + 1);
+        }
+        i += 1;
+    }
+    (at, i)
+}
+
+/// The lines a test marker at 0-based line `at` covers: the statements
+/// after it up to a blank line, or to the next marker, at brace depth 0.
+fn block_region(lines: [str], at: int) -> (int, int) @scans {
+    let depth = 0;
+    let seen_code = false;
+    let i = at;
+    while i < lines.len() && i < at + 400 {
+        let t = lines[i].trim();
+        if i > at && seen_code && depth <= 0 {
+            if t == "" || (is_comment_line(t) && t.contains("r[")) {
+                return (at, i);
+            }
+        }
+        depth += brace_delta(t);
+        if t != "" && !is_comment_line(t) { seen_code = true; }
+        i += 1;
+    }
+    (at, i)
+}
+
+fn region_text(lines: [str], r: (int, int)) -> str @scans {
+    let (a, b) = r;
+    lines.slice(a, b).map(|l: str| re"\s+$".replace_all(l, "")).join("\n")
+}
+
+/// The source text of the item starting at 1-based `line` in `file`.
+fn item_text_at(repo: Repo, file: str, line: int) -> str @scans {
+    let lines = repo_lines(repo, file);
+    if line < 1 || line > lines.len() { return ""; }
+    region_text(lines, item_region(lines, line - 1))
+}
+
+/// Where a declared item sits in a file.
+struct SourceItem {
+    file: str,
+    name: str,
+    kind: str,
+    line: int,
+    sig: str,
+    text: str,
+}
+
+fn starts_item(t: str, kind: str, name: str) -> bool {
+    let s = if t.starts_with("pub ") { t.slice(4, t.len()).trim() } else { t };
+    // `async fn` is a fn: the design declares it as `fn`.
+    if kind == "fn" && s.starts_with("async ") { s = s.slice(6, s.len()).trim(); }
+    let p = kind + " " + name;
+    if !s.starts_with(p) {
+        return false;
+    }
+    let rest = s.slice(p.len(), s.len());
+    rest == "" || [" ", "(", "<", "{", ":", "=", ";"].any(|c: str| rest.starts_with(c))
+}
+
+/// The column of the brace that opens an item's body on a header line,
+/// or null. A brace inside `()` or `[]`, or one that starts a dict type
+/// after `->` or `:`, is part of the signature. The `>` that ends a
+/// generic type is no arrow: the brace after `-> X<Y>` opens the body.
+fn body_brace(t: str) -> int? {
+    let paren = 0;
+    let typ = 0;
+    let prev = "";
+    let before = "";
+    let cs = t.chars();
+    for i in 0..cs.len() {
+        let ch = cs[i];
+        if ch == "(" || ch == "[" { paren += 1; }
+        else if ch == ")" || ch == "]" { paren -= 1; }
+        else if ch == "{" && paren == 0 {
+            if typ > 0 || (prev == ">" && before == "-") || prev == ":" { typ += 1; } else { return i; }
+        }
+        else if ch == "}" && paren == 0 && typ > 0 { typ -= 1; }
+        if ch != " " { before = prev; prev = ch; }
+    }
+    null
+}
+
+/// The signature of the item at 0-based line `at`: its header up to the
+/// body brace or `;`, joined over lines, with spacing, `pub` and `@`
+/// annotations normalised.
+fn signature_at(lines: [str], at: int) -> str @scans {
+    let head = "";
+    let i = at;
+    while i < lines.len() && i < at + 8 {
+        let t = lines[i].trim();
+        head = if head == "" { t } else { head + " " + t };
+        let brace = body_brace(head);
+        if brace != null {
+            head = head.slice(0, brace!);
+            break;
+        }
+        if t.ends_with(";") { break; }
+        i += 1;
+    }
+    norm_sig(head)
+}
+
+fn norm_sig(s: str) -> str {
+    let t = re"\s+".replace_all(s, " ").trim();
+    t = re"\s*@[A-Za-z_]+(\([^)]*\))?".replace_all(t, "");
+    if t.starts_with("pub ") { t = t.slice(4, t.len()); }
+    if t.starts_with("async ") { t = t.slice(6, t.len()); }
+    t = re"\s*([(),:<>\[\]])\s*".replace_all(t, "$1");
+    t = re"->".replace_all(t, " -> ");
+    t = re",".replace_all(t, ", ");
+    t = re":".replace_all(t, ": ");
+    re"\s+".replace_all(t, " ").trim().trim_end_matches(";").trim()
+}
+
+/// Find `kind name` in `file`. `name` may be `Type.method`: the method
+/// then lies inside `impl Type`.
+fn find_item_scan(repo: Repo, file: str, kind: str, name: str) -> SourceItem? @scans {
+    let lines = repo_lines(repo, file);
+    if lines.len() <= 1 && lines[0] == "" {
+        return null;
+    }
+    let lo = 0;
+    let hi = lines.len();
+    let bare = name;
+    match name.split_once(".") {
+        null => {},
+        pair => {
+            let (ty, m) = pair!;
+            bare = m;
+            let found = false;
+            for i in 0..lines.len() {
+                if starts_item(lines[i].trim(), "impl", ty) {
+                    let (a, b) = item_region(lines, i);
+                    lo = a + 1;
+                    hi = b;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return null;
+            }
+        }
+    }
+    let i = lo;
+    while i < hi {
+        if starts_item(lines[i].trim(), kind, bare) {
+            let r = item_region(lines, i);
+            return SourceItem { file, name, kind, line = i + 1, sig = signature_at(lines, i), text = region_text(lines, r) };
+        }
+        i += 1;
+    }
+    null
+}
+
+fn find_item(repo: Repo, file: str, kind: str, name: str) -> SourceItem? @scans {
+    let key = file + "|" + kind + "|" + name;
+    if key in repo.misses { return null; }
+    match repo.items.get(key) {
+        null => {
+            let found = find_item_scan(repo, file, kind, name);
+            match found {
+                null => { repo.misses[key] = true; },
+                it => { repo.items[key] = it!; },
+            }
+            found
+        },
+        hit => hit,
+    }
+}
+
+/// The 1-based line of the enclosing `impl` or `struct` of a method.
+fn owner_lines(repo: Repo, file: str, name: str) -> [int] @scans {
+    match name.split_once(".") {
+        null => [],
+        pair => {
+            let (ty, _m) = pair!;
+            let lines = repo_lines(repo, file);
+            let out: [int] = [];
+            for i in 0..lines.len() {
+                let t = lines[i].trim();
+                if starts_item(t, "impl", ty) || starts_item(t, "struct", ty) {
+                    out.push(i + 1);
+                }
+            }
+            out
+        }
+    }
+}
+
+/// True when a marker `verb id` (at revision `rev`) sits in the comment
+/// and attribute lines right above 1-based line `line`.
+fn marker_above(repo: Repo, file: str, line: int, verb: str, id: str, rev: int) -> bool @scans {
+    let lines = repo_lines(repo, file);
+    let ms = markers_in(repo, file).filter(|m: MarkerRef| m.verb == verb && m.id == id && m.rev == rev);
+    let i = line - 2;
+    while i >= 0 {
+        let t = lines[i].trim();
+        if !is_comment_line(t) && !t.starts_with("@") {
+            break;
+        }
+        if ms.any(|m: MarkerRef| m.line == i + 1) {
+            return true;
+        }
+        i -= 1;
+    }
+    false
+}
+
+/// The test regions of every `verify id` marker in `file`.
+fn verify_regions(repo: Repo, file: str, id: str) -> [str] @scans {
+    let lines = repo_lines(repo, file);
+    let out: [str] = [];
+    for m in markers_in(repo, file) {
+        if (m.verb == "verify" || m.verb == "test") && m.id == id {
+            out.push(region_text(lines, block_region(lines, m.line - 1)));
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Obligations
+
+struct Outcome {
+    ok: bool,
+    detail: str,
+}
+
+/// A machine obligation carries a check written in Lina. A review
+/// obligation needs evidence: a verdict and a rationale, pinned to digests.
+/// An outcome obligation needs the result of a test run outside the
+/// checker (a build, node, a browser): who ran it, where, and whether it
+/// passed. The checker never runs that test, and an outcome never counts
+/// as a machine check or a review.
+enum Mode {
+    Machine { check: (Repo) -> Outcome },
+    Review,
+    Outcome { file: str },
+    /// A registered test target of the `memex verify` DAG. Structural
+    /// verify never runs it; `bloom run` submits it to the DAG.
+    Scheduled { target: str },
+}
+
+/// A code item an obligation depends on. When `file` is `""` (an unpathed
+/// or directory-scoped Lina declaration), `scope`, `rule` and `rev` carry
+/// the query parameters so compiler-backed resolution locates the item
+/// dynamically without embedding a file path in obligation identity.
+struct Site {
+    file: str,
+    kind: str,
+    name: str,
+    scope: str? = null,
+    rule: str = "",
+    rev: int = 0,
+}
+
+struct Ob {
+    id: str,
+    rule: str,
+    text: str,
+    flora: str,
+    line: int,
+    mode: Mode,
+    sites: [Site],
+}
+
+struct Derived {
+    obs: [Ob],
+    diags: [Diag],
+}
+
+fn derived(obs: [Ob], diags: [Diag]) -> Derived {
+    Derived { obs, diags }
+}
+
+/// What a flora derives a node in: the rule, the design, the code item
+/// the node sits in (for nested declarations) and the rule's revision.
+struct Scope {
+    rule: str,
+    rev: int,
+    design: str,
+    item: Site?,
+}
+
+fn is_machine(o: Ob) -> bool {
+    match o.mode {
+        Mode::Machine { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_outcome(o: Ob) -> bool {
+    match o.mode {
+        Mode::Outcome { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_scheduled(o: Ob) -> bool {
+    match o.mode {
+        Mode::Scheduled { .. } => true,
+        _ => false,
+    }
+}
+
+/// The word for how an obligation is met.
+fn mode_word(o: Ob) -> str {
+    match o.mode {
+        Mode::Machine { .. } => "machine",
+        Mode::Review => "review",
+        Mode::Outcome { .. } => "outcome",
+        Mode::Scheduled { .. } => "test",
+    }
+}
+
+// ------------------------------------------------------------------ Evidence scope
+
+/// What a piece of executed evidence is about, from the weakest claim to
+/// the strongest. `scope.lina` gives the meaning and the verdict of a rule.
+/// A declaration that names no scope is `unclassified`, and that counts as
+/// no more than a model.
+// r[impl tools.bloom.scope+3]
+const SCOPE_MODEL = "model";
+const SCOPE_IMPL = "implementation";
+const SCOPE_CONF = "conformance";
+const SCOPE_E2E = "end-to-end";
+const SCOPE_NONE = "unclassified";
+const EVIDENCE_SCOPES: [str] = ["model", "implementation", "conformance", "end-to-end"];
+
+/// True for a scope that can show a rule implemented: the shipped code ran.
+// r[impl tools.bloom.scope+3]
+fn scope_completes(scope: str) -> bool { scope == SCOPE_CONF || scope == SCOPE_E2E }
+
+// ------------------------------------------------------------------ Digests
+
+fn h12(s: str) -> str {
+    crypto::sha256(s).slice(0, 12)
+}
+
+// r[impl tools.bloom.stale]
+struct Digests {
+    intent: str,
+    sig: str,
+    code: str,
+    test: str,
+    handler: str,
+}
+
+/// The signature and the code of a site. A `file` site is a whole file:
+/// the implementation file that a claim above `model` is about
+/// (`flora-evidence.lina`). Its signature is its path and its code is its
+/// text, so any edit of the file changes the code digest.
+// r[impl tools.bloom.stale]
+// r[impl tools.bloom.scope+3]
+fn site_text(repo: Repo, s: Site) -> (str, str) @scans {
+    if s.kind == "file" {
+        return (s.file, s.file + "\n" + (repo_read(repo, s.file) absolve |_| "missing " + s.file));
+    }
+    match find_item(repo, s.file, s.kind, s.name) {
+        null => ("missing " + s.file + ":" + s.name, "missing " + s.file + ":" + s.name),
+        it => {
+            let item = it!;
+            (item.sig, item.text)
+        }
+    }
+}
+
+// r[impl tools.bloom.stale]
+fn digests_of_with(repo: Repo, o: Ob, rule: SpecRule?, tests: [str], handler_src: str, read_site: (Repo, Site) -> (str, str)) -> Digests {
+    let spec = match rule {
+        null => "missing rule " + o.rule,
+        r => {
+            let sr = r!;
+            f"{sr.id}+{sr.rev}\n{sr.body}"
+        }
+    };
+    let sigs: [str] = [];
+    let codes: [str] = [];
+    for s in o.sites {
+        let (sg, code) = read_site(repo, s);
+        sigs.push(sg);
+        codes.push(code);
+    }
+    let test_text: [str] = [];
+    // An outcome is a run of the whole file: any change to it counts.
+    match o.mode {
+        Mode::Outcome { file } => {
+            test_text.push(file + "\n" + (repo_read(repo, file) absolve |_| "missing " + file));
+        },
+        _ => {},
+    }
+    for t in (if is_outcome(o) { [] } else { tests }) {
+        let regions = verify_regions(repo, t, o.rule);
+        for r in regions {
+            test_text.push(t + "\n" + r);
+        }
+        if regions.len() == 0 {
+            test_text.push("no verify marker in " + t);
+        }
+    }
+    Digests {
+        intent = h12(spec + "\n" + o.text),
+        sig = if sigs.len() == 0 { "-" } else { h12(sigs.join("\n")) },
+        code = if codes.len() == 0 { "-" } else { h12(codes.join("\n")) },
+        test = if test_text.len() == 0 { "-" } else { h12(test_text.join("\n")) },
+        handler = h12(handler_src),
+    }
+}
+
+// r[impl tools.bloom.stale]
+fn digests_of(repo: Repo, o: Ob, rule: SpecRule?, tests: [str], handler_src: str) -> Digests {
+    digests_of_with(repo, o, rule, tests, handler_src, site_text)
+}
+
+fn changed_parts(a: Digests, b: Digests) -> [str] {
+    let out: [str] = [];
+    if a.intent != b.intent { out.push("intent"); }
+    if a.sig != b.sig { out.push("signature"); }
+    if a.code != b.code { out.push("code"); }
+    if a.test != b.test { out.push("test"); }
+    if a.handler != b.handler { out.push("handler"); }
+    out
+}
+
+// ------------------------------------------------------------------ Evidence
+
+/// One review: who looked, what they decided, why, the digests of
+/// everything they looked at, and optional provenance of where the
+/// reviewed declarations lived when recorded. Like a lock file, it is
+/// checked in.
+struct Evidence {
+    ob: str,
+    verdict: str,
+    by: str,
+    at: Digests,
+    rationale: str,
+    provenance: str = "",
+}
+
+const EVIDENCE_HEADER = "ob,verdict,by,intent,sig,code,test,handler,rationale";
+const EVIDENCE_HEADER_V2 = "ob,verdict,by,intent,sig,code,test,handler,rationale,provenance";
+
+fn evidence_path(design: str) -> str {
+    design.trim_end_matches(".memex") + ".evidence.memex"
+}
+
+fn csv_cell(s: str) -> str {
+    let t = s.replace("\n", " ");
+    if t.contains(",") || t.contains("\"") {
+        "\"" + t.replace("\"", "\"\"") + "\""
+    } else {
+        t
+    }
+}
+
+fn csv_split(line: str) -> [str] @scans {
+    let out: [str] = [];
+    let cell = "";
+    let quoted = false;
+    let cs = line.chars();
+    let i = 0;
+    while i < cs.len() {
+        let ch = cs[i];
+        if quoted {
+            if ch == "\"" && i + 1 < cs.len() && cs[i + 1] == "\"" {
+                cell += "\"";
+                i += 1;
+            } else if ch == "\"" {
+                quoted = false;
+            } else {
+                cell += ch;
+            }
+        } else if ch == "\"" {
+            quoted = true;
+        } else if ch == "," {
+            out.push(cell);
+            cell = "";
+        } else {
+            cell += ch;
+        }
+        i += 1;
+    }
+    out.push(cell);
+    out
+}
+
+fn parse_evidence(src: str) -> {Evidence} {
+    let out: {Evidence} = dict::new();
+    let lines = src.split("\n");
+    let i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "```data" && i + 2 < lines.len() && lines[i + 1].trim() == "evidence" {
+            let j = i + 3;
+            while j < lines.len() && lines[j].trim() != "```" {
+                let c = csv_split(lines[j]);
+                if c.len() >= 9 {
+                    let prov = if c.len() >= 10 { c[9] } else { "" };
+                    out[c[0]] = Evidence {
+                        ob = c[0], verdict = c[1], by = c[2],
+                        at = Digests { intent = c[3], sig = c[4], code = c[5], test = c[6], handler = c[7] },
+                        rationale = c[8],
+                        provenance = prov,
+                    };
+                }
+                j += 1;
+            }
+            return out;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn evidence_row(e: Evidence) -> str {
+    [e.ob, e.verdict, e.by, e.at.intent, e.at.sig, e.at.code, e.at.test, e.at.handler, csv_cell(e.rationale)].join(",")
+}
+
+fn evidence_row_v2(e: Evidence) -> str {
+    [e.ob, e.verdict, e.by, e.at.intent, e.at.sig, e.at.code, e.at.test, e.at.handler, csv_cell(e.rationale), csv_cell(e.provenance)].join(",")
+}
+
+fn render_evidence(design: str, rows: [Evidence]) -> str {
+    let stem = trace_basename(design).trim_end_matches(".memex");
+    let has_prov = rows.any(|e: Evidence| e.provenance != "");
+    let header = if has_prov { EVIDENCE_HEADER_V2 } else { EVIDENCE_HEADER };
+    let body = rows.sorted_by(|e: Evidence| e.ob).map(|e: Evidence| if has_prov { evidence_row_v2(e) } else { evidence_row(e) }).join("\n");
+    let tick = "```";
+    [
+        f"= Review evidence for {stem}",
+        "",
+        f"Each row records one review of an obligation of [[{stem}]]: the verdict, the reviewer and the rationale. It also records the digests of the spec text, signature, code, tests and handler that the review saw. `{CLI} verify` marks a row stale when one of those digests changes. Write rows with `{CLI} review`, not by hand.",
+        "",
+        tick + "data",
+        "evidence",
+        header,
+        body,
+        tick,
+        "",
+    ].join("\n")
+}
+
+// ------------------------------------------------------------------ Status
+
+// r[impl tools.bloom.modes+2]
+enum Status {
+    Checked { detail: str },
+    CheckFailed { detail: str },
+    Reviewed { by: str, rationale: str },
+    Rejected { by: str, rationale: str },
+    Stale { changed: [str], by: str },
+    Unreviewed,
+    /// An external run passed, as its evidence row reports.
+    Passed { by: str, source: str },
+    /// An external run failed, or no run is reported.
+    RunFailed { by: str, source: str },
+    Unreported,
+    /// A scheduled test. Structural verify does not run it and does not
+    /// count it as met; `bloom run` gives its execution status.
+    Scheduled { target: str },
+}
+
+fn status_met(s: Status) -> bool {
+    match s {
+        Status::Checked { .. } => true,
+        Status::Reviewed { .. } => true,
+        Status::Passed { .. } => true,
+        _ => false,
+    }
+}
+
+fn status_word(s: Status) -> str {
+    match s {
+        Status::Checked { .. } => "machine",
+        Status::CheckFailed { .. } => "unmet",
+        Status::Reviewed { .. } => "review",
+        Status::Rejected { .. } => "unmet",
+        Status::Stale { .. } => "unmet",
+        Status::Unreviewed => "unmet",
+        Status::Passed { .. } => "external",
+        Status::RunFailed { .. } => "unmet",
+        Status::Unreported => "unmet",
+        Status::Scheduled { .. } => "scheduled",
+    }
+}
+
+fn status_detail(s: Status) -> str {
+    match s {
+        Status::Checked { detail } => detail,
+        Status::CheckFailed { detail } => "check failed: " + detail,
+        Status::Reviewed { by, rationale } => f"{by}: {rationale}",
+        Status::Rejected { by, rationale } => f"review says it fails ({by}): {rationale}",
+        Status::Stale { changed, by } => "stale evidence from " + by + ": " + changed.join(", ") + " changed",
+        Status::Unreviewed => "needs review evidence",
+        Status::Passed { by, source } => f"{by} reports a pass: {source}",
+        Status::RunFailed { by, source } => f"{by} reports a failure: {source}",
+        Status::Unreported => "needs an external test outcome (the checker does not run it)",
+        Status::Scheduled { target } => f"scheduled target {target} is not executed by static verification",
+    }
+}
+
+// r[impl tools.bloom.stale]
+// r[impl tools.bloom.modes+2]
+fn status_of(repo: Repo, o: Ob, d: Digests, ev: {Evidence}) -> Status {
+    match o.mode {
+        Mode::Machine { check } => {
+            let r = check(repo);
+            if r.ok { Status::Checked { detail = r.detail } } else { Status::CheckFailed { detail = r.detail } }
+        },
+        Mode::Scheduled { target } => Status::Scheduled { target },
+        Mode::Outcome { .. } => {
+            if !(o.id in ev) {
+                return Status::Unreported;
+            }
+            let e = ev[o.id]!;
+            let changed = changed_parts(e.at, d);
+            if changed.len() > 0 {
+                return Status::Stale { changed, by = e.by };
+            }
+            if e.verdict == "passed" {
+                Status::Passed { by = e.by, source = e.rationale }
+            } else {
+                Status::RunFailed { by = e.by, source = e.rationale }
+            }
+        },
+        Mode::Review => {
+            if !(o.id in ev) {
+                return Status::Unreviewed;
+            }
+            let e = ev[o.id]!;
+            let changed = changed_parts(e.at, d);
+            if changed.len() > 0 {
+                return Status::Stale { changed, by = e.by };
+            }
+            if e.verdict == "holds" {
+                Status::Reviewed { by = e.by, rationale = e.rationale }
+            } else {
+                Status::Rejected { by = e.by, rationale = e.rationale }
+            }
+        },
+    }
+}
+
+// ------------------------------------------------------------------ Flora
+
+/// A declaration handler. It claims the first words `kinds`, turns a
+/// node into obligations and gives guidance to the author or agent who
+/// writes the code. `derive` gets `dispatch` to hand nested nodes to
+/// whichever flora claims them. `source` is the handler's file: its
+/// digest goes into each review it produced, so a changed handler makes
+/// those reviews stale.
+struct Flora {
+    name: str,
+    kinds: [str],
+    source: str,
+    guide: [str],
+    derive: (Node, Scope, (Node, Scope) -> Derived) -> Derived,
+}
+
+/// Split `decl in "path"` into the declaration and the path.
+fn split_in(head: str) -> (str, str?) {
+    let caps = re"^(.*\S)\s+in\s+\"([^\"]*)\"\s*$".captures(head.trim());
+    if caps.len() >= 3 {
+        return (caps[1].trim(), caps[2]);
+    }
+    (head.trim(), null)
+}
+
+fn first_word(head: str) -> str {
+    let w = head.trim().split(" ")[0];
+    let cut = w.index_of("(");
+    if cut != null { w.slice(0, cut!) } else { w }
+}
+
+fn machine(id: str, sc: Scope, flora: str, line: int, text: str, sites: [Site], check: (Repo) -> Outcome) -> Ob {
+    Ob { id, rule = sc.rule, text, flora, line, mode = Mode::Machine { check }, sites }
+}
+
+fn review(id: str, sc: Scope, flora: str, line: int, text: str, sites: [Site]) -> Ob {
+    Ob { id, rule = sc.rule, text, flora, line, mode = Mode::Review, sites }
+}
+
+fn outcome(id: str, sc: Scope, flora: str, line: int, text: str, sites: [Site], file: str) -> Ob {
+    Ob { id, rule = sc.rule, text, flora, line, mode = Mode::Outcome { file }, sites }
+}
+
+fn scheduled(id: str, sc: Scope, flora: str, line: int, text: str, sites: [Site], target: str) -> Ob {
+    Ob { id, rule = sc.rule, text, flora, line, mode = Mode::Scheduled { target }, sites }
+}
+
+fn pass(detail: str) -> Outcome { Outcome { ok = true, detail } }
+fn fail(detail: str) -> Outcome { Outcome { ok = false, detail } }

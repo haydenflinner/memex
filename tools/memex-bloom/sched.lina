@@ -1,0 +1,1064 @@
+/// tools/memex-bloom/sched.lina: scheduled tests, as a plan for the
+/// `memex verify` DAG.
+///
+/// A design names a registered test target with `test "NAME"` in a
+/// `requirement` block. It never names a command. This file is pure: it reads the DAG's
+/// catalog (`tools/memex graph --json`), admits or refuses each target,
+/// makes one deduplicated list to submit, and turns the DAG's results
+/// (`tools/memex verify --json`) into one execution status for each
+/// obligation. `bloom.lina` does the two process calls.
+///
+/// The DAG keeps its own input digests, verdict cache, build lock,
+/// admission and timings. Bloom adds none of its own.
+///
+/// This file parts no command into words. It takes the words of a command
+/// from `bg_cmd_words` of the graph tool (`tools/build-graph.lina`), the
+/// function that the DAG starts a target with. So the file that the
+/// checker names for a target is the file that the DAG starts.
+
+use std::parse;
+use std::parse::Value;
+use "./commands";
+use "./core";
+use "./kit";
+use "./flora-machine";
+use "./flora-property";
+use "./machine-records";
+use "./property-core";
+
+/// One target of the `memex verify` graph.
+struct Target {
+    name: str,
+    kind: str,
+    purity: str,
+    lock: bool,
+    deps: [str],
+    cmd: str,
+    inputs: [str],
+    digest: str,
+    /// The DAG holds a passing verdict (or the outputs) for this digest.
+    cached: bool,
+    named: str? = null,
+    outputs: str = "",
+    needs: [str] = [],
+    /// Where the command runs: `root`, `web` and the other kinds of the
+    /// catalog. A row with no `cwd` runs at the root.
+    cwd: str = "root",
+    /// For a target that runs a generated test of the web host: the Lina
+    /// files that tsgen makes that test from, as the maps of the graph
+    /// tool give them (`gen-source.lina`). One file is the source of the
+    /// test. No file and two files tie nothing. Null when nobody read the
+    /// maps: `graph --json` does not print the source of a test.
+    sources: [str]? = null,
+}
+
+fn split_list(s: str) -> [str] {
+    s.split(";").map(|x: str| x.trim()).filter(|x: str| x != "")
+}
+
+fn target_of(v: Value) -> Target {
+    Target {
+        name = v.get("name").str_or(""),
+        kind = v.get("kind").str_or(""),
+        purity = v.get("purity").str_or(""),
+        lock = v.get("lock").bool_or(false),
+        deps = split_list(v.get("deps").str_or("")),
+        cmd = v.get("cmd").str_or(""),
+        inputs = split_list(v.get("inputs").str_or("")),
+        digest = v.get("digest").str_or(""),
+        cached = v.get("cached").bool_or(false),
+        named = named_result(v),
+        outputs = v.get("outputs").str_or(""),
+        needs = split_list(v.get("needs").str_or("")),
+        cwd = v.get("cwd").str_or("root"),
+    }
+}
+
+/// The catalog from `tools/memex graph --json`.
+fn catalog_of(src: str) -> {Target}! {
+    let v = parse::from_json_strict(src.trim(), true)?;
+    let arr: [Value] = match v {
+        Value::Array(a) => a,
+        _ => [],
+    };
+    if arr.len() == 0 {
+        raise "the verify graph lists no targets";
+    }
+    let out: {Target} = dict::new();
+    for x in arr {
+        let t = target_of(x);
+        if t.name != "" { out[t.name] = t; }
+    }
+    out
+}
+
+/// The targets `bloom run` asks `tools/memex graph --json` for: each
+/// wanted name that is a target name, once, sorted. A name with a leading
+/// dash never reaches the command line as an option.
+// r[impl tools.bloom.scheduled+5]
+fn graph_names(wants: [Want]) -> [str] {
+    let out: [str] = [];
+    for w in wants {
+        if name_ok(w.target) && !w.target.starts_with("-") && !out.contains(w.target) { out.push(w.target); }
+    }
+    out.sorted()
+}
+
+/// The catalog of a graph slice: the named targets that exist and their
+/// dependency closures. A slice with no rows is valid. It means that the
+/// graph lists none of the names, and admit refuses each one as unknown.
+fn slice_catalog_of(src: str) -> {Target}! {
+    let v = parse::from_json_strict(src.trim(), true)?;
+    let arr: [Value] = match v {
+        Value::Array(a) => a,
+        _ => raise "the graph slice is not a JSON array",
+    };
+    let out: {Target} = dict::new();
+    for x in arr {
+        let t = target_of(x);
+        if t.name == "" { raise "the graph slice has a row with no name"; }
+        if t.name in out { raise "the graph slice lists " + t.name + " twice"; }
+        out[t.name] = t;
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Wants
+
+/// One scheduled-test obligation: the target it names and the test files
+/// its `requirement` block declares with `verify in`.
+struct Want {
+    ob: str,
+    rule: str,
+    design: str,
+    target: str,
+    tests: [str],
+    /// `rule/machine:NAME` when the want is a machine proof, else "".
+    machine: str,
+    /// The machine's structural obligations that do not hold, as
+    /// `id: detail`. A machine with a blocker is never sent to the DAG.
+    blockers: [str],
+    /// The machine that the target must search, for a machine proof.
+    search: Search? = null,
+    named: ExpectedCheck? = null,
+    prop: ExpectedProp? = null,
+}
+
+struct ExpectedCheck { name: str, marker: str, about: str }
+struct ExpectedProp { design: str, rule: str, prop: str }
+
+fn expected_check(rp: ReqPlan, target: str) -> ExpectedCheck? @scans {
+    for e in evidence_lines(rp.req) {
+        if e.kind == "test" && e.name == target && e.named != null && e.about != null && rp.rule != null {
+            let rule = rp.rule!;
+            let marker = if rule.rev == 1 { rule.id } else { f"{rule.id}+{rule.rev}" };
+            return ExpectedCheck { name = e.named!, marker, about = e.about! };
+        }
+    }
+    null
+}
+
+/// One machine by its file and its exact name.
+struct Search {
+    file: str,
+    name: str,
+}
+
+/// The machine of an obligation: its `machine` site.
+fn search_of(o: Ob) -> Search? {
+    for st in o.sites {
+        if st.kind == "machine" { return Search { file = st.file, name = st.name }; }
+    }
+    null
+}
+
+fn wants_of(plan: Plan) -> [Want] {
+    let out: [Want] = [];
+    for rp in plan.reqs {
+        for o in rp.obs {
+            match o.mode {
+                Mode::Scheduled { target } => {
+                    // A machine proof is tied to its rule by its own model
+                    // file, the `machine` site, as well as by `verify in`.
+                    let tests = rp.tests;
+                    for st in o.sites {
+                        if st.kind == "machine" && !tests.contains(st.file) { tests = tests + [st.file]; }
+                    }
+                    let ep: ExpectedProp? = match property_of_ob(o.id) {
+                        null => null,
+                        pair => {
+                            let (pr, pn) = pair!;
+                            ExpectedProp { design = plan.design, rule = pr, prop = pn }
+                        },
+                    };
+                    out.push(Want { ob = o.id, rule = o.rule, design = plan.design, target, tests, machine = machine_of(o.id), blockers = [], search = search_of(o), named = expected_check(rp, target), prop = ep });
+                },
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+/// Each machine want with the structural checks of its machine (declared,
+/// linked, calls, registered) that do not hold in `rep`. `bloom run`
+/// computes the checks before it sends anything, so a pass of the target
+/// never stands in for a declaration the checks refuse.
+// r[impl tools.bloom.machines+5]
+fn with_blockers(wants: [Want], rep: Report) -> [Want] {
+    wants.map(|w: Want| {
+        if w.machine != "" {
+            let bad = rep.rows.filter(|r: Row| r.ob.id.starts_with(w.machine + "/") && r.ob.id != w.ob && !status_met(r.status));
+            return Want { ob = w.ob, rule = w.rule, design = w.design, target = w.target, tests = w.tests, machine = w.machine, blockers = bad.map(|r: Row| r.ob.id + ": " + status_detail(r.status)), search = w.search, named = w.named, prop = w.prop };
+        }
+        match w.prop {
+            null => w,
+            p? => {
+                let stem = property_ob_stem(p.rule, p.prop) + "/";
+                let bad = rep.rows.filter(|r: Row| r.ob.id.starts_with(stem) && r.ob.id != w.ob && !status_met(r.status));
+                Want { ob = w.ob, rule = w.rule, design = w.design, target = w.target, tests = w.tests, machine = w.machine, blockers = bad.map(|r: Row| r.ob.id + ": " + status_detail(r.status)), search = w.search, named = w.named, prop = w.prop }
+            },
+        }
+    })
+}
+
+/// Why the graph's target is not the search of the machine of `w`, or
+/// null. The command must be exactly the machine runner on the file of the
+/// machine with its name, and the inputs must digest the file and the
+/// runner. A want with no machine site names no machine to search.
+// r[impl tools.bloom.machines+5]
+fn search_fault(w: Want, tg: Target) -> str? {
+    match w.search {
+        null => "the obligation names no machine file, so no command can search it",
+        s? => command_fault(tg.cmd, tg.inputs, s.file, s.name),
+    }
+}
+
+// ------------------------------------------------------------------ Admission
+
+enum Admit {
+    Admitted,
+    /// The mapping is unknown or unsafe. Fix the design.
+    Refused { why: str },
+    /// The mapping is good, but running it now needs work Bloom does not
+    /// start (a build that is not cached).
+    Blocked { why: str },
+}
+
+struct Slot {
+    want: Want,
+    admit: Admit,
+    closure: [str],
+    /// What a pass of the target shows, for a slot that passed the tie:
+    /// an admitted one or a blocked one. A refused slot has `NoRun`.
+    shows: Shows = Shows::NoRun,
+}
+
+struct SchedPlan {
+    slots: [Slot],
+    /// Admitted targets, each once, sorted: one `memex verify` call.
+    submit: [str],
+}
+
+/// True for a name that a design can give as a test target: the one rule
+/// of `target_name_ok` (`core.lina`), which each reader of a `test` line
+/// asks too. A name with a capital letter counts, as the graph lists it.
+fn name_ok(s: str) -> bool {
+    target_name_ok(s)
+}
+
+/// The target and everything it depends on, dependencies first.
+fn closure_of(name: str, cat: {Target}) -> [str] @scans {
+    let out: [str] = [];
+    let seen: {bool} = dict::new();
+    let stack: [str] = [name];
+    while stack.len() > 0 {
+        let n = stack.pop()!;
+        if n in seen { continue; }
+        seen[n] = true;
+        out.push(n);
+        match cat.get(n) {
+            null => {},
+            t => {
+                for d in t!.deps { if !(d in seen) { stack.push(d); } }
+            },
+        }
+    }
+    out
+}
+
+/// A target that runs Bloom. Bloom never schedules one: a run would start
+/// another run.
+/// True when a target runs the Bloom checker or its own tests. A model
+/// file that lives beside Bloom (`tools/memex-bloom/*-invariant.test.lina`)
+/// is not Bloom: its target explores a machine and never calls Bloom.
+/// A command reaches the checker by its script path or by either task
+/// name: `spec design`, or the alias `spec bloom`.
+fn runs_bloom(t: Target) -> bool {
+    t.name.starts_with("spec-bloom") || t.cmd.contains("tools/memex-bloom/bloom") || t.cmd.contains("spec bloom") || t.cmd.contains("spec design") || names_checker(t.cmd)
+}
+
+/// The words of a command as `tools/memex` reads a task name: in lower
+/// case, with each colon as a space (`find_task_exact` in
+/// `tools/memex.lina`). Runs of spaces and tabs part words and leave none
+/// empty. A `/`, a `-`, a `.` or a `_` parts nothing, so `spec/design` and
+/// `spec-design` stay one word each.
+fn task_words(cmd: str) -> [str] {
+    cmd.to_lower().replace(":", " ").replace("\t", " ").split(" ").filter(|w: str| w != "")
+}
+
+/// True when the command holds the word `spec` with `design` or `bloom`
+/// right after it. `spec:design`, `Spec Design` and `spec   bloom` all
+/// dispatch to the checker, so each one counts.
+fn names_checker(cmd: str) -> bool {
+    let ws = task_words(cmd);
+    let i = 1;
+    while i < ws.len() {
+        if ws[i - 1] == "spec" && (ws[i] == "design" || ws[i] == "bloom") { return true; }
+        i += 1;
+    }
+    false
+}
+
+/// The directory that a target runs in, from the repository root, with a
+/// slash at its end, and "" for the root itself. Null for a `cwd` that is
+/// not one directory: the kind `cwd` runs where the caller stands. The
+/// kinds are those of `target_dir` in `tools/memex.lina`.
+fn cwd_dir(cwd: str) -> str? {
+    if cwd == "root" { return ""; }
+    if cwd == "web" { return "host/web/"; }
+    if cwd == "spec" || cwd == "vannevar" || cwd == "site" { return cwd + "/"; }
+    null
+}
+
+/// The repository path that a word of a command names, when the target
+/// runs in `dir`: `test/x.test.ts` of a web target is
+/// `host/web/test/x.test.ts`, and `../../tools/x.lina` is `tools/x.lina`.
+/// Null for a word that is no path below the root.
+fn word_path(dir: str, word: str) -> str? {
+    if word == "" || word.starts_with("/") || word.starts_with("-") { return null; }
+    let parts: [str] = [];
+    for seg in (dir + word).split("/") {
+        if seg == "" || seg == "." { continue; }
+        if seg == ".." {
+            if parts.len() == 0 { return null; }
+            let _ = parts.pop();
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.len() == 0 { null } else { parts.join("/") }
+}
+
+/// What a target starts, read from its command. Each form but `Nothing`
+/// starts one file, and the target fails when the run of that file
+/// fails. A form says which file runs. It does not say which lines of the
+/// file run: see `Shows`.
+enum Ran {
+    /// `lina run FILE` or `lina test FILE` with no word after the file:
+    /// Lina runs the file from its first line, and exits 1 when a `check`
+    /// that the run reaches is false.
+    Lina { file: str },
+    Named { check_id: BgCheck },
+    Property { prop_id: BgProperty },
+    /// The machine runner on a model file: one `lina test FILE --json`
+    /// run, whose records the runner reads (`machine-records.lina`).
+    Machine { file: str },
+    /// `node FILE` or `node --test FILE`: node runs the file, and exits 1
+    /// when it throws or when a test of it fails.
+    Node { file: str },
+    /// The command is none of the forms. `why` says what it does in place
+    /// of a run, as the end of a sentence about the target.
+    Nothing { why: str },
+}
+
+/// True when the first word of a command starts Lina: a word that the DAG
+/// replaces with the Lina binary (`bg_lina_word`), or the wrapper at
+/// `tools/lina`.
+fn starts_lina(dir: str, word: str) -> bool {
+    bg_lina_word(word) || word_path(dir, word) == "tools/lina"
+}
+
+/// The words after the first that the DAG starts for the machine command
+/// `c`: `run`, the runner, `--`, the file and each name.
+fn machine_tail(c: MachineCmd) -> [str] {
+    [["run", MACHINE_RUNNER, "--", c.file], c.names].flatten()
+}
+
+/// The form of the command of a target. Only these exact commands start a
+/// file that a design can tie:
+///
+///     $LINA run FILE                also $MIMAS and the tools/lina wrapper
+///     $LINA test FILE
+///     $LINA run tools/memex-bloom/machine-run.lina -- FILE NAME [NAME...]
+///     node FILE                     also node --test FILE
+///
+/// The words are those of `bg_cmd_words` of the graph tool, the function
+/// that the DAG starts the target with. A blank at the edge of a word is
+/// not in the word that the DAG starts, so it is not in the file that this
+/// function names. FILE is word 3 of a Lina command and the last word of a
+/// node command, read from the directory that the target runs in. A file
+/// that another word names is an argument of the program and not the file
+/// that runs.
+/// `lina check` reads the types of a file and runs none of its checks, so
+/// it is no run. Neither is a command with an option before the file, or
+/// another program.
+///
+/// A word after the file makes the command no run of the file, and `--`
+/// does not change that. The words after `--` go to the program of the
+/// file. The program can run another part of the file for them, or exit
+/// before a line of a rule: `chunk-budget.lina -- --self-test` runs the
+/// unit checks of its parsers, exits 0, and reaches none of the lines
+/// under three of its verify markers. No reading of the command can tell
+/// a word that selects from a word that does not. So `--` with no word
+/// after it is refused too: one form is exact, and each other form is
+/// none. The two sealed runners take fixed arguments and test the file themselves.
+/// `parse_machine_cmd` reads each of its words, and the runner fails
+/// when Lina gives no passed record of a machine that the words name.
+/// `parse_machine_cmd` reads the text of the command. Its answer counts
+/// only when the words that the DAG starts are the words that it names.
+// r[impl tools.bloom.scheduled+5]
+fn ran_of(t: Target) -> Ran {
+    let dir = match cwd_dir(t.cwd) {
+        null => return Ran::Nothing { why = f"runs where the caller stands (cwd `{t.cwd}`), so its words name no file of the repository" },
+        d? => d,
+    };
+    let w = bg_cmd_words(t.cmd);
+    if w.len() == 0 { return Ran::Nothing { why = "has no command" }; }
+    match bg_named_check(t.cmd) {
+        null => {},
+        c? => {
+            if !t.needs.contains(BG_NEEDS_LINA_BIN) || t.cwd != "root" || t.outputs != "" || !t.inputs.contains("page:" + BG_CHECK_RUNNER) ||
+               !t.inputs.contains("page:" + c.file) || !t.inputs.contains("file:tools/lina") ||
+               !t.inputs.contains("file:" + c.about) {
+                return Ran::Nothing { why = "needs lina-bin, the named runner and test pages, wrapper and implementation at the root with no outputs" };
+            }
+            return Ran::Named { check_id = c };
+        },
+    }
+    match bg_property_check(t.cmd) {
+        null => {},
+        p? => {
+            if !t.needs.contains(BG_NEEDS_LINA_BIN) || t.cwd != "root" || t.outputs != "" || !t.inputs.contains("page:" + BG_PROPERTY_RUNNER) ||
+               !t.inputs.contains("file:" + p.design) || !t.inputs.contains("page:" + p.file) || !t.inputs.contains("file:tools/lina") {
+                return Ran::Nothing { why = "needs lina-bin, property runner, design, check page and wrapper at the root with no outputs" };
+            }
+            return Ran::Property { prop_id = p };
+        },
+    }
+    if starts_lina(dir, w[0]) {
+        if w.len() < 3 { return Ran::Nothing { why = f"runs `{t.cmd}`, which names no file" }; }
+        if w[1] == "check" { return Ran::Nothing { why = f"only type-checks {w[2]}: `lina check` runs no check of a file, and exits 0 on a file with a false check" }; }
+        if w[1] != "run" && w[1] != "test" { return Ran::Nothing { why = f"runs `lina {w[1]}`, and only `lina run` and `lina test` run the checks of a file" }; }
+        let file = match word_path(dir, w[2]) {
+            null => return Ran::Nothing { why = f"runs `{t.cmd}`: the word after `{w[1]}` is `{w[2]}`, which is no file below the root" },
+            f? => f,
+        };
+        if !file.ends_with(".lina") { return Ran::Nothing { why = f"runs `{t.cmd}`: the word after `{w[1]}` is `{w[2]}`, which is no Lina file" }; }
+        if file == MACHINE_RUNNER {
+            // The runner is a program with no check of its own. Its row
+            // counts only as the exact machine command, at the root.
+            return match parse_machine_cmd(t.cmd) {
+                null => Ran::Nothing { why = f"runs `{t.cmd}`, which is no machine command: write `{machine_cmd("FILE", ["NAME"])}`" },
+                c? => {
+                    if !bg_lina_word(w[0]) || w.slice(1, w.len()) != machine_tail(c) {
+                        return Ran::Nothing { why = f"runs `{t.cmd}`: the DAG starts other words than the machine command names" };
+                    }
+                    match word_path(dir, c.file) {
+                        null => Ran::Nothing { why = f"runs `{t.cmd}`: `{c.file}` is no file below the root" },
+                        model? => Ran::Machine { file = model },
+                    }
+                },
+            };
+        }
+        if w.len() > 3 {
+            let exact = f"write `{w[0]} {w[1]} {w[2]}`, with no word after the file";
+            if w[1] == "run" && w[3] == "--" {
+                if w.len() == 4 { return Ran::Nothing { why = f"runs `{t.cmd}`: only the exact command counts, and `--` is a word after the file; {exact}" }; }
+                return Ran::Nothing { why = f"runs `{t.cmd}`: the words after `--` go to the program of {w[2]}, and the program can run another part of the file for them or exit before the lines of a rule; {exact}" };
+            }
+            return Ran::Nothing { why = f"runs `{t.cmd}`: the word `{w[3]}` after the file can change what Lina does with it; {exact}" };
+        }
+        return Ran::Lina { file };
+    }
+    if w[0] == "node" {
+        if !(w.len() == 2 || (w.len() == 3 && w[1] == "--test")) { return Ran::Nothing { why = f"runs `{t.cmd}`: only `node FILE` and `node --test FILE` with no other word run one file" }; }
+        let word = w[w.len() - 1];
+        return match word_path(dir, word) {
+            null => Ran::Nothing { why = f"runs `{t.cmd}`: `{word}` is no file below the root" },
+            f? => Ran::Node { file = f },
+        };
+    }
+    Ran::Nothing { why = f"runs `{t.cmd}`: only `lina run FILE`, `lina test FILE`, the machine runner and `node FILE` start a file that a design can tie" }
+}
+
+/// What a pass of a target shows about the file that it ties. The tie is
+/// to a file. Only a record names a part of a file.
+enum Shows {
+    /// No pass counts: the command is no run of a file, or the slot is
+    /// refused.
+    NoRun,
+    /// Lina or node started the file with no word after it, and the run
+    /// exited 0. No check that the run reached was false, and no test of
+    /// node failed. Nothing says which lines ran. The run can end before
+    /// the lines under a verify marker, and it can leave them in a
+    /// function that it never calls: `lina run chunk-budget.lina` calls
+    /// `run_dist` only for `--dist DIR`. So a pass is no run of the lines
+    /// under one marker.
+    FileRun { file: str },
+    Named { check_id: BgCheck },
+    Property { prop_id: BgProperty },
+    /// The machine runner read the records that Lina gave for the model
+    /// file, and it fails when a machine that its command names has no
+    /// passed record. So a pass names each of those machines.
+    Records { file: str },
+}
+
+/// What a pass of the target shows. For a generated test the file is the
+/// test that node runs. The source of that test is in the tie.
+// r[impl tools.bloom.scheduled+5]
+fn shows_of(t: Target) -> Shows {
+    match ran_of(t) {
+        Ran::Nothing { .. } => Shows::NoRun,
+        Ran::Lina { file } => Shows::FileRun { file },
+        Ran::Named { check_id } => Shows::Named { check_id },
+        Ran::Property { prop_id } => Shows::Property { prop_id },
+        Ran::Node { file } => Shows::FileRun { file },
+        Ran::Machine { file } => Shows::Records { file },
+    }
+}
+
+/// True when a pass of the target names what ran for rule completion: the
+/// records of a machine search or a named sealed check (`tools.bloom.scheduled+5`,
+/// `tools.bloom.scope+3`). A run of a file names no check and no line. A
+/// bounded executable property (`Shows::Property`) carries no reviewed
+/// conformance or end-to-end `of "impl/file"` claim, so a pass of it never
+/// completes a rule on its own (`claim_state` in `scope.lina`).
+// r[impl tools.bloom.scope+3]
+fn shows_names(s: Shows) -> bool {
+    match s {
+        Shows::Records { .. } => true,
+        Shows::Named { .. } => true,
+        Shows::Property { .. } => false,
+        Shows::FileRun { .. } => false,
+        Shows::NoRun => false,
+    }
+}
+
+fn shows_word(s: Shows) -> str {
+    match s {
+        Shows::NoRun => "no-run",
+        Shows::FileRun { .. } => "file-run",
+        Shows::Records { .. } => "records",
+        Shows::Named { .. } => "named-check",
+        Shows::Property { .. } => "bounded-property",
+    }
+}
+
+/// One line of the report for a pass. It never says that the lines under
+/// a marker ran: no result of the DAG holds that.
+fn shows_detail(s: Shows, rule: str) -> str {
+    match s {
+        Shows::NoRun => "no pass counts: the target is refused, or its command is no run of a file",
+        Shows::FileRun { file } => f"a pass shows that {file} ran with no word after it and exited 0; no record says that the lines under r" + f"[verify {rule}] ran",
+        Shows::Records { file } => f"a pass shows that the machine runner read a passed record of each machine that its command names in {file}",
+        Shows::Named { check_id } => f"a pass requires the sole sealed check {check_id.name} in {check_id.file} for {check_id.rule}",
+        Shows::Property { prop_id } => f"bounded sealed property check of {prop_id.rule}#{prop_id.prop} via reverse-discovered {prop_id.file} (bounded check, not a proof)",
+    }
+}
+
+/// True for the path of a test that tsgen writes below `host/web/test`.
+/// No design names such a file: git does not track it.
+fn is_gen_test(path: str) -> bool {
+    path.starts_with("host/web/test/") && path.ends_with(".gen.test.ts")
+}
+
+/// The generated test of the web host that a target runs, or null for a
+/// target that runs none. `gen-source.lina` reads the source of that test
+/// from the maps of the graph tool.
+fn gen_test_of(t: Target) -> str? {
+    match ran_of(t) {
+        Ran::Node { file } => if is_gen_test(file) { file } else { null },
+        _ => null,
+    }
+}
+
+/// The target with the files that tsgen makes its generated test from.
+fn with_sources(t: Target, files: [str]) -> Target {
+    Target { name = t.name, kind = t.kind, purity = t.purity, lock = t.lock, deps = t.deps, cmd = t.cmd, inputs = t.inputs, digest = t.digest, cached = t.cached, cwd = t.cwd, sources = files }
+}
+
+/// Why the target does not run the file at this repository path, as the
+/// end of a sentence about the target, or null when it does.
+///
+/// A target that runs a generated test ties one file: the one that the
+/// maps of the graph tool give as the source of that test. The path of
+/// the generated test ties nothing, and neither does a test with no
+/// source, with two sources or with sources that nobody read.
+// r[impl tools.bloom.scheduled+5]
+fn tie_fault(t: Target, f: str) -> str? @scans {
+    match ran_of(t) {
+        Ran::Nothing { why } => why,
+        Ran::Lina { file } => if file == f { null } else { f"runs {file}" },
+        Ran::Named { check_id } => if check_id.file == f { null } else { f"checks {check_id.file}" },
+        Ran::Property { prop_id } => if prop_id.file == f { null } else { f"checks property in {prop_id.file}" },
+        Ran::Machine { file } => if file == f { null } else { f"searches the machines of {file}" },
+        Ran::Node { file } => {
+            if !is_gen_test(file) { return if file == f { null } else { f"runs {file}" }; }
+            match t.sources {
+                null => f"runs the generated test {file}, and nobody read the file that tsgen makes it from",
+                s? => {
+                    if s.len() == 0 { return f"runs the generated test {file}, and the graph tool names no file that tsgen makes it from"; }
+                    if s.len() > 1 { return f"runs the generated test {file}, which tsgen can make from {s.len()} files (" + s.join(", ") + "): it holds the checks of one of them"; }
+                    if s[0] == f { null } else { f"runs the test that tsgen makes from {s[0]}" }
+                },
+            }
+        },
+    }
+}
+
+// r[impl tools.bloom.scheduled+5]
+/// The command of the target starts the file at this whole repository
+/// path with no word after it, searches it with the exact machine
+/// command, or runs the one generated test that tsgen makes from it.
+/// This is a tie to the file that runs. It is no proof that the lines
+/// under one marker of the file run: `shows_of` says what a pass shows.
+/// No rule compares the name of a file with no directory:
+/// `tools/memex-roster/controls.lina` does not tie a target that runs
+/// `tools/memex-mutations/controls.lina`. No rule reads the inputs of the
+/// target: an input says what the digest covers, not what runs.
+fn runs_file(t: Target, f: str) -> bool {
+    tie_fault(t, f) == null
+}
+
+/// Why the target runs none of the verify files, as one text: each
+/// reason once, in the order of the files.
+fn tie_faults(t: Target, files: [str]) -> str {
+    let out: [str] = [];
+    for f in files {
+        match tie_fault(t, f) {
+            null => {},
+            why? => { if !out.contains(why) { out.push(why); } },
+        }
+    }
+    out.join("; ")
+}
+
+// r[impl tools.bloom.scheduled+5]
+fn admit(w: Want, cat: {Target}, builds: bool) -> Slot @scans {
+    let t = w.target;
+    if !name_ok(t) {
+        return Slot { want = w, admit = Admit::Refused { why = f"`{t}` is not a target name" }, closure = [] };
+    }
+    if !(t in cat) {
+        return Slot { want = w, admit = Admit::Refused { why = f"unknown target `{t}`: the memex verify graph does not list it" }, closure = [] };
+    }
+    let tg = cat[t]!;
+    if tg.kind != "test" {
+        return Slot { want = w, admit = Admit::Refused { why = f"`{t}` is a {tg.kind} target, not a test" }, closure = [] };
+    }
+    if w.machine != "" {
+        if w.blockers.len() > 0 {
+            return Slot { want = w, admit = Admit::Refused { why = f"the machine's own checks fail, so no run can prove it: " + w.blockers.join("; ") }, closure = [] };
+        }
+        match search_fault(w, tg) {
+            null => {},
+            why? => return Slot { want = w, admit = Admit::Refused { why = f"`{t}` {why}" }, closure = [] },
+        }
+    }
+    if w.prop != null && w.blockers.len() > 0 {
+        return Slot { want = w, admit = Admit::Refused { why = "the property's static checks fail, so no run counts: " + w.blockers.join("; ") }, closure = [] };
+    }
+    let cl = closure_of(t, cat);
+    for c in cl {
+        if !(c in cat) {
+            return Slot { want = w, admit = Admit::Refused { why = f"`{t}` depends on `{c}`, which the graph does not list" }, closure = cl };
+        }
+        let ct = cat[c]!;
+        if runs_bloom(ct) {
+            return Slot { want = w, admit = Admit::Refused { why = f"`{c}` runs Bloom itself; Bloom never schedules its own run" }, closure = cl };
+        }
+        if ct.purity != "pure" {
+            return Slot { want = w, admit = Admit::Refused { why = f"`{c}` is {ct.purity}: it needs a browser or the environment, and Bloom never takes a Chrome slot" }, closure = cl };
+        }
+    }
+    let is_prop_target = false;
+    match shows_of(tg) {
+        Shows::Named { check_id } => {
+            if w.named == null || w.named!.name != check_id.name || w.named!.marker != check_id.rule || w.named!.about != check_id.about {
+                return Slot { want = w, admit = Admit::Refused { why = "named check, rule or implementation does not match the declaration" }, closure = cl };
+            }
+        },
+        Shows::Property { prop_id } => {
+            if w.prop == null || t != property_target_name(prop_id.rule, prop_id.prop) || w.prop!.design != prop_id.design || w.prop!.rule != prop_id.rule || w.prop!.prop != prop_id.prop {
+                return Slot { want = w, admit = Admit::Refused { why = "property target does not match the declared design, rule, and property" }, closure = cl };
+            }
+            is_prop_target = true;
+        },
+        _ => {
+            if w.named != null {
+                return Slot { want = w, admit = Admit::Refused { why = "this target returns no named check" }, closure = cl };
+            }
+            if w.prop != null {
+                return Slot { want = w, admit = Admit::Refused { why = "this target is not a sealed executable-property runner" }, closure = cl };
+            }
+        },
+    }
+    if !is_prop_target {
+        if w.tests.len() == 0 {
+            return Slot { want = w, admit = Admit::Refused { why = f"the requirement block names no `verify in` file, so nothing ties `{t}` to {w.rule}" }, closure = cl };
+        }
+        if !w.tests.any(|f: str| runs_file(tg, f)) {
+            return Slot { want = w, admit = Admit::Refused { why = f"`{t}` runs none of " + w.tests.join(", ") + ": it " + tie_faults(tg, w.tests) + f"; the target must run a file that holds r[verify {w.rule}]" }, closure = cl };
+        }
+    }
+    if !builds {
+        let need = cl.filter(|c: str| c != t && !cat[c]!.cached && (cat[c]!.kind != "test" || cat[c]!.lock));
+        if need.len() > 0 {
+            let names = need.map(|c: str| f"`{c}` ({cat[c]!.kind}, {short(cat[c]!.digest)})").join(", ");
+            return Slot { want = w, admit = Admit::Blocked { why = f"needs builds that are not cached: {names}; --builds lets the DAG build them" }, closure = cl, shows = shows_of(tg) };
+        }
+    }
+    Slot { want = w, admit = Admit::Admitted, closure = cl, shows = shows_of(tg) }
+}
+
+fn is_admitted(s: Slot) -> bool {
+    match s.admit {
+        Admit::Admitted => true,
+        _ => false,
+    }
+}
+
+// r[impl tools.bloom.scheduled+5]
+fn sched_plan(wants: [Want], cat: {Target}, builds: bool) -> SchedPlan {
+    let slots = wants.map(|w: Want| admit(w, cat, builds));
+    let submit: [str] = [];
+    for s in slots {
+        if is_admitted(s) && !submit.contains(s.want.target) { submit.push(s.want.target); }
+    }
+    SchedPlan { slots, submit = submit.sorted() }
+}
+
+// ------------------------------------------------------------------ Execution status
+
+// r[impl tools.bloom.scheduled+5]
+enum Exec {
+    /// The DAG ran the target and it passed, or it holds a passing
+    /// verdict for the current input digest (a cache hit).
+    Passed { digest: str, fresh: bool },
+    Failed { digest: str, detail: str },
+    /// Plan mode: no passing verdict for the current inputs.
+    Stale { digest: str },
+    Unrun { why: str },
+    Blocked { why: str },
+    Refused { why: str },
+}
+
+fn exec_met(e: Exec) -> bool {
+    match e {
+        Exec::Passed { .. } => true,
+        _ => false,
+    }
+}
+
+fn exec_word(e: Exec) -> str {
+    match e {
+        Exec::Passed { .. } => "passed",
+        Exec::Failed { .. } => "failed",
+        Exec::Stale { .. } => "stale",
+        Exec::Unrun { .. } => "unrun",
+        Exec::Blocked { .. } => "blocked",
+        Exec::Refused { .. } => "refused",
+    }
+}
+
+fn short(d: str) -> str { if d.len() > 12 { d.slice(0, 12) } else { d } }
+
+fn exec_detail(e: Exec) -> str {
+    match e {
+        Exec::Passed { digest, fresh } => if fresh { f"ran and passed at {short(digest)}" } else { f"cache hit: a pass at the current input digest {short(digest)}" },
+        Exec::Failed { digest, detail } => f"failed at {short(digest)}: {detail}",
+        Exec::Stale { digest } => f"no pass at the current input digest {short(digest)}; `spec design run` runs it",
+        Exec::Unrun { why } => why,
+        Exec::Blocked { why } => why,
+        Exec::Refused { why } => why,
+    }
+}
+
+/// What `memex verify --json` said about one target.
+struct DagResult {
+    status: str,
+    digest: str,
+    detail: str,
+    named: str? = null,
+}
+
+fn named_result(v: Value) -> str? {
+    match v.get("named_check") { Value::String(s) => s, _ => null }
+}
+
+fn has_check(s: Slot, named: str?) -> bool {
+    match s.shows {
+        Shows::Named { check_id } => named == bg_check_id(check_id),
+        Shows::Property { prop_id } => named == bg_property_id(prop_id),
+        _ => true,
+    }
+}
+
+fn results_of(src: str) -> {DagResult}! {
+    let line = "";
+    for l in src.split("\n") {
+        if l.trim().starts_with("{") { line = l.trim(); }
+    }
+    if line == "" {
+        raise "memex verify printed no JSON";
+    }
+    let v = parse::from_json_strict(line, true)?;
+    let arr: [Value] = match v.get("results") {
+        Value::Array(a) => a,
+        _ => [],
+    };
+    let out: {DagResult} = dict::new();
+    for x in arr {
+        let n = x.get("name").str_or("");
+        let code = x.get("exit_code").int_or(-1);
+        let err = x.get("error").str_or("");
+        let det = if err != "" { err } else if code >= 0 { f"exit {code}" } else { x.get("reason").str_or("") };
+        if n == "" || n in out { raise "missing or duplicate target in verify results: " + n; }
+        out[n] = DagResult { status = x.get("status").str_or(""), digest = x.get("digest").str_or(""), detail = det, named = named_result(x) };
+    }
+    out
+}
+
+fn first_failed(s: Slot, res: {DagResult}) -> str {
+    for c in s.closure {
+        match res.get(c) {
+            null => {},
+            r => if r!.status == "failed" { return c; },
+        }
+    }
+    ""
+}
+
+// r[impl tools.bloom.scheduled+5]
+/// The execution status of each slot. `res` is null in plan mode: then a
+/// target counts as passed only when the DAG already holds a pass for its
+/// current digest.
+fn exec_of(s: Slot, cat: {Target}, res: {DagResult}?) -> Exec {
+    match s.admit {
+        Admit::Refused { why } => return Exec::Refused { why },
+        Admit::Blocked { why } => return Exec::Blocked { why },
+        Admit::Admitted => {},
+    }
+    let t = s.want.target;
+    match res {
+        null => {
+            let tg = cat[t]!;
+            if tg.cached && tg.digest != "" && has_check(s, tg.named) { Exec::Passed { digest = tg.digest, fresh = false } } else { Exec::Stale { digest = tg.digest } }
+        },
+        rs => {
+            let r = rs!;
+            match r.get(t) {
+                null => {
+                    let bad = first_failed(s, r);
+                    let any = r.keys().sorted().filter(|k: str| r[k]!.status == "failed");
+                    Exec::Unrun { why = if bad != "" { f"not run: `{bad}` failed first" } else if any.len() > 0 { f"not run: memex verify stops at the first failure, and `{any[0]}` failed" } else { "not run: memex verify did not report it" } }
+                },
+                x => {
+                    let e = x!;
+                    // Bind both fresh and cached results to the admitted graph.
+                    // A different digest may be a valid run of a newer tree.
+                    let expected = cat[t]!.digest;
+                    if (e.status == "passed" || e.status == "cached") && (expected == "" || e.digest != expected) {
+                        Exec::Stale { digest = expected }
+                    } else if (e.status == "passed" || e.status == "cached") && !has_check(s, e.named) {
+                        Exec::Failed { digest = e.digest, detail = "missing or mismatched named check result" }
+                    } else if e.status == "passed" {
+                        Exec::Passed { digest = e.digest, fresh = true }
+                    } else if e.status == "cached" {
+                        Exec::Passed { digest = e.digest, fresh = false }
+                    } else if e.status == "failed" {
+                        Exec::Failed { digest = e.digest, detail = e.detail }
+                    } else {
+                        Exec::Unrun { why = f"memex verify reported `{e.status}`" }
+                    }
+                },
+            }
+        },
+    }
+}
+
+// ------------------------------------------------------------------ Report
+
+struct ExecRow {
+    slot: Slot,
+    exec: Exec,
+}
+
+fn exec_rows(p: SchedPlan, cat: {Target}, res: {DagResult}?) -> [ExecRow] {
+    p.slots.map(|s: Slot| ExecRow { slot = s, exec = exec_of(s, cat, res) })
+}
+
+/// The search of a machine counts as passed only when its structural
+/// checks all hold and the DAG passed its target at the current input
+/// digest, in this run or as a cache hit. Capped, violated, failed, stale,
+/// unrun, blocked and refused runs never count. Admission takes only a
+/// target whose command is the machine runner with the name of the machine.
+/// The command and the runner are part of the digest, so a pass at that
+/// digest, new or cached, is a run in which Lina gave the record.
+// r[impl tools.bloom.machines+5]
+fn machine_search_passed(r: ExecRow) -> bool {
+    r.slot.want.machine != "" && r.slot.want.blockers.len() == 0 && exec_met(r.exec)
+}
+
+/// One line about the search of a machine. It says what ran. What a pass
+/// is evidence of is in the verdict of the rule (`scope.lina`): a search
+/// that passed never shows a rule implemented on its own.
+// r[impl tools.bloom.scope+3]
+fn machine_verdict(r: ExecRow) -> str {
+    let name = r.slot.want.machine.split("/machine:").last() ?? r.slot.want.machine;
+    if machine_search_passed(r) {
+        f"machine {name}: search passed (checks hold, and the runner read one passed record of {name} with no cap at this digest); see the requirement for what this shows"
+    } else if r.slot.want.blockers.len() > 0 {
+        f"machine {name}: search does not count ({r.slot.want.blockers.len()} structural checks fail)"
+    } else {
+        f"machine {name}: search does not count (the search is {exec_word(r.exec)})"
+    }
+}
+
+fn runs_ok(rows: [ExecRow]) -> bool {
+    rows.all(|r: ExecRow| exec_met(r.exec))
+}
+
+fn word_count(rows: [ExecRow], w: str) -> int {
+    rows.filter(|r: ExecRow| exec_word(r.exec) == w).len()
+}
+
+fn runs_summary(rows: [ExecRow]) -> str {
+    let fresh = rows.filter(|r: ExecRow| match r.exec { Exec::Passed { fresh, .. } => fresh, _ => false }).len();
+    let pass = word_count(rows, "passed");
+    let parts = [
+        f"{pass} passed ({fresh} ran, {pass - fresh} cache hits)",
+        f"{word_count(rows, "failed")} failed",
+        f"{word_count(rows, "stale")} stale",
+        f"{word_count(rows, "unrun")} unrun",
+        f"{word_count(rows, "blocked")} blocked",
+        f"{word_count(rows, "refused")} refused",
+    ];
+    f"{rows.len()} scheduled tests: " + parts.join(", ")
+}
+
+/// True when sidecar property metrics match the admitted property's check file
+/// and do not contradict a passing DAG verdict with a stale non-passing status.
+fn prop_metrics_match(r: ExecRow, m: PropMetrics) -> bool {
+    match r.slot.shows {
+        Shows::Property { prop_id } => m.check_file == prop_id.file && (!exec_met(r.exec) || m.status == "passed"),
+        _ => false,
+    }
+}
+
+fn render_runs(p: SchedPlan, rows: [ExecRow], ran: bool) -> str {
+    let out: [str] = [];
+    let mode = if ran { "run" } else { "plan (nothing run)" };
+    out.push(f"spec design {mode}: submit " + (if p.submit.len() == 0 { "nothing" } else { p.submit.join(" ") }) + " to memex verify");
+    for r in rows {
+        let w = r.slot.want;
+        out.push(f"  {pad(exec_word(r.exec), 8)}{w.ob}  [{w.design}]");
+        out.push(f"          {exec_detail(r.exec)}");
+        match r.slot.shows {
+            Shows::NoRun => {},
+            sh => out.push(f"          {shows_detail(sh, w.rule)}"),
+        }
+        if w.machine != "" {
+            out.push(f"          {machine_verdict(r)}");
+        }
+        match w.prop {
+            null => {},
+            ep? => {
+                match read_prop_metrics(".", ep.design, ep.rule, ep.prop) {
+                    null => {},
+                    m? => {
+                        if prop_metrics_match(r, m) {
+                            let fresh_word = if exec_met(r.exec) { "current" } else { exec_word(r.exec) };
+                            out.push(f"          property {ep.prop}: {fresh_word}, {m.checked} cases checked, {m.skipped} skipped, bounds: {m.bounds} (check {m.check_file}::{m.check_fn}; impl {m.impl_ref}; not a proof)");
+                            if !exec_met(r.exec) && m.counterexample != "" {
+                                out.push(f"          counterexample: {m.counterexample} | replay: {m.replay}");
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+    out.push(runs_summary(rows));
+    out.join("\n")
+}
+
+fn runs_json(p: SchedPlan, rows: [ExecRow], ran: bool) -> str {
+    let lines: [str] = [];
+    for r in rows {
+        let d: {Value} = dict::new();
+        d["ob"] = vs(r.slot.want.ob);
+        d["rule"] = vs(r.slot.want.rule);
+        d["design"] = vs(r.slot.want.design);
+        d["target"] = vs(r.slot.want.target);
+        d["exec"] = vs(exec_word(r.exec));
+        d["passing"] = Value::Bool(exec_met(r.exec));
+        d["detail"] = vs(exec_detail(r.exec));
+        // What a pass shows, apart from `passing`: `file-run` names a file
+        // and no line of it, and `records` names machines.
+        d["shows"] = vs(shows_word(r.slot.shows));
+        match r.slot.shows {
+            Shows::Named { check_id } => {
+                d["check"] = vs(check_id.name);
+                d["file"] = vs(check_id.file);
+            },
+            Shows::Property { prop_id } => {
+                d["property"] = vs(prop_id.prop);
+                d["file"] = vs(prop_id.file);
+                d["proof"] = Value::Bool(false);
+                d["freshness"] = vs(if exec_met(r.exec) { "current" } else { exec_word(r.exec) });
+                match read_prop_metrics(".", prop_id.design, prop_id.rule, prop_id.prop) {
+                    null => {},
+                    m? => {
+                        if prop_metrics_match(r, m) {
+                            d["check_fn"] = vs(m.check_fn);
+                            d["impl_ref"] = vs(m.impl_ref);
+                            d["bounds"] = vs(m.bounds);
+                            d["cases_checked"] = Value::Number(m.checked.to_float());
+                            d["cases_skipped"] = Value::Number(m.skipped.to_float());
+                            if !exec_met(r.exec) && m.counterexample != "" {
+                                d["counterexample"] = vs(m.counterexample);
+                                d["replay"] = vs(m.replay);
+                            }
+                        }
+                    },
+                }
+            },
+            _ => {},
+        }
+        if r.slot.want.machine != "" {
+            d["machine"] = vs(r.slot.want.machine);
+            d["search_passed"] = Value::Bool(machine_search_passed(r));
+        }
+        match r.exec {
+            Exec::Passed { digest, fresh } => {
+                d["digest"] = vs(digest);
+                d["fresh"] = Value::Bool(fresh);
+            },
+            Exec::Failed { digest, .. } => { d["digest"] = vs(digest); },
+            Exec::Stale { digest } => { d["digest"] = vs(digest); },
+            _ => {},
+        }
+        lines.push(parse::to_json(Value::Object(d)) absolve |_| "{}");
+    }
+    let s: {Value} = dict::new();
+    s["mode"] = vs(if ran { "run" } else { "plan" });
+    s["submit"] = Value::Array(p.submit.map(|x: str| vs(x)));
+    for w in ["passed", "failed", "stale", "unrun", "blocked", "refused"] {
+        s[w] = Value::Number(word_count(rows, w).to_float());
+    }
+    s["ok"] = Value::Bool(runs_ok(rows));
+    lines.push(parse::to_json(Value::Object(s)) absolve |_| "{}");
+    lines.join("\n")
+}

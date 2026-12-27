@@ -1,0 +1,569 @@
+/// tools/memex-bloom/property-index.lina: reverse discovery of property check
+/// sites and implementation sites built directly on #696's shared compiler-fact
+/// index (`tools/memex-bloom/decl-index.lina`) and Lina compiler metadata
+/// (`lina meta tables`).
+///
+/// Reuses `decl-index.lina` directly with zero duplicate repository scanning:
+/// - `marker_files_for(repo, "verify", rule, null, true)` for reverse discovery
+///   of candidate check files (respecting overlays and caching disk greps).
+/// - `rule_index(repo, rule, null)` and `FileFacts.impl_links` for compiler-backed
+///   implementation site resolution at the rule's revision.
+/// - Reads `check` rows and resolved `check -> fn` call edges from `lina meta
+///   tables` to reject mere markers (uncalled functions, module-level comments,
+///   dead `if false` checks, and trivial constant-true bodies).
+
+use std::fs;
+use std::parse::Value;
+use "./compiler-json";
+use "./core";
+use "./decl-index";
+use "./lina-facts";
+use "./property-core";
+
+// ------------------------------------------------------------------ Check-file compiler table view (adds `check` rows on top of FileFacts)
+
+struct PropFnFact {
+    id: str,
+    file: str,
+    name: str,
+    owner: str,
+    kind: str,
+    ret: str,
+    line: int,
+    sig_hash: str,
+    body_hash: str,
+}
+
+struct PropAttrFact {
+    def: str,
+    def_kind: str,
+    name: str,
+    args: str,
+    file: str,
+    line: int,
+}
+
+struct PropCallFact {
+    caller: str,
+    callee: str,
+    callee_id: str,
+    resolved: bool,
+    line: int,
+}
+
+struct PropFileTable {
+    file: str,
+    imports: [str],
+    fns: [PropFnFact],
+    checks: [PropFnFact],
+    calls: [PropCallFact],
+    attrs: [PropAttrFact],
+}
+
+enum PropTableRead {
+    Known { tbl: PropFileTable },
+    Refused { why: str },
+}
+
+/// Parse the compiler tables of a candidate check file, retaining `kind == "check"`
+/// rows and resolved `check -> fn` call edges needed to verify executable check sites.
+// r[impl tools.bloom.properties]
+fn parse_prop_table(text: str, file: str) -> PropFileTable! @scans {
+    let doc = compiler_object(text, "the output of `lina meta tables` is no JSON object")?;
+    if text_col(doc, "metadata", "schema")? != "lina.meta.v1" {
+        raise "unknown metadata schema";
+    }
+    match doc.get("solved") {
+        Value::Bool(b) => {
+            if !b {
+                raise f"Lina did not solve {file} or an import, so its rows are no facts";
+            }
+        },
+        _ => raise "metadata output does not say whether the file is solved",
+    }
+    let modules = table_rows(doc, "modules", "missing `modules` table")?;
+    let imports: [str] = [];
+    let found_mod = false;
+    for m in modules {
+        if text_col(m, "modules", "file")? == file {
+            if !flag_col(m, "modules", "solved")? {
+                raise f"Lina did not solve module {file}";
+            }
+            imports = text_col(m, "modules", "imports")?.split(",").map(|p: str| p.trim()).filter(|p: str| p != "");
+            found_mod = true;
+        }
+    }
+    if !found_mod {
+        raise f"`modules` table has no row for {file}";
+    }
+
+    let fns: [PropFnFact] = [];
+    let checks: [PropFnFact] = [];
+    for r in table_rows(doc, "fns", "missing `fns` table")? {
+        let source = text_col(r, "fns", "file")?;
+        if source != file { continue; }
+        let kind = text_col(r, "fns", "kind")?;
+        let item = PropFnFact {
+            id = text_col(r, "fns", "id")?,
+            file = source,
+            name = text_col(r, "fns", "name")?,
+            owner = text_col(r, "fns", "owner")?,
+            kind,
+            ret = text_col(r, "fns", "ret")?,
+            line = int_col(r, "fns", "line")?,
+            sig_hash = text_col(r, "fns", "sig_hash")?,
+            body_hash = text_col(r, "fns", "body_hash")?,
+        };
+        if kind == "check" {
+            checks.push(item);
+        } else {
+            fns.push(item);
+        }
+    }
+
+    let calls: [PropCallFact] = [];
+    for r in table_rows(doc, "calls", "missing `calls` table")? {
+        if text_col(r, "calls", "file")? != file { continue; }
+        calls.push(PropCallFact {
+            caller = text_col(r, "calls", "caller")?,
+            callee = text_col(r, "calls", "callee")?,
+            callee_id = text_col(r, "calls", "callee_id")?,
+            resolved = flag_col(r, "calls", "resolved")?,
+            line = int_col(r, "calls", "line")?,
+        });
+    }
+
+    let attrs: [PropAttrFact] = [];
+    for r in table_rows(doc, "attrs", "missing `attrs` table")? {
+        let source = text_col(r, "attrs", "file")?;
+        if source != file { continue; }
+        let def_kind = match r.get("def_kind") {
+            Value::String(s) => s,
+            _ => raise "missing `def_kind` in `attrs` table",
+        };
+        attrs.push(PropAttrFact {
+            def = text_col(r, "attrs", "def")?,
+            def_kind,
+            name = text_col(r, "attrs", "name")?,
+            args = text_col(r, "attrs", "args")?,
+            file = source,
+            line = int_col(r, "attrs", "line")?,
+        });
+    }
+
+    PropFileTable { file, imports, fns, checks, calls, attrs }
+}
+
+/// Ask the Lina compiler for `file`'s tables, respecting `repo.overlay` via a
+/// scratch tree when overlays are active.
+fn prop_file_table(repo: Repo, file: str) -> PropTableRead @scans {
+    if !safe_rel(file) || !repo_has(repo, file) {
+        return PropTableRead::Refused { why = f"{file} does not exist" };
+    }
+    let read_err = "";
+    let txt = repo_read(repo, file) absolve |why| {
+        read_err = f"{why}";
+        ""
+    };
+    if read_err != "" {
+        return PropTableRead::Refused { why = read_err };
+    }
+    if txt.trim() == "" {
+        return PropTableRead::Refused { why = f"{file} is empty" };
+    }
+    read_prop_table_live(repo, file) absolve |why| PropTableRead::Refused { why = f"{why}" }
+}
+
+fn read_prop_table_live(repo: Repo, file: str) -> PropTableRead! @scans {
+    let raw = if repo.overlay.keys().len() == 0 {
+        tables_text(fs::realpath(repo.root)?, file)?
+    } else {
+        scratch_tables(repo, copy_list(repo, file), file)?
+    };
+    PropTableRead::Known { tbl = parse_prop_table(raw, file)? }
+}
+
+// ------------------------------------------------------------------ Check site resolution (via decl-index::marker_files_for)
+
+struct CheckHit {
+    file: str,
+    fn_id: str,
+    fn_name: str,
+    fn_ret: str,
+    fn_line: int,
+    marker_line: int,
+    check_line: int,
+    sig_hash: str,
+    body_hash: str,
+    file_hash: str,
+    imports: [str],
+    calls: [PropCallFact],
+}
+
+struct StaleCheckHit {
+    file: str,
+    def: str,
+    marker_line: int,
+    got_rev: int,
+    want_rev: int,
+}
+
+struct MereMarkerHit {
+    file: str,
+    def: str,
+    def_kind: str,
+    marker_line: int,
+    why: str,
+}
+
+enum CheckResolution {
+    Unique { hit: CheckHit },
+    Missing { why: str },
+    Ambiguous { hits: [CheckHit], why: str },
+    WrongRevision { stale: [StaleCheckHit], why: str },
+    MereMarker { hits: [MereMarkerHit], why: str },
+    Refused { errors: [str], why: str },
+}
+
+/// True when a function's source body is syntactically constant-true with zero
+/// outgoing calls (so it can never test anything real).
+fn is_trivial_check_fn(repo: Repo, file: str, fn_line: int, tbl: PropFileTable, fn_id: str) -> bool @scans {
+    let fn_calls = tbl.calls.filter(|c: PropCallFact| c.caller == fn_id);
+    if fn_calls.len() > 0 { return false; }
+    let lines = repo_lines(repo, file);
+    if fn_line < 1 || fn_line > lines.len() { return false; }
+    let (a, b) = item_region(lines, fn_line - 1);
+    let body = region_text(lines, (a, b));
+    let open = body.index_of("{");
+    let close = body.len() - 1;
+    if open == null || close <= open! { return false; }
+    let inner = body.slice(open! + 1, close).trim().trim_end_matches(";").trim();
+    is_syntactic_const_true(inner) || inner == "" || inner == "()"
+}
+
+/// True when the `check` line in `file` sits directly inside an `if false { ... }`
+/// dead-branch wrapper (static guard; sealed v2 report also enforces `unreached == 0`).
+fn check_is_dead_guarded(repo: Repo, file: str, check_line: int) -> bool @scans {
+    let lines = repo_lines(repo, file);
+    if check_line < 1 || check_line > lines.len() { return false; }
+    let ln = lines[check_line - 1].trim();
+    if ln.contains("if false") { return true; }
+    let i = check_line - 2;
+    let look = 0;
+    while i >= 0 && look < 4 {
+        let t = lines[i].trim();
+        if t.starts_with("if false") && t.ends_with("{") { return true; }
+        if t == "}" { break; }
+        i -= 1;
+        look += 1;
+    }
+    false
+}
+
+/// Reverse-discover the check site for `(rule, rev, prop)` across the repository
+/// by reusing `decl-index::marker_files_for` and verifying compiler facts.
+///
+/// Requires a property-specific verify/test marker (`r[verify RULE#PROP]` or
+/// `r[verify RULE+N#PROP]`) attached by the Lina compiler to a real `fn` that
+/// is actually called by a top-level `check` statement and is not trivially
+/// constant-true. Refuses missing, duplicate/ambiguous, wrong-revision, and
+/// mere-marker sites.
+// r[impl tools.bloom.properties]
+fn resolve_property_check(repo: Repo, rule: str, rev: int, prop: str) -> CheckResolution @scans {
+    let mi = marker_files_for(repo, "verify", rule, null, true);
+    if mi.errors.len() > 0 {
+        return CheckResolution::Refused { errors = mi.errors, why = mi.errors.join("; ") };
+    }
+    let files = mi.files.filter(|f: str| is_test_path(f) || f.ends_with(".check.lina"));
+
+    let valid: [CheckHit] = [];
+    let stale: [StaleCheckHit] = [];
+    let mere: [MereMarkerHit] = [];
+    let compile_errs: [str] = [];
+
+    for f in files {
+        let src = repo_read(repo, f) absolve |_| "";
+        // Only compile files that mention `#prop` (avoids unnecessary compiler
+        // runs on unrelated sibling tests of the same rule).
+        if !src.contains("#" + prop) { continue; }
+        match prop_file_table(repo, f) {
+            PropTableRead::Refused { why } => {
+                compile_errs.push(f"{f}: {why}");
+            },
+            PropTableRead::Known { tbl } => {
+                let file_hash = h12(src);
+                for a in tbl.attrs {
+                    if a.name != "r.verify" && a.name != "r.test" { continue; }
+                    let (marks, _odd) = parse_prop_marker_args(a.args);
+                    for m in marks {
+                        if m.rule != rule || m.prop != prop { continue; }
+                        if m.rev != rev {
+                            stale.push(StaleCheckHit {
+                                file = f, def = a.def, marker_line = a.line,
+                                got_rev = m.rev, want_rev = rev,
+                            });
+                            continue;
+                        }
+                        if a.def_kind != "fn" || a.def == "" {
+                            mere.push(MereMarkerHit {
+                                file = f, def = a.def, def_kind = a.def_kind, marker_line = a.line,
+                                why = f"marker on `{a.def_kind}` (not a check function)",
+                            });
+                            continue;
+                        }
+                        let fhits = tbl.fns.filter(|x: PropFnFact| x.id == a.def);
+                        if fhits.len() != 1 {
+                            mere.push(MereMarkerHit {
+                                file = f, def = a.def, def_kind = a.def_kind, marker_line = a.line,
+                                why = f"compiler found no unique fn definition `{a.def}`",
+                            });
+                            continue;
+                        }
+                        let fn_fact = fhits[0];
+                        let calling_checks: [PropFnFact] = [];
+                        for chk in tbl.checks {
+                            if tbl.calls.any(|c: PropCallFact| c.caller == chk.id && c.resolved && c.callee_id == fn_fact.id) {
+                                calling_checks.push(chk);
+                            }
+                        }
+                        if calling_checks.len() == 0 {
+                            mere.push(MereMarkerHit {
+                                file = f, def = a.def, def_kind = a.def_kind, marker_line = a.line,
+                                why = f"mere marker: fn `{fn_fact.name}` is not called by any `check` statement in {f}",
+                            });
+                            continue;
+                        }
+                        if calling_checks.all(|chk: PropFnFact| check_is_dead_guarded(repo, f, chk.line)) {
+                            mere.push(MereMarkerHit {
+                                file = f, def = a.def, def_kind = a.def_kind, marker_line = a.line,
+                                why = f"mere marker: `check` calling `{fn_fact.name}` is inside an unreachable `if false` branch",
+                            });
+                            continue;
+                        }
+                        if is_trivial_check_fn(repo, f, fn_fact.line, tbl, fn_fact.id) {
+                            mere.push(MereMarkerHit {
+                                file = f, def = a.def, def_kind = a.def_kind, marker_line = a.line,
+                                why = f"mere marker: fn `{fn_fact.name}` has a trivial constant-true body with no calls",
+                            });
+                            continue;
+                        }
+                        if !valid.any(|h: CheckHit| h.fn_id == fn_fact.id) {
+                            valid.push(CheckHit {
+                                file = f,
+                                fn_id = fn_fact.id,
+                                fn_name = fn_fact.name,
+                                fn_ret = fn_fact.ret,
+                                fn_line = fn_fact.line,
+                                marker_line = a.line,
+                                check_line = calling_checks[0].line,
+                                sig_hash = fn_fact.sig_hash,
+                                body_hash = fn_fact.body_hash,
+                                file_hash,
+                                imports = tbl.imports,
+                                calls = tbl.calls.filter(|c: PropCallFact| c.caller == fn_fact.id),
+                            });
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    if compile_errs.len() > 0 {
+        return CheckResolution::Refused {
+            errors = compile_errs,
+            why = "compiler could not solve candidate check file(s): " + compile_errs.join("; "),
+        };
+    }
+    if valid.len() > 1 {
+        let desc = valid.map(|h: CheckHit| f"{h.file}:{h.fn_line} ({h.fn_name})").join(", ");
+        return CheckResolution::Ambiguous {
+            hits = valid,
+            why = f"ambiguous check site for {rule}#{prop}: {valid.len()} functions carry r[verify {rule}#{prop}] ({desc})",
+        };
+    }
+    if valid.len() == 1 {
+        if stale.len() > 0 {
+            let s = stale[0];
+            return CheckResolution::WrongRevision {
+                stale,
+                why = f"{s.file}:{s.marker_line} marks {rule}#{prop} at revision {s.got_rev}, rule is at {s.want_rev}",
+            };
+        }
+        return CheckResolution::Unique { hit = valid[0] };
+    }
+    if stale.len() > 0 {
+        let s = stale[0];
+        return CheckResolution::WrongRevision {
+            stale,
+            why = f"{s.file}:{s.marker_line} marks {rule}#{prop} at revision {s.got_rev}, rule is at {s.want_rev}",
+        };
+    }
+    if mere.len() > 0 {
+        let m = mere[0];
+        return CheckResolution::MereMarker {
+            hits = mere,
+            why = f"{m.file}:{m.marker_line}: {m.why}",
+        };
+    }
+    let rev_sfx = if rev == 1 { "" } else { f"+{rev}" };
+    CheckResolution::Missing {
+        why = f"no executable check site carries r[verify {rule}{rev_sfx}#{prop}] in any repository test file",
+    }
+}
+
+// ------------------------------------------------------------------ Implementation site resolution (via decl-index::rule_index)
+
+struct ImplHit {
+    file: str,
+    def_id: str,
+    def_kind: str,
+    marker_line: int,
+    property_specific: bool,
+    file_hash: str,
+}
+
+struct StaleImplHit {
+    file: str,
+    def: str,
+    marker_line: int,
+    got_rev: int,
+    want_rev: int,
+}
+
+enum ImplResolution {
+    Repo { hits: [ImplHit], files: [str] },
+    Stdlib { modules: [str], calls: [str] },
+    WrongRevision { stale: [StaleImplHit], why: str },
+    Missing { why: str },
+    Refused { errors: [str], why: str },
+}
+
+/// Reverse-discover the implementation site(s) for `(rule, rev, prop)` by
+/// directly reusing #696's `decl-index::rule_index` and `FileFacts.impl_links`.
+///
+/// 1. Queries `rule_index(repo, rule, null)` for non-test `.lina` files with
+///    compiler-attached `r[impl RULE#PROP]` or `r[impl RULE]` at revision `rev`.
+/// 2. If no repo impl file carries `r[impl RULE]` and `check_hit` imports and
+///    calls a compiler-embedded `std::*` module (such as `std::dsu`), resolves
+///    honestly to `ImplResolution::Stdlib` (pinned via `lina-bin`).
+/// 3. Fails closed on incomplete compiler index, wrong-revision markers, or
+///    missing implementations.
+// r[impl tools.bloom.properties]
+fn resolve_property_impl(
+    repo: Repo,
+    rule: str,
+    rev: int,
+    prop: str,
+    check_hit: CheckHit?,
+) -> ImplResolution @scans {
+    let ri = rule_index(repo, rule, null);
+    if ri.errors.len() > 0 {
+        return ImplResolution::Refused {
+            errors = ri.errors,
+            why = "compiler could not solve candidate implementation file(s): " + ri.errors.join("; "),
+        };
+    }
+
+    let hits: [ImplHit] = [];
+    let stale: [StaleImplHit] = [];
+
+    for f in ri.files {
+        match ri.known.get(f) {
+            null => {},
+            ff? => {
+                let fhash = h12(repo_read(repo, f) absolve |_| "");
+                for a in ff.impl_links {
+                    let (marks, _odd) = parse_prop_marker_args(a.args);
+                    for m in marks {
+                        if m.rule != rule { continue; }
+                        if m.prop != null && m.prop! != prop { continue; }
+                        if m.rev != rev {
+                            stale.push(StaleImplHit {
+                                file = f, def = a.def, marker_line = a.line,
+                                got_rev = m.rev, want_rev = rev,
+                            });
+                            continue;
+                        }
+                        if a.kind == "module" || a.def == "" {
+                            continue;
+                        }
+                        hits.push(ImplHit {
+                            file = f,
+                            def_id = a.def,
+                            def_kind = a.kind,
+                            marker_line = a.line,
+                            property_specific = m.prop != null,
+                            file_hash = fhash,
+                        });
+                    }
+                }
+            },
+        }
+    }
+
+    if stale.len() > 0 && hits.len() == 0 {
+        let s = stale[0];
+        return ImplResolution::WrongRevision {
+            stale,
+            why = f"implementation {s.file}:{s.marker_line} marks {rule} at revision {s.got_rev}, rule is at {s.want_rev}",
+        };
+    }
+    if hits.len() > 0 {
+        let specific = hits.filter(|h: ImplHit| h.property_specific);
+        let chosen = if specific.len() > 0 { specific } else { hits };
+        let impl_files: [str] = [];
+        for h in chosen {
+            if !impl_files.contains(h.file) { impl_files.push(h.file); }
+        }
+        return ImplResolution::Repo { hits = chosen, files = impl_files.sorted() };
+    }
+
+    if check_hit != null {
+        let ch = check_hit!;
+        let std_mods = ch.imports.filter(|m: str| m.starts_with("std::") && !["std::fs", "std::cli", "std::parse", "std::process", "std::sys", "std::crypto", "std::regex", "std::json", "std::time"].contains(m));
+        if std_mods.len() > 0 {
+            let called: [str] = [];
+            match prop_file_table(repo, ch.file) {
+                PropTableRead::Known { tbl } => {
+                    for sm in std_mods {
+                        let short_mod = sm.slice(5, sm.len());
+                        for c in tbl.calls {
+                            if c.callee.starts_with(short_mod + "::") || c.callee.starts_with(sm + "::") {
+                                if !called.contains(c.callee) { called.push(c.callee); }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if called.len() > 0 {
+                return ImplResolution::Stdlib { modules = std_mods.sorted(), calls = called.sorted() };
+            }
+        }
+    }
+
+    let rev_sfx = if rev == 1 { "" } else { f"+{rev}" };
+    ImplResolution::Missing {
+        why = f"no implementation definition carries r[impl {rule}{rev_sfx}] (or r[impl {rule}{rev_sfx}#{prop}]), and no stdlib module call was resolved",
+    }
+}
+
+/// Format a concise human-readable description of an `ImplResolution`.
+fn impl_summary(ir: ImplResolution) -> str {
+    match ir {
+        ImplResolution::Repo { hits, .. } => hits.map(|h: ImplHit| f"{h.def_id} ({h.file}:{h.marker_line})").join(", "),
+        ImplResolution::Stdlib { modules, calls } => f"stdlib " + modules.join(", ") + f" via lina-bin ({calls.len()} calls: " + calls.slice(0, if calls.len() > 4 { 4 } else { calls.len() }).join(", ") + ")",
+        ImplResolution::WrongRevision { why, .. } => why,
+        ImplResolution::Missing { why } => why,
+        ImplResolution::Refused { why, .. } => why,
+    }
+}
+
+/// Repository implementation files discovered for a property (empty for stdlib-only).
+fn impl_files_of(ir: ImplResolution) -> [str] {
+    match ir {
+        ImplResolution::Repo { files, .. } => files,
+        _ => [],
+    }
+}

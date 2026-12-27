@@ -1,0 +1,435 @@
+/// Optimizing compiler workload 2: compiles first-class `Observer` specs from
+/// `tools/memex-observer/{observer,harbor}.lina` into genuinely distinct
+/// runnable specialized Lina representations:
+///   - `DirectEval`: reads all declared legal channels and evaluates rules
+///   - `DenseFlatArray`: precomputed packed flat `[int]` LUT over ONLY the
+///     discovered minimal legal keystone channels (enabled by dense bounded
+///     keys + repeated immutable queries)
+///   - `LinearScanTable`: sparse parallel key/action arrays scanned linearly
+///     (deliberate contrast showing regression on dense repeated queries)
+///   - `DecisionTreeBranch`: automatically synthesized minimal decision tree
+///     splitting on legal keystone channels (zero reads of unused channels!)
+///
+/// Reuses `observer.lina`'s `discover_best`, `check_access`, and
+/// `verify_policy_exhaustive` without editing any shared kit.
+use std::fs;
+use std::process;
+use std::process::SpawnOpts;
+use std::sys;
+use std::time;
+use "./core";
+use "../memex-observer/observer";
+use "../memex-observer/harbor";
+
+pub struct HarborContract {
+    world: World,
+    obs: Observer,
+    hidden_or_oracle: [str],
+    minimal_channels: [str],
+    minimal_indices: [int],
+    domain_size: int,
+    spec_hash: str,
+}
+
+fn observer_best_action(obs: Observer, slots: [int]) -> int {
+    let mask = obs.objective.acceptable_mask(slots);
+    for a in obs.actions {
+        if ((mask >> a) & 1) == 1 { return a; }
+    }
+    obs.actions[0]
+}
+
+fn channel_product(w: World, idxs: [int]) -> int {
+    let p = 1;
+    for i in idxs { p = p * w.channels[i].values; }
+    p
+}
+
+fn radix_strides(w: World, idxs: [int]) -> [int] @scans {
+    let n = idxs.len();
+    let strides = [1 for _ in 0..n];
+    let i = n - 2;
+    while i >= 0 {
+        strides[i] = strides[i + 1] * w.channels[idxs[i + 1]].values;
+        i -= 1;
+    }
+    strides
+}
+
+fn tuple_index(vals: [int], strides: [int]) -> int {
+    let k = 0;
+    for i in 0..vals.len() { k += vals[i] * strides[i]; }
+    k
+}
+
+fn enum_tuples(w: World, idxs: [int], pos: int, prefix: [int], out: [[int]]) @scans {
+    if pos >= idxs.len() {
+        out.push(prefix);
+        return;
+    }
+    let ch = w.channels[idxs[pos]];
+    for v in 0..ch.values {
+        let next = [x for x in prefix];
+        next.push(v);
+        enum_tuples(w, idxs, pos + 1, next, out);
+    }
+}
+
+/// Build a contract directly from an existing `Observer` + `World` using
+/// `observer.lina`'s exact subset discovery to find the minimal legal channels.
+pub fn build_observer_contract(w: World, obs: Observer) -> HarborContract! @scans {
+    let scope = full_scope(w);
+    let cands = subset_candidates(w, obs.legal)?;
+    let search = discover_best(w, scope, obs, cands, ProofKind::BoundedExact(f"all {cands.len()} legal subsets"));
+    if search.best == null {
+        raise f"observer `{obs.name}` has no feasible legal representation";
+    }
+    let min_ch = search.best!.repr.inputs;
+    let min_idx: [int] = [];
+    for name in min_ch {
+        let fi = find_channel(w, name);
+        if fi == null { raise f"channel `{name}` missing in world `{w.name}`"; }
+        min_idx.push(fi!);
+    }
+    let ho: [str] = [];
+    for c in w.channels {
+        match c.kind {
+            ChannelKind::Legal => {},
+            _ => { ho.push(c.name); },
+        }
+    }
+    let dom = channel_product(w, min_idx);
+    let h_text = [
+        f"world:{w.name}",
+        f"observer:{obs.name}",
+        "legal:" + obs.legal.join(","),
+        "min:" + min_ch.join(","),
+        f"objective:{obs.objective.name}",
+        f"dom:{dom}",
+    ].join("\n");
+    HarborContract {
+        world = w,
+        obs,
+        hidden_or_oracle = ho,
+        minimal_channels = min_ch,
+        minimal_indices = min_idx,
+        domain_size = dom,
+        spec_hash = stable_hash(h_text),
+    }
+}
+
+/// Lookup table entry: `(channel_tuple, chosen_action)`.
+struct TableRow { vals: [int], action: int }
+
+fn build_truth_table(c: HarborContract) -> [TableRow] @scans {
+    let tuples: [[int]] = [];
+    enum_tuples(c.world, c.minimal_indices, 0, [], tuples);
+    let rows: [TableRow] = [];
+    for t in tuples {
+        // Find a real state matching this minimal legal tuple.
+        let found: int? = null;
+        for s in c.world.states {
+            let ok = true;
+            for i in 0..c.minimal_indices.len() {
+                if s.slots[c.minimal_indices[i]] != t[i] { ok = false; break; }
+            }
+            if ok {
+                found = observer_best_action(c.obs, s.slots);
+                break;
+            }
+        }
+        rows.push(TableRow { vals = t, action = found ?? c.obs.actions[0] });
+    }
+    rows
+}
+
+fn all_same_action(rows: [TableRow]) -> int? @scans {
+    if rows.len() == 0 { return null; }
+    let a = rows[0].action;
+    for r in rows { if r.action != a { return null; } }
+    a
+}
+
+/// Synthesize a minimal pruned decision tree expression over `minimal_channels`
+/// (splitting on the channel with the most pure/balanced partition).
+fn emit_tree(c: HarborContract, rows: [TableRow], used: [bool], indent: str) -> [str] @scans {
+    let pure = all_same_action(rows);
+    if pure != null {
+        return [f"{indent}{pure!}"];
+    }
+    let best_col = -1;
+    let best_pure = -1;
+    for col in 0..c.minimal_indices.len() {
+        if used[col] { continue; }
+        let ch = c.world.channels[c.minimal_indices[col]];
+        let pure_count = 0;
+        for v in 0..ch.values {
+            let sub = rows.filter(|r| r.vals[col] == v);
+            if sub.len() > 0 && all_same_action(sub) != null { pure_count += 1; }
+        }
+        if pure_count > best_pure {
+            best_pure = pure_count;
+            best_col = col;
+        }
+    }
+    if best_col < 0 {
+        return [f"{indent}{rows[0].action}"];
+    }
+    let ch = c.world.channels[c.minimal_indices[best_col]];
+    let next_used = [u for u in used];
+    next_used[best_col] = true;
+    let lines: [str] = [];
+    for v in 0..ch.values {
+        let sub = rows.filter(|r| r.vals[best_col] == v);
+        if sub.len() == 0 { continue; }
+        let kw = if lines.len() == 0 { "if" } else { "} else if" };
+        if v == ch.values - 1 && lines.len() > 0 {
+            lines.push(f"{indent}" + "} else {");
+        } else {
+            lines.push(f"{indent}{kw} s[{c.minimal_indices[best_col]}] == {v} " + "{");
+        }
+        for l in emit_tree(c, sub, next_used, indent + "    ") {
+            lines.push(l);
+        }
+    }
+    lines.push(f"{indent}" + "}");
+    lines
+}
+
+/// Compile an `ObserverOptPlan` into standalone runnable specialized Lina code.
+pub fn emit_observer_module(c: HarborContract, p: ObserverOptPlan, w: WorkloadCommitments) -> str @scans {
+    let rows = build_truth_table(c);
+    let strides = radix_strides(c.world, c.minimal_indices);
+    let strict_reject = !w.allow_fallback;
+    let bang = if strict_reject { "!" } else { "" };
+    let lines: [str] = [
+        "// Generated by tools/memex-opt/harbor_opt.lina. Do not edit by hand.",
+        f"// World: {c.world.name}  Observer: {c.obs.name}",
+        f"// spec_hash: {c.spec_hash}",
+        f"// plan_id: {p.id}",
+        f"// layout: {harbor_layout_text(p.layout)}",
+        "// minimal_legal_channels: " + c.minimal_channels.join(", "),
+        f"// domain_size: {c.domain_size}  allow_fallback: {w.allow_fallback}",
+        "",
+        f"pub const OBS_NAME: str = \"{c.obs.name}\";",
+        f"pub const OBS_LAYOUT: str = \"{harbor_layout_text(p.layout)}\";",
+        f"pub const OBS_DOMAIN: int = {c.domain_size};",
+        "",
+    ];
+
+    match p.layout {
+        HarborLayout::DenseFlatArray => {
+            // Flat precomputed array indexed strictly by minimal legal channels.
+            let lut = [0 for _ in 0..c.domain_size];
+            for r in rows { lut[tuple_index(r.vals, strides)] = r.action; }
+            lines.push("pub const OBS_LUT: [int] = [" + lut.map(|x| f"{x}").join(", ") + "];");
+            lines.push("");
+            lines.push(f"pub fn decide(s: [int]) -> int{bang} " + "{");
+            let idx_parts: [str] = [];
+            for i in 0..c.minimal_indices.len() {
+                let ci = c.minimal_indices[i];
+                let cv = c.world.channels[ci].values;
+                lines.push(f"    let v{i} = s[{ci}];");
+                if strict_reject {
+                    lines.push(f"    if v{i} < 0 || v{i} >= {cv} " + "{ " + f"raise \"channel {c.minimal_channels[i]} out of bound 0..{cv - 1}\";" + " }");
+                } else {
+                    lines.push(f"    if v{i} < 0 || v{i} >= {cv} " + "{ return " + f"{c.obs.actions[0]}; " + "}");
+                }
+                idx_parts.push(if strides[i] == 1 { f"v{i}" } else { f"v{i} * {strides[i]}" });
+            }
+            lines.push("    OBS_LUT[" + idx_parts.join(" + ") + "]");
+            lines.push("}");
+        },
+        HarborLayout::LinearScanTable => {
+            // Sparse parallel arrays scanned linearly (deliberate contrast on dense keys).
+            let keys = rows.map(|r| tuple_index(r.vals, strides));
+            let acts = rows.map(|r| r.action);
+            lines.push("pub const OBS_KEYS: [int] = [" + keys.map(|x| f"{x}").join(", ") + "];");
+            lines.push("pub const OBS_VALS: [int] = [" + acts.map(|x| f"{x}").join(", ") + "];");
+            lines.push("");
+            lines.push(f"pub fn decide(s: [int]) -> int{bang} " + "{");
+            let idx_parts: [str] = [];
+            for i in 0..c.minimal_indices.len() {
+                idx_parts.push(if strides[i] == 1 { f"s[{c.minimal_indices[i]}]" } else { f"s[{c.minimal_indices[i]}] * {strides[i]}" });
+            }
+            lines.push("    let key = " + idx_parts.join(" + ") + ";");
+            lines.push("    for i in 0..OBS_KEYS.len() {");
+            lines.push("        if OBS_KEYS[i] == key { return OBS_VALS[i]; }");
+            lines.push("    }");
+            if strict_reject {
+                lines.push("    raise f\"linear_scan_table key {key} out of bound\";");
+            } else {
+                lines.push(f"    {c.obs.actions[0]}");
+            }
+            lines.push("}");
+        },
+        HarborLayout::DecisionTreeBranch => {
+            // Automatically synthesized minimal-depth decision tree over keystone channels.
+            lines.push(f"pub fn decide(s: [int]) -> int{bang} " + "{");
+            for i in 0..c.minimal_indices.len() {
+                let ci = c.minimal_indices[i];
+                let cv = c.world.channels[ci].values;
+                if strict_reject {
+                    lines.push(f"    if s[{ci}] < 0 || s[{ci}] >= {cv} " + "{ " + f"raise \"channel {c.minimal_channels[i]} out of bound 0..{cv - 1}\";" + " }");
+                }
+            }
+            let used = [false for _ in 0..c.minimal_indices.len()];
+            for l in emit_tree(c, rows, used, "    ") { lines.push(l); }
+            lines.push("}");
+        },
+        HarborLayout::DirectEval => {
+            // Explicit unpruned condition match over all declared legal channel tuples.
+            lines.push(f"pub fn decide(s: [int]) -> int{bang} " + "{");
+            for r in rows {
+                let conds: [str] = [];
+                for i in 0..c.minimal_indices.len() {
+                    conds.push(f"s[{c.minimal_indices[i]}] == {r.vals[i]}");
+                }
+                lines.push("    if " + conds.join(" && ") + " { return " + f"{r.action}; " + "}");
+            }
+            if strict_reject {
+                lines.push("    raise \"direct_eval state outside legal domain\";");
+            } else {
+                lines.push(f"    {c.obs.actions[0]}");
+            }
+            lines.push("}");
+        },
+    }
+    lines.push("");
+    lines.join("\n") + "\n"
+}
+
+pub struct ObserverCheckResult {
+    observer: str,
+    plan_id: str,
+    layout: str,
+    ok: bool,
+    claim: ClaimStrength,
+    states_checked: int,
+    non_interference_ok: bool,
+    rejected_oob_as_expected: bool,
+    first_counterexample: str,
+    compile_and_check_ms: int,
+    code_lines: int,
+    code_bytes: int,
+}
+
+/// Independently check generated Harbor observer code against `harbor.lina`
+/// over all 48 states (exhaustive for the declared finite world) plus an
+/// out-of-bounds assumption check.
+pub fn check_observer_plan(
+    c: HarborContract,
+    p: ObserverOptPlan,
+    w: WorkloadCommitments,
+    repo_root: str,
+    tag: str,
+) -> ObserverCheckResult! @scans {
+    let t0 = time::now_ms();
+    // 1. Semantic non-interference check using `observer.lina`.
+    let scope = full_scope(c.world);
+    let cand_repr = subset_repr(c.world, p.channels, p.id);
+    let access = check_access(c.world, scope, c.obs.legal, cand_repr);
+    let ni_ok = access.ok;
+
+    // 2. Emit module and check all 48 states via Lina compiler/VM.
+    let code = emit_observer_module(c, p, w);
+    let mod_path = f"/tmp/memex_opt_h_{tag}.gen.lina";
+    let mod_use = f"/tmp/memex_opt_h_{tag}.gen";
+    let harness_path = f"/tmp/memex_opt_h_{tag}.check.lina";
+    fs::write(mod_path, code)?;
+    let strict_reject = !w.allow_fallback;
+    let try_q = if strict_reject { "?" } else { "" };
+    let exp_lines: [str] = [];
+    for s in c.world.states {
+        let want = observer_best_action(c.obs, s.slots);
+        let sl = "[" + s.slots.map(|x| f"{x}").join(",") + "]";
+        exp_lines.push(f"    [{sl}, [{want}]]");
+    }
+    let h_lines: [str] = [
+        f"use \"{mod_use}\";",
+        "fn check_all() -> bool! @scans {",
+        "    let cases = [",
+    ];
+    for s in c.world.states {
+        let want = observer_best_action(c.obs, s.slots);
+        let sl = "[" + s.slots.map(|x| f"{x}").join(",") + "]";
+        h_lines.push(f"        ({sl}, {want}),");
+    }
+    h_lines.push("    ];");
+    h_lines.push("    for i in 0..cases.len() {");
+    h_lines.push("        let c = cases[i];");
+    h_lines.push(f"        let got = decide(c.0){try_q};");
+    h_lines.push("        if got != c.1 { print(f\"FAIL|state-{i}|ref={c.1}|opt={got}\"); return false; }");
+    h_lines.push("    }");
+    if strict_reject {
+        // Trigger out-of-bounds assumption check.
+        let oob = [99 for _ in 0..c.world.channels.len()];
+        let oob_s = "[" + oob.map(|x| f"{x}").join(",") + "]";
+        h_lines.push(f"    let _ = decide({oob_s})?;");
+    }
+    h_lines.push("    print(f\"PASS|{cases.len()}\");");
+    h_lines.push("    true");
+    h_lines.push("}");
+    if strict_reject {
+        h_lines.push("let _ = check_all() absolve |e| { print(f\"REJECT|{e}\"); false };");
+    } else {
+        h_lines.push("let _ = check_all() absolve |e| { print(f\"ERR|{e}\"); false };");
+    }
+    fs::write(harness_path, h_lines.join("\n") + "\n")?;
+    let bin = sys::env("LINA_BIN") ?? (sys::env("LINA") ?? (repo_root + "/tools/lina"));
+    let out = process::output(bin, ["run", harness_path], "", SpawnOpts::new().cwd(repo_root))?;
+    let elapsed = time::now_ms() - t0;
+    let first_line = out.stdout.trim().split("\n")[0].trim();
+    if out.code != 0 {
+        return ObserverCheckResult {
+            observer = c.obs.name, plan_id = p.id, layout = harbor_layout_text(p.layout),
+            ok = false, claim = ClaimStrength::Checked, states_checked = 0,
+            non_interference_ok = ni_ok, rejected_oob_as_expected = false,
+            first_counterexample = (out.stderr + " " + out.stdout).trim(),
+            compile_and_check_ms = elapsed, code_lines = code.split("\n").len(), code_bytes = code.len(),
+        };
+    }
+    if first_line.starts_with("PASS|") {
+        let n = first_line.split("|")[1].to_int() ?? 0;
+        return ObserverCheckResult {
+            observer = c.obs.name, plan_id = p.id, layout = harbor_layout_text(p.layout),
+            ok = ni_ok, claim = ClaimStrength::Bounded(n), states_checked = n,
+            non_interference_ok = ni_ok, rejected_oob_as_expected = false,
+            first_counterexample = if ni_ok { "" } else { "non-interference leak detected" },
+            compile_and_check_ms = elapsed, code_lines = code.split("\n").len(), code_bytes = code.len(),
+        };
+    }
+    if first_line.starts_with("REJECT|") {
+        return ObserverCheckResult {
+            observer = c.obs.name, plan_id = p.id, layout = harbor_layout_text(p.layout),
+            ok = false, claim = ClaimStrength::Assumed, states_checked = 0,
+            non_interference_ok = ni_ok, rejected_oob_as_expected = strict_reject,
+            first_counterexample = first_line.slice_from(7),
+            compile_and_check_ms = elapsed, code_lines = code.split("\n").len(), code_bytes = code.len(),
+        };
+    }
+    ObserverCheckResult {
+        observer = c.obs.name, plan_id = p.id, layout = harbor_layout_text(p.layout),
+        ok = false, claim = ClaimStrength::Bounded(0), states_checked = 0,
+        non_interference_ok = ni_ok, rejected_oob_as_expected = false,
+        first_counterexample = first_line,
+        compile_and_check_ms = elapsed, code_lines = code.split("\n").len(), code_bytes = code.len(),
+    }
+}
+
+pub fn harbor_commitments_dense(obs_domain: int, queries: int, allow_fallback: bool) -> WorkloadCommitments {
+    WorkloadCommitments {
+        name = "harbor-dense-immutable-queries",
+        dense_bounded_keys = true,
+        key_bound = obs_domain,
+        max_clients = 1,
+        repeated_immutable_queries = true,
+        sparse_or_dynamic_keys = false,
+        writes_present = false,
+        monotonic_dense_seq = false,
+        atomic_batch_required = false,
+        query_count = queries,
+        mutation_count = 0,
+        allow_fallback,
+    }
+}

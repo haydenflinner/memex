@@ -1,0 +1,738 @@
+/// tools/memex-bloom/decl-index.lina: compiler-backed declaration lookup
+/// and reverse marker discovery for Bloom Design Lina declarations.
+///
+/// Resolves a Lina declaration (`fn`, `struct`, `enum`, `const`) through:
+///   1. Lina compiler facts (`lina meta tables`, via `lina-facts.lina`),
+///   2. Scoped module / path constraint and enclosing owner (`Owner.method`),
+///   3. Declaration kind and name,
+///   4. Current `r[impl <rule>]` backlink at the rule's revision.
+///
+/// Fails closed on missing, stale, ambiguous or incomplete compiler index
+/// with deterministic, actionable diagnostics.
+///
+/// Shared lookup interface for `flora-lina.lina`, `flora-flowchart.lina`,
+/// `kit.lina` and sibling tools (executable properties / reverse discovery).
+
+use std::fs;
+use std::process;
+use "./core";
+use "./lina-facts";
+
+// ------------------------------------------------------------------ Public types
+
+/// What a design declaration asks to resolve.
+struct DeclQuery {
+    /// Spec rule id (without `+N`).
+    rule: str,
+    /// Current revision of `rule` in `spec/chapters`.
+    rev: int,
+    /// Declaration kind: `"fn"`, `"struct"`, `"enum"`, or `"const"`.
+    kind: str,
+    /// Declaration name: `"pack"` for top-level or `"Owner.method"` for a method.
+    name: str,
+    /// Optional path constraint: null (repo-wide), a directory/module prefix
+    /// (`"tools/memex-bloom"` or `"tools/memex-bloom/"`), or an explicit
+    /// `.lina` / `.memex` file path (`"tools/memex-bloom/core.lina"`).
+    scope: str? = null,
+}
+
+/// One resolved Lina declaration.
+struct DeclHit {
+    file: str,
+    def_id: str,
+    kind: str,
+    name: str,
+    owner: str,
+    line: int,
+    sig: str,
+    sig_hash: str,
+    body_hash: str,
+    link_lines: [int],
+    via_owner: bool,
+    from_compiler: bool,
+}
+
+/// One declaration whose `r[impl]` marker names a stale revision of the rule.
+struct StaleHit {
+    file: str,
+    def_id: str,
+    kind: str,
+    name: str,
+    line: int,
+    marker_line: int,
+    got_rev: int,
+    want_rev: int,
+}
+
+/// Result of resolving one `DeclQuery`. Zero sentinels: every failure
+/// mode is a distinct typed variant with deterministic, sorted details.
+enum DeclResolution {
+    Unique { hit: DeclHit },
+    Missing { why: str },
+    Stale { hits: [StaleHit], why: str },
+    Ambiguous { hits: [DeclHit], why: str },
+    Incomplete { errors: [str], why: str },
+}
+
+/// Candidate `.lina` files carrying `r[<verb> <rule>]` (at any revision)
+/// inside `scope_prefix`, plus any deterministic discovery errors.
+struct MarkerIndex {
+    verb: str,
+    rule: str,
+    scope_prefix: str,
+    files: [str],
+    errors: [str],
+}
+
+/// Compiler-backed index of candidate `.lina` files carrying `r[impl <rule>]`
+/// (at any revision) inside `scope_prefix`.
+struct RuleIndex {
+    rule: str,
+    scope_prefix: str,
+    files: [str],
+    known: {FileFacts},
+    errors: [str],
+}
+
+/// Detailed compiler or explicit-file inspection of one declaration inside
+/// a single explicit `.lina` file.
+struct ExplicitCheck {
+    found: bool,
+    from_compiler: bool,
+    def_id: str,
+    line: int,
+    sig: str,
+    sig_hash: str,
+    body_hash: str,
+    linked: bool,
+    via_owner: bool,
+    link_lines: [int],
+    stale_rev: int,
+    stale_line: int,
+    fields: [FieldFact],
+    text: str,
+    why: str,
+}
+
+// ------------------------------------------------------------------ Scope helpers
+
+/// True when `s` is a valid repository-relative path or directory scope
+/// (`"dir"` or `"dir/"`, with at most one trailing slash).
+fn safe_scope(s: str) -> bool {
+    if s == "" || s.ends_with("//") { return false; }
+    let trimmed = if s.ends_with("/") { s.slice(0, s.len() - 1) } else { s };
+    safe_rel(trimmed)
+}
+
+/// True when `scope` constrains resolution to a single explicit Lina file.
+fn is_explicit_file(scope: str?) -> bool {
+    match scope {
+        null => false,
+        s? => is_lina_path(s),
+    }
+}
+
+/// Normalized scope prefix: `""` for repo-wide, exact file path for an
+/// explicit file, or `"dir/"` for a directory/module scope.
+fn scope_prefix_of(scope: str?) -> str {
+    match scope {
+        null => "",
+        s? => {
+            if s == "" { "" }
+            else if is_lina_path(s) { s }
+            else { s.trim_end_matches("/") + "/" }
+        },
+    }
+}
+
+fn split_owner_name(name: str) -> (str, str) {
+    match name.split_once(".") {
+        null => ("", name),
+        pair => pair!,
+    }
+}
+
+fn rev_label(rule: str, rev: int) -> str {
+    if rev <= 1 { rule } else { f"{rule}+{rev}" }
+}
+
+// ------------------------------------------------------------------ Reverse marker discovery
+
+const SKIP_DIRS: [str] = [".git", "target", "node_modules", ".venv", "dist", "dist-lit", "pkg", ".next", "build"];
+
+/// Walk `dir` relative to `root` to find `.lina` files mentioning `needle`
+/// when `root` is not a git worktree (e.g., temporary test directories).
+fn walk_lina_files(root: str, rel_dir: str, needle: str, out: [str], errors: [str]) @scans {
+    let full = if rel_dir == "" { root } else { root + "/" + rel_dir };
+    let entries = fs::list_dir(full) absolve |why| {
+        errors.push(f"cannot list {full}: {why}");
+        []
+    };
+    for e in entries.sorted() {
+        let base = trace_basename(e);
+        if base == "" || base.starts_with(".") || SKIP_DIRS.contains(base) { continue; }
+        let rel = if rel_dir == "" { base } else { rel_dir + "/" + base };
+        let path = root + "/" + rel;
+        if fs::is_dir(path) {
+            walk_lina_files(root, rel, needle, out, errors);
+        } else if rel.ends_with(".lina") && fs::is_file(path) {
+            let txt = fs::read(path) absolve |why| {
+                errors.push(f"cannot read {rel}: {why}");
+                ""
+            };
+            if txt.contains(needle) { out.push(rel); }
+        }
+    }
+}
+
+/// Disk `.lina` files under `repo.root` containing literal `rule`. Cached
+/// per `rule` on `repo` so multiple checks in one run share one scan.
+fn disk_lina_mentions(repo: Repo, rule: str) -> ([str], [str]) @scans {
+    if rule in repo.grep_errs {
+        return ([], [repo.grep_errs[rule]!]);
+    }
+    match repo.grep_hits.get(rule) {
+        null => {},
+        hit? => return (hit, []),
+    }
+    if fs::exists(repo.root + "/.git") {
+        let out = process::output("git", ["-C", repo.root, "grep", "-I", "-l", "-F", "--untracked", "-e", rule, "--", "*.lina"], "") absolve |why| {
+            process::Output { code = 127, stdout = "", stderr = f"{why}" }
+        };
+        if out.code == 1 && out.stderr.trim() == "" {
+            repo.grep_hits[rule] = [];
+            return ([], []);
+        }
+        if out.code != 0 {
+            let msg = f"git grep for `{rule}` failed (exit {out.code}): {out.stderr.trim()}";
+            repo.grep_errs[rule] = msg;
+            return ([], [msg]);
+        }
+        let hits = out.stdout.split("\n").map(|l: str| l.trim()).filter(|l: str| l != "").sorted();
+        repo.grep_hits[rule] = hits;
+        return (hits, []);
+    }
+    let hits: [str] = [];
+    let errs: [str] = [];
+    walk_lina_files(repo.root, "", rule, hits, errs);
+    let sorted_hits = hits.sorted();
+    if errs.len() > 0 {
+        let msg = errs.sorted().join("; ");
+        repo.grep_errs[rule] = msg;
+        return (sorted_hits, errs.sorted());
+    }
+    repo.grep_hits[rule] = sorted_hits;
+    (sorted_hits, [])
+}
+
+fn verb_matches(m: MarkerRef, verb: str) -> bool {
+    if verb == "verify" { m.verb == "verify" || m.verb == "test" } else { m.verb == verb }
+}
+
+/// Discover all `.lina` files carrying `r[<verb> <rule>]` (at any revision)
+/// within `scope`. Respects `repo.overlay` additions, edits and removals.
+/// Fails closed with deterministic `errors` if disk discovery fails.
+fn marker_files_for(repo: Repo, verb: str, rule: str, scope: str?, include_tests: bool) -> MarkerIndex @scans {
+    let prefix = scope_prefix_of(scope);
+    if is_explicit_file(scope) {
+        let f = scope!;
+        if !safe_rel(f) || !repo_has(repo, f) {
+            return MarkerIndex { verb, rule, scope_prefix = prefix, files = [], errors = [] };
+        }
+        let has = markers_in(repo, f).any(|m: MarkerRef| verb_matches(m, verb) && m.id == rule);
+        return MarkerIndex { verb, rule, scope_prefix = prefix, files = if has { [f] } else { [] }, errors = [] };
+    }
+    let (disk, errs) = disk_lina_mentions(repo, rule);
+    let cands: [str] = [];
+    for f in disk {
+        if safe_rel(f) && f.ends_with(".lina") && (prefix == "" || f.starts_with(prefix)) && (include_tests || is_impl_path(f)) && !cands.contains(f) {
+            cands.push(f);
+        }
+    }
+    for k in repo.overlay.keys() {
+        if safe_rel(k) && k.ends_with(".lina") && (prefix == "" || k.starts_with(prefix)) && (include_tests || is_impl_path(k)) && !cands.contains(k) {
+            cands.push(k);
+        }
+    }
+    let files: [str] = [];
+    for f in cands.sorted() {
+        if !repo_has(repo, f) { continue; }
+        // Public trace predates property suffixes. Normalize only for candidate
+        // discovery. Compiler attributes still determine property and revision.
+        let source = repo_read(repo, f)!;
+        let plain = re"#[A-Za-z_][A-Za-z0-9_.-]*\]".replace_all(source, "]");
+        let refs = scan_markers_in_source(plain, f, is_impl_path(f), is_test_path(f));
+        if refs.any(|m: MarkerRef| verb_matches(m, verb) && m.id == rule) {
+            files.push(f);
+        }
+    }
+    MarkerIndex { verb, rule, scope_prefix = prefix, files, errors = errs.sorted() }
+}
+
+/// Build the compiler-backed `RuleIndex` for all candidate `.lina` files
+/// carrying `r[impl <rule>]` (at any revision) inside `scope`.
+/// Every candidate file that cannot produce complete solved compiler facts
+/// (including `structs` and `fields` tables) is recorded in `errors`.
+fn rule_index(repo: Repo, rule: str, scope: str?) -> RuleIndex @scans {
+    let mi = marker_files_for(repo, "impl", rule, scope, is_explicit_file(scope));
+    let known: {FileFacts} = dict::new();
+    let errors: [str] = [e for e in mi.errors];
+    for f in mi.files {
+        match lina_facts(repo, f) {
+            Facts::Refused { why } => errors.push(f"{f}: {why}"),
+            Facts::Known { rows } => {
+                if !rows.has_types {
+                    errors.push(f"{f}: compiler metadata lacks `structs`/`fields` tables");
+                } else {
+                    known[f] = rows;
+                }
+            },
+        }
+    }
+    RuleIndex { rule, scope_prefix = mi.scope_prefix, files = mi.files, known, errors = errors.sorted() }
+}
+
+// ------------------------------------------------------------------ Backlink matching
+
+/// True when `marker_line` (from a compiler `r.impl` attr attached to the
+/// first method of `impl Owner`) sits directly above an `impl Owner` block
+/// whose range encloses `decl_line`.
+fn impl_header_covers(repo: Repo, file: str, owner: str, marker_line: int, decl_line: int) -> bool @scans {
+    let lines = repo_lines(repo, file);
+    for i in 0..lines.len() {
+        if !starts_item(lines[i].trim(), "impl", owner) { continue; }
+        let (a, b) = item_region(lines, i);
+        let start_line = a + 1;
+        if decl_line <= start_line || decl_line > b { continue; }
+        if marker_line >= start_line { continue; }
+        let j = a - 1;
+        while j >= 0 {
+            let t = lines[j].trim();
+            if !is_comment_line(t) && !t.starts_with("@") { break; }
+            if j + 1 == marker_line { return true; }
+            j -= 1;
+        }
+    }
+    false
+}
+
+/// Check whether compiler `LinkFact` `l` attaches `r.impl` to declaration
+/// `(def_id, kind, owner, decl_line)` in `file`. Returns `(covered, via_owner)`.
+fn link_covers_decl(repo: Repo, file: str, l: LinkFact, def_id: str, kind: str, owner: str, decl_line: int) -> (bool, bool) @scans {
+    if l.verb != "r.impl" { return (false, false); }
+    if kind == "fn" {
+        if l.def == def_id {
+            let ok_kind = if owner == "" { l.kind == "fn" || l.kind == "multi" } else { l.kind == "impl" || l.kind == "method" || l.kind == "fn" };
+            if ok_kind { return (true, false); }
+        }
+        if owner != "" {
+            if l.def == f"{file}::{owner}" && (l.kind == "struct" || l.kind == "enum" || l.kind == "impl") {
+                return (true, true);
+            }
+            if l.kind == "impl" && l.def.starts_with(f"{file}::{owner}::") && impl_header_covers(repo, file, owner, l.line, decl_line) {
+                return (true, true);
+            }
+        }
+        return (false, false);
+    }
+    if kind == "struct" {
+        return (l.def == def_id && l.kind == "struct", false);
+    }
+    if kind == "enum" {
+        return (l.def == def_id && l.kind == "enum", false);
+    }
+    (false, false)
+}
+
+/// Inspect all compiler `impl_links` covering one declaration for `rule` at `rev`.
+/// Returns `(current_lines, via_owner, stale_hits)`.
+fn decl_link_status(repo: Repo, rows: FileFacts, def_id: str, kind: str, name: str, owner: str, decl_line: int, rule: str, rev: int) -> ([int], bool, [StaleHit]) @scans {
+    let cur_lines: [int] = [];
+    let direct_cur = false;
+    let owner_cur = false;
+    let stale: [StaleHit] = [];
+    for l in rows.impl_links {
+        let (cov, via) = link_covers_decl(repo, rows.file, l, def_id, kind, owner, decl_line);
+        if !cov { continue; }
+        let (rules, _odd) = marker_rules(l);
+        for x in rules {
+            if x.rule != rule { continue; }
+            if x.rev == rev {
+                if !cur_lines.contains(x.line) { cur_lines.push(x.line); }
+                if via { owner_cur = true; } else { direct_cur = true; }
+            } else {
+                stale.push(StaleHit { file = rows.file, def_id, kind, name, line = decl_line, marker_line = x.line, got_rev = x.rev, want_rev = rev });
+            }
+        }
+    }
+    (cur_lines.sorted(), !direct_cur && owner_cur, stale)
+}
+
+/// Match declarations of `(kind, owner, bare)` in one solved `FileFacts`.
+fn matches_in_file(repo: Repo, rows: FileFacts, q: DeclQuery) -> ([DeclHit], [StaleHit], [(str, int)]) @scans {
+    let (owner, bare) = split_owner_name(q.name);
+    let valid: [DeclHit] = [];
+    let stale: [StaleHit] = [];
+    let unlinked: [(str, int)] = [];
+    if q.kind == "fn" {
+        for fd in rows.fn_defs {
+            let ok = if owner == "" {
+                fd.owner == "" && fd.name == bare && (fd.kind == "fn" || fd.kind == "multi")
+            } else {
+                fd.owner == owner && fd.name == bare && (fd.kind == "impl" || fd.kind == "method")
+            };
+            if !ok { continue; }
+            let (cur, via, st) = decl_link_status(repo, rows, fd.id, "fn", q.name, owner, fd.line, q.rule, q.rev);
+            if st.len() > 0 {
+                for s in st { stale.push(s); }
+            } else if cur.len() > 0 {
+                valid.push(DeclHit {
+                    file = rows.file, def_id = fd.id, kind = "fn", name = q.name, owner,
+                    line = fd.line, sig = norm_sig(fd.sig), sig_hash = fd.sig_hash, body_hash = fd.body_hash,
+                    link_lines = cur, via_owner = via, from_compiler = true,
+                });
+            } else {
+                unlinked.push((rows.file, fd.line));
+            }
+        }
+        return (valid, stale, unlinked);
+    }
+    if q.kind == "struct" || q.kind == "enum" {
+        for td in rows.type_defs {
+            if td.kind != q.kind || td.name != bare { continue; }
+            let (cur, via, st) = decl_link_status(repo, rows, td.id, q.kind, q.name, "", td.line, q.rule, q.rev);
+            if st.len() > 0 {
+                for s in st { stale.push(s); }
+            } else if cur.len() > 0 {
+                valid.push(DeclHit {
+                    file = rows.file, def_id = td.id, kind = q.kind, name = q.name, owner = "",
+                    line = td.line, sig = f"{q.kind} {td.name}", sig_hash = "", body_hash = "",
+                    link_lines = cur, via_owner = via, from_compiler = true,
+                });
+            } else {
+                unlinked.push((rows.file, td.line));
+            }
+        }
+        return (valid, stale, unlinked);
+    }
+    (valid, stale, unlinked)
+}
+
+// ------------------------------------------------------------------ Resolution
+
+fn format_stale(q: DeclQuery, stale: [StaleHit], valid: [DeclHit]) -> str {
+    let parts = stale.map(|s: StaleHit| f"{s.file}:{s.marker_line} marks +{s.got_rev} on {s.kind} {s.name} (line {s.line}), rule {q.rule} is at +{s.want_rev}");
+    let extra = if valid.len() > 0 {
+        "; current revision also appears at " + valid.map(|h: DeclHit| f"{h.file}:{h.line}").join(", ") + " — update or remove stale markers"
+    } else {
+        f"; update marker to `// r[impl {rev_label(q.rule, q.rev)}]`"
+    };
+    f"stale r[impl {q.rule}] backlink for {q.kind} {q.name}: " + parts.join("; ") + extra
+}
+
+/// Resolve one `DeclQuery` through Lina compiler facts, scoped module/owner,
+/// declaration kind/name and current `r[impl <rule>]` backlink.
+/// Fails closed on missing, stale, ambiguous or incomplete compiler index
+/// with deterministic, actionable diagnostics.
+fn resolve_decl(repo: Repo, q: DeclQuery) -> DeclResolution @scans {
+    if q.scope != null && !safe_scope(q.scope!) {
+        return DeclResolution::Incomplete {
+            errors = [f"invalid scope path `{q.scope!}`"],
+            why = f"scope `{q.scope!}` is not a repository-relative path",
+        };
+    }
+    if q.kind == "const" && !is_explicit_file(q.scope) {
+        let msg = f"`const {q.name}` cannot resolve without an explicit `in \"path/to/file.lina\"`: Lina compiler metadata (`lina.meta.v1`) emits no `consts` table; add `in \"repo/relative/path.lina\"`";
+        return DeclResolution::Incomplete { errors = [msg], why = msg };
+    }
+    if is_explicit_file(q.scope) {
+        let file = q.scope!;
+        if !repo_has(repo, file) {
+            return DeclResolution::Missing { why = f"{q.kind} {q.name} not found: {file} does not exist" };
+        }
+        if q.kind == "const" {
+            match find_item(repo, file, "const", q.name) {
+                null => return DeclResolution::Missing { why = f"const {q.name} not found in {file}" },
+                it? => {
+                    let ms = markers_in(repo, file).filter(|m: MarkerRef| m.verb == "impl" && m.id == q.rule);
+                    if marker_above(repo, file, it.line, "impl", q.rule, q.rev) {
+                        return DeclResolution::Unique {
+                            hit = DeclHit {
+                                file, def_id = f"{file}::{q.name}", kind = "const", name = q.name, owner = "",
+                                line = it.line, sig = it.sig, sig_hash = "", body_hash = "",
+                                link_lines = [it.line], via_owner = false, from_compiler = false,
+                            },
+                        };
+                    }
+                    let stale_ms = ms.filter(|m: MarkerRef| m.rev != q.rev);
+                    if stale_ms.len() > 0 {
+                        let sh = StaleHit { file, def_id = f"{file}::{q.name}", kind = "const", name = q.name, line = it.line, marker_line = stale_ms[0].line, got_rev = stale_ms[0].rev, want_rev = q.rev };
+                        return DeclResolution::Stale { hits = [sh], why = format_stale(q, [sh], []) };
+                    }
+                    return DeclResolution::Missing { why = f"no r[impl {rev_label(q.rule, q.rev)}] above const {q.name} at {file}:{it.line}" };
+                },
+            }
+        }
+        match lina_facts(repo, file) {
+            Facts::Refused { why } => {
+                let err = f"{file}: {why}";
+                return DeclResolution::Incomplete { errors = [err], why = f"incomplete compiler index for {q.rule}: {err}" };
+            },
+            Facts::Known { rows } => {
+                if !rows.has_types {
+                    let err = f"{file}: compiler metadata lacks `structs`/`fields` tables";
+                    return DeclResolution::Incomplete { errors = [err], why = f"incomplete compiler index for {q.rule}: {err}" };
+                }
+                let (valid, stale, unlinked) = matches_in_file(repo, rows, q);
+                if stale.len() > 0 {
+                    return DeclResolution::Stale { hits = stale, why = format_stale(q, stale, valid) };
+                }
+                if valid.len() > 1 {
+                    let locs = valid.map(|h: DeclHit| f"{h.file}:{h.line}").join(", ");
+                    return DeclResolution::Ambiguous { hits = valid, why = f"ambiguous {q.kind} {q.name} for {q.rule} in {file}: {locs}" };
+                }
+                if valid.len() == 1 {
+                    return DeclResolution::Unique { hit = valid[0] };
+                }
+                if unlinked.len() > 0 {
+                    let locs = unlinked.map(|p: (str, int)| f"{p.0}:{p.1}").join(", ");
+                    return DeclResolution::Missing { why = f"found {q.kind} {q.name} at {locs}, but Lina attaches no r[impl {rev_label(q.rule, q.rev)}] to it (or its owner)" };
+                }
+                return DeclResolution::Missing { why = f"{q.kind} {q.name} not found in {file}" };
+            },
+        }
+    }
+
+    // Optional path or directory/module scope: strict compiler-backed index.
+    let idx = rule_index(repo, q.rule, q.scope);
+    if idx.errors.len() > 0 {
+        return DeclResolution::Incomplete {
+            errors = idx.errors,
+            why = f"incomplete compiler index for {q.rule}: " + idx.errors.join("; "),
+        };
+    }
+    let valid: [DeclHit] = [];
+    let stale: [StaleHit] = [];
+    let unlinked: [(str, int)] = [];
+    for f in idx.files {
+        let rows = idx.known[f]!;
+        let (v, s, u) = matches_in_file(repo, rows, q);
+        for x in v { valid.push(x); }
+        for x in s { stale.push(x); }
+        for x in u { unlinked.push(x); }
+    }
+    if stale.len() > 0 {
+        return DeclResolution::Stale { hits = stale, why = format_stale(q, stale, valid) };
+    }
+    if valid.len() > 1 {
+        let locs = valid.map(|h: DeclHit| f"{h.file}:{h.line}").join(", ");
+        return DeclResolution::Ambiguous {
+            hits = valid,
+            why = f"ambiguous {q.kind} {q.name} for {q.rule}: found {valid.len()} declarations with r[impl {rev_label(q.rule, q.rev)}]: {locs}; constrain with `in \"path/to/file.lina\"` or remove the duplicate marker",
+        };
+    }
+    if valid.len() == 1 {
+        return DeclResolution::Unique { hit = valid[0] };
+    }
+    let scope_note = if idx.scope_prefix == "" { "" } else { f" under `{idx.scope_prefix}`" };
+    if unlinked.len() > 0 {
+        let locs = unlinked.map(|p: (str, int)| f"{p.0}:{p.1}").join(", ");
+        return DeclResolution::Missing {
+            why = f"found {q.kind} {q.name} at {locs}, but Lina attaches no r[impl {rev_label(q.rule, q.rev)}] to it (or its owner); put `// r[impl {rev_label(q.rule, q.rev)}]` right above it",
+        };
+    }
+    if idx.files.len() > 0 {
+        let flist = idx.files.join(", ");
+        return DeclResolution::Missing {
+            why = f"{q.kind} {q.name} not found in the {idx.files.len()} Lina file(s){scope_note} carrying r[impl {q.rule}] ({flist}); add `// r[impl {rev_label(q.rule, q.rev)}]` above {q.kind} {q.name} or constrain with `in \"path/to/file.lina\"`",
+        };
+    }
+    DeclResolution::Missing {
+        why = f"no Lina file{scope_note} carries r[impl {q.rule}] for {q.kind} {q.name}; add `// r[impl {rev_label(q.rule, q.rev)}]` above {q.kind} {q.name} or constrain with `in \"path/to/file.lina\"`",
+    }
+}
+
+/// Resolve a `Site` to a `DeclResolution`.
+fn resolve_site(repo: Repo, s: Site) -> DeclResolution @scans {
+    let scope: str? = if s.file != "" { s.file } else { s.scope };
+    resolve_decl(repo, DeclQuery { rule = s.rule, rev = s.rev, kind = s.kind, name = s.name, scope })
+}
+
+// ------------------------------------------------------------------ Explicit-file inspection
+
+/// Inspect an explicit exact-file declaration `kind name in "file.lina"`.
+/// Uses Lina compiler facts when `file` solves cleanly (and `kind != "const"`),
+/// preserving explicit-file legacy fallback for `const` and browser/assembled
+/// files that do not typecheck standalone under `lina meta tables`.
+fn inspect_explicit(repo: Repo, file: str, kind: str, name: str, rule: str, rev: int) -> ExplicitCheck @scans {
+    let empty = ExplicitCheck {
+        found = false, from_compiler = false, def_id = "", line = 0, sig = "", sig_hash = "", body_hash = "",
+        linked = false, via_owner = false, link_lines = [], stale_rev = 0, stale_line = 0, fields = [], text = "", why = "",
+    };
+    if !repo_has(repo, file) {
+        return ExplicitCheck { why = f"{kind} {name} not found in {file}", ..empty };
+    }
+    let (owner, bare) = split_owner_name(name);
+    if kind != "const" {
+        match lina_facts(repo, file) {
+            Facts::Known { rows } => {
+                if rows.has_types {
+                    if kind == "fn" {
+                        let hits = rows.fn_defs.filter(|fd: FnFact| {
+                            if owner == "" {
+                                fd.owner == "" && fd.name == bare && (fd.kind == "fn" || fd.kind == "multi")
+                            } else {
+                                fd.owner == owner && fd.name == bare && (fd.kind == "impl" || fd.kind == "method")
+                            }
+                        });
+                        if hits.len() == 0 {
+                            return ExplicitCheck { from_compiler = true, why = f"fn {name} not found in {file}", ..empty };
+                        }
+                        let fd = hits[0];
+                        let (cur, via, st) = decl_link_status(repo, rows, fd.id, "fn", name, owner, fd.line, rule, rev);
+                        let is_linked = cur.len() > 0 && st.len() == 0;
+                        return ExplicitCheck {
+                            found = true, from_compiler = true, def_id = fd.id, line = fd.line,
+                            sig = norm_sig(fd.sig), sig_hash = fd.sig_hash, body_hash = fd.body_hash,
+                            linked = is_linked, via_owner = via, link_lines = cur,
+                            stale_rev = if st.len() > 0 { st[0].got_rev } else { 0 },
+                            stale_line = if st.len() > 0 { st[0].marker_line } else { 0 },
+                            fields = [], text = item_text_at(repo, file, fd.line), why = "",
+                        };
+                    }
+                    if kind == "struct" || kind == "enum" {
+                        let hits = rows.type_defs.filter(|td: TypeFact| td.kind == kind && td.name == bare);
+                        if hits.len() == 0 {
+                            return ExplicitCheck { from_compiler = true, why = f"{kind} {name} not found in {file}", ..empty };
+                        }
+                        let td = hits[0];
+                        let (cur, via, st) = decl_link_status(repo, rows, td.id, kind, name, "", td.line, rule, rev);
+                        let is_linked = cur.len() > 0 && st.len() == 0;
+                        let fds = rows.field_defs.filter(|f: FieldFact| f.owner == td.id).sorted_by(|f: FieldFact| f.index);
+                        return ExplicitCheck {
+                            found = true, from_compiler = true, def_id = td.id, line = td.line,
+                            sig = f"{kind} {td.name}", sig_hash = "", body_hash = "",
+                            linked = is_linked, via_owner = via, link_lines = cur,
+                            stale_rev = if st.len() > 0 { st[0].got_rev } else { 0 },
+                            stale_line = if st.len() > 0 { st[0].marker_line } else { 0 },
+                            fields = fds, text = item_text_at(repo, file, td.line), why = "",
+                        };
+                    }
+                }
+            },
+            Facts::Refused { .. } => {},
+        }
+    }
+    // Explicit-file fallback for `const` and non-standalone files (tsgen/assembled/partial fixtures).
+    match find_item(repo, file, kind, name) {
+        null => ExplicitCheck { why = f"{kind} {name} not found in {file}", ..empty },
+        it? => {
+            let is_linked = false;
+            let via = false;
+            let link_lines: [int] = [];
+            if marker_above(repo, file, it.line, "impl", rule, rev) {
+                is_linked = true;
+                link_lines.push(it.line);
+            } else {
+                let span = it.text.split("\n").len();
+                let inside = markers_in(repo, file).filter(|m: MarkerRef| m.verb == "impl" && m.id == rule && m.rev == rev && m.line > it.line && m.line < it.line + span);
+                if inside.len() > 0 {
+                    is_linked = true;
+                    link_lines.push(inside[0].line);
+                } else {
+                    for ol in owner_lines(repo, file, name) {
+                        if marker_above(repo, file, ol, "impl", rule, rev) {
+                            is_linked = true;
+                            via = true;
+                            link_lines.push(ol);
+                            break;
+                        }
+                    }
+                }
+            }
+            let key = file + "::" + name.replace(".", "::");
+            ExplicitCheck {
+                found = true, from_compiler = false, def_id = key, line = it.line,
+                sig = it.sig, sig_hash = "", body_hash = "",
+                linked = is_linked, via_owner = via, link_lines,
+                stale_rev = 0, stale_line = 0, fields = [], text = it.text, why = "",
+            }
+        },
+    }
+}
+
+// ------------------------------------------------------------------ Digests & provenance
+
+/// Semantic `(sig_text, code_text)` of a `Site` for review digests.
+/// - For explicit exact-file sites (`s.file != ""`): delegates to `site_text`
+///   so existing explicit-path evidence digests stay identical.
+/// - For unpathed / directory-scoped sites (`s.file == ""`): resolves through
+///   compiler facts and hashes file-path-independent semantic signatures and
+///   bodies, so pure moves keep reviews valid while semantic changes or
+///   broken/ambiguous/stale resolution invalidate them immediately.
+fn resolved_site_text(repo: Repo, s: Site) -> (str, str) @scans {
+    if s.kind == "file" || s.file != "" {
+        return site_text(repo, s);
+    }
+    match resolve_site(repo, s) {
+        DeclResolution::Unique { hit } => {
+            let text = item_text_at(repo, hit.file, hit.line);
+            if hit.kind == "fn" {
+                let sg = if hit.sig_hash != "" { hit.sig + "\n" + hit.sig_hash } else { hit.sig };
+                let cd = if hit.body_hash != "" { hit.sig_hash + "\n" + hit.body_hash + "\n" + text } else { text };
+                return (sg, cd);
+            }
+            if hit.kind == "struct" || hit.kind == "enum" {
+                let fields_sig = match lina_facts(repo, hit.file) {
+                    Facts::Known { rows } => rows.field_defs
+                        .filter(|f: FieldFact| f.owner == hit.def_id)
+                        .sorted_by(|f: FieldFact| f.index)
+                        .map(|f: FieldFact| f"{f.name}: {norm_sig(f.ty)}")
+                        .join("\n"),
+                    Facts::Refused { .. } => "",
+                };
+                let sg = f"{hit.kind} {hit.name}\n{fields_sig}";
+                return (sg, text);
+            }
+            (hit.sig, text)
+        },
+        DeclResolution::Missing { why } => (f"unresolved:missing:{why}", f"unresolved:missing:{why}"),
+        DeclResolution::Stale { why, .. } => (f"unresolved:stale:{why}", f"unresolved:stale:{why}"),
+        DeclResolution::Ambiguous { why, .. } => (f"unresolved:ambiguous:{why}", f"unresolved:ambiguous:{why}"),
+        DeclResolution::Incomplete { why, .. } => (f"unresolved:incomplete:{why}", f"unresolved:incomplete:{why}"),
+    }
+}
+
+/// Resolved file path of a `Site` (explicit or dynamically resolved), or null.
+fn resolved_site_file(repo: Repo, s: Site) -> str? @scans {
+    if s.file != "" { return s.file; }
+    match resolve_site(repo, s) {
+        DeclResolution::Unique { hit } => hit.file,
+        _ => null,
+    }
+}
+
+/// Provenance string (`file::def_id`) of one declaration `Site`, or `""`
+/// for non-declaration (`file`/`machine`) sites or unresolved declarations.
+fn site_provenance(repo: Repo, s: Site) -> str @scans {
+    if s.kind == "file" || s.kind == "machine" { return ""; }
+    if s.file != "" {
+        if find_item(repo, s.file, s.kind, s.name) == null { return ""; }
+        return s.file + "::" + s.name.replace(".", "::");
+    }
+    match resolve_site(repo, s) {
+        DeclResolution::Unique { hit } => hit.def_id,
+        _ => "",
+    }
+}
+
+/// Deterministic sorted provenance string for all declaration sites of an
+/// obligation, joined with `"; "`.
+fn sites_provenance(repo: Repo, sites: [Site]) -> str @scans {
+    let out: [str] = [];
+    for s in sites {
+        let p = site_provenance(repo, s);
+        if p != "" && !out.contains(p) { out.push(p); }
+    }
+    out.sorted().join("; ")
+}
