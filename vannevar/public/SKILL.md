@@ -120,7 +120,7 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 - `tools/memex tracey <req.id>`: print the full specification body, implementation locations, and verify tests for any `#r(...)` `spec_ref`.
 - `tools/memex test --affected [--include-e2e] [--dry-run --json]`: runs only the tests and checks your diff reaches through the build graph (against `origin/master`, plus uncommitted and untracked files). Run it instead of guessing which tests to run; add `--include-e2e` after UI or sync edits.
 - `tools/memex list` / `tools/memex find <words>`: browse all repo tasks registered in `tools/memex-cli.memex`.
-- `tools/memex skill-export [--check] [--json]`: regenerates (or verifies) `site/public/SKILL.md` and `site/public/llms.txt` (mirrored to `vannevar/public/`) directly from `spec/chapters/*.memex` and `lina/crates/library/src/`.
+- `tools/memex skill-export [--check] [--json]`: regenerates (or verifies) `vannevar/public/SKILL.md` and `vannevar/public/llms.txt` directly from the rule pages and `lina/crates/library/src/`.
 
 ### Agent Self-Repair Loop
 1. Run `tools/lina check --json <file.lina>` (for `.lina` modules) or `tools/memex page check --json <file.memex>` (for `.memex` pages).
@@ -131,34 +131,35 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 ## 3. Standard Library Surface (Auto-Extracted from `lina/crates/library/src/`)
 
 - **Prelude natives (14):** `filled, print [io], warn [io], panic, todo, unimplemented, echo, sum, avg, count, sum_by, avg_by, count_by, dbg [io]`
-- **Shipped `.lina` pacts & types (102):** `pact Approx, pact Arbitrary, struct Columns, struct Dual, struct Entity, struct Res, struct Events, struct View, struct Cell, struct World, struct WorldView, struct Cmd, struct Slot, struct Column, struct Node, struct SystemDesc, struct Edge, struct Schedule, struct Request, struct Graph, struct Plan, struct Run, struct StepResult, struct Loan, struct Frame, struct Mark, struct Scene, struct Anchor, pact AbelianGroup, struct Stream, struct Post, struct Posts, struct Tally, struct Integrator, struct Differentiator, struct Delayer, struct Linear, struct ZMap, struct ZFilter, struct ZFlatMap, struct ZJoin, struct ZDistinct, struct ZGroupSum, struct ZFixpoint, struct LogRecord, pact Log, struct MemLog, struct HostLog, struct ModuleRow, struct FnRow, struct TypeRow, struct FieldRow, struct CallRow, struct EffectRow, struct AttrRow, struct Meta, struct Rule, struct Finding, pact Show, pact Iter, pact Ord, struct Range, pact Add, pact Sub, pact Mul, pact Div, pact Rem, pact Neg, pact Pow, pact Callable, pact Face, struct Props, struct BoxModel, pact Cyclic, enum Ordering, enum Sign, enum Rounding, enum Either, enum ControlFlow, enum Side, enum Corner, enum Align, enum Orientation, enum Cardinal, enum Compass, enum Turn, enum FillRule, enum SortDir, enum NullsOrder, enum JoinKind, enum Bound, enum DiffOp, enum HttpMethod, enum Endian, enum Os, enum Arch, enum FileKind, enum PaperSize, enum PageOrientation, enum PitchClass, enum Accidental, enum MoonPhase`
+- **Shipped `.lina` pacts & types (112):** `pact Approx, pact Arbitrary, struct Columns, struct Dual, struct Dsu, struct Checkpoint, struct RollbackDsu, struct Entity, struct Res, struct Events, struct View, struct Cell, struct World, struct WorldView, struct Cmd, struct Slot, struct Column, struct Node, struct SystemDesc, struct Edge, struct Schedule, struct Request, struct Graph, struct Plan, struct Run, struct StepResult, struct Loan, struct Frame, struct Mark, struct Scene, struct Anchor, pact AbelianGroup, struct Stream, struct Post, struct Posts, struct Tally, struct Integrator, struct Differentiator, struct Delayer, struct Linear, struct ZMap, struct ZFilter, struct ZFlatMap, struct ZJoin, struct ZDistinct, struct ZGroupSum, struct ZFixpoint, struct LogRecord, pact Log, struct MemLog, struct HostLog, struct ModuleRow, struct FnRow, struct TypeRow, struct FieldRow, struct CallRow, struct EffectRow, struct AttrRow, struct MachineRow, struct MachineMemberRow, struct Meta, struct Rule, struct Finding, pact Show, enum ZipPolicy, pact Iter, pact Ord, struct Range, pact Add, pact Sub, pact Mul, pact Div, pact Rem, pact Neg, pact Pow, pact Callable, enum Relation, enum Predicate, struct Scoped, struct Metric, pact Face, struct Props, struct BoxModel, pact Cyclic, enum Ordering, enum Sign, enum Rounding, enum Either, enum ControlFlow, enum Side, enum Corner, enum Align, enum Orientation, enum Cardinal, enum Compass, enum Turn, enum FillRule, enum SortDir, enum NullsOrder, enum JoinKind, enum Bound, enum DiffOp, enum HttpMethod, enum Endian, enum Os, enum Arch, enum FileKind, enum PaperSize, enum PageOrientation, enum PitchClass, enum Accidental, enum MoonPhase`
 
 | Module | Effects | Natives |
 |---|---|---|
+| `std::actor` | `pure` | `spawn, is_alive, send_text, recv_text, charge_reductions, crash, monitor, advance_virtual_ms, now_ms, heap_live_bytes, backend_count` |
 | `std::archive` | `io` | `zip_list [io], zip_read [io], zip_read_text [io], zip_write [io], zstd_decompress, zstd_compress, gzip_compress, gzip_decompress` |
 | `std::bits` | `pure` | `wrapping_add, wrapping_sub, wrapping_mul, wrapping_neg, ushr, shl, rotl, rotr, ctz, clz, popcnt, bswap, bit_reverse, mul_wide_lo, mul_wide_hi, mul_wide, add_carry, sub_borrow, f64_to_bits, f64_from_bits, f32_to_bits, f32_from_bits` |
-| `std::bytes` | `pure` | `from_utf8, to_utf8, to_utf8_lossy, from_list, to_list, zeros, len, get, index, slice, concat, join, find, starts_with, ends_with, patch, to_hex, from_hex, to_base64, from_base64, read_u16_le, read_u16_be, read_u32_le, read_u32_be, read_i32_le, read_u64_le, read_u64_be, read_i64_le, read_f32_le, read_f64_le, write_u32_le, u16_le, u32_le, u32_be, u64_le, u64_be, i64_le, f32_le, f64_le` |
+| `std::bytes` | `pure` | `from_utf8, to_utf8, to_utf8_lossy, from_list, to_list, zeros, len, get, index, slice, concat, join, find, starts_with, ends_with, patch, to_hex, from_hex, to_base64, from_base64, read_u16_le, read_u16_be, read_u32_le, read_u32_be, read_i32_le, read_u64_le, read_u64_be, read_i64_le, read_f32_le, read_f64_le, write_u32_le, u16_le, u32_le, u32_be, u64_le, u64_be, i64_le, f32_le, f64_le, view_offset, view_len, backing_len, shares_backing, bit_has_bits, bit_eq_int, bit_eq_utf8, bit_is_utf8, bit_is_utf8_rest, bit_extract_int, bit_extract_float, bit_extract_utf8, bit_extract_utf8_rest, bit_extract_bytes, bit_extract_rest, bit_read_int, bit_read_float, bit_read_utf8, bit_pack_int, bit_pack_int_checked, bit_pack_float, bit_pack_float_checked, bit_pack_utf8, bit_pack_bytes, bit_build, bit_append_int, bit_append_bytes` |
+| `std` | `io` | `empty_bytes_tree, from_bytes_fn, from_str_bytes_fn, bytes_tree_from_list, concat_bytes_trees, bytes_tree_append, bytes_tree_prepend, bytes_tree_append_bytes, bytes_tree_prepend_bytes, bytes_tree_append_str, bytes_tree_prepend_str, bytes_tree_byte_size, bytes_tree_chunk_count, bytes_tree_is_empty, bytes_tree_to_bytes, bytes_tree_flatten_to_iovecs, empty_string_tree, from_str_fn, string_tree_from_list, concat_string_trees, string_tree_append, string_tree_prepend, string_tree_append_str, string_tree_prepend_str, string_tree_byte_size, string_tree_chunk_count, string_tree_is_empty, string_tree_to_str, string_tree_to_bytes_tree, now [io], parse_moment, from_unix_seconds, from_unix_ms, unix_seconds, unix_ms, nanosecond, iso, in_zone, wall_time, shift_ns, after, since, parse_wall, local_iso, add_days, resolve, wall_month, wall_weekday, wall_quarter, wall_meridiem, wall_season, path_new, path_here [io], path_cwd [io], path_home [io], path_temp [io], path_mkdtemp [io], path_parent, path_name, path_stem, path_suffix, path_with_name, path_with_suffix, path_is_absolute, path_relative_to, path_to_string, path_resolve [io], path_exists [io], path_is_file [io], path_is_dir [io], path_read_text [io], path_write_text [io], path_append_text [io], path_copy_to [io], path_mtime_ms [io], path_size [io], path_read_base64 [io], path_sha256 [io], path_mkdir [io], path_remove [io], path_list_dir [io], path_glob_static [io], path_glob [io], path_lines [io], path_grep [io], path_sed [io], path_sed_first [io], path_lock_exclusive [io], path_try_lock_exclusive [io], path_try_lock_shared [io], lock_unlock [io], parse_uuid, uuid_text, v4 [io], v7 [io], to_ulid, from_ulid, parse_decimal, decimal_text, fixed, sqlite_open [io], sqlite_open_rw [io], sqlite_memory, sqlite_from_bytes, sqlite_tables, sqlite_schema, sqlite_indexes, sqlite_foreign_keys, sqlite_query, sqlite_query_one, sqlite_scalar, sqlite_exec, sqlite_exec_batch, sqlite_to_bytes, sqlite_is_read_only, sqlite_path, sqlite_close, sqlval_as_int, sqlval_as_float, sqlval_as_str, sqlval_as_blob, sqlval_as_hex, sqlval_blob_len, sqlval_is_null, sqlval_int_or, sqlval_float_or, sqlval_str_or, sqlval_blob_or, sqlval_to_string` |
 | `std::vm` | `io` | `options, run_source [io], run_file [io]` |
 | `std::cli` | `io` | `parse [io], parse_with [io], parse_or_exit [io], to_args, help, schema` |
 | `colrow` | `pure` | `new, t, arr, dot, len, norm, dist, lerp, neg, outer, inner, other, name` |
-| `std::crypto` | `io` | `sha256, hmac_sha256, hex_encode, hex_decode, base64_encode, base64_decode, constant_time_eq, sha256_bytes, blake3_bytes, blake3_file [io], blake3_group_cvs` |
+| `std::crypto` | `io` | `sha256, hmac_sha256, hex_encode, hex_decode, base64_encode, base64_decode, constant_time_eq, sha256_bytes, blake3_bytes, blake3_file [io], blake3_group_cvs, random_bytes, pbkdf2_sha256, aes_gcm_encrypt, aes_gcm_decrypt, ed25519_public_key, ed25519_sign, ed25519_verify` |
 | `std::darkly` | `io` | `width, height, open [io]` |
 | `std::polars` | `io` | `col, n, filter, select, sort, select_names, arrange, mutate, distinct, drop_nulls, head, tail, take, slice, rename, col_names, pull, row, rows, pull_as, schema, group_by, agg, join, pivot, alias, shift, diff, to_dataframe, from_csv, from_json, lit, when, is_null, is_not_null, fill_null, unpivot, str_to_upper, str_to_lower, str_contains, str_starts_with, str_ends_with, str_len, cast, is_in, to_datetime, dt_epoch_ms, dt_strftime, dt_truncate, dt_round, list_len, list_get, explode, added, removed, size, item, union, intersect, uplus, unweighted, as_set, integrate, delay, differentiate, weighted, counts, expand, weights_as, contains, natural_join, dot, rdot, changes, from_parquet [io], to_parquet [io], from_xlsx [io], to_xlsx [io]` |
 | `std::debug` | `pure` | `caller_line, srcfile` |
 | `std::fmt` | `pure` | `spec` |
-| `std::fs` | `io` | `read [io], write [io], read_bytes [io], write_bytes [io], append_bytes [io], read_range [io], size [io], write_base64 [io], remove [io], remove_dir [io], make_dir [io], list_dir [io], walk [io], cwd [io], exists [io], is_dir [io], is_file [io], realpath [io], mkdtemp [io], lock_exclusive [io], try_lock_exclusive [io], sha256, sha256_manifest [io]` |
-| `std::http` | `net, io` | `get_bytes [net], request_bytes [net], get [net], post [net], request [net], get_text [net], serve_dir [net, io], served [net], stop [net], listen [net], accept [net], reply [net], stream [net], send [net], finish [net], unlisten [net]` |
-| `std::inference` | `inference` | `complete [inference], complete_with [inference], complete_json [inference], replay_responses [inference], replay_map [inference], recorded_prompts [inference], clear_handler [inference]` |
+| `std::fs` | `io` | `read [io], write [io], read_bytes [io], write_bytes [io], append_bytes [io], read_range [io], size [io], write_base64 [io], remove [io], rename [io], remove_dir [io], make_dir [io], list_dir [io], walk [io], cwd [io], exists [io], is_dir [io], is_file [io], realpath [io], mkdtemp [io], lock_exclusive [io], try_lock_exclusive [io], try_lock_shared [io], sha256, sha256_manifest [io]` |
+| `std::http` | `net, io` | `get_bytes [net], request_bytes [net], get [net], post [net], request [net], get_text [net], serve_dir [net, io], served [net], stop [net], listen [net], accept [net], reply [net], stream [net], send [net], flush [net], finish [net], unlisten [net]` |
+| `std::inference` | `inference, net` | `complete [inference], complete_with [inference], complete_json [inference], connect_openai [inference, net], disconnect_backend [inference], has_live_backend, replay_responses [inference], replay_map [inference], recorded_prompts [inference], clear_handler [inference]` |
 | `interval` | `pure` | `tol, pm, within, span, of, exact, width, contains, rapprox, sample, pow, exp, ln, sqrt, min, max, overlaps` |
 | `iso` | `pure` | `iso, lens, un, deep_clone, under, at` |
 | `std::json` | `pure` | `quote, encode, decode` |
-| `std::log` | `io` | `log [io], trace [io], debug [io], info [io], warn [io], error [io], fatal [io], emit_default [io], enabled [io], set_level [io], level [io], set_default_level [io], default_level [io]` |
+| `std::log` | `io` | `log [io], trace [io], debug [io], info [io], warn [io], error [io], fatal [io], fallback [io], emit_default [io], enabled [io], set_level [io], level [io], set_default_level [io], default_level [io]` |
 | `std::math` | `pure` | `vec2_new, vec2_from_angle, vec2_length, vec2_normalize, vec2_scale, vec2_neg, vec3_scale, vec3_neg, vec2_dot, vec2_distance, vec2_angle, vec2_lerp, vec3_length, vec3_normalize, quat_from_rotation_x, quat_from_rotation_y, quat_from_rotation_z, quat_from_axis_angle, quat_rotate_z, quat_mul, quat_conj, quat_inverse, quat_slerp, quat_angle, quat_axis, quat_rotate_vec3, vec3_new, vec3_dot, vec3_cross, vec3_distance, vec3_angle, vec3_lerp, vec2_cmul, vec2_conj, vec2_from_polar, vec2_exp` |
-| `std` | `io` | `now [io], parse_moment, from_unix_seconds, from_unix_ms, unix_seconds, unix_ms, nanosecond, iso, in_zone, wall_time, shift_ns, after, since, parse_wall, local_iso, add_days, resolve, wall_month, wall_weekday, wall_quarter, wall_meridiem, wall_season, path_new, path_here [io], path_cwd [io], path_home [io], path_temp [io], path_mkdtemp [io], path_parent, path_name, path_stem, path_suffix, path_with_name, path_with_suffix, path_is_absolute, path_relative_to, path_to_string, path_resolve [io], path_exists [io], path_is_file [io], path_is_dir [io], path_read_text [io], path_write_text [io], path_append_text [io], path_copy_to [io], path_mtime_ms [io], path_size [io], path_read_base64 [io], path_sha256 [io], path_mkdir [io], path_remove [io], path_list_dir [io], path_glob_static [io], path_glob [io], path_lines [io], path_grep [io], path_sed [io], path_sed_first [io], path_lock_exclusive [io], path_try_lock_exclusive [io], lock_unlock [io], parse_uuid, uuid_text, v4 [io], v7 [io], to_ulid, from_ulid, parse_decimal, decimal_text, fixed, sqlite_open [io], sqlite_open_rw [io], sqlite_memory, sqlite_from_bytes, sqlite_tables, sqlite_schema, sqlite_indexes, sqlite_foreign_keys, sqlite_query, sqlite_query_one, sqlite_scalar, sqlite_exec, sqlite_exec_batch, sqlite_to_bytes, sqlite_is_read_only, sqlite_path, sqlite_close, sqlval_as_int, sqlval_as_float, sqlval_as_str, sqlval_as_blob, sqlval_as_hex, sqlval_blob_len, sqlval_is_null, sqlval_int_or, sqlval_float_or, sqlval_str_or, sqlval_blob_or, sqlval_to_string` |
-| `std::net` | `net` | `free_port [net], tcp_reachable [net]` |
-| `std::parse` | `pure` | `from_json, to_json, as_dict, as_array, as_str, as_float, get, at, str_or, float_or, int_or, bool_or` |
+| `std::net` | `net` | `free_port [net], tcp_reachable [net], tcp_connect [net], tcp_connect_tls [net], tcp_write [net], tcp_read [net], tcp_close [net], tcp_listen [net], tcp_accept [net], tcp_unlisten [net], udp_bind [net], udp_send_to [net], udp_recv_from [net], udp_close [net]` |
+| `std::parse` | `pure` | `from_json, from_json_strict, to_json, as_dict, as_array, as_str, as_float, get, at, str_or, float_or, int_or, bool_or` |
 | `percent` | `pure` | `of, from_ratio, ratio, abs, to_str` |
-| `std::process` | `io` | `opts_new, opts_cwd, opts_env, opts_detached, opts_stdin, opts_stdout, opts_stderr, run [io], output [io], output_bytes [io], run_attached [io], spawn [io], poll_events [io], child_pid [io], child_kill [io], child_try_wait [io], child_wait [io], child_write_stdin [io], child_close_stdin [io], child_write_stdin_bytes [io], child_read_stdout_bytes [io], child_read_stderr_bytes [io], kill_pid [io], pid_alive [io]` |
+| `std::process` | `io` | `opts_new, opts_cwd, opts_env, opts_detached, opts_stdin, opts_stdout, opts_stderr, run [io], output [io], output_bytes [io], run_attached [io], spawn [io], poll_events [io], child_pid [io], child_kill [io], child_try_wait [io], child_wait [io], child_write_stdin [io], child_close_stdin [io], child_write_stdin_bytes [io], child_read_stdout_bytes [io], child_read_stderr_bytes [io], kill_pid [io], group_cpu_ms [io], pid_alive [io]` |
 | `std::proto` | `pure` | `decode_wire, decode_wire_hex, decode_packed_varints` |
 | `std::regex` | `pure` | `new, re_is_match, re_find, re_find_all, re_captures, re_captures_all, re_replace, re_replace_all, re_split, re_source, is_match, find, find_all, captures, captures_all, replace_all, split` |
 | `std::sys` | `io` | `arg [io], args [io], env [io], envs [io], exit [io], stdin [io], stdin_lines [io], pid [io], os, eprint [io], trap_signals [io], file` |
@@ -166,91 +167,92 @@ In a repo checkout, invoke the worktree-first Lina CLI via `tools/lina` (or `too
 | `std::tensor` | `pure` | `tensor, zeros, ones, full, randn, eye, arange, iota, cat, stack, shape, rank, numel, reshape, t, swap_dims, permute, unsqueeze, squeeze, flatten, matmul, dot, sum, mean, sum_dim, mean_dim, max, min, argmax, relu, sigmoid, gelu, tanh, exp, log, sqrt, abs, neg, sin, cos, powf, softmax, log_softmax, slice, select, rows, unfold, argsort, topk, mask_fill, mask_where, nonzero, all, any, inf, sup, cumsum, cumprod, reverse, repeat, expand, sort, floor, ceil, round, sign, erf, to_list, item, differentiate, diff, grad_mag, laplacian, div, fft, ifft, spectrum, kron, outer, product, prod_dim` |
 | `std::time` | `io` | `now_ms [io], sleep_ms [io], utc_iso [io]` |
 | `std::ws` | `net` | `connect [net], send_text [net], send_binary [net], recv [net], close [net], is_open [net], listen [net], accept [net], unlisten [net]` |
+| `std::zc` | `io` | `schema, schema_json, encode_rows, open_bytes, open_bytes_strict, open_bytes_evolved, open_file [io], open_file_shared [io], writer_open [io], reader_open [io], bytes_backing_kind, bytes_shares_backing, schema_name, schema_version, schema_hash_hex, schema_field_count, schema_field_names, schema_to_json, view_row_count, view_layout, view_backing_kind, view_schema_version, view_bytes_len, view_writer_field_count, view_shares_backing, view_is_null, view_get_bool, view_get_int, view_get_float, view_get_str, view_get_str_bytes, view_get_bytes, view_sum_int, view_sum_float, view_find_int, view_materialize_row, view_stats, view_close, writer_publish [io], writer_active_generation [io], writer_slot_state [io], writer_close [io], reader_snapshot [io], reader_close [io], snapshot_view, snapshot_generation, snapshot_slot, snapshot_close` |
 
-## 4. Formal Specification Rule Index (1536 `#r(...)` Rules Auto-Extracted)
+## 4. Formal Specification Rule Index (1629 `#r(...)` Rules Auto-Extracted)
 
-Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonical rules from `spec/chapters/*.memex`:
+Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonical rules from `spec/chapters/*.memex` and `spec/lina/language.memex`:
 
 ### Contracts & Checks (15)
-- `check.line`: A check is a line (`04-lina.memex`)
-- `check.world`: Checks read the top level (`04-lina.memex`)
-- `check.run.fails`: A failing check fails the run (`04-lina.memex`)
-- `check.contextual`: check stays an identifier (`04-lina.memex`)
-- `check.spaced`: A blank makes the parenthesis a check (`04-lina.memex`)
-- `check.report.call`: A failed predicate shows what it was given (`04-lina.memex`)
-- `check.report.units`: A failing check says its units (`04-lina.memex`)
-- `check.tape`: A failed check replays onto a tape (`04-lina.memex`)
-- `check.retired`: Retired forms are errors (`04-lina.memex`)
-- `check.block`: A check in a block runs where it stands (`04-lina.memex`)
-- `check.block.unreached`: A block check no run reached is not reached (`04-lina.memex`)
-- `check.test.impl`: @test may sit on an impl member (`04-lina.memex`)
-- `check.ops`: A run's report says what it cost, in ops (`04-lina.memex`)
-- `lina.contract.where`: Preconditions gate function entry (`04-lina.memex`)
-- `lina.contract.ensures`: Postconditions verify function return values (`04-lina.memex`)
+- `check.line`: A check is a line (`lina/language.memex`)
+- `check.world`: Checks read the top level (`lina/language.memex`)
+- `check.run.fails`: A failing check fails the run (`lina/language.memex`)
+- `check.contextual`: check stays an identifier (`lina/language.memex`)
+- `check.spaced`: A blank makes the parenthesis a check (`lina/language.memex`)
+- `check.report.call`: A failed predicate shows what it was given (`lina/language.memex`)
+- `check.report.units`: A failing check says its units (`lina/language.memex`)
+- `check.tape`: A failed check replays onto a tape (`lina/language.memex`)
+- `check.retired`: Retired forms are errors (`lina/language.memex`)
+- `check.block`: A check in a block runs where it stands (`lina/language.memex`)
+- `check.block.unreached`: A block check no run reached is not reached (`lina/language.memex`)
+- `check.test.impl`: @test may sit on an impl member (`lina/language.memex`)
+- `check.ops`: A run's report says what it cost, in ops (`lina/language.memex`)
+- `lina.contract.where`: Preconditions gate function entry (`lina/language.memex`)
+- `lina.contract.ensures`: Postconditions verify function return values (`lina/language.memex`)
 
 ### Effects, Capabilities & Inference (18)
-- `lina.use.page.embed`: An embed line is a host include too (`04-lina.memex`)
-- `lina.use.page.target`: An include name carries a version tail (`04-lina.memex`)
-- `lina.use.page.granting`: An include accepts a granting clause (`04-lina.memex`)
-- `lina.use.page.grant-check`: A grant must cover what the code needs (`04-lina.memex`)
-- `lina.fx.infer`: Every caller's effect set is inferred (`04-lina.memex`)
-- `lina.fx.pact-call`: A pact call inherits every reachable impl's effects (`04-lina.memex`)
-- `lina.fx.needs`: A page may declare its effect authority (`04-lina.memex`)
-- `lina.use.page.grant-narrow`: Grants narrow, never widen (`04-lina.memex`)
-- `lina.fx.with`: An effect's state may be installed for a region (`04-lina.memex`)
-- `lina.fx.with.restore`: The enclosing effect state is restored (`04-lina.memex`)
-- `lina.fx.with.exits`: A silent escape from a region is refused (`04-lina.memex`)
-- `lina.fx.fn-needs`: A fn may declare its own effects (`04-lina.memex`)
-- `lina.fx.pact-effect`: A pact in needs is an effect with a handler (`04-lina.memex`)
-- `lina.fx.with-discharge`: A with region installs pact handlers (`04-lina.memex`)
-- `lina.fx.mono`: A static handler compiles to direct calls (`04-lina.memex`)
-- `lina.fx.grant-pact`: A grant may hand a pact to a kit (`04-lina.memex`)
-- `lina.use.page.as`: A page includes a kit as a module (`04-lina.memex`)
-- `lina.fx.inference`: Model inference is a tracked effect with offline replay (`04-lina.memex`)
+- `lina.use.page.embed`: An embed line is a host include too (`lina/language.memex`)
+- `lina.use.page.target`: An include name carries a version tail (`lina/language.memex`)
+- `lina.use.page.granting`: An include accepts a granting clause (`lina/language.memex`)
+- `lina.use.page.grant-check`: A grant must cover what the code needs (`lina/language.memex`)
+- `lina.fx.infer`: Every caller's effect set is inferred (`lina/language.memex`)
+- `lina.fx.pact-call`: A pact call inherits every reachable impl's effects (`lina/language.memex`)
+- `lina.fx.needs`: A page may declare its effect authority (`lina/language.memex`)
+- `lina.use.page.grant-narrow`: Grants narrow, never widen (`lina/language.memex`)
+- `lina.fx.with`: An effect's state may be installed for a region (`lina/language.memex`)
+- `lina.fx.with.restore`: The enclosing effect state is restored (`lina/language.memex`)
+- `lina.fx.with.exits`: A silent escape from a region is refused (`lina/language.memex`)
+- `lina.fx.fn-needs`: A fn may declare its own effects (`lina/language.memex`)
+- `lina.fx.pact-effect`: A pact in needs is an effect with a handler (`lina/language.memex`)
+- `lina.fx.with-discharge`: A with region installs pact handlers (`lina/language.memex`)
+- `lina.fx.mono`: A static handler compiles to direct calls (`lina/language.memex`)
+- `lina.fx.grant-pact`: A grant may hand a pact to a kit (`lina/language.memex`)
+- `lina.use.page.as`: A page includes a kit as a module (`lina/language.memex`)
+- `lina.fx.inference`: Model inference is a tracked effect with offline replay (`lina/language.memex`)
 
 ### Diagnostics & WASI Preview 2 (2)
-- `lina.diag.json`: Structured JSON diagnostics (`04-lina.memex`)
-- `lina.wasm.wasi-p2`: WASM codegen exports WASI Preview 2 components (`04-lina.memex`)
+- `lina.diag.json`: Structured JSON diagnostics (`lina/language.memex`)
+- `lina.wasm.wasi-p2`: WASM codegen exports WASI Preview 2 components (`lina/language.memex`)
 
 ### Numbers, Units & Dimensions (54)
-- `lina.int.range`: Integers (`04-lina.memex`)
-- `lina.int.checked`: Integer arithmetic is checked (`04-lina.memex`)
-- `lina.num.promotion`: Mixed arithmetic is float (`04-lina.memex`)
-- `lina.num.exponent`: Exponents ride either mantissa (`04-lina.memex`)
-- `lina.num.literal`: A whole-number literal fills a float slot (`04-lina.memex`)
-- `lina.num.widen`: An int widens at every float slot (`04-lina.memex`)
-- `lina.num.text`: A float prints as a float literal (`04-lina.memex`)
-- `lina.num.div`: Two kinds of division (`04-lina.memex`)
-- `lina.num.percent`: Percent and modulo share % (`04-lina.memex`)
-- `lina.num.convert`: Conversion is explicit (`04-lina.memex`)
-- `lina.decl.source-order`: Reading order compares positions within one source (`04-lina.memex`)
-- `lina.unit.literal`: Quantities are base-unit floats (`04-lina.memex`)
-- `lina.unit.dimension`: Dimensions must agree (`04-lina.memex`)
-- `lina.unit.generic`: A type parameter carries one unit (`04-lina.memex`)
-- `lina.unit.generic-native`: A native generic keeps its argument's unit (`04-lina.memex`)
-- `lina.unit.combinator`: Std combinators keep units (`04-lina.memex`)
-- `lina.unit.dict`: Dict values keep their unit (`04-lina.memex`)
-- `lina.unit.generator`: A generator's items keep its unit (`04-lina.memex`)
-- `lina.unit.closure`: Units pass through closures (`04-lina.memex`)
-- `lina.unit.declared`: Declared dimensions are enforced (`04-lina.memex`)
-- `lina.unit.axis`: A quantity is along an axis (`04-lina.memex`)
-- `lina.unit.direction.postfix`: A direction follows the value it signs (`04-lina.memex`)
-- `lina.unit.direction.signed`: A direction is a convention claim (`04-lina.memex`)
-- `lina.unit.direction.refuse`: Opposite directions never mix by themselves (`04-lina.memex`)
-- _(+30 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- `lina.int.range`: Integers (`lina/language.memex`)
+- `lina.int.checked`: Integer arithmetic is checked (`lina/language.memex`)
+- `lina.num.promotion`: Mixed arithmetic is float (`lina/language.memex`)
+- `lina.num.exponent`: Exponents ride either mantissa (`lina/language.memex`)
+- `lina.num.literal`: A whole-number literal fills a float slot (`lina/language.memex`)
+- `lina.num.widen`: An int widens at every float slot (`lina/language.memex`)
+- `lina.num.text`: A float prints as a float literal (`lina/language.memex`)
+- `lina.num.div`: Two kinds of division (`lina/language.memex`)
+- `lina.num.percent`: Percent and modulo share % (`lina/language.memex`)
+- `lina.num.convert`: Conversion is explicit (`lina/language.memex`)
+- `lina.decl.source-order`: Reading order compares positions within one source (`lina/language.memex`)
+- `lina.unit.literal`: Quantities are base-unit floats (`lina/language.memex`)
+- `lina.unit.dimension`: Dimensions must agree (`lina/language.memex`)
+- `lina.unit.generic`: A type parameter carries one unit (`lina/language.memex`)
+- `lina.unit.generic-native`: A native generic keeps its argument's unit (`lina/language.memex`)
+- `lina.unit.combinator`: Std combinators keep units (`lina/language.memex`)
+- `lina.unit.dict`: Dict values keep their unit (`lina/language.memex`)
+- `lina.unit.generator`: A generator's items keep its unit (`lina/language.memex`)
+- `lina.unit.closure`: Units pass through closures (`lina/language.memex`)
+- `lina.unit.declared`: Declared dimensions are enforced (`lina/language.memex`)
+- `lina.unit.axis`: A quantity is along an axis (`lina/language.memex`)
+- `lina.unit.direction.postfix`: A direction follows the value it signs (`lina/language.memex`)
+- `lina.unit.direction.signed`: A direction is a convention claim (`lina/language.memex`)
+- `lina.unit.direction.refuse`: Opposite directions never mix by themselves (`lina/language.memex`)
+- _(+30 additional rules in `spec/` — query any rule with `tools/memex tracey <id>`)_
 
 ### Grades, Ownership & Places (72)
-- `lina.consumes.user-fn`: A user function may consume a parameter (`04-lina.memex`)
-- `lina.consumes.user-method`: A method may consume its receiver (`04-lina.memex`)
-- `lina.consumes.pact`: Pact dispatch takes the implementers' consumption union (`04-lina.memex`)
-- `lina.consumes.alias`: Direct aliases share consumption (`04-lina.memex`)
-- `lina.consumes.user-must-use`: A user function may mark its result must_use (`04-lina.memex`)
-- `lina.consumes.protocol`: State-indexed types may model resource protocols (`04-lina.memex`)
-- `lina.inout.param`: inout lends a place across a call (`04-lina.memex`)
-- `lina.inout.exclusive`: Lent places do not overlap (`04-lina.memex`)
-- `lina.inout.escape`: A lent place stays lent (`04-lina.memex`)
-- `lina.inout.binding`: A whole binding lends through a cell (`04-lina.memex`)
-- `lina.inout.self`: inout self (`04-lina.memex`)
+- `lina.consumes.user-fn`: A user function may consume a parameter (`lina/language.memex`)
+- `lina.consumes.user-method`: A method may consume its receiver (`lina/language.memex`)
+- `lina.consumes.pact`: Pact dispatch takes the implementers' consumption union (`lina/language.memex`)
+- `lina.consumes.alias`: Direct aliases share consumption (`lina/language.memex`)
+- `lina.consumes.user-must-use`: A user function may mark its result must_use (`lina/language.memex`)
+- `lina.consumes.protocol`: State-indexed types may model resource protocols (`lina/language.memex`)
+- `lina.inout.param`: inout lends a place across a call (`lina/language.memex`)
+- `lina.inout.exclusive`: Lent places do not overlap (`lina/language.memex`)
+- `lina.inout.escape`: A lent place stays lent (`lina/language.memex`)
+- `lina.inout.binding`: A whole binding lends through a cell (`lina/language.memex`)
+- `lina.inout.self`: inout self (`lina/language.memex`)
 - `grade.scope`: Grading is a layer, not a replacement for Lina (`18-grades.memex`)
 - `grade.optin`: Discipline is written where it is wanted (`18-grades.memex`)
 - `grade.value-binding`: A grade governs use of a binding (`18-grades.memex`)
@@ -264,63 +266,63 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `grade.constraints`: Symbolic grades discharge as predicates (`18-grades.memex`)
 - `grade.product`: Independent grade facts form product domains (`18-grades.memex`)
 - `grade.approx.explicit`: Approximation is anchored at signatures (`18-grades.memex`)
-- _(+48 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+48 additional rules in `spec/` — query any rule with `tools/memex tracey <id>`)_
 
 ### Pacts, Laws & Multimethods (36)
-- `lina.pact.operator`: Operators through a pact (`04-lina.memex`)
-- `lina.pact.law.named`: A law may have a name (`04-lina.memex`)
-- `lina.pact.law.skip`: An impl skips a named law only with a reason (`04-lina.memex`)
-- `lina.pact.law.float`: A law compares floats up to rounding (`04-lina.memex`)
-- `lina.pact.law.assoc`: A law speaks of the closed case (`04-lina.memex`)
-- `lina.pact.binary`: Binary operators through a pact (`04-lina.memex`)
-- `lina.pact.unary`: Unary operators through a pact (`04-lina.memex`)
-- `lina.pact.overload`: A pact function may be overloaded by operand (`04-lina.memex`)
-- `lina.pact.primitive`: A primitive may implement a pact (`04-lina.memex`)
-- `lina.pact.law`: A pact's laws are checked on every impl (`04-lina.memex`)
-- `lina.pact.law.impl`: Each impl carries one check per law (`04-lina.memex`)
-- `lina.pact.samples`: A type's samples feed its laws (`04-lina.memex`)
-- `lina.pact.samples.arb`: Arbitrary draws and shrinks the samples (`04-lina.memex`)
-- `lina.pact.requires`: A pact may require other pacts (`04-lina.memex`)
-- `lina.pact.requires.reach`: A bound reaches the required pacts' members (`04-lina.memex`)
-- `lina.pact.params`: A pact takes type parameters (`04-lina.memex`)
-- `lina.pact.params.default`: A missing argument takes its default (`04-lina.memex`)
-- `lina.pact.params.impls`: One pact, several impls by argument (`04-lina.memex`)
-- `lina.pact.params.generic-target`: A generic target restates its parameters (`04-lina.memex`)
-- `lina.pact.params.bound`: A bound names the arguments (`04-lina.memex`)
-- `lina.pact.assoc-bound`: A bound pins an associated type (`04-lina.memex`)
-- `lina.pact.params.pick`: The argument's type picks the impl (`04-lina.memex`)
-- `lina.pact.member-key`: Impl members are keyed by pact and name (`04-lina.memex`)
-- `lina.pact.member-self`: A pact call answers the receiver's type for Self (`04-lina.memex`)
-- _(+12 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- `lina.pact.operator`: Operators through a pact (`lina/language.memex`)
+- `lina.pact.law.named`: A law may have a name (`lina/language.memex`)
+- `lina.pact.law.skip`: An impl skips a named law only with a reason (`lina/language.memex`)
+- `lina.pact.law.float`: A law compares floats up to rounding (`lina/language.memex`)
+- `lina.pact.law.assoc`: A law speaks of the closed case (`lina/language.memex`)
+- `lina.pact.binary`: Binary operators through a pact (`lina/language.memex`)
+- `lina.pact.unary`: Unary operators through a pact (`lina/language.memex`)
+- `lina.pact.overload`: A pact function may be overloaded by operand (`lina/language.memex`)
+- `lina.pact.primitive`: A primitive may implement a pact (`lina/language.memex`)
+- `lina.pact.law`: A pact's laws are checked on every impl (`lina/language.memex`)
+- `lina.pact.law.impl`: Each impl carries one check per law (`lina/language.memex`)
+- `lina.pact.samples`: A type's samples feed its laws (`lina/language.memex`)
+- `lina.pact.samples.arb`: Arbitrary draws and shrinks the samples (`lina/language.memex`)
+- `lina.pact.requires`: A pact may require other pacts (`lina/language.memex`)
+- `lina.pact.requires.reach`: A bound reaches the required pacts' members (`lina/language.memex`)
+- `lina.pact.params`: A pact takes type parameters (`lina/language.memex`)
+- `lina.pact.params.default`: A missing argument takes its default (`lina/language.memex`)
+- `lina.pact.params.impls`: One pact, several impls by argument (`lina/language.memex`)
+- `lina.pact.params.generic-target`: A generic target restates its parameters (`lina/language.memex`)
+- `lina.pact.params.bound`: A bound names the arguments (`lina/language.memex`)
+- `lina.pact.assoc-bound`: A bound pins an associated type (`lina/language.memex`)
+- `lina.pact.params.pick`: The argument's type picks the impl (`lina/language.memex`)
+- `lina.pact.member-key`: Impl members are keyed by pact and name (`lina/language.memex`)
+- `lina.pact.member-self`: A pact call answers the receiver's type for Self (`lina/language.memex`)
+- _(+12 additional rules in `spec/` — query any rule with `tools/memex tracey <id>`)_
 
 ### Functions, Data & Unions (66)
-- `lina.struct.update`: Struct update (`04-lina.memex`)
-- `lina.struct.shorthand`: Field shorthand (`04-lina.memex`)
-- `lina.struct.pattern-eq`: A pattern renames a field with = or : (`04-lina.memex`)
-- `lina.struct.let-pattern`: A struct pattern binds in let (`04-lina.memex`)
-- `lina.struct.field-default`: A field may have a default (`04-lina.memex`)
-- `lina.enum.field-default`: A variant field may have a default (`04-lina.memex`)
-- `lina.fn.pattern-param`: A fn parameter may be a pattern (`04-lina.memex`)
-- `lina.struct.positional`: A struct without naming its fields (`04-lina.memex`)
-- `lina.enum.positional`: A variant without naming its fields (`04-lina.memex`)
-- `lina.struct.default`: Default values (`04-lina.memex`)
-- `lina.struct.members`: Members inside a struct body (`04-lina.memex`)
-- `lina.struct.alias`: class and record spell struct (`04-lina.memex`)
-- `lina.fn.type-spelling`: A fn( type names the bare spelling (`04-lina.memex`)
-- `lina.closure.pattern-param`: A closure parameter may be a pattern (`04-lina.memex`)
-- `lina.closure.capture-ref`: A closure captures by reference (`04-lina.memex`)
-- `lina.closure.capture-shared`: Closures made in one scope share a captured local (`04-lina.memex`)
-- `lina.closure.capture-cell`: Only a capture a write can follow lives in a cell (`04-lina.memex`)
-- `lina.closure.capture-loop`: A loop variable is a fresh cell each pass (`04-lina.memex`)
-- `lina.closure.capture-generator`: A generator body keeps its locals plain (`04-lina.memex`)
-- `lina.closure.capture-inout`: A captured binding lends the shared binding (`04-lina.memex`)
-- `lina.closure.expected`: A closure learns its parameter types from its slot (`04-lina.memex`)
-- `lina.enum.text`: A data-free enum converts to and from text (`04-lina.memex`)
-- `lina.enum.bare`: A bare name is a variant of the expected enum (`04-lina.memex`)
-- `lina.enum.bare.clash`: A bare variant that also names something is an error (`04-lina.memex`)
-- _(+42 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- `lina.struct.update`: Struct update (`lina/language.memex`)
+- `lina.struct.shorthand`: Field shorthand (`lina/language.memex`)
+- `lina.struct.pattern-eq`: A pattern renames a field with = or : (`lina/language.memex`)
+- `lina.struct.let-pattern`: A struct pattern binds in let (`lina/language.memex`)
+- `lina.struct.field-default`: A field may have a default (`lina/language.memex`)
+- `lina.enum.field-default`: A variant field may have a default (`lina/language.memex`)
+- `lina.fn.pattern-param`: A fn parameter may be a pattern (`lina/language.memex`)
+- `lina.struct.positional`: A struct without naming its fields (`lina/language.memex`)
+- `lina.enum.positional`: A variant without naming its fields (`lina/language.memex`)
+- `lina.struct.default`: Default values (`lina/language.memex`)
+- `lina.struct.members`: Members inside a struct body (`lina/language.memex`)
+- `lina.struct.alias`: class and record spell struct (`lina/language.memex`)
+- `lina.fn.type-spelling`: A fn( type names the bare spelling (`lina/language.memex`)
+- `lina.closure.pattern-param`: A closure parameter may be a pattern (`lina/language.memex`)
+- `lina.closure.capture-ref`: A closure captures by reference (`lina/language.memex`)
+- `lina.closure.capture-shared`: Closures made in one scope share a captured local (`lina/language.memex`)
+- `lina.closure.capture-cell`: Only a capture a write can follow lives in a cell (`lina/language.memex`)
+- `lina.closure.capture-loop`: A loop variable is a fresh cell each pass (`lina/language.memex`)
+- `lina.closure.capture-generator`: A generator body keeps its locals plain (`lina/language.memex`)
+- `lina.closure.capture-inout`: A captured binding lends the shared binding (`lina/language.memex`)
+- `lina.closure.expected`: A closure learns its parameter types from its slot (`lina/language.memex`)
+- `lina.enum.text`: A data-free enum converts to and from text (`lina/language.memex`)
+- `lina.enum.bare`: A bare name is a variant of the expected enum (`lina/language.memex`)
+- `lina.enum.bare.clash`: A bare variant that also names something is an error (`lina/language.memex`)
+- _(+42 additional rules in `spec/` — query any rule with `tools/memex tracey <id>`)_
 
-### Language & Page Model (1273)
+### Language & Page Model (1366)
 - `model.page`: The page is the unit (`01-model.memex`)
 - `model.sheet`: One coordinate system (`01-model.memex`)
 - `model.card`: Content lives in cards (`01-model.memex`)
@@ -345,5 +347,5 @@ Every `spec_ref` emitted by `tools/lina check --json` cites one of these canonic
 - `model.durable`: An action happens once, whatever crashes (`01-model.memex`)
 - `model.trace`: A run can be read back as its spacetime (`01-model.memex`)
 - `model.vocab`: One word, one idea (`01-model.memex`)
-- _(+1249 additional rules in `spec/chapters/` — query any rule with `tools/memex tracey <id>`)_
+- _(+1342 additional rules in `spec/` — query any rule with `tools/memex tracey <id>`)_
 
